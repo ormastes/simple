@@ -165,178 +165,6 @@ fn _apply_native_control_look(style: Style, node: HNode) -> Style:
 # nothing and report 0. Used by the style stage to clamp resolved advances
 # so layout, wrap and paint all agree with what the rasterizer actually
 # draws.
-fn _apply_google_search_control_polish(
-    style: Style, nodes: [HNode], styles: [Style], i: i32, node: HNode
-) -> Style:
-    if node.tag != "input" and node.tag != "textarea":
-        return style
-    if attr_present(node.attrs_raw, "disabled"):
-        return style
-    if style.border_radius_px > 0 or style.border_radius_tl_px > 0:
-        return style
-    val input_type = if node.tag == "input":
-        attr_value(node.attrs_raw, "type").trim().lower()
-    else:
-        "textarea"
-    if input_type == "hidden" or input_type == "checkbox" or input_type == "radio" or input_type == "image":
-        return style
-    val name_low = attr_value(node.attrs_raw, "name").trim().lower()
-    val role_low = attr_value(node.attrs_raw, "role").trim().lower()
-    val cls_low = node.class_attr.trim().lower()
-    var in_search_form = false
-    var p = node.parent as i32
-    var steps = 0
-    # cpu-lane-loop-ok: checks enclosing <form action="/search"> ancestor up to 32 levels
-    while p >= 0 and p < nodes.len() and steps < 32:
-        if nodes[p].tag == "form":
-            val action_low = attr_value(nodes[p].attrs_raw, "action").trim().lower()
-            if action_low.contains("/search"):
-                in_search_form = true
-            break
-        p = nodes[p].parent as i32
-        steps = steps + 1
-    var is_dark_page = false
-    var dp = node.parent as i32
-    var dsteps = 0
-    # cpu-lane-loop-ok: inspects nearest opaque ancestor background up to 32 levels for dark/light border contrast
-    while dp >= 0 and dp < styles.len() and dsteps < 32:
-        val bg = styles[dp].bg
-        if ((bg >> 24) & 255u32) >= 128u32:
-            val r = ((bg >> 16) & 255u32) as i32
-            val g = ((bg >> 8) & 255u32) as i32
-            val b = (bg & 255u32) as i32
-            if r * 299 + g * 587 + b * 114 < 128000:
-                is_dark_page = true
-            break
-        dp = nodes[dp].parent as i32
-        dsteps = dsteps + 1
-    val is_search_field = (
-        not _input_type_is_button(input_type) and
-        _input_type_is_text_field(input_type) and (
-            name_low == "q" or
-            role_low == "combobox" or
-            cls_low.contains("glfyf") or
-            cls_low == "lst"
-        )
-    )
-    if is_search_field:
-        var st = style
-        val border_col = if is_dark_page: 0xFF5F6368u32 else: 0xFFDFE1E5u32
-        val fill_col = if is_dark_page: 0xFF303134u32 else: 0xFFFFFFFFu32
-        val text_col = if is_dark_page: 0xFFE8EAEDu32 else: 0xFF202124u32
-        st.native_frame = 0
-        st.border_box = true
-        st.border_w = 1
-        st.border_l = 1
-        st.border_t = 1
-        st.border_r = 1
-        st.border_b = 1
-        st.border_style_l = "solid"
-        st.border_style_t = "solid"
-        st.border_style_r = "solid"
-        st.border_style_b = "solid"
-        st.border_color = border_col
-        st.border_color_l = border_col
-        st.border_color_t = border_col
-        st.border_color_r = border_col
-        st.border_color_b = border_col
-        st.bg = fill_col
-        st.fg = text_col
-        st.border_radius_px = 20
-        st.border_radius_tl_px = 20
-        st.border_radius_tr_px = 20
-        st.border_radius_br_px = 20
-        st.border_radius_bl_px = 20
-        if st.height_px <= 0 or st.height_px < 40:
-            st.height_px = 42
-        if st.width_px == 0:
-            st.width_px = 480
-        if st.pad_l < 16:
-            st.pad_l = 16
-        if st.pad_r < 16:
-            st.pad_r = 16
-        if st.pad_t < 6:
-            st.pad_t = 6
-        if st.pad_b < 6:
-            st.pad_b = 6
-        if st.font_size < 16:
-            st.font_size = 16
-            st.font_size_milli = 0
-            st.font_size_nano = 0
-        return st
-    val is_search_button = _input_type_is_button(input_type) and (
-        in_search_form or name_low == "btnk" or name_low == "btni"
-    )
-    if is_search_button:
-        val parent_cls_low = if node.parent >= 0 and node.parent < nodes.len():
-            nodes[node.parent].class_attr.trim().lower()
-        else:
-            ""
-        val wrapped_in_lsbb = cls_low == "lsb" or _class_attr_has(parent_cls_low, "lsbb")
-        var st = style
-        val border_col = if is_dark_page: 0xFF3C4043u32 else: 0xFFDADCE0u32
-        val fill_col = if is_dark_page: 0xFF303134u32 else: 0xFFF8F9FAu32
-        val text_col = if is_dark_page: 0xFFE8EAEDu32 else: 0xFF202124u32
-        st.native_frame = 0
-        st.border_box = true
-        st.bg = fill_col
-        st.fg = text_col
-        st.border_radius_px = 4
-        st.border_radius_tl_px = 4
-        st.border_radius_tr_px = 4
-        st.border_radius_br_px = 4
-        st.border_radius_bl_px = 4
-        if wrapped_in_lsbb:
-            # `.lsbb` already draws the outer 1px button frame at 30px height;
-            # keep `<input class="lsb">` flush inside it with zero top margin.
-            st.border_w = 0
-            st.border_l = 0
-            st.border_t = 0
-            st.border_r = 0
-            st.border_b = 0
-            st.margin_l = 0
-            st.margin_t = 0
-            st.margin_r = 0
-            st.margin_b = 0
-            st.pad_t = 0
-            st.pad_b = 0
-            if st.pad_l < 16:
-                st.pad_l = 16
-            if st.pad_r < 16:
-                st.pad_r = 16
-            st.height_px = 30
-            return st
-        st.border_w = 1
-        st.border_l = 1
-        st.border_t = 1
-        st.border_r = 1
-        st.border_b = 1
-        st.border_style_l = "solid"
-        st.border_style_t = "solid"
-        st.border_style_r = "solid"
-        st.border_style_b = "solid"
-        st.border_color = border_col
-        st.border_color_l = border_col
-        st.border_color_t = border_col
-        st.border_color_r = border_col
-        st.border_color_b = border_col
-        if st.pad_l < 16:
-            st.pad_l = 16
-        if st.pad_r < 16:
-            st.pad_r = 16
-        if st.pad_t < 8:
-            st.pad_t = 8
-        if st.pad_b < 8:
-            st.pad_b = 8
-        if st.margin_t < 10:
-            st.margin_t = 12
-        if st.margin_l < 6:
-            st.margin_l = 6
-        if st.margin_r < 6:
-            st.margin_r = 6
-        return st
-    style
-
 fn _glyph_inked_width_for_paint(cp: i64, scale: i32) -> i32:
     val gi = glyph_index_for_char_code(cp)
     if gi < 0:
@@ -2125,8 +1953,6 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 not _select_author_styled(combined_decls, inline_normal, combined_important_decls, inline_important)
             ):
                 st = _apply_native_control_look(st, nd)
-            if nd.tag == "input" or nd.tag == "textarea":
-                st = _apply_google_search_control_polish(st, nodes, styles, i, nd)
             if _wsc_tail_sub_armed():
                 _wsc_add_sub2(11, _wsc_now_us() - _sb_t8)
                 _sb_t8 = _wsc_now_us()
@@ -3396,33 +3222,12 @@ fn _inline_style_closed(style: text) -> text:
         depth = depth - 1
     out
 
-fn _class_attr_has(class_attr: text, want: text) -> bool:
-    if class_attr == "":
-        return false
-    for tok in class_attr.trim().lower().split(" "):
-        if tok == want:
-            return true
-    false
-
 fn _keep_inline_for_tag(tag: text) -> bool:
     (
         tag == "button" or tag == "input" or tag == "select" or
         tag == "textarea" or tag == "svg" or tag == "img" or
         tag == "video" or tag == "audio" or tag == "canvas" or tag == "br"
     )
-
-fn _subtree_has_tall_search_input(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], root_idx: i32) -> bool:
-    var c = child_index.first_child[root_idx]
-    while c >= 0:  # cpu-lane-loop-ok: inspects up to 2 levels under .ds wrapper
-        if (nodes[c].tag == "input" or nodes[c].tag == "textarea") and styles[c].height_px >= 40:
-            return true
-        var gc = child_index.first_child[c]
-        while gc >= 0:  # cpu-lane-loop-ok: inspects direct children of wrapper div inside .ds
-            if (nodes[gc].tag == "input" or nodes[gc].tag == "textarea") and styles[gc].height_px >= 40:
-                return true
-            gc = child_index.next_sibling[gc]
-        c = child_index.next_sibling[c]
-    false
 
 fn _subtree_has_visible_text(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], root_idx: i32) -> bool:
     var stack: [i32] = [root_idx]
@@ -3568,43 +3373,6 @@ fn _apply_structural_layout_fixes(
                                 st_icon.width_px = sc_inner_w
                                 styles[sc] = st_icon
                         sc = child_index.next_sibling[sc]
-        if nd.tag == "div" and _class_attr_has(nd.class_attr, "ds") and styles[bi].height_px == 32:
-            if _subtree_has_tall_search_input(nodes, child_index, styles, bi):
-                var st_ds = renderer_default_style()
-                st_ds.copy_from(styles[bi])
-                st_ds.height_px = 44
-                if st_ds.margin_b < 10:
-                    st_ds.margin_b = 12
-                styles[bi] = st_ds
-        elif nd.tag == "span" and _class_attr_has(nd.class_attr, "lsbb"):
-            var st_lsbb = renderer_default_style()
-            st_lsbb.copy_from(styles[bi])
-            st_lsbb.border_box = true
-            st_lsbb.height_px = 32
-            st_lsbb.bg = 0xFFF8F9FAu32
-            st_lsbb.border_color = 0xFFDADCE0u32
-            st_lsbb.border_color_l = 0xFFDADCE0u32
-            st_lsbb.border_color_t = 0xFFDADCE0u32
-            st_lsbb.border_color_r = 0xFFDADCE0u32
-            st_lsbb.border_color_b = 0xFFDADCE0u32
-            st_lsbb.border_radius_px = 4
-            st_lsbb.border_radius_tl_px = 4
-            st_lsbb.border_radius_tr_px = 4
-            st_lsbb.border_radius_br_px = 4
-            st_lsbb.border_radius_bl_px = 4
-            styles[bi] = st_lsbb
-            if nd.parent >= 0:
-                val p_ds = nd.parent as i32
-                if nodes[p_ds].tag == "span" and _class_attr_has(nodes[p_ds].class_attr, "ds"):
-                    var st_pds = renderer_default_style()
-                    st_pds.copy_from(styles[p_ds])
-                    if st_pds.margin_t < 6:
-                        st_pds.margin_t = 6
-                    if st_pds.margin_l < 6:
-                        st_pds.margin_l = 6
-                    if st_pds.margin_r < 6:
-                        st_pds.margin_r = 6
-                    styles[p_ds] = st_pds
         bi = bi - 1
 
 fn _css_is_ident_byte(b: u8) -> bool:

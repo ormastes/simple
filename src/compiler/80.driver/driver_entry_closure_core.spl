@@ -651,6 +651,24 @@ pub fn _driver_unique_physical_sources(sources: [SourceFile]) -> [SourceFile]:
             unique = unique.push(source)
     unique
 
+fn _driver_module_source_root_v1(path: text, module_name: text) -> text:
+    # The root below which `path` is module_name: one path part per name part.
+    val parts = path.split("/")
+    val own = module_name.split(".").len() + (if path.ends_with("/__init__.spl"): 1 else: 0)
+    if parts.len() <= own: "" else: parts[0:parts.len() - own].join("/")
+
+fn _driver_module_name_collision_advice_v1(first: text, second: text, module_name: text) -> text:
+    # Two files are one module either by accident (rename) or because a composition
+    # overlay and the file it replaces both entered the closure (nothing to rename).
+    for path in [first, second]:
+        if driver_module_owner_filename_v1(module_name, path) == module_name:
+            val replaced = if path == first: second else: first
+            return "'{path}' is a composition overlay selected by source root '" +
+                _driver_module_source_root_v1(path, module_name) + "' and replaces '{replaced}' of source root '" +
+                _driver_module_source_root_v1(replaced, module_name) +
+                "'; import '{module_name}' by that name instead of by a relative path, or remove the overlay's source root"
+    "rename one file or directory"
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_module_name_collision", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _driver_module_name_collision(sources: [SourceFile]) -> text:
     """Return a deterministic diagnostic when distinct files normalize to one module."""
@@ -669,7 +687,8 @@ pub fn _driver_module_name_collision(sources: [SourceFile]) -> text:
                 val first_physical = _driver_canonical_source_path(first_resolved.unwrap())
                 val path_physical = _driver_canonical_source_path(path_resolved.unwrap())
                 if first_physical != path_physical:
-                    return "native module name collision after path sanitization: '{first}' and '{path}' both map to '{source.module_name}'; rename one file or directory"
+                    return "native module name collision after path sanitization: '{first}' and '{path}' both map to '{source.module_name}'; " +
+                        _driver_module_name_collision_advice_v1(first, path, source.module_name)
         else:
             first_paths[source.module_name] = path
     ""
@@ -881,13 +900,9 @@ fn _driver_module_aliases_with_closure(
         # sources keep distinct names matching LLVM's requested entry name.
         val canonical = if repository_source: _driver_canonical_module_name(physical) else: physical
         var names: [text] = []
-        # A composition overlay file is lowered under the name of the module
-        # it replaces (FIRST, so it is the surface key importers resolve);
-        # its `compositions.<overlay>.*` spelling stays as an alias for direct
-        # imports of that form (native_build_worker.spl).
-        if repository_source:
-            names = _driver_push_unique_module_name(names,
-                driver_composition_overlay_module_name_v1(canonical))
+        # A composition overlay keeps its `compositions.<overlay>.*` name here:
+        # whether it IS the module it stands in for depends on the ordered
+        # source roots, which only driver_overlay_select_rows_v1 sees.
         names = _driver_push_unique_module_name(names, canonical)
         names = _driver_push_unique_module_name(names, module_name)
         names = _driver_push_unique_module_name(names, physical)
@@ -2390,6 +2405,84 @@ fn _driver_direct_root_hit_defers_v1(hit: text, root: text, checkout: text) -> b
     val parts = _driver_canonical_source_path(root).split("/")
     if parts.len() < 2 or parts[parts.len() - 2] != "src": return false
     _driver_physical_source_key(hit) != _driver_physical_source_key(checkout)
+
+pub struct DriverOverlaySelectionV1:
+    rows: [SourceFile]
+    # One line naming the winner and every shadowed file, or "".
+    note: text
+
+fn _driver_composition_root_name_v1(root: text) -> text:
+    # `compositions/<overlay>` of a composition root, "" for any other root.
+    val parts = _driver_canonical_source_path(root).split("/")
+    if parts.len() < 2 or parts[parts.len() - 2] != "compositions": return ""
+    parts[parts.len() - 1]
+
+# reason: source roots and rejection reasons are the driver's path and text authority
+@allow(primitive_api)
+pub fn driver_overlay_select_rows_v1(
+    rows: [SourceFile], source_roots: [text]
+) -> Result<DriverOverlaySelectionV1, text>:
+    """Name a composition overlay after the module M it stands in for.
+
+    The name is a function of the SELECTION: the one overlay the ordered
+    `--source` roots select for M gets M as its first alias (the lowered name)
+    and keeps `compositions.<overlay>.M` as an alias of the same module. Every
+    other overlay keeps only its own spelling. The closure coordinator and the
+    compile worker both call this with the same ordered roots, so they cannot
+    name one file differently. Roots, not the working directory, decide:
+    native-build compiles a snapshot below build/scv/snapshots."""
+    var module_name = ""
+    for row in rows:
+        if module_name == "" and row.module_name.starts_with("compositions."):
+            module_name = driver_composition_overlay_module_name_v1(
+                _driver_canonical_module_name(row.module_name))
+    if module_name == "":
+        return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+    val own: SourceFile = rows[0]
+    val own_key = _driver_physical_source_key(own.path)
+    match _driver_resolve_source_root_entry_import_from_v1(module_name, source_roots, ""):
+        case SourceRootResolutionV1.Ambiguous(directory):
+            return Err("SOURCE_ROOT_AMBIGUOUS: composition overlay module '{module_name}' has competing directories under '{directory}'")
+        case SourceRootResolutionV1.Missing:
+            return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+        case SourceRootResolutionV1.Found(path):
+            if _driver_physical_source_key(path) != own_key:
+                return Ok(DriverOverlaySelectionV1(rows: rows, note: ""))
+    var own_root = ""
+    var shadowed: [text] = []
+    for root in source_roots:
+        if root.ends_with(".spl"): continue
+        match _driver_try_numbered_entry_import_rel_checked_v1(root, module_name.replace(".", "/")):
+            case SourceRootResolutionV1.Found(path):
+                if _driver_physical_source_key(path) == own_key:
+                    own_root = _driver_composition_root_name_v1(root)
+                else:
+                    if own_root != "" and _driver_composition_root_name_v1(root) == own_root and
+                            file_read_nullable(path) != file_read_nullable(own.path):
+                        return Err("composition overlay '{own_root}' is declared twice with different content for module '{module_name}': '{own.path}' and '{path}'")
+                    shadowed.push(path)
+            case _: ()
+    var named: [SourceFile] = [SourceFile(path: own.path, authored_path: own.authored_path,
+        content: own.content, module_name: module_name)]
+    for row in rows:
+        if row.module_name != module_name: named.push(row)
+    val note = if shadowed.len() == 0: "" else:
+        "composition overlay for module '{module_name}': '{own.path}' wins over '" + shadowed.join("', '") + "'"
+    Ok(DriverOverlaySelectionV1(rows: named, note: note))
+
+# reason: HIR takes the owner of a module's declarations as a filename text
+@allow(primitive_api)
+pub fn driver_module_owner_filename_v1(module_name: text, path: text) -> text:
+    """What HIR stamps as `defining_module` on the module's declarations.
+
+    A path everywhere, because it folds to the module's own name -- except for
+    a selected composition overlay, whose path folds to `compositions.<x>.M`
+    while the module (and every importer's symbol) is M. There the name itself
+    is the owner; its surface still carries the source path."""
+    if not path.contains("compositions"): return path
+    val overlay = driver_composition_overlay_module_name_v1(
+        _driver_canonical_module_name(_driver_module_name_from_path(path)))
+    if overlay != "" and overlay == module_name: module_name else: path
 
 pub fn driver_closure_file_from_selection_v1(
     selected: SourceRootResolutionV1, module_path: text, importer_dir: text

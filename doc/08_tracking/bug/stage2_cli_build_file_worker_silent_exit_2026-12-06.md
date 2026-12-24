@@ -77,9 +77,12 @@ row (the row re-runs full unit passes; see
   --source-root=<pinned-a58f16192e14> --output=build/r10-out-2
   --platform=aarch64-unknown-linux-gnu --backend=llvm --strategy=normal`
   with the s2 env from the R10 driver (72000/108000 s budgets, RSS cap
-  57671680 KiB, 2 threads). Driver + logs:
-  `/tmp/claude-1000/-home-yoon-dev-simple/6f7ca935-c34b-4075-98e7-553503a4c9dd/scratchpad/r10/`
-  (ephemeral) and `/home/yoon/dev/simple-r10-boot/build/r10-out-2/` (durable).
+  57671680 KiB, 2 threads). Driver + logs (`r10-driver.sh`, `driver.log`,
+  `s1.log`, `s2.log`, RSS logs, `attempt1/`, `attempt3/`): the scratchpad
+  they were in is deleted; the copy on the same host is
+  `~/.claude/handover/archive-sessions/6f7ca935/r10.tar.zst`. The output
+  directory `/home/yoon/dev/simple-r10-boot/build/r10-out-2/` no longer
+  exists there (checked 2026-12-23).
 - Host: aarch64 Linux (GB10), 128 GB RAM, host shared with other agent
   sessions (bootstrap concurrency gate active).
 

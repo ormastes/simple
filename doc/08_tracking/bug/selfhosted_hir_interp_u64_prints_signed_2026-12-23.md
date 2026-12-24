@@ -1,6 +1,6 @@
 # The self-hosted HIR interpreter prints a u64 above the i64 range as a negative number
 
-**Status:** open (filed 2026-12-23, rel100-value-gaps4-c21f, from the review of decision 12). Not fixed here.
+**Status:** VERIFICATION PENDING (P2; repaired on `release/1.0.0` by `#20114` / `7ba8e8d1d91`; awaiting rebuilt Stage-2 / native parity check).
 
 ## Symptom
 

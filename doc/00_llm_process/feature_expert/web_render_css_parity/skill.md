@@ -7915,3 +7915,24 @@ Still open (known gaps against Chrome):
 - a quoted `(` or `]` inside an attribute value (`[title="a(b"] > p`)
   unbalances the selector splitters, which do not track quotes.
 Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
+
+## Images without pixels, and no canned output (2026-12-23)
+
+The renderer never paints from a guess about the site or a marker class. An
+`<img>` with no decoded resource shows its `alt` (`img_alt_text`,
+`img_alt_lines` in `simple_web_html_layout_renderer_layout_text.spl`): with a
+dimension it keeps that box and the text wraps and clips inside it; with none
+it is as wide as the text and sits on the text baseline. Empty or absent `alt`
+paints nothing.
+
+Known differences from Chromium (measured in Edge, 16 px Arial, `alt=Acme`):
+- after a load FAILS in a standards-mode page, Chromium drops the box and shows
+  inline text even when `width`/`height` are given; this renderer cannot tell
+  failed from not yet loaded and always keeps the box, as quirks mode does;
+- Chromium adds a 16 px broken-image icon (56.9 px against 40.9 px of text);
+- the alt text is one atomic box, so it does not break across paragraph lines;
+- only the Draw IR lane paints it. The private rasteriser
+  (`simple_web_layout_render_html_software_*`) reserves the box and leaves it
+  empty; `simple_web_engine2d_render_html_pixels` sends a page with an `alt` to
+  the Draw IR lane, unless its CSS is one only the rasteriser paints.
+Spec: `test/01_unit/browser_engine/web_renderer_no_canned_output_spec.spl`.

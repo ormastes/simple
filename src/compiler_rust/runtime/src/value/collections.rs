@@ -2594,7 +2594,8 @@ pub(super) fn report_index_oob(index: i64, len: i64) -> ! {
     std::process::exit(1);
 }
 
-/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`)
+/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`),
+/// `rt_array_remove` and `rt_array_insert`
 /// report the same error while seed-JIT code runs (`rt_is_jit_runtime`); every
 /// other lane keeps the reader's absent value.
 #[cold]
@@ -3542,8 +3543,11 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
 /// interpreter used to do — had no runtime implementation, no HIR type, and no
 /// spec behind it.
 ///
-/// An out-of-range index is a NO-OP returning NIL, mirroring `rt_array_pop` on
-/// an empty array. It must never panic: this is `extern "C"` and unwinding
+/// An index outside the array removes nothing: while seed-JIT code runs it is
+/// the runtime error of `a[i]` (exit 1); every other lane gets NIL. A negative
+/// index does not count from the end.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+/// It must never panic: this is `extern "C"` and unwinding
 /// across the FFI boundary from JIT-compiled code is undefined behaviour.
 ///
 /// All three storage layouts are handled, exactly as `rt_array_pop` does. Byte-
@@ -3557,6 +3561,7 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
     unsafe {
         let len = (*arr).len;
         if (*arr).data.is_null() || index < 0 || (index as u64) >= len {
+            report_index_oob_under_jit(array, index);
             return RuntimeValue::NIL;
         }
         let idx = index as usize;
@@ -3590,10 +3595,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
 }
 
 /// Insert `value` BEFORE `index` IN PLACE (`index == len` appends). Returns
-/// true when inserted. A non-array receiver, a negative index or
-/// `index > len` is a NO-OP returning false — matching the interpreter's
-/// `insert` arm (interpreter_method/collections.rs), which leaves the array
-/// unchanged for `idx > len`. Never panics (extern "C").
+/// true when inserted. A negative index or `index > len` inserts nothing: while
+/// seed-JIT code runs it is the runtime error of `a[i]` (exit 1), as in the
+/// interpreter; every other lane gets false, and so does a non-array receiver.
+/// Never panics (extern "C").
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
 ///
 /// Built on `rt_array_push` + `rt_array_get`/`rt_array_set` so growth and all
 /// three storage layouts (tagged, byte-packed, u64-packed) are handled by the
@@ -3601,7 +3607,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
 #[no_mangle]
 pub extern "C" fn rt_array_insert(array: RuntimeValue, index: i64, value: RuntimeValue) -> bool {
     let len = rt_array_len(array);
-    if len < 0 || index < 0 || index > len {
+    if len < 0 {
+        return false;
+    }
+    if index < 0 || index > len {
+        report_index_oob_under_jit(array, index);
         return false;
     }
     if !rt_array_push(array, value) {

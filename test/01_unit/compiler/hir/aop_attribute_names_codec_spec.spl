@@ -1,0 +1,64 @@
+"""
+Attribute names in HIR for AOP `attr(...)`: every name as written reaches
+FunctionAttr.names, survives the HIR codec, and a record written before the
+field existed is refused instead of read as "no attributes".
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.core.parser.{par_had_error_get}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode, hir_codec_header}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+
+fn lowered(source: text) -> HirModule:
+    var lowering = HirLowering.new()
+    lowering.lower_module(parse_and_build_module(source, "guarded.spl"))
+
+fn names_of(module: HirModule, name: text) -> text:
+    for func in module.functions.values():
+        if func.name == name:
+            return func.func_attr.names
+    "no such function"
+
+val SOURCE = "class Vault:\n    secret: i64\n\n    @guarded\n    fn open(self) -> i64:\n        self.secret\n\n    fn shut(self) -> i64:\n        0\n\n@guarded\nfn read_secret() -> i64:\n    7\n\n@role(\"admin\")\nfn erase() -> i64:\n    3\n\nfn plain() -> i64:\n    1\n"
+
+describe "attribute names in HIR":
+    it "records functions, methods and attributes with arguments, by name only":
+        val module = lowered(SOURCE)
+        expect(names_of(module, "read_secret")).to_equal("guarded")
+        expect(names_of(module, "open")).to_equal("guarded")
+        expect(names_of(module, "erase")).to_equal("role")  # oracle: the argument is not kept
+        expect(names_of(module, "shut")).to_equal("")
+        expect(names_of(module, "plain")).to_equal("")
+
+    it "keeps them whatever word stands between the attribute and the method":
+        for owner in ["class V:\n    s: i64\n\nimpl V:\n", "trait T:\n    fn open(self) -> i64\n\nclass V:\n    s: i64\n\nimpl T for V:\n",
+                "class V:\n    s: i64\n\n", "struct V:\n    s: i64\n\n"]:
+            for word in ["fn", "pub fn", "pub(package) fn", "pri fn", "me", "pub me", "static fn", "pub static fn", "async fn", "pub async fn",
+                    "\"\"\"doc\"\"\"\n    pub fn"]:
+                val module = lowered(owner + "    @first\n    @guarded\n    " + word + " open() -> i64:\n        7\n\n    fn shut() -> i64:\n        0\n")
+                expect(word + ": " + names_of(module, "open")).to_equal(word + ": first,guarded")
+                expect(word + ": " + names_of(module, "shut")).to_equal(word + ": ")
+
+    it "refuses another word there instead of dropping the attribute":
+        for owner in ["class V:\n    s: i64\n\nimpl V:\n", "class V:\n    s: i64\n\n"]:
+            # Without an attribute the word itself would be lost.
+            for attribute in ["    @guarded\n", ""]:
+                for word in ["unsafe", "extern"]:
+                    lowered(owner + attribute + "    " + word + " fn open() -> i64:\n        7\n")
+                    expect(word + " {par_had_error_get()}").to_equal(word + " true")
+
+    it "keeps the names through encode and decode":
+        val restored = hir_module_decode(hir_module_encode(lowered(SOURCE))).unwrap()
+        expect(names_of(restored, "open")).to_equal("guarded")
+        expect(names_of(restored, "erase")).to_equal("role")
+        expect(names_of(restored, "plain")).to_equal("")
+
+    it "refuses a record that the v30 codec wrote for a guarded function":
+        val old = file_read("test/fixtures/aop_attr_advice/hir_record_v30.txt")
+        expect(old).to_contain("spl-hircodec-v30-")
+        expect(old).to_contain("read_secret")
+        expect(hir_module_decode(old).?).to_equal(false)
+        expect(hir_codec_header()).to_start_with("spl-hircodec-v31-")

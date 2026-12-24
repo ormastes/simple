@@ -4089,6 +4089,13 @@ fn try_compile_builtin_method_call<M: Module>(
             super::methods::wrap_value(ctx, builder, *arg, raw)
         } else if runtime_func == "rt_unwrap_or_value"
             && arg_i == 0
+            && ctx.vreg_types.get(arg).copied() == Some(TypeId::BOOL)
+        {
+            // A bool default passed as the raw 0 or 1 is read as an integer: the
+            // absent case gave true for `false`.
+            super::methods::wrap_value(ctx, builder, *arg, raw)
+        } else if runtime_func == "rt_unwrap_or_value"
+            && arg_i == 0
             && (matches!(builder.func.dfg.value_type(raw), types::F32 | types::F64)
                 || matches!(ctx.vreg_types.get(arg).copied(), Some(TypeId::F32 | TypeId::F64)))
         {

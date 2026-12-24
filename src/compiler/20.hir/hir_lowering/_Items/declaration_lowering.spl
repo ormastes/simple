@@ -10,13 +10,13 @@ use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
 use compiler.common.diagnostics.span.{Span}
-use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_array_slot_v1, hir_float_slot_block_v1, hir_float_slot_literal_v1}
 use compiler.frontend.join_point_attr_registry.{join_point_attr_record, join_point_attr_record_empty}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.async.*
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Items.lowering_helpers.{platform_attr_fields_for, function_params}
-use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, is_valid_asm_symbol_name, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
+use compiler.common.attributes.{parse_layout_attrs, attribute_written_name, parse_function_attrs, is_valid_asm_symbol_name, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
 use compiler.common._Attributes.decl_attrs.{function_attr_with_gpu_kernel_v1}
 use compiler.hir.function_cold_attrs_v1.{cold_hir_vhdl_metadata_v1}
 use compiler.common.cache.reverse_reference_facts.{
@@ -37,7 +37,7 @@ use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, cus
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.core.types.{int_to_str}
 use compiler.core.parser_decls.{parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
-use compiler.common.assurance.unsafe_capabilities.{unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
+use compiler.common.assurance.unsafe_capabilities.{unknown_unsafe_capability_names, valid_unsafe_capability_names_help, unsafe_capability_set_contains, UnsafeCapability}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.hir.hir_lowering._Items.lowering_helpers.{PlatformAttrFields}
 
@@ -119,12 +119,12 @@ impl HirLowering:
     me lower_function(fn_: ParserFunction, impl_symbol_name: text = "",
             impl_type_params: [HirTypeParam] = []) -> HirFunction:
         if fn_.attributes.len() == 0:
-            join_point_attr_record_empty(self.module_filename, fn_.name)
+            join_point_attr_record_empty(self.module_source_path_v1(), fn_.name)
         else:
             var jp_attr_names: [text] = []
             for jp_attr in fn_.attributes:
-                jp_attr_names.push(jp_attr.name)
-            join_point_attr_record(self.module_filename, fn_.name, jp_attr_names)
+                jp_attr_names.push(attribute_written_name(jp_attr))
+            join_point_attr_record(self.module_source_path_v1(), fn_.name, jp_attr_names)
         if fn_.name == "__simple_rt_string_char_code_at":
             val owns_alias = hir_module_owns_core_string_aliases(self.module_filename)
             if not owns_alias:
@@ -330,6 +330,34 @@ impl HirLowering:
                 span: fn_.span,
                 is_mutable: false
             ))
+        # Declaration-level `@unsafe(...)`, rebuilt by the flat-AST bridge as
+        # an `unsafe` attribute: args[0] is the reason, the rest capabilities.
+        var unsafe_attr_reason = ""
+        var unsafe_attr_caps: [text] = []
+        for unsafe_attr in fn_.attributes:
+            if unsafe_attr.name == "unsafe":
+                var unsafe_arg_index = 0
+                for unsafe_arg in unsafe_attr.args:
+                    match unsafe_arg.kind:
+                        case ExprKind.StringLit(reason_text, _):
+                            if unsafe_arg_index == 0:
+                                unsafe_attr_reason = reason_text
+                        case ExprKind.Ident(cap_name):
+                            unsafe_attr_caps.push(cap_name)
+                        case _:
+                            pass
+                    unsafe_arg_index = unsafe_arg_index + 1
+        unsafe_attr_caps = self.checked_unsafe_caps(unsafe_attr_caps, fn_.span)
+        # A declaration-level `@unsafe(capabilities: [type_erasure])` covers the
+        # types written in this function's OWN signature: the sanctioned
+        # option (b) in section 2 of
+        # doc/05_design/compiler/type_system/no_written_any_typed_wrappers_plan.md.
+        # Same test as the `unsafe(...)` block (expression_core.spl): every
+        # name known and `type_erasure` among them. The depth is raised only
+        # while a parameter annotation and the declared return type lower;
+        # defaults and the body get no grant from the attribute.
+        val signature_any_grant = (if unknown_unsafe_capability_names(unsafe_attr_caps).len() == 0 and
+            unsafe_capability_set_contains(unsafe_attr_caps, UnsafeCapability.TypeErasure): 1 else: 0)
         var sibling_param_names: [text] = []
         var spi = 0
         while spi < fn_params.len():
@@ -347,7 +375,12 @@ impl HirLowering:
             if pi == 0 and fn_.is_method and not fn_.is_static:
                 if fn_params[pi].name == "self" or fn_params[pi].name == "me":
                     declared_receiver = self.current_method_self_type
-            params = params.push(self.lower_param(fn_params[pi], self.dynamic_callback_param_type(fn_, fn_params[pi]), declared_receiver, sibling_param_names))
+            # The callback and return scans below re-lower this function's
+            # own parameter annotations, so they run under the same grant.
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth + signature_any_grant
+            val callback_param_type = self.dynamic_callback_param_type(fn_, fn_params[pi])
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth - signature_any_grant
+            params = params.push(self.lower_param(fn_params[pi], callback_param_type, declared_receiver, sibling_param_names, signature_any_grant))
             pi = pi + 1
         if bootstrap_diag:
             eprint("[hir-lower] lower_function:params {fn_.name}")
@@ -380,7 +413,9 @@ impl HirLowering:
         # (native_call_return_type_loss 2026-07-23). The table remains the
         # fallback for bootstrap functions with no declaration.
         if fn_.has_return_type:
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth + signature_any_grant
             var declared_ret = self.lower_type(fn_.return_type)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth - signature_any_grant
             if parser_type_kind_named_name(fn_.return_type.kind) == "tuple":
                 val bare_tuple_elems = self.bare_tuple_return_elements_v1(fn_)
                 if bare_tuple_elems.len() > 0:
@@ -439,7 +474,9 @@ impl HirLowering:
             # actually returns a value; applying it to side-effect helpers
             # produces E-SFFI-016 before the LSP server can be emitted.
             # Keep the existing bootstrap value-return ABI unchanged here.
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth + signature_any_grant
             val return_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth - signature_any_grant
             if return_scan.found_value_return:
                 return_type = bootstrap_builtin_return_type(fn_.name, fn_.span)
                 untyped_value_return = true
@@ -494,7 +531,9 @@ impl HirLowering:
             # already, so its value return is dynamic too -- the same Any
             # result the bootstrap route uses ("Unit would discard it").
             if (not untyped_value_return) and fn_has_untyped_value_param(fn_.params):
+                self.written_any_unsafe_depth = self.written_any_unsafe_depth + signature_any_grant
                 val dynamic_return_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+                self.written_any_unsafe_depth = self.written_any_unsafe_depth - signature_any_grant
                 if dynamic_return_scan.found_value_return:
                     return_type = HirType(kind: HirTypeKind.Any, span: fn_.span)
                     untyped_value_return = true
@@ -504,7 +543,9 @@ impl HirLowering:
         if self.require_declared_return_type and (not fn_.has_return_type) and fn_.name != "main":
             var returns_value = untyped_value_return
             if not returns_value:
+                self.written_any_unsafe_depth = self.written_any_unsafe_depth + signature_any_grant
                 val robust_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+                self.written_any_unsafe_depth = self.written_any_unsafe_depth - signature_any_grant
                 returns_value = robust_scan.found_value_return
             if returns_value:
                 self.error("[E-RET-DECL-001] function '{fn_.name}' returns a value but declares no return type; robust mode requires '-> T'", fn_.span)
@@ -520,7 +561,7 @@ impl HirLowering:
         # value-extracting path is kept for `has_return_type`.
         val enclosing_return_type = self.contextual_integer_return_type
         self.contextual_integer_return_type = None
-        if fn_.has_return_type and self.admits_contextual_integer_slot(semantic_return_type):
+        if fn_.has_return_type and (self.admits_contextual_integer_slot(semantic_return_type) or hir_float_array_slot_v1(semantic_return_type)):
             self.contextual_integer_return_type = Some(semantic_return_type)
         # The receiver of a plain `fn` method on a value struct is immutable:
         # its fields are not write-back places for a free `me` callee.
@@ -535,7 +576,9 @@ impl HirLowering:
                             if receiver_owner_sym.kind == SymbolKind.Struct:
                                 self.immutable_receiver_symbol_id = receiver_param.symbol.id
                     case _: ()
-        val body = if fn_.has_return_type or untyped_value_return:
+        val body = if fn_.has_return_type:
+            hir_float_slot_block_v1(self.lower_hir_block(fn_.body), semantic_return_type, self)
+        elif untyped_value_return:
             self.lower_hir_block(fn_.body)
         else:
             self.lower_hir_block_unit(fn_.body)
@@ -609,24 +652,6 @@ impl HirLowering:
                 semantic_symbol.type_ = Some(HirType(kind: HirTypeKind.Function(semantic_params, semantic_return_type, initial_effects), span: fn_.span))
                 self.symbols.symbols[fn_symbol_id.id] = semantic_symbol
 
-        # Declaration-level `@unsafe(...)`, rebuilt by the flat-AST bridge as
-        # an `unsafe` attribute: args[0] is the reason, the rest capabilities.
-        var unsafe_attr_reason = ""
-        var unsafe_attr_caps: [text] = []
-        for unsafe_attr in fn_.attributes:
-            if unsafe_attr.name == "unsafe":
-                var unsafe_arg_index = 0
-                for unsafe_arg in unsafe_attr.args:
-                    match unsafe_arg.kind:
-                        case ExprKind.StringLit(reason_text, _):
-                            if unsafe_arg_index == 0:
-                                unsafe_attr_reason = reason_text
-                        case ExprKind.Ident(cap_name):
-                            unsafe_attr_caps.push(cap_name)
-                        case _:
-                            pass
-                    unsafe_arg_index = unsafe_arg_index + 1
-        unsafe_attr_caps = self.checked_unsafe_caps(unsafe_attr_caps, fn_.span)
         var hir_func = HirFunction(
             symbol: fn_symbol_id,
             name: fn_.name,
@@ -871,7 +896,7 @@ impl HirLowering:
             name: fld.name,
             type_: type_,
             has_default: fld_has_default,
-            default: lowered_default,
+            default: hir_float_slot_literal_v1(lowered_default, type_, self),
             visibility: fld.visibility,
             is_public: fld.is_public,
             is_volatile: fld.is_volatile,

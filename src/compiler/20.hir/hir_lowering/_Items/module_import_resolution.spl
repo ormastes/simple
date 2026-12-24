@@ -15,7 +15,7 @@ use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ParserModule, ParserImport, ImportItem, Param, Export}
 use compiler.frontend.parser_types_expr.*
-use compiler.frontend.parser_types_expr.{StmtKind, Expr}
+use compiler.frontend.parser_types_expr.{StmtKind, Expr, parser_type_signature_text_v1}
 use compiler.hir.hir_lowering.hir_phase_profile.{
     HIR_PROF_GLOB,
     hir_phase_profile_now,
@@ -30,7 +30,8 @@ use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_scv_snapshot_split_v1, module_surface_package_name, module_surface_package_name_from_name}
-use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceCallable, ModuleSurfaceParam, module_surface_declaration_authority_lookup_typed_v1}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
 use compiler.common.dependency.{member_access_scope_for_modules}
@@ -92,6 +93,8 @@ var _priv_import_dir_cache_next: [i64] = []
 var _priv_import_dir_cache_scope_id: i64 = 0
 var _priv_import_dir_cache_session_id: u32 = 0u32
 val PRIV_IMPORT_DIR_CACHE_MASK: i64 = 4095
+
+val UNRESOLVED_IMPORT_TYPE = "unresolved "
 
 fn private_import_norm_path(path: text) -> text:
     var norm = path.replace("\\", "/")
@@ -451,7 +454,7 @@ impl HirLowering:
         if bootstrap_closure:
             self.symbols.rename_symbol(sym_id, "{imported_mod_name}.{imported_name}")
 
-    me register_glob_imported_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, glob_importer_path: text = ""):
+    me register_glob_imported_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, glob_importer_path: text = "", explicit_locals: [text] = []):
         # GLB2: the memo is scoped to ONE root expansion. Resetting it here (not
         # once per module being lowered) keeps the deviation from the
         # un-memoized walk minimal: only within-root repeat expansions are
@@ -465,7 +468,8 @@ impl HirLowering:
         self.glob_expand_memo_hash_next = []
         self.glob_expand_memo_hash_mask = 0
         val prof_glob_started = hir_phase_profile_now()
-        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, true, true, glob_importer_path)
+        self.glob_root_first_symbol = self.symbols.next_symbol_id
+        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, true, true, glob_importer_path, explicit_locals)
         hir_phase_profile_add(HIR_PROF_GLOB, prof_glob_started)
 
     fn _hir_surface_is_empty_placeholder_v1(surface: ModuleSurface) -> bool:
@@ -925,7 +929,227 @@ impl HirLowering:
             return existing_owner != imported_module_name
         true
 
-    me register_glob_imported_symbols_depth(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, depth: i64, include_private_named_imports: bool, materialize_enums: bool, glob_importer_path: text = ""):
+    fn glob_would_displace_explicit(local_name: text, imported_module_name: text, explicit_locals: [text]) -> bool:
+        """An explicit import wins over a glob in either order (decision 31).
+        Types are first-binding-wins; functions and constants are not, so a
+        later glob must leave a name in `explicit_locals` alone."""
+        explicit_locals.len() > 0 and
+            self.glob_private_would_displace(local_name, imported_module_name) and
+            explicit_locals.contains(local_name)
+
+    me import_definition_v1(surface_index: i64, name: text) -> HirReexportSource:
+        """The declaration `name` of this surface stands for, through any facade."""
+        val surface: ModuleSurface = self.module_surfaces.surfaces[surface_index]
+        val origin = hir_export_origin_lookup_v1(self.module_surfaces, surface, name)
+        if origin.found:
+            val owner = hir_export_origin_surface_index(self.module_surfaces, origin.owner_module)
+            return HirReexportSource(found: owner >= 0, module_index: owner,
+                module_name: origin.owner_module, item_name: origin.source_name)
+        if self.surface_declares_item_indexed(surface, name):
+            return HirReexportSource(found: true, module_index: surface_index,
+                module_name: surface.module_name, item_name: name)
+        self.find_reexport_source(surface_index, name)
+
+    me import_extern_signature_v1(definition: HirReexportSource, resolved: bool) -> text:
+        """Parameter and return types of an `extern fn`, as written or with
+        every name resolved where it was written; "" for anything else."""
+        val surface: ModuleSurface = self.module_surfaces.surfaces[definition.module_index]
+        val position = module_surface_name_position(surface.callable_names, definition.item_name)
+        if position < 0 or position >= surface.callable_values.len():
+            return ""
+        val callable: ModuleSurfaceCallable = surface.callable_values[position]
+        if not callable.is_extern:
+            return ""
+        var signature = "("
+        for raw_param in callable.params:
+            val param: ModuleSurfaceParam = raw_param
+            signature = signature + (if param.has_type_: parser_type_signature_text_v1(param.type_) else: "_") + ","
+        signature = signature + ") -> " + (if callable.has_return_type: parser_type_signature_text_v1(callable.return_type) else: "()")
+        if resolved: self.import_type_text_v1(definition.module_index, signature, 0) else: signature
+
+    me import_type_text_v1(surface_index: i64, type_text: text, depth: i64) -> text:
+        """A type's text with each name replaced by what it means in that
+        module: an alias by its target, a type by its module and name."""
+        var out = ""
+        var word = ""
+        var i = 0
+        while i <= type_text.byte_len():
+            val ch = if i < type_text.byte_len(): type_text.substring(i, i + 1) else: ""
+            if ch != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch):
+                word = word + ch
+            else:
+                if word != "":
+                    out = out + self.import_type_word_v1(surface_index, word, depth)
+                    word = ""
+                out = out + ch
+            i = i + 1
+        out
+
+    me import_type_word_v1(surface_index: i64, word: text, depth: i64) -> text:
+        val surface: ModuleSurface = self.module_surfaces.surfaces[surface_index]
+        var found = HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        if self.surface_declares_item_indexed(surface, word):
+            found = self.import_definition_v1(surface_index, word)
+        var import_index = 0
+        while not found.found and import_index < surface.import_target_indices.len():
+            val target = surface.import_target_indices[import_index]
+            val first = surface.import_item_offsets[import_index]
+            val last = surface.import_item_offsets[import_index + 1]
+            if target >= 0 and first == last:
+                found = self.import_definition_v1(target, word)
+            var item = first
+            while target >= 0 and item < last:
+                val written = surface.import_item_names[item]
+                val spelled = if surface.import_item_has_alias[item]: surface.import_item_aliases[item] else: written
+                if spelled == word:
+                    found = self.import_definition_v1(target, written)
+                item = item + 1
+            import_index = import_index + 1
+        if found.found:
+            val owner: ModuleSurface = self.module_surfaces.surfaces[found.module_index]
+            val position = module_surface_name_position(owner.type_alias_names, found.item_name)
+            if position < 0:
+                return found.module_name + "::" + found.item_name
+            if depth < 8 and owner.type_alias_values[position].type_params.len() == 0:
+                return self.import_type_text_v1(found.module_index, parser_type_signature_text_v1(owner.type_alias_values[position].type_), depth + 1)
+            return UNRESOLVED_IMPORT_TYPE + word
+        match word:
+            case "int" | "Int" | "isize": "i64"
+            case "Bool": "bool"
+            case "Char": "char"
+            case "usize": "u64"
+            case "float": "f64"
+            case "str" | "String": "text"
+            case _:
+                if "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(word.substring(0, 1)) and not hir_dependency_is_builtin_container(word):
+                    return UNRESOLVED_IMPORT_TYPE + word
+                word
+
+    fn import_is_public_v1(definition: HirReexportSource) -> bool:
+        """The glob walk's own test: a function or constant without `pub`
+        never displaces one that is bound."""
+        val surface: ModuleSurface = self.module_surfaces.surfaces[definition.module_index]
+        var position = module_surface_name_position(surface.callable_names, definition.item_name)
+        if position >= 0 and position < surface.callable_values.len():
+            return surface.callable_values[position].is_public
+        position = module_surface_name_position(surface.constant_names, definition.item_name)
+        if position >= 0 and position < surface.constant_values.len():
+            return surface.constant_values[position].is_public
+        true
+
+    me warn_import_name_v1(code: text, name: text, message: text, span: Span):
+        """Decision 31, warning stage: one line per file, code and name."""
+        val key = code + " " + name
+        if self.import_name_warnings.contains(key):
+            return
+        self.import_name_warnings = self.import_name_warnings.push(key)
+        self.warning("[W-HIR-IMPORT-NAME-" + code + "] " + message, span)
+
+    me import_definitions_differ_v1(name: text, first: HirReexportSource, second: HirReexportSource, span: Span) -> bool:
+        """False for one definition reached twice and for one extern declared
+        twice; two signatures of one extern are reported here."""
+        if not first.found or not second.found:
+            return false
+        if first.module_index == second.module_index and first.item_name == second.item_name:
+            return false
+        val first_extern = self.import_extern_signature_v1(first, false)
+        val second_extern = self.import_extern_signature_v1(second, false)
+        if first_extern == "" or second_extern == "" or first.item_name != second.item_name:
+            return true
+        if first_extern != second_extern:
+            # Two spellings of one type are no conflict, and a name this
+            # module cannot resolve proves none.
+            val first_meaning = self.import_extern_signature_v1(first, true)
+            val second_meaning = self.import_extern_signature_v1(second, true)
+            if first_meaning == second_meaning or (first_meaning + second_meaning).contains(UNRESOLVED_IMPORT_TYPE):
+                return false
+            self.warn_import_name_v1("003", name,
+                "extern `{name}` is imported with two signatures: {first_extern} from `{first.module_name}` and {second_extern} from `{second.module_name}`", span)
+        false
+
+    me note_glob_name_v1(surface_index: i64, imported_name: text, local_name: text, explicit_locals: [text], span: Span):
+        """Remember a name an earlier glob of this module bound to another
+        definition. Bindings are left alone."""
+        if self.registering_sibling_symbols or self.registering_lexical_import:
+            return
+        val bound = self.import_binding_or_invalid(local_name)
+        if not bound.is_valid() or bound.id >= self.glob_root_first_symbol or not self.symbols.symbols.has(bound.id):
+            return
+        val existing: HirSymbol = self.symbols.symbols[bound.id]
+        val owner = existing.defining_module ?? ""
+        if owner == "" or owner == self.module_surfaces.surfaces[surface_index].module_name:
+            return
+        if explicit_locals.contains(local_name) or self.import_name_conflicts.contains(local_name):
+            return
+        val row = self.transitive_bare_row(local_name)
+        if row >= 0 and self.transitive_bare_ids[row] == bound.id:
+            return
+        val second = self.import_definition_v1(surface_index, imported_name)
+        val owner_index = self.surface_index_for_name(hir_symbol_owner_module(owner))
+        if not second.found or owner_index < 0 or owner_index == second.module_index:
+            return
+        val name_parts = existing.name.split(".")
+        val first = HirReexportSource(found: true, module_index: owner_index,
+            module_name: owner, item_name: name_parts[name_parts.len() - 1])
+        # `pub` wins over a name without it in either order: nothing to choose.
+        if self.import_definitions_differ_v1(local_name, first, second, span) and
+                self.import_is_public_v1(first) == self.import_is_public_v1(second):
+            self.push_import_name_conflict_v1(local_name,
+                "002 `{local_name}` is used here and two glob imports give it: `{first.module_name}` and `{second.module_name}`; name the one meant in `use m.\{{local_name}\}`", span, false)
+
+    me push_import_name_conflict_v1(name: text, note: text, span: Span, used: bool):
+        self.import_name_conflicts = self.import_name_conflicts.push(name)
+        self.import_name_conflict_notes = self.import_name_conflict_notes.push(note)
+        self.import_name_conflict_spans = self.import_name_conflict_spans.push(span)
+        self.import_name_conflict_ids = self.import_name_conflict_ids.push(-1)
+        self.import_name_conflict_used = self.import_name_conflict_used.push(used)
+
+    me record_import_name_bindings_v1():
+        """Which symbol the imports left bound: the file's own declaration of
+        the name replaces it later and is no conflict."""
+        var i = 0
+        while i < self.import_name_conflicts.len():
+            self.import_name_conflict_ids[i] = self.symbols.lookup_or_invalid(self.import_name_conflicts[i]).id
+            i = i + 1
+        self.undeclared_import_ids = []
+        if self.undeclared_import_owner == self.module_filename:
+            for name in self.undeclared_import_locals:
+                self.undeclared_import_ids = self.undeclared_import_ids.push(self.symbols.lookup_or_invalid(name).id)
+
+    me mark_import_name_use_v1(name: text, symbol_id: i64):
+        if self.import_name_conflicts.len() == 0 or self.registering_import_symbols:
+            return
+        var i = 0
+        while i < self.import_name_conflicts.len():
+            if self.import_name_conflict_ids[i] == symbol_id and self.import_name_conflicts[i] == name:
+                self.import_name_conflict_used[i] = true
+                return
+            i = i + 1
+
+    me report_import_name_conflicts_v1():
+        """Runs at the end of the module: a use inside a probe lowering, whose
+        diagnostics are rolled back, still counts."""
+        var i = 0
+        while i < self.import_name_conflicts.len():
+            val name = self.import_name_conflicts[i]
+            # An own declaration has replaced the imported symbol: no conflict.
+            if self.import_name_conflict_used[i] and self.symbols.lookup_or_invalid(name).id == self.import_name_conflict_ids[i]:
+                val note = self.import_name_conflict_notes[i]
+                self.warn_import_name_v1(note.substring(0, 3), name, note.substring(4), self.import_name_conflict_spans[i])
+            i = i + 1
+        i = 0
+        while i < self.undeclared_import_ids.len() and i < self.undeclared_import_locals.len():
+            val name = self.undeclared_import_locals[i]
+            val bound_id = self.undeclared_import_ids[i]
+            if bound_id >= 0 and self.symbols.lookup_or_invalid(name).id == bound_id and self.symbols.symbols.has(bound_id):
+                val symbol: HirSymbol = self.symbols.symbols[bound_id]
+                val owner = symbol.defining_module ?? ""
+                if owner != "":
+                    self.warn_import_name_v1("004", name,
+                        "`{self.undeclared_import_origins[i]}` does not exist; `{name}` is taken from `{owner}`", symbol.span)
+            i = i + 1
+
+    me register_glob_imported_symbols_depth(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, depth: i64, include_private_named_imports: bool, materialize_enums: bool, glob_importer_path: text = "", explicit_locals: [text] = []):
         if depth > 8:
             return
         # interp_private_names_selfhost_check_2026-11-09 (rescoped 2026-12-16):
@@ -950,18 +1174,21 @@ impl HirLowering:
         var keys = imported_mod.composite_names
         var idx = 0
         while idx < keys.len():
+            self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
             self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
         keys = imported_mod.enum_names
         idx = 0
         while idx < keys.len():
+            self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
             self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
         keys = imported_mod.trait_names
         idx = 0
         while idx < keys.len():
+            self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
             self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
@@ -990,13 +1217,16 @@ impl HirLowering:
                 (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
             val glob_private_hidden = glob_private_strict and callable_is_private and
                 self.private_fn_import_denied(imported_mod, imported_mod_name, keys[idx], glob_importer_path, import_span, false, true)
-            if not skip_sibling_callable and not glob_private_hidden and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            if not glob_private_hidden:
+                self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
+            if not skip_sibling_callable and not glob_private_hidden and not self.glob_would_displace_explicit(keys[idx], imported_mod.module_name, explicit_locals) and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
         keys = imported_mod.type_alias_names
         idx = 0
         while idx < keys.len():
+            self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
             self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
@@ -1007,7 +1237,8 @@ impl HirLowering:
             # Same module-local rule as private callables above.
             val constant_is_private = idx < imported_mod.constant_values.len() and
                 not imported_mod.constant_values[idx].is_public
-            if not ((constant_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            self.note_glob_name_v1(imported_mod.physical_index, keys[idx], keys[idx], explicit_locals, import_span)
+            if not self.glob_would_displace_explicit(keys[idx], imported_mod.module_name, explicit_locals) and not ((constant_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 if not self.registering_sibling_symbols:
                     self.mark_scalar_default_const_glob_v1(keys[idx], imported_mod.module_name)
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
@@ -1030,7 +1261,7 @@ impl HirLowering:
                         self.register_glob_imported_symbols_depth(
                             glob_target_surf, export_key,
                             import_span, depth + 1, include_private_named_imports,
-                            materialize_enums)
+                            materialize_enums, "", explicit_locals)
             elif export_local != export_source or not hir_module_declares_item(imported_mod, export_source):
                 if not include_private_named_imports:
                     self._hir_sibling_reexport_placeholder_memoize_v1(
@@ -1040,7 +1271,8 @@ impl HirLowering:
                         imported_mod, route_index, export_source, export_local)
                 val skip_sibling_displace = self.registering_sibling_symbols and
                     self.glob_private_would_displace(export_local, imported_mod.module_name)
-                if not skip_sibling_placeholder and not skip_sibling_displace:
+                if not skip_sibling_placeholder and not skip_sibling_displace and not self.glob_would_displace_explicit(export_local, imported_mod.module_name, explicit_locals):
+                    self.note_glob_name_v1(imported_mod.physical_index, export_source, export_local, explicit_locals, import_span)
                     self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, export_source, export_local, import_span, materialize_enums)
             route_index = route_index + 1
 
@@ -1123,7 +1355,7 @@ impl HirLowering:
                         self.register_glob_imported_symbols_depth(
                             self.module_surfaces.surfaces[nested_surface_index], nested_key,
                             import_span, depth + 1, include_private_named_imports,
-                            materialize_enums)
+                            materialize_enums, "", explicit_locals)
                 var glob_it = glob_item_start
                 while glob_it < glob_item_end:
                     val glob_name = imported_mod.import_item_names[glob_it]
@@ -1146,7 +1378,8 @@ impl HirLowering:
                             glob_row_is_module_alias = true
                         elif self.surface_index_for_name(glob_name) >= 0:
                             glob_row_is_module_alias = true
-                    if not glob_row_is_module_alias:
+                    if not glob_row_is_module_alias and not self.glob_would_displace_explicit(glob_local, imported_mod.module_name, explicit_locals):
+                        self.note_glob_name_v1(imported_mod.physical_index, glob_name, glob_local, explicit_locals, import_span)
                         self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, glob_name, glob_local, import_span, materialize_enums)
                     glob_it = glob_it + 1
                 glob_imp_idx = glob_imp_idx + 1
@@ -1252,8 +1485,12 @@ impl HirLowering:
         else: []
         if lexical:
             importer_surface_index = -1
-        # Names bound by explicit items; a later alias never displaces these.
+        # Names bound by explicit items; no later import displaces their types
+        # and no later glob displaces them at all.
         var explicit_locals: [text] = []
+        # Where each came from (surface, name there), row by row.
+        var explicit_surfaces: [i64] = []
+        var explicit_names: [text] = []
         var import_idx = 0
         while import_idx < imports.len():
             val imp: ParserImport = imports[import_idx]
@@ -1446,7 +1683,7 @@ impl HirLowering:
                     if fallback_item_name != "":
                         self.register_imported_symbol(imported_index, resolved_module_name, fallback_item_name, fallback_item_name, imp.span, true)
                     else:
-                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span, importer_source_path)
+                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span, importer_source_path, explicit_locals)
                     # A module-only import also provides a namespace for
                     # qualified calls such as `module.function()`. Its owner
                     # must match the retained surface identity used by the
@@ -1528,9 +1765,22 @@ impl HirLowering:
                                     # the target surface's actual declaration
                                     # arrays in THIS process.
                                     eprint("[no-exported-item] module={imp.module} item={item_name} resolved={resolved_module_name} surf_module={imported_surface.module_name} surf_idx={imported_surface.physical_index} reg_surfaces={self.module_surfaces.surfaces.len()} F={imported_surface.callable_names.len()} C={imported_surface.composite_names.len()} E={imported_surface.enum_names.len()} T={imported_surface.trait_names.len()} A={imported_surface.type_alias_names.len()} K={imported_surface.constant_names.len()} declares_linear={module_surface_declares_item(imported_surface, item_name)}")
-                        if item_has_alias[item_idx] and not explicit_locals.contains(local_name):
-                            self.supersede_glob_bound_alias(imported_surface.physical_index, item_name, local_name)
+                        if not explicit_locals.contains(local_name):
+                            self.supersede_glob_bound_type(imported_surface.physical_index, item_name, local_name)
+                            # The explicit import decides; the globs no longer matter.
+                            val glob_row = self.import_name_conflicts.index_of(local_name) ?? -1
+                            if glob_row >= 0:
+                                self.import_name_conflicts[glob_row] = ""
+                        else:
+                            val first_row = explicit_locals.index_of(local_name) ?? 0
+                            val first_definition = self.import_definition_v1(explicit_surfaces[first_row], explicit_names[first_row])
+                            val second_definition = self.import_definition_v1(imported_surface.physical_index, item_name)
+                            if self.import_definitions_differ_v1(local_name, first_definition, second_definition, imp.span):
+                                self.push_import_name_conflict_v1(local_name,
+                                    "001 `{local_name}` is imported explicitly from `{first_definition.module_name}` and from `{second_definition.module_name}`; rename one with `as`", imp.span, true)
                         explicit_locals = explicit_locals.push(local_name)
+                        explicit_surfaces = explicit_surfaces.push(imported_surface.physical_index)
+                        explicit_names = explicit_names.push(item_name)
                         val selected_category = self.register_imported_symbol_selected_v1(imported_surface.physical_index, resolved_module_name, item_name, local_name, imp.span, true)
                         self.reject_explicit_private_selected_import_v1(imported_surface, item_name, selected_category, imp.span)
                         self.reject_explicit_private_import_v1(local_name, imp.span)
@@ -1559,7 +1809,7 @@ impl HirLowering:
         if not authority.found or authority.source_modifier != "pri": return
         if authority.source_path == "" or self.module_filename == "":
             self.error("explicit pri import has unavailable selected declaration authority: " + name, span)
-        elif module_surface_canonical_path(self.module_filename) != authority.source_path:
+        elif self.owner_canonical_source_path_v1() != authority.source_path:
             self.error("cannot import explicitly private declaration `" + name + "` from another file", span)
 
     me reject_explicit_private_import_v1(local_name: text, span: Span):
@@ -1570,7 +1820,7 @@ impl HirLowering:
             if symbol.declaration_source_path_v1 == "" or self.module_filename == "":
                 self.error("explicit pri import has unavailable source authority: " + local_name, span)
                 return
-            if module_surface_canonical_path(self.module_filename) != symbol.declaration_source_path_v1:
+            if self.owner_canonical_source_path_v1() != symbol.declaration_source_path_v1:
                 self.error("cannot import explicitly private declaration `" + local_name + "` from another file", span)
 
     me private_fn_import_denied(imported: ModuleSurface, module_label: text, name: text, importer_path: text, span: Span, is_reexport: bool = false, from_glob: bool = false) -> bool:

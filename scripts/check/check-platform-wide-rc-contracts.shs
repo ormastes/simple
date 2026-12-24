@@ -102,6 +102,15 @@ check_repo_contracts() {
     }
   fi
 
+  # The host-compiler artifact holds one binary, named host-compiler. Phase 3 must
+  # look for that name, or it silently falls back to an old RC producer.
+  if printf '%s\n' "$_p3_block" | grep -Fq 'name: platform-rc-host-compiler'; then
+    printf '%s\n' "$_p3_block" | grep -Fq '[ -s build/platform-rc/host/host-compiler ]' || {
+      echo "FAIL — $_rc_yml linux-phase3-build downloads platform-rc-host-compiler but does not test build/platform-rc/host/host-compiler" >&2
+      return 1
+    }
+  fi
+
   if [ "$RUN_SELFTESTS" -eq 1 ]; then
     sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
     sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
@@ -110,6 +119,9 @@ check_repo_contracts() {
     sh "$_cr_root/scripts/release/platform-wide-tools-manifest.shs" --selftest
     if [ -f "$_cr_root/scripts/release/package-libs-rc.shs" ]; then
       sh "$_cr_root/scripts/release/package-libs-rc.shs" --selftest
+    fi
+    if [ -f "$_cr_root/scripts/release/select-highest-phase-rc.shs" ]; then
+      sh "$_cr_root/scripts/release/select-highest-phase-rc.shs" --selftest
     fi
   fi
 
@@ -147,7 +159,8 @@ run_self_tests() {
     "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release" \
     "$_st_tmp/badcdev/.github/workflows" "$_st_tmp/badcdev/scripts/release" \
     "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release" \
-    "$_st_tmp/badp3backfill/.github/workflows" "$_st_tmp/badp3backfill/scripts/release"
+    "$_st_tmp/badp3backfill/.github/workflows" "$_st_tmp/badp3backfill/scripts/release" \
+    "$_st_tmp/badp3host/.github/workflows" "$_st_tmp/badp3host/scripts/release"
 
   cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
 on:
@@ -168,6 +181,11 @@ jobs:
           gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
   linux-phase3-build:
     steps:
+      - with:
+          name: platform-rc-host-compiler
+          path: build/platform-rc/host
+      - run: |
+          if [ -s build/platform-rc/host/host-compiler ]; then echo host; fi
       - env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -202,6 +220,7 @@ EOF
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev_shs/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badp3backfill/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badp3host/scripts/release/$_sf"
   done
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
@@ -220,6 +239,9 @@ EOF
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3backfill/.github/workflows/platform-wide-tools-rc.yml"
   grep -v -- '-p simple-compiler-backfill' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3backfill/.github/workflows/platform-wide-rc.yml"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3host/.github/workflows/platform-wide-tools-rc.yml"
+  sed 's#host/host-compiler#host/simple#' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3host/.github/workflows/platform-wide-rc.yml"
 
   RUN_SELFTESTS=0
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
@@ -243,7 +265,11 @@ EOF
     echo "SELFTEST FAIL: badp3backfill fixture missing simple-compiler-backfill build passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (6 fixtures)"
+  if check_repo_contracts "$_st_tmp/badp3host" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badp3host fixture testing host/simple passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (7 fixtures)"
 }
 
 case "${1:-}" in

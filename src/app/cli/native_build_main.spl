@@ -51,7 +51,8 @@ use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
     compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
-    compiler_source_authority_selected_scope_v1}
+    compiler_source_authority_selected_scope_v1, compiler_source_authority_reuse_digest_v1}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_start_refusal_v1}
 use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
 use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
     native_build_capsule_hir_warmup_selected_v1, native_build_shard_admission_v1,
@@ -108,7 +109,8 @@ use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
     shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_bounded_rss_v1,
-    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1}
+    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1,
+    shard_cgroup_used_kib_v1, shard_pool_breach_confirmed_v1, shard_worker_kill_tree_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
 use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1, native_build_file_worker_pool_fail_reason_v1, native_build_spawn_starvation_reason_v1}
@@ -133,7 +135,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
     shard_worker_subtree_peak_kib_v1, shard_worker_exported_cap_kib_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
-    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
+    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1, shard_pool_joining_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
     shard_worker_peak_source_v1, shard_worker_live_peak_source_v1, shard_worker_override_warning_v1,
     shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
@@ -177,14 +179,15 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_outcome_v1,
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch, disk_bound_keyed_hex_name_v1}
 use std.nogc_sync_mut.path.{basename}
 use compiler.driver.driver_build.incremental.{native_build_compiler_identity, native_build_cache_lane}
-use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
+use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1,
+    native_build_unlisted_environment_v1}
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1, cfg_detect_os, cfg_detect_arch}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_V1, NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, native_file_worker_pool_request_v1,
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
     native_file_worker_spec_from_args_v1,
     native_file_worker_spec_valid_v1, native_file_worker_final_role_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
-    NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
+    NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_live_count_v1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_effective_tree_cap_kib_v1, native_file_worker_plan_batch_for_host_and_tree_cap_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1, native_file_worker_inventory_rows_v1,
@@ -232,8 +235,10 @@ use compiler.driver.driver_build.unit_resume_record_v1.{UNIT_RESUME_ENV_V1, UNIT
     unit_resume_status_line_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{
     FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1,
+    FILE_WORKER_INC_RECORD_ENV_V1,
     file_worker_inc_receipt_line_v1, file_worker_inc_unit_receipt_line_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_dir_v1, file_worker_inc_producer_v1,
+    file_worker_inc_reuse_digest_v1,
     file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1, file_worker_inc_commit_v1,
     FileWorkerIncSnapshotV1, FileWorkerIncUnifiedPrepareV1,
     file_worker_inc_prepare_unified_v1, file_worker_inc_fast_restore_output_v1,
@@ -256,7 +261,7 @@ use app.cli.native_build_warm_receipt.{
     NATIVE_BUILD_WARM_CANDIDATE_ENV, NativeBuildWarmReceiptState, NativeBuildWarmEarlyReturnV1,
     native_build_warm_receipt_prepare, native_build_warm_receipt_prepare_selected_v1,
     native_build_warm_artifact_restore, native_build_warm_receipt_finish,
-    native_build_warm_try_early_restore_v1
+    native_build_warm_try_early_restore_v1, native_build_link_identity_v1
 }
 use compiler.driver.driver_build.direct_fast_path_v1.{
     DirectFastPathRequestV1, DirectFastPathPolicyV1,
@@ -1857,6 +1862,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
     # Same, once per pool, for the HIR steady-tick check's scope.
+    # Says once per pool that an over-cap sum was not confirmed by the cgroup.
+    var overcount_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1889,10 +1896,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var rss_breach_pid: i64 = -1
         var rss_breach_slot_kib: i64 = 0
         var rss_breach_total_kib: i64 = 0
+        var rss_breach_cgroup_kib: i64 = 0
         # Inputs and value of the last exported MIR peer count (-1 = none yet).
         var peers_window: i64 = -1
         var peers_headroom: i64 = -1
         var peers_est: i64 = -1
+        var peers_live: i64 = -1
         var peers_exported: i64 = -1
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
@@ -1922,6 +1931,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var breach_pid: i64 = -1
                 var breach_slot_kib: i64 = 0
                 var breach_total_kib: i64 = 0
+                var breach_cgroup_kib: i64 = 0
                 if on_linux and label == "hir-shard":
                     children_peak_kib = native_build_live_children_peak_kib_v1(native_build_proc_children_v1(getpid()))
                 elif on_linux:
@@ -1951,9 +1961,15 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         val coord_rss_kib = proc_status_kib(self_status, "VmRSS:")
                         val total_tree_rss_kib = workers_rss_kib + (if coord_rss_kib > 0: coord_rss_kib else: 0)
                         if shard_pool_subtree_rss_breach_kib_v1(enforced_tree_cap_kib, total_tree_rss_kib):
-                            breach_pid = heaviest_slot_pid
-                            breach_slot_kib = heaviest_slot_kib
-                            breach_total_kib = total_tree_rss_kib
+                            # Fork races inflate the sum; the cgroup decides.
+                            breach_cgroup_kib = shard_cgroup_used_kib_v1(pids)
+                            if shard_pool_breach_confirmed_v1(enforced_tree_cap_kib, total_tree_rss_kib, breach_cgroup_kib):
+                                breach_pid = heaviest_slot_pid
+                                breach_slot_kib = heaviest_slot_kib
+                                breach_total_kib = total_tree_rss_kib
+                            elif not overcount_noted:
+                                overcount_noted = true
+                                eprint("[{label}] tree_rss_kib={total_tree_rss_kib} is over the kill threshold of cap_kib={enforced_tree_cap_kib} but cgroup_used_kib={breach_cgroup_kib} is not; no worker killed")
                 val live_parent_peak = process_peak_rss_kb()
                 tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
                     if live_parent_peak > 0: live_parent_peak else: -1)
@@ -1961,6 +1977,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 rss_breach_pid = breach_pid
                 rss_breach_slot_kib = breach_slot_kib
                 rss_breach_total_kib = breach_total_kib
+                rss_breach_cgroup_kib = breach_cgroup_kib
                 if (not probe_scope or not probe_scope_closed) and not probe_scope_noted:
                     probe_scope_noted = true
                     eprint("[{label}] live host probe ran without a transient scope (begin={probe_scope} end={probe_scope_closed}); its garbage is not reclaimed")
@@ -2025,13 +2042,18 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             # Recount and re-export only when an input moved (a probe, spawn or
             # reap): every ~10 ms round left ~170 B of count array and
             # formatted text behind in the native coordinator.
-            if label == "mir-shard" and (peers_exported < 0 or dynamic_window != peers_window or
-                    admit_headroom != peers_headroom or est_kib != peers_est):
+            if (label == "mir-shard" or label == "file-worker") and (peers_exported < 0 or dynamic_window != peers_window or
+                    admit_headroom != peers_headroom or est_kib != peers_est or pids.len() != peers_live):
                 peers_window = dynamic_window
                 peers_headroom = admit_headroom
                 peers_est = est_kib
-                val actual_peers = shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
-                    admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib)
+                peers_live = pids.len()
+                val actual_peers = if label == "file-worker":
+                    shard_pool_joining_peer_count_v1(dynamic_window, admit_headroom, commit_reserve_kib,
+                        tree_worker_budget_kib, est_kib, live_private, pids.len(), live_grants)
+                else:
+                    shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
+                        admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib)
                 if actual_peers != peers_exported:
                     env_set("SIMPLE_NATIVE_FILE_WORKERS", "{actual_peers}")
                     peers_exported = actual_peers
@@ -2276,7 +2298,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             var b: i64 = 0
             while b < batch_pids.len():
                 if label != "hir-shard" and batch_pids[b] > 0 and batch_codes[b] == -2:
-                    batch_kills = batch_kills.push(process_kill(batch_pids[b]))
+                    batch_kills = batch_kills.push(shard_worker_kill_tree_v1(batch_pids[b]))
                 else:
                     batch_kills = batch_kills.push(false)
                 b = b + 1
@@ -2337,7 +2359,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if first_error_line == "":
                         first_error_line = native_file_worker_first_error_line_v1(label, owner, native_file_worker_error_reason_read_v1(queue_dir, owner))
                     val exit_cause = native_build_exit_cause_field_v1(code)
-                    val rss_fields = if rss_breach_hit: " subtree_rss_kib={rss_breach_slot_kib} tree_rss_kib={rss_breach_total_kib} cap_kib={enforced_tree_cap_kib}" else: ""
+                    val rss_fields = if rss_breach_hit: " subtree_rss_kib={rss_breach_slot_kib} tree_rss_kib={rss_breach_total_kib} cap_kib={enforced_tree_cap_kib} cgroup_used_kib={rss_breach_cgroup_kib}" else: ""
                     if worker_termination == "" and (deadline_hit or rss_breach_hit or exit_cause != ""):
                         worker_termination = "owner={owner} status={state_label} exit={code}{rss_fields}{exit_cause}"
                     failed_workers = failed_workers + 1
@@ -3077,6 +3099,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
             (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != "":
         return ""      # a shard child (or an externally driven link); never recurse
+    val snapshot_refusal = mem_snapshot_start_refusal_v1()
+    if snapshot_refusal != "":
+        _shard_aggregate_fail_reason_v1 = snapshot_refusal
+        return "fail"
     val clean_requested = (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or args.contains("--clean")
     val unified_file_worker_route = allow_mir and
         native_file_worker_unified_route_admitted_v1(
@@ -3937,14 +3963,30 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
+    # The record is of these source rows (not the inventory digest itself: that
+    # covers a counter which every start raises), this object producer (compiler,
+    # runtime, bundle, ABI) and this environment; "" when one is unknown: no reuse.
+    val unit_resume_scope = native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity())
+    val unit_resume_object = native_build_object_producer_identity(false)
+    val unit_resume_env = unit_resume_environment_from_env_v1()
+    # Records of another package version are not reused; its policies may differ.
+    val unit_resume_args = if package_stdlib_digest_v1() == "": args else: args + ["package-stdlib=" + package_stdlib_digest_v1()]
+    val unit_resume_producer = unit_resume_producer_v1(
+        unit_resume_scope, unit_resume_args, unit_resume_object, unit_resume_env.0)
+    val reuse_inventory_digest = if inc_dir == "": "" else: file_worker_inc_reuse_digest_v1(
+        compiler_source_authority_reuse_digest_v1(source_root, authority, selected_inventory_digest),
+        unit_resume_producer, native_build_unlisted_environment_v1())
+    val inc_link_identity = if reuse_inventory_digest == "": "" else: native_build_link_identity_v1(args)
+    val inc_record = "{reuse_inventory_digest}|{inc_link_identity}"
     val inc_snapshot = FileWorkerIncSnapshotV1(
-        generation_digest: selected_inventory_digest,
+        link_identity: inc_link_identity,
+        generation_digest: reuse_inventory_digest,
         snapshot_root: snapshot_root,
         source_digests: selected_source_digests,
         source_texts: {})
     val unified_prep = file_worker_inc_prepare_unified_v1(inc_dir, inc_producer,
         selected_scope_paths, selected_source_digests,
-        selected_scope_digest, selected_inventory_digest, frontend_tldr_root,
+        selected_scope_digest, reuse_inventory_digest, frontend_tldr_root,
         inc_output, inc_snapshot)
     val reuse_path = unified_prep.prepare.reuse_path
     val reused = unified_prep.reused_paths.len()
@@ -3994,6 +4036,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                     print file_worker_inc_unit_receipt_line_v1(unit_receipt)
                 env_set(FILE_WORKER_INC_DIR_ENV_V1, inc_dir)
                 env_set(FILE_WORKER_INC_PRODUCER_ENV_V1, inc_producer)
+                env_set(FILE_WORKER_INC_RECORD_ENV_V1, inc_record)
                 env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
                 native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
                 if reuse_path != "":
@@ -4063,14 +4106,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     # Cross-job unit resume: completion records live beside the per-pid ledger
     # directories, so the CI cache step that deletes `queue-*` keeps them.
     val old_unit_resume = native_build_env_saved_v1(UNIT_RESUME_DIR_ENV_V1)
-    val unit_resume_scope = native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity())
-    val unit_resume_object = native_build_object_producer_identity(false)
-    val unit_resume_env = unit_resume_environment_from_env_v1()
-    # Records of another package version are not reused; its policies may differ.
-    val unit_resume_args = if package_stdlib_digest_v1() == "": args else: args + ["package-stdlib=" + package_stdlib_digest_v1()]
     val unit_resume_dir = unit_resume_dir_v1(env_get(UNIT_RESUME_ENV_V1) ?? "",
-        native_build_path_parent_v1(hir_queue), unit_resume_producer_v1(
-            unit_resume_scope, unit_resume_args, unit_resume_object, unit_resume_env.0))
+        native_build_path_parent_v1(hir_queue), unit_resume_producer)
     print unit_resume_status_line_v1(unit_resume_dir, unit_resume_scope, unit_resume_object,
         unit_resume_env.0, unit_resume_env.1)
     env_set(UNIT_RESUME_DIR_ENV_V1, unit_resume_dir)
@@ -4082,6 +4119,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         selected_inventory_digest, selected_scope_paths)
     val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
     val inline_pool_env = env_get(ONE_WORKER_INLINE_POOL_ENV) ?? ""
+    # The pool exports its admitted worker count under this name.
+    val old_live_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
     val run = if one_worker_inline_pool_selected(parallel, inline_pool_env):
         run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)
     else:
@@ -4091,6 +4130,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     if trace_receipts:
         file_pool_trace_v1("pool.returned")
     native_file_worker_shm_env_end_v1(shm_guard)
+    native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_live_workers)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1, old_dirty_units)
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(UNIT_RESUME_DIR_ENV_V1, old_unit_resume)
@@ -4115,7 +4155,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 file_pool_trace_v1("inc_finish.begin")
             val fin = file_worker_inc_finish_with_snapshot_v1(inc_dir, inc_producer, mir_queue, hir_queue,
                 inc_output, reused, frontend_tldr_root, selected_source_digests,
-                selected_scope_digest, selected_inventory_digest, inc_snapshot).finish
+                selected_scope_digest, reuse_inventory_digest, inc_snapshot).finish
             print file_worker_inc_receipt_line_v1(fin.reused, fin.rebuilt, fin.relink)
             for unit_receipt in fin.unit_receipts:
                 print file_worker_inc_unit_receipt_line_v1(unit_receipt)
@@ -4124,6 +4164,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 file_pool_trace_v1("inc_finish.end")
             env_set(FILE_WORKER_INC_DIR_ENV_V1, inc_dir)
             env_set(FILE_WORKER_INC_PRODUCER_ENV_V1, inc_producer)
+            env_set(FILE_WORKER_INC_RECORD_ENV_V1, inc_record)
             if not fin.relink:
                 env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
         if not keep_ledgers:
@@ -4250,8 +4291,10 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
         val unit_effective_units = native_file_unit_direct_effective_units_v1(
             env_get_nullable(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1) ?? "",
             native_build_closure_selected_count_v1())
+        val unit_live_workers = native_file_worker_live_count_v1(
+            spec, env_get_nullable("SIMPLE_NATIVE_FILE_WORKERS") ?? "")
         val unit_plan = native_file_worker_plan_batch_for_host_and_tree_cap_v1(
-            unit_explicit_raw, spec, [unit_effective_units], unit_host_kib, unit_tree_cap_kib)
+            unit_explicit_raw, "0/{unit_live_workers}", [unit_effective_units], unit_host_kib, unit_tree_cap_kib)
         val unit_batch = unit_plan.batch_size
         val unit_single_round = native_file_unit_direct_single_round_closure_v1(
             unit_effective_units, unit_plan.worker_count, unit_batch)
@@ -5174,6 +5217,8 @@ fn _run_native_build_worker_request_v1(
     val old_inc_dir = native_build_env_saved_v1(FILE_WORKER_INC_DIR_ENV_V1)
     val old_inc_producer = native_build_env_saved_v1(FILE_WORKER_INC_PRODUCER_ENV_V1)
     val old_link_placed = native_build_env_saved_v1(FILE_WORKER_LINK_PLACED_ENV_V1)
+    val inc_record: [text] = if shard_child_run: [] else: (env_get(FILE_WORKER_INC_RECORD_ENV_V1) ?? "").split("|")
+    val file_worker_inc_digest = if inc_record.len() == 2: inc_record[0] else: ""
     val file_worker_inc_dir = if not shard_child_run: old_inc_dir ?? "" else: ""
     val file_worker_inc_producer = if not shard_child_run: old_inc_producer ?? "" else: ""
     val file_worker_link_placed = if not shard_child_run: (old_link_placed ?? "") == "1" else: false
@@ -5181,6 +5226,7 @@ fn _run_native_build_worker_request_v1(
         env_unset(FILE_WORKER_INC_DIR_ENV_V1)
         env_unset(FILE_WORKER_INC_PRODUCER_ENV_V1)
         env_unset(FILE_WORKER_LINK_PLACED_ENV_V1)
+        env_unset(FILE_WORKER_INC_RECORD_ENV_V1)
     val skip_link_worker = not shard_child_run and file_worker_link_placed and
         file_worker_inc_dir != "" and file_worker_inc_producer != "" and
         native_build_output_exists(effective_output, true)
@@ -5215,7 +5261,8 @@ fn _run_native_build_worker_request_v1(
         exec_span_id = phase_tracker!.begin_span(PHASE_STAGE_CODEGEN_V1, requested_output, "worker")
     if skip_link_worker:
         val _inc_committed = file_worker_inc_commit_v1(
-            file_worker_inc_dir, file_worker_inc_producer, effective_output, false)
+            file_worker_inc_dir, file_worker_inc_producer, effective_output, false,
+            file_worker_inc_digest, "")
         code = 0
         output_ok = true
     elif inproc_eligible:
@@ -5331,8 +5378,13 @@ fn _run_native_build_worker_request_v1(
     native_build_record_postbuild_v1(code == 0 and output_ok, effective_output)
     if not skip_link_worker and code == 0 and output_ok and not shard_child_run and
             file_worker_inc_dir != "" and file_worker_inc_producer != "":
+        # A runtime or link setting that changed since the start gives another
+        # identity here than there: the output is then recorded for neither.
+        val link_identity_now = if file_worker_inc_digest == "": "" else: native_build_link_identity_v1(args)
+        val inc_link_identity = if link_identity_now == inc_record[1]: link_identity_now else: "changed-while-linking"
         val _inc_committed = file_worker_inc_commit_v1(
-            file_worker_inc_dir, file_worker_inc_producer, effective_output, true)
+            file_worker_inc_dir, file_worker_inc_producer, effective_output, true,
+            file_worker_inc_digest, inc_link_identity)
     if not shard_child_run and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _cleaned_mir_q = native_file_worker_cleanup_active_mir_queue_v1()
     if native_build_missing_output_is_failure_v1(code, effective_output, output_ok, shard_child_run):

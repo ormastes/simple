@@ -457,7 +457,8 @@ impl MirLowering:
             return Some(typed)
         # Module-static array concatenation (`val ALL = A + B`): a settled HIR
         # array type is admissible storage evidence, never a scalar guess.
-        if val settled_type = expr.type_:
+        if expr.has_type_:
+            val settled_type = expr.type_
             match settled_type.kind:
                 case HirTypeKind.Array(_, _): return Some(self.lower_type(settled_type))
                 case _: ()
@@ -909,6 +910,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         trait_impl_owner_seen: {},
         trait_impl_methods: {},
         trait_impl_closure_complete: false,
+        mark_field_access: false,
         devirtualized_calls: 0,
         trait_impl_provider_modules: [],
         enum_payload_struct_names: {},
@@ -922,6 +924,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         runtime_array_locals: {},
         runtime_dict_locals: {},
         collection_literal_operands: {},
+        fresh_tuple_keys: [],
         collection_literal_ordinals: {},
         runtime_elem_value_type: {},
         inferred_array_elem_state: {},
@@ -933,6 +936,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         erased_scalar_result_types: {},
         exists_collection_locals: {},
         exists_scalar_word_locals: {},
+        kept_exists_int_locals: {},
         presence_word_locals: {},
         option_none_locals: {},
         empty_array_lit_locals: {},
@@ -1624,11 +1628,22 @@ impl MirLowering:
                         pti = pti + 1
                 case HirVariantKind.Struct(payload_fields):
                     payload_kind = "struct"
+                    var default_flags: [bool] = []
+                    var default_exprs: [HirExpr] = []
                     var pfi = 0
                     while pfi < payload_fields.len():
                         full_types.push(payload_fields[pfi].type_)
                         full_names.push(payload_fields[pfi].name)
+                        default_flags.push(payload_fields[pfi].has_default)
+                        default_exprs.push(payload_fields[pfi].default)
                         pfi = pfi + 1
+                    val def_bare_key = "enum_payload::{enum_def_r.name}::{variant.name}"
+                    self.struct_field_has_default[def_bare_key] = default_flags
+                    self.struct_field_default_expr[def_bare_key] = default_exprs
+                    if enum_def_r.runtime_name != "":
+                        val def_qual_key = "enum_payload::{enum_def_r.runtime_name}::{variant.name}"
+                        self.struct_field_has_default[def_qual_key] = default_flags
+                        self.struct_field_default_expr[def_qual_key] = default_exprs
                 case _: ()
             if had_bare_enum and store_payload_types and not prior_bare_diverged:
                 val bare_vk = "{enum_def_r.name}::{variant.name}"
@@ -3161,9 +3176,11 @@ impl MirLowering:
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
             self.collection_literal_operands = {}
+            self.fresh_tuple_keys = []
             self.collection_literal_ordinals = {}
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
+        self.module_me_methods = {}
         if not self.ambient_bootstrap_enabled():
             self.field_map = {}
             self.bitfield_map = {}
@@ -3403,6 +3420,7 @@ impl MirLowering:
             eprint("[enum-reg] lower-module-start module={module.name} functions={module.functions.len()} enums={module.enums.len()}")
         self.external_layout_traces = []
         self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
         self.collection_literal_ordinals = {}
         # Refresh before any expression can reach lower_expr_impl. This is a
         # per-module lowering session, not a process-lifetime trace cache.
@@ -3516,6 +3534,8 @@ impl MirLowering:
             val declaration: HirFunction = raw_declaration
             self.module_fn_declared_returns[declaration.symbol.id] = declaration.return_type
             self.module_fn_params[declaration.symbol.id] = declaration.params
+            if declaration.is_mutable and not declaration.is_static:
+                self.module_me_methods[declaration.symbol.id] = true
             if declaration.type_params.len() > 0:
                 val decl_call_name = mir_provider_callable_identity(self.current_module_id, declaration.name)
                 mir_register_fn_type_param_names_v1(self.current_module_id, declaration.name, decl_call_name, declaration.type_params)
@@ -4333,7 +4353,39 @@ impl MirLowering:
             # Key by direct .id access: symbol_id_value's match-destructure
             # of SymbolId returns nil in the interpreter, silently keying
             # the whole map by nil.
-            self.bitfield_map[sym_id.id] = self.hir_bitfield_fields(bitfield_def)
+            val bf_fields = self.hir_bitfield_fields(bitfield_def)
+            self.bitfield_map[sym_id.id] = bf_fields
+            if val bf_sym_info = module.symbols.get_symbol(Some(sym_id)):
+                var bf_backing = "other"
+                match bitfield_def.backing_type.kind:
+                    case HirTypeKind.Int(bits, signed):
+                        bf_backing = if signed: "i{bits}" else: "u{bits}"
+                    case HirTypeKind.Float(fbits):
+                        bf_backing = "f{fbits}"
+                    case HirTypeKind.Bool:
+                        bf_backing = "bool"
+                    case HirTypeKind.Char:
+                        bf_backing = "char"
+                    case HirTypeKind.Str:
+                        bf_backing = "text"
+                    case HirTypeKind.Unit:
+                        bf_backing = "()"
+                    case HirTypeKind.Nil:
+                        bf_backing = "nil"
+                    case HirTypeKind.Named(nsym, _):
+                        if val ninfo = module.symbols.get_symbol(Some(nsym)):
+                            bf_backing = "named:{ninfo.name}"
+                        else:
+                            bf_backing = "named#{nsym.id}"
+                    case HirTypeKind.Infer(infer_id, infer_level):
+                        bf_backing = "infer:{infer_id}:{infer_level}"
+                    case _:
+                        bf_backing = "other"
+                var bf_rows: [text] = ["bitfield={bitfield_def.name};backing={bf_backing}"]
+                for raw_bf_f in bf_fields:
+                    val bf_f: HirBitfieldField = raw_bf_f
+                    bf_rows.push("field={bf_f.name};offset={bf_f.bit_offset};width={bf_f.bit_width};reserved={bf_f.is_reserved}")
+                self.register_composite_layout_digest_v1(bf_sym_info, sha256_text(bf_rows.join("\n")))
             bi = bi + 1
 
         # Lower type definitions so headers/export wrappers can consume real MIR types.
@@ -4797,6 +4849,13 @@ impl MirLowering:
         match const_.value.kind:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
+        # The size of the literal is only the first size of the array: any
+        # function of the module may shorten it, through a `val` name as well,
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
+        match value_type.kind:
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call
         # was just emitted above. Unit has no storage -- LLVM would emit

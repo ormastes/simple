@@ -101,9 +101,16 @@ fn interp_admits_narrow_int_slot(declared: HirType) -> bool:
         return false
     match declared.kind:
         case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
+        # Decision 13: `Value.Float` holds an f64, so a value that enters an
+        # f32 slot is rounded there like a wide integer in a narrow one.
+        case HirTypeKind.Float(bits): bits == 32
         case HirTypeKind.Optional(inner): interp_admits_narrow_int_slot(inner)
         case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): interp_admits_narrow_int_slot(inner)
         case HirTypeKind.Function(_, ret, _): interp_admits_narrow_int_slot(ret)
+        case HirTypeKind.Dict(_, dict_value):
+            match dict_value.kind:
+                case HirTypeKind.Float(bits): bits == 32
+                case _: false
         case HirTypeKind.Tuple(slots):
             for slot in slots:
                 if interp_admits_narrow_int_slot(slot):
@@ -204,6 +211,16 @@ fn interp_int_to_f64(bits: i64, is_unsigned: bool) -> f64:
     else:
         bits.to_f64()
 
+# Format an i64 bit-pattern as an UNSIGNED 64-bit decimal string.
+# Overflow-free in signed i64 for every value in [2^63, 2^64 - 1].
+fn interp_u64_to_text(bits: i64) -> text:
+    if bits >= 0:
+        return "{bits}"
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    val q = half / 5
+    val r = (half - q * 5) * 2 + (bits & 1)
+    "{q}{r}"
+
 # True when a HIR operand's static type is an unsigned integer (u8/u16/u32/u64).
 # Consulted at every mixed int/float comparison/arith-promotion site so the
 # int->float conversion carries the operand's unsigned-ness (see
@@ -219,6 +236,26 @@ fn interp_hir_expr_unsigned(e: HirExpr) -> bool:
     match t.kind:
         case HirTypeKind.Int(_bits, signed):
             not signed
+        case _:
+            false
+
+# Like interp_hir_expr_unsigned, but also consults the module symbol table for
+# plain `Var`/`NamedVar` references (such as `u64` parameters and typed locals)
+# whose HIR expression node does not carry `has_type_`.
+fn interp_hir_expr_unsigned_ctx(e: HirExpr, ctx: EvalContext) -> bool:
+    if not rt_heap_ref_wellformed(e):
+        return false
+    if e.has_type_:
+        return interp_hir_expr_unsigned(e)
+    match e.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if sym.id >= 0:
+                if val declared = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    match declared.kind:
+                        case HirTypeKind.Int(_bits, signed):
+                            return not signed
+                        case _: ()
+            false
         case _:
             false
 
@@ -475,7 +512,7 @@ impl InterpreterBackendImpl:
                             g_owner = Some(g_mod)
                         else:
                             g_owner_miss[g_dm] = true
-            if not (sym.kind == SymbolKind.Const and script_replayed.has(sym.name)):
+            if sym.kind != SymbolKind.Const and sym.kind != SymbolKind.Variable and sym.kind != SymbolKind.Parameter:
                 val g_fv: FunctionValue = FunctionValue(symbol: sym.id, name: sym.name, owner: g_owner)
                 ctx.env.define_global(sym.name, Value.Function(g_fv))
 
@@ -537,10 +574,43 @@ impl InterpreterBackendImpl:
             pending = next
             pending_left = next_left
         if pending.len() > 0:
-            # No progress: surface the first remaining failure.
-            val stuck: HirModule = pending[0]
-            val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
-            self.run_module_initializer(pending_left[0][0], sctx, ctx)?
+            # No progress: report the first remaining failure that is not a
+            # missing binding (a waiting `val` whose dependency never bound),
+            # falling back to the first remaining failure. Prefix with module
+            # and initializer name so the root failure is visible.
+            var first_err: BackendError? = None
+            var root_err: BackendError? = None
+            var ei = 0
+            while ei < pending.len() and root_err.is_none():
+                val stuck: HirModule = pending[ei]
+                val sleft: [HirConst] = pending_left[ei]
+                val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
+                var ci = 0
+                while ci < sleft.len() and root_err.is_none():
+                    val sc: HirConst = sleft[ci]
+                    if initializer_is_statement(sc.name):
+                        break
+                    match self.run_module_initializer(sc, sctx, ctx):
+                        case Ok(_): ()
+                        case Err(e):
+                            val labelled = BackendError(
+                                message: "{stuck.name}.{sc.name}: {e.message}",
+                                span: e.span,
+                                kind: e.kind,
+                                ctl_value: e.ctl_value,
+                                panic_message: e.panic_message
+                            )
+                            if first_err.is_none():
+                                first_err = Some(labelled)
+                            if e.message != "undefined variable" and not e.message.starts_with("undefined variable"):
+                                root_err = Some(labelled)
+                    ci = ci + 1
+                ei = ei + 1
+            if root_err.is_some():
+                return Err(root_err.unwrap())
+            if first_err.is_some():
+                return Err(first_err.unwrap())
+            return Err(BackendError.runtime_error("{pending[0].name}: module initializer did not complete", None))
         Ok(ctx)
 
     fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool) -> Result<[HirConst], BackendError>:
@@ -653,7 +723,10 @@ impl InterpreterBackendImpl:
                 val narrow_slot = has_declared_slot and self.check_narrow_slot(init, let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
-                var value = self.eval_let_init(let_type, init, ctx)?
+                var value = self.eval_let_init(let_type, init, has_declared_slot, ctx)?
+                val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(let_type)
+                if has_slot_type:
+                    value = interp_open_into(value, let_type, ctx, init.span)?
                 if narrow_slot:
                     value = interp_narrow_init(init, value, let_type)
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
@@ -676,7 +749,7 @@ impl InterpreterBackendImpl:
                         ctx.env.reown_pushed_array(let_lent)
                     else:
                         ctx.env.forget_owned_array(let_lent)
-                val tracked_type: HirType? = if has_declared_slot and rt_heap_ref_wellformed(let_type): Some(let_type) else: None
+                val tracked_type: HirType? = if has_slot_type: Some(let_type) else: None
                 # A script main's replay of a top-level binding writes the module
                 # global (env.spl script_main_base). One int compare otherwise.
                 # The replay sits directly in main's body scope (frame_base + 1

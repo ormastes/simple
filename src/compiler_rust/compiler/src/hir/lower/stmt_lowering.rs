@@ -50,399 +50,9 @@ fn place_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn is_nullary_pop_call(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::MethodCall { method, args, .. } if method == "pop" && args.is_empty()
-    )
-}
-
-fn is_optional_pop_method(method: &str) -> bool {
-    matches!(
-        method,
-        "is_some"
-            | "is_none"
-            | "unwrap"
-            | "unwrap_or"
-            | "unwrap_or_else"
-            | "unwrap_or_default"
-            | "expect"
-            | "map"
-            | "and_then"
-            | "or_else"
-    )
-}
-
-fn pattern_tests_optional(pattern: &Pattern, binding_is_payload: bool) -> bool {
-    match pattern {
-        Pattern::Identifier(name) => binding_is_payload || name == "None",
-        Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_) => binding_is_payload,
-        Pattern::Enum { variant, .. } => matches!(variant.as_str(), "Some" | "None"),
-        Pattern::Literal(expr) => matches!(expr.as_ref(), Expr::Nil),
-        Pattern::Or(pats) => pats.iter().any(|p| pattern_tests_optional(p, binding_is_payload)),
-        Pattern::Typed { pattern, .. } => pattern_tests_optional(pattern, binding_is_payload),
-        _ => false,
-    }
-}
-
-fn expr_is_name_or_exists_name(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Identifier(n) => n == name,
-        Expr::ExistsCheck(inner) => matches!(inner.as_ref(), Expr::Identifier(n) if n == name),
-        _ => false,
-    }
-}
-
-fn pattern_binds_name(pattern: &Pattern, name: &str) -> bool {
-    match pattern {
-        Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => n == name,
-        Pattern::Tuple(pats) | Pattern::Array(pats) | Pattern::Or(pats) => {
-            pats.iter().any(|p| pattern_binds_name(p, name))
-        }
-        Pattern::Struct { fields, .. } => fields.iter().any(|(_, p)| pattern_binds_name(p, name)),
-        Pattern::Enum { payload: Some(pats), .. } => pats.iter().any(|p| pattern_binds_name(p, name)),
-        Pattern::Typed { pattern, .. } => pattern_binds_name(pattern, name),
-        _ => false,
-    }
-}
-
-fn is_nil_or_none_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::Nil) || matches!(expr, Expr::Identifier(n) if n == "None")
-}
-
-#[derive(Default)]
-struct OptionalPopUseScan {
-    seen_optional: bool,
-    seen_bare: bool,
-}
-
-fn scan_expr_for_optional_pop(expr: &Expr, name: &str, state: &mut OptionalPopUseScan) {
-    if state.seen_bare {
-        return;
-    }
-    match expr {
-        Expr::Identifier(n) if n == name => {
-            state.seen_bare = true;
-        }
-        Expr::Coalesce { expr: lhs, default } => {
-            if matches!(lhs.as_ref(), Expr::Identifier(n) if n == name) {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(lhs, name, state);
-            }
-            scan_expr_for_optional_pop(default, name, state);
-        }
-        Expr::ExistsCheck(inner) => {
-            if matches!(inner.as_ref(), Expr::Identifier(n) if n == name) {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(inner, name, state);
-            }
-        }
-        Expr::MethodCall { receiver, method, args, .. } => {
-            if matches!(receiver.as_ref(), Expr::Identifier(n) if n == name) && is_optional_pop_method(method) {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(receiver, name, state);
-            }
-            for arg in args {
-                scan_expr_for_optional_pop(&arg.value, name, state);
-            }
-        }
-        Expr::Binary { op, left, right } if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) => {
-            let left_is_name = matches!(left.as_ref(), Expr::Identifier(n) if n == name);
-            let right_is_name = matches!(right.as_ref(), Expr::Identifier(n) if n == name);
-            if left_is_name && is_nil_or_none_expr(right) {
-                state.seen_optional = true;
-            } else if right_is_name && is_nil_or_none_expr(left) {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(left, name, state);
-                scan_expr_for_optional_pop(right, name, state);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            scan_expr_for_optional_pop(left, name, state);
-            scan_expr_for_optional_pop(right, name, state);
-        }
-        Expr::Unary { operand, .. } => scan_expr_for_optional_pop(operand, name, state),
-        Expr::Call { callee, args, .. } => {
-            scan_expr_for_optional_pop(callee, name, state);
-            for arg in args {
-                scan_expr_for_optional_pop(&arg.value, name, state);
-            }
-        }
-        Expr::FString { parts, .. } => {
-            for part in parts {
-                if let ast::FStringPart::Expr(e) = part {
-                    scan_expr_for_optional_pop(e, name, state);
-                }
-            }
-        }
-        Expr::If { let_pattern, condition, then_branch, else_branch, .. } => {
-            let is_opt_if_let = expr_is_name_or_exists_name(condition, name)
-                && let_pattern.as_ref().is_some_and(|p| pattern_tests_optional(p, true));
-            if is_opt_if_let {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(condition, name, state);
-            }
-            if !let_pattern.as_ref().is_some_and(|p| pattern_binds_name(p, name)) {
-                scan_expr_for_optional_pop(then_branch, name, state);
-            }
-            if let Some(eb) = else_branch {
-                scan_expr_for_optional_pop(eb, name, state);
-            }
-        }
-        Expr::Match { subject, arms } => {
-            let is_opt_match = matches!(subject.as_ref(), Expr::Identifier(n) if n == name)
-                && arms.iter().any(|a| pattern_tests_optional(&a.pattern, false));
-            if is_opt_match {
-                state.seen_optional = true;
-            } else {
-                scan_expr_for_optional_pop(subject, name, state);
-            }
-            for arm in arms {
-                if !pattern_binds_name(&arm.pattern, name) {
-                    if let Some(g) = &arm.guard {
-                        scan_expr_for_optional_pop(g, name, state);
-                    }
-                    scan_nodes_for_optional_pop(&arm.body.statements, name, state);
-                }
-            }
-        }
-        Expr::FieldAccess { receiver, .. } | Expr::TupleIndex { receiver, .. } | Expr::OptionalChain { expr: receiver, .. } => {
-            scan_expr_for_optional_pop(receiver, name, state);
-        }
-        Expr::Index { receiver, index } => {
-            scan_expr_for_optional_pop(receiver, name, state);
-            scan_expr_for_optional_pop(index, name, state);
-        }
-        Expr::Cast { expr: inner, .. } => scan_expr_for_optional_pop(inner, name, state),
-        Expr::Array(items) | Expr::Tuple(items) => {
-            for item in items {
-                scan_expr_for_optional_pop(item, name, state);
-            }
-        }
-        Expr::Dict(entries) => {
-            for (k, v) in entries {
-                scan_expr_for_optional_pop(k, name, state);
-                scan_expr_for_optional_pop(v, name, state);
-            }
-        }
-        Expr::ArrayRepeat { value, count } => {
-            scan_expr_for_optional_pop(value, name, state);
-            scan_expr_for_optional_pop(count, name, state);
-        }
-        Expr::Range { start, end, .. } => {
-            if let Some(s) = start {
-                scan_expr_for_optional_pop(s, name, state);
-            }
-            if let Some(e) = end {
-                scan_expr_for_optional_pop(e, name, state);
-            }
-        }
-        Expr::Slice { receiver, start, end, step } => {
-            scan_expr_for_optional_pop(receiver, name, state);
-            if let Some(s) = start {
-                scan_expr_for_optional_pop(s, name, state);
-            }
-            if let Some(e) = end {
-                scan_expr_for_optional_pop(e, name, state);
-            }
-            if let Some(st) = step {
-                scan_expr_for_optional_pop(st, name, state);
-            }
-        }
-        Expr::StructInit { fields, spread, .. } => {
-            for (_, v) in fields {
-                scan_expr_for_optional_pop(v, name, state);
-            }
-            if let Some(sp) = spread {
-                scan_expr_for_optional_pop(sp, name, state);
-            }
-        }
-        Expr::Lambda { params, body, .. } => {
-            if !params.iter().any(|p| p.name == name) {
-                scan_expr_for_optional_pop(body, name, state);
-            }
-        }
-        Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
-            scan_nodes_for_optional_pop(nodes, name, state);
-        }
-        Expr::Try(inner)
-        | Expr::ForceUnwrap(inner)
-        | Expr::Await(inner)
-        | Expr::Spread(inner)
-        | Expr::DictSpread(inner)
-        | Expr::StructSpread(inner)
-        | Expr::Spawn(inner)
-        | Expr::New { expr: inner, .. } => {
-            scan_expr_for_optional_pop(inner, name, state);
-        }
-        Expr::Yield(opt) => {
-            if let Some(inner) = opt {
-                scan_expr_for_optional_pop(inner, name, state);
-            }
-        }
-        Expr::FunctionalUpdate { target, args, .. } => {
-            scan_expr_for_optional_pop(target, name, state);
-            for arg in args {
-                scan_expr_for_optional_pop(&arg.value, name, state);
-            }
-        }
-        Expr::Integer(_)
-        | Expr::Float(_)
-        | Expr::TypedInteger(_, _)
-        | Expr::TypedFloat(_, _)
-        | Expr::String(_)
-        | Expr::TypedString(_, _)
-        | Expr::Bool(_)
-        | Expr::Nil
-        | Expr::Symbol(_)
-        | Expr::Atom(_)
-        | Expr::I18nString { .. }
-        | Expr::I18nRef(_)
-        | Expr::Path(_)
-        | Expr::Identifier(_) => {}
-        // Fail-closed: any unhandled expression form (StructInit, Lambda,
-        // Range, DoBlock, etc.) conservatively marks the binding as bare so
-        // it is never silently retyped to T?.
-        _ => {
-            state.seen_bare = true;
-        }
-    }
-}
-
-fn scan_nodes_for_optional_pop(nodes: &[Node], name: &str, state: &mut OptionalPopUseScan) {
-    for node in nodes {
-        if state.seen_bare {
-            return;
-        }
-        match node {
-            Node::Let(stmt) => {
-                if let Some(v) = &stmt.value {
-                    scan_expr_for_optional_pop(v, name, state);
-                }
-                if pattern_binds_name(&stmt.pattern, name) {
-                    return;
-                }
-            }
-            Node::Assignment(assign) => {
-                if matches!(&assign.target, Expr::Identifier(n) if n == name) {
-                    state.seen_bare = true;
-                    return;
-                }
-                scan_expr_for_optional_pop(&assign.target, name, state);
-                scan_expr_for_optional_pop(&assign.value, name, state);
-            }
-            Node::Return(ret) => {
-                if let Some(v) = &ret.value {
-                    scan_expr_for_optional_pop(v, name, state);
-                }
-            }
-            Node::Expression(expr) => scan_expr_for_optional_pop(expr, name, state),
-            Node::If(if_stmt) => {
-                let is_opt_if_let = expr_is_name_or_exists_name(&if_stmt.condition, name)
-                    && if_stmt.let_pattern.as_ref().is_some_and(|p| pattern_tests_optional(p, true));
-                if is_opt_if_let {
-                    state.seen_optional = true;
-                } else {
-                    scan_expr_for_optional_pop(&if_stmt.condition, name, state);
-                }
-                if !if_stmt.let_pattern.as_ref().is_some_and(|p| pattern_binds_name(p, name)) {
-                    scan_nodes_for_optional_pop(&if_stmt.then_block.statements, name, state);
-                }
-                for (elif_pat, elif_cond, elif_block) in &if_stmt.elif_branches {
-                    let is_opt_elif = expr_is_name_or_exists_name(elif_cond, name)
-                        && elif_pat.as_ref().is_some_and(|p| pattern_tests_optional(p, true));
-                    if is_opt_elif {
-                        state.seen_optional = true;
-                    } else {
-                        scan_expr_for_optional_pop(elif_cond, name, state);
-                    }
-                    if !elif_pat.as_ref().is_some_and(|p| pattern_binds_name(p, name)) {
-                        scan_nodes_for_optional_pop(&elif_block.statements, name, state);
-                    }
-                }
-                if let Some(else_block) = &if_stmt.else_block {
-                    scan_nodes_for_optional_pop(&else_block.statements, name, state);
-                }
-            }
-            Node::Match(m) => {
-                let is_opt_match = matches!(&m.subject, Expr::Identifier(n) if n == name)
-                    && m.arms.iter().any(|a| pattern_tests_optional(&a.pattern, false));
-                if is_opt_match {
-                    state.seen_optional = true;
-                } else {
-                    scan_expr_for_optional_pop(&m.subject, name, state);
-                }
-                for arm in &m.arms {
-                    if !pattern_binds_name(&arm.pattern, name) {
-                        if let Some(g) = &arm.guard {
-                            scan_expr_for_optional_pop(g, name, state);
-                        }
-                        scan_nodes_for_optional_pop(&arm.body.statements, name, state);
-                    }
-                }
-            }
-            Node::While(w) => {
-                let is_opt_while_let = expr_is_name_or_exists_name(&w.condition, name)
-                    && w.let_pattern.as_ref().is_some_and(|p| pattern_tests_optional(p, true));
-                if is_opt_while_let {
-                    state.seen_optional = true;
-                } else {
-                    scan_expr_for_optional_pop(&w.condition, name, state);
-                }
-                if !w.let_pattern.as_ref().is_some_and(|p| pattern_binds_name(p, name)) {
-                    scan_nodes_for_optional_pop(&w.body.statements, name, state);
-                }
-            }
-            Node::For(f) => {
-                scan_expr_for_optional_pop(&f.iterable, name, state);
-                if !pattern_binds_name(&f.pattern, name) {
-                    scan_nodes_for_optional_pop(&f.body.statements, name, state);
-                }
-            }
-            Node::Loop(l) => scan_nodes_for_optional_pop(&l.body.statements, name, state),
-            Node::Assert(a) => {
-                scan_expr_for_optional_pop(&a.condition, name, state);
-            }
-            Node::Break(b) => {
-                if let Some(v) = &b.value {
-                    scan_expr_for_optional_pop(v, name, state);
-                }
-            }
-            Node::Guard(g) => {
-                if let Some(cond) = &g.condition {
-                    scan_expr_for_optional_pop(cond, name, state);
-                }
-                scan_expr_for_optional_pop(&g.result, name, state);
-            }
-            Node::Defer(d) => match &d.body {
-                ast::DeferBody::Expr(e) => scan_expr_for_optional_pop(e, name, state),
-                ast::DeferBody::Block(block) => scan_nodes_for_optional_pop(&block.statements, name, state),
-            },
-            Node::With(w) => {
-                scan_expr_for_optional_pop(&w.resource, name, state);
-                if w.name.as_deref() != Some(name) {
-                    scan_nodes_for_optional_pop(&w.body.statements, name, state);
-                }
-            }
-            Node::Pass(_) | Node::Continue(_) | Node::Skip(_) | Node::ProofHint(_) => {}
-            // Fail-closed: any unhandled statement form (Break with value,
-            // Guard, Defer, With, etc.) conservatively marks the binding bare.
-            _ => {
-                state.seen_bare = true;
-            }
-        }
-    }
-}
-
-fn pop_binding_used_as_optional(name: &str, remaining: &[Node]) -> bool {
-    let mut state = OptionalPopUseScan::default();
-    scan_nodes_for_optional_pop(remaining, name, &mut state);
-    state.seen_optional && !state.seen_bare
+/// `nil`, or its spelling `None`: `x != None` proves what `x != nil` does.
+fn is_nil_or_none(expr: &Expr) -> bool {
+    matches!(expr, Expr::Nil) || matches!(expr, Expr::Identifier(name) if name == "None")
 }
 
 /// Subject name of an absence test (`x.is_none()`, `not x.?`, `x == nil`,
@@ -455,8 +65,8 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
             _ => return None,
         },
         Expr::Binary { op: ast::BinOp::Eq, left, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Identifier(_), Expr::Nil) => left.as_ref(),
-            (Expr::Nil, Expr::Identifier(_)) => right.as_ref(),
+            (Expr::Identifier(_), nil) if is_nil_or_none(nil) => left.as_ref(),
+            (nil, Expr::Identifier(_)) if is_nil_or_none(nil) => right.as_ref(),
             _ => return None,
         },
         _ => return None,
@@ -472,10 +82,10 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
 fn presence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
     let subject = match expr {
         Expr::Binary { op: ast::BinOp::NotEq, left, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => {
+            (Expr::Identifier(name), nil) | (nil, Expr::Identifier(name)) if is_nil_or_none(nil) => {
                 return Some(PlaceSubject::Name(name.as_str()));
             }
-            (place @ Expr::FieldAccess { .. }, Expr::Nil) | (Expr::Nil, place @ Expr::FieldAccess { .. }) => {
+            (place @ Expr::FieldAccess { .. }, nil) | (nil, place @ Expr::FieldAccess { .. }) if is_nil_or_none(nil) => {
                 return field_place_key(place).map(PlaceSubject::Place);
             }
             _ => return None,
@@ -1267,48 +877,40 @@ fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool, slotted: 
 /// value of `stmts` -- its last statement, through a tail `if`/`elif`/`else`
 /// or `match`. See `Lowerer::fn_tail_value_names`.
 pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
-    match stmts.last() {
-        Some(node @ Node::Expression(Expr::Identifier(_))) => {
-            out.insert(node as *const Node as usize);
-        }
-        Some(Node::If(stmt)) => {
-            collect_tail_value_names(&stmt.then_block.statements, out);
-            for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_names(&block.statements, out);
-            }
-            if let Some(block) = &stmt.else_block {
-                collect_tail_value_names(&block.statements, out);
-            }
-        }
-        Some(Node::Match(stmt)) => {
-            for arm in &stmt.arms {
-                collect_tail_value_names(&arm.body.statements, out);
-            }
-        }
-        _ => {}
-    }
+    collect_tail_exprs_where(stmts, &|expr| matches!(expr, Expr::Identifier(_)), out);
+}
+
+/// The same for `a.last()` as the value of a `-> T?` function, also in an arm of
+/// an `if` or `match` expression.
+pub(super) fn collect_tail_accessor_values(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    let wanted = |expr: &Expr| matches!(expr, Expr::MethodCall { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::DoBlock(_));
+    collect_tail_exprs_where(stmts, &wanted, out);
 }
 
 /// Collects the addresses of every expression statement that is the value of
 /// `stmts`, through a tail `if`/`elif`/`else` or `match`. See
 /// `Lowerer::fn_generic_return_tails`.
 pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    collect_tail_exprs_where(stmts, &|_| true, out);
+}
+
+fn collect_tail_exprs_where(stmts: &[Node], wanted: &dyn Fn(&Expr) -> bool, out: &mut std::collections::HashSet<usize>) {
     match stmts.last() {
-        Some(node @ Node::Expression(_)) => {
+        Some(node @ Node::Expression(expr)) if wanted(expr) => {
             out.insert(node as *const Node as usize);
         }
         Some(Node::If(stmt)) => {
-            collect_tail_value_exprs(&stmt.then_block.statements, out);
+            collect_tail_exprs_where(&stmt.then_block.statements, wanted, out);
             for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
             if let Some(block) = &stmt.else_block {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
         }
         Some(Node::Match(stmt)) => {
             for arm in &stmt.arms {
-                collect_tail_value_exprs(&arm.body.statements, out);
+                collect_tail_exprs_where(&arm.body.statements, wanted, out);
             }
         }
         _ => {}
@@ -1405,6 +1007,147 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collection
     }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
+}
+
+/// `val x = <place>.pop()` (also `first`, `last`): how the binding takes the
+/// absent value of an empty array (decision 21).
+pub(crate) enum AccessorBinding<'a> {
+    /// A place of type `T`: an empty array stops the program at the binding.
+    MustExist { receiver: &'a Expr, method: &'a str },
+    /// A test form names `x` later in its scope: `x` is `T?`. The addresses of
+    /// the identifiers in those tests.
+    Tested(Vec<usize>),
+}
+
+/// `None` when the statement is no such binding, or its annotation is `T?`
+/// or `any`. `tail` is the rest of the block. An annotation always wins.
+/// ponytail: a receiver that is no plain place (`f().pop()`) is not checked,
+/// because the check reads the receiver once more; lift it with a temporary.
+pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<AccessorBinding<'a>> {
+    let Node::Let(stmt) = node else { return None };
+    let Some(Expr::MethodCall { receiver, method, args, .. }) = &stmt.value else { return None };
+    if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
+        return None;
+    }
+    let (pattern, annotation) = match &stmt.pattern {
+        Pattern::Typed { pattern, ty } => (pattern.as_ref(), Some(ty)),
+        other => (other, stmt.ty.as_ref()),
+    };
+    let (Pattern::Identifier(name) | Pattern::MutIdentifier(name)) = pattern else { return None };
+    match annotation {
+        Some(ast::Type::Optional(_)) => return None,
+        Some(ast::Type::Simple(name)) if matches!(name.as_str(), "any" | "Any") => return None,
+        Some(ast::Type::Generic { name, .. }) if name == "Option" => return None,
+        Some(_) => {}
+        None => {
+            let tests = presence_tests(name, tail);
+            if !tests.is_empty() {
+                return Some(AccessorBinding::Tested(tests));
+            }
+        }
+    }
+    is_plain_place(receiver).then_some(AccessorBinding::MustExist {
+        receiver: receiver.as_ref(),
+        method: method.as_str(),
+    })
+}
+
+/// A place that can be read twice: a name, its fields, an index by a name or
+/// a literal.
+fn is_plain_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) => true,
+        Expr::FieldAccess { receiver, .. } => is_plain_place(receiver),
+        Expr::Index { receiver, index } => {
+            is_plain_place(receiver) && (matches!(index.as_ref(), Expr::Integer(_)) || is_plain_place(index))
+        }
+        _ => false,
+    }
+}
+
+/// The identifiers of the presence tests of `name` in `tail`, closures
+/// included, by address. Passing, storing or capturing the name is no test.
+fn presence_tests(name: &str, tail: &[Node]) -> Vec<usize> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let test = |expr: &Expr| {
+        if matches!(expr, Expr::Identifier(n) if n == name) {
+            found.borrow_mut().push(expr as *const Expr as usize);
+        }
+    };
+    // The probes answer false, so the walk visits every node.
+    let expr_probe = |expr: &Expr| {
+        match expr {
+            Expr::MethodCall { receiver, method, .. }
+                if matches!(
+                    method.as_str(),
+                    "is_some"
+                        | "is_none"
+                        | "unwrap"
+                        | "expect"
+                        | "unwrap_or"
+                        | "unwrap_or_else"
+                        | "unwrap_or_default"
+                        | "and_then"
+                        | "or_else"
+                ) =>
+            {
+                test(receiver)
+            }
+            Expr::OptionalMethodCall { receiver, .. } => test(receiver),
+            Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => test(inner),
+            Expr::OptionalChain { expr, .. }
+            | Expr::Coalesce { expr, .. }
+            | Expr::UnwrapOr { expr, .. }
+            | Expr::UnwrapElse { expr, .. }
+            | Expr::UnwrapOrReturn { expr, .. } => test(expr),
+            Expr::If { let_pattern: Some(_), condition, .. } => test(condition),
+            Expr::Match { subject, arms } if arms.iter().any(|arm| is_presence_pattern(&arm.pattern)) => test(subject),
+            Expr::Binary { op: ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Is, left, right } => {
+                if is_nil_or_none(right) {
+                    test(left);
+                }
+                if is_nil_or_none(left) {
+                    test(right);
+                }
+            }
+            _ => {}
+        }
+        false
+    };
+    let node_probe = |node: &Node| {
+        match node {
+            Node::If(stmt) => {
+                if stmt.let_pattern.is_some() {
+                    test(&stmt.condition);
+                }
+                for (pattern, condition, _) in &stmt.elif_branches {
+                    if pattern.is_some() {
+                        test(condition);
+                    }
+                }
+            }
+            Node::While(stmt) if stmt.let_pattern.is_some() => test(&stmt.condition),
+            Node::Match(stmt) if stmt.arms.iter().any(|arm| is_presence_pattern(&arm.pattern)) => test(&stmt.subject),
+            _ => {}
+        }
+        false
+    };
+    let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
+    for node in tail {
+        super::module_lowering::node_any(node, &probe);
+    }
+    found.into_inner()
+}
+
+/// `Some(..)`, `None` or `nil`, alone or in an or-pattern.
+fn is_presence_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Enum { variant, .. } => matches!(variant.as_str(), "Some" | "None"),
+        Pattern::Identifier(name) => name == "None",
+        Pattern::Literal(expr) => is_nil_or_none(expr),
+        Pattern::Or(patterns) => patterns.iter().any(is_presence_pattern),
+        _ => false,
+    }
 }
 
 /// Map an augmented-assignment operator to the binary operator it desugars to.
@@ -1929,21 +1672,16 @@ impl Lowerer {
                 let mut local_bindings = Vec::new();
                 invalidate_presence_guarded_places_in_node(node, &mut local_bindings, ctx, false);
             }
-            // Only optionalize an unannotated `val/var x = arr.pop()` when
-            // later statements in this block consume `x` as an Option and
-            // never as a bare scalar (avoids breaking existing callers and
-            // avoids spurious W1003 on unused `var dummy = stack.pop()`).
-            if let Node::Let(let_stmt) = node {
-                if let_stmt.ty.is_none()
-                    && !matches!(let_stmt.pattern, Pattern::Typed { .. })
-                    && let_stmt.value.as_ref().is_some_and(is_nullary_pop_call)
-                {
-                    if let Pattern::Identifier(name) | Pattern::MutIdentifier(name) = &let_stmt.pattern {
-                        if pop_binding_used_as_optional(name, &block.statements[index + 1..]) {
-                            ctx.optionalized_pop_lets.insert(let_stmt as *const ast::LetStmt as usize);
-                        }
-                    }
+            let binding = accessor_binding(node, &block.statements[index + 1..]);
+            match (&binding, node) {
+                (Some(AccessorBinding::MustExist { receiver, method }), _) => {
+                    stmts.extend(self.lower_empty_accessor_check(receiver, method, ctx)?);
                 }
+                (Some(AccessorBinding::Tested(reads)), Node::Let(stmt)) => {
+                    ctx.tested_accessor_lets.insert(stmt as *const ast::LetStmt as usize);
+                    ctx.tested_accessor_reads.extend(reads);
+                }
+                _ => {}
             }
             match statement_owner.take() {
                 Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
@@ -2133,6 +1871,59 @@ impl Lowerer {
             }),
         };
         Some((narrowed_let, view_idx))
+    }
+
+    /// `if a.len() == 0: panic("pop on empty array")` before a binding that
+    /// takes the element as a `T`.
+    fn lower_empty_accessor_check(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<HirStmt>> {
+        // A receiver that is no value (a type or module name) is reported, or
+        // dispatched, by the binding itself.
+        let Ok(array) = self.lower_expr(receiver, ctx) else { return Ok(None) };
+        if !matches!(self.module.types.get(array.ty), Some(HirType::Array { .. })) {
+            return Ok(None);
+        }
+        let len = HirExpr {
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(array),
+                method: "len".to_string(),
+                args: vec![],
+                dispatch: DispatchMode::Dynamic,
+                generic_args: vec![],
+            },
+            ty: TypeId::I64,
+        };
+        let zero = HirExpr {
+            kind: HirExprKind::Integer(0),
+            ty: TypeId::I64,
+        };
+        let message = HirExpr {
+            kind: HirExprKind::String(format!("{method} on empty array")),
+            ty: TypeId::STRING,
+        };
+        Ok(Some(HirStmt::If {
+            condition: HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(len),
+                    right: Box::new(zero),
+                },
+                ty: TypeId::BOOL,
+            },
+            then_block: vec![HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_panic".to_string(),
+                    args: vec![message],
+                },
+                ty: TypeId::NIL,
+            })],
+            else_block: None,
+            span: None,
+        }))
     }
 
     fn lower_guarded_block(
@@ -2556,7 +2347,6 @@ impl Lowerer {
                 // Lower the value first (if present) to get the actual TypeId
                 // This avoids the issue where infer_type and lower_expr create
                 // different TypeIds for the same type (e.g., array types)
-                let mut inferred_optional_pop = false;
                 let mut value = if let Some(v) = &let_stmt.value {
                     let prev_expected = std::mem::replace(
                         &mut self.expected_target_type,
@@ -2566,28 +2356,19 @@ impl Lowerer {
                     );
                     let lowered = self.lower_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    let let_ptr = let_stmt as *const ast::LetStmt as usize;
-                    let should_optionalize_pop = !matches!(inner_pattern, Pattern::Wildcard)
-                        && is_nullary_pop_call(v)
-                        && (explicit_target_ty.is_some_and(|slot| self.is_optional_source_type(slot))
-                            || (explicit_target_ty.is_none() && ctx.optionalized_pop_lets.contains(&let_ptr)));
-                    let lowered = if should_optionalize_pop {
-                        let before = lowered?;
-                        let before_ty = before.ty;
-                        let after = self.optionalize_array_accessor(before, ctx);
-                        if explicit_target_ty.is_none() && after.ty != before_ty {
-                            inferred_optional_pop = true;
-                        }
-                        after
-                    } else {
-                        lowered?
-                    };
                     // `val a = x` under a presence guard binds the payload
                     // (the alias inherits the narrowing); `val a: T? = x`
                     // keeps the Option.
                     Some(match explicit_target_ty {
-                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered, slot, ctx),
-                        _ => Self::narrowed_payload_read(lowered, ctx),
+                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
+                        _ => {
+                            let value = Self::narrowed_payload_read(lowered?, ctx);
+                            if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
+                                self.array_accessor_as_optional(value)
+                            } else {
+                                value
+                            }
+                        }
                     })
                 } else {
                     None
@@ -2709,7 +2490,8 @@ impl Lowerer {
                     .as_ref()
                     .or(pattern_type)
                     .is_some_and(|t| matches!(t, ast::Type::Optional(_)));
-                if !annotated_optional && !inferred_optional_pop {
+                let tested_accessor = ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize));
+                if !annotated_optional && !tested_accessor {
                     self.check_mutable_shared_binding(&name, ty, let_stmt.mutability, let_stmt.span);
                 }
 
@@ -2816,6 +2598,9 @@ impl Lowerer {
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let is_user_val = !let_stmt.mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
+                    ctx.tested_accessor_locals.insert(local_index);
+                }
                 if is_user_val {
                     ctx.immutable_val_locals.insert(local_index);
                     // `val r = @address(a) @volatile var: u32` names a device
@@ -3050,6 +2835,10 @@ impl Lowerer {
                     }
                 }
 
+                if !ctx.tested_accessor_locals.is_empty() {
+                    // A write names the place, not its value.
+                    ctx.tested_accessor_reads.insert(assign_target as *const Expr as usize);
+                }
                 let target = self.lower_expr(assign_target, ctx)?;
                 if let HirExprKind::Local(local_index) = target.kind {
                     if ctx.initialized_val_locals.contains(&local_index) {
@@ -3099,14 +2888,6 @@ impl Lowerer {
                         self.lower_condition(&assign.value, ctx)?
                     }
                     None => self.lower_expr(&assign.value, ctx)?,
-                };
-                let value = if self.is_optional_source_type(target.ty)
-                    && compound_assign_binop(assign.op).is_none()
-                    && is_nullary_pop_call(&assign.value)
-                {
-                    self.optionalize_array_accessor(value, ctx)
-                } else {
-                    value
                 };
                 let value = if self.is_optional_source_type(target.ty) {
                     self.narrowed_value_for_slot(value, target.ty, ctx)

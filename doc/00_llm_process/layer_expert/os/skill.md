@@ -102,6 +102,12 @@ Operator facts, all measured on the board:
   (or 0 for legacy metadata). It has no caller-buffer form; receive into a
   user buffer is syscall 133, bounded owned-copy send is 132. The shim
   comments in `src/os/kernel/abi/syscall_shim_ipc.spl` state this.
+- Syscall 20 copies message bytes only when a4 is `IPC_COPIED_SERVICE_TAG`
+  (all ones); with any other a4 the receiver gets metadata and no payload. The
+  source port must be anonymous for the kernel to lift the method word out of
+  the payload. Ring-3 programs
+  receive with 133 plus yield on -EAGAIN; the address from 21 is unreadable to
+  them on x86-64. C clients: `examples/09_embedded/simpleos_remote_gui/`.
 - 132/133 rely on the per-arch copy helpers (`VMM_KERNEL_SPACE_START`, arm64
   TTBR0 walker) for user/kernel separation. `ipc_user_range_check`
   (`src/os/kernel/ipc/ipc_wire.spl`) hard-codes the x86_64 2^47 limit and must
@@ -109,3 +115,15 @@ Operator facts, all measured on the board:
   not validate `arg2`; see
   `doc/08_tracking/bug/ipc_wire_canonical_recv_abi_never_landed_2026-09-06.md`.
 - Host check: `test/01_unit/os/kernel/ipc/ipc_owned_syscall_v1_spec.spl`.
+
+## Boot-disk program launch notes (2026-12-24)
+
+- The pure-NVMe boot probes read ONE disk cluster (2 KiB on the standard disk)
+  to prove a program file is there. Never cache them as the program: a launch
+  must read the whole file through `resolve_executable_bytes`.
+- x86-64 programs may not use addresses below 0x40000000
+  (`x86_user_range_allowed`, `src/os/kernel/types/memory_types.spl`); the disk
+  builder's placeholder ELFs load there.
+- Each launch re-reads the file onto a heap that never frees. The desktop loop
+  (`run_baremetal`) only polls: a launched program gets a pid and a window
+  entry but no CPU time yet.

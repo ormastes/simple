@@ -322,6 +322,17 @@ fn _native_file_worker_spec_count_v1(spec: text) -> i64:
     val count = spec.substring(slash + 1, spec.byte_len()).to_int() ?? 0
     if count > 0: count else: 1
 
+# Workers that share the closure: the pool's admitted count (raw, exported as
+# SIMPLE_NATIVE_FILE_WORKERS at spawn) when it is below the configured count in
+# `spec`. A fresh cache admits one of 14, and a batch cut for 14 then gives the
+# one worker 60 children for 594 modules, each with a full frontend pass.
+# reason: raw environment count beside the worker spec text, as the sibling helpers
+@allow(primitive_api)
+pub fn native_file_worker_live_count_v1(spec: text, admitted_raw: text) -> i64:
+    val configured = _native_file_worker_spec_count_v1(spec)
+    val admitted = admitted_raw.trim().to_int() ?? 0
+    if admitted > 0 and admitted < configured: admitted else: configured
+
 # Bounded adaptive unit batch when SIMPLE_FILE_WORKER_BATCH is unset:
 #   * explicit env (> 0) wins, except that <= 16 GiB hosts clamp it to
 #     NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 (4) and (16 GiB, 24 GiB] hosts clamp
@@ -344,7 +355,6 @@ pub const NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1: i64 = 4
 pub const NATIVE_FILE_WORKER_LOW_MEM_HOST_KIB_V1: i64 = 16777216
 pub const NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1: i64 = 2048
 pub const NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1: i64 = 12582912
-
 # reason: raw host physical-memory KiB and adaptive batch-cap scalar matching sibling helpers
 @allow(primitive_api)
 pub fn native_file_worker_host_batch_cap_v1(host_total_kib: i64) -> i64:
@@ -421,6 +431,13 @@ pub fn native_file_worker_plan_batch_for_host_and_tree_cap_v1(
     val closure_modules = if closure_counts.len() > 0: closure_counts[0] else: -1
     var host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
     if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and closure_modules > 32 and closure_modules <= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1:
+        host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    # Smallest tree cap that lets one worker on a 12-16 GiB host take 16 modules of a
+    # large closure. Measured 2026-12-23 on the 4,488-module CLI closure, one worker:
+    # batch 16 peaked at 4,439 MiB for the whole tree (first 144 modules).
+    # doc/08_tracking/bug/db/windows_stage2_tests_exceed_hosted_job_limit_2026-12-23.sdn
+    val large_closure_tree_cap_min_kib: i64 = 8388608
+    if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and plan.worker_count == 1 and closure_modules > NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1 and tree_cap_kib >= large_closure_tree_cap_min_kib:
         host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
     val tree_cap = native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib)
     val effective_cap = if host_cap < tree_cap: host_cap else: tree_cap

@@ -2228,6 +2228,16 @@ emitted entry is `__simple_main`.
   `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
 - A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
   (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- An element of a `list` is a tagged word: HIR type `Any` plus `is_runtime_value_local`. `local_is_unbound_type_param_word` is true for
+  it, so the operators of a bare `T` serve it. A place with a declared scalar calls `decode_erased_word_v1(local, target)`; a `match`
+  key calls `decode_match_word_v1`; arms of a join call `adapt_join_arm_v1`. Never mark a decoded integer as a runtime value while
+  its type is `Any`: the next consumer decodes it again (`native_list_element_untagged_twice_2026-12-23`,
+  `native_option_of_any_payload_2026-12-23`).
+- A new local that copies an old one needs both facts, the HIR type and the runtime-value mark. `copy_local_hir_type_metadata` copies
+  the type only; `snapshot_lambda_capture` lost the mark that way. The fixtures `list_copies` and `list_closures` send an element
+  through every such place.
+- New use of an element: add a function to `test/fixtures/compiler/array_element_reads/list_table.spl` and its line to
+  `list_table.txt`. Take the line from the seed with `SIMPLE_EXECUTION_MODE=interpreter`; `simple run` uses the JIT, which is wrong.
 - To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
   without the first nothing is ever released.
 - Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
@@ -2247,8 +2257,20 @@ emitted entry is `__simple_main`.
   `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
   to find `element`. Decoding the word as `T` gave 56 for 7.
 - Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
-  comprehensions use it. `first`, `last`, `get` and `pop` do not yet
-  (`native_optional_element_other_reads_tagged_2026-12-23`).
+  comprehensions use it, and `first`, `last`, `get`, `pop` and `remove`.
+- Never compare slots by word. `contains`, `index_of`, `==` and `!=` go through
+  `optional_array_scan_v1`: same presence, and absent or same payload. Storing
+  bare words instead does not help: `d.values()` and generic code write handles.
+  The runtime still compares by word for a `[T?]` inside a list, struct or enum
+  (`native_optional_list_copy_unequal_inside_containers_2026-12-23`).
+- 3 is also the nil word. A needle not known to be optional is boxed as a plain value, never
+  sent through `ensure_option_handle`; `x.?` of a number asks `rt_is_some`, not `rt_is_present`.
+- A kept `x.?` (`kept_exists_int_locals`) as a condition is bit AND payload != 0, in a `bool` parameter the bit.
+  A bare `T?` condition still asks only for presence. A copy of a presence word needs its own bit;
+  `bind_local` drops the bit of a `var`. A `u64?` handle holds a boxed payload (`rt_value_as_u64` to read).
+- A kept integer `x.?` is `T?` with a presence bit. The binder of `if val v = x.?` is the number:
+  HIR gives its unknown type `Infer(0, 1)`, and the Let drops the `T?` (`binds_exists_payload_v1`).
+  Every reader of a Let type must take level 1 as "no annotation" like level 0: both use variable 0.
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.
@@ -2272,5 +2294,14 @@ optional value (`i64?`, `P?`) can carry the MIR type `(bool, payload)`, so MIR
 (`tuple_eq_arity_v1`). Structs and
 tuples in arrays compare per element (`element_equality_v1.spl`) when both sides are
 proven to hold that type; an `any` is a tagged word, so without proof the runtime compares.
-Optional elements, dictionaries, tuple keys and a bare `T` still compare addresses
+Tuple and record keys and a bare `T` still compare addresses
 (`native_container_struct_tuple_equality_by_address_2026-12-23`).
+
+## Trait values compare by the concrete value (2026-12-24)
+
+A trait object is `(data, table)` and every conversion makes a new one, so never compare its address or give it to
+`rt_native_eq`. Table words: copy function, reference flag, methods, cast function, `==` function, type id. New words go
+after the methods. `lower_native_trait_eq_v1` compares the type ids, then calls the `==` function of the concrete type:
+the same object for a class, equal contents for a struct. `lower_trait_operands_eq_v1` takes a plain class or struct value on
+one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
+Row: `native_trait_list_equality_by_address_2026-12-24`.

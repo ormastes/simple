@@ -64,6 +64,24 @@ fn or_bare_name_is_variant_reference(name: text) -> bool:
     first >= "A" and first <= "Z"
 
 
+fn case_name_is_spelled_like_a_variant(name: text) -> bool:
+    """`Foo`, `WS_TEXT`, `_MAX`: true. `other`, `_`, `_tmp`: false. Twin of the
+    seed's pattern_case_naming.rs; both engines must refuse the same names."""
+    if name.len() == 0:
+        return false
+    val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if upper.contains(name[0:1]):
+        return true
+    if name[0:1] != "_":
+        return false
+    var has_upper = false
+    for ch in name.chars():
+        if upper.contains(ch):
+            has_upper = true
+        elif not "0123456789_".contains(ch):
+            return false
+    has_upper
+
 fn nil_payload_pattern_non_optional_message(variant: text) -> text:
     "`{variant}(nil)` can never match: the {variant} payload is not optional (nil is only the T? absence literal); match absence with `case nil:` on an optional subject, or declare the payload as T?"
 
@@ -185,6 +203,11 @@ impl HirLowering:
         self.generic_enum_constructor_owners[owner.id] = enum_.type_params.len() > 0
         if canonical_owner >= 0:
             self.generic_enum_constructor_owners[canonical_owner] = enum_.type_params.len() > 0
+        for untyped_named_variant in enum_.variants:
+            val named_variant: Variant = untyped_named_variant
+            self.add_declared_variant("{owner.id}", named_variant.name)
+            if canonical_owner >= 0:
+                self.add_declared_variant("{canonical_owner}", named_variant.name)
         for untyped_variant in enum_.variants:
             # The flat-AST bridge builds EVERY payload-less variant as
             # `VariantKind.Tuple([])` (module_assembly.spl), never
@@ -239,6 +262,33 @@ impl HirLowering:
         if name.len() == 0 or not "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(name[0:1]):
             return false
         self.enum_unit_pattern_names.contains_key("*:{name}")
+
+    me add_declared_variant(owner_key: text, name: text):
+        """Adds, never replaces: a block import can register a second enum under
+        a name that is already bound, and must not hide the first one's names."""
+        var names: [text] = []
+        if self.enum_declared_variants.contains_key(owner_key):
+            names = self.enum_declared_variants[owner_key]
+        if not names.contains(name):
+            self.enum_declared_variants[owner_key] = names.push(name)
+
+    fn enum_lacks_variant(owner: i64, name: text) -> bool:
+        """True when `owner` is an enum with a known variant list and `name`
+        is not in it. An enum whose declaration was not registered is unknown."""
+        val key = "{owner}"
+        if not self.enum_declared_variants.contains_key(key):
+            return false
+        val names: [text] = self.enum_declared_variants[key]
+        names.len() > 0 and not names.contains(name)
+
+    me refuse_unknown_variant(owner: i64, name: text, span: Span) -> HirPattern:
+        """`case Name` over an enum without `Name`: a bare one matched every
+        value, a qualified or payload one never matched. Both were silent."""
+        val enum_name = self.symbols.symbol_name_scalar_raw(owner)
+        val names: [text] = self.enum_declared_variants["{owner}"]
+        val known = names.join(", ")
+        self.error("`case {name}` is not a variant of enum `{enum_name}` (variants: {known}); use one of them, `_`, or a lowercase name to bind the value", span)
+        HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
     me warn_bare_variant(name: text, message: text):
         """Advisory on stderr, once per (module, name); lowering is unchanged.
@@ -568,6 +618,7 @@ impl HirLowering:
 
     me lower_declared_enum_pattern(p: Pattern, enum_name: text, variant_name: text, payload: EnumPatternPayload?, subject_type: HirType?) -> HirPattern?:
         var owner = self.symbols.lookup_or_invalid(enum_name)
+        self.mark_import_name_use_v1(enum_name, owner.id)
         var subject_owner = SymbolId(id: -1)
         var subject_arguments: [HirType] = []
         if val subject = subject_type:
@@ -580,6 +631,11 @@ impl HirLowering:
             owner = subject_owner
         val key = "{owner.id}:{variant_name}"
         if not owner.is_valid() or not self.declared_pattern_enum_slots.contains_key(key):
+            # `Some`/`Ok`/`Err` over a plain enum belong to the Option pattern
+            # check (SPL-PAT-001), which sees the inferred subject type.
+            val builtin_wrapper = enum_name == "" and (variant_name == "Some" or variant_name == "Ok" or variant_name == "Err")
+            if owner.is_valid() and not builtin_wrapper and self.enum_lacks_variant(owner.id, variant_name):
+                return Some(self.refuse_unknown_variant(owner.id, variant_name, p.span))
             return None
         if enum_name != "" and subject_owner.is_valid() and self.pattern_enum_owner_provably_differs(owner, subject_owner):
             # Only a proven enum slot participates; struct patterns retain
@@ -754,18 +810,12 @@ impl HirLowering:
                                 if name == "None" and self.symbols.symbol_name_scalar_raw(owner.id) == "Option" and self.symbols.symbol_defining_module_scalar_raw(owner.id) == "":
                                     return HirPattern(kind: HirPatternKind.Enum(type_, "None", None), has_type_: true, type_: type_, span: p.span)
                                 subject_unknown = false
-                                # Subject is a registered enum that does not
-                                # own `name`, yet `name` is a unit variant of
-                                # another visible enum (`op: Op`, `case Return:`
-                                # with Return only in Kind). The seed rejects
-                                # this; here it still BINDS (a catch-all, as
-                                # before) and is reported on stderr only.
-                                # Warn-first on purpose: the closure has not
-                                # been measured for such arms, and an error
-                                # here would fail the bootstrap.
-                                if self.generic_enum_constructor_owners.contains_key(owner.id) and self.bare_name_may_be_unit_variant(name):
-                                    val subject_enum_name = self.symbols.symbol_name_scalar_raw(owner.id)
-                                    self.warn_bare_variant(name, "in a match over `{subject_enum_name}` is not one of its variants (it is a unit variant of another visible enum); it binds as a catch-all -- qualify it or rename the binding")
+                                # A bare payload variant tests the variant and
+                                # ignores the payload, as the seed does.
+                                if self.declared_pattern_enum_slots.contains_key("{owner.id}:{name}"):
+                                    return HirPattern(kind: HirPatternKind.Enum(type_, name, None), has_type_: true, type_: type_, span: p.span)
+                                if case_name_is_spelled_like_a_variant(name) and self.enum_lacks_variant(owner.id, name):
+                                    return self.refuse_unknown_variant(owner.id, name, p.span)
                             case HirTypeKind.Optional(_):
                                 if name == "None":
                                     return HirPattern(kind: HirPatternKind.Enum(type_, "None", None), has_type_: true, type_: type_, span: p.span)
@@ -954,6 +1004,7 @@ impl HirLowering:
                 return None
         if val existing = self.symbols.get_symbol_raw(existing_id.id):
             if existing.kind == SymbolKind.Const and not existing.is_mutable:
+                self.mark_import_name_use_v1(name, existing_id.id)
                 var constant_index = 0
                 while constant_index < self.scalar_const_pattern_symbols.len():
                     if self.scalar_const_pattern_symbols[constant_index] == existing_id.id:
@@ -1014,6 +1065,7 @@ impl HirLowering:
 
             case Struct(type_, fields):
                 val symbol = self.symbols.lookup_or_invalid(type_)
+                self.mark_import_name_use_v1(type_, symbol.id)
                 val hir_type = if symbol.is_valid():
                     HirType(kind: HirTypeKind.Named(symbol, []), span: p.span)
                 else:
@@ -1047,6 +1099,7 @@ impl HirLowering:
                 # (verified empirically: build fails loudly, no binary --
                 # never silently wrong), so this branch is purely additive.
                 val positional_struct_symbol = self.symbols.lookup_or_invalid(variant)
+                self.mark_import_name_use_v1(variant, positional_struct_symbol.id)
                 val positional_record_owner: text = self.symbols.record_owner_identity_scalar_raw(positional_struct_symbol.id)
                 # Qualified declaration identity wins. Local prescan rows use
                 # the authored module spelling; admit those only for this
@@ -1104,6 +1157,7 @@ impl HirLowering:
                         else:
                             eprint("[match-pat]   payload absent")
                     val symbol = self.symbols.lookup_or_invalid(enum_)
+                    self.mark_import_name_use_v1(enum_, symbol.id)
                     val hir_type = if symbol.is_valid():
                         HirType(kind: HirTypeKind.Named(symbol, []), span: p.span)
                     else:

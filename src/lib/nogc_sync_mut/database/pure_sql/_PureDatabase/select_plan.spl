@@ -5,6 +5,7 @@
 # primary key also answers ranges and ORDER BY without a scan or a sort;
 # equality joins probe an index of the joined table, built for the statement
 # when it has none.
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1}
 use std.database.sql.types.{DbValue, DbRow, DbError}
 use nogc_sync_mut.db.dbfs_engine.sql_parser.{SqlExprKind, SqlExpr, SqlSelect, SqlJoin, JoinKind, SqlOrderDir}
 use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
@@ -18,6 +19,8 @@ class _PureSelectRun:
     examined: i64
     bitmap: _PureBitmapFilter?
     columns: [text]
+    # Declared type of each output column; None for a computed one.
+    column_types: [PureColumnTypeV1?]
 
 fn _select_error(message: text) -> DbError:
     DbError.QueryFailed(sql: "SELECT", message: message)
@@ -36,7 +39,7 @@ class _PureAccess:
 
 fn _px_eq_constant(px: _Px, offset: i32) -> bool:
     px.op == _PX_EQ and px.args[0].op == _PX_SLOT and px.args[0].slot >= offset and
-        px.args[1].op == _PX_CONST and px.affinity == _AFF_NONE
+        px.args[1].op == _PX_CONST and px.affinity == _AFF_NONE and px.slot < 0
 
 # `constant = column` as `column = constant`, likewise for the order operators.
 fn _px_column_first(px: _Px) -> _Px:
@@ -50,6 +53,7 @@ fn _px_column_first(px: _Px) -> _Px:
     val flipped = _px_node(op, [px.args[1], px.args[0]])
     flipped.affinity = px.right_affinity
     flipped.right_affinity = px.affinity
+    flipped.slot = if px.slot < 0: px.slot else: 1 - px.slot
     flipped
 
 fn _table_access(table: _PureTable, conditions: [_Px]) -> _PureAccess:
@@ -205,7 +209,7 @@ fn _join(left_rows: [[DbValue]], table: _PureTable, offset: i32, kind: JoinKind,
                 side = 1
             elif px.args[0].op == _PX_SLOT and px.args[0].slot >= offset and px.args[1].top_slot < offset and px.affinity == _AFF_NONE:
                 side = 0
-            if side >= 0 and px.args[side].top_slot < offset + table.cols.len() as i32 and not columns.contains(px.args[side].slot - offset):
+            if side >= 0 and px.slot < 0 and px.args[side].top_slot < offset + table.cols.len() as i32 and not columns.contains(px.args[side].slot - offset):
                 columns.push(px.args[side].slot - offset)
                 sources.push(px.args[1 - side])
                 conversions.push(if side == 1: px.affinity else: px.right_affinity)
@@ -443,6 +447,37 @@ fn _bound_count(literal: i64, param: i64, params: [DbValue], scope: _PxScope) ->
     scope.error = if scope.error != "": scope.error else: "LIMIT and OFFSET need an integer"
     0
 
+# Type of this output column as far as the statement alone fixes it: that of a
+# table column, constant, CAST or simple aggregate. None for anything else.
+fn _declared_type_of(px: _Px, scope: _PxScope, sources: [_PureTable], offsets: [i32]) -> PureColumnTypeV1?:
+    if px.op == _PX_CONST and px.name != "$":
+        return match px.value:
+            DbValue.Integer(_): Some(PureColumnTypeV1.Integer)
+            DbValue.Real(_): Some(PureColumnTypeV1.Real)
+            DbValue.Bool(_): Some(PureColumnTypeV1.Boolean)
+            _: None
+    if px.op == _PX_CAST:
+        if px.affinity == _AFF_INTEGER: return Some(PureColumnTypeV1.Integer)
+        if px.affinity == _AFF_REAL: return Some(PureColumnTypeV1.Real)
+        return None
+    if px.op != _PX_SLOT: return None
+    # The slots after the tables' own hold the aggregates.
+    val extra = px.slot as i64 - scope.names.len()
+    if extra >= 0:
+        if extra >= scope.aggregates.len(): return None
+        val aggregate = scope.aggregates[extra]
+        if aggregate.name == "count": return Some(PureColumnTypeV1.Integer)
+        if aggregate.name == "avg" or aggregate.name == "total": return Some(PureColumnTypeV1.Real)
+        if aggregate.args.len() != 1 or aggregate.args[0].slot >= scope.names.len(): return None
+        val of = _declared_type_of(aggregate.args[0], scope, sources, offsets)
+        # A sum of booleans or blobs is a number, not another of its kind.
+        if aggregate.name == "sum" and of != Some(PureColumnTypeV1.Integer) and of != Some(PureColumnTypeV1.Real): return None
+        return of
+    var si = sources.len() - 1
+    while si > 0 and offsets[si] > px.slot: si = si - 1
+    if si < 0 or not sources[si].schema_known: return None
+    Some(sources[si].types[px.slot - offsets[si]])
+
 fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureSelectRun) -> Result<[DbRow], DbError>:
     val scope = _px_scope(params)
     var sources: [_PureTable] = []
@@ -508,6 +543,8 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
                 named.push(alias)
                 named_px.push(px)
     run.columns = columns
+    run.column_types = []
+    for px in outputs: run.column_types.push(_declared_type_of(px, scope, sources, offsets))
     scope.alias_names = named
     scope.aliases = named_px
     scope.allow_aggregates = false

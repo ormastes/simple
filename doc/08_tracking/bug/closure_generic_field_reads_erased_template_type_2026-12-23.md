@@ -1,6 +1,6 @@
 # A closure reads a generic struct field as the erased template's type
 
-- **Status:** open (fixed in source; native check passed on macOS arm64 only)
+- **Status:** VERIFICATION PENDING (P2; fixed in source at `fd9b84d09f0`; spec 4/4 PASS on macOS arm64 and Linux aarch64; native check passed on macOS arm64 only)
 - **Severity:** P2
 - **Component:** `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`
 

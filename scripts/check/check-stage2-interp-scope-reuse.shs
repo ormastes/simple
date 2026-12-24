@@ -35,7 +35,10 @@ probe() {
     fi
     # A directory outside the checkout: inside it, `run` first indexes the tree.
     cp "$fixture" "$work/names.spl" || { verdict="ERROR - nothing was checked (no fixture)"; return 2; }
-    (cd "$work" && SIMPLE_LIB="$root/src" timeout "${SCOPE_REUSE_TIMEOUT:-120}" "$1" run names.spl) >"$work/out" 2>"$work/err"
+    # The bootstrap exports many SIMPLE_* settings. Under any SIMPLE_BOOTSTRAP*
+    # name `run` admits the source tree first and refuses a directory that is not
+    # a git checkout, so the probe inherits none of them.
+    (cd "$work" && unset SIMPLE_LIB $(env | sed -n 's/^\(SIMPLE_[A-Za-z0-9_]*\)=.*/\1/p') && SIMPLE_LIB="$root/src" timeout "${SCOPE_REUSE_TIMEOUT:-120}" "$1" run names.spl) >"$work/out" 2>"$work/err"
     rc=$?
     got=$(grep -E '^(for|while|if|match|closure|nested|self) -?[0-9]+$' "$work/out")
     # A form counts only if the program printed a value for it.
@@ -80,6 +83,11 @@ exit 1" || return 1
     expect 1 no-output "exit 0" "0 of 7" || return 1
     expect 1 crash "echo for 6
 kill -SEGV \$\$" "1 of 7 form(s) compared, crashed" || return 1
+    SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STRATEGY=normal
+    export SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STRATEGY
+    expect 0 bootstrap-env "env | grep '^SIMPLE_' | grep -qv '^SIMPLE_LIB=' && exit 1
+$good" || return 1
+    unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STRATEGY
     limit=${SCOPE_REUSE_TIMEOUT:-}
     SCOPE_REUSE_TIMEOUT=1
     expect 1 timeout "exec sleep 20" "timed out after 1 s" || return 1
@@ -89,8 +97,49 @@ kill -SEGV \$\$" "1 of 7 form(s) compared, crashed" || return 1
     cases=$((cases + 1))
 }
 
+# The probe must run in a directory outside any git worktree (see the comment
+# above `probe`): `run` refuses a cwd with a `.git` ancestor and git admission
+# then rejects the root as not-git. Under the bootstrap, TMPDIR is projected
+# into the pinned checkout's worktree storage
+# (scripts/bootstrap/lib/centralized-storage.shs), so a bare `mktemp -d` lands
+# inside the pinned worktree. The bootstrap re-exports TMPDIR but never
+# TMP/TEMP, so those still name real host temp. SCOPE_REUSE_TMPDIR overrides.
+inside_git_worktree() {
+    d=$1
+    while :; do
+        [ -e "$d/.git" ] && return 0
+        parent=$(dirname -- "$d")
+        [ "$parent" = "$d" ] && return 1
+        d=$parent
+    done
+}
+
+pick_work_parent() {
+    for candidate in \
+        ${SCOPE_REUSE_TMPDIR:+"$SCOPE_REUSE_TMPDIR"} \
+        ${TMP:+"$(printf '%s' "$TMP" | tr '\\' '/')"} \
+        ${TEMP:+"$(printf '%s' "$TEMP" | tr '\\' '/')"} \
+        /tmp; do
+        [ -n "$candidate" ] && [ -d "$candidate" ] || continue
+        inside_git_worktree "$candidate" && continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
 ulimit -c 0 2>/dev/null || :
-work=$(mktemp -d) || { echo "ERROR - nothing was checked (mktemp failed)"; exit 2; }
+work_parent=$(pick_work_parent) || {
+    echo "ERROR - nothing was checked (no host temp dir outside a git worktree found; set SCOPE_REUSE_TMPDIR)" >&2
+    exit 2
+}
+work=$(mktemp -d "$work_parent/scope-reuse.XXXXXX") || { echo "ERROR - nothing was checked (mktemp failed)"; exit 2; }
+if inside_git_worktree "$work"; then
+    rm -rf "$work"
+    work=""
+    echo "ERROR - nothing was checked (probe dir is inside a git worktree: $work_parent; set SCOPE_REUSE_TMPDIR to a dir outside any checkout)" >&2
+    exit 2
+fi
 if ! selftest; then
     echo "ERROR - nothing was checked (selftest failed)"
     exit 2

@@ -13,6 +13,10 @@ use compiler.frontend.core.if_val_pattern_policy.{parser_if_val_pattern_tag_admi
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_STRING_LIT}
 use compiler.core.tokens.{TOK_IDENT}
+use compiler.core.tokens.{TOK_FLOAT_LIT, TOK_SUFFIXED_INT, TOK_SUFFIXED_FLOAT, TOK_BOOL_LIT, TOK_NIL_LIT, TOK_KW_TRUE, TOK_KW_FALSE, TOK_KW_AWAIT}
+use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LEQ, TOK_GEQ}
+use compiler.core.ast.{expr_get_right, expr_unary, EXPR_INDEX}
+use compiler.core.ast.{EXPR_NULL_COALESCE, EXPR_CAST, EXPR_EXISTS_CHECK, EXPR_FORCE_UNWRAP, EXPR_TRY}
 use compiler.core.tokens.{TOK_KW_DYN}
 use compiler.core.tokens.{TOK_KW_VAL, TOK_KW_VAR, TOK_KW_FN}
 use compiler.core.tokens.{TOK_KW_ME, TOK_KW_EXTERN}
@@ -401,6 +405,227 @@ fn try_parse_bare_ident_string_call() -> (bool, i64):
     val bc_call_span = flat_span_new(bc_start, lex_token_start_get(), bc_line, bc_col)
     (true, expr_call(expr_ident(bc_name, bc_ident_span), bc_args, bc_call_span))
 
+# ===== Bare `expect` statement =====
+#
+# `expect <expr>` with no parentheses is the dominant assertion form of the
+# spec corpus (about 14,000 lines under test/). The Rust seed accepts it
+# through its statement-level no-paren call plus four expect-only rules
+# (src/compiler_rust/parser/src/expressions/no_paren.rs); the pure-Simple
+# frontend had none of them, so `expect n > 2` stopped the file with
+# "expected newline or ';' after statement". These functions give `expect`,
+# and only `expect`, the seed's meaning. The general no-paren call for other
+# callees is still absent here.
+#
+# The seed reads `(` and `[` as a call / an index only when they touch the
+# name. So the space decides:
+#   expect (a) and b    -> expect((a) and b)     the whole line is the subject
+#   expect [1, 2] == xs -> expect([1, 2] == xs)
+#   expect(a) == b      -> expect(a == b)        a call, then the rules of
+#   expect(a).to_equal(b)                        parse_bare_expect_tail
+# See doc/08_tracking/bug/db/selfhosted_parser_bare_expect_statement_rejected_2026-12-23.sdn.
+
+# Tokens that open the subject of `expect <subject>`. A subset of the seed's
+# `can_start_argument`. `-`, `+`, `*`, `&` continue `expect` as a binary
+# expression on the seed too and are left to parse_expr; a string goes
+# through try_parse_bare_ident_string_call as before. `spaced` is true when
+# the token does not touch the name.
+fn bare_expect_subject_can_start(kind: i64, tok_text: text, spaced: bool) -> bool:
+    if kind == TOK_IDENT or kind == TOK_INT_LIT or kind == TOK_FLOAT_LIT:
+        return true
+    if kind == TOK_SUFFIXED_INT or kind == TOK_SUFFIXED_FLOAT:
+        return true
+    if kind == TOK_BOOL_LIT or kind == TOK_NIL_LIT or kind == TOK_KW_TRUE or kind == TOK_KW_FALSE:
+        return true
+    if kind == TOK_KW_AWAIT:
+        return true
+    if spaced and (kind == TOK_LPAREN or kind == TOK_LBRACKET):
+        return true
+    kind == TOK_KW_NOT and tok_text == "not"
+
+# `expect <subject>` -> `expect(<subject>)`, the subject being ONE whole
+# expression (`expect a == b` is `expect(a == b)`, `expect not x` is
+# `expect(not x)`, `expect (a) or b` is `expect((a) or b)`). Called with the
+# identifier `expect` current. Returns (false, 0) with the token stream
+# untouched when the next token cannot open a subject.
+fn try_parse_bare_expect_call() -> (bool, i64):
+    val be_start = lex_token_start_get()
+    val be_end = lex_token_end_get()
+    val be_line = par_line_get()
+    val be_col = par_col_get()
+    val be_snap = lex_snapshot_save()
+    val (be_tok_n, be_tok_t) = parser_tok_save()
+    parser_advance()
+    val be_spaced = lex_token_start_get() > be_end
+    if not bare_expect_subject_can_start(par_kind_get(), par_text_get(), be_spaced):
+        lex_snapshot_rollback(be_snap)
+        parser_tok_restore(be_tok_n, be_tok_t)
+        return (false, 0)
+    lex_snapshot_commit(be_snap)
+    val be_subject = parse_expr()
+    val be_ident_span = flat_span_new(be_start, be_end, be_line, be_col)
+    val be_call_span = flat_span_new(be_start, lex_token_start_get(), be_line, be_col)
+    # `expect f(x).to_equal(y)` / `expect (s).to_contain(t)`: a matcher call
+    # that ends the subject is the assertion itself. The seed evaluates
+    # `<value>.to_equal(y)` with its built-in matcher; std.spec has matchers
+    # only on the value expect() returns, so the receiver is the subject.
+    if expr_get_tag(be_subject) == EXPR_METHOD_CALL and bare_expect_matcher_word(expr_get_str(be_subject)):
+        var be_recv_args: [i64] = []
+        be_recv_args.push(expr_get_left(be_subject))
+        val be_recv_call = expr_call(expr_ident("expect", be_ident_span), be_recv_args, be_call_span)
+        return (true, expr_method_call(be_recv_call, expr_get_str(be_subject), expr_get_args(be_subject), be_call_span))
+    var be_args: [i64] = []
+    be_args.push(be_subject)
+    (true, expr_call(expr_ident("expect", be_ident_span), be_args, be_call_span))
+
+# `expect(<one unnamed argument>)`: the only shape the rules below rewrite.
+fn expr_is_bare_expect_call(eid: i64) -> bool:
+    if expr_get_tag(eid) != EXPR_CALL:
+        return false
+    val callee = expr_get_left(eid)
+    if expr_get_tag(callee) != EXPR_IDENT or expr_get_str(callee) != "expect":
+        return false
+    if expr_get_args(eid).len() != 1:
+        return false
+    val names = expr_get_arg_names(eid)
+    names.len() == 0 or names[0] == ""
+
+# The matcher words the seed folds (BDD_MATCHER_WORDS in no_paren.rs). Any
+# other word keeps its meaning.
+fn bare_expect_matcher_word(name: text) -> bool:
+    if name == "to_equal" or name == "to_be" or name == "to_contain" or name == "to_include":
+        return true
+    if name == "to_be_truthy" or name == "to_be_falsy" or name == "to_be_true" or name == "to_be_false":
+        return true
+    if name == "to_be_nil" or name == "to_be_none" or name == "to_be_greater_than" or name == "to_be_less_than":
+        return true
+    if name == "to_be_greater_than_or_equal" or name == "to_be_gte" or name == "to_be_less_than_or_equal" or name == "to_be_lte":
+        return true
+    if name == "to_start_with" or name == "to_end_with" or name == "to_not_equal" or name == "to_not_contain":
+        return true
+    name == "to_not_include" or name == "to_not_be_nil"
+
+# `expect(a)` with `tail` put inside the parentheses.
+fn bare_expect_rewrap(inner_call: i64, new_subject: i64) -> i64:
+    var rewrap_args: [i64] = []
+    rewrap_args.push(new_subject)
+    expr_call(expr_get_left(inner_call), rewrap_args, expr_get_span(inner_call))
+
+# `xs.contains(expect(a))`, the parsed form of `expect(a) in xs`.
+fn expr_is_contains_of_bare_expect(eid: i64) -> bool:
+    if expr_get_tag(eid) != EXPR_METHOD_CALL or expr_get_str(eid) != "contains":
+        return false
+    val contains_args = expr_get_args(eid)
+    contains_args.len() == 1 and expr_is_bare_expect_call(contains_args[0])
+
+fn bare_expect_contains_inside(eid: i64) -> i64:
+    val inner_call = expr_get_args(eid)[0]
+    var inner_args: [i64] = []
+    inner_args.push(expr_get_args(inner_call)[0])
+    expr_method_call(expr_get_left(eid), "contains", inner_args, expr_get_span(eid))
+
+# True when a bare `expect(..)` is an operand of a larger expression instead
+# of the statement itself or the receiver of a matcher chain:
+# `expect(a) and b`, `expect(xs)[0] == 1`, `expect(a + b) * 2 == c`. The call
+# would run on `a` alone and the rest would be computed and dropped.
+fn bare_expect_is_buried(eid: i64) -> bool:
+    var chain_root = eid
+    for _chain in 0..64:
+        val chain_tag = expr_get_tag(chain_root)
+        if chain_tag == EXPR_METHOD_CALL or chain_tag == EXPR_FIELD_ACCESS:
+            chain_root = expr_get_left(chain_root)
+        else:
+            break
+    if expr_is_bare_expect_call(chain_root):
+        return false
+    var spine = eid
+    for _spine in 0..64:
+        if spine < 0:
+            return false
+        if expr_is_bare_expect_call(spine):
+            return true
+        val spine_tag = expr_get_tag(spine)
+        if spine_tag == EXPR_METHOD_CALL and expr_is_contains_of_bare_expect(spine):
+            return true
+        # `expect(a) |> f` is the call `f(expect(a))`: the statement began with
+        # the word `expect`, so a call of another name can only be a pipe.
+        if spine_tag == EXPR_CALL:
+            val piped = expr_get_args(spine)
+            if piped.len() > 0 and expr_is_bare_expect_call(piped[0]):
+                return true
+        if spine_tag == EXPR_BINARY or spine_tag == EXPR_UNARY or spine_tag == EXPR_METHOD_CALL or spine_tag == EXPR_FIELD_ACCESS or spine_tag == EXPR_INDEX or spine_tag == EXPR_CALL:
+            spine = expr_get_left(spine)
+        elif spine_tag == EXPR_NULL_COALESCE or spine_tag == EXPR_CAST or spine_tag == EXPR_EXISTS_CHECK or spine_tag == EXPR_FORCE_UNWRAP or spine_tag == EXPR_TRY:
+            # `expect(a) ?? b`, `expect(a) as T`, `expect(a).?`, `expect(a)!`, `expect(a)?`
+            spine = expr_get_left(spine)
+        else:
+            return false
+    false
+
+# The rest of a statement that starts with `expect`, as the seed reads it:
+#   expect(a) == c          -> expect(a == c)           a comparison whose left
+#   expect(a) in xs            side is the bare call belongs to the argument
+#   expect x to_equal y     -> expect(x).to_equal(y)    matcher word; also after
+#   expect(x) to_equal y       a parenthesised subject, and with no argument
+#   expect x to eq(1)       -> expect(x).to(eq(1))      `to` / `not_to`; also
+#   expect x to eq 1           with the matcher call written bare
+# Any other expression around a bare `expect(a)` (`expect(a) and b`) is an
+# error here. The seed accepts it and asserts `a` alone, which leaves the
+# rest unchecked without a word; write `expect (a) and b` or `expect(a and b)`.
+fn parse_bare_expect_tail(parsed: i64) -> i64:
+    var e = parsed
+    if expr_get_tag(e) == EXPR_BINARY and expr_is_bare_expect_call(expr_get_left(e)):
+        val cmp_op = expr_get_int(e)
+        if cmp_op == TOK_EQ or cmp_op == TOK_NEQ or cmp_op == TOK_LT or cmp_op == TOK_GT or cmp_op == TOK_LEQ or cmp_op == TOK_GEQ or cmp_op == TOK_KW_IS:
+            val inner_call = expr_get_left(e)
+            e = bare_expect_rewrap(inner_call, expr_binary(cmp_op, expr_get_args(inner_call)[0], expr_get_right(e), 0))
+    elif expr_is_contains_of_bare_expect(e):
+        e = bare_expect_rewrap(expr_get_args(e)[0], bare_expect_contains_inside(e))
+    elif expr_get_tag(e) == EXPR_UNARY and expr_get_int(e) == TOK_KW_NOT and expr_is_contains_of_bare_expect(expr_get_left(e)):
+        val not_in_contains = expr_get_left(e)
+        e = bare_expect_rewrap(expr_get_args(not_in_contains)[0], expr_unary(TOK_KW_NOT, bare_expect_contains_inside(not_in_contains), 0))
+    if expr_is_bare_expect_call(e) and par_kind_get() == TOK_IDENT and bare_expect_matcher_word(par_text_get()):
+        val matcher_name = par_text_get()
+        parser_advance()
+        var matcher_args: [i64] = []
+        val mk = par_kind_get()
+        if mk != TOK_NEWLINE and mk != TOK_DEDENT and mk != TOK_EOF and mk != TOK_SEMICOLON and mk != TOK_COLON:
+            matcher_args.push(parse_expr())
+        e = expr_method_call(e, matcher_name, matcher_args, expr_get_span(e))
+    # `expect(x).to eq(1)`: the same infix step written after a dot. The
+    # expression parser stopped at the matcher, with `.to` as a field read.
+    var dotted_infix = ""
+    if expr_get_tag(e) == EXPR_FIELD_ACCESS and (expr_get_str(e) == "to" or expr_get_str(e) == "not_to") and par_kind_get() == TOK_IDENT:
+        dotted_infix = expr_get_str(e)
+        e = expr_get_left(e)
+    while dotted_infix != "" or (par_kind_get() == TOK_IDENT and (par_text_get() == "to" or par_text_get() == "not_to")):
+        var infix_name = dotted_infix
+        if dotted_infix == "":
+            infix_name = par_text_get()
+            parser_advance()
+        dotted_infix = ""
+        var infix_args: [i64] = []
+        # The matcher itself may be written without parentheses (`to eq 1`).
+        var infix_arg = parse_expr()
+        if expr_get_tag(infix_arg) == EXPR_IDENT and (par_kind_get() == TOK_STRING_LIT or bare_expect_subject_can_start(par_kind_get(), par_text_get(), true)):
+            var eq_args: [i64] = []
+            eq_args.push(parse_expr())
+            infix_arg = expr_call(infix_arg, eq_args, expr_get_span(infix_arg))
+        infix_args.push(infix_arg)
+        e = expr_method_call(e, infix_name, infix_args, expr_get_span(e))
+    if bare_expect_is_buried(e):
+        parser_error("expect(...) is an operand of a larger expression, so only its argument would be asserted; write `expect <expression>` or put the whole expression inside the parentheses")
+    e
+
+# A statement that starts with the identifier `expect` (current token), in
+# a block or at module level.
+fn parse_expect_statement_expr() -> i64:
+    val (be_matched, be_call) = try_parse_bare_expect_call()
+    if be_matched:
+        return parse_bare_expect_tail(be_call)
+    val (bc_matched, bc_call) = try_parse_bare_ident_string_call()
+    val parsed = if bc_matched: bc_call else: parse_expr()
+    parse_bare_expect_tail(parsed)
+
 fn try_parse_ident_colon_block_call(callee_expr: i64) -> (bool, i64):
     """Parse a bare `ident:\\n <block>` statement as a zero-arg colon-block call."""
     if par_kind_get() != TOK_COLON or expr_get_tag(callee_expr) != EXPR_IDENT:
@@ -546,6 +771,9 @@ fn parse_block_lexical_body() -> [i64]:
     var kind = par_kind_get()
     if kind == 181:
         # Multi-line indented block
+        val blk_enter_snap = lex_snapshot_save()
+        val blk_in_brackets = blk_enter_snap.nums[5] > 0
+        lex_snapshot_commit(blk_enter_snap)
         parser_advance()
         var i: i64 = 0 - 1
         while true:
@@ -556,6 +784,12 @@ fn parse_block_lexical_body() -> [i64]:
                 parser_advance()
                 break
             if kind == 190:
+                break
+            if blk_in_brackets and (kind == TOK_COMMA or kind == TOK_RPAREN or kind == TOK_RBRACKET or kind == TOK_RBRACE):
+                # Inside enclosing brackets, the closer or comma can sit on the
+                # last line of a nested block with no DEDENT emitted yet; pop
+                # this block's indent and leave the delimiter for the caller.
+                lex_pop_indent()
                 break
             if else_allowed and stmts.len() > 0 and (kind == 41 or kind == 42):
                 # `else:`/`elif` on its own continuation line, same indent as
@@ -1582,8 +1816,11 @@ fn parse_statement() -> i64:
             return stmt_assign_stmt(expr_ident(walrus_name, assign_span), assign_value, assign_span)
         lex_snapshot_rollback(assign_snap)
         parser_tok_restore(assign_nums, assign_text)
-        val (bc_matched, bc_call) = try_parse_bare_ident_string_call()
-        expression = if bc_matched: bc_call else: parse_expr()
+        if walrus_name == "expect":
+            expression = parse_expect_statement_expr()
+        else:
+            val (bc_matched, bc_call) = try_parse_bare_ident_string_call()
+            expression = if bc_matched: bc_call else: parse_expr()
     elif kind == 54:
         val await_start = lex_token_start_get()
         val await_end = lex_token_end_get()
@@ -2166,6 +2403,10 @@ fn parse_for_binding_name() -> text:
         parser_expect(6)
         return name
     val kind_name = tok_kind_name(par_kind_get())
+    if par_kind_get() == 20:
+        parser_error("keyword `fn` cannot be used as a loop variable name; choose another name")
+        parser_advance()
+        return kind_name
     if keyword_lookup(kind_name) == par_kind_get():
         parser_advance()
         return kind_name
@@ -3248,7 +3489,7 @@ fn parse_gpu_launch_stmt() -> i64:
 
 # ===== Exports =====
 export parse_block, parse_statement, parse_trailing_colon_block_arg
-export try_parse_bare_ident_string_call, try_parse_ident_colon_block_call, parse_assert_call
+export try_parse_bare_ident_string_call, try_parse_ident_colon_block_call, parse_assert_call, parse_expect_statement_expr
 export parse_val_decl_stmt, parse_lazy_val_decl_stmt, parse_var_decl_stmt
 export var_no_init_default_expr, fixed_array_no_init_default_expr, no_init_dynamic_array_error
 export struct_zero_expr_v1

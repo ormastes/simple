@@ -1,6 +1,6 @@
 # HIR item lowering - module, import, and bootstrap-flat lowering.
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_copy}
-use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1}
+use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1, HirImportedNodeClassV1}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_field_init_check_with_imports_v1, required_init_effective_mode_v1,
     hir_async_immutable_attr_v1, hir_requires_ready_attr_v1, RequiredInitReportV1}
 use compiler.hir.hir_lowering._Items.module_lowering.*
@@ -153,7 +153,7 @@ impl HirLowering:
         # Keep it Unknown; the driver always installs an authenticated owner.
         if self.module_filename == "": return
         val source_path = self.owner_canonical_source_path_v1()
-        if source_path == "" and hir_module_path_is_scv_snapshot_v1(self.module_filename):
+        if source_path == "" and hir_module_path_is_scv_snapshot_v1(self.module_source_path_v1()):
             return
         val owner = hir_symbol_owner_module(self.module_filename)
         val bound = self.symbols.bind_declaration_origin_v1(id, owner, source_name,
@@ -172,7 +172,7 @@ impl HirLowering:
             # skipped the bind by design). Mirror the escape predicates so the
             # sanity snapshot can skip; real module builds keep this fail-closed
             # error for unexpected skips.
-            if hir_module_path_is_scv_snapshot_v1(self.module_filename) or (hir_module_env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1":
+            if hir_module_path_is_scv_snapshot_v1(self.module_source_path_v1()) or (hir_module_env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1":
                 return
             # Diagnostic for native_hir_defining_module_empty_local_decls_2026-11-17:
             # Ok(false) has three causes (empty modifier, key/name mismatch,
@@ -201,6 +201,17 @@ impl HirLowering:
     # error (default), read once per process; a module raises it with
     # The stricter module or process setting governs ordinary classes.
     # Async-managed declarations and imports are checked in every mode.
+    # The imported classes that opted in with `@node_tree`, for access sites.
+    fn imported_node_classes_v1() -> [HirImportedNodeClassV1]:
+        var found: [HirImportedNodeClassV1] = []
+        for symbol_id in self.imported_required_init.keys():
+            val imported = self.imported_required_init[symbol_id]
+            if imported.tree != "":
+                val parts = imported.name.split(".")
+                found.push(HirImportedNodeClassV1(symbol: symbol_id, name: parts[parts.len() - 1],
+                    tree: imported.tree, fields: imported.fields.map(\f: f.name)))
+        found
+
     me hir_required_init_apply_v1(built: HirModule, parser_classes: Dict<text, ParserClass>, module_mode: text,
             parser_functions: Dict<text, ParserFunction> = {}, parser_impls: [Impl] = []):
         val mode = required_init_effective_mode_v1(module_mode)
@@ -387,7 +398,10 @@ impl HirLowering:
         val trace_owner = (hir_module_env_get("SIMPLE_HIR_ENUM_OWNER_TRACE") ?? "") == "1"
         if trace_owner:
             eprint("[enum-owner-trace] ROWS-MISS name={local_name} raw={raw} rows={self.imported_enum_owner_rows.len()}")
-        if not rt_dict_contains(self.symbols.symbols, raw):
+        # Use `.has(...)` (native Dict lowering emits rt_dict_contains != 0);
+        # direct extern rt_dict_contains returns false for i64 keys on the
+        # Rust seed interpreter.
+        if not self.symbols.symbols.has(raw):
             if trace_owner:
                 eprint("[enum-owner-trace] MISSING-BY-CONTAINS name={local_name} raw={raw}")
             return ""
@@ -549,6 +563,7 @@ impl HirLowering:
             self.resolve_package_sibling_symbols(module)
             self.registering_sibling_symbols = false
             self.registering_import_symbols = false
+            self.record_import_name_bindings_v1()
             hir_phase_profile_add(HIR_PROF_IMPORTS, prof_imports_started)
             if bootstrap_diag:
                 eprint("[hir-lower] resolve_import_symbols:done module={module.name}")
@@ -935,7 +950,7 @@ impl HirLowering:
             val built_bootstrap = HirModule(
                 local_annotation_provenance: hir_local_annotation_copy(self.local_annotation_provenance),
                 name: module.name,
-                path: self.module_filename,
+                path: self.module_source_path_v1(),
                 imports: bootstrap_imports,
                 exports: bootstrap_exports,
                 domain_blocks: bootstrap_domain_blocks,
@@ -961,9 +976,10 @@ impl HirLowering:
                 representation_declarations: module.representation_declarations,
                 extend_enums: [],
                 nogc_strict: module.nogc_strict,
-                attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
+                attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
             )
             self.hir_required_init_apply_v1(built_bootstrap, module.classes, module.required_init_mode, module.functions, module.impls)
+            self.report_import_name_conflicts_v1()
             return built_bootstrap
 
         val lower_module_classes = module.classes
@@ -1102,7 +1118,7 @@ impl HirLowering:
         val built = HirModule(
             local_annotation_provenance: hir_local_annotation_copy(self.local_annotation_provenance),
             name: module.name,
-            path: self.module_filename,
+            path: self.module_source_path_v1(),
             imports: imports,
             exports: exports,
             domain_blocks: domain_blocks,
@@ -1128,7 +1144,8 @@ impl HirLowering:
             extend_enums: hir_extend_enums,
             representation_declarations: module.representation_declarations,
             nogc_strict: module.nogc_strict,
-            attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
+            attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
         )
         self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode, module.functions, module.impls)
+        self.report_import_name_conflicts_v1()
         built

@@ -1755,7 +1755,17 @@ fn compile_inline_array_set_word<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, store_block, &[], done_block, &[zero]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        zero,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -2671,9 +2681,91 @@ fn brif_in_bounds_or_report<M: Module>(
     // `done_block` with a constant made after the call, like the readers' own
     // cold slow path, so nothing is kept live across the call.
     if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
-        let unreachable_result = builder.ins().iconst(types::I64, 0);
+        let result_type = builder.func.dfg.value_type(oob);
+        let unreachable_result = builder.ins().iconst(result_type, 0);
         builder.ins().jump(done_block, &[unreachable_result]);
     }
+}
+
+/// The bounds branch of an inlined writer. A writer without a `dest` is the
+/// assignment `a[i] = v`: outside the array it is the runtime error of the read
+/// `a[i]`. One with a `dest` (`a.set(i, v)`) answers false.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+#[allow(clippy::too_many_arguments)]
+fn brif_store_in_bounds<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    in_bounds: Value,
+    store_block: Block,
+    done_block: Block,
+    not_stored: Value,
+    array: Value,
+    index: Value,
+) {
+    if dest.is_none() {
+        brif_in_bounds_or_report(ctx, builder, in_bounds, store_block, done_block, not_stored, array, index);
+    } else {
+        builder.ins().brif(in_bounds, store_block, &[], done_block, &[not_stored]);
+    }
+}
+
+/// `a[i] = v` through an out-of-line writer, which answers false when it wrote
+/// nothing: outside an array that is the runtime error of the read `a[i]`. A
+/// receiver that is not an array keeps the writer's own rule.
+/// `rt_index_set` takes the index as a tagged value, the typed writers raw.
+/// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+fn report_dropped_index_store<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    writer: &str,
+    stored: Value,
+    array: Value,
+    index: Value,
+) {
+    let index_is_tagged = match writer {
+        "rt_index_set" => true,
+        "rt_typed_words_u64_set" | "rt_typed_words_i64_set" | "rt_typed_f64_set" => false,
+        _ => return,
+    };
+    if !jit_reports_runtime_errors(ctx) {
+        return;
+    }
+    let dropped_block = builder.create_block();
+    let heap_block = builder.create_block();
+    let report_block = builder.create_block();
+    let done_block = builder.create_block();
+    for block in [dropped_block, heap_block, report_block] {
+        builder.set_cold_block(block);
+    }
+    builder.ins().brif(stored, done_block, &[], dropped_block, &[]);
+
+    builder.switch_to_block(dropped_block);
+    builder.seal_block(dropped_block);
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    builder.ins().brif(is_heap, heap_block, &[], done_block, &[]);
+
+    builder.switch_to_block(heap_block);
+    builder.seal_block(heap_block);
+    let ptr_bits = builder.ins().band_imm(array, !7i64);
+    let object_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+    builder.ins().brif(is_array, report_block, &[], done_block, &[]);
+
+    builder.switch_to_block(report_block);
+    builder.seal_block(report_block);
+    let raw_index = if index_is_tagged {
+        call_runtime_1(ctx, builder, "rt_value_unbox_int", index)
+    } else {
+        index
+    };
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, raw_index]) {
+        builder.ins().jump(done_block, &[]);
+    }
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
 }
 
 /// The entry of a typed word reader (`[i64]`, `[u32]`, `[u64]`): branch to
@@ -3177,9 +3269,17 @@ fn compile_inline_typed_words_u32_set<M: Module>(
         .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
     let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
     let in_bounds = builder.ins().band(ge_zero, lt_len);
-    builder
-        .ins()
-        .brif(in_bounds, store_block, &[], done_block, &[false_value]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        false_value,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -3681,9 +3781,17 @@ fn compile_inline_bytes_u8_set<M: Module>(
         .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
     let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
     let in_bounds = builder.ins().band(ge_zero, lt_len);
-    builder
-        .ins()
-        .brif(in_bounds, store_block, &[], done_block, &[false_value]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        false_value,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -5109,6 +5217,11 @@ pub fn compile_call<M: Module>(
         let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
         let arg_vals = adapt_args_to_signature_with_signedness(builder, runtime_ref, arg_vals, Some(&arg_signed));
         let call = adapted_call(builder, runtime_ref, &arg_vals);
+        if let (None, Some(&stored), &[array, index, _]) =
+            (dest, builder.inst_results(call).first(), arg_vals.as_slice())
+        {
+            report_dropped_index_store(ctx, builder, sffi_name, stored, array, index);
+        }
         if !freed_text_copies.is_empty() {
             // `rt_string_free` leaves shared strings (the len <= 1 cache) alone.
             let free_ref = ctx

@@ -12,6 +12,12 @@ use compiler.types.type_infer_types.*
 use compiler.types.type_infer_types.{HmInferContext, HmPendingBoundCall}
 use compiler.types.type_infer.generic_calls.*
 
+fn dict_key_method_name(method_name: text) -> bool:
+    """The dictionary methods whose first argument is a key; `in` arrives as `contains`."""
+    match method_name:
+        case "get" | "get_or" | "contains" | "contains_key" | "has" | "has_key" | "remove" | "delete" | "set" | "insert": true
+        case _: false
+
 fn result_builtin_method_name(method_name: text) -> bool:
     """True for the members of Result (and universal object methods) that need no impl."""
     val members = ["is_ok", "is_err", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_err",
@@ -355,8 +361,8 @@ impl HmInferContext:
                 # Option accessors on a receiver that can never be optional.
                 # Mirrors infer_option_pattern's scrutinee rule (same bug row):
                 # the flat runtime encoding makes this undecidable at run time.
-                val recv_resolved = self.resolve(receiver_ty)
                 val is_option_method_name = (method_name == "unwrap" or method_name == "unwrap_or" or method_name == "expect" or method_name == "is_some" or method_name == "is_none")
+                val recv_resolved = self.resolve(if is_option_method_name: self.unnarrowed_optional_type(receiver, receiver_ty) else: receiver_ty)
                 if is_option_method_name:
                     val never_optional = match recv_resolved.kind:
                         case Int(_, _) | Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit | Tuple(_) | Array(_, _) | Slice(_) | Dict(_, _) | Function(_, _, _): true
@@ -468,6 +474,10 @@ impl HmInferContext:
                             val stores_element = method_name == "push" or method_name == "append" or (method_name == "insert" and argument_index == 1)
                             if stores_element and argument_index == argument_count - 1:
                                 self.report_array_push_crossing(method_name, receiver_ty, argument_ty, span)
+                            if argument_index == 0 and dict_key_method_name(method_name):
+                                match self.resolve(receiver_ty).kind:
+                                    case Dict(key_ty, _): self.report_optional_dict_key("method {method_name}", key_ty, argument_ty, args[argument_index].value, span)
+                                    case _: pass
                     argument_index = argument_index + 1
 
                 if needs_trait_obligation:

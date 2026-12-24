@@ -297,6 +297,14 @@ impl<'a> MirLowerer<'a> {
                 ty: declared_ty,
                 value,
             } => {
+                if value.as_ref().is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_plain_scalar_join(v)) {
+                    self.plain_join_locals.insert(*local_index);
+                }
+                if let (Some(filled), Some(HirExprKind::MethodCall { method, args, .. })) =
+                    (self.accessor_option_locals.get_mut(local_index), value.as_ref().map(|v| &v.kind))
+                {
+                    *filled = args.is_empty() && matches!(method.as_str(), "first" | "last" | "pop");
+                }
                 let mut effective_declared_ty = *declared_ty;
                 self.with_func(|func, _| {
                     let param_count = func.params.len();
@@ -2060,6 +2068,15 @@ impl<'a> MirLowerer<'a> {
                     receiver, method, args, ..
                 } = &expr.kind
                 {
+                    if method == "insert" && args.len() == 2 {
+                        let receiver_ty = self.recover_receiver_type(receiver);
+                        if self.receiver_is_array(receiver, receiver_ty) {
+                            let array = self.lower_array_insert(receiver, args, receiver_ty)?;
+                            self.release_stmt_temp_structs_from(stmt_temp_base)?;
+                            self.last_expr_value = Some(array);
+                            return Ok(());
+                        }
+                    }
                     if (method == "push" || method == "append") && args.len() == 1 {
                         if self.is_dead_append_array_local(receiver) {
                             let arg_reg = self.lower_expr(&args[0])?;

@@ -1,0 +1,60 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl
+# @req REQ-SSPEC-UNIT
+"""
+# LLVM backend: Compose, Parallel, and LayerConnect fail closed
+
+Regression for `llvm_function_operators_call_missing_runtime_2026-12-22`:
+instead of emitting calls to nonexistent `@__simple_runtime_compose`,
+`@__simple_runtime_parallel`, and `@__simple_runtime_layer_connect`,
+`MirToLlvm` records an explicit `codegen_error` matching `codegen.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn _fn_op_ir(inst_kind: MirInstKind) -> text:
+    val dest = LocalId(id: 0)
+    val function = MirFunction(
+        symbol: SymbolId(id: 9), name: "test_fn_op",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [MirLocal(id: dest, name: Some("result"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [MirInst(kind: inst_kind, span: nil)],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(dest))))],
+        entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[function.symbol] = function
+    val module = MirModule(name: "fn_ops", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("fn_ops", CodegenTarget.X86_64, nil)
+    translator.translate_module(module)
+
+describe "LLVM function composition operators fail closed":
+    it "records a codegen error instead of calling @__simple_runtime_compose":
+        val fwd = _fn_op_ir(MirInstKind.Compose(LocalId(id: 0), mir_operand_const_int(0), mir_operand_const_int(0), true))
+        expect(fwd).to_contain("simple_llvm_codegen_error")
+        expect(fwd).to_contain("function composition (forward) requires runtime function values")
+        expect(fwd.contains("__simple_runtime_compose")).to_equal(false)
+
+        val bwd = _fn_op_ir(MirInstKind.Compose(LocalId(id: 0), mir_operand_const_int(0), mir_operand_const_int(0), false))
+        expect(bwd).to_contain("simple_llvm_codegen_error")
+        expect(bwd).to_contain("function composition (backward) requires runtime function values")
+        expect(bwd.contains("__simple_runtime_compose")).to_equal(false)
+
+    it "records a codegen error instead of calling @__simple_runtime_parallel":
+        val ir = _fn_op_ir(MirInstKind.Parallel(LocalId(id: 0), [mir_operand_const_int(0), mir_operand_const_int(0)]))
+        expect(ir).to_contain("simple_llvm_codegen_error")
+        expect(ir).to_contain("parallel execution requires async runtime")
+        expect(ir.contains("__simple_runtime_parallel")).to_equal(false)
+
+    it "records a codegen error instead of calling @__simple_runtime_layer_connect":
+        val ir = _fn_op_ir(MirInstKind.LayerConnect(LocalId(id: 0), mir_operand_const_int(0), mir_operand_const_int(0)))
+        expect(ir).to_contain("simple_llvm_codegen_error")
+        expect(ir).to_contain("layer connection requires ML runtime")
+        expect(ir.contains("__simple_runtime_layer_connect")).to_equal(false)

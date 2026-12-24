@@ -35,6 +35,22 @@ type VRegTypes = std::collections::HashMap<crate::mir::VReg, crate::hir::TypeId>
 #[cfg(not(feature = "llvm"))]
 type VRegMap = std::collections::HashMap<crate::mir::VReg, ()>;
 
+/// The writers that lowering emits for the assignment `a[i] = v`.
+#[cfg(feature = "llvm")]
+fn is_index_store(name: &str, arg_count: usize) -> bool {
+    arg_count == 3
+        && matches!(
+            name,
+            "rt_index_set"
+                | "rt_array_set_text"
+                | "rt_typed_bytes_u8_set"
+                | "rt_typed_f64_set"
+                | "rt_typed_words_u32_set"
+                | "rt_typed_words_u64_set"
+                | "rt_typed_words_i64_set"
+        )
+}
+
 #[cfg(feature = "llvm")]
 fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<crate::hir::TypeId> {
     use crate::hir::TypeId;
@@ -627,6 +643,100 @@ impl LlvmBackend {
             .build_select(is_bool, raw_bool, int_or_value, "unbox_scalar")
             .map_err(|e| crate::error::factory::llvm_build_failed("unbox scalar", &e))?;
         Ok(unboxed)
+    }
+
+    /// `a[i] = v` whose writer answered false: outside an array that is the
+    /// runtime error of the read `a[i]`; a receiver that is not an array keeps
+    /// the writer's own rule. Twin: Cranelift's `report_dropped_index_store`.
+    /// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+    #[cfg(feature = "llvm")]
+    fn report_dropped_index_store(
+        &self,
+        stored: inkwell::values::BasicValueEnum<'static>,
+        args: &[crate::mir::VReg],
+        index_is_tagged: bool,
+        vreg_map: &VRegMap,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<(), CompileError> {
+        let failed = |what: &str, e: &dyn std::fmt::Display| crate::error::factory::llvm_build_failed(what, e);
+        let word = self.runtime_int_type();
+        let byte = self.context_ref().i8_type();
+        let function = builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| failed("index store", &"builder is not inside a function"))?;
+        let [dropped, heap, report, done] = ["store_dropped", "store_heap", "store_oob", "store_done"]
+            .map(|name| self.context_ref().append_basic_block(function, name));
+        let stored = stored.into_int_value();
+        let is_dropped = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, stored, stored.get_type().const_zero(), "store_is_dropped")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_dropped, dropped, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(dropped);
+        let array = self
+            .coerce_value_to_type(self.get_vreg(&args[0], vreg_map)?, Some(word.into()), builder)?
+            .into_int_value();
+        let index = self
+            .coerce_value_to_type(self.get_vreg(&args[1], vreg_map)?, Some(word.into()), builder)?
+            .into_int_value();
+        let tag = builder
+            .build_and(array, word.const_int(7, false), "store_tag")
+            .map_err(|e| failed("and", &e))?;
+        let is_heap = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, tag, word.const_int(1, false), "store_is_heap")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_heap, heap, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(heap);
+        let header = builder
+            .build_and(array, word.const_int(!7u64, false), "store_header")
+            .map_err(|e| failed("and", &e))?;
+        let header = builder
+            .build_int_to_ptr(header, self.context_ref().ptr_type(inkwell::AddressSpace::default()), "store_ptr")
+            .map_err(|e| failed("inttoptr", &e))?;
+        let object_type = builder
+            .build_load(byte, header, "store_object_type")
+            .map_err(|e| failed("load", &e))?
+            .into_int_value();
+        let is_array = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, object_type, byte.const_int(2, false), "store_is_array")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_array, report, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(report);
+        let index: inkwell::values::BasicMetadataValueEnum = if index_is_tagged {
+            let untag = module.get_function("rt_value_unbox_int").unwrap_or_else(|| {
+                module.add_function("rt_value_unbox_int", word.fn_type(&[word.into()], false), None)
+            });
+            builder
+                .build_call(untag, &[index.into()], "store_index")
+                .map_err(|e| failed("rt_value_unbox_int", &e))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| failed("rt_value_unbox_int", &"returned no value"))?
+                .into()
+        } else {
+            index.into()
+        };
+        let trap = module.get_function("rt_trap_index_oob").unwrap_or_else(|| {
+            let fn_type = self.context_ref().void_type().fn_type(&[word.into(), word.into()], false);
+            module.add_function("rt_trap_index_oob", fn_type, None)
+        });
+        builder
+            .build_call(trap, &[array.into(), index], "")
+            .map_err(|e| failed("rt_trap_index_oob", &e))?;
+        builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+
+        builder.position_at_end(done);
+        Ok(())
     }
 
     /// Packed `[f64]` accessors (`rt_typed_f64_at/_set/_push`) pass and return
@@ -1457,8 +1567,16 @@ impl LlvmBackend {
 
             // Calls
             MirInst::Call { dest, target, args } => {
-                if !self.compile_typed_f64_array_call(*dest, target.name(), args, vreg_map, builder, module)? {
-                    self.compile_call(*dest, target, args, vreg_map, vreg_types, builder, module)?;
+                // `a[i] = v`: ask the writer for its answer.
+                let stored = (dest.is_none() && self.jit_runtime_errors && is_index_store(target.name(), args.len()))
+                    .then_some(crate::mir::VReg(u32::MAX));
+                let dest = dest.or(stored);
+                if !self.compile_typed_f64_array_call(dest, target.name(), args, vreg_map, builder, module)? {
+                    self.compile_call(dest, target, args, vreg_map, vreg_types, builder, module)?;
+                }
+                if let Some(stored) = stored.and_then(|reg| vreg_map.remove(&reg)) {
+                    let index_is_tagged = target.name() == "rt_index_set";
+                    self.report_dropped_index_store(stored, args, index_is_tagged, vreg_map, builder, module)?;
                 }
             }
             MirInst::InlineAsm {

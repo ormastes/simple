@@ -65,7 +65,7 @@ use compiler.frontend.core.static_lock_level_metadata.{lock_level_metadata_promo
 # Import from sibling split modules
 use compiler.frontend.core.parser_expr.{parse_expr, parse_int_text}
 use compiler.frontend.core.parser_stmts.{parse_block, parse_if_expr, parse_for_expr, parse_while_expr}
-use compiler.frontend.core.parser_stmts.{parse_trailing_colon_block_arg, try_parse_bare_ident_string_call, try_parse_ident_colon_block_call, parse_assert_call}
+use compiler.frontend.core.parser_stmts.{parse_trailing_colon_block_arg, try_parse_bare_ident_string_call, try_parse_ident_colon_block_call, parse_assert_call, parse_expect_statement_expr}
 use compiler.core.ast.{EXPR_CALL, EXPR_METHOD_CALL, expr_get_tag}
 use compiler.core.tokens.{TOK_COLON}
 use compiler.core.ast.{macro_fact_def_push}
@@ -891,7 +891,9 @@ fn module_bind_source_decl_row_v1(source_id: i64, observation_row: i64) -> ():
         return
     TOP_LEVEL_VISIBILITY_DECL_IDS_V1[observation_row] = source_id
 
-fn parse_top_level_visibility() -> text:
+# reason: the visibility word itself, as the declaration pool stores it
+@allow(primitive_api)
+pub fn parse_top_level_visibility() -> text:
     if par_kind_get() == 29:
         parser_advance()
         if par_kind_get() == 140:
@@ -1371,6 +1373,10 @@ pub fn parser_parse_member_attribute() -> bool:
             PENDING_MEMBER_ATTRS.push(attr_name)
         else:
             PENDING_MEMBER_ATTRS.push(attr_name + "(" + member_raw_args + ")")
+    else:
+        # Name only, for AOP `attr(...)`: no member attribute gains a meaning
+        # here (common attribute_written_name).
+        PENDING_MEMBER_ATTRS.push("join_point(" + attr_name + ")")
     parser_skip_newlines_and_semicolons()
     true
 
@@ -1440,6 +1446,10 @@ fn parser_pending_asm_placement() -> text:
             # (frontend/join_point_attr_registry). Name-only: no argument is
             # reinterpreted, and every existing consumer matches by name.
             out.push(spelling)
+        else:
+            # Same for `@role("admin")`: the name only, under a carrier that no
+            # other consumer reads (common attribute_written_name).
+            out.push("join_point(" + attr_name + ")")
     out.join("|")
 
 pub fn parser_pending_member_asm_placement() -> text:
@@ -2559,6 +2569,7 @@ pub fn parse_module_body() -> ():
                 pass_dn
         elif par_kind_get() == 6 and par_text_get() == "unit" and current_ident_is_unit_decl():
             parse_unit_decl_after_keyword_v1()
+            parser_reset_pending_vhdl_decorators()
         elif par_kind_get() == 219:
             # newunit UserId: i64 as uid -- deprecated spelling of `unit`.
             # Lowers into the same canonical record (legacy_origin "newunit")
@@ -2580,6 +2591,7 @@ pub fn parse_module_body() -> ():
             # 2026-11-17): the deprecated spelling never grows new syntax.
             if par_kind_get() == TOK_KW_WHERE or par_kind_get() == TOK_KW_IN:
                 parser_error("`newunit` does not accept a constraint; declare `unit " + nt_name + ": " + type_tag_name(inner_type) + " as " + suffix_name + " " + par_text_get() + " ...` instead")
+            parser_reset_pending_vhdl_decorators()
         elif par_kind_get() == 198:
             # newtype Meters = i64 -- wrapper struct with single 'value' field
             # For numeric inner types, auto-derives __add__, __sub__, __mul__, __div__, __eq__, __lt__, __gt__
@@ -2681,6 +2693,10 @@ pub fn parse_module_body() -> ():
             val ta_d = parse_type_alias_decl()
             if ta_d >= 0:
                 module_add_source_decl_v1(ta_d, visibility_observation_row)
+            # A pending attribute stands on this declaration only: without the
+            # reset an `@unsafe(...)` above a type alias was recorded by the
+            # NEXT function and granted its signature.
+            parser_reset_pending_vhdl_decorators()
             parser_skip_newlines_and_semicolons()
         elif par_kind_get() == 36:
             val asm_expr = parse_expr()
@@ -2893,8 +2909,15 @@ pub fn parse_module_body() -> ():
                     # implicit zero-arg lambda argument; see
                     # parse_trailing_colon_block_arg's doc comment) to
                     # whichever call expression resulted.
-                    val (bc0_matched, bc0_call) = try_parse_bare_ident_string_call()
-                    val expression0 = if bc0_matched: bc0_call else: parse_expr()
+                    # `expect <expr>` reads as in a block (parse_expect_statement_expr).
+                    var bc0_matched = false
+                    var expression0 = 0
+                    if par_text_get() == "expect":
+                        expression0 = parse_expect_statement_expr()
+                    else:
+                        val (bc0_ok, bc0_call) = try_parse_bare_ident_string_call()
+                        bc0_matched = bc0_ok
+                        expression0 = if bc0_ok: bc0_call else: parse_expr()
                     val is_call0 = bc0_matched or expr_get_tag(expression0) == EXPR_CALL or expr_get_tag(expression0) == EXPR_METHOD_CALL
                     var expression = expression0
                     if par_kind_get() == TOK_COLON and is_call0:

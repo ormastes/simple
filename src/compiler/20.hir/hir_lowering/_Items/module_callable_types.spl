@@ -1047,6 +1047,11 @@ impl HirLowering:
         # temporary scope so `T` lowers as TypeParam (the erased tagged-word
         # ABI the callers decode), and publish the declared shape
         # (generics = one erased body, 2026-11-01).
+        # Declaration-level `@unsafe(capabilities: [type_erasure])`, see
+        # lower_function: the importer lowers the same written parameter and
+        # return types (nothing else is lowered by the inner function), so it
+        # honours the same grant.
+        val any_grant = if callable.signature_type_erasure_grant: 1 else: 0
         if callable.type_params.len() > 0:
             # Keep the owner's binders (a generic method of a generic owner
             # arrives inside declared_imported_owner_callable_type's scope);
@@ -1054,12 +1059,17 @@ impl HirLowering:
             val saved_parameters = self.prescan_type_parameters
             self.symbols.push_scope(ScopeKind.Class)
             self.project_imported_owner_type_parameters(callable.type_params, imported_module_name)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth + any_grant
             val generic_callable_type = self.declared_imported_surface_callable_type_inner(
                 callable, imported_module_name, owner_symbol)
+            self.written_any_unsafe_depth = self.written_any_unsafe_depth - any_grant
             self.symbols.pop_scope()
             self.prescan_type_parameters = saved_parameters
             return generic_callable_type
-        self.declared_imported_surface_callable_type_inner(callable, imported_module_name, owner_symbol)
+        self.written_any_unsafe_depth = self.written_any_unsafe_depth + any_grant
+        val callable_type = self.declared_imported_surface_callable_type_inner(callable, imported_module_name, owner_symbol)
+        self.written_any_unsafe_depth = self.written_any_unsafe_depth - any_grant
+        callable_type
 
     me declared_imported_param_types_v1(callable: ModuleSurfaceCallable, imported_module_name: text, owner_symbol: SymbolId?) -> [HirType]?:
         # Parameters are declaration evidence, independently of inferred return.
@@ -1067,6 +1077,10 @@ impl HirLowering:
         if callable.type_params.len() > 0:
             return None
         val errors_before = self.errors.len()
+        # A written `any` is diagnosed where it is declared. Diagnosed here
+        # again it grew `errors` and discarded the whole parameter record.
+        val saved_written_any_depth = self.written_any_unsafe_depth
+        self.written_any_unsafe_depth = saved_written_any_depth + 1
         var params: [HirType] = []
         var index = 0
         if val owner = owner_symbol:
@@ -1078,11 +1092,16 @@ impl HirLowering:
                         index = 1
         while index < callable.params.len():
             val param: ModuleSurfaceParam = callable.params[index]
-            if not param.has_type_:
+            if param.has_type_:
+                params.push(self.imported_surface_type_projected(
+                    param.type_, param.type_name, param.array_element_name, imported_module_name))
+            elif imported_untyped_param_is_any_v1(callable, param):
+                params.push(HirType(kind: HirTypeKind.Any, span: param.span))
+            else:
+                self.written_any_unsafe_depth = saved_written_any_depth
                 return None
-            params.push(self.imported_surface_type_projected(
-                param.type_, param.type_name, param.array_element_name, imported_module_name))
             index = index + 1
+        self.written_any_unsafe_depth = saved_written_any_depth
         if self.errors.len() != errors_before:
             return None
         Some(params)
@@ -1102,12 +1121,15 @@ impl HirLowering:
                     if receiver.name == "self" or receiver.name == "me":
                         param_idx = 1
         while param_idx < callable.params.len():
-            if not callable.params[param_idx].has_type_:
-                return None
             val param: ModuleSurfaceParam = callable.params[param_idx]
+            param_idx = param_idx + 1
+            if not param.has_type_:
+                if not imported_untyped_param_is_any_v1(callable, param):
+                    return None
+                param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
+                continue
             param_types = param_types.push(self.imported_surface_type_projected(
                 param.type_, param.type_name, param.array_element_name, imported_module_name))
-            param_idx = param_idx + 1
         val return_type = if callable.has_return_type:
             self.imported_surface_type_projected(
                 callable.return_type,
@@ -1605,6 +1627,13 @@ impl HirLowering:
                 return_scan_empty()
             case _:
                 return_scan_empty()
+
+fn imported_untyped_param_is_any_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam) -> bool:
+    """Whether the declaring module types this unannotated parameter `any`
+    (`lower_param`). With a default it takes the default's type, which the
+    surface does not carry; a receiver takes its owner; a function that only
+    calls its parameter gives it a function type. These stay unknown."""
+    not callable.calls_unannotated_param_v1 and not param.has_type_ and not param.has_default and param.name != "self" and param.name != "me"
 
 # A bound erases only for a builtin trait spelling (the set the local
 # where-bound lowering erases), without type arguments, that the declaring

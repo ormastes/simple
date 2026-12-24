@@ -78,6 +78,9 @@ use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
 use compiler.frontend.frontend_advisory_preprocess_port_v1.{
     FrontendAdvisoryPreprocessPolicyV1}
 use compiler.driver.demand_mir_integration.{DemandMirIntegrationInputV1}
+use compiler.driver.driver_aop_advice_targets.{aop_advice_targets_v1}
+use compiler.mir.mir_aop_injection.{AopFunctionFactsV1, aop_function_facts_v1, aop_predicate_reads_fields_v1}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir.admission.mir_admission_v1.{MirAdmissionV1}
 use compiler.driver.action_graph.demand_compile_integration.{DemandCompileExecutionV1}
 use compiler.driver.action_graph.artifact_service_bridge.{DemandArtifactRouteV1}
@@ -480,6 +483,15 @@ class CompileContext:
     hir_module_count_value: i64
     # AOP advices captured from HIR before evict_hir() so weave_aop still sees them.
     hir_aop_advices_saved: [HirAopAdvice] = []
+    # The rules in that list. A worker loads the advice module again for each
+    # of its units, and a module can stand under two keys; a rule counts once.
+    hir_aop_rules_saved: Dict<text, bool> = {}
+    # Error type of each saved advice function that returns a Result.
+    aop_advice_errors_saved: Dict<text, text> = {}
+    # MIR of this build has a marker at every field access.
+    aop_field_access_marked: bool = false
+    # Facts of the functions by module name and symbol id, for the same reason.
+    aop_function_facts_saved: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}
     # Cycle-78: lowering-local HirModules captured for validation lanes whose
     # dict reads arrive erased (rt_criticality). Carried on self.ctx -- the
     # campaign's proven transport -- because a local var mutated across this
@@ -1576,11 +1588,52 @@ class CompileContext:
     me evict_ast():
         self.modules = {}
 
+    # Function facts for weave_aop, found by the module's key, its own name
+    # and the canonical name its MIR module gets.
+    me save_aop_function_facts(hir_name: text):
+        val module: HirModule = self.hir_modules[hir_name]
+        val facts = aop_function_facts_v1(module)
+        for key in [hir_name, module.name, mir_layout_canonical_module_name(module.name)]:
+            self.aop_function_facts_saved[key] = facts
+
+    # Everything weave_aop needs of a HIR module that is about to be dropped.
+    me save_aop_inputs(hir_name: text):
+        self.save_aop_function_facts(hir_name)
+        self.save_aop_advices(hir_name)
+
+    me save_aop_advices(hir_name: text):
+        val advices = self.aop_advices_of(hir_name)
+        for i in 0..advices.len():
+            val advice = advices[i]
+            # The path is the module that declares the rule: one module can be
+            # here under two names. The index is the place in it.
+            val rule = "{self.hir_modules[hir_name].path}:{advice.advice_function}#{i}:{advice.form}:{advice.priority}:{advice.predicate_text}"
+            if not self.hir_aop_rules_saved.contains_key(rule):
+                self.hir_aop_rules_saved[rule] = true
+                self.hir_aop_advices_saved.push(advice)
+
+    # True when the program has get/set rules: lowering then marks every field
+    # access. MIR taken from an archive has no marks, so weaving refuses it.
+    me marks_field_access() -> bool:
+        for hir_name in self.hir_modules.keys():
+            self.save_aop_advices(hir_name)
+        self.aop_field_access_marked = self.hir_aop_advices_saved.any(\advice: aop_predicate_reads_fields_v1(advice.predicate_text))
+        self.aop_field_access_marked
+
+    # The module's advice with resolved functions; one that resolves to none is
+    # a build error, never a rule that is left out.
+    me aop_advices_of(hir_name: text) -> [HirAopAdvice]:
+        val targets = aop_advice_targets_v1(self.hir_modules, hir_name)
+        for message in targets.errors:
+            self.add_error(message)
+        for link_name in targets.error_types.keys():
+            self.aop_advice_errors_saved[link_name] = targets.error_types[link_name]
+        targets.advices
+
     # After MIR lowering, HIR modules and feed buffers are no longer needed.
     me evict_hir():
         for hir_name in self.hir_modules.keys():
-            for advice in self.hir_modules[hir_name].aop_advices:
-                self.hir_aop_advices_saved.push(advice)
+            self.save_aop_inputs(hir_name)
         self.hir_modules = {}
         self.hir_module_count_value = 0
         self.bootstrap_entry_hir = nil

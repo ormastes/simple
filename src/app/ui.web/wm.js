@@ -8,8 +8,9 @@
 //   4. Forwards raw input events to the server.
 //   5. Applies server-sent snapshot / patch_batch via RetainedRenderer.
 //
-// Optimistic drag/resize: a separate .wm-ghost overlay is shown during drag.
-// It is removed when the next patch_batch arrives or when the drag completes.
+// Window drag/resize/snap: raw pointer events go out as window_gesture frames;
+// Simple (common/ui/wm_gesture.spl) replies with window_geometry frames that
+// are painted here, with a .wm-ghost overlay while the gesture lasts.
 // The server's patch_batch is the ground truth; the ghost is cosmetic only.
 
 // RetainedRenderer is loaded via dynamic import so this file can remain a
@@ -68,8 +69,10 @@ class SimpleWindowManager {
     this.reconnecting  = false;
 
     // Drag/resize ghost state.
-    this.dragState     = null;  // { windowEl, startX, startY, origLeft, origTop, ghostEl, timer }
-    this.resizeState   = null;  // { windowEl, startX, startY, origRect, ghostEl, timer, direction }
+    // { id, surfaceId, ghostEl } while the pointer is held, else null. The id is
+    // echoed by window_geometry, so late replies never touch a newer gesture.
+    this._gesture      = null;
+    this._gestureSeq   = 0;
 
     // Periodic ack timer.
     this._ackTimer = null;
@@ -96,7 +99,6 @@ class SimpleWindowManager {
     this._themeRootAttrNames = [];
     this._snapLayoutPalette = null;
     this._windowArrangePalette = null;
-    this._lastSnapZone = '';
     this._topMenuBar = null;
     this._topMenuFeedbackTimer = 0;
     this._topMenuFeedbackAction = '';
@@ -258,6 +260,8 @@ class SimpleWindowManager {
     this._shortcutSearchQuery = '';
     this._shortcutOverlayFeedbackTimer = 0;
     this._quickSettingLevels = { audio: 42, brightness: 68 };
+    this.windowGestureSupported = null;
+    this._windowGestureWarned = false;
 
     this._applyMotionPreference(options.motion || '');
     this._applyTransparencyPreference(options.transparency || '');
@@ -321,6 +325,11 @@ class SimpleWindowManager {
       this._bindGlobalEvents();
       if (window.simpleUI && window.simpleUI.onNativeWindowEvent) {
         window.simpleUI.onNativeWindowEvent((msg) => this._handleNativeWindowEvent(msg || {}));
+      }
+      // Reply path: the host hands sendFrame frames to Simple and returns
+      // Simple's frames (window_geometry, ...) here.
+      if (window.simpleUI && window.simpleUI.onFrame) {
+        window.simpleUI.onFrame((frame) => this.receiveFrame(frame));
       }
       this.sessionId = 'electron-ipc';
       if (window.simpleUI && typeof window.simpleUI.notifyWmReady === 'function') {
@@ -1114,8 +1123,16 @@ class SimpleWindowManager {
     }
 
     switch (frame.t) {
-      case 'capabilities':
-        // Server has greeted us. Send open_session or resume_session.
+      case 'capabilities': {
+        // Server has greeted us. Record whether it handles window_gesture
+        // frames so older servers fail visibly instead of silently dropping them.
+        const granted = frame.payload && Array.isArray(frame.payload.granted) ? frame.payload.granted : [];
+        this.windowGestureSupported = granted.includes('window_gesture');
+        this._windowGestureWarned = false;
+        if (!this.windowGestureSupported) {
+          console.error('[WM] server does not advertise window_gesture capability — window drag, resize, and snap disabled');
+        }
+        // Send open_session or resume_session.
         if (this._pendingResume) {
           this._send({
             t: 'resume_session', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
@@ -1131,6 +1148,7 @@ class SimpleWindowManager {
         }
         this._startAckTimer();
         break;
+      }
 
       case 'snapshot':
         if (!this.renderer) break;
@@ -1143,13 +1161,16 @@ class SimpleWindowManager {
       case 'patch_batch':
         if (!this.renderer) break;
         this.renderer.applyPatchBatch(this._unwrapPatchPayload(frame.payload));
-        this._cancelGhost();
         this._renderTopMenuBar();
         break;
 
       case 'taskbar_model':
         this.renderTaskbarModel(frame.payload || {});
         this._renderTopMenuBar();
+        break;
+
+      case 'window_geometry':
+        this._applyWindowGeometry(frame.payload || {});
         break;
 
       case 'host_window_command':
@@ -1254,6 +1275,33 @@ class SimpleWindowManager {
         kind,
         delta_x: Math.round(e.deltaX || 0),
         delta_y: Math.round(e.deltaY || 0)
+      }
+    });
+  }
+
+  // window_gesture frame: raw pointer position plus the desktop size. The
+  // gesture itself is Simple (wm_gesture_route.spl).
+  _sendWindowGesture(kind, e, extra = {}) {
+    if (this.windowGestureSupported === false) {
+      if (!this._windowGestureWarned) {
+        this._windowGestureWarned = true;
+        console.error('[WM] ignoring window_gesture — server does not advertise window_gesture capability');
+      }
+      return;
+    }
+    if (!this.desktop) return;
+    const r = this.desktop.getBoundingClientRect();
+    this._send({
+      t: 'window_gesture', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
+      payload: {
+        kind,
+        gesture: this._gesture ? this._gesture.id : 0,
+        x: e ? Math.round(e.clientX - r.left) : 0,
+        y: e ? Math.round(e.clientY - r.top) : 0,
+        buttons: e ? e.buttons : 0,
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        ...extra
       }
     });
   }
@@ -4908,7 +4956,7 @@ class SimpleWindowManager {
     return hud;
   }
 
-  _showResizeHud(width, height, direction = '') {
+  _showResizeHud(readout, direction = '') {
     const hud = this._ensureResizeHud();
     hud.hidden = false;
     const resizeDirection = String(direction || '');
@@ -4921,7 +4969,7 @@ class SimpleWindowManager {
     hud.appendChild(label);
     const value = document.createElement('strong');
     value.className = 'wm-resize-hud-value';
-    value.textContent = `${Math.round(width)} x ${Math.round(height)}`;
+    value.textContent = readout;
     hud.appendChild(value);
     window.clearTimeout(this._resizeHudTimer);
     return hud;
@@ -13282,24 +13330,19 @@ class SimpleWindowManager {
       this.desktop.dataset.wmDragState = 'idle';
       this.desktop.dataset.wmSnapTarget = 'none';
     }
-    if (this.dragState?.winEl) this.dragState.winEl.classList.remove('dragging');
-    if (this.dragState?.ghostEl) this.dragState.ghostEl.classList.remove('drag-lifted');
+    this.desktop?.querySelectorAll('.wm-window.dragging').forEach((el) => el.classList.remove('dragging'));
   }
 
   _cancelGhost() {
-    if (this.dragState && this.dragState.ghostEl) {
-      this.dragState.ghostEl.remove();
-      clearTimeout(this.dragState.timer);
-      this.dragState = null;
-    }
-    if (this.resizeState && this.resizeState.ghostEl) {
-      if (this.resizeState.winEl) {
-        this.resizeState.winEl.dataset.resizeActive = 'false';
-        delete this.resizeState.winEl.dataset.resizeDirection;
+    const gesture = this._gesture;
+    this._gesture = null;
+    if (gesture) {
+      gesture.ghostEl?.remove();
+      const winEl = this._windowElementById(gesture.surfaceId);
+      if (winEl) {
+        winEl.dataset.resizeActive = 'false';
+        delete winEl.dataset.resizeDirection;
       }
-      this.resizeState.ghostEl.remove();
-      clearTimeout(this.resizeState.timer);
-      this.resizeState = null;
     }
     this._clearDragFeedback();
     this._clearSnapPreview();
@@ -13325,64 +13368,55 @@ class SimpleWindowManager {
     return preview;
   }
 
-  _snapZoneLabel(zone) {
-    if (zone === 'left') return 'Snap left';
-    if (zone === 'right') return 'Snap right';
-    if (zone === 'full') return 'Fill workspace';
-    return 'Snap layout';
-  }
-
-  _snapZoneHint(zone) {
-    if (zone === 'left') return 'Release or press Left';
-    if (zone === 'right') return 'Release or press Right';
-    if (zone === 'full') return 'Release or press Up';
-    return 'Release to snap';
-  }
-
-  _detectSnapZone(e) {
-    if (!this.desktop) return '';
-    const r = this.desktop.getBoundingClientRect();
-    const x = e.clientX - r.left;
-    const y = e.clientY - r.top;
-    const threshold = 34;
-    if (y <= threshold) return 'full';
-    if (x <= threshold) return 'left';
-    if (x >= r.width - threshold) return 'right';
-    return '';
-  }
-
-  _snapRectForZone(zone) {
-    if (!this.desktop || !zone) return null;
-    const r = this.desktop.getBoundingClientRect();
-    const gap = 10;
-    const taskbarReserve = 68;
-    const height = Math.max(240, Math.round(r.height - taskbarReserve - gap * 2));
-    const halfWidth = Math.max(300, Math.round((r.width - gap * 3) / 2));
-    if (zone === 'left') return { x: gap, y: gap, w: halfWidth, h: height };
-    if (zone === 'right') return { x: Math.round(r.width - halfWidth - gap), y: gap, w: halfWidth, h: height };
-    if (zone === 'full') return { x: gap, y: gap, w: Math.max(420, Math.round(r.width - gap * 2)), h: height };
-    return null;
-  }
-
-  _applySnapPreview(zone) {
-    const preview = this._ensureSnapPreview();
-    const rect = this._snapRectForZone(zone);
-    if (!preview || !rect) {
-      this._clearSnapPreview();
+  // Paint one server-computed window_geometry frame.
+  _applyWindowGeometry(geo) {
+    const phase = geo.phase;
+    if (phase === 'preview') {
+      if (this._snapLayoutPalette && !this._snapLayoutPalette.hidden) this._applySnapPreview(geo);
       return;
     }
-    preview.dataset.snapZone = zone;
-    if (this.desktop) this.desktop.dataset.wmSnapTarget = zone;
-    preview.style.left = `${rect.x}px`;
-    preview.style.top = `${rect.y}px`;
-    preview.style.width = `${rect.w}px`;
-    preview.style.height = `${rect.h}px`;
+    const winEl = this._windowElementById(geo.window_id_hint);
+    const held = !!this._gesture && this._gesture.id === geo.gesture;
+    const ghost = held ? this._gesture.ghostEl : null;
+    const landed = phase === 'end' && geo.snap_zone;
+    if (geo.changed) {
+      for (const el of [winEl, ghost]) {
+        if (!el) continue;
+        el.style.left = `${geo.x}px`;
+        el.style.top = `${geo.y}px`;
+        if (geo.kind === 'drag' && !landed && phase !== 'cancel') continue;
+        el.style.width = `${geo.w}px`;
+        el.style.height = `${geo.h}px`;
+      }
+    }
+    if (held) {
+      if (geo.kind === 'resize' && phase !== 'cancel') this._showResizeHud(geo.readout, geo.direction);
+      if (geo.snap_zone) this._applySnapPreview(geo);
+      else this._clearSnapPreview();
+      if (ghost) ghost.dataset.snapZone = geo.snap_zone || 'free';
+    }
+    if (landed) this._markSnapCommitted(winEl, geo.snap_zone);
+    if (phase !== 'end' && phase !== 'cancel') return;
+    // The reply may belong to an earlier gesture than the one now held.
+    if (this._gesture && !held) return;
+    if (geo.kind === 'resize') this._hideResizeHud(900);
+    this._cancelGhost();
+  }
+
+  _applySnapPreview(geo) {
+    const preview = this._ensureSnapPreview();
+    if (!preview) return;
+    preview.dataset.snapZone = geo.snap_zone;
+    if (this.desktop) this.desktop.dataset.wmSnapTarget = geo.snap_zone;
+    preview.style.left = `${geo.snap_x}px`;
+    preview.style.top = `${geo.snap_y}px`;
+    preview.style.width = `${geo.snap_w}px`;
+    preview.style.height = `${geo.snap_h}px`;
     const label = preview.querySelector('.wm-snap-preview-label');
-    if (label) label.textContent = this._snapZoneLabel(zone);
+    if (label) label.textContent = geo.snap_label;
     const hint = preview.querySelector('.wm-snap-preview-hint');
-    if (hint) hint.textContent = this._snapZoneHint(zone);
+    if (hint) hint.textContent = geo.snap_hint;
     preview.classList.add('active');
-    this._lastSnapZone = zone;
   }
 
   _clearSnapPreview() {
@@ -13391,7 +13425,6 @@ class SimpleWindowManager {
       this._snapPreview.dataset.snapZone = '';
     }
     if (this.desktop) this.desktop.dataset.wmSnapTarget = 'none';
-    this._lastSnapZone = '';
   }
 
   _windowElementById(windowId) {
@@ -13566,7 +13599,7 @@ class SimpleWindowManager {
       button.setAttribute('aria-selected', active ? 'true' : 'false');
       button.tabIndex = active ? 0 : -1;
       if (active) {
-        this._applySnapPreview(button.dataset.snapLayout || '');
+        this._sendWindowGesture('snap_preview', null, { zone: button.dataset.snapLayout || '' });
         if (shouldFocus) button.focus();
       }
     });
@@ -13614,19 +13647,14 @@ class SimpleWindowManager {
   }
 
   _applySnapLayoutChoice(windowId, zone) {
-    const rect = this._snapRectForZone(zone);
-    if (!windowId || !rect) return;
+    if (!windowId || !zone) return;
     this._markSnapLayoutFeedback(zone);
     const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(windowId);
-    if (isElectronWindow) {
-      this._electronMoveWindow(windowId, rect.x, rect.y);
-      this._electronResizeWindow(windowId, rect.w, rect.h);
-    }
-    this._markSnapCommitted(this._windowElementById(windowId), zone);
     const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
     this._sendWindowCmd('focus', { window_id_hint: windowId, ...source });
-    this._sendWindowCmd('move', { window_id_hint: windowId, ...source, x: rect.x, y: rect.y, snap_zone: zone });
-    this._sendWindowCmd('resize', { window_id_hint: windowId, ...source, w: rect.w, h: rect.h, snap_zone: zone });
+    this._sendWindowGesture('snap_apply', null, {
+      window_id_hint: windowId, ...source, zone, ...this._paintedRect(this._windowElementById(windowId))
+    });
     this._showSystemHud('Snap layout', zone, 1500);
     this._snapLayoutFeedbackTimer = setTimeout(() => {
       this._toggleSnapLayoutPalette(null, null, false);
@@ -14163,221 +14191,56 @@ class SimpleWindowManager {
 
   _onTitlebarMousedown(e, winEl) {
     if (e.target.closest('.wm-traffic-lights')) return;
-    const surfaceId = winEl.dataset.surfaceId ?? '';
-    const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(surfaceId);
-    if (isElectronWindow) {
-      this._electronFocusWindow(surfaceId);
-    }
-    // Bring to front request (server decides z-order).
-    this._sendWindowCmd('focus', {
-      window_id_hint: surfaceId,
-      ...(isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {})
-    });
-
-    const ghost = isElectronWindow ? null : this._createGhost(winEl);
-    this._setDragFeedback(winEl, ghost, true);
-    this.dragState = {
-      surfaceId, ghostEl: ghost, timer: null, isElectronWindow,
-      startX: e.clientX, startY: e.clientY,
-      origLeft: parseFloat(winEl.style.left || 0),
-      origTop:  parseFloat(winEl.style.top  || 0),
-      winEl
-    };
-    e.preventDefault();
+    this._beginWindowGesture('drag_begin', e, winEl, '');
+    this._setDragFeedback(winEl, this._gesture.ghostEl, true);
   }
 
   _onResizeMousedown(e, winEl, direction) {
-    const surfaceId = winEl.dataset.surfaceId ?? '';
-    const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(surfaceId);
-    if (isElectronWindow) {
-      this._electronFocusWindow(surfaceId);
-    }
-    this._sendWindowCmd('focus', {
-      window_id_hint: surfaceId,
-      ...(isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {})
-    });
-
-    const ghost = isElectronWindow ? null : this._createGhost(winEl);
-    const r = winEl.getBoundingClientRect();
+    const edge = String(direction || '');
+    this._beginWindowGesture('resize_begin', e, winEl, edge);
     winEl.dataset.resizeActive = 'true';
-    winEl.dataset.resizeDirection = String(direction || '');
+    winEl.dataset.resizeDirection = edge;
+    const ghost = this._gesture.ghostEl;
     if (ghost) {
       ghost.dataset.resizeFeedback = 'directional';
-      ghost.dataset.resizeDirection = String(direction || '');
+      ghost.dataset.resizeDirection = edge;
       ghost.classList.add('resize-active');
     }
-    this.resizeState = {
-      surfaceId, ghostEl: ghost, timer: null, direction, isElectronWindow,
-      startX: e.clientX, startY: e.clientY,
-      origW: r.width, origH: r.height,
-      winEl
-    };
-    this._showResizeHud(r.width, r.height, direction);
+  }
+
+  // Bring to front (server decides z-order) and hand the gesture to Simple with
+  // the window's painted rect.
+  _beginWindowGesture(kind, e, winEl, direction) {
+    const surfaceId = winEl.dataset.surfaceId ?? '';
+    const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(surfaceId);
+    if (isElectronWindow) this._electronFocusWindow(surfaceId);
+    const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
+    this._sendWindowCmd('focus', { window_id_hint: surfaceId, ...source });
+    this._cancelGhost();
+    this._gesture = { id: ++this._gestureSeq, surfaceId, ghostEl: isElectronWindow ? null : this._createGhost(winEl) };
+    this._sendWindowGesture(kind, e, {
+      window_id_hint: surfaceId, ...source, direction, ...this._paintedRect(winEl)
+    });
     e.preventDefault();
   }
 
+  _paintedRect(winEl) {
+    return {
+      win_x: winEl?.offsetLeft ?? 0, win_y: winEl?.offsetTop ?? 0,
+      win_w: winEl?.offsetWidth ?? 0, win_h: winEl?.offsetHeight ?? 0
+    };
+  }
+
   _onMousemove(e) {
-    if (this.dragState) {
-      const ds = this.dragState;
-      const dx = e.clientX - ds.startX;
-      const dy = e.clientY - ds.startY;
-      const nextX = ds.origLeft + dx;
-      const nextY = ds.origTop + dy;
-      const snapZone = this._detectSnapZone(e);
-      if (snapZone) this._applySnapPreview(snapZone);
-      else this._clearSnapPreview();
-      if (ds.ghostEl) ds.ghostEl.dataset.snapZone = snapZone || 'free';
-      if (ds.isElectronWindow) {
-        this._electronMoveWindow(ds.surfaceId, Math.round(nextX), Math.round(nextY));
-      } else if (ds.ghostEl) {
-        if (ds.winEl) {
-          ds.winEl.style.left = nextX + 'px';
-          ds.winEl.style.top = nextY + 'px';
-        }
-        ds.ghostEl.style.left = nextX + 'px';
-        ds.ghostEl.style.top  = nextY + 'px';
-      }
-    }
-    if (this.resizeState) {
-      const rs = this.resizeState;
-      const dx = e.clientX - rs.startX;
-      const dy = e.clientY - rs.startY;
-      const dir = rs.direction;
-      const minW = 200, minH = 120;
-      let w = rs.origW, h = rs.origH;
-      let left = rs.origLeft, top = rs.origTop;
-      if (dir.includes('e')) w = Math.max(minW, rs.origW + dx);
-      if (dir.includes('s')) h = Math.max(minH, rs.origH + dy);
-      if (dir.includes('w')) {
-        w = Math.max(minW, rs.origW - dx);
-        left = rs.origLeft + (rs.origW - w);
-      }
-      if (dir === 'n' || dir.includes('n')) {
-        h = Math.max(minH, rs.origH - dy);
-        top = rs.origTop + (rs.origH - h);
-      }
-      if (rs.isElectronWindow) {
-        if (left !== rs.origLeft || top !== rs.origTop) {
-          this._electronMoveWindow(rs.surfaceId, Math.round(left), Math.round(top));
-        }
-        this._electronResizeWindow(rs.surfaceId, Math.round(w), Math.round(h));
-      } else if (rs.ghostEl) {
-        if (rs.winEl) {
-          rs.winEl.style.left = left + 'px';
-          rs.winEl.style.top = top + 'px';
-          rs.winEl.style.width = w + 'px';
-          rs.winEl.style.height = h + 'px';
-        }
-        rs.ghostEl.style.left   = left + 'px';
-        rs.ghostEl.style.top    = top + 'px';
-        rs.ghostEl.style.width  = w + 'px';
-        rs.ghostEl.style.height = h + 'px';
-        rs.ghostEl.dataset.resizeDirection = dir;
-      }
-      this._showResizeHud(w, h, dir);
-    }
+    if (this._gesture) this._sendWindowGesture('pointer_move', e);
   }
 
   _onMouseup(e) {
-    if (this.dragState) {
-      const ds = this.dragState;
-      const dx = e.clientX - ds.startX;
-      const dy = e.clientY - ds.startY;
-      var newX = ds.origLeft + dx;
-      var newY = ds.origTop  + dy;
-      var snappedRect = this._snapRectForZone(this._detectSnapZone(e) || this._lastSnapZone);
-      if (snappedRect) {
-        newX = snappedRect.x;
-        newY = snappedRect.y;
-      }
-      if (this.transport === 'electron-ipc' && this._electronWindows.has(ds.surfaceId)) {
-        this._electronMoveWindow(ds.surfaceId, Math.round(newX), Math.round(newY));
-        if (snappedRect) this._electronResizeWindow(ds.surfaceId, snappedRect.w, snappedRect.h);
-      } else if (ds.winEl) {
-        ds.winEl.style.left = Math.round(newX) + 'px';
-        ds.winEl.style.top = Math.round(newY) + 'px';
-        if (snappedRect) {
-          ds.winEl.style.width = snappedRect.w + 'px';
-          ds.winEl.style.height = snappedRect.h + 'px';
-        }
-      }
-      // Send authoritative move request; server will reconcile and patch back.
-      // window_id_hint is a HINT only; server resolves via UiWindowSurfaceRegistry.
-      this._sendWindowCmd('move', {
-        window_id_hint: ds.surfaceId,
-        ...(ds.isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {}),
-        x: Math.round(newX),
-        y: Math.round(newY)
-      });
-      if (snappedRect) {
-        this._sendWindowCmd('resize', {
-          window_id_hint: ds.surfaceId,
-          ...(ds.isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {}),
-          w: snappedRect.w,
-          h: snappedRect.h,
-          snap_zone: this._lastSnapZone || this._detectSnapZone(e)
-        });
-        this._markSnapCommitted(ds.winEl, this._lastSnapZone || this._detectSnapZone(e));
-      }
-      if (ds.ghostEl) ds.ghostEl.remove();
-      this._clearDragFeedback();
-      this._clearSnapPreview();
-      clearTimeout(ds.timer);
-      this.dragState = null;
-    }
-    if (this.resizeState) {
-      const rs = this.resizeState;
-      const dx = e.clientX - rs.startX;
-      const dy = e.clientY - rs.startY;
-      const dir = rs.direction;
-      const minW = 200, minH = 120;
-      let w = rs.origW, h = rs.origH;
-      let left = rs.origLeft, top = rs.origTop;
-      if (dir.includes('e')) w = Math.max(minW, rs.origW + dx);
-      if (dir.includes('s')) h = Math.max(minH, rs.origH + dy);
-      if (dir.includes('w')) {
-        w = Math.max(minW, rs.origW - dx);
-        left = rs.origLeft + (rs.origW - w);
-      }
-      if (dir === 'n' || dir.includes('n')) {
-        h = Math.max(minH, rs.origH - dy);
-        top = rs.origTop + (rs.origH - h);
-      }
-      const moved = left !== rs.origLeft || top !== rs.origTop;
-      if (this.transport === 'electron-ipc' && this._electronWindows.has(rs.surfaceId)) {
-        if (moved) this._electronMoveWindow(rs.surfaceId, Math.round(left), Math.round(top));
-        this._electronResizeWindow(rs.surfaceId, Math.round(w), Math.round(h));
-      } else if (rs.winEl) {
-        if (moved) {
-          rs.winEl.style.left = Math.round(left) + 'px';
-          rs.winEl.style.top = Math.round(top) + 'px';
-        }
-        rs.winEl.style.width = Math.round(w) + 'px';
-        rs.winEl.style.height = Math.round(h) + 'px';
-      }
-      if (moved) {
-        this._sendWindowCmd('move', {
-          window_id_hint: rs.surfaceId,
-          ...(rs.isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {}),
-          x: Math.round(left),
-          y: Math.round(top)
-        });
-      }
-      this._sendWindowCmd('resize', {
-        window_id_hint: rs.surfaceId,
-        ...(rs.isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {}),
-        w: Math.round(w),
-        h: Math.round(h)
-      });
-      if (rs.ghostEl) rs.ghostEl.remove();
-      if (rs.winEl) {
-        rs.winEl.dataset.resizeActive = 'false';
-        delete rs.winEl.dataset.resizeDirection;
-      }
-      clearTimeout(rs.timer);
-      this.resizeState = null;
-      this._hideResizeHud(900);
-    }
+    if (!this._gesture) return;
+    this._sendWindowGesture('pointer_up', e);
+    // Drop the drag visuals now: they must not depend on a reply arriving.
+    this._cancelGhost();
+    this._hideResizeHud(900);
   }
 
   // -------------------------------------------------------------------------

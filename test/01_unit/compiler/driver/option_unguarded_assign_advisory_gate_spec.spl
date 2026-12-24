@@ -22,6 +22,13 @@ fn check_fixture(name: text) -> HirTypecheckReceiptV1:
     val hir: HirModule = lowering.lower_module(parsed)
     collect_module_fn_value_receipt_v1(mod_name, hir)
 
+fn check_source(src: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(src, "slot.spl", "slot", Logger(level: 0))
+    var lowering = HirLowering.with_filename("slot.spl")
+    collect_module_fn_value_receipt_v1("slot", lowering.lower_module(parsed))
+
+val SLOT_DECL = "class Bat:\n    n: i64\n\nvar cur: Bat? = None\n\nfn other() -> Bat?:\n    None\n\n"
+
 fn count_unguarded_errors(receipt: HirTypecheckReceiptV1) -> i64:
     var count = 0
     for err in receipt.errors:
@@ -45,3 +52,14 @@ describe "Advisory gate E-OPTION-UNGUARDED-ASSIGN enforcement":
     it "accepts guarded None early-return path":
         val receipt = check_fixture("guarded_none")
         expect(count_unguarded_errors(receipt)).to_equal(0)
+
+    it "accepts a new optional for a module variable that a nil check narrowed":
+        # doc/08_tracking/bug/typecheck_assign_to_narrowed_module_optional_rejected_2026-12-24.md
+        val stored = check_source(SLOT_DECL + "fn seal() -> bool:\n    if cur.is_none():\n        return false\n    val b: Bat = cur.unwrap()\n    cur = Some(b)\n    true\n")
+        expect(stored.errors.join("|")).to_equal("")
+        val called = check_source(SLOT_DECL + "fn seal():\n    if cur == nil:\n        return\n    cur = other()\n")
+        expect(called.errors.join("|")).to_equal("")
+
+    it "still rejects an optional for a variable declared without one":
+        val receipt = check_source(SLOT_DECL + "fn seal(b: Bat):\n    var held: Bat = b\n    held = other()\n")
+        expect(count_unguarded_errors(receipt)).to_equal(1)

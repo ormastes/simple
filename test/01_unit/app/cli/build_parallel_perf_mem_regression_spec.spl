@@ -1,6 +1,6 @@
 use std.spec.{step}
 use app.io.env_ops.{env_get, env_set, env_unset}
-use app.io.file_ops.{path_absolute}
+use app.io.file_ops.{file_read_text, path_absolute}
 use app.io.time_ops.{time_now_unix_micros}
 use std.io_runtime.{dir_create_all, dir_remove_all, file_write}
 use std.common.crypto.sha256.{sha256_text}
@@ -24,7 +24,7 @@ use app.cli.native_build_main.{native_build_cache_dir_base_for_v1,
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_selected_snapshot_source_roots_v1}
 use compiler.driver.driver_build.native_codegen_pool_v1.{native_codegen_commit_floor_for_v1,
     native_codegen_pool_workers_v1, NATIVE_CODEGEN_WORKER_KIB_DEFAULT_V1}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_adaptive_batch_v1,
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_adaptive_batch_v1, native_file_worker_live_count_v1,
     native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_host_batch_cap_v1, NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1,
     NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1, NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1,
@@ -132,6 +132,22 @@ describe "Pillar 2: bounded batching, cache-dir binding, preclosed Stage4 roots,
         expect(native_file_worker_plan_batch_for_host_v1("9", "0/2", [4231], 24 * GIB).batch_size).to_equal(9)
         expect(native_file_worker_plan_batch_for_host_v1("64", "0/2", [4231], 24 * GIB).batch_size).to_equal(16)
 
+    it "sizes the batch for the workers that the pool admitted, not for the configured ones":
+        # 594 modules, 14 configured workers, one admitted: 10 children instead of 60.
+        val live = native_file_worker_live_count_v1("0/14", "1")
+        expect(live).to_equal(1)
+        expect(native_file_worker_plan_batch_v1("", "0/{live}", [594]).batch_size).to_equal(64)
+        expect(native_file_worker_plan_batch_v1("", "0/14", [594]).batch_size).to_equal(10)
+        expect(native_file_worker_live_count_v1("0/14", "5")).to_equal(5)
+        for raw in ["", "0", "-1", "x", "14", "20"]:
+            expect(native_file_worker_live_count_v1("0/14", raw)).to_equal(14)
+        val source = file_read_text("src/app/cli/native_build_main.spl")
+        expect(source.contains("unit_explicit_raw, \"0/\{unit_live_workers}\"")).to_equal(true)
+        expect(source.contains("if (label == \"mir-shard\" or label == \"file-worker\") and (peers_exported < 0 or")).to_equal(true)
+        # The single-round decision uses the same worker count as the batch.
+        expect(source.contains("unit_effective_units, unit_plan.worker_count, unit_batch)")).to_equal(true)
+        expect(source.contains("shard_pool_joining_peer_count_v1(admitted_peers, pids.len(), window_size)")).to_equal(true)
+
     it "clamps an explicit SIMPLE_FILE_WORKER_BATCH=64 to 4 on a 14.5 GiB host but keeps 64 on 64 GiB":
         val host_14_5g = 14 * GIB + GIB / 2
         expect(native_file_worker_plan_batch_for_host_v1("64", "0/2", [4231], host_14_5g).batch_size).to_equal(4)
@@ -159,6 +175,17 @@ describe "Pillar 2: bounded batching, cache-dir binding, preclosed Stage4 roots,
         expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("64", "0/2", [1032], 8 * GIB, 12582912).batch_size).to_equal(4)
         expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("64", "0/2", [1032], 16367500, 4 * GIB).batch_size).to_equal(4)
         expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("64", "0/2", [4483], 16367500, 12582912).batch_size).to_equal(4)
+
+    it "gives one worker batch 16 on a large closure when a 16 GiB host has an 8 GiB tree cap":
+        val hosted_kib = 16771836
+        val hosted_cap = 9667869
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("", "0/1", [4488], hosted_kib, hosted_cap).batch_size).to_equal(16)
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("64", "0/1", [4488], hosted_kib, hosted_cap).batch_size).to_equal(16)
+        # Two workers, a smaller cap, an unknown cap or a smaller host keep 4.
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("", "0/2", [4488], hosted_kib, hosted_cap).batch_size).to_equal(4)
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("", "0/1", [4488], hosted_kib, 8388607).batch_size).to_equal(4)
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("", "0/1", [4488], hosted_kib, 0).batch_size).to_equal(4)
+        expect(native_file_worker_plan_batch_for_host_and_tree_cap_v1("", "0/1", [4488], 8 * GIB, hosted_cap).batch_size).to_equal(4)
 
     it "binds SIMPLE_FRONTEND_CACHE_DIR and SIMPLE_HIR_CACHE_DIR from --cache-dir and env":
         expect(native_build_cache_dir_base_for_v1(["--cache-dir", "/tmp/c1"], "/tmp/c2")).to_equal("/tmp/c1")

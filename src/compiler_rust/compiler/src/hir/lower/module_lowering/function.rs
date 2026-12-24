@@ -543,8 +543,29 @@ impl Lowerer {
     /// `is_float_into_int`). Called beside `reject_callable_for_enum_slot` at
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        self.reject_float_for_method_slot(expected, false, value, slot)
+    }
+
+    /// The same for a slot of a method row, whose type name drops the `?`: a
+    /// join with a nil arm fits a parameter declared `T?`.
+    pub(crate) fn reject_float_for_method_slot(
+        &self,
+        expected: TypeId,
+        optional: bool,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if !optional {
+            self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
+        }
         self.reject_array_element_mismatch(expected, value, slot)?;
-        self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
+        // Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23:
+        // these become errors when the sites in src are repaired and a value
+        // behind a presence test is told apart.
+        if self.is_option_into_scalar(expected, value.ty) && std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_some() {
+            let func = self.current_function_name.as_deref().unwrap_or("<module>");
+            eprintln!("[option-slot] {func}: {slot} is `{}`", self.scalar_type_name(expected));
+        }
         if !is_float_into_int(expected, value.ty) || self.guessed_float_in_function.get() {
             return Ok(());
         }
@@ -597,12 +618,45 @@ impl Lowerer {
         // literal is looked into even when it took the slot's type, since
         // its rows may be `[u8]` values.
         let literal = matches!(value.kind, HirExprKind::Array(_));
-        if (expected == value.ty && !literal) || !self.is_u8_array_value(value) {
+        if expected == value.ty && !literal {
             return Ok(());
         }
         let expected = self.option_payload(expected).unwrap_or(expected);
         let (depth, leaf) = self.array_shape(expected);
+        self.count_array_pair(depth, leaf, value, slot);
+        if !self.is_u8_array_value(value) {
+            return Ok(());
+        }
         self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, slot)
+    }
+
+    /// Census for decision 20 (an array type is invariant in its element type):
+    /// with `SIMPLE_DEBUG_ARRAY_PAIR` set, prints each slot that takes an array
+    /// of another numeric element type. A `[u8]` value is refused already
+    /// (`reject_u8_array_into`). `[f64]` into `[i64]` reads the float words, the
+    /// pairs of integers read the right numbers in the seed. They become errors
+    /// when the sites in src are repaired. A literal takes the slot's type.
+    fn count_array_pair(&self, depth: usize, leaf: TypeId, value: &HirExpr, slot: &str) {
+        if depth == 0
+            || !is_numeric_type(leaf)
+            || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+            || std::env::var_os("SIMPLE_DEBUG_ARRAY_PAIR").is_none()
+        {
+            return;
+        }
+        let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
+        let (found_depth, found) = self.array_shape(value_ty);
+        if found_depth == depth && found != leaf && found != TypeId::U8 && is_numeric_type(found) {
+            eprintln!(
+                "[array-pair] {} {}: {slot} is `{open}{}{close}` and receives `{open}{}{close}`",
+                self.body_diagnostic_file(),
+                self.current_function_name.as_deref().unwrap_or("<module>"),
+                numeric_type_name(leaf),
+                numeric_type_name(found),
+                open = "[".repeat(depth),
+                close = "]".repeat(depth),
+            );
+        }
     }
 
     /// `reject_array_element_mismatch` for a statement slot: the diagnostic
@@ -753,7 +807,9 @@ impl Lowerer {
                 None => (i, row.get(i).and_then(|p| p.as_ref())),
             };
             if let Some(want) = want {
-                self.locate_in_function(self.reject_u8_array_into(want, arg, &format!("argument {} of `{callee}`", index + 1)))?;
+                let slot = format!("argument {} of `{callee}`", index + 1);
+                self.count_array_pair(want.depth, want.leaf, arg, &slot);
+                self.locate_in_function(self.reject_u8_array_into(want, arg, &slot))?;
             }
         }
         Ok(())
@@ -784,7 +840,7 @@ impl Lowerer {
     /// a bool return slot already decodes truthiness (`rt_value_truthy`, the
     /// `_json_bool` shape pinned in branch_coverage/types.rs), so no heap word
     /// escapes there.
-    fn is_option_into_scalar(&self, expected: TypeId, found: TypeId) -> bool {
+    pub(crate) fn is_option_into_scalar(&self, expected: TypeId, found: TypeId) -> bool {
         let scalar = matches!(
             self.module.types.get(expected),
             Some(HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
@@ -1909,6 +1965,9 @@ impl Lowerer {
                 }
         }) {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
+        } else if declared_return_type.is_some_and(|ty| self.is_optional_source_type(ty)) {
+            // `a.last()` at the end of a `-> T?` function: absent stays absent.
+            super::super::stmt_lowering::collect_tail_accessor_values(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
         // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.

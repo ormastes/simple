@@ -913,6 +913,14 @@ This excerpt illustrates a fallback across application fields.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
 
+### `pop`, `first`, `last` and `get` on an Array
+
+They return `T?`. `val x = a.pop()` is `T?` when a test form (`??`, `.?`,
+`is_some`, `is_none`, `unwrap`, `if val`, `match Some`/`None`, `== nil`) names
+`x` anywhere in its scope, closures included; otherwise `x` is a `T`, and an
+empty array stops the program there with `pop on empty array`. An annotation
+always wins.
+
 ### Optional Equality — `T? == T` Is a Type Error (2026-12-09)
 
 An Optional is not its payload. Comparing a `T?` value with a bare `T`, with
@@ -1022,6 +1030,8 @@ val query = user_input.presence_trimmed ?? "default search"
 For a Result, use `if val value = result.ok.?:` or match `Ok` / `Err`
 explicitly. A bare `if val value = result:` or `while val value = result:`
 is an error; it does not select the Ok payload or bind the whole Result.
+`result ?? d` drops the error value; write `result.ok ?? d`
+(`[W-RESULT-COALESCE]`, a warning now, later an error).
 
 ```text
 # Result.ok returns Option, Result.err returns Option
@@ -1280,6 +1290,8 @@ val inc = partial1(add, 1)           # partial1(f, a) → \b: f(a, b)
 `x` is a plain `i64`/`text`/`bool`/`f64`/`char` is `error[SPL-PAT-001]`
 ("pattern `Some(_)` expects Option<T>, found i64"). Bind the value directly
 (`val j = x`) or drop the pattern; use `T?` + `if val j = x:` when absence is real.
+The same holds for `if val x = e` and `while val x = e` on a plain value
+(`warning[SPL-PAT-001]`, later an error).
 `text.index_of` returns `i64` (`-1` on miss), not an Option.
 
 ### Basic Match

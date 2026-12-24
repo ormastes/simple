@@ -258,6 +258,26 @@ fn _expr_star(value: text) -> SqlExpr:
 fn _expr_placeholder(ordinal: i64) -> SqlExpr:
     SqlExpr(kind: SqlExprKind.Placeholder, value: ordinal.to_text(), left: None, right: None, args: [])
 
+# `$n` names its parameter, so it may repeat and come in any order. The mark in
+# `value` tells the compiler that a text bound to it has no declared type.
+fn _expr_numbered(ordinal: i64) -> SqlExpr:
+    SqlExpr(kind: SqlExprKind.Placeholder, value: "$" + ordinal.to_text(), left: None, right: None, args: [])
+
+# Parameters a statement needs: the highest `$n`, or the number of `?`.
+# @allow(primitive_api) reason: SQL text in, a plain count out, like the rest of this parser
+pub fn sql_parameter_count(input: text) -> i64:
+    var count = 0
+    for token in sql_tokenize(input):
+        if token.kind == SqlTokenKind.Unknown: count = _after_placeholder(token.value, count)
+    count
+
+# Parameters known after this token; unchanged when it is no placeholder.
+fn _after_placeholder(value: text, count: i64) -> i64:
+    if value == "?": return count + 1
+    if value.byte_len() < 2 or not value.starts_with("$"): return count
+    val number = value.slice(1, value.byte_len()).parse_int() ?? 0
+    if number > count: number else: count
+
 fn _expr_binop(op: text, l: SqlExpr, r: SqlExpr) -> SqlExpr:
     SqlExpr(kind: SqlExprKind.BinaryOp, value: op, left: l, right: r, args: [])
 
@@ -424,6 +444,15 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             tokens.push(SqlToken(kind: SqlTokenKind.Unknown, value: "?", pos: i))
             i = i + 1
             continue
+        if c == "$":
+            # `$1`..`$99999`; any other spelling stays an Unknown token.
+            var stop = i + 1
+            while stop < n and stop < i + 6 and input.byte_at(stop) >= 48 and input.byte_at(stop) <= 57:
+                stop = stop + 1
+            if stop > i + 1 and input.byte_at(i + 1) != 48:
+                tokens.push(SqlToken(kind: SqlTokenKind.Unknown, value: input.substring(i, stop), pos: i))
+                i = stop
+                continue
         if c == "=":
             tokens.push(SqlToken(kind: SqlTokenKind.Eq, value: "=", pos: i))
             i = i + 1
@@ -582,13 +611,14 @@ impl SqlParser:
             return true
         false
 
-    me fn _skip_placeholder() -> bool:
+    # Consumes a placeholder and returns its ordinal; -1 when there is none.
+    me fn _take_placeholder() -> i64:
         val t = self._cur()
-        if t.kind == SqlTokenKind.Unknown and t.value == "?":
-            self.pos = self.pos + 1
-            self.param_count = self.param_count + 1
-            return true
-        false
+        if t.kind != SqlTokenKind.Unknown or (t.value != "?" and (t.value.byte_len() < 2 or not t.value.starts_with("$"))):
+            return -1
+        self.pos = self.pos + 1
+        self.param_count = _after_placeholder(t.value, self.param_count)
+        if t.value == "?": self.param_count - 1 else: (t.value.slice(1, t.value.byte_len()).parse_int() ?? 1) - 1
 
     # ── Expression parsing with precedence climbing ───────────────────────
 
@@ -819,10 +849,9 @@ impl SqlParser:
         if t.kind == SqlTokenKind.Star:
             self._advance()
             return Ok(_expr_star("*"))
-        if t.kind == SqlTokenKind.Unknown and t.value == "?":
-            self._advance()
-            self.param_count = self.param_count + 1
-            return Ok(_expr_placeholder(self.param_count - 1))
+        val ordinal = self._take_placeholder()
+        if ordinal >= 0:
+            return Ok(if t.value == "?": _expr_placeholder(ordinal) else: _expr_numbered(ordinal))
         if t.kind == SqlTokenKind.LParen:
             self._advance()
             val inner = match self._parse_expr():
@@ -1148,8 +1177,9 @@ impl SqlParser:
         var limit_param: i64 = -1
         var offset_param: i64 = -1
         if self._skip_if(SqlTokenKind.Limit):
-            if self._skip_placeholder():
-                limit_param = self.param_count - 1
+            limit_param = self._take_placeholder()
+            if limit_param >= 0:
+                pass
             elif self._skip_if(SqlTokenKind.Minus):
                 # A negative count means no limit, as an absent clause does.
                 match self._expect(SqlTokenKind.IntLit):
@@ -1161,8 +1191,9 @@ impl SqlParser:
                     case Err(err): return Err(err)
                 limit_val = lv.value.parse_int() ?? -1
         if self._skip_if(SqlTokenKind.Offset):
-            if self._skip_placeholder():
-                offset_param = self.param_count - 1
+            offset_param = self._take_placeholder()
+            if offset_param >= 0:
+                pass
             elif self._skip_if(SqlTokenKind.Minus):
                 # A negative count means no offset, as an absent clause does.
                 match self._expect(SqlTokenKind.IntLit):

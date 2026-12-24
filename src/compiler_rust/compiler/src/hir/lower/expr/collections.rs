@@ -779,6 +779,15 @@ impl Lowerer {
                 } else {
                     self.lower_expr(expr, ctx)?
                 };
+                let optional_slot = registry_fields
+                    .as_ref()
+                    .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
+                    .map(|(_, ty)| *ty)
+                    .filter(|ty| self.is_optional_source_type(*ty));
+                let value = match optional_slot {
+                    Some(slot) => self.narrowed_value_for_slot(value, slot, ctx),
+                    None => value,
+                };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
@@ -859,10 +868,18 @@ impl Lowerer {
     /// `Dict.get`, so `d.get(k)` diverged from the annotated form too.
     pub(super) fn lower_dict(&mut self, pairs: &[(Expr, Expr)], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let mut hir_pairs = Vec::new();
+        let value_slot = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Dict { value, .. }) if self.is_optional_source_type(*value) => Some(*value),
+            _ => None,
+        });
 
         for (key, value) in pairs {
             let key_hir = self.lower_expr(key, ctx)?;
             let value_hir = self.lower_expr(value, ctx)?;
+            let value_hir = match value_slot {
+                Some(slot) => self.narrowed_value_for_slot(value_hir, slot, ctx),
+                None => value_hir,
+            };
             hir_pairs.push((key_hir, value_hir));
         }
 

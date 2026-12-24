@@ -1,7 +1,6 @@
 # A default native build has no `rt_time_now`, `rt_uuid_v4` and about 180 other runtime functions
 
-**Status:** OPEN (P2). Every function that `src/` declares is in both links or stays out for a written reason. Open: the
-Rust seed's own list, and the links on Windows, macOS and FreeBSD were not run (section Open).
+**Status:** VERIFICATION PENDING (P2). Every function that `src/` declares is in both links or stays out for a written reason (`check-link-profile-externs.shs`: `1833` checked, `77` baselined, `0` new, `0` stale), and the Rust seed list (`native_project/tools.rs:784,786`) now includes both `runtime_privdrop_v1.c` and `runtime_wire_hex.c`. Open: links on Windows, macOS and FreeBSD were not run (section Open).
 **Date:** 2026-12-23
 
 `native-build` without `--runtime-bundle` links the C files of the ordinary list in `runtime_compiler.spl`. The bundle
@@ -140,9 +139,7 @@ The bodies were moved unchanged. 77 functions are in one link only now: the 75 C
 
 ## Open
 
-- The list of the Rust seed (`native_project/tools.rs`) has neither `runtime_privdrop_v1.c` nor `runtime_wire_hex.c`. It
-  never had these functions from C; the Rust runtime has the privilege functions, but nothing there has the two hex
-  functions.
+- Resolved (verified in Lane C43): the Rust seed list (`src/compiler_rust/compiler/src/pipeline/native_project/tools.rs:784,786`) now includes both `runtime_privdrop_v1.c` and `runtime_wire_hex.c`.
 - Not linked on Windows, macOS and FreeBSD. The changed files compile for Windows with the llvm-mingw headers.
 
 The TLS functions of `runtime_https_openssl_core.c` need OpenSSL and are not in the check.

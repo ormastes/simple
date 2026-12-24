@@ -6375,7 +6375,9 @@ int64_t rt_len(int64_t value) {
      * byte length is rt_string_len / byte_len(). */
     if (s) return spl_core_string_cp_len(s);
     RtCoreArray* a = rt_core_as_array(value);
-    return a ? a->len : 0;
+    if (a) return a->len;
+    RtCoreDict* d = rt_core_as_dict(value);
+    return d ? d->len : 0;
 }
 
 /* Defined further below in this file; declared here so rt_to_string's float
@@ -23765,64 +23767,58 @@ bool rt_dir_create(const uint8_t* path_ptr, uint64_t path_len, bool recursive) {
 }
 
 #if !defined(_WIN32)
-static size_t rt_core_shell_quoted_len(const char* s) {
-    size_t len = 2;
-    if (!s) return len;
-    for (const char* p = s; *p; p++) {
-        len += (*p == '\'') ? 4 : 1;
-    }
-    return len;
-}
-
-static char* rt_core_write_shell_quoted(char* dst, const char* s) {
-    *dst++ = '\'';
-    if (s) {
-        for (const char* p = s; *p; p++) {
-            if (*p == '\'') {
-                memcpy(dst, "'\\''", 4);
-                dst += 4;
-            } else {
-                *dst++ = *p;
-            }
-        }
-    }
-    *dst++ = '\'';
-    return dst;
-}
-
 /* Most bytes rt_process_run takes from one stream of a child. More is an
  * error: memory that runs out stops the whole program. */
 #ifndef RT_PROCESS_RUN_OUTPUT_LIMIT
 #define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)
 #endif
 
-/* NULL with *out_len == SIZE_MAX when the stream holds more than the limit. */
-static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
-    *out_len = 0;
-    if (!stream) return NULL;
-    size_t cap = 4096;
-    size_t len = 0;
-    char* buf = (char*)rt_oom_malloc("process output", cap);
-    for (;;) {
-        size_t avail = cap - len;
-        if (avail <= 1) {
-            /* One byte over the limit has to fit, and the closing NUL. */
-            cap = cap > RT_PROCESS_RUN_OUTPUT_LIMIT / 2 ? RT_PROCESS_RUN_OUTPUT_LIMIT + 2 : cap * 2;
-            buf = (char*)rt_oom_realloc("process output", buf, cap);
-            avail = cap - len;
+/* Drain one chunk from a child output pipe without exceeding the limit.
+ * Returns: 1 = keep polling, 0 = EOF or fatal read error, -1 = limit exceeded. */
+static int rt_process_pipe_read_chunk(int fd, char** buf_ptr, size_t* len_ptr, size_t* cap_ptr) {
+    char* buf = *buf_ptr;
+    size_t len = *len_ptr;
+    size_t cap = *cap_ptr;
+    if (!buf) {
+        cap = 4096;
+        if (cap > RT_PROCESS_RUN_OUTPUT_LIMIT + 1) {
+            cap = RT_PROCESS_RUN_OUTPUT_LIMIT + 1;
         }
-        size_t got = fread(buf + len, 1, avail - 1, stream);
-        if (got == 0) break;
-        len += got;
-        if (len > RT_PROCESS_RUN_OUTPUT_LIMIT) {
-            free(buf);
-            *out_len = SIZE_MAX;
-            return NULL;
-        }
+        buf = (char*)rt_oom_malloc("process output", cap);
+        *buf_ptr = buf;
+        *cap_ptr = cap;
     }
-    buf[len] = '\0';
-    *out_len = len;
-    return buf;
+    if (len >= cap) {
+        /* One byte past the limit fits so we detect overflow without doubling. */
+        size_t max_cap = RT_PROCESS_RUN_OUTPUT_LIMIT + 1;
+        size_t next_cap = (cap > max_cap / 2) ? max_cap : (cap * 2);
+        if (next_cap <= cap) return -1;
+        buf = (char*)rt_oom_realloc("process output", buf, next_cap);
+        *buf_ptr = buf;
+        *cap_ptr = next_cap;
+        cap = next_cap;
+    }
+    ssize_t got = read(fd, buf + len, cap - len);
+    if (got < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        return 0;
+    }
+    if (got == 0) return 0;
+    len += (size_t)got;
+    *len_ptr = len;
+    if (len > RT_PROCESS_RUN_OUTPUT_LIMIT) return -1;
+    return 1;
+}
+
+static void rt_process_close_fd(int* fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static void rt_process_reap_pid(pid_t pid, int* status) {
+    while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
 }
 #endif
 
@@ -23866,91 +23862,42 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     memcpy(cmd_c, cmd, (size_t)cmd_len);
     cmd_c[cmd_len] = '\0';
 
-    size_t total_len = rt_core_shell_quoted_len(cmd_c);
     int64_t argc = args ? rt_array_len(args) : 0;
     if (argc < 0) argc = 0;
-    for (int64_t i = 0; i < argc; i++) {
-        int64_t arg = rt_array_get(args, i);
-        const uint8_t* arg_data = rt_string_data(arg);
-        const char* arg_s = arg_data ? (const char*)arg_data : "";
-        size_t qlen = rt_core_shell_quoted_len(arg_s);
-        if (qlen > SIZE_MAX - 2 - total_len) {
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += 1 + qlen;
+    if ((uint64_t)argc > SIZE_MAX / sizeof(char*) - 2) {
+        free(cmd_c);
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
+        rt_array_push(result, rt_value_int(-1));
+        return result;
     }
 
-    /* stderr goes to a per-call mkstemp file that is read back after pclose.
-     * It used to go to the fixed shared path /tmp/simple_core_process_run_stderr
-     * and was never read, so every native process_run/shell returned an EMPTY
-     * stderr where the seed returns the child's text (and concurrent processes
-     * raced on the one file). If mkstemp fails, stderr is discarded rather than
-     * falling back to a shared path. */
-    char err_path[] = "/tmp/simple_process_run_stderr_XXXXXX";
-    int err_fd = mkstemp(err_path);
-    if (err_fd >= 0) {
-        close(err_fd);
-        size_t qerr_len = rt_core_shell_quoted_len(err_path);
-        if (qerr_len > SIZE_MAX - 4 - total_len) {
-            unlink(err_path);
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += 3 + qerr_len;
-    } else {
-        const size_t suffix_len = sizeof(" 2>/dev/null") - 1;
-        if (suffix_len > SIZE_MAX - 1 - total_len) {
-            free(cmd_c);
-            rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-            rt_array_push(result, rt_string_new((const uint8_t*)"command too long", 16));
-            rt_array_push(result, rt_value_int(-1));
-            return result;
-        }
-        total_len += suffix_len;
-    }
-
-    char* full_command = (char*)rt_observed_malloc_v1(total_len + 1);
-    if (!full_command) {
-        if (err_fd >= 0) unlink(err_path);
+    char** argv = (char**)rt_observed_calloc_v1((size_t)argc + 2, sizeof(char*));
+    if (!argv) {
         free(cmd_c);
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
         rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
         rt_array_push(result, rt_value_int(-1));
         return result;
     }
-
-    char* w = rt_core_write_shell_quoted(full_command, cmd_c);
-    free(cmd_c);
+    argv[0] = cmd_c;
     for (int64_t i = 0; i < argc; i++) {
         int64_t arg = rt_array_get(args, i);
         const uint8_t* arg_data = rt_string_data(arg);
-        const char* arg_s = arg_data ? (const char*)arg_data : "";
-        *w++ = ' ';
-        w = rt_core_write_shell_quoted(w, arg_s);
+        argv[i + 1] = (char*)(arg_data ? (const char*)arg_data : "");
     }
-    if (err_fd >= 0) {
-        memcpy(w, " 2>", 3);
-        w += 3;
-        w = rt_core_write_shell_quoted(w, err_path);
-    } else {
-        const size_t suffix_len = sizeof(" 2>/dev/null") - 1;
-        memcpy(w, " 2>/dev/null", suffix_len);
-        w += suffix_len;
-    }
-    *w = '\0';
+    argv[argc + 1] = NULL;
 
-    FILE* pipe = popen(full_command, "r");
-    int saved_errno = pipe ? 0 : errno;
-    free(full_command);
-    if (!pipe) {
-        if (err_fd >= 0) unlink(err_path);
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        int saved_errno = errno;
+        rt_process_close_fd(&out_pipe[0]);
+        rt_process_close_fd(&out_pipe[1]);
+        rt_process_close_fd(&err_pipe[0]);
+        rt_process_close_fd(&err_pipe[1]);
+        free(argv);
+        free(cmd_c);
         char err_msg[256];
         int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
         size_t msg_len = (err_n > 0)
@@ -23966,27 +23913,112 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
         return result;
     }
 
-    size_t stdout_len = 0;
-    char* stdout_buf = rt_slurp_stream_bytes(pipe, &stdout_len);
-    /* Past the limit the pipe closes here with output unread, and the child
-     * ends with SIGPIPE at its next write. ponytail: a child that ignores
-     * SIGPIPE or writes no more is waited for until it ends by itself; popen
-     * gives no pid to kill. rt_process_run_bounded has one. */
-    int status = pclose(pipe);
-    int exit_code = status == -1 ? -1 : (status >> 8);
-
-    char* stderr_buf = NULL;
-    size_t stderr_len = 0;
-    if (err_fd >= 0) {
-        FILE* err_file = fopen(err_path, "rb");
-        if (err_file) {
-            stderr_buf = rt_slurp_stream_bytes(err_file, &stderr_len);
-            fclose(err_file);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved_errno = errno;
+        rt_process_close_fd(&out_pipe[0]);
+        rt_process_close_fd(&out_pipe[1]);
+        rt_process_close_fd(&err_pipe[0]);
+        rt_process_close_fd(&err_pipe[1]);
+        free(argv);
+        free(cmd_c);
+        char err_msg[256];
+        int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
+        size_t msg_len = (err_n > 0)
+            ? ((size_t)err_n < sizeof(err_msg) ? (size_t)err_n : sizeof(err_msg) - 1)
+            : 0;
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        if (msg_len > 0) {
+            rt_array_push(result, rt_string_new((const uint8_t*)err_msg, msg_len));
+        } else {
+            rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
         }
-        unlink(err_path);
+        rt_array_push(result, rt_value_int(-1));
+        return result;
     }
 
-    if (stdout_len == SIZE_MAX || stderr_len == SIZE_MAX) {
+    if (pid == 0) {
+        if (dup2(out_pipe[1], STDOUT_FILENO) < 0 || dup2(err_pipe[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (out_pipe[0] > STDERR_FILENO) close(out_pipe[0]);
+        if (out_pipe[1] > STDERR_FILENO) close(out_pipe[1]);
+        if (err_pipe[0] > STDERR_FILENO) close(err_pipe[0]);
+        if (err_pipe[1] > STDERR_FILENO) close(err_pipe[1]);
+        execvp(argv[0], argv);
+        static const char msg[] = "process spawn failed\n";
+        ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)ignored;
+        _exit(127);
+    }
+
+    free(argv);
+    free(cmd_c);
+    rt_process_close_fd(&out_pipe[1]);
+    rt_process_close_fd(&err_pipe[1]);
+
+    int out_flags = fcntl(out_pipe[0], F_GETFL, 0);
+    if (out_flags >= 0) (void)fcntl(out_pipe[0], F_SETFL, out_flags | O_NONBLOCK);
+    int err_flags = fcntl(err_pipe[0], F_GETFL, 0);
+    if (err_flags >= 0) (void)fcntl(err_pipe[0], F_SETFL, err_flags | O_NONBLOCK);
+
+    char* stdout_buf = NULL;
+    size_t stdout_len = 0;
+    size_t stdout_cap = 0;
+    char* stderr_buf = NULL;
+    size_t stderr_len = 0;
+    size_t stderr_cap = 0;
+    int overflow = 0;
+
+    while (out_pipe[0] >= 0 || err_pipe[0] >= 0) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int out_idx = -1;
+        int err_idx = -1;
+        if (out_pipe[0] >= 0) {
+            out_idx = (int)nfds;
+            fds[nfds].fd = out_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_pipe[0] >= 0) {
+            err_idx = (int)nfds;
+            fds[nfds].fd = err_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(fds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            int rc = rt_process_pipe_read_chunk(out_pipe[0], &stdout_buf, &stdout_len, &stdout_cap);
+            if (rc < 0) {
+                overflow = 1;
+                break;
+            }
+            if (rc == 0) rt_process_close_fd(&out_pipe[0]);
+        }
+        if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            int rc = rt_process_pipe_read_chunk(err_pipe[0], &stderr_buf, &stderr_len, &stderr_cap);
+            if (rc < 0) {
+                overflow = 1;
+                break;
+            }
+            if (rc == 0) rt_process_close_fd(&err_pipe[0]);
+        }
+    }
+
+    rt_process_close_fd(&out_pipe[0]);
+    rt_process_close_fd(&err_pipe[0]);
+
+    int status = 0;
+    if (overflow) {
+        (void)kill(pid, SIGKILL);
+        rt_process_reap_pid(pid, &status);
         static const char message[] = "process output is larger than the limit";
         free(stdout_buf);
         free(stderr_buf);
@@ -23995,6 +24027,9 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
         rt_array_push(result, rt_value_int(-1));
         return result;
     }
+
+    rt_process_reap_pid(pid, &status);
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
     rt_array_push(result, rt_string_new((const uint8_t*)(stdout_buf ? stdout_buf : ""), (uint64_t)stdout_len));
     if (stdout_buf) free(stdout_buf);
@@ -28170,10 +28205,7 @@ SPL_GPU_TRAP3(rt_gpu_atomic_cmpxchg_i64)
 
 /* collections.rs:4770 -- first element, or nil on an empty/non-array. */
 int64_t rt_array_first(int64_t array) {
-    SplArray* a = (SplArray*)(intptr_t)array;
-    if (a == NULL) return 0;
-    if (rt_array_len(a) <= 0) return 0;
-    return spl_core_array_value_at(a, 0);
+    return spl_core_array_value_at((SplArray*)(intptr_t)array, 0);
 }
 
 /* collections.rs:5963 -- [(i, elem), ...]: one 2-TUPLE per entry, with the

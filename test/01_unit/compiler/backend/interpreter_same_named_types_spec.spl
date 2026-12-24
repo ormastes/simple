@@ -1,0 +1,153 @@
+# Purpose and audience: compiler engineers who own the self-hosted interpreter.
+# @req REQ-SSPEC-UNIT
+# Tracks: selfhosted_method_of_same_named_local_class_called_2026-12-23
+# @tag:unix
+"""
+# Types of one name from several modules stay apart
+
+A type belongs to the module that declares it. The self-hosted interpreter
+looked a method up by the text `Type::method`, in the running module first,
+so a value of an imported `Box2` ran the methods of the local `Box2`.
+
+Every example lowers two or more modules and interprets `main`. The local
+type gives 2, the imported one 1, unless the step says otherwise.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn source(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_modules(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+fn run_two(main_text: text, shapes: text) -> text:
+    run_modules([source("main", main_text), source("shapes", shapes)])
+
+val FAR = "class Box2:\n    n: i64\n    far: i64 = 1\n\nimpl Box2:\n    static fn make() -> Box2: Box2(n: 5)\n    fn which() -> i64: 1\n    fn through() -> i64: self.which()\n    fn next() -> Box2: Box2(n: self.n + 1)\n    fn __add__(other: Box2) -> i64: 1\n\nfn mk() -> Box2: Box2(n: 1)\nfn maybe() -> Box2?: Some(Box2(n: 1))\nfn mk_static() -> Box2: Box2.make()\n"
+val NEAR = "class Box2:\n    big: u64\n    near: i64 = 2\n\nimpl Box2:\n    static fn make() -> Box2: Box2(big: 6u64)\n    fn which() -> i64: 2\n    fn through() -> i64: self.which()\n    fn next() -> Box2: Box2(big: 9u64)\n    fn __add__(other: Box2) -> i64: 2\n\n"
+
+fn main_with(import_: text, body: text) -> text:
+    "use shapes.\{" + import_ + "\}\n\n" + NEAR + "fn main() -> i64:\n    " + body + "\n"
+
+describe "same-named types in the self-hosted interpreter":
+    it "runs the imported type's method on an imported value":
+        step("Call which() on the result, on a named value, on an unwrapped value and through self")
+        expect(run_two(main_with("mk", "mk().which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "val r = mk()\n    r.which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "mk().next().which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("maybe", "maybe().unwrap().which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "mk().through()"), FAR)).to_equal("1")
+
+    it "keeps the local type's own methods":
+        step("Call the same methods on a local value")
+        expect(run_two(main_with("mk", "Box2(big: 9u64).which()"), FAR)).to_equal("2")
+        expect(run_two(main_with("mk", "val r = Box2(big: 9u64).next()\n    r.through()"), FAR)).to_equal("2")
+
+    it "reads the fields and defaults of the type that was built":
+        step("Read a defaulted field of the imported and of the local type")
+        expect(run_two(main_with("mk", "mk().far"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "mk().next().n"), FAR)).to_equal("2")
+        expect(run_two(main_with("mk", "Box2(big: 9u64).near"), FAR)).to_equal("2")
+
+    it "calls the static method of the type that is named":
+        step("Call make() in both modules")
+        expect(run_two(main_with("mk_static", "mk_static().n"), FAR)).to_equal("5")
+        expect(run_two(main_with("mk", "Box2.make().which()"), FAR)).to_equal("2")
+
+    it "follows an import alias to the type it names":
+        step("Build the imported type under another name, by constructor and by make()")
+        expect(run_two(main_with("Box2 as Far", "Far(n: 4).which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("Box2 as Far", "Far.make().which()"), FAR)).to_equal("1")
+
+    it "keeps the type of a value that went through a generic container":
+        step("Store the imported value in a generic struct, a list and a dictionary, then call which()")
+        val hold = "struct Hold<T>:\n    item: T\n\nfn same<T>(x: T) -> T: x\n\n"
+        expect(run_two(main_with("mk", "val h = Hold(item: mk())\n    h.item.which()").replace("fn main", hold + "fn main"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "same(mk()).which()").replace("fn main", hold + "fn main"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "val xs = [mk()]\n    xs[0].which()"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "val d = \{\"a\": mk()\}\n    d[\"a\"].which()"), FAR)).to_equal("1")
+
+    it "uses the operator of the type of the left value":
+        step("Add two imported and two local values")
+        expect(run_two(main_with("mk", "mk() + mk()"), FAR)).to_equal("1")
+        expect(run_two(main_with("mk", "Box2(big: 1u64) + Box2(big: 1u64)"), FAR)).to_equal("2")
+
+    it "keeps structs and enums apart as well":
+        step("Call a method of an imported struct and of an imported enum")
+        val far = "struct P:\n    n: i64\n\nimpl P:\n    fn which() -> i64: 1\n\nenum Kind:\n    A\n    B\n\nimpl Kind:\n    fn which() -> i64: 1\n\nfn mk() -> P: P(n: 1)\nfn kind() -> Kind: Kind.A\n"
+        val near = "use shapes.\{mk, kind\}\n\nstruct P:\n    big: u64\n\nimpl P:\n    fn which() -> i64: 2\n\nenum Kind:\n    A\n    C\n\nimpl Kind:\n    fn which() -> i64: 2\n\nfn main() -> i64:\n    "
+        expect(run_two(near + "mk().which()\n", far)).to_equal("1")
+        expect(run_two(near + "P(big: 1u64).which()\n", far)).to_equal("2")
+        expect(run_two(near + "kind().which()\n", far)).to_equal("1")
+        expect(run_two(near + "Kind.A.which()\n", far)).to_equal("2")
+
+    it "calls the trait implementation of the value's own type":
+        step("Implement one trait for both types")
+        val far = "trait Sized2:\n    fn size2() -> i64\n\nclass Box2:\n    n: i64\n\nimpl Sized2 for Box2:\n    fn size2() -> i64: 1\n\nfn mk() -> Box2: Box2(n: 1)\n"
+        val near = "use shapes.\{mk, Sized2\}\n\nclass Box2:\n    big: u64\n\nimpl Sized2 for Box2:\n    fn size2() -> i64: 2\n\nfn main() -> i64:\n    "
+        expect(run_two(near + "mk().size2()\n", far)).to_equal("1")
+        expect(run_two(near + "Box2(big: 1u64).size2()\n", far)).to_equal("2")
+
+    it "tells three modules apart, with a method implemented in a fourth":
+        step("Two imported types of one name, none in main: 10 and 20, and 301 from the fourth module")
+        val a = "class Box2:\n    n: i64\n\nimpl Box2:\n    fn which() -> i64: 10\n\nfn mk_a() -> Box2: Box2(n: 1)\n"
+        val b = "class Box2:\n    m: i64\n\nimpl Box2:\n    fn which() -> i64: 20\n\nfn mk_b() -> Box2: Box2(m: 1)\n"
+        val more = "use b.\{Box2\}\n\nimpl Box2:\n    fn extra() -> i64: self.m + 300\n"
+        val head = "use a.\{mk_a\}\nuse b.\{mk_b\}\nuse more.*\n\nfn main() -> i64:\n    "
+        val rest = [source("a", a), source("b", b), source("more", more)]
+        expect(run_modules([source("main", head + "mk_a().which() * 1000 + mk_b().which()\n")].concat(rest))).to_equal("10020")
+        expect(run_modules([source("main", head + "mk_b().extra()\n")].concat(rest))).to_equal("301")
+
+    it "finds an implementation written under an import alias":
+        step("ext implements the class as Sh while an unrelated Box2 is loaded: 7, by inherent and by trait method")
+        val shapes = "class Box2:\n    n: i64\n\nstruct P:\n    n: i64\n\nfn mk() -> Box2: Box2(n: 1)\nfn mk_p() -> P: P(n: 1)\n"
+        val ext = "use shapes.\{Box2 as Sh, P as Q\}\n\ntrait Sized2:\n    fn size2() -> i64\n\nimpl Sh:\n    fn plus() -> i64: self.n + 6\n\nimpl Q:\n    fn plus() -> i64: self.n + 7\n\nimpl Sized2 for Sh:\n    fn size2() -> i64: self.n + 8\n"
+        val far = "class Box2:\n    q: i64\n\nstruct P:\n    q: i64\n\nfn far_n() -> i64: 0\n"
+        val head = "use shapes.\{mk, mk_p\}\nuse ext.*\nuse far.\{far_n\}\n\nfn main() -> i64:\n    "
+        val rest = [source("shapes", shapes), source("ext", ext), source("far", far)]
+        expect(run_modules([source("main", head + "mk().plus() + far_n()\n")].concat(rest))).to_equal("7")
+        expect(run_modules([source("main", head + "mk_p().plus() + far_n()\n")].concat(rest))).to_equal("8")
+        expect(run_modules([source("main", head + "mk().size2() + far_n()\n")].concat(rest))).to_equal("9")
+
+    it "keeps the alias's methods apart from those of the implementer's own type":
+        step("ext implements plus() for Sh and for its own Box2: 7 and 20")
+        val shapes = "class Box2:\n    n: i64\n\nfn mk() -> Box2: Box2(n: 1)\n"
+        val ext = "use shapes.\{Box2 as Sh\}\n\nclass Box2:\n    q: i64\n\nimpl Sh:\n    fn plus() -> i64: self.n + 6\n\nimpl Box2:\n    fn plus() -> i64: 20\n\nfn own() -> Box2: Box2(q: 1)\n"
+        val head = "use shapes.\{mk\}\nuse ext.*\n\nfn main() -> i64:\n    "
+        val rest = [source("shapes", shapes), source("ext", ext)]
+        expect(run_modules([source("main", head + "mk().plus()\n")].concat(rest))).to_equal("7")
+        expect(run_modules([source("main", head + "own().plus()\n")].concat(rest))).to_equal("20")
+
+    it "finds methods written inside the class itself":
+        step("Both classes declare which() in their body")
+        val far = "class Box2:\n    n: i64\n    fn which() -> i64: 1\n\nfn mk() -> Box2: Box2(n: 1)\n"
+        val near = "use shapes.\{mk\}\n\nclass Box2:\n    q: i64\n    fn which() -> i64: 2\n\nfn main() -> i64:\n    "
+        expect(run_two(near + "mk().which()\n", far)).to_equal("1")
+        expect(run_two(near + "Box2(q: 1).which()\n", far)).to_equal("2")
