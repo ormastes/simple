@@ -224,3 +224,32 @@ describe "an imported variable under an alias in the self-hosted interpreter":
         step("Name variables of two modules s, each in its own function")
         val body = "fn f() -> i64:\n    use vlib.\{shown as s\}\n    s += 1\n    s\nfn g() -> i64:\n    use two.\{shown as s\}\n    s += 1\n    s\nfn main() -> i64: f() * 100 + g()\n"
         expect(run_modules([source("main", body), source("vlib", ALIASED), source("two", "var shown: i64 = 28\n")])).to_equal("7129")
+
+val REEXPORTED = "var shown: i64 = 70\nfn lib_shown() -> i64: shown\nfn who() -> i64: 1\nstruct Conf:\n    size: i64 = 3\n"
+
+fn reexported(facade: text, uses: text, body: text) -> text:
+    run_modules([source("main", "use vlib.\{lib_shown\}\nuse mid.\{" + uses + "\}\nfn main() -> i64:\n    " + body + "\n"), source("mid", facade), source("vlib", REEXPORTED)])
+
+describe "a re-exported alias beside an own declaration of the original name":
+    """`export use vlib.{shown as seen}` offers the shown of vlib. The module
+    that exports it can have its own shown."""
+    it "names the variable of the exported module in every spelling":
+        step("Write seen, then read the shown of vlib and of mid")
+        val own = "var shown: i64 = 400\nfn mid_shown() -> i64: shown\n"
+        val body = "seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()"
+        for spelled in ["export use vlib.\{shown as seen\}\n", "export use vlib.shown as seen\n", "export shown as seen from vlib\n"]:
+            expect(reexported(spelled + own, "seen, mid_shown", body)).to_equal("71071400")
+
+    it "names the variable of the exported module through a glob import":
+        step("Import mid with use mid.*")
+        val own = "export use vlib.\{shown as seen\}\nvar shown: i64 = 400\nfn mid_shown() -> i64: shown\n"
+        expect(run_modules([source("main", "use vlib.\{lib_shown\}\nuse mid.*\nfn main() -> i64:\n    seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()\n"), source("mid", own), source("vlib", REEXPORTED)])).to_equal("71071400")
+
+    it "names the function and the struct of the exported module":
+        step("Call a re-exported who and build a re-exported Conf")
+        val own = "fn who() -> i64: 2\nfn mid_who() -> i64: who()\nstruct Conf:\n    size: i64 = 9\nfn mid_conf() -> i64: Conf().size\n"
+        expect(reexported("export use vlib.\{who as seen, Conf as Seen\}\n" + own, "seen, Seen, mid_who, mid_conf", "seen() * 1000 + mid_who() * 100 + Seen().size * 10 + mid_conf()")).to_equal("1239")
+
+    it "still offers the own declaration under an alias":
+        step("Export the own shown as seen, without another module")
+        expect(reexported("var shown: i64 = 400\nfn mid_shown() -> i64: shown\nexport shown as seen\nexport mid_shown\n", "seen, mid_shown", "seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()")).to_equal("71070071")
