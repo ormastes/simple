@@ -2294,5 +2294,14 @@ optional value (`i64?`, `P?`) can carry the MIR type `(bool, payload)`, so MIR
 (`tuple_eq_arity_v1`). Structs and
 tuples in arrays compare per element (`element_equality_v1.spl`) when both sides are
 proven to hold that type; an `any` is a tagged word, so without proof the runtime compares.
-Optional elements, dictionaries, tuple keys and a bare `T` still compare addresses
+Tuple and record keys and a bare `T` still compare addresses
 (`native_container_struct_tuple_equality_by_address_2026-12-23`).
+
+## Trait values compare by the concrete value (2026-12-24)
+
+A trait object is `(data, table)` and every conversion makes a new one, so never compare its address or give it to
+`rt_native_eq`. Table words: copy function, reference flag, methods, cast function, `==` function, type id. New words go
+after the methods. `lower_native_trait_eq_v1` compares the type ids, then calls the `==` function of the concrete type:
+the same object for a class, equal contents for a struct. `lower_trait_operands_eq_v1` takes a plain class or struct value on
+one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
+Row: `native_trait_list_equality_by_address_2026-12-24`.
