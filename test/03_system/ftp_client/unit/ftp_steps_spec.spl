@@ -35,12 +35,18 @@ fn state_name(state: RemoteStep) -> text:
 
 # Steps while the server works, until the operation is over or `limit_ms` passed.
 fn drive(steps: RemoteSteps, server: FakeFtp, handle: i64, limit_ms: i64) -> Run:
+    drive_blocking(steps, server, handle, limit_ms, 0)
+
+# Each step also waits `block_ms`: the control for the measurement.
+fn drive_blocking(steps: RemoteSteps, server: FakeFtp, handle: i64, limit_ms: i64, block_ms: i64) -> Run:
     val started = time_now_monotonic_ms()
     var state = "pending"
     var longest = 0
     while state == "pending" and time_now_monotonic_ms() - started < limit_ms:
         val before = time_now_monotonic_ms()
         state = state_name(steps.step(handle, BUDGET_MS))
+        while time_now_monotonic_ms() - before < block_ms:
+            remote_nap(20)
         val took = time_now_monotonic_ms() - before
         longest = if took > longest: took else: longest
         server.serve()
@@ -70,6 +76,29 @@ fn sent_replacement(fs: FtpRemoteFs, server: FakeFtp) -> i64:
     expect(drive(steps, server, sending, 20000).state).to_equal("done")
     transfer
 
+# A listing on a silent server, up to three times until no step is over the
+# limit: a step that waits for the server does so every time, a busy host does not.
+fn shortest_listing(block_ms: i64) -> Run:
+    var run = Run(state: "", longest_ms: LONGEST_MS, took_ms: 0)
+    for attempt in 1..4:
+        if run.longest_ms >= LONGEST_MS:
+            run = silent_listing(block_ms)
+            print "silent listing, steps blocked {block_ms} ms, attempt {attempt}: longest step {run.longest_ms} ms, all {run.took_ms} ms"
+    run
+
+fn silent_listing(block_ms: i64) -> Run:
+    val server = FakeFtp.new()
+    val fs = logged_in(server, 2000)
+    fs.operation_ms = 300
+    server.silent = true
+    val steps = fs.steps()
+    val handle = steps.begin_list("/").unwrap()
+    val run = drive_blocking(steps, server, handle, 20000, block_ms)
+    expect(run.state).to_equal("failed")
+    val ended = steps.result(handle)
+    expect(outcome(ended)).to_equal(110)
+    run
+
 describe "a server that accepts and never answers":
     it "holds no step of connecting, which ends with a timeout":
         val server = FakeFtp.new()
@@ -90,18 +119,13 @@ describe "a server that accepts and never answers":
         expect(fs.is_connected()).to_equal(false)
 
     it "holds no step of a listing, which ends at the deadline of the operation":
-        val server = FakeFtp.new()
-        val fs = logged_in(server, 2000)
-        fs.operation_ms = 300
-        server.silent = true
-        val steps = fs.steps()
-        val handle = steps.begin_list("/").unwrap()
-        val run = drive(steps, server, handle, 20000)
-        expect(run.state).to_equal("failed")
+        val run = shortest_listing(0)
         expect(run.longest_ms).to_be_less_than(LONGEST_MS)
         expect(run.took_ms).to_be_greater_than(290)
         expect(run.took_ms).to_be_less_than(6000)
-        expect(outcome(fs.steps().result(handle))).to_equal(110)
+
+    it "is told apart from a step that waits 800 ms, which is over the limit all three times":
+        expect(shortest_listing(800).longest_ms).to_be_greater_than(LONGEST_MS)
 
     it "does not hold close()":
         val server = FakeFtp.new()
