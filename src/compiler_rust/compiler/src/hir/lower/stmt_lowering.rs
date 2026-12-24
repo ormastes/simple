@@ -2365,6 +2365,8 @@ impl Lowerer {
                             let value = Self::narrowed_payload_read(lowered?, ctx);
                             if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
                                 self.array_accessor_as_optional(value)
+                            } else if let Some(slot) = explicit_target_ty {
+                                self.narrowed_value_for_slot(value, slot, ctx)
                             } else {
                                 value
                             }
@@ -2417,7 +2419,7 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
-                        self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_float_join_for_int_slot(ty, v, &slot, ctx)?;
                         self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                         self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
@@ -2895,11 +2897,12 @@ impl Lowerer {
                     Self::narrowed_payload_read(value, ctx)
                 };
                 let value = if compound_assign_binop(assign.op).is_none() {
+                    let value = self.narrowed_value_for_slot(value, target.ty, ctx);
                     self.coerce_array_store(&target, value, ctx)?
                 } else {
                     value
                 };
-                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target", ctx)?;
                 // A compound assignment's right operand is not the stored
                 // value (`x -= 200` on an i8 holding 100 stores -100).
                 if compound_assign_binop(assign.op).is_none() {

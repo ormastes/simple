@@ -4130,6 +4130,9 @@ impl<'a> MirLowerer<'a> {
         if let Some(boxed) = self.box_int_for_optional_float(declared_ty, value_ty, value)? {
             return Ok(boxed);
         }
+        if self.is_optional_any(declared_ty) && self.is_f64_optional_type(value_ty) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false)?.0);
+        }
         match value_ty {
             // Bool goes through `rt_value_bool`, not `BoxInt` -- see the note in
             // lowering_expr_call.rs::box_arg_for_any_param.
