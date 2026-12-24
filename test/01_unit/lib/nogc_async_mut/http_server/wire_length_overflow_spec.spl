@@ -126,24 +126,25 @@ describe "lengths from the wire":
 
     it "answers such a chunk with 400 and closes, without the request behind it":
         var config = default_server_config()
-        config.listen_addr = "127.0.0.1:18974"
+        config.listen_addr = "127.0.0.1:0"
         match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
             Err(_): expect("worker").to_equal("created")
             Ok(created):
                 var worker = created
-                match TcpStream.connect(config.listen_addr):
-                    Err(_): expect("client").to_equal("connected")
-                    Ok(client):
-                        val fd = client.fd
-                        for chunk in ["800000000\r\n\r\n", "800000005\r\nhello\r\n0\r\n\r\n", "80000000\r\n\r\n"]:
-                            worker.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
-                            val wire = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
-                            worker.handle_recv(fd, wire.bytes(), 0)
-                            val answer = worker.connections[fd].get_response_bytes()
-                            expect("{chunk}: {answer}").to_start_with("{chunk}: HTTP/1.1 400 ")
-                            expect(answer.split("HTTP/1.1 ").len()).to_equal(2)
-                            worker.handle_send_complete(fd, 0)
-                            expect(worker.connections.contains_key(fd)).to_equal(false)
+                # Only the descriptor is used: the worker is handed the bytes below.
+                val peer = TcpListener.bind("127.0.0.1:0").unwrap()
+                val client = TcpStream.connect(peer.local_addr().unwrap()).unwrap()
+                val fd = client.fd
+                for chunk in ["800000000\r\n\r\n", "800000005\r\nhello\r\n0\r\n\r\n", "80000000\r\n\r\n"]:
+                    worker.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+                    val wire = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+                    worker.handle_recv(fd, wire.bytes(), 0)
+                    val answer = worker.connections[fd].get_response_bytes()
+                    expect("{chunk}: {answer}").to_start_with("{chunk}: HTTP/1.1 400 ")
+                    expect(answer.split("HTTP/1.1 ").len()).to_equal(2)
+                    worker.handle_send_complete(fd, 0)
+                    expect(worker.connections.contains_key(fd)).to_equal(false)
+                val peer_closed = peer.close()
                 worker.abort_start()
 
     it "does not wrap a range bound":
@@ -172,6 +173,12 @@ describe "lengths from the wire":
         expect(qpack_block([0, 0, 32, 1, 97] + LENGTH_WRAPS_TO_2)).to_equal("refused")
         expect(qpack_int_refused(LENGTH_I64_MAX)).to_equal(true)
 
+    it "refuses an HTTP/3 header string that ends before its length":
+        # Value longer than the block, name longer, length cut off, length missing.
+        for block in [[32, 1, 97, 3, 98, 99], [32, 9, 97, 98], [32, 1, 97, 127, 128], [32, 1, 97, 127], [32, 1, 97], [81, 5, 47]]:
+            expect(qpack_block([0, 0] + block)).to_equal("refused")
+        expect(qpack_block([0, 0, 32, 1, 97, 0])).to_equal("a=")
+
     it "treats a WebSocket frame shorter than its length as incomplete":
         for length in [[0, 0, 0, 1, 0, 0, 0, 0], [127, 255, 255, 255, 255, 255, 255, 255], [255, 255, 255, 255, 255, 255, 255, 255]]:
             val frame = ws_parse_frame(bytes([130, 127] + length + [97, 98]), 0)
@@ -186,11 +193,11 @@ describe "lengths from the wire":
             expect("{fields}: {parser.error_message}").to_start_with("{fields}: 400")
 
     it "refuses ambiguous framing in the synchronous server":
-        val address = "127.0.0.1:18970"
-        match TcpListener.bind(address):
+        match TcpListener.bind("127.0.0.1:0"):
             Err(_): expect("listener").to_equal("bound")
             Ok(bound):
                 var listener = bound
+                val address = listener.local_addr().unwrap()
                 expect(sync_answer(listener, address, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")).to_equal("body hello")
                 for fields in AMBIGUOUS:
                     val answer = sync_answer(listener, address, "POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n\r\nhello")

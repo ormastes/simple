@@ -2168,9 +2168,16 @@ impl InterpreterBackendImpl:
             val depth_limit = get_max_recursion_depth()
             return Err(BackendError.runtime_error("stack overflow: recursion depth exceeded limit ({depth_limit}) in {fn_.name}", Some(fn_.span)))
         # Advice observes owned extern calls just as it observes HIR bodies.
-        val has_aop = ctx.module.aop_advices.len() > 0
-        if has_aop:
-            self.interp_aop_run_before(fn_, ctx)
+        val advice = if ctx.env.has_advice: ctx.env.advice_plan(ctx.module.name, fn_.symbol.id) else: None
+        if val plan = advice:
+            match self.run_advice(plan.before, plan, fn_, ctx):
+                case Ok(None): ()
+                case Ok(Some(denial)):
+                    decrement_recursion_depth()
+                    return Ok(denial)
+                case Err(failure):
+                    decrement_recursion_depth()
+                    return Err(failure)
         if fn_.is_extern:
             # Many ABI bindings match by name only, so a missed symbol lookup
             # still consults the table with an empty owner.
@@ -2187,14 +2194,12 @@ impl InterpreterBackendImpl:
                 decrement_recursion_depth()
                 return spy_ext
             if val result = self.try_extern_run_abi(abi_name, owner, args, optional_return, ctx):
-                if has_aop:
-                    match result:
-                        case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
-                        # Backend execution errors propagate without after
-                        # advice, matching eval_block(...)? below. after_error
-                        # advice applies to a returned Value.Result error.
-                        case Err(_): ()
                 decrement_recursion_depth()
+                # Backend execution errors propagate without after advice,
+                # matching eval_block(...)? below. after_error advice applies
+                # to a returned Value.Result error.
+                if val plan = advice:
+                    return self.run_after_advice(plan, fn_, result?, ctx)
                 return result
             # Owner decision 2026-12-04: an extern has no Simple body, so a
             # missing runtime binding is an error, never a silent nil.
@@ -2722,12 +2727,13 @@ impl InterpreterBackendImpl:
         ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
-        if has_aop:
-            self.interp_aop_run_after(fn_, ctx, result)
+        val advised: Value = match advice:
+            case Some(plan): self.run_after_advice(plan, fn_, result, ctx)?
+            case None: result
         # Published last: advice above may itself run calls that use the slot.
         if out_idx.len() > 0:
             interp_copyout_publish(frame_depth, out_idx, out_vals)
-        Ok(result)
+        Ok(advised)
 
     # ---- call ownership transfer (see interp_xfer_take) ----
 
