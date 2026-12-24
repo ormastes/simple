@@ -1,0 +1,196 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, mir
+#
+# Every caller of a function with an unannotated parameter must pass what the
+# function's body reads. The body reads a tagged word (`any`); a caller knows
+# that from one of four places, and they must not drift apart:
+#   own     the caller is in the function's own file
+#   direct  another file, the provider's HIR is at hand
+#   unit    another file, only the provider's module surface (per-file build)
+#   stub    another file, the surface rebuilt from the cached summary
+# Compared here on the caller's MIR. Native proof is owed on a Stage 2 that
+# contains 0001d4effc0 (see the bug rows named in each group).
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_with_reason_v1}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_calls_unannotated_param_v1}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
+
+fn stub_of(lib_src: text) -> (text, text):
+    module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", lib_src))
+
+fn caller_bodies_of(route: text, lib_src: text, main_src: text) -> Dict<text, text>:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    var lib_text = lib_src
+    if route == "stub":
+        lib_text = stub_of(lib_src).0
+    val prov_ast = parse_full_frontend(lib_text, "app/lib.spl", "app.lib", log)
+    val cons_ast = parse_full_frontend(main_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.lib"] = prov_ast
+    modules["app.main"] = cons_ast
+    val sources = [
+        SourceFile(path: "app/lib.spl", content: lib_text, module_name: "app.lib"),
+        SourceFile(path: "app/main.spl", content: main_src, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var prov_hl = hirlowering_for_module("app.lib", surfaces)
+    var cons_hl = hirlowering_for_module("app.main", surfaces)
+    val prov_hir = prov_hl.lower_module(prov_ast)
+    val cons_hir = cons_hl.lower_module(cons_ast)
+    var ml = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var providers: [HirModule] = [cons_hir]
+    if route == "direct":
+        var by_name: Dict<text, HirModule> = {}
+        by_name["app.lib"] = prov_hir
+        by_name["app.main"] = cons_hir
+        ml.prescan_module_struct_names(by_name, "app.lib")
+        ml.prescan_module_struct_names(by_name, "app.main")
+        providers = [prov_hir, cons_hir]
+    val mir = ml.lower_module(cons_hir, providers)
+    var bodies: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val json = serialize_mir_function(function)
+        val at = json.find("\"blocks\"") ?? 0
+        val body = json.substring(at, json.len()).replace("app.lib.", "").replace("\"call_origin\":\"unknown\"", "\"call_origin\":\"source\"")
+        bodies[function.name.replace("app.main.", "")] = body
+    bootstrap_fn_registries_reset_after_session_v1()
+    bodies
+
+fn tags_a_bool(body: text) -> bool:
+    # tagged bool = raw * -8 + 19: true is 11, false is 19
+    body.contains("\"value\":-8") and body.contains("\"value\":19") and body.contains("\"op\":\"Mul\"")
+
+
+# One provider/caller pair per question. A row is "<name>: unit=<..> stub=<..>
+# direct=<..>": whether the caller tags the bool it passes, per route, and
+# whether the caller body equals the direct route's.
+fn route_row(name: text, lib_src: text, main_src: text, caller: text) -> text:
+    val direct = caller_bodies_of("direct", lib_src, main_src)
+    val unit = caller_bodies_of("unit", lib_src, main_src)
+    val stub = stub_of(lib_src)
+    var stub_text = "refused({stub.1})"
+    if stub.0 != "":
+        val stub_bodies = caller_bodies_of("stub", lib_src, main_src)
+        stub_text = "tags={tags_a_bool(stub_bodies[caller])} same={stub_bodies[caller] == direct[caller]}"
+    "{name}: direct tags={tags_a_bool(direct[caller])} | unit tags={tags_a_bool(unit[caller])} same={unit[caller] == direct[caller]} | stub {stub_text}"
+
+fn fact_row(name: text, source: text) -> text:
+    val parsed = parse_full_frontend(source, "app/lib.spl", "app.lib", Logger(level: 0))
+    var from_ast = false
+    for fn_name in parsed.functions.keys():
+        if module_surface_calls_unannotated_param_v1(parsed.functions[fn_name]):
+            from_ast = true
+    var from_text = false
+    for row in tldr_summary_entries_v1("app.lib", source):
+        if row.starts_with("fallback|") and row.contains("calls-bare-param"):
+            from_text = true
+    "{name}: parsed={from_ast} text={from_text} fns={parsed.functions.keys().len()}"
+
+val INC = "fn inc(x: i64) -> i64:\n    x + 1\n\n"
+
+fn own_bodies(lib_src: text) -> Dict<text, text>:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val ast = parse_full_frontend(lib_src, "app/lib.spl", "app.lib", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.lib"] = ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "app/lib.spl", content: lib_src, module_name: "app.lib")]).unwrap()
+    var hl = hirlowering_for_module("app.lib", surfaces)
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir, [hir])
+    var bodies: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val json = serialize_mir_function(function)
+        val at = json.find("\"blocks\"") ?? 0
+        bodies[function.name.replace("app.lib.", "")] = json.substring(at, json.len())
+    bootstrap_fn_registries_reset_after_session_v1()
+    bodies
+
+fn fact_row(name: text, source: text) -> text:
+    val parsed = parse_full_frontend(source, "app/lib.spl", "app.lib", Logger(level: 0))
+    var from_ast = false
+    for fn_name in parsed.functions.keys():
+        if module_surface_calls_unannotated_param_v1(parsed.functions[fn_name]):
+            from_ast = true
+    var from_text = false
+    for row in tldr_summary_entries_v1("app.lib", source):
+        if row.starts_with("fallback|") and row.contains("calls-bare-param"):
+            from_text = true
+    "{name}: parsed={from_ast} text={from_text} fns={parsed.functions.keys().len()}"
+
+
+fn tags(route: text, lib_src: text, main_src: text) -> text:
+    if route == "own":
+        return "own={tags_a_bool(own_bodies(lib_src)["lc"])}"
+    if route == "stub" and stub_of(lib_src).0 == "":
+        return "stub=refused"
+    "{route}={tags_a_bool(caller_bodies_of(route, lib_src, main_src)["c"])}"
+
+fn all_routes(lib_src: text, main_src: text) -> text:
+    tags("own", lib_src, main_src) + " " + tags("direct", lib_src, main_src) + " " + tags("unit", lib_src, main_src) + " " + tags("stub", lib_src, main_src)
+
+val INC = "fn inc(x: i64) -> i64:\n    x + 1\n\n"
+val USE_K = "use app.lib.\{k\}\n\n"
+
+# Bug: own_file_caller_passes_raw_word_to_untyped_parameter_2026-12-24
+describe "a function with an untyped parameter, called from its own file and another":
+    it "gets the tagged word from every caller":
+        val lib = "pub fn k(value) -> i64:\n    if value == true:\n        return 1\n    2\n\npub fn lc() -> i64:\n    k(true)\n"
+        expect(all_routes(lib, USE_K + "fn c() -> i64:\n    k(true)\n")).to_equal("own=true direct=true unit=true stub=true")
+
+    it "gets it without a declared return type too":
+        val lib = "pub fn k(value):\n    print \"x\"\n\npub fn lc():\n    k(true)\n"
+        expect(all_routes(lib, USE_K + "fn c():\n    k(true)\n")).to_equal("own=true direct=true unit=true stub=refused")
+
+    it "keeps the raw word for a function whose single statement calls its parameter":
+        val lib = INC + "pub fn k(f, x) -> i64:\n    f(x)\n\npub fn lc() -> i64:\n    k(inc, true)\n"
+        expect(all_routes(lib, USE_K + INC + "fn c() -> i64:\n    k(inc, true)\n")).to_equal("own=false direct=false unit=false stub=refused")
+
+# Bug: summary_misses_callback_behind_parenthesised_visibility_2026-12-24
+describe "the summary's callback fact":
+    it "agrees with the parsed function behind every modifier":
+        for prefix in ["pub ", "pub(package) ", "pub(friend) ", ""]:
+            expect(fact_row(prefix + "block", prefix + "fn a(f, x) -> i64:\n    f(x)\n")).to_equal("{prefix}block: parsed=true text=true fns=1")
+            expect(fact_row(prefix + "line", prefix + "fn a(f, x) -> i64: f(x)\n")).to_equal("{prefix}line: parsed=true text=true fns=1")
+
+    it "keeps a pub(package) callback module on its source in both routes":
+        val lib = INC + "pub(package) fn k(f, x) -> i64:\n    f(x)\n\npub fn lc() -> i64:\n    k(inc, true)\n"
+        expect(all_routes(lib, USE_K + INC + "fn c() -> i64:\n    k(inc, true)\n")).to_equal("own=false direct=false unit=false stub=refused")
+
+    it "sees a method that calls its parameter":
+        var seen = false
+        for row in tldr_summary_entries_v1("app.lib", "pub class C:\n    n: i64\n\n    me m(f, x) -> i64:\n        f(x)\n"):
+            if row.contains("calls-bare-param"):
+                seen = true
+        expect(seen).to_equal(true)
+
+# Bug: extern_untyped_parameter_receives_tagged_word_2026-12-24
+describe "an extern function with an untyped parameter":
+    it "gets the raw word from every caller":
+        val lib = "extern fn k(value) -> i64\n\npub fn lc() -> i64:\n    k(true)\n"
+        expect(all_routes(lib, USE_K + "fn c() -> i64:\n    k(true)\n")).to_equal("own=false direct=false unit=false stub=false")
+
+# Bug: untyped_parameter_beside_default_not_tagged_from_surface_2026-12-24
+describe "an untyped parameter beside a defaulted one":
+    it "gets the tagged word from every caller":
+        val lib = "pub fn k(value, n = 5) -> i64:\n    n\n\npub fn lc() -> i64:\n    k(true)\n"
+        expect(all_routes(lib, USE_K + "fn c() -> i64:\n    k(true)\n")).to_equal("own=true direct=true unit=true stub=true")
+
+    it "passes the defaulted argument as the direct route does":
+        val lib = "pub fn k(value, n = 5) -> i64:\n    n\n"
+        val main = USE_K + "fn c() -> i64:\n    k(true, 7)\n"
+        val direct = caller_bodies_of("direct", lib, main)
+        val unit = caller_bodies_of("unit", lib, main)
+        expect("unit " + unit["c"]).to_equal("unit " + direct["c"])
