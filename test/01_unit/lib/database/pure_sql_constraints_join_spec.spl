@@ -502,3 +502,37 @@ describe "PureDatabase statements":
         for pass_no in [1, 2]:
             expect(ask(db, "SELECT id, a AS label FROM t WHERE id > 9", [])).to_equal("")
             expect(db.last_columns()).to_equal(["id", "label"])
+
+fn fill(mut bytes: [u8]):
+    bytes[0] = 238u8
+
+describe "PureDatabase rows in the hands of a caller":
+    it "keeps its rows and names when the caller writes into an answer":
+        var db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        run(db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')", [])
+        for pass_no in [1, 2, 3]:
+            var rows = db.query("SELECT * FROM t", []).unwrap()
+            expect(cell(rows[1].values[1])).to_equal("'y'")
+            rows[1].values[1] = T("spoilt")
+            rows[1].columns[1] = "spoilt"
+        var scanned = db.scan_all("t").unwrap()
+        scanned[0].values[1] = T("spoilt")
+        scanned[0].columns[1] = "spoilt"
+        expect(ask(db, "SELECT id, a FROM t ORDER BY id", [])).to_equal("1,'x'|2,'y'")
+
+    it "keeps its bytes when the caller writes into those it gave or got":
+        var db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE b (id INTEGER PRIMARY KEY, v BLOB)", [])
+        var buffer: [u8] = [1u8, 2u8]
+        db.put("b", [I(1), DbValue.Blob(value: buffer)]).unwrap()
+        buffer[0] = 7u8
+        run(db, "INSERT INTO b VALUES (2, ?)", [DbValue.Blob(value: buffer)])
+        buffer[0] = 9u8
+        for pass_no in [1, 2]:
+            var first: [i64] = []
+            for row in db.query("SELECT id, v FROM b ORDER BY id", []).unwrap():
+                if val DbValue.Blob(bytes) = row.values[1]:
+                    first.push(bytes[0] as i64)
+                    fill(bytes)
+            expect(first).to_equal([1, 7])
