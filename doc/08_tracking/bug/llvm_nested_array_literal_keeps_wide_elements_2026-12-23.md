@@ -1,6 +1,6 @@
 # Native: a container keeps a wide integer in a narrow slot
 
-**Status:** VERIFICATION PENDING (P2)
+**Status:** OPEN (P2; writes to a declared narrow array that is a field stay wide)
 **Date:** 2026-12-23
 
 The id names the first case that was found, `val xs: [[u8]] = [[n]]`. The defect is wider: LLVM native code narrows a
@@ -47,3 +47,16 @@ integer literal's inferred `[i64]` / `[[i64]]` while retaining runtime/ownership
 `test/01_unit/compiler/mir/container_narrow_int_annotated_init_prevention_spec.spl` with fixture
 `test/fixtures/compiler/narrow_slots/annotated_init.spl`. Rebuilt Stage-2 binary verification and the design rule for
 unannotated `concat`/`extend`/comprehension/`map` conversions remain pending before closure.
+
+## 2026-12-24: a field still keeps wide values
+
+`test/fixtures/repro/vpclean_r2d/narrow_field_push.spl`, linked runs. Release sources `c4b42024e6e` (LLVM) and the Stage 2 of
+`52511d7e419` (LLVM and Cranelift) print the same:
+
+| Write to `xs: [i32]` of a struct | Printed | Right |
+|---|---|---|
+| `h.xs.push(4294967297)` | `[1, 4294967297]` | `[1, 1]` |
+| `h.xs.insert(0, 4294967297)` | `[4294967297, 1]` | `[1, 1]` |
+| `h.xs[0] = 4294967297` | `[4294967297]` | `[1]` |
+
+The same writes to a local with a declared type are right, and so is a push into a `[u8]` field.
