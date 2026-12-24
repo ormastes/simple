@@ -415,7 +415,8 @@ jobs:
               fi
               exe=""
               case "$PLATFORM" in windows-*) exe=".exe" ;; esac
-              for tool in simple_build_runner simple_test_runner spm; do
+              required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools)
+              for tool in $required_tools; do
                 if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ]; then
                   need_fallback_build="true"
                   echo "NOTE: $tools_asset lacks $tool$exe; will compile mandatory SDK binaries from pinned source SHA" >&2
@@ -457,7 +458,40 @@ jobs:
             [ -n "$lib_sub" ] && lib_dir="$lib_sub"
           fi
 
+          # lib/ of the SDK holds the backend plugins (lib/backends/). simple-libs
+          # noarch is src/lib only, which the assembler takes from this checkout.
+          backends_pat="^simple-backends-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
+          backends_dir=""
+          for backends_tag in "$spk_tag" "$tools_tag"; do
+            [ -n "$backends_tag" ] || continue
+            backends_asset=$(match_asset_in_tag "$backends_tag" "$backends_pat")
+            [ -n "$backends_asset" ] || continue
+            mkdir -p "$work/backends_dl" "$work/backends"
+            gh release download "$backends_tag" --repo "$GITHUB_REPOSITORY" \
+              -p "$backends_asset" -p "${backends_asset}.sha256" -D "$work/backends_dl"
+            verify_sha256_pair "$work/backends_dl/$backends_asset" "$work/backends_dl/${backends_asset}.sha256" || {
+              echo "SHA-256 verification failed for $backends_asset (from $backends_tag)" >&2; exit 1
+            }
+            "$tar_cmd" -xzf "$work/backends_dl/$backends_asset" -C "$work/backends"
+            backends_dir="$work/backends"
+            break
+          done
+          has_runtime_lib() {
+            [ -d "$1" ] && find "$1" -type f ! -name STATUS -print -quit | grep -q .
+          }
+          need_tools_build="$need_fallback_build"
+          need_backend_build="false"
+          if [ -z "$backends_dir" ] && [ -z "$lib_dir" ] && ! has_runtime_lib "$compiler_dir/lib" &&
+             { [ "$need_tools_build" = true ] || ! has_runtime_lib "$tools_dir/lib"; }; then
+            need_backend_build="true"
+            need_fallback_build="true"
+            echo "NOTE: no published input supplies lib/ for $PLATFORM; will build the C backend plugin from the pinned source SHA" >&2
+          fi
+
           echo "compiler_dir=$compiler_dir" >> "$GITHUB_OUTPUT"
+          echo "backends_dir=$backends_dir" >> "$GITHUB_OUTPUT"
+          echo "need_tools_build=$need_tools_build" >> "$GITHUB_OUTPUT"
+          echo "need_backend_build=$need_backend_build" >> "$GITHUB_OUTPUT"
           echo "spk_tag=$spk_tag" >> "$GITHUB_OUTPUT"
           echo "tools_dir=$tools_dir" >> "$GITHUB_OUTPUT"
           echo "tools_tag=$tools_tag" >> "$GITHUB_OUTPUT"
@@ -636,7 +670,7 @@ jobs:
             platform-tools-v1-${{ matrix.target.platform }}-s2-${{ needs.select.outputs.variant }}-
             platform-tools-v1-${{ matrix.target.platform }}-s3-${{ needs.select.outputs.variant }}-
             platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-
-      - name: Compile mandatory SDK binaries (fallback)
+      - name: Compile mandatory SDK binaries and backend plugin (fallback)
         id: fallback_tools
         if: steps.dl.outputs.need_fallback_build == 'true'
         env:
@@ -648,6 +682,8 @@ jobs:
           SPK_TAG: ${{ steps.dl.outputs.spk_tag }}
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'ubuntu-24.04' && '12582912' || '' }}
+          NEED_TOOLS_BUILD: ${{ steps.dl.outputs.need_tools_build }}
+          NEED_BACKEND_BUILD: ${{ steps.dl.outputs.need_backend_build }}
         run: |
           set -euo pipefail
           . ./scripts/lib/host.shs
@@ -712,13 +748,38 @@ jobs:
           [ -n "$host_bin" ] && [ -f "$host_bin" ] || { echo "Missing host compiler binary for fallback build" >&2; exit 1; }
           chmod +x "$host_bin"
 
-          sdk_tools="simple_build_runner,simple_test_runner,spm"
+          threads="2"
+          [ "$ASM_RUNNER" = "macos-15" ] && threads="1"
+          toolchain_args=()
+          case "$PLATFORM" in
+            windows-x86_64|windows-aarch64) toolchain_args=(--llvm-mingw /tmp/toolchains/llvm-mingw) ;;
+            freebsd-*) toolchain_args=(--freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM") ;;
+          esac
+          if [ "$NEED_BACKEND_BUILD" = true ]; then
+            case "$PLATFORM" in
+              darwin-*|windows-x86_64-msvc) backend_builder=native-platform-rc.shs ;;
+              *) backend_builder=cross-compile-platform-rc.shs ;;
+            esac
+            backends_out="$tmp_base/sdk-inputs/backends-built"
+            sh "scripts/release/$backend_builder" \
+              --platform "$PLATFORM" \
+              --compiler "$host_bin" \
+              --out "$backends_out" \
+              --cache-dir "build/platform-tools/cache-$PLATFORM" \
+              --backends c \
+              --skip-bin \
+              --threads "$threads" \
+              --stream-log \
+              --verify \
+              ${toolchain_args[@]+"${toolchain_args[@]}"}
+            echo "backends_dir=$backends_out/lib" >> "$GITHUB_OUTPUT"
+          fi
+          [ "$NEED_TOOLS_BUILD" = true ] || exit 0
+          sdk_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | paste -sd, -)
           if sh scripts/release/cross-compile-platform-tools.shs --list-tools | awk -F'\t' '$1 == "scv" { found = 1 } END { exit !found }'; then
             sdk_tools="${sdk_tools},scv"
           fi
           tools_out="$tmp_base/sdk-inputs/tools-built"
-          threads="2"
-          [ "$ASM_RUNNER" = "macos-15" ] && threads="1"
           set -- \
             --platform "$PLATFORM" \
             --compiler "$host_bin" \
@@ -731,10 +792,7 @@ jobs:
             --stream-log \
             --verify \
             --smoke-host
-          case "$PLATFORM" in
-            windows-x86_64|windows-aarch64) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
-            freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
-          esac
+          set -- "$@" ${toolchain_args[@]+"${toolchain_args[@]}"}
           sh scripts/release/cross-compile-platform-tools.shs "$@"
           echo "tools_dir=$tools_out" >> "$GITHUB_OUTPUT"
       - name: Assemble simple-sdk SPK
@@ -748,6 +806,7 @@ jobs:
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
           TOOLS_DIR: ${{ steps.fallback_tools.outputs.tools_dir || steps.dl.outputs.tools_dir }}
           LIB_DIR: ${{ steps.dl.outputs.lib_dir }}
+          BACKENDS_DIR: ${{ steps.fallback_tools.outputs.backends_dir || steps.dl.outputs.backends_dir }}
         run: |
           set -euo pipefail
           out_dir="build/sdk/assemble/$PLATFORM"
@@ -767,6 +826,9 @@ jobs:
           fi
           if [ -n "$LIB_DIR" ]; then
             set -- "$@" --lib-dir "$LIB_DIR"
+          fi
+          if [ -n "$BACKENDS_DIR" ]; then
+            set -- "$@" --backends-dir "$BACKENDS_DIR"
           fi
           asm_out=$(sh scripts/release/assemble-sdk-spk.shs "$@")
           printf '%s\n' "$asm_out"
