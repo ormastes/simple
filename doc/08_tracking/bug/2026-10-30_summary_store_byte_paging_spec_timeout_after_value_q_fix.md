@@ -1,6 +1,6 @@
 # summary_store_byte_paging_spec times out (>900s) once `value?` parses
 
-- Status: VERIFICATION_PENDING (P2) 2026-12-23 (seed PASS 4/4 on Linux and macOS; native on macOS 3.68 s but 1 of 4, waits for `native_summary_store_text_fields_print_as_numbers_2026-12-23`)
+- Status: CLOSED (fixed) 2026-12-24: the native spec passes 4/4 in 3.51 s on macOS arm64 with the admitted Stage 2 `26ae7c85553b` (source `afe3fab680b`); the seed passes 4/4 on Linux and macOS
 - Component: interpreter/seed runtime performance, or spec sizing
 - Spec: `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl`
 - Found by: verification of PR #5478 (seed parser: trailing `?` glued onto member names)

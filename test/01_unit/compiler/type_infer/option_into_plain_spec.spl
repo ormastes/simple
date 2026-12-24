@@ -1,0 +1,184 @@
+# @req REQ-SSPEC-UNIT
+"""
+# W-OPTION-INTO-PLAIN: an optional value at a place of the plain type
+
+Decision 34 (2026-12-24). `T?` is not `T`: a value declared optional is opened
+where it is used as a plain one. Type inference reports `[W-OPTION-INTO-PLAIN]`
+for a binding with a written type, a field, an element, an argument and a
+branch of a returned or bound `if`. A default build accepted all of them
+without a word. `return o` and `x = o` are errors already and `push` of an
+optional number or text is `[W-TYPE-ARRAY-ELEM]`; they keep their code. It is a
+warning until the places in the tree are repaired.
+Bug: doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md
+"""
+
+# @tag: unit, compiler, type_infer, option
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val OP_PRE = "struct S:\n    v: i64\n\nstruct P:\n    x: i64\n    t: text\n    s: S\n\nclass C:\n    n: i64\n    me put(a: i64, b: text):\n        self.n = a\n\nfn g(a: i64) -> i64: a\nfn gt(a: text, b: S) -> i64: 1\nfn mk() -> i64?: Some(3)\n\n"
+
+fn op_source(body: text) -> text:
+    OP_PRE + "fn f(o: i64?, t: text?, s: S?, z: S, c: C, xs: [i64], d: Dict<text, i64>, b: bool) -> i64:\n" + body + "\n"
+
+fn op_receipt(source: text) -> HirTypecheckReceiptV1:
+    """What a default build reports."""
+    var lowering = HirLowering.with_filename("op.spl")
+    collect_module_fn_value_receipt_v1("op", lowering.lower_module(parse_and_build_module(source, "op.spl")))
+
+fn op_places_of(lines: [text]) -> text:
+    var out = ""
+    for line in lines:
+        val parts = line.split("[W-OPTION-INTO-PLAIN] (")
+        if parts.len() > 1:
+            out = out + parts[1].split(")")[0] + " " + parts[1].split("`")[1] + ";"
+    out
+
+fn op_places(body: text) -> text:
+    val receipt = op_receipt(op_source(body))
+    if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: op_places_of(receipt.warnings)
+
+describe "an optional value at a place of the plain type":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "1")
+
+    it "stops at a mismatch that ends the check of a function without SIMPLE_OPTION_CENSUS":
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        expect(op_places("    val n: i64 = o\n    val k: text = t\n    0")).to_equal("binding i64?;binding text?;")
+        expect(op_places("    val n: S = s\n    val m: i64 = o\n    0")).to_equal("binding S?;")
+        expect(op_places("    c.put(o, t)\n    0")).to_equal("method argument i64?;method argument text?;")
+        expect(op_places("    g(1)\n    0")).to_equal("")
+
+    it "is reported at a binding with a written type":
+        expect(op_places("    val n: i64 = o\n    n")).to_equal("binding i64?;")
+        expect(op_places("    val n: text = t\n    0")).to_equal("binding text?;")
+        expect(op_places("    val n: S = s\n    0")).to_equal("binding S?;")
+        expect(op_places("    val n: i64 = mk()\n    n")).to_equal("binding i64?;")
+
+    it "is reported at a field":
+        expect(op_places("    P(x: o, t: \"a\", s: z).x")).to_equal("field i64?;")
+        expect(op_places("    P(x: o, t: t, s: s).x")).to_equal("field i64?;field text?;field S?;")
+
+    it "is reported at an element":
+        expect(op_places("    val q: [i64] = [o]\n    0")).to_equal("element i64?;")
+        expect(op_places("    val q: [text] = [t, \"a\", t]\n    0")).to_equal("element text?;element text?;")
+        expect(op_places("    val e: Dict<text, i64> = \{\"a\": o\}\n    0")).to_equal("element i64?;")
+        expect(op_places("    var ys = [z]\n    ys.push(s)\n    0")).to_equal("element S?;")
+
+    it "is reported at an argument of a function and of a method":
+        expect(op_places("    g(o)")).to_equal("argument i64?;")
+        expect(op_places("    gt(t, s)")).to_equal("argument text?;argument S?;")
+        expect(op_places("    c.put(o, t)\n    0")).to_equal("method argument i64?;method argument text?;")
+
+    it "is reported in a branch, where the other branch is plain":
+        expect(op_places("    return if b: o else: 3")).to_equal("branch i64?;")
+        expect(op_places("    if b: 3 else: o")).to_equal("branch i64?;")
+        expect(op_places("    val n: i64 = if b: o else: 3\n    n")).to_equal("branch i64?;")
+        expect(op_places("    return match b:\n        case true: o\n        case false: 3")).to_equal("branch i64?;")
+
+    it "is reported for a constant of the module":
+        val receipt = op_receipt("fn mk() -> i64?: Some(3)\n\nval N: i64 = mk()\n\nfn f() -> i64: N\n")
+        expect(op_places_of(receipt.warnings)).to_equal("binding i64?;")
+
+    it "is reported for the fields of an imported type, whose constructor ends the check":
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        var driver = compiler_driver_create(opts)
+        var modules: Dict<text, ParserModule> = {}
+        var sources: [SourceFile] = []
+        for name in ["parts", "main"]:
+            val path = "test/fixtures/compiler/option_into_plain/{name}.spl"
+            val full = "test.fixtures.compiler.option_into_plain.{name}"
+            val source = file_read_text(path)
+            modules[full] = parse_full_frontend(source, path, full, Logger(level: 0))
+            sources.push(SourceFile(path: path, content: source, module_name: full))
+        driver.ctx.sources = sources
+        driver.ctx.modules = modules
+        val (ctx, ok) = driver.lower_and_check_impl()
+        expect(ok).to_equal(true)
+        val hir = ctx.hir_modules["test.fixtures.compiler.option_into_plain.main"]
+        val receipt = collect_module_fn_value_receipt_v1("main", hir, ctx.hir_modules)
+        expect(receipt.errors.len()).to_equal(0)
+        # `P(x: o, t: t)` and `val n: i64 = h.o`; not `P(x: o, ..)` and `twice(o)` after a guard.
+        expect(op_places_of(receipt.warnings)).to_equal("field i64?;field text?;binding i64?;")
+
+    it "counts the places after a mismatch that ends the check of a function":
+        expect(op_places("    val n: S = s\n    val m: i64 = o\n    val k: text = t\n    0")).to_equal("binding S?;binding i64?;binding text?;")
+        expect(op_places("    val n: text = xs\n    val m: i64 = o\n    0")).to_equal("binding i64?;")
+
+    it "adds no other finding after such a mismatch":
+        # `m = o` is a mandatory error, but the check ended before it until now.
+        expect(op_places("    val n: S = s\n    var m: i64 = 0\n    m = o\n    m")).to_equal("binding S?;")
+
+    it "is silent where the value is opened or guarded":
+        expect(op_places("    val n: i64 = o ?? 0\n    val m: text = t.unwrap()\n    if val v = o:\n        return g(v)\n    n")).to_equal("")
+        expect(op_places("    if t.is_none(): return 0\n    val n: text = t\n    gt(t, z)")).to_equal("")
+        expect(op_places("    if not s.?: return 0\n    P(x: 1, t: \"a\", s: s).x")).to_equal("")
+        expect(op_places("    if o.is_some():\n        val n: i64 = o\n        return n\n    0")).to_equal("")
+        expect(op_places("    return if o.?: o else: 3")).to_equal("")
+
+    it "is silent on the right side of `and` and `or`, where the left side proves the value present":
+        for mode in ["0", "1"]:
+            env_set("SIMPLE_OPTION_CENSUS", mode)
+            expect(op_places("    if o.is_some() and g(o) > 1: 1 else: 0")).to_equal("")
+            expect(op_places("    if o.is_none() or g(o) > 1: 1 else: 0")).to_equal("")
+            expect(op_places("    if b and o.is_some() and g(o) > 1: 1 else: 0")).to_equal("")
+            expect(op_places("    val r = o.is_some() and g(o) == 1\n    0")).to_equal("")
+            expect(op_places("    if o.is_none() and g(o) > 1: 1 else: 0")).to_equal("argument i64?;")
+            expect(op_places("    if o.is_some() or g(o) > 1: 1 else: 0")).to_equal("argument i64?;")
+
+    it "leaves such a right side an error of a strict profile":
+        var lowering = HirLowering.with_filename("op.spl")
+        val hir = lowering.lower_module(parse_and_build_module(op_source("    if o.is_some() and g(o) > 1: 1 else: 0"), "op.spl"))
+        expect(collect_module_typecheck_receipt_v1("op", hir, TypecheckPassSeverity.Deny).errors.join(" ")).to_contain("optional value of type")
+
+    it "is silent after a guard that ends in panic":
+        for mode in ["0", "1"]:
+            env_set("SIMPLE_OPTION_CENSUS", mode)
+            expect(op_places("    if o.is_none(): panic(\"no\")\n    val m: i64 = o\n    g(o)")).to_equal("")
+        expect(op_places("    if b: panic(\"no\")\n    val m: i64 = o\n    m")).to_equal("binding i64?;")
+
+    it "is reported after a test that is no guard":
+        expect(op_places("    if o != nil:\n        val n: i64 = o\n        return n\n    0")).to_equal("binding i64?;")
+        expect(op_places("    if o == nil: return 0\n    val n: i64 = o\n    n")).to_equal("binding i64?;")
+        expect(op_places("    val h = o.is_some()\n    if h:\n        val n: i64 = o\n        return n\n    0")).to_equal("binding i64?;")
+        expect(op_places("    match o:\n        case None: return 0\n        case _: pass\n    val n: i64 = o\n    n")).to_equal("binding i64?;")
+
+    it "is reported for a guarded var, which is never narrowed":
+        expect(op_places("    var q: i64? = o\n    if q.is_some():\n        val n: i64 = q\n        return n\n    0")).to_equal("binding i64?;")
+
+    it "is silent for the direct result of a container read":
+        expect(op_places("    val n: i64 = d.get(\"a\")\n    val m: i64 = xs.first()\n    val x = d.get(\"b\")\n    val k: i64 = x\n    g(x)")).to_equal("")
+
+    it "is silent where the place is optional or of another type":
+        expect(op_places("    val n: i64? = o\n    val m: i64? = 3\n    0")).to_equal("")
+        expect(op_receipt(op_source("    val e: text = Some(true)\n    0")).errors[0]).to_contain("E-TYPE-BOOL-TEXT")
+
+    it "leaves the errors of a default build and of a strict profile as they were":
+        expect(op_receipt(op_source("    return o")).errors[0]).to_contain("cannot satisfy the non-optional return type")
+        expect(op_receipt(op_source("    var n: i64 = 0\n    n = o\n    n")).errors[0]).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+        var lowering = HirLowering.with_filename("op.spl")
+        val hir = lowering.lower_module(parse_and_build_module(op_source("    val n: S = s\n    0"), "op.spl"))
+        val strict = collect_module_typecheck_receipt_v1("op", hir, TypecheckPassSeverity.Deny)
+        expect(strict.errors.len()).to_equal(1)
+        expect(strict.errors[0]).to_contain("type mismatch: expected S, found S?")
+
+    it "is a warning of an explicit check as well":
+        val checked = simple_semantic_check_source(op_source("    c.put(o, \"a\")\n    0"), "op.spl")
+        expect(op_places_of(checked.warnings)).to_equal("method argument i64?;")
+        expect(checked.diagnostics.len()).to_equal(0)
