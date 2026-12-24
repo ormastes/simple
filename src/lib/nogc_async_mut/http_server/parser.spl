@@ -57,6 +57,9 @@ fn _async_find_headers_end(buf: text, pos: i64) -> i64:
 # Parse State
 # ============================================================================
 
+# Bytes searched for the end of a head at once.
+val _HEAD_WINDOW: i64 = 4096
+
 fn _join_bytes(head: [u8], tail: [u8]) -> [u8]:
     match text_bytes_concat_checked(head, tail):
         Ok(joined): joined
@@ -238,6 +241,15 @@ class HttpRequestParser:
                 _:
                     if self.raw_unread() == 0:
                         return Ok(consumed)
+                    if self.head_end_seen == 0 and self.head_carry.len() == 0:
+                        val whole = self.take_whole_head()
+                        if whole != "":
+                            match self.feed_head(whole):
+                                Ok(count): consumed = consumed + count
+                                Err(e): return Err(e)
+                            if self.reading_head():
+                                return Err(self.fail("400 Malformed request head"))
+                            continue
                     val head_end = self.find_head_end()
                     val cut = if head_end < 0: self.raw.len() else: head_end
                     val piece = self.take_raw(cut - self.raw_pos)
@@ -546,6 +558,21 @@ class HttpRequestParser:
         val piece = self.raw.slice(self.raw_pos, end)
         self.raw_pos = end
         piece
+
+    me take_whole_head() -> text:
+        """The rest of the head, now consumed, when all of it is among the next
+        bytes; else "". One native search in place of a walk over every byte."""
+        val unread = self.raw_unread()
+        val span = if unread < _HEAD_WINDOW: unread else: _HEAD_WINDOW
+        val window = if span == self.raw.len(): self.raw else: self.raw.slice(self.raw_pos, self.raw_pos + span)
+        # "" when the window is not UTF-8, for example because of a binary body.
+        val received = bytes_to_text(window)
+        val blank = received.index_of("\r\n\r\n", 0)
+        if blank < 0:
+            return ""
+        val length = blank + 4
+        self.raw_pos = self.raw_pos + length
+        if length == received.byte_len(): received else: received.slice(0, length)
 
     me find_head_end() -> i64:
         """Index after the blank line that ends the head, or -1. The blank line
