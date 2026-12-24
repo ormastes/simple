@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../common/baremetal_runtime.h"
+extern RuntimeValue rt_value_as_u64(RuntimeValue value);
 
 /* ===================================================================
  * External dependencies
@@ -30,6 +31,7 @@ extern unsigned long strlen(const char *s);
 extern RuntimeValue rt_string_from_cstr(const char *cstr);
 extern RuntimeValue rt_array_new(RuntimeValue cap_val);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
+extern RuntimeValue rt_value_as_int_wide(RuntimeValue value); /* also reads a box */
 
 /* ===================================================================
  * 1. Arc/Rc box — reference-counted heap objects
@@ -52,7 +54,6 @@ RuntimeValue arc_box_init(RuntimeValue size)
 {
     int64_t sz = DECODE_INT(size);
     if (sz < 0) sz = 0;
-    if (sz > 0x100000) sz = 0x100000; /* safety limit: 1 MB */
     ArcBox *box = (ArcBox *)malloc(sizeof(ArcBox) + (unsigned long)sz);
     if (!box) return NIL_VALUE;
     box->strong = 1;
@@ -111,13 +112,6 @@ RuntimeValue arc_box_dec_weak(RuntimeValue box)
     return NIL_VALUE;
 }
 
-RuntimeValue arc_box_drop_value(RuntimeValue box)
-{
-    /* No-op on bump allocator — memory is never freed */
-    (void)box;
-    return NIL_VALUE;
-}
-
 RuntimeValue arc_box_strong_count(RuntimeValue box)
 {
     if (!IS_HEAP(box)) return ENCODE_INT(0);
@@ -150,7 +144,6 @@ RuntimeValue rc_box_inc_strong(RuntimeValue box)   { return arc_box_inc_strong(b
 RuntimeValue rc_box_dec_strong(RuntimeValue box)   { return arc_box_dec_strong(box); }
 RuntimeValue rc_box_inc_weak(RuntimeValue box)     { return arc_box_inc_weak(box); }
 RuntimeValue rc_box_dec_weak(RuntimeValue box)     { return arc_box_dec_weak(box); }
-RuntimeValue rc_box_drop_value(RuntimeValue box)   { return arc_box_drop_value(box); }
 RuntimeValue rc_box_strong_count(RuntimeValue box) { return arc_box_strong_count(box); }
 RuntimeValue rc_box_weak_count(RuntimeValue box)   { return arc_box_weak_count(box); }
 RuntimeValue rc_box_size(RuntimeValue box)         { return arc_box_size(box); }
@@ -158,6 +151,8 @@ RuntimeValue rc_box_size(RuntimeValue box)         { return arc_box_size(box); }
 /* ===================================================================
  * 2. Byte/float conversion
  * =================================================================== */
+
+extern RuntimeValue rt_value_is_int(RuntimeValue v), rt_value_as_int(RuntimeValue v), rt_value_int(RuntimeValue i);
 
 /* --- Byte packing --- */
 
@@ -200,7 +195,7 @@ RuntimeValue bytes_to_u64_be(RuntimeValue b0, RuntimeValue b1,
     uint64_t v7 = (uint64_t)DECODE_INT(b7) & 0xFF;
     uint64_t result = (v0 << 56) | (v1 << 48) | (v2 << 40) | (v3 << 32) |
                       (v4 << 24) | (v5 << 16) | (v6 << 8)  | v7;
-    return ENCODE_INT((int64_t)result);
+    return simpleos_word_value(result);
 }
 
 RuntimeValue bytes_to_u64_le(RuntimeValue b0, RuntimeValue b1,
@@ -218,7 +213,7 @@ RuntimeValue bytes_to_u64_le(RuntimeValue b0, RuntimeValue b1,
     uint64_t v7 = (uint64_t)DECODE_INT(b7) & 0xFF;
     uint64_t result = (v7 << 56) | (v6 << 48) | (v5 << 40) | (v4 << 32) |
                       (v3 << 24) | (v2 << 16) | (v1 << 8)  | v0;
-    return ENCODE_INT((int64_t)result);
+    return simpleos_word_value(result);
 }
 
 /* --- Byte unpacking (returns RuntimeArray) --- */
@@ -264,7 +259,7 @@ RuntimeValue u32_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_be(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)((val >> 56) & 0xFF);
     bytes[1] = (uint8_t)((val >> 48) & 0xFF);
@@ -279,7 +274,7 @@ RuntimeValue u64_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_le(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)(val & 0xFF);
     bytes[1] = (uint8_t)((val >> 8) & 0xFF);
@@ -319,7 +314,7 @@ RuntimeValue f32_to_bits(RuntimeValue val)
 RuntimeValue f64_from_bits(RuntimeValue bits)
 {
     /* bits is ENCODE_INT(ieee_f64_bits). Reinterpret as tagged float. */
-    uint64_t fbits = (uint64_t)DECODE_INT(bits);
+    uint64_t fbits = (uint64_t)rt_value_as_int(bits);
     return (RuntimeValue)((fbits << 3) | TAG_FLOAT);
 }
 
@@ -334,18 +329,6 @@ RuntimeValue float_to_bits(RuntimeValue val)   { return f64_to_bits(val); }
 RuntimeValue bits_to_float(RuntimeValue bits)  { return f64_from_bits(bits); }
 RuntimeValue spl_bits_to_f64(RuntimeValue bits){ return f64_from_bits(bits); }
 RuntimeValue spl_f64_to_bits(RuntimeValue val) { return f64_to_bits(val); }
-
-RuntimeValue is_nan_bits(RuntimeValue bits)
-{
-    /* Check if IEEE 754 double bits represent NaN.
-     * NaN: exponent all 1s (bits 52-62) and mantissa non-zero. */
-    uint64_t fbits = (uint64_t)DECODE_INT(bits);
-    uint64_t exp = (fbits >> 52) & 0x7FF;
-    uint64_t mantissa = fbits & 0x000FFFFFFFFFFFFFULL;
-    if (exp == 0x7FF && mantissa != 0)
-        return TRUE_VALUE;
-    return FALSE_VALUE;
-}
 
 /* ===================================================================
  * 3. String/array primitives
@@ -366,7 +349,7 @@ static RuntimeValue prim_int_to_str(int64_t n)
     while (uv > 0) { buf[pos++] = '0' + (char)(uv % 10); uv /= 10; }
 
     uint32_t len = (uint32_t)(pos + neg);
-    RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
+    RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     runtime_heap_header_init(&s->hdr, HEAP_STRING);
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
@@ -390,7 +373,7 @@ RuntimeValue core_int_to_str(RuntimeValue v)
 
 RuntimeValue parse_int(RuntimeValue s)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING || str->len == 0)
         return NIL_VALUE;
@@ -407,15 +390,15 @@ RuntimeValue parse_int(RuntimeValue s)
     for (; i < str->len; i++) {
         char c = str->data[i];
         if (c < '0' || c > '9') return NIL_VALUE; /* non-digit */
-        result = result * 10 + (c - '0');
+        result = (int64_t)((uint64_t)result * 10 + (uint64_t)(c - '0'));
     }
-    if (neg) result = -result;
-    return ENCODE_INT(result);
+    if (neg) result = (int64_t)(0 - (uint64_t)result);
+    return rt_value_int(result);
 }
 
 RuntimeValue string_byte_at(RuntimeValue s, RuntimeValue i)
 {
-    if (!IS_HEAP(s)) return ENCODE_INT(0);
+    if (!HAS_HEADER(s)) return ENCODE_INT(0);
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return ENCODE_INT(0);
     int64_t idx = (int64_t)i;
@@ -426,7 +409,7 @@ RuntimeValue string_byte_at(RuntimeValue s, RuntimeValue i)
 RuntimeValue string_char_at(RuntimeValue s, RuntimeValue i)
 {
     /* For ASCII, char_at == byte_at as a single-char string */
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
     int64_t idx = (int64_t)i;
@@ -440,7 +423,7 @@ RuntimeValue string_char_at(RuntimeValue s, RuntimeValue i)
 
 RuntimeValue string_char_code(RuntimeValue s, RuntimeValue i)
 {
-    if (!IS_HEAP(s)) return ENCODE_INT(0);
+    if (!HAS_HEADER(s)) return ENCODE_INT(0);
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return ENCODE_INT(0);
     int64_t idx = (int64_t)i;
@@ -450,7 +433,7 @@ RuntimeValue string_char_code(RuntimeValue s, RuntimeValue i)
 
 int64_t rt_text_find(RuntimeValue haystack, RuntimeValue needle, int64_t start)
 {
-    if (!IS_HEAP(haystack) || !IS_HEAP(needle)) return -1;
+    if (!HAS_HEADER(haystack) || !HAS_HEADER(needle)) return -1;
     RuntimeString *hs = (RuntimeString *)DECODE_PTR(haystack);
     RuntimeString *nd = (RuntimeString *)DECODE_PTR(needle);
     if (!hs || hs->hdr.type != HEAP_STRING || !nd || nd->hdr.type != HEAP_STRING) return -1;
@@ -502,7 +485,7 @@ static int64_t _rv_to_index_compat(RuntimeValue v)
 
 RuntimeValue substring(RuntimeValue s, RuntimeValue start, RuntimeValue end)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
 
@@ -513,7 +496,7 @@ RuntimeValue substring(RuntimeValue s, RuntimeValue start, RuntimeValue end)
     if (a >= b) return rt_string_from_cstr("");
 
     uint32_t len = (uint32_t)(b - a);
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
+    RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!r) return NIL_VALUE;
     runtime_heap_header_init(&r->hdr, HEAP_STRING);
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
@@ -532,7 +515,7 @@ RuntimeValue char_to_lower(RuntimeValue c)
 
 RuntimeValue trim_start(RuntimeValue s)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
 
@@ -544,7 +527,7 @@ RuntimeValue trim_start(RuntimeValue s)
     if (i == 0) return s; /* no leading whitespace */
 
     uint32_t len = str->len - i;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
+    RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!r) return NIL_VALUE;
     runtime_heap_header_init(&r->hdr, HEAP_STRING);
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
@@ -556,7 +539,7 @@ RuntimeValue trim_start(RuntimeValue s)
 
 RuntimeValue trim_end(RuntimeValue s)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
 
@@ -568,7 +551,7 @@ RuntimeValue trim_end(RuntimeValue s)
     if (end == (int64_t)str->len) return s; /* no trailing whitespace */
 
     uint32_t len = (uint32_t)end;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
+    RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!r) return NIL_VALUE;
     runtime_heap_header_init(&r->hdr, HEAP_STRING);
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
@@ -589,22 +572,23 @@ RuntimeValue array_new(RuntimeValue cap)
 
 RuntimeValue array_get(RuntimeValue arr, RuntimeValue i)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
+    if (!HAS_HEADER(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    return a->items[idx];
+    if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
+    return runtime_array_element(a, (uint64_t)idx);
 }
 
 RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
+    if (!HAS_HEADER(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    a->items[idx] = v;
+    if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)rt_value_as_int(v);
+    else a->items[idx] = a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_value_as_u64(v) : v;
     return v;
 }
 
@@ -616,7 +600,7 @@ RuntimeValue array_append(RuntimeValue arr, RuntimeValue v)
 
 RuntimeValue array_len(RuntimeValue arr)
 {
-    if (!IS_HEAP(arr)) return ENCODE_INT(0);
+    if (!HAS_HEADER(arr)) return ENCODE_INT(0);
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return ENCODE_INT(0);
     return ENCODE_INT(a->len);
@@ -635,7 +619,6 @@ RuntimeValue allocate_buffer(RuntimeValue size)
 {
     int64_t sz = DECODE_INT(size);
     if (sz <= 0) sz = 64;
-    if (sz > 0x1000000) sz = 0x1000000; /* 16 MB safety limit */
     void *p = malloc((unsigned long)sz);
     if (!p) return NIL_VALUE;
     /* Zero-init */
@@ -649,30 +632,27 @@ RuntimeValue spl_alloc_buffer(RuntimeValue size)
     return allocate_buffer(size);
 }
 
-RuntimeValue spl_free_buffer(RuntimeValue ptr)
+/* The byte at an offset, or NULL. A negative offset would reach the memory in
+ * front of the buffer. The end is not checked: ptr may point into a block or at
+ * memory that the allocator does not own, so its length is not known here. */
+static uint8_t *buffer_at(RuntimeValue ptr, RuntimeValue off)
 {
-    /* No-op on bump allocator */
-    (void)ptr;
-    return NIL_VALUE;
+    uint8_t *base = IS_HEAP(ptr) ? (uint8_t *)DECODE_PTR(ptr) : (uint8_t *)0;
+    return base && IS_INT(off) && DECODE_INT(off) >= 0 ? base + DECODE_INT(off) : (uint8_t *)0;
 }
 
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
-    return ENCODE_INT(base[offset]);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
+    return ENCODE_INT(*p);
 }
 
 RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
     /* Unaligned read — byte by byte for portability */
-    uint8_t *p = base + offset;
     int32_t val = (int32_t)((uint32_t)p[0] |
                             ((uint32_t)p[1] << 8) |
                             ((uint32_t)p[2] << 16) |
@@ -682,12 +662,9 @@ RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     /* Read a pointer-sized value (8 bytes on x86_64) */
-    uint8_t *p = base + offset;
     uint64_t val = 0;
     for (int i = 0; i < 8; i++)
         val |= ((uint64_t)p[i]) << (i * 8);
@@ -698,52 +675,42 @@ RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_bytes(RuntimeValue ptr, RuntimeValue off, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
     if (count <= 0) return rt_array_new(ENCODE_INT(1));
-    if (count > 0x100000) count = 0x100000; /* safety limit */
 
     RuntimeValue arr = rt_array_new(ENCODE_INT(count));
-    uint8_t *src = base + offset;
     for (int64_t i = 0; i < count; i++) {
-        rt_array_push(arr, ENCODE_INT(src[i]));
+        rt_array_push(arr, ENCODE_INT(p[i]));
     }
     return arr;
 }
 
 RuntimeValue spl_write_u8(RuntimeValue ptr, RuntimeValue off, RuntimeValue val)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
-    base[offset] = (uint8_t)(DECODE_INT(val) & 0xFF);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
+    *p = (uint8_t)(DECODE_INT(val) & 0xFF);
     return NIL_VALUE;
 }
 
 RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
                              RuntimeValue data, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr) || !IS_HEAP(data)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *dst = buffer_at(ptr, off);
+    if (!dst || !HAS_HEADER(data)) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
 
     /* data can be a RuntimeArray or RuntimeString */
-    HeapHeader *hdr = (HeapHeader *)DECODE_PTR(data);
+    HeapHeader *hdr = OBJECT_OF(data);
     if (!hdr) return NIL_VALUE;
-
-    uint8_t *dst = base + offset;
 
     if (hdr->type == HEAP_ARRAY) {
         RuntimeArray *arr = (RuntimeArray *)hdr;
         if (count > (int64_t)arr->len) count = (int64_t)arr->len;
         for (int64_t i = 0; i < count; i++) {
-            dst[i] = (uint8_t)(DECODE_INT(arr->items[i]) & 0xFF);
+            dst[i] = (uint8_t)(DECODE_INT(runtime_array_element(arr, (uint64_t)i)) & 0xFF);
         }
     } else if (hdr->type == HEAP_STRING) {
         RuntimeString *str = (RuntimeString *)hdr;
@@ -757,7 +724,7 @@ RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
 
 RuntimeValue spl_str_ptr(RuntimeValue s)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
     return ENCODE_PTR(str->data);
@@ -765,7 +732,7 @@ RuntimeValue spl_str_ptr(RuntimeValue s)
 
 RuntimeValue spl_str_to_cstr(RuntimeValue s)
 {
-    if (!IS_HEAP(s)) return NIL_VALUE;
+    if (!HAS_HEADER(s)) return NIL_VALUE;
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
     /* String data is already null-terminated by rt_string_new/rt_string_from_cstr */
@@ -815,145 +782,16 @@ RuntimeValue ptr_sub(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_i64_is_zero(RuntimeValue v)
 {
-    int64_t val = DECODE_INT(v);
-    return val == 0 ? TRUE_VALUE : FALSE_VALUE;
-}
-
-RuntimeValue unsafe_addr_of(RuntimeValue v)
-{
-    /* Return the raw RuntimeValue bits as an integer.
-     * This exposes the tagged pointer/int/float encoding. */
-    return ENCODE_INT((int64_t)(uint64_t)v);
+    return rt_value_is_int(v) && rt_value_as_int(v) == 0 ? TRUE_VALUE : FALSE_VALUE;
 }
 
 /* ===================================================================
  * 5. Synchronization stubs (no-ops for single-threaded baremetal)
  * =================================================================== */
 
-RuntimeValue spl_mutex_create(void)
-{
-    /* Return a dummy non-nil handle so callers don't think it failed */
-    return ENCODE_INT(1);
-}
-
-RuntimeValue spl_mutex_lock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_mutex_try_lock(RuntimeValue m)
-{
-    (void)m;
-    return TRUE_VALUE; /* always succeeds */
-}
-
-RuntimeValue spl_mutex_unlock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_mutex_destroy(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_create(void)
-{
-    return ENCODE_INT(1); /* dummy handle */
-}
-
-RuntimeValue spl_condvar_wait(RuntimeValue c, RuntimeValue m)
-{
-    (void)c; (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_wait_timeout(RuntimeValue c, RuntimeValue m, RuntimeValue ms)
-{
-    (void)c; (void)m; (void)ms;
-    return FALSE_VALUE; /* timed out — no actual wait */
-}
-
-RuntimeValue spl_condvar_signal(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_broadcast(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_destroy(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_create(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE; /* no threads on baremetal */
-}
-
-RuntimeValue spl_thread_join(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_detach(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_yield(void)
-{
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_sleep(RuntimeValue ms)
-{
-    (void)ms;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_current_id(void)
-{
-    return ENCODE_INT(0);
-}
-
-RuntimeValue spl_thread_cpu_count(void)
-{
-    return ENCODE_INT(1);
-}
-
-RuntimeValue spl_thread_pool_spawn_worker(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE;
-}
-
 /* ===================================================================
  * 6. Miscellaneous
  * =================================================================== */
-
-RuntimeValue clock_ms(void)
-{
-    /* No timer driver yet — return 0 */
-    return ENCODE_INT(0);
-}
-
-RuntimeValue current_time_micros(void)
-{
-    return ENCODE_INT(0);
-}
 
 RuntimeValue type_id_of(RuntimeValue v)
 {
@@ -966,9 +804,10 @@ RuntimeValue type_id_of(RuntimeValue v)
 RuntimeValue sort_values(RuntimeValue arr)
 {
     /* Simple insertion sort on a RuntimeArray of tagged integers */
-    if (!IS_HEAP(arr)) return NIL_VALUE;
+    if (!HAS_HEADER(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1) return arr;
+    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1 ||
+        (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)) return arr;
 
     for (uint32_t i = 1; i < a->len; i++) {
         RuntimeValue key = a->items[i];
@@ -987,7 +826,7 @@ RuntimeValue glob_matches(RuntimeValue pattern, RuntimeValue path)
 {
     /* Simple wildcard matching: '*' matches any sequence, '?' matches one char.
      * Both args are RuntimeValue strings. */
-    if (!IS_HEAP(pattern) || !IS_HEAP(path)) return FALSE_VALUE;
+    if (!HAS_HEADER(pattern) || !HAS_HEADER(path)) return FALSE_VALUE;
     RuntimeString *pat = (RuntimeString *)DECODE_PTR(pattern);
     RuntimeString *str = (RuntimeString *)DECODE_PTR(path);
     if (!pat || !str || pat->hdr.type != HEAP_STRING || str->hdr.type != HEAP_STRING)
@@ -1018,9 +857,10 @@ RuntimeValue glob_matches(RuntimeValue pattern, RuntimeValue path)
 /* Basic xorshift64 PRNG state (seeded on first use) */
 static uint64_t prng_state = 0;
 
+extern int64_t rt_rdrand(void);
 static uint64_t xorshift64(void)
 {
-    if (prng_state == 0) prng_state = 0xDEADBEEFCAFEBABEULL; /* seed */
+    if (prng_state == 0) prng_state = (uint64_t)rt_rdrand();
     uint64_t x = prng_state;
     x ^= x << 13;
     x ^= x >> 7;
@@ -1031,13 +871,13 @@ static uint64_t xorshift64(void)
 
 RuntimeValue random_randint(RuntimeValue lo, RuntimeValue hi)
 {
-    int64_t a = DECODE_INT(lo);
-    int64_t b = DECODE_INT(hi);
+    int64_t a = rt_value_as_int(lo);
+    int64_t b = rt_value_as_int(hi);
     if (a > b) { int64_t t = a; a = b; b = t; }
-    if (a == b) return ENCODE_INT(a);
-    uint64_t range = (uint64_t)(b - a + 1);
-    uint64_t r = xorshift64() % range;
-    return ENCODE_INT(a + (int64_t)r);
+    if (a == b) return rt_value_int(a);
+    uint64_t range = (uint64_t)b - (uint64_t)a + 1;
+    uint64_t r = range ? xorshift64() % range : xorshift64();
+    return rt_value_int((int64_t)((uint64_t)a + r));
 }
 
 RuntimeValue random_uniform(void)
