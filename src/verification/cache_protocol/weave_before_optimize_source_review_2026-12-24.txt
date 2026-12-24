@@ -1,0 +1,38 @@
+Weaving before the MIR optimiser, formal source review (2026-12-24)
+
+Reviewed source change (release/1.0.0, bug
+field_advice_skipped_for_untyped_receiver_2026-12-24): the driver now calls
+weave_aop before optimize_mir on every route. Before it, a small function was
+inlined first, and the copy in its caller had no execution advice and no field
+guard.
+
+Model claim at stake: WeaveCallOnlyV1.lean, bound to
+mir_aop_injection.spl#make_advice_call_inst. A consumer depends on the CALL of
+an advice, never on its body, so an edit of the body alone may reuse the
+object of the consumer.
+
+Why it still holds when the optimiser runs after weaving:
+1. The MIR inliner takes callees only from MirModule.functions of the module it
+   optimises (mir_opt/_Inline/driver.spl, ModuleInliner). A call of an advice in
+   another module has no body there and stays a call.
+2. An advice in the SAME module can be inlined. Its body is then in the final MIR
+   of that module, and the MIR identity in the object key is taken from the
+   final MIR, so an edit of the body changes the key.
+3. LLVM sees one module at a time. With LTO the link step reads the bodies again;
+   objects hold calls.
+The check is the edit of an advice body in another module at --opt-level=2,
+rebuilt with the cache: the new behaviour must show and only the object of the
+advice is new. A cross-module MIR inliner would break this argument: it must
+then skip woven calls, or put the inlined body in the key.
+
+What a consumer also depends on: whether the advice returns a Result, and its
+error type. inject_denying_advice compiles that into the consumer as a branch
+and a return. This function is not pinned in source_bindings.txt. The branch is
+part of the final MIR, so a changed answer changes the MIR identity.
+
+Field access markers (mir_field_access_marker_v1) exist only between lowering
+and weaving. weave_mir_field_markers_v1 removes all of them, so none reaches an
+object key; one that is left over is an undefined symbol at link.
+
+No theorem, schema or generated file changes. Lean is not installed on the
+reviewing host and the proofs were not run again.
