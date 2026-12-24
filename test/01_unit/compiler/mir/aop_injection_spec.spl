@@ -537,6 +537,28 @@ describe "MIR advice injection: an after advice that returns Err":
             case MirTerminator.Abort(message): expect(message).to_equal("advice after_deny denied target")
             case _: fail("the denied block must stop the program")
 
+    it "returns a new Err around the advice's text, because a caller may free the box it gets":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave a denying advice whose Err may be a stored one")
+        val f = mir_fn("target", 1, [block(4, [get_field()], MirTerminator.Ret(None))], 4)
+        val deny = AdviceCallInfo(join_point_kind: JoinPointKind.FieldGet, advice_function: "deny", form: AdviceForm.Before,
+            block_id: 4, instruction_index: 0, on_error: AdviceDenial.ReturnErr)
+        val woven = apply_weaving_result_checked_v1(f, one(deny)).unwrap()
+        var advice_box = -1
+        match woven.blocks[0].instructions[0].kind:
+            case MirInstKind.Call(dest, _, _):
+                if val d = dest: advice_box = d.id
+            case _: fail("the advice call comes first")
+        # @capture(exec): what the denied block returns
+        step("Observe the returned box is the new one, not the advice's")
+        expect(names(woven.blocks[2])).to_equal(["rt_enum_payload", "rt_enum_new"])
+        match woven.blocks[2].terminator:
+            case MirTerminator.Ret(value):
+                match value.unwrap().kind:
+                    case MirOperandKind.Copy(local): expect(local.id != advice_box).to_equal(true)
+                    case _: fail("the denied block returns a local")
+            case _: fail("the denied block must return the Err")
+
     it "checks an after execution advice's Err before Ret and skips earlier aop_denied blocks":
         # @req REQ-AOP-MIRINJ-003
         step("Weave a denying after execution advice followed by a logging after execution advice")
@@ -550,7 +572,7 @@ describe "MIR advice injection: an after advice that returns Err":
         expect(woven.blocks.len()).to_equal(3)
         expect(names(woven.blocks[0])).to_equal(["original", "after_deny", "rt_enum_discriminant", "original", "original"])
         expect(names(woven.blocks[1])).to_equal(["after_log"])
-        expect(names(woven.blocks[2])).to_equal([])
+        expect(names(woven.blocks[2])).to_equal(["rt_enum_payload", "rt_enum_new"])
         match woven.blocks[2].terminator:
             case MirTerminator.Ret(value): expect(value.is_some()).to_equal(true)
             case _: fail("the denied block must return the Err without running after_log")

@@ -1,0 +1,47 @@
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# A denied call returns an Err its caller may free, natively
+
+A caller frees the box of a Result it drops. An advice that denies with a
+stored Err must not hand out the stored box: the next reader of the stored
+value would read freed memory. The runtime keeps the first 4096 boxes for
+ever, so the program uses those up before it stores the Err.
+Row: `denied_result_of_stored_err_is_freed_by_caller_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.frontend.core.aop.{WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.mir.mir.*
+use compiler.mir.mir_aop_injection.{apply_weaving_result_checked_v1}
+use test.helpers.array_element_program.{ae_run_woven}
+
+val AD_PROGRAM = "struct Row:\n    a: i64\n    b: i64\n\nvar DENIED: Result<i64, text> = Err(\"unset\")\n\nfn reason(n: i64) -> text: \"no \{n\}\"\n\nfn deny() -> Result<i64, text>: DENIED\n\nfn stored() -> text:\n    match DENIED:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n\nfn guarded(i: i64) -> Result<Row, text>:\n    if i < 0:\n        return Err(\"neg\")\n    Ok(Row(a: i, b: i))\n\nfn number(i: i64) -> Result<i64, text>:\n    if i < 0:\n        return Err(\"neg\")\n    Ok(i)\n\nfn once(i: i64) -> i64:\n    val r = guarded(i)\n    if r.is_err(): 1 else: 0\n\nfn main():\n    var used = 0\n    for i in 1000..7000:\n        if number(i).is_ok(): used = used + 1\n    DENIED = Err(reason(7))\n    print \"\{used\} \{stored()\}\"\n    for i in 0..3:\n        print \"\{once(i)\} \{stored()\}\"\n"
+
+# `deny` before `guarded`, with its Err returned to the caller.
+fn deny_guarded(mir: MirModule) -> MirModule:
+    var woven = mir
+    var advice = ""
+    for func in mir.functions.values():
+        if func.name == "deny" or func.name.ends_with(".deny"): advice = func.name
+    for key in mir.functions.keys():
+        val func: MirFunction = mir.functions[key]
+        if func.name == "guarded" or func.name.ends_with(".guarded"):
+            val call = AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: advice, form: AdviceForm.Before,
+                block_id: func.entry_block.id, instruction_index: 0, on_error: AdviceDenial.ReturnErr)
+            woven.functions[key] = apply_weaving_result_checked_v1(func,
+                WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call], diagnostics: [])).unwrap()
+    woven
+
+describe "A denied call, native":
+    if host_os() != "linux":
+        skip("keeps the stored Err", "the link line uses Linux linker flags")
+    else:
+        it "runs without the advice":
+            step("Link the unwoven program, compare its text")
+            expect(ae_run_woven(AD_PROGRAM, "denied_plain", \mir: mir)).to_equal("6000 err no 7\n0 err no 7\n0 err no 7\n0 err no 7\n")
+        it "keeps the stored Err readable after callers dropped the denied results":
+            step("Weave the denying advice, link and run, compare its text")
+            expect(ae_run_woven(AD_PROGRAM, "denied_woven", deny_guarded)).to_equal("6000 err no 7\n1 err no 7\n1 err no 7\n1 err no 7\n")

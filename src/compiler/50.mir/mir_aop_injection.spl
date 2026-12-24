@@ -158,6 +158,17 @@ fn _advice_runtime_i64_call(name: text, dest: LocalId, arg: LocalId) -> MirInst:
         call_origin: MirCallOrigin.Runtime)
     MirInst(kind: MirInstKind.Call(Some(dest), callee, [MirOperand(kind: MirOperandKind.Copy(arg))]), span: None)
 
+# `renewed` = a new Err (variant 1 of Result, runtime enum 0) around `text_word`.
+fn _advice_new_err_call(renewed: LocalId, text_word: LocalId) -> MirInst:
+    val word = MirType(kind: MirTypeKind.I32)
+    val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_new"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word, word, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))),
+        call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(Some(renewed), callee, [
+        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), word)),
+        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), word)),
+        MirOperand(kind: MirOperandKind.Copy(text_word))]), span: None)
+
 fn _advice_temp(id: i64, type_: MirType) -> MirLocal:
     MirLocal(id: LocalId(id: id), name: None, type_: type_, kind: LocalKind.Temp, is_ghost: false)
 
@@ -199,17 +210,26 @@ fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn
             new_blocks.push(MirBlock(id: block.id, label: block.label, instructions: head,
                 terminator: MirTerminator.If(MirOperand(kind: MirOperandKind.Copy(denied)), deny_id, rest_id)))
             new_blocks.push(MirBlock(id: rest_id, label: Some("aop_allowed_{rest_id.id}"), instructions: rest, terminator: block.terminator))
-    val denial = if on_error == AdviceDenial.ReturnErr:
-        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(result))))
+    # A caller frees the box of a Result it drops. The advice's box may be a
+    # stored one, so the function returns a new box around the same text.
+    val text_word = LocalId(id: next_local + 4)
+    val renewed = LocalId(id: next_local + 5)
+    val returns_err = on_error == AdviceDenial.ReturnErr
+    val renewal = if returns_err: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
+    val denial = if returns_err:
+        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(renewed))))
     else:
         MirTerminator.Abort("advice {advice_fn_name} denied {func.name}")
-    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: [], terminator: denial))
+    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: renewal, terminator: denial))
     var slots: [MirLocal] = []
     for slot in func.locals: slots.push(slot)
     slots.push(_advice_temp(result.id, MirType.i64()))
     slots.push(_advice_temp(tag.id, MirType.i64()))
     slots.push(_advice_temp(err_tag.id, MirType.i64()))
     slots.push(_advice_temp(denied.id, MirType.bool()))
+    if returns_err:
+        slots.push(_advice_temp(text_word.id, MirType.i64()))
+        slots.push(_advice_temp(renewed.id, MirType.i64()))
     MirFunction(..func, blocks: new_blocks, locals: slots)
 
 # ============================================================================
