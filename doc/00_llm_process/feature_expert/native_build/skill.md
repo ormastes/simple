@@ -731,3 +731,13 @@ Traps:
 - `[reverse-reference] WARNING registration inside a transient scope` names a scope that lacks the batch. The
   build stays correct, but every family counts as incomplete and more is rebuilt.
 - Record: `doc/08_tracking/bug/db/native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24.sdn`.
+
+## Neither `push` nor an index store promotes (2026-12-24)
+
+- Native code makes a new text object for the slot of a list or dictionary, also when a stored text is written
+  back. In an open transient scope that object belongs to the scope, even if the container lives as long as the
+  process. `remove` only moves slots.
+- A process-wide table therefore takes entries only outside a scope (`span_intern_v1.spl`), or its owner
+  promotes it after pause. A paused scope cannot be resumed.
+- A freed key is not just a miss: a new copy of the same text can get its address, and the lookup then succeeds.
+- Record: `doc/08_tracking/bug/db/span_intern_path_freed_with_transient_scope_2026-12-24.sdn`.
