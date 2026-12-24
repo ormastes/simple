@@ -54,8 +54,10 @@ die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
 # BASE-authored (this launcher is itself extracted from BASE). Only baselines
 # where every data row excuses one existing violation, that a row of the local
 # tier (local rows + push rows with push_blocking=true) reads from the overlaid
-# working tree, and whose gate FAILs on a stale row: push-text-len-unit-mix and
-# local-module-file-dir-ambiguity. Deleting a whole row can only tighten these.
+# working tree, and whose gate FAILs on a stale row: push-text-len-unit-mix (two
+# baselines), local-module-file-dir-ambiguity, local-render-single-owner and
+# local-torch-dyn-facade-lexical-owner (a row there excuses one file:symbol with
+# its exact call count). Deleting a whole row can only tighten these.
 # Not listed: floors, counts, coverage or required lists; baselines whose gate
 # reads them from a commit (nil_option_reader_mix, lib_common_no_os_import,
 # continuity_proven_setter_allowlist, rt_dual_implementation), which the
@@ -66,6 +68,8 @@ SHRINK_ONLY_BASELINES="
 scripts/check/text_len_unit_mix_baseline.txt
 scripts/check/text_len_bounded_byte_scan_baseline.txt
 scripts/check/module_file_dir_ambiguity_baseline.txt
+scripts/check/render_single_owner_baseline.txt
+scripts/check/torch_dyn_facade_lexical_owner_baseline.txt
 "
 
 # overlay_shrink_only_baselines REPO BASE TROOT WORK PATH...
@@ -339,6 +343,63 @@ run_selftest() (
     case_run unchanged 0 ":" || fails=$((fails + 1))
     case_run baseline-deleted 1 "printf 'fine\n' > src/b.txt; rm scripts/check/demo_baseline.txt" || fails=$((fails + 1))
     for wt in "$st"/t-*; do [ -d "$wt" ] && git -C "$r" worktree remove --force "$wt" 2>/dev/null; done
+
+    # Two listed baselines with their real checkers, copied from beside this
+    # launcher, through the real SHRINK_ONLY_BASELINES list.
+    here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    o="$st/orepo"
+    go() { git -C "$o" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$o/scripts/check" "$o/config/check" "$o/src/lib/common/torch"
+    init_selftest_repo "$o" &&
+        cp -- "$here/check-render-single-owner.shs" "$here/check-torch-dyn-facade-lexical-owner.shs" "$o/scripts/check/" ||
+        { rm -rf "$st"; echo "selftest: ERROR — listed-baseline fixture"; return 2; }
+    owner_site() { # NAME: one excused definition and one excused raw call
+        printf 'fn bidi_%s() -> i64:\n    1\n' "$1" > "src/lib/$1.spl"
+        printf 'extern fn rt_x_%s(a: i64) -> i64\n\nfn f(h: i64) -> i64:\n    rt_x_%s(h)\n' "$1" "$1" > "src/lib/common/torch/$1.spl"
+    }
+    owner_rows() { # NAME: their baseline rows
+        echo "bidi|src/lib/$1.spl|bidi_$1" >> scripts/check/render_single_owner_baseline.txt
+        echo "src/lib/common/torch/$1.spl:rt_x_$1:1" >> scripts/check/torch_dyn_facade_lexical_owner_baseline.txt
+    }
+    owner_fix() { # NAME: fix both sites
+        printf 'fn plain() -> i64:\n    1\n' | tee "src/lib/$1.spl" > "src/lib/common/torch/$1.spl"
+    }
+    owner_drop() { # NAME: remove both rows
+        for f in render_single_owner torch_dyn_facade_lexical_owner; do
+            grep -v "/$1.spl" "scripts/check/${f}_baseline.txt" > .x
+            mv .x "scripts/check/${f}_baseline.txt"
+        done
+    }
+    ( cd "$o" && for n in a b; do owner_site $n; owner_rows $n; done; echo x > config/check/keep.sdn ) &&
+        go add -A >/dev/null && go commit -q -m base || { rm -rf "$st"; echo "selftest: ERROR — listed-baseline base"; return 2; }
+    obase=$(go rev-parse HEAD)
+    listed_case() { # NAME EXPECT_RC SETUP [ERE]: both checkers must exit EXPECT_RC, with a verdict matching ERE
+        c_name=$1 c_expect=$2 c_setup=$3 c_want=${4:-.}
+        go checkout -q --detach "$obase" && go clean -qfdx || return 2
+        ( cd "$o" && eval "$c_setup" ) || return 2
+        go add -A >/dev/null && go commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/ot-$c_name"
+        go worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        ( extract_base_gate_programs "$t" "$obase" "$st/oprog-$c_name" &&
+            overlay_candidate_baselines "$o" "$obase" "$t" "$st/owork-$c_name" ) > "$st/olog-$c_name" 2>&1 || {
+            echo "selftest: $c_name: overlay errored: $(cat "$st/olog-$c_name")"; return 1; }
+        c_bad=0
+        for c_gate in check-render-single-owner check-torch-dyn-facade-lexical-owner; do
+            ( cd "$t" && sh "scripts/check/$c_gate.shs" ) > "$st/olog-$c_name" 2>&1
+            c_rc=$?
+            [ "$c_rc" -eq "$c_expect" ] && tail -n 1 "$st/olog-$c_name" | grep -Eq -- "$c_want" || {
+                echo "selftest: FAIL $c_name: $c_gate rc=$c_rc, expected $c_expect and /$c_want/ ($(tail -n 1 "$st/olog-$c_name"))"
+                c_bad=1; }
+        done
+        [ "$c_bad" -eq 0 ] || return 1
+        echo "selftest: ok $c_name (rc=$c_expect)"
+    }
+    listed_case listed-remove-fixed-row 0 "owner_fix b; owner_drop b" || fails=$((fails + 1))
+    # The added site is new and nothing is stale: with BASE's old row kept it would be 1 stale too.
+    listed_case listed-swap-row 1 "owner_fix b; owner_drop b; owner_site c; owner_rows c" \
+        'bidi_c ; stale [^:]*: none$|, 1 new, 0 stale$' || fails=$((fails + 1))
+    listed_case listed-row-of-live-site-removed 1 "owner_drop b" || fails=$((fails + 1))
 
     # Candidate .shs files are scanned as DATA by the BASE host-constructs
     # checker (the real one, copied from beside this launcher), while the
@@ -686,10 +747,10 @@ RUNNER
     launcher_case launcher-run-host-rule stop '*.t1 text eol=crlf' || fails=$((fails + 1))
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 39 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 42 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 39 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 42 fixture(s) checked"
 )
 
 while [ "$#" -gt 0 ]; do
