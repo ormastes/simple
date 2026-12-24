@@ -95,6 +95,18 @@ fn _binding_plain_int_lit_fits(kind: HirExprKind, code: i64) -> bool:
                 case _: false
         case _: false
 
+fn hir_type_is_float_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Float(_): true
+        case _: false
+
+# A number without a written type: `3`, `-3`, `1.5`.
+fn hir_value_is_number_literal_v1(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.IntLit(_, None) | HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None): true
+        case HirExprKind.Unary(HirUnaryOp.Neg, operand): hir_value_is_number_literal_v1(operand)
+        case _: false
+
 fn hir_value_is_nil_v1(value: HirExpr) -> bool:
     match value.kind:
         case HirExprKind.NilLit: true
@@ -994,6 +1006,18 @@ impl HirLowering:
                     case HirTypeKind.Optional(_): return base_type
                     case _: return known
             case _: ()
+        match value.kind:
+            case HirExprKind.IntLit(_, None): return HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None): return HirType(kind: HirTypeKind.Float(64), span: span)
+            # `k + 1` over `u32` is a `u32`; the pass above knows only `i64`.
+            case HirExprKind.Binary(HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod, left, right):
+                val left_type: HirType = self.join_arm_value_type_v1(left, span)
+                val right_type: HirType = self.join_arm_value_type_v1(right, span)
+                if hir_value_is_number_literal_v1(right): return left_type
+                if hir_value_is_number_literal_v1(left): return right_type
+                return if hir_types_equal(left_type, right_type): left_type else: known
+            case HirExprKind.Unary(HirUnaryOp.Neg, operand): return self.join_arm_value_type_v1(operand, span)
+            case _: ()
         val is_bool = match value.kind:
             case HirExprKind.Unary(HirUnaryOp.Not, _): true
             case HirExprKind.Binary(op, _, _):
@@ -1012,7 +1036,11 @@ impl HirLowering:
     fn optional_join_type_v1(blocks: [HirBlock], span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         var payload: HirType = unknown
+        var literal_payload: HirType = unknown
         var has_optional_arm = false
+        var has_optional_bool_arm = false
+        var has_plain_bool_arm = false
+        var has_plain_arm = false
         for block in blocks:
             if self.binding_block_diverges(block) or float_join_panic_arm_v1(block):
                 continue
@@ -1029,16 +1057,37 @@ impl HirLowering:
                     arm_is_optional = true
                 case _: ()
             match arm_payload.kind:
-                case HirTypeKind.Bool | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char:
-                    if not arm_is_optional:
-                        return unknown
+                case HirTypeKind.Bool:
+                    if arm_is_optional: has_optional_bool_arm = true else: has_plain_bool_arm = true
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char: ()
                 case _: return unknown
             has_optional_arm = has_optional_arm or arm_is_optional
-            if binding_type_is_unknown(payload):
+            has_plain_arm = has_plain_arm or not arm_is_optional
+            if hir_value_is_number_literal_v1(block.value):
+                # A literal takes the type of the other arms.
+                if not binding_type_is_unknown(literal_payload) and not hir_types_equal(literal_payload, arm_payload):
+                    return unknown
+                literal_payload = arm_payload
+            elif binding_type_is_unknown(payload):
                 payload = arm_payload
             elif not hir_types_equal(payload, arm_payload):
                 return unknown
-        if not has_optional_arm or binding_type_is_unknown(payload):
+        # `bool?` beside bool is an option only without a declared type.
+        if not has_optional_arm or (has_optional_bool_arm and has_plain_bool_arm):
+            return unknown
+        # Robust and critical refuse this join in MIR, which knows whether the
+        # place has a type (E-OPT-JOIN).
+        if has_plain_arm and optional_join_strict_v1():
+            return unknown
+        if binding_type_is_unknown(payload):
+            payload = literal_payload
+        elif not binding_type_is_unknown(literal_payload):
+            if hir_type_is_float_v1(payload) != hir_type_is_float_v1(literal_payload):
+                return unknown
+            match payload.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): ()
+                case _: return unknown
+        if binding_type_is_unknown(payload):
             return unknown
         HirType(kind: HirTypeKind.Optional(payload), span: span)
 

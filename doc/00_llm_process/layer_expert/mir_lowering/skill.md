@@ -2305,3 +2305,12 @@ after the methods. `lower_native_trait_eq_v1` compares the type ids, then calls 
 the same object for a class, equal contents for a struct. `lower_trait_operands_eq_v1` takes a plain class or struct value on
 one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
 Row: `native_trait_list_equality_by_address_2026-12-24`.
+
+## An `if` or `match` with an absent arm is a `T?`, made by each arm (2026-12-24)
+
+A bare 3 and nil are the same word, so a join of bare words cannot be repaired after the merge. HIR types the node
+(`optional_join_type_v1`, numbers, bool, char) and `lower_block_expected` hands the type to every arm. A `match` on a bool
+or tuple is a `Block` around the `if` chain: every place that passes an expected type to `If`/`MatchCase` needs the `Block`
+case too, and `hir_block_tail_value` drops the type of a block tail unless it is named there. `x.?` in a bool place is
+the presence (`hir_exists_places_v1.spl`); a binder `if val v = b.?` over a `bool?` looks the same in MIR, the node type
+bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24`.
