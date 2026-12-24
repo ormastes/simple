@@ -1,0 +1,149 @@
+"""The parser, the connection and HTTP/2 keep the exact body of a request, whatever
+bytes it holds and however the network splits it, and hold it to its limits. The
+servers themselves are in request_body_live_servers_spec.spl.
+
+Both servers used to read a connection as text. One byte that is not UTF-8, for
+example in a picture, made the whole read empty: std.http_server never answered
+and std.web.http.server answered 400. The second one also took the first read
+for the whole request.
+
+Rows: http1_request_with_binary_body_loses_the_whole_read_2026-12-24 and
+web_http_server_answers_400_when_a_request_needs_two_reads_2026-12-24."""
+
+use std.spec
+use std.http_server.connection.{Connection}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.parser.{HttpRequestParser}
+
+val PNG: [u8] = [137, 80, 78, 71]
+val KOREAN: [u8] = [237, 149, 156, 237, 149, 156, 237, 149, 156]
+val HEAD_LINES = "POST /up HTTP/1.1\r\nHost: a\r\nConnection: close\r\n"
+
+fn describe_bytes(body: [u8], text_len: i64) -> text:
+    var sum = 0
+    for byte in body:
+        sum = (sum * 31 + byte.to_i64()) % 1000003
+    "bytes {body.len()} sum {sum} text {text_len}"
+
+fn joined(parts: [[u8]]) -> [u8]:
+    var all: [u8] = []
+    for part in parts:
+        for byte in part:
+            all.push(byte)
+    all
+
+fn letters(count: i64) -> [u8]:
+    "A".repeat(count).bytes()
+
+fn with_length(count: i64) -> [u8]:
+    "{HEAD_LINES}Content-Length: {count}\r\n\r\n".bytes()
+
+fn chunked(parts: [[u8]]) -> [u8]:
+    var all: [[u8]] = ["{HEAD_LINES}Transfer-Encoding: chunked\r\n\r\n".bytes()]
+    for part in parts:
+        all.push("{part.len()}\r\n".bytes())
+        all.push(part)
+        all.push("\r\n".bytes())
+    all.push("0\r\n\r\n".bytes())
+    joined(all)
+
+fn parse(reads: [[u8]]) -> text:
+    """What the parser makes of these reads: the body, or the refusal."""
+    var parser = HttpRequestParser.with_limits(8192, 100, 8192, 64)
+    for read in reads:
+        match parser.feed_bytes(read):
+            Err(e): return "refused {e}"
+            Ok(_): ()
+    if not parser.is_complete():
+        return "incomplete"
+    val request = parser.to_request("")
+    "{describe_bytes(request.body_bytes, request.body.byte_len())} is text {request.body_is_text()}"
+
+fn one_by_one(message: [u8]) -> [[u8]]:
+    var reads: [[u8]] = []
+    for byte in message:
+        reads.push([byte])
+    reads
+
+describe "the request parser":
+    it "keeps a body that is not UTF-8":
+        val expected = "{describe_bytes(PNG, 0)} is text false"
+        val message = joined([with_length(4), PNG])
+        expect(parse([message])).to_equal(expected)
+        expect(parse([with_length(4), PNG])).to_equal(expected)
+        expect(parse(one_by_one(message))).to_equal(expected)
+
+    it "gives text as text, wherever a character is split":
+        val expected = "{describe_bytes(KOREAN, 9)} is text true"
+        val message = joined([with_length(9), KOREAN])
+        for cut in 1..message.len():
+            expect(parse([message.slice(0, cut), message.slice(cut, message.len())])).to_equal(expected)
+
+    it "keeps the bytes of a chunked body":
+        val message = chunked([PNG.slice(0, 1), PNG.slice(1, 4)])
+        val expected = "{describe_bytes(PNG, 0)} is text false"
+        expect(parse([message])).to_equal(expected)
+        expect(parse(one_by_one(message))).to_equal(expected)
+
+    it "tells no body from a body that is not text":
+        expect(parse([with_length(0)])).to_equal("{describe_bytes([], 0)} is text true")
+
+    it "counts the limit in bytes":
+        val at_limit = joined([KOREAN, KOREAN, KOREAN, KOREAN, KOREAN, KOREAN, KOREAN, "1".bytes()])
+        expect(at_limit.len()).to_equal(64)
+        expect(parse([with_length(64), at_limit])).to_equal("{describe_bytes(at_limit, 64)} is text true")
+        expect(parse([with_length(65)])).to_contain("413")
+        expect(parse([chunked([letters(9), letters(9), letters(9), letters(9), letters(9), letters(9), letters(9), letters(9)])])).to_contain("413")
+
+    it "refuses a head that is not UTF-8":
+        expect(parse([joined(["GET /".bytes(), [255], " HTTP/1.1\r\nHost: a\r\n\r\n".bytes()])])).to_contain("400")
+
+    it "keeps the next request that arrives with a body":
+        var parser = HttpRequestParser.new()
+        val message = joined([with_length(4), PNG])
+        expect(parser.feed_bytes(joined([message, message.slice(0, 9)])).is_ok()).to_equal(true)
+        expect(parser.to_request("").body_bytes).to_equal(PNG)
+        parser.reset()
+        expect(parser.has_pending_data()).to_equal(true)
+        expect(parser.feed_bytes(message.slice(9, message.len())).is_ok()).to_equal(true)
+        expect(parser.to_request("").body_bytes).to_equal(PNG)
+
+describe "a slow sender":
+    it "is cut off at the read timeout, in the head and in the body":
+        var conn = Connection.new(1, "", 1000)
+        val _head = conn.on_bytes_received(with_length(4).slice(0, 20), 1500)
+        expect(conn.is_read_timeout(2000, 1000)).to_equal(false)
+        expect(conn.is_read_timeout(2001, 1000)).to_equal(true)
+        val _body = conn.on_bytes_received(joined([with_length(4).slice(20, with_length(4).len()), PNG.slice(0, 2)]), 1900)
+        expect(conn.is_read_timeout(2900, 1000)).to_equal(false)
+        expect(conn.is_read_timeout(2901, 1000)).to_equal(true)
+
+    it "cannot hold a connection for ever with one byte at a time":
+        var conn = Connection.new(1, "", 0)
+        val _head = conn.on_bytes_received(with_length(60), 0)
+        for turn in 1..5:
+            val _byte = conn.on_bytes_received([65], turn * 500)
+            expect(conn.is_read_timeout(turn * 500, 1000)).to_equal(false)
+        val _last = conn.on_bytes_received([65], 2006)
+        expect(conn.is_read_timeout(2006, 1000)).to_equal(true)
+
+    it "may take longer for a body that keeps its pace":
+        var conn = Connection.new(1, "", 0)
+        val _head = conn.on_bytes_received(with_length(60000), 0)
+        for turn in 1..21:
+            val _piece = conn.on_bytes_received(letters(1000), turn * 900)
+            expect(conn.is_read_timeout(turn * 900, 1000)).to_equal(false)
+
+describe "HTTP/2":
+    it "keeps a body that is not UTF-8 instead of a reset":
+        # Preface, SETTINGS, HEADERS (POST, http, "/", authority "a"), DATA with END_STREAM.
+        val block: [u8] = [131, 134, 132, 1, 1, 97]
+        val message = joined(["PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes(), [0, 0, 0, 4, 0, 0, 0, 0, 0],
+            [0, 0, 6, 1, 4, 0, 0, 0, 1], block, [0, 0, 4, 0, 1, 0, 0, 0, 1], PNG])
+        var conn = H2Connection.new(1, "", 0)
+        expect(conn.h2_on_data_received(message, 0)).to_equal(true)
+        val _frames = conn.consume_frames()
+        expect(conn.pending_requests.len()).to_equal(1)
+        val request = conn.pending_requests[0].1
+        expect(request.body_bytes).to_equal(PNG)
+        expect(request.body_is_text()).to_equal(false)

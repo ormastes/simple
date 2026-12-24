@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,9 +8,17 @@ RuntimeValue *runtime_array_items(RuntimeArray *array)
     return array->items;
 }
 
+RuntimeArray *runtime_array_from_abi(RuntimeValue value)
+{
+    return IS_HEAP(value) ? DECODE_PTR(value) : NULL;
+}
+
 RuntimeValue rt_value_to_string(RuntimeValue value)
 {
-    return value;
+    if (value & TAG_MASK) return value;
+    char number[24];
+    snprintf(number, sizeof number, "%lld", (long long)(value >> 3));
+    return rt_string_from_cstr(number);
 }
 
 RuntimeValue rt_string_from_cstr(const char *text)
@@ -110,6 +119,11 @@ static void expect_text(RuntimeValue value, const char *expected)
 
 int main(void)
 {
+    uint8_t raw[] = { 7, 200 };
+    RuntimeValue packed = text_array((RuntimeValue *)(void *)raw, 2);
+    ((RuntimeArray *)DECODE_PTR(packed))->hdr.gc_flags = BYTE_PACKED;
+    assert(strcmp(decode_string(rt_array_join(packed, rt_string_from_cstr(",")))->data, "7,200") == 0);
+
     RuntimeValue items[] = {
         rt_string_from_cstr("DB"),
         rt_string_from_cstr("FS"),

@@ -27,6 +27,12 @@ int64_t rt_array_write_span(RuntimeValue dst, RuntimeValue src, int64_t dst_off,
 int64_t rt_array_fill_span(RuntimeValue dst, int64_t dst_off, int64_t count, int64_t value);
 RuntimeValue rt_array_min(RuntimeValue arr);
 RuntimeValue rt_array_max(RuntimeValue arr);
+RuntimeValue rt_array_concat(RuntimeValue a, RuntimeValue b);
+RuntimeValue rt_array_clear(RuntimeValue arr);
+RuntimeValue rt_array_clone(RuntimeValue arr);
+RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue end);
+RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx);
+RuntimeValue rt_array_sort(RuntimeValue arr);
 
 static char serial[4096];
 void serial_putchar(char c) { size_t n = strlen(serial); if (n + 1 < sizeof serial) { serial[n] = c; serial[n + 1] = 0; } }
@@ -180,9 +186,44 @@ static void test_min_max(void) {
     CHECK(rt_array_min(arr(0, 0, 0)) == 3 && rt_array_max(3) == 3);
 }
 
+/* [u8] arrays hold one byte per item, literals 8: every mix must keep its items. */
+static void test_packed_concat(void) {
+    for (int mix = 0; mix < 4; mix++) {
+        int pa = mix & 1, pb = mix >> 1;
+        RuntimeValue a = arr(9, pa, 0), b = arr(3, pb, 1);
+        for (int i = 0; i < 9; i++) if (pa) bytes(a)[i] = 0xF0 + i; else slots(a)[i] = INT(0xF0 + i);
+        for (int i = 0; i < 3; i++) if (pb) bytes(b)[i] = 1 + i; else slots(b)[i] = INT(1 + i);
+        RuntimeValue c = rt_array_concat(a, b);
+        int packed = A(c)->gc_flags & PACKED;
+        CHECK(A(c)->len == 12 && !packed == !(pa && pb));
+        for (int i = 0; i < 12; i++) {
+            int want = i < 9 ? 0xF0 + i : i - 8;
+            CHECK(packed ? bytes(c)[i] == want : slots(c)[i] == INT(want));
+        }
+    }
+    RuntimeValue p = arr(9, 1, 1);
+    for (int i = 0; i < 9; i++) bytes(p)[i] = 10 + i;
+    RuntimeValue q = rt_array_clone(p);
+    rt_array_clear(p);
+    CHECK(A(p)->len == 0);
+    CHECK((A(q)->gc_flags & PACKED) && A(q)->len == 9);
+    CHECK(bytes(q)[8] == 18);
+    RuntimeValue s = rt_array_slice(q, INT(2), INT(5));
+    CHECK(s != 3 && A(s)->len == 3 && bytes(s)[0] == 12 && bytes(s)[2] == 14);
+    CHECK(rt_array_remove(q, INT(1)) == INT(11) && A(q)->len == 8 && bytes(q)[1] == 12 && bytes(q)[7] == 18);
+    bytes(q)[0] = 200;
+    rt_array_sort(q);
+    CHECK(bytes(q)[0] == 12 && bytes(q)[6] == 18 && bytes(q)[7] == 200);
+    RuntimeValue w = arr(3, 0, 1);
+    slots(w)[0] = INT(7); slots(w)[1] = INT(300); slots(w)[2] = INT(-1);
+    CHECK(rt_array_remove(w, INT(0)) == INT(7) && slots(w)[0] == INT(300) && slots(w)[2] == 3);
+    rt_array_sort(w);
+    CHECK(slots(w)[0] == INT(-1) && slots(w)[1] == INT(300));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max();
+    test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max(); test_packed_concat();
     printf("%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }
