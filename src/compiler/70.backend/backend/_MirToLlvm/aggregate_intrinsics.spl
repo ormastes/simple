@@ -1128,6 +1128,29 @@ impl MirToLlvm:
                     val dest_name = self.get_local(dest_id)
                     val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
                     self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
+                elif name == "index_check":
+                    # The hosted runtimes read element len + i for a negative
+                    # index. A freestanding one may not, so it keeps the stop.
+                    val hosted = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
+                    if not self.debug_info and not self.xray_module_on:
+                        self.builder.emit("  call void @simple.{if hosted: "index" else: "bounds"}.guard({args_str})")
+                    else:
+                        # Without the helper: check 0 in place of an index that
+                        # names an element from the end.
+                        var checked = arg_vals[0]
+                        if hosted:
+                            val sum = self.builder.fresh_local()
+                            val reaches = self.builder.fresh_local()
+                            val negative = self.builder.fresh_local()
+                            val named = self.builder.fresh_local()
+                            val picked = self.builder.fresh_local()
+                            self.builder.emit("  {sum} = add {arg_vals[0]}, {arg_vals[1].replace("i64 ", "")}")
+                            self.builder.emit("  {reaches} = icmp sge i64 {sum}, 0")
+                            self.builder.emit("  {negative} = icmp slt {arg_vals[0]}, 0")
+                            self.builder.emit("  {named} = and i1 {negative}, {reaches}")
+                            self.builder.emit("  {picked} = select i1 {named}, i64 0, {arg_vals[0]}")
+                            checked = "i64 " + picked
+                        self.builder.emit("  call void @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
                 elif name == "bounds_check" and args.len() == 2 and not self.debug_info and not self.xray_module_on:
                     # Bare-metal and hosted providers have different return
                     # values. Only a guard with no destination can use this path.
