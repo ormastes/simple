@@ -1,5 +1,7 @@
 # `simple run` on a spec with its own `fn main` exits 0 although a case fails
 
+**Status:** OPEN (P1)
+
 Smallest example (`x_spec.spl`):
 
 ```simple
