@@ -3,6 +3,7 @@
 # Client frame `window_gesture`, payload.kind:
 #   drag_begin | resize_begin  window_id_hint, source, direction, x, y and the
 #                              window's painted rect win_x, win_y, win_w, win_h
+#                              (used only when the session has no rect or is maximized)
 #   pointer_move | pointer_up  x, y and buttons (raw MouseEvent.buttons)
 #   snap_preview | snap_apply  window_id_hint, source, zone (snap layout menu);
 #                              snap_apply also carries the painted rect
@@ -79,9 +80,6 @@ fn _gesture_surface_id(bridge: WmBridge, window_id: text) -> text:
     if val Some(binding) = bridge.session.window_surfaces.for_window(window_id):
         return binding.surface_id
     ""
-
-fn _gesture_window_known(bridge: WmBridge, window_id: text) -> bool:
-    _gesture_surface_id(bridge, window_id) != ""
 
 fn _gesture_prop(bridge: WmBridge, surface_id: text, key: text) -> text:
     if surface_id == "":
@@ -172,6 +170,22 @@ fn _gesture_commit(bridge: WmBridge, gesture: i32, state: WmGestureState, rect: 
             _gesture_clear_restore_rect(bridge, surface_id)
     WmGestureReply(payload: _gesture_payload("end", gesture, state, commit_rect, true, zone, snap_rect), error: "", committed: true)
 
+# The session owns window geometry. The client's painted rect only fills in what
+# the session does not hold as a number, and stands for a maximized window: the
+# session then still holds the rect from before, not what the user grabbed.
+fn _gesture_window_rect(bridge: WmBridge, surface_id: text, painted: SharedWmRect) -> SharedWmRect:
+    if _gesture_is_maximized(bridge, surface_id):
+        return painted
+    if val Some(tree) = bridge.session.get_surface(surface_id):
+        val held = tree.root_node().get_props(["x", "y", "width", "height"])
+        return SharedWmRect(
+            x: held[0].parse_i32() ?? painted.x,
+            y: held[1].parse_i32() ?? painted.y,
+            width: held[2].parse_i32() ?? painted.width,
+            height: held[3].parse_i32() ?? painted.height
+        )
+    painted
+
 pub fn wm_gesture_handle_event(bridge: WmBridge, mut lane: WmGestureLane, event: WmGestureEvent) -> WmGestureReply:
     """Handle one raw `window_gesture` payload."""
     val kind = event.kind
@@ -203,29 +217,39 @@ pub fn wm_gesture_handle_event(bridge: WmBridge, mut lane: WmGestureLane, event:
         return WmGestureReply(payload: _gesture_payload(step.phase, gesture, before, effective_rect, step.changed, step.snap_zone, step.snap_rect), error: "", committed: false)
 
     val window_id = event.window_id
-    val placed = sized and event.window.width > 0 and event.window.height > 0
+    val surface_id = _gesture_surface_id(bridge, window_id)
+    val origin = _gesture_window_rect(bridge, surface_id, event.window)
+    val placed = sized and origin.width > 0 and origin.height > 0
     if kind == "drag_begin" or kind == "resize_begin":
         val gesture_kind = if kind == "resize_begin": "resize" else: "drag"
-        val state = wm_gesture_begin(gesture_kind, window_id, event.source, event.direction, event.x, event.y, event.window)
+        val state = wm_gesture_begin(gesture_kind, window_id, event.source, event.direction, event.x, event.y, origin)
         lane.state = wm_gesture_idle()
+        if surface_id == "":
+            return _gesture_cancel(gesture, state, none, false, "CAP_DENIED", false)
         if not placed:
             return _gesture_cancel(gesture, state, none, false, "BAD_REQUEST", false)
-        if not _gesture_window_known(bridge, window_id):
-            return _gesture_cancel(gesture, state, none, false, "CAP_DENIED", false)
         lane.state = state
-        return WmGestureReply(payload: _gesture_payload("begin", gesture, state, event.window, false, "", none), error: "", committed: false)
+        return WmGestureReply(payload: _gesture_payload("begin", gesture, state, origin, false, "", none), error: "", committed: false)
 
     if kind == "snap_preview" or kind == "snap_apply":
         val zone = event.zone
         val rect = wm_snap_zone_rect(zone, desktop_w, desktop_h)
         if rect.width == 0:
             return WmGestureReply(payload: "", error: "", committed: false)
-        val state = wm_gesture_begin("snap", window_id, event.source, "", 0, 0, event.window)
-        if not sized or (kind == "snap_apply" and not placed):
+        val state = wm_gesture_begin("snap", window_id, event.source, "", 0, 0, origin)
+        if not sized:
             return _gesture_cancel(gesture, state, none, false, "BAD_REQUEST", false)
         if kind == "snap_preview":
             return WmGestureReply(payload: _gesture_payload("preview", gesture, state, none, false, zone, rect), error: "", committed: false)
-        if not _gesture_window_known(bridge, window_id):
-            return _gesture_cancel(gesture, state, none, false, "CAP_DENIED", false)
-        return _gesture_commit(bridge, gesture, state, rect, zone, rect)
+        if surface_id == "":
+            return _gesture_cancel(0, state, none, false, "CAP_DENIED", false)
+        # A keyboard snap of the window being dragged replaces that drag. The
+        # drag of another window goes on, so its number is not echoed.
+        val replaces = lane.state.active and _gesture_surface_id(bridge, lane.state.surface_id) == surface_id
+        val answered = if replaces: gesture else: 0
+        if not placed:
+            return _gesture_cancel(0, state, none, false, "BAD_REQUEST", false)
+        if replaces:
+            lane.state = wm_gesture_idle()
+        return _gesture_commit(bridge, answered, state, rect, zone, rect)
     WmGestureReply(payload: "", error: "", committed: false)
