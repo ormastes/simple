@@ -221,6 +221,38 @@ discover_file() {
   return 1
 }
 
+# Complete module inventory of src/lib, read by native-build in projects that
+# have no stdlib of their own (package_stdlib_authority_v1.spl). A module that is
+# missing here cannot be compiled in, so refuse a partial list.
+write_stdlib_inventory() {
+  _si_root=$1
+  [ ! -e "$_si_root/src/__init__.spl" ] || fail_refuse "src/__init__.spl is not covered by STDLIB_INVENTORY"
+  (
+    cd "$_si_root" || exit 1
+    echo 'simple-stdlib-inventory/1'
+    {
+      # Groups of 100 stay below the Windows command line limit. A path with
+      # a space would be split; the row count below then refuses the package.
+      set -f; set --
+      for _si_f in $(find src/lib -type f \( -name '*.spl' -o -name simple.sdn \)); do
+        set -- "$@" "$_si_f"
+        [ "$#" -lt 100 ] || { host_sha256_batch "$@"; set --; }
+      done
+      [ "$#" -eq 0 ] || host_sha256_batch "$@"
+      echo '=sizes'
+      find src/lib -type f \( -name '*.spl' -o -name simple.sdn \) -exec wc -c {} +
+    } | awk '
+      $0 == "=sizes" { sizes = 1; next }
+      !sizes { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); sha[path] = $1; next }
+      { path = $0; sub(/^ *[0-9]+ /, "", path); if (path in sha) print path "|sha256_" sha[path] "|" $1 }
+    ' | LC_ALL=C sort
+  ) > "$_si_root/STDLIB_INVENTORY"
+  _si_files=$(find "$_si_root/src/lib" -type f \( -name '*.spl' -o -name simple.sdn \) | wc -l | tr -d ' ')
+  _si_rows=$(grep -Ec '^src/lib/[^|]+\|sha256_[0-9a-f]{64}\|[0-9]+$' "$_si_root/STDLIB_INVENTORY")
+  [ "$_si_files" -ge 1 ] && [ "$_si_rows" -eq "$_si_files" ] || \
+    fail_refuse "STDLIB_INVENTORY lists $_si_rows of $_si_files stdlib modules"
+}
+
 assemble_sdk() {
   _version=$1
   _platform=$2
@@ -583,6 +615,8 @@ assemble_sdk() {
   fi
   rm -rf "$_pkg/src/runtime/test" "$_pkg/src/app/vscode_extension/node_modules" "$_pkg/src/app/vscode_extension/.vscode-test"
 
+  write_stdlib_inventory "$_pkg"
+
   # Required metadata & legal files
   printf '%s\n' "$_phase" > "$_pkg/PHASE"
   printf '%s\n' "$_variant" > "$_pkg/BUILD_VARIANT"
@@ -739,7 +773,7 @@ EOF
   mkdir -p "$_st_tmp/inspect"
   tar -xzf "$_spk" -C "$_st_tmp/inspect"
   _top="$_st_tmp/inspect/simple-sdk-1.0.0-rc.77-linux-x86_64"
-  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint bin/simple_doc_coverage src/runtime/runtime.c scripts/check/private_import_baseline.txt; do
+  for _req in SDK_INVENTORY.sdn STDLIB_INVENTORY PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint bin/simple_doc_coverage src/runtime/runtime.c scripts/check/private_import_baseline.txt; do
     [ -f "$_top/$_req" ] || { echo "SELFTEST FAIL: missing $_req in archive" >&2; exit 1; }
   done
   grep -Fq "cap_check_fmt_lint_doc: bin/simple_lint" "$_top/SDK_INVENTORY.sdn" || {
@@ -747,6 +781,11 @@ EOF
   }
   grep -Fq 'cap_scv_local: embedded:buildrunner-scv' "$_top/SDK_INVENTORY.sdn" || {
     echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
+  }
+  _hello="$_top/src/lib/core/hello.spl"
+  _want_row="src/lib/core/hello.spl|sha256_$(host_sha256_file "$_hello")|$(wc -c < "$_hello" | tr -d ' ')"
+  printf 'simple-stdlib-inventory/1\n%s\n' "$_want_row" | cmp -s - "$_top/STDLIB_INVENTORY" || {
+    echo "SELFTEST FAIL: STDLIB_INVENTORY does not list exactly the shipped stdlib" >&2; exit 1;
   }
 
   [ -f "$_top/tools/counterpart/sdk/c/simple_counterpart_abi.h" ] || { echo "SELFTEST FAIL: counterpart header not packaged" >&2; exit 1; }
