@@ -1,0 +1,204 @@
+# Checks std.nogc_sync_mut.fs.confined_home on the real file system.
+#
+#   confined_home_check_main items <home>          the operations, one line per item
+#   confined_home_check_main swap <home>           swaps the folder /sub for the link /way until /stop exists
+#   confined_home_check_main transfer <home> <n>   n rounds of transfers in /sub meanwhile
+# confined_home_check.shs prepares the home and runs all three.
+
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.nogc_sync_mut.fs.confined_home.{
+    CONFINED_WRITE, CONFINED_READ_WRITE, CONFINED_CREATE, CONFINED_EXCLUSIVE, CONFINED_TRUNCATE,
+    confined_home_open, confined_close, confined_stat, confined_open_file, confined_read_at, confined_write_at,
+    confined_open_file_mode, confined_truncate, confined_sync, confined_list_open, confined_list_next, confined_list_close,
+    confined_mkdir, confined_remove, confined_rename, confined_rename_new, confined_chmod, confined_chmod_file, confined_read_link
+}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.fs.{io_file_seek}
+use std.sffi.cli_args.{cli_get_args}
+
+class Tally:
+    checked: i64
+    failed: i64
+
+    me item(good: bool, name: text):
+        self.checked = self.checked + 1
+        if good:
+            print "ok   {name}"
+        else:
+            self.failed = self.failed + 1
+            print "FAIL {name}"
+
+@unsafe(reason: "reads through a held descriptor", capabilities: [ffi, raw_ptr])
+fn read_text(fd: i64, offset: i64, max: i64) -> text:
+    match confined_read_at(fd, offset, max):
+        case Ok(data): bytes_to_text(data)
+        case Err(_): "(error)"
+
+@unsafe(reason: "opens, writes and closes one file", capabilities: [ffi, raw_ptr])
+fn put(home: i64, path: text, content: text) -> bool:
+    match confined_open_file(home, path, CONFINED_WRITE | CONFINED_CREATE | CONFINED_TRUNCATE):
+        case Ok(fd):
+            val done = confined_write_at(fd, 0, text_to_bytes(content)).is_ok()
+            confined_close(fd)
+            done
+        case Err(_): false
+
+@unsafe(reason: "opens, reads and closes one file", capabilities: [ffi, raw_ptr])
+fn get(home: i64, path: text) -> text:
+    match confined_open_file(home, path, 0):
+        case Ok(fd):
+            val got = read_text(fd, 0, 4096)
+            confined_close(fd)
+            got
+        case Err(_): "(refused)"
+
+@unsafe(reason: "no-follow metadata", capabilities: [ffi, raw_ptr])
+fn mode_of(home: i64, path: text) -> i64:
+    match confined_stat(home, path):
+        case Ok(entry): entry.mode
+        case Err(_): -1
+
+@unsafe(reason: "reads one directory", capabilities: [ffi, raw_ptr])
+fn listed(home: i64, path: text) -> text:
+    match confined_list_open(home, path):
+        case Err(_): "(refused)"
+        case Ok(listing):
+            var names: [text] = []
+            var more = true
+            while more:
+                match confined_list_next(listing, 2):
+                    case Ok(entries):
+                        more = entries.len() > 0
+                        for entry in entries:
+                            names.push(entry.name)
+                    case Err(_):
+                        more = false
+                        names.push("(error)")
+            confined_list_close(listing)
+            names.sort()
+            names.join(" ")
+
+fn traversal(result: Result<(), FsError>) -> bool:
+    match result:
+        case Err(FsError.PathTraversal): true
+        case _: false
+
+fn exists_already(result: Result<(), FsError>) -> bool:
+    match result:
+        case Err(FsError.AlreadyExists): true
+        case _: false
+
+@unsafe(reason: "exercises the confined operations", capabilities: [ffi, raw_ptr])
+fn items(base: text, home: i64, tally: Tally):
+    # Several files open at once, each read and written at its own place.
+    val a = confined_open_file(home, "/a", CONFINED_READ_WRITE | CONFINED_CREATE).unwrap()
+    val b = confined_open_file(home, "/b", CONFINED_READ_WRITE | CONFINED_CREATE).unwrap()
+    tally.item(confined_write_at(a, 0, text_to_bytes("hello world")).is_ok() and confined_write_at(b, 0, text_to_bytes("other")).is_ok() and
+        confined_write_at(a, 6, text_to_bytes("there")).is_ok(), "write at a place in two open files")
+    tally.item(read_text(a, 6, 100) == "there" and read_text(b, 1, 3) == "the" and read_text(a, 0, 5) == "hello", "read at a place in two open files")
+    tally.item(io_file_seek(a, 0, 1) == 0, "the position of the descriptor does not move")
+    tally.item(read_text(a, 11, 10) == "" and read_text(a, 500, 10) == "", "nothing after the end")
+    tally.item(confined_read_at(a, -1, 5).is_err() and confined_write_at(a, -1, text_to_bytes("x")).is_err(), "a negative place refused")
+    tally.item(confined_truncate(a, 5).is_ok() and read_text(a, 0, 100) == "hello", "cut")
+    tally.item(confined_truncate(b, 8).is_ok() and confined_stat(home, "/b").unwrap().size == 8, "lengthened")
+    tally.item(confined_truncate(a, -1).is_err(), "a negative length refused")
+    tally.item(confined_sync(a).is_ok() and file_read(base + "/a") == "hello", "sync")
+    tally.item(confined_remove(home, "/a", false).is_ok() and read_text(a, 0, 5) == "hello", "an open file outlives its name")
+    confined_close(a)
+    confined_close(b)
+    tally.item(confined_read_at(-1, 0, 5).is_err() and confined_sync(-1).is_err(), "a closed file refused")
+
+    tally.item(put(home, "/new", "one") and confined_open_file(home, "/new", CONFINED_WRITE | CONFINED_CREATE | CONFINED_EXCLUSIVE).is_err(), "exclusive creation of an existing name refused")
+    tally.item(put(home, "/new", "2") and get(home, "/new") == "2", "truncated when opened")
+    tally.item(confined_open_file(home, "/missing", CONFINED_WRITE).is_err(), "not created unless asked")
+
+    # Renaming without replacing.
+    tally.item(put(home, "/old", "old") and exists_already(confined_rename_new(home, "/old", "/new")) and get(home, "/new") == "2" and get(home, "/old") == "old", "an existing name is not replaced")
+    tally.item(confined_rename_new(home, "/old", "/sub/moved").is_ok() and get(home, "/sub/moved") == "old" and confined_stat(home, "/old").is_err(), "renamed to a new name")
+    tally.item(exists_already(confined_rename_new(home, "/new", "/way")), "a link is not replaced")
+    tally.item(confined_mkdir(home, "/d").is_ok() and confined_mkdir(home, "/e").is_ok() and exists_already(confined_rename_new(home, "/d", "/e")), "an empty directory is not replaced")
+
+    # Mode: permission bits only, never through a link.
+    tally.item(confined_chmod(home, "/new", 384).is_ok() and mode_of(home, "/new") == 384, "file mode")
+    tally.item(confined_chmod(home, "/d", 448).is_ok() and mode_of(home, "/d") == 448, "directory mode")
+    tally.item(confined_chmod(home, "/new", 2541).is_err() and mode_of(home, "/new") == 384, "set-user-id refused")
+    tally.item(confined_chmod(home, "/way", 511).is_err() and confined_chmod(home, "/pipe", 511).is_err(), "mode of a link or a pipe refused")
+    tally.item(confined_chmod(home, "/way/secret.txt", 511).is_err(), "mode through a link refused")
+
+    val private = confined_open_file_mode(home, "/private", CONFINED_WRITE | CONFINED_CREATE | CONFINED_EXCLUSIVE, 384).unwrap()
+    tally.item(mode_of(home, "/private") == 384 and confined_chmod_file(private, 416).is_ok() and mode_of(home, "/private") == 416, "mode at creation and of an open file")
+    tally.item(confined_chmod_file(private, 2541).is_err() and confined_remove(home, "/private", false).is_ok(), "set-user-id refused there too")
+    confined_close(private)
+
+    # A name that would leave the home is refused here as well, not only by the caller.
+    tally.item(get(home, "/../outside/secret.txt") == "(refused)" and get(home, "/sub/../../outside/secret.txt") == "(refused)" and
+        listed(home, "/..") == "(refused)" and confined_remove(home, "/../outside/secret.txt", false).is_err(), "dot-dot refused")
+
+    # A link: its text can be read, nothing goes through it.
+    tally.item(confined_read_link(home, "/way").unwrap() == "../outside", "text of a link")
+    tally.item(confined_read_link(home, "/new").is_err() and confined_read_link(home, "/way/x").is_err() and confined_read_link(home, "/").is_err(), "text of anything else refused")
+    tally.item(traversal(confined_rename_new(home, "/new", "/way/new")) and traversal(confined_rename_new(home, "/way/secret.txt", "/got")), "rename through a link refused")
+    tally.item(get(home, "/way/secret.txt") == "(refused)" and not put(home, "/way/planted", "x"), "transfer through a link refused")
+    tally.item(not put(home, "/way", "x") and confined_open_file(home, "/pipe", 0).is_err(), "a link or a pipe as the file refused")
+    tally.item(listed(home, "/") == "b d e new pipe sub way" and listed(home, "/way") == "(refused)", "listing: " + listed(home, "/"))
+    tally.item(confined_stat(-1, "/new").is_err() and confined_rename_new(-1, "/new", "/x").is_err(), "a closed home refused")
+
+@unsafe(reason: "renames below the held home", capabilities: [ffi, raw_ptr])
+fn swap(home: i64) -> i64:
+    var rounds = 0
+    while confined_stat(home, "/stop").is_err():
+        if confined_rename(home, "/sub", "/away").is_err() or confined_rename(home, "/way", "/sub").is_err() or
+            confined_rename(home, "/sub", "/way").is_err() or confined_rename(home, "/away", "/sub").is_err():
+            print "FAIL swap stopped after {rounds} round(s)"
+            return 1
+        rounds = rounds + 1
+    print "swapped {rounds}"
+    0
+
+# /sub/secret.txt says "mine" in the folder and "secret" behind the link.
+@unsafe(reason: "transfers below the held home", capabilities: [ffi, raw_ptr])
+fn transfer(base: text, home: i64, rounds: i64) -> i64:
+    var served = 0
+    var refused = 0
+    var escaped = 0
+    var by_path = 0
+    var i = 0
+    while i < rounds:
+        val got = get(home, "/sub/secret.txt")
+        if got == "mine": served = served + 1
+        elif got == "(refused)": refused = refused + 1
+        else: escaped = escaped + 1
+        put(home, "/sub/upload", "mine")
+        confined_rename_new(home, "/sub/upload", "/sub/published")
+        confined_chmod(home, "/sub/secret.txt", 384)
+        confined_remove(home, "/sub/published", false)
+        val names = listed(home, "/sub")
+        if names.contains("outside-only"): escaped = escaped + 1
+        # The same place by its path: shows that the swap was there to be hit.
+        if file_read(base + "/sub/secret.txt") == "secret": by_path = by_path + 1
+        i = i + 1
+    print "served {served}, refused {refused}, outside by path {by_path}, escaped {escaped}"
+    if escaped == 0 and served > 0 and refused > 0 and by_path > 0: 0 else: 1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: confined_home_check_main items|swap|transfer <prepared home> [rounds]"
+        return 2
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val home = match confined_home_open(args[2]):
+            case Ok(fd): fd
+            case Err(_): -1
+        if home < 0:
+            print "FAIL the home does not open"
+            return 1
+        if args[1] == "swap":
+            return swap(home)
+        if args[1] == "transfer":
+            val rounds = if args.len() > 3: args[3].to_int() ?? 0 else: 0
+            return transfer(args[2], home, rounds)
+        val tally = Tally(checked: 0, failed: 0)
+        items(args[2], home, tally)
+        print "{tally.checked} item(s) checked, {tally.failed} failed"
+        if tally.failed == 0: 0 else: 1
