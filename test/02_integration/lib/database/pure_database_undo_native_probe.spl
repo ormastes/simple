@@ -1,0 +1,373 @@
+# Refused changes, ROLLBACK, and rows that a caller goes on writing, as a program of their own: a spec runs on the
+# JIT or interpreted, which copy some lists that compiled code shares. No gate runs this. Exit 0: all hold.
+# SIMPLE_BOOTSTRAP=1 simple native-build --release --source src/lib --entry-closure --entry test/02_integration/lib/database/pure_database_undo_native_probe.spl -o /tmp/probe && /tmp/probe
+use std.common.binary_inspect.{bytes_to_hex}
+use std.database.pure_sql.{PureDatabase, PureSearchAlgorithm}
+use std.database.pure_sql.schema.{PureColumnTypeV1}
+use std.database.sql.types.{DbError, DbRow, DbValue}
+use std.io_runtime.{file_delete, file_exists, getpid, time_now_unix_micros}
+
+class _Count:
+    cases: i64
+    wrong: i64
+
+fn _check(mut n: _Count, name: text, got: text, want: text):
+    n.cases = n.cases + 1
+    if got != want:
+        n.wrong = n.wrong + 1
+        print "WRONG {name}: {got}, not {want}"
+
+fn _t(v: text) -> DbValue: DbValue.Text(value: v)
+
+fn _shown(rows: [DbRow]) -> text:
+    var out = ""
+    for row in rows:
+        for cell in row.values: out = out + cell.to_text() + " "
+        out = out + "/ "
+    out
+
+fn _ask(mut db: PureDatabase, sql: text) -> text:
+    match db.query(sql, []):
+        case Ok(rows): _shown(rows)
+        case Err(_): "ERR"
+
+fn _run(mut db: PureDatabase, sql: text) -> text:
+    match db.exec(sql, []):
+        case Ok(count): "{count}"
+        case Err(_): "ERR"
+
+# The rows, and each row found by the index of its unique column.
+fn _all(mut db: PureDatabase) -> text:
+    var out = _ask(db, "SELECT k, u, v FROM t ORDER BY k") + "|"
+    for u in ["ua", "ub", "uc", "un"]: out = out + _ask(db, "SELECT k FROM t WHERE u = '{u}'") + "|"
+    out
+
+val _OLD = "a ua 1 / b ub 2 / c uc 3 / |a / |b / |c / ||"
+val _NEW = "a ua 1 / b un 9 / c uc 3 / |a / ||c / |b / |"
+
+fn _reopened(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            # Not closed: that would write a new image under the first handle.
+            var db = opened
+            _all(db)
+        case Err(_): "refused"
+
+# Now, after a log line and opening again, after a new image and opening again.
+fn _holds(mut n: _Count, mut db: PureDatabase, path: text, name: text, want: text):
+    _check(n, name + ", in memory", _all(db), want)
+    db.commit_wal().unwrap()
+    _check(n, name + ", from the log", _reopened(path), want)
+    db.checkpoint().unwrap()
+    _check(n, name + ", after the image", _all(db), want)
+    _check(n, name + ", from the image", _reopened(path), want)
+
+fn _new(path: text, imaged: bool) -> PureDatabase:
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, u TEXT UNIQUE, v TEXT NOT NULL)", []).unwrap()
+    db.checkpoint().unwrap()
+    for row in [["a", "ua", "1"], ["b", "ub", "2"], ["c", "uc", "3"]]:
+        db.put("t", [_t(row[0]), _t(row[1]), _t(row[2])]).unwrap()
+    if imaged: db.checkpoint().unwrap()
+    else: db.commit_wal().unwrap()
+    db
+
+fn _remove(path: text):
+    for name in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(name): file_delete(name)
+
+fn _refused(mut n: _Count, name: text, sql: text, imaged: bool):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, imaged)
+    val label = name + (if imaged: " (image)" else: " (log)")
+    _check(n, label + " says", _run(db, sql), "ERR")
+    _holds(n, db, path, label, _OLD)
+    # In a transaction only the statement goes; the change before it stays.
+    _run(db, "BEGIN")
+    _run(db, "UPDATE t SET u = 'un', v = '9' WHERE k = 'b'")
+    _check(n, label + " in a transaction says", _run(db, sql), "ERR")
+    _check(n, label + " in a transaction", _all(db), _NEW)
+    _run(db, "COMMIT")
+    _holds(n, db, path, label + " committed", _NEW)
+    db.close().unwrap()
+    _remove(path)
+
+fn _rolled_back(mut n: _Count, name: text, statements: [text], imaged: bool):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, imaged)
+    val label = name + (if imaged: " (image)" else: " (log)")
+    _run(db, "BEGIN")
+    for sql in statements: _check(n, label + " " + sql, "{_run(db, sql) != "ERR"}", "true")
+    _check(n, label + " changed", "{_all(db) != _OLD}", "true")
+    _run(db, "ROLLBACK")
+    _holds(n, db, path, label, _OLD)
+    # The same row changed for good, by SQL.
+    _check(n, label + " then", _run(db, "UPDATE t SET u = 'un', v = '9' WHERE k = 'b'"), "1")
+    _holds(n, db, path, label + " then", _NEW)
+    db.close().unwrap()
+    _remove(path)
+
+# The calls without SQL.
+fn _by_key(mut n: _Count):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, false)
+    _check(n, "by key says", "{db.update_by_key("t", "k", _t("b"), {"v": _t("9"), "u": _t("ua")}).is_err()}", "true")
+    _holds(n, db, path, "by key", _OLD)
+    _run(db, "BEGIN")
+    db.update_by_key("t", "k", _t("b"), {"v": _t("9"), "u": _t("un")}).unwrap()
+    _check(n, "by key changed", _all(db), _NEW)
+    _run(db, "ROLLBACK")
+    _holds(n, db, path, "by key rolled back", _OLD)
+    db.update_value_by_key("t", "k", _t("b"), "v", _t("9")).unwrap()
+    db.update_value_by_key("t", "k", _t("b"), "u", _t("un")).unwrap()
+    _holds(n, db, path, "by key then", _NEW)
+    db.close().unwrap()
+    _remove(path)
+
+# The shape of the table changed and taken back.
+fn _shape(mut n: _Count, imaged: bool):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, imaged)
+    val label = if imaged: "shape (image)" else: "shape (log)"
+    _run(db, "BEGIN")
+    _check(n, label + " index", _run(db, "CREATE INDEX t_v ON t (v)"), "0")
+    _check(n, label + " column", _run(db, "ALTER TABLE t ADD COLUMN w INTEGER DEFAULT 4"), "0")
+    _check(n, label + " update", _run(db, "UPDATE t SET v = '9', w = 5 WHERE k = 'b'"), "1")
+    _check(n, label + " changed", _ask(db, "SELECT * FROM t ORDER BY k"), "a ua 1 4 / b ub 9 5 / c uc 3 4 / ")
+    _run(db, "ROLLBACK")
+    _check(n, label + " columns", _ask(db, "SELECT * FROM t ORDER BY k"), "a ua 1 / b ub 2 / c uc 3 / ")
+    _check(n, label + " no index", _run(db, "DROP INDEX t_v"), "ERR")
+    _holds(n, db, path, label, _OLD)
+    db.close().unwrap()
+    _remove(path)
+
+# The caller goes on writing into the row it gave, or into rows it was given.
+fn _callers_rows(mut n: _Count):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, false)
+    var handed = [_t("d"), _t("ud"), _t("4")]
+    db.put("t", handed).unwrap()
+    handed[2] = _t("spoilt")
+    _check(n, "row after put", _ask(db, "SELECT v FROM t WHERE k = 'd'"), "4 / ")
+    db.exec("DELETE FROM t WHERE k = 'd'", []).unwrap()
+    var numbers = [DbValue.Integer(value: 7), _t("un"), _t("4")]
+    db.put("t", numbers).unwrap()
+    _check(n, "row given to put", "{numbers[0].as_int().is_some()}", "true")
+    db.exec("DELETE FROM t WHERE k = '7'", []).unwrap()
+    for sql in ["SELECT * FROM t ORDER BY k", "SELECT * FROM t", "SELECT k, u, v FROM t ORDER BY k"]:
+        for again in 0..3:
+            var rows = db.query(sql, []).unwrap()
+            _check(n, "{sql} for the {again}. time", _shown(rows), "a ua 1 / b ub 2 / c uc 3 / ")
+            rows[1].values[2] = _t("spoilt")
+            var one = rows[0]
+            one.values[1] = _t("spoilt")
+    var searched = ["u"]
+    db.search("t", searched, "ub", PureSearchAlgorithm.Bm25, 5).unwrap()
+    searched[0] = "spoilt"
+    _check(n, "columns given to search", db._store.tables[0].fts_columns.join(" "), "u")
+    _holds(n, db, path, "after the caller wrote", _OLD)
+    db.close().unwrap()
+    _remove(path)
+
+# Every way out, each with a database of its own, so that a wrong case names the way out.
+# With the copies taken out, every line is wrong when compiled (rc.78). On the seed's
+# JIT the cells and column names of "query with a parameter" and "get_batch" stay
+# right even then: there those four lines prove nothing about a copy.
+val _EXITS = ["query", "query in the order of the table", "query with a parameter", "scan_all", "scan_range",
+    "get", "get_batch", "search contains", "search bm25"]
+
+fn _answer(given: Result<[DbRow], DbError>) -> [DbRow]:
+    match given:
+        case Ok(rows): rows
+        case Err(_): []
+
+fn _hits(mut db: PureDatabase, algorithm: PureSearchAlgorithm) -> [DbRow]:
+    var out: [DbRow] = []
+    match db.search("e", ["u"], "ub", algorithm, 5):
+        case Ok(found):
+            for hit in found: out.push(hit.row)
+        case Err(_): ()
+    out
+
+# The records themselves, not copies: a write into a list of them is a write into the answer.
+fn _taken(mut db: PureDatabase, way: text) -> [DbRow]:
+    if way == "query": return _answer(db.query("SELECT k, u, b FROM e WHERE k = 'b'", []))
+    if way == "query in the order of the table": return _answer(db.query("SELECT * FROM e", []))
+    if way == "query with a parameter": return _answer(db.query("SELECT * FROM e WHERE k = ?", [_t("b")]))
+    if way == "scan_all": return _answer(db.scan_all("e"))
+    if way == "scan_range": return _answer(db.scan_range("e", "k", _t("b"), _t("c")))
+    if way == "search contains": return _hits(db, PureSearchAlgorithm.Contains)
+    if way == "search bm25": return _hits(db, PureSearchAlgorithm.Bm25)
+    var out: [DbRow] = []
+    if way == "get":
+        match db.get("e", "k", _t("b")):
+            case Ok(found):
+                if val Some(row) = found: out.push(row)
+            case Err(_): ()
+    if way == "get_batch":
+        match db.get_batch("e", "k", [_t("b")]):
+            case Ok(all):
+                for found in all:
+                    if val Some(row) = found: out.push(row)
+            case Err(_): ()
+    out
+
+# A list given to a function is the caller's own list, in compiled code and on the JIT.
+fn _write_cell(mut cells: [DbValue]):
+    cells[1] = _t("spoilt")
+
+fn _write_name(mut names: [text]):
+    names[1] = "spoilt"
+
+fn _write_byte(mut bytes: [u8]):
+    bytes[0] = 238u8
+
+fn _cell_of(rows: [DbRow]) -> text:
+    if rows.len() == 0: "no row" else: rows[rows.len() - 1].values[1].to_text()
+
+fn _names_of(rows: [DbRow]) -> text:
+    if rows.len() == 0: "no row" else: rows[rows.len() - 1].columns.join(" ")
+
+fn _bytes_of(rows: [DbRow]) -> text:
+    if rows.len() > 0:
+        if val DbValue.Blob(bytes) = rows[rows.len() - 1].values[2]: return bytes_to_hex(bytes)
+    "no bytes"
+
+# One kind of write at a time: "cell", "name" or "byte". The last row of every answer is "b".
+fn _exit(mut n: _Count, way: text, kind: text):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE e (k TEXT PRIMARY KEY, u TEXT, b BLOB)", []).unwrap()
+    db.put("e", [_t("a"), _t("ua"), DbValue.Blob(value: [1u8, 2u8])]).unwrap()
+    db.put("e", [_t("b"), _t("ub"), DbValue.Blob(value: [3u8, 4u8])]).unwrap()
+    db.checkpoint().unwrap()
+    val want = if kind == "cell": "ub" elif kind == "name": "k u b" else: "0304"
+    val label = way + ", " + kind
+    for again in 0..3:
+        val rows = _taken(db, way)
+        _check(n, label + " for the {again}. time", _kind_of(rows, kind), want)
+        for row in rows:
+            if kind == "cell": _write_cell(row.values)
+            elif kind == "name": _write_name(row.columns)
+            elif val DbValue.Blob(bytes) = row.values[2]: _write_byte(bytes)
+        # The write did arrive in the answer, so the case judges something.
+        _check(n, label + " written for the {again}. time", _kind_of(rows, kind),
+            if kind == "cell": "spoilt" elif kind == "name": "k spoilt b" else: "ee04")
+        if kind == "name" and way.starts_with("query"):
+            _check(n, label + ", last_columns for the {again}. time", db.last_columns().join(" "), want)
+    _check(n, label + ", in the table", _kind_of(_answer(db.scan_all("e")), kind), want)
+    db.checkpoint().unwrap()
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var other = opened
+            _check(n, label + ", from the image", _kind_of(_answer(other.scan_all("e")), kind), want)
+        case Err(_): _check(n, label + ", from the image", "refused", want)
+    db.close().unwrap()
+    _remove(path)
+
+fn _kind_of(rows: [DbRow], kind: text) -> text:
+    if kind == "cell": _cell_of(rows) elif kind == "name": _names_of(rows) else: _bytes_of(rows)
+
+fn _clear_types(mut types: [PureColumnTypeV1?]):
+    types.clear()
+
+# The names and the types of the last answer. The answer goes straight to the
+# writer: a name bound to it may be a copy, and the case would judge nothing.
+fn _last(mut n: _Count, way: text):
+    var db = PureDatabase.memory().unwrap()
+    db.exec("CREATE TABLE e (k TEXT PRIMARY KEY, u TEXT)", []).unwrap()
+    for again in 0..3:
+        db.query("SELECT k, u FROM e", []).unwrap()
+        if way == "last_columns":
+            _check(n, way + " for the {again}. time", db.last_columns().join(" "), "k u")
+            _write_name(db.last_columns())
+            _check(n, way + " after the {again}. write", db.last_columns().join(" "), "k u")
+        else:
+            _check(n, way + " for the {again}. time", "{db.last_column_types().len()}", "2")
+            _clear_types(db.last_column_types())
+            _check(n, way + " after the {again}. write", "{db.last_column_types().len()}", "2")
+
+fn _exits(mut n: _Count):
+    for way in _EXITS:
+        for kind in ["cell", "name", "byte"]:
+            val cases = n.cases
+            val wrong = n.wrong
+            _exit(n, way, kind)
+            print "exit {way}, {kind}: {n.cases - cases} cases, {n.wrong - wrong} wrong"
+    for way in ["last_columns", "last_column_types"]:
+        val cases = n.cases
+        val wrong = n.wrong
+        _last(n, way)
+        print "exit {way}: {n.cases - cases} cases, {n.wrong - wrong} wrong"
+
+# Bytes that the caller gave and goes on writing, as a buffer in a loop.
+fn _callers_bytes(mut n: _Count):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE b (k TEXT PRIMARY KEY, v BLOB)", []).unwrap()
+    db.checkpoint().unwrap()
+    var buffer: [u8] = [1u8, 2u8]
+    db.put("b", [_t("put"), DbValue.Blob(value: buffer)]).unwrap()
+    buffer[0] = 7u8
+    db.exec("INSERT INTO b VALUES ('insert', ?)", [DbValue.Blob(value: buffer)]).unwrap()
+    buffer[0] = 8u8
+    db.exec("INSERT INTO b VALUES ('update', NULL)", []).unwrap()
+    db.exec("UPDATE b SET v = ? WHERE k = 'update'", [DbValue.Blob(value: buffer)]).unwrap()
+    buffer[0] = 9u8
+    val want = "insert 0702 / put 0102 / update 0802 / "
+    _check(n, "bytes, in memory", _bytes_shown(db), want)
+    db.commit_wal().unwrap()
+    match PureDatabase.open_deferred(path):
+        case Ok(opened): _check(n, "bytes, from the log", _bytes_shown(opened), want)
+        case Err(_): _check(n, "bytes, from the log", "refused", want)
+    db.close().unwrap()
+    _remove(path)
+
+fn _bytes_shown(handle: PureDatabase) -> text:
+    var db = handle
+    var out = ""
+    for row in db.query("SELECT k, v FROM b ORDER BY k", []).unwrap():
+        out = out + row.values[0].to_text() + " "
+        if val DbValue.Blob(bytes) = row.values[1]: out = out + bytes_to_hex(bytes)
+        out = out + " / "
+    out
+
+# What was read stays as read, and reading changes nothing.
+fn _read(mut n: _Count):
+    val path = "/tmp/pure_undo_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = _new(path, false)
+    val rows = db.query("SELECT * FROM t WHERE k = 'b'", []).unwrap()
+    val all = db.scan_all("t").unwrap()
+    _run(db, "UPDATE t SET u = 'un', v = '9' WHERE k = 'b'")
+    _check(n, "rows read before", _shown(rows), "b ub 2 / ")
+    _check(n, "scan read before", _shown(all), "a ua 1 / b ub 2 / c uc 3 / ")
+    for _again in 0..2: _check(n, "groups", _ask(db, "SELECT v, COUNT(*), MAX(k) FROM t GROUP BY v ORDER BY v"), "1 1 a / 3 1 c / 9 1 b / ")
+    _holds(n, db, path, "after groups", _NEW)
+    _check(n, "star", _ask(db, "SELECT * FROM t ORDER BY k"), "a ua 1 / b un 9 / c uc 3 / ")
+    _run(db, "CREATE TABLE d (k TEXT PRIMARY KEY, v TEXT DEFAULT 'x', w INTEGER DEFAULT 7)")
+    _run(db, "INSERT INTO d (k, v) VALUES ('a', 'mine')")
+    _run(db, "INSERT INTO d (k, w) VALUES ('b', 1), ('c', 2)")
+    _run(db, "INSERT INTO d (k) VALUES ('d')")
+    _check(n, "defaults", _ask(db, "SELECT k, v, w FROM d ORDER BY k"), "a mine 7 / b x 1 / c x 2 / d x 7 / ")
+    db.close().unwrap()
+    _remove(path)
+
+fn main() -> i64:
+    var n = _Count(cases: 0, wrong: 0)
+    for imaged in [false, true]:
+        _refused(n, "key taken", "UPDATE t SET v = '9', k = 'a' WHERE k = 'b'", imaged)
+        _refused(n, "unique taken", "UPDATE t SET v = '9', u = 'ua' WHERE k = 'b'", imaged)
+        _refused(n, "null", "UPDATE t SET u = 'uz', v = NULL WHERE k = 'c'", imaged)
+        _refused(n, "second row", "UPDATE t SET v = '8', u = 'uz'", imaged)
+        _rolled_back(n, "update", ["UPDATE t SET u = 'un', v = '9' WHERE k = 'b'"], imaged)
+        _rolled_back(n, "key", ["UPDATE t SET k = 'z' WHERE k = 'b'"], imaged)
+        _rolled_back(n, "two updates", ["UPDATE t SET v = '7'", "UPDATE t SET v = '8', u = 'un' WHERE k = 'b'"], imaged)
+        _rolled_back(n, "mixed", ["UPDATE t SET v = '7' WHERE k = 'c'", "DELETE FROM t WHERE k = 'c'", "INSERT INTO t VALUES ('c', 'uc', '5')", "UPDATE t SET v = '6' WHERE k = 'c'"], imaged)
+        _shape(n, imaged)
+    _by_key(n)
+    _callers_rows(n)
+    _callers_bytes(n)
+    _exits(n)
+    _read(n)
+    print "{n.cases} cases, {n.wrong} wrong"
+    if n.wrong == 0 and n.cases > 100: 0 else: 1

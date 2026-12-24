@@ -1,0 +1,29 @@
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl 1%
+"""The internal Mach-O link stamped every program with the build host's macOS
+version, so a program built for macOS 15 on macOS 26 was marked 26."""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker._LinkerWrapper.native_linking.{
+    _darwin_minimum_os_version, _adapt_darwin_host_macho_config
+}
+
+describe "Darwin minimum macOS version":
+    it "uses the requested deployment target":
+        expect(_darwin_minimum_os_version("15.0", "26.5")).to_equal("15.0")
+        expect(_darwin_minimum_os_version(" 11 ", "26.5")).to_equal("11")
+        expect(_darwin_minimum_os_version("14.6.1", "26.5")).to_equal("14.6.1")
+
+    it "falls back to the host version when the request is unusable":
+        for bad in ["", "10.15", "15.", "abc", "15.0.0.1", "150.0", "-5", "1é.0"]:
+            expect(_darwin_minimum_os_version(bad, "26.5")).to_equal("26.5")
+
+    it "puts the requested version in the link flags":
+        val old = env_get("MACOSX_DEPLOYMENT_TARGET") ?? ""
+        env_set("MACOSX_DEPLOYMENT_TARGET", "15.0")
+        val flags = _adapt_darwin_host_macho_config(NativeLinkConfig__default(), "/tmp/app").extra_flags
+        env_set("MACOSX_DEPLOYMENT_TARGET", old)
+        val at = flags.index_of("-platform_version") ?? -1
+        expect(at >= 0).to_equal(true)
+        expect(flags[at + 1]).to_equal("macos")
+        expect(flags[at + 2]).to_equal("15.0")

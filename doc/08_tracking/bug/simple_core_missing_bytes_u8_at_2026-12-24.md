@@ -1,6 +1,6 @@
 # simple-core programs that index a `[u8]` do not link
 
-- Status: open
+- Status: CLOSED (fixed) 2026-12-24
 - Severity: P2
 - Found: 2026-12-24, macOS arm64, LLVM. Not platform specific.
 
@@ -18,3 +18,14 @@ for an index outside the array.
 
 The steps of the script after this one, among them `hosted_simple_core_struct_defaults`,
 have not run on macOS.
+
+## Fix (2026-12-24)
+
+`src/runtime/simple_core/core_array.spl` now defines `rt_bytes_u8_at`, and also
+`rt_bytes_u8_set` and `rt_typed_bytes_u8_unchecked`, which were missing too. They give the
+values of the C functions; the unchecked read keeps the bounds check.
+
+Checked on macOS arm64 with `check-simple-core-runtime-smoke.shs`: the new step
+`hosted_simple_core_u8_index` and `packed_f64` pass. The script then stops at
+`contextual_float_lookup`, see `float_list_from_integers_lookup_misses_2026-12-24`.
+Not run on another platform.

@@ -46,7 +46,7 @@ on:
         type: string
         default: ""
       publish:
-        description: "Promote qualified SDK assets & manifest to immutable GitHub release (requires release-approval)"
+        description: "Promote qualified SDK assets & manifest to immutable GitHub release (no approval step: this publishes)"
         type: boolean
         default: false
       advance_index:
@@ -112,6 +112,7 @@ jobs:
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/next-immutable-rc-tag.shs --selftest
           sh scripts/release/check-sdk-release-downloads.shs --selftest
+          sh scripts/release/stage-sdk-debs.shs --selftest
 
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
@@ -958,6 +959,7 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
         run: |
           set -euo pipefail
           in_dir="build/sdk/in/$PLATFORM"
@@ -967,7 +969,9 @@ jobs:
           prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$inv" | head -n 1)
           out_dir="build/sdk/qualify/$PLATFORM"
           mkdir -p "$out_dir"
-          sh scripts/release/qualify-sdk-install.shs \
+          # Owner-approved versions may ship without simple_smf_run.
+          smf_waiver=$(sh scripts/release/qualify-sdk-install.shs --smf-run-waiver "$SDK_VERSION")
+          sh scripts/release/qualify-sdk-install.shs $smf_waiver \
             --archive "$spk" \
             --sha256-file "${spk}.sha256" \
             --platform "$PLATFORM" \
@@ -1392,13 +1396,14 @@ jobs:
 
   promote:
     name: Promote Immutable SDK Release & Verify Read-Back
-    needs: [select, assemble, install-and-qualify, build-manifest, windows-installers]
+    needs: [select, assemble, install-and-qualify, build-manifest, ubuntu-installers, windows-installers]
     if: >-
       ${{ !cancelled() && inputs.publish == true &&
           needs.select.result == 'success' &&
           needs.assemble.result == 'success' &&
           needs.install-and-qualify.result == 'success' &&
           needs.build-manifest.result == 'success' &&
+          (needs.ubuntu-installers.result == 'success' || needs.ubuntu-installers.result == 'skipped') &&
           (needs.windows-installers.result == 'success' || needs.windows-installers.result == 'skipped') }}
     environment: release-approval
     runs-on: ubuntu-24.04
@@ -1418,6 +1423,12 @@ jobs:
         with:
           pattern: sdk-spk-*
           path: build/sdk/archives
+      - name: Download Ubuntu .deb installer candidates
+        if: needs.ubuntu-installers.result == 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: ubuntu-sdk-and-spm-deb-candidates
+          path: build/sdk/ubuntu-installers
       - name: Download Windows MSI installer candidates
         if: needs.windows-installers.result == 'success'
         uses: actions/download-artifact@v7
@@ -1434,6 +1445,7 @@ jobs:
           RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           CHANNEL: ${{ needs.select.outputs.channel }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
           ADVANCE_INDEX: ${{ inputs.advance_index == true }}
         run: |
           set -euo pipefail
@@ -1472,10 +1484,13 @@ jobs:
           ' "$manifest")
           [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
           qualified_msis=""
+          qualified_debs=""
           for asset in $qualified_assets; do
             found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
             [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
             cp "$found" "${found}.sha256" build/sdk/stage/
+            debs=$(sh scripts/release/stage-sdk-debs.shs "$asset" build/sdk/ubuntu-installers build/sdk/stage)
+            qualified_debs="$qualified_debs $debs"
             case "$asset" in
               simple-sdk-*-windows-x86_64-msvc.spk)
                 msi_plat="windows-x86_64-msvc"
@@ -1512,16 +1527,23 @@ jobs:
 
           prerelease_flag=""
           [ "$CHANNEL" = "rc" ] && prerelease_flag="--prerelease"
+          notes="Qualified Simple Developer SDK from $SOURCE_REVISION. Manifest: simple-downloads-v1.sdn."
+          smf_waiver=$(sh scripts/release/qualify-sdk-install.shs --smf-run-waiver "$SDK_VERSION")
+          if [ -n "$smf_waiver" ]; then
+            notes="$notes
+
+          **Known limit:** precompiled module files (\`.smf\`) do not work in this release. \`simple smf-run\` is not included and stops with \"optional command 'smf-run' is not installed\". Use \`simple run\` or \`simple native-build\`. For this release, the check for running modules was replaced by a check that \`smf-run\` is refused cleanly."
+          fi
           # shellcheck disable=SC2086
           gh release create "$RELEASE_TAG" $prerelease_flag --target "$SOURCE_REVISION" \
             --title "$RELEASE_TAG (Simple Developer SDK)" \
-            --notes "Qualified Simple Developer SDK from $SOURCE_REVISION. Manifest: simple-downloads-v1.sdn." \
+            --notes "$notes" \
             build/sdk/stage/*
 
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
           mkdir -p build/sdk/readback
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
-          for asset in $qualified_assets $qualified_msis; do
+          for asset in $qualified_assets $qualified_msis $qualified_debs; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
           cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {
