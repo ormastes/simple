@@ -8553,7 +8553,6 @@ impl MirLowering:
         # (`r.origin.y`) resolve the inner field against the right struct
         # instead of silently defaulting to index 0.
         var field_type_names: [text] = []
-        var declared_field_type_names: [text] = []
         # Generic struct (BUG-IT-6): remember, per CONSTRUCTED INSTANCE, the
         # MIR type each type-param field actually holds, so `p.a` on a
         # `Pair<text, i64>` reads a str and `p.b` an i64 instead of a
@@ -8921,15 +8920,8 @@ impl MirLowering:
                         owned_field_names.push(want)
                         self.consume_temp_object_mark_v1(v.id)
                 ops = ops.push(field_operand)
-                # A field declared as a bare `T` has no struct type of its own:
-                # the name of one instance's argument (`Box(v: P(..))`) made the
-                # erased methods of every `Box` copy the field as a `P`, which
-                # crashed `Box(v: 5).get()`.
-                # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
                 val arg_struct = self.struct_value_syms.get(v.id)
-                val field_is_bare_param = fi < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[fi])
                 field_type_names.push(arg_struct ?? "")
-                declared_field_type_names.push(if field_is_bare_param: "" else: arg_struct ?? "")
                 # The instance's field type is the value's own type, not the
                 # tagged word it is stored as.
                 instance_field_types.push(unboxed_field_type ?? (self.local_mir_type_of(v) ?? MirType.i64()))
@@ -8937,6 +8929,18 @@ impl MirLowering:
             fi = fi + 1
         # Only record a non-trivial map (at least one nested struct field), and
         # only when a prior construction has not already recorded richer info.
+        # Built from field_type_names, which has one entry per declared field: a
+        # second list filled only for the supplied fields moved every later
+        # name up by one, and an omitted field took its neighbour's class.
+        # Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
+        var declared_field_type_names: [text] = []
+        # A field declared as a bare `T` has no struct type of its own: the name
+        # of one instance's argument (`Box(v: P(..))`) made the erased methods
+        # of every `Box` copy the field as a `P`, which crashed `Box(v: 5).get()`.
+        # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
+        for di in 0..field_type_names.len():
+            val is_bare_param = di < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[di])
+            declared_field_type_names.push(if is_bare_param: "" else: field_type_names[di])
         if not self.struct_field_type_name.has(struct_name):
             self.struct_field_type_name[struct_name] = declared_field_type_names
         else:
