@@ -199,8 +199,7 @@ impl SmfReaderMemory:
         val sec_entry_offset = self.sections_offset + sec_idx * section_entry_size
 
         # Validate section entry is within data bounds
-        val sec_entry_end = sec_entry_offset + section_entry_size
-        if sec_entry_end > self.data.len():
+        if sec_idx < 0 or sec_entry_offset > self.data.len() - section_entry_size:
             return Err("Section entry {sec_idx} out of bounds")
 
         # Read the section's file offset from the entry (bytes 8..16 within entry)
@@ -210,18 +209,14 @@ impl SmfReaderMemory:
         # Read the section's size from the entry (bytes 16..24 within entry)
         val sec_size = bytes_to_u64(self.data, sec_entry_offset + 16) as i64
 
-        # Calculate start and end within self.data
+        # Both ranges are compared without a sum: file values near 2^63 wrap.
+        if (symbol.offset < 0 or symbol.size < 0 or sec_size < 0 or
+                symbol.offset > sec_size - symbol.size):
+            return Err("Symbol {symbol.name} extends beyond section (offset={symbol.offset}, size={symbol.size}, section_size={sec_size})")
+        if sec_offset < 0 or sec_offset > self.data.len() - sec_size:
+            return Err("Section {sec_idx} extends beyond file (offset={sec_offset}, size={sec_size}, data_len={self.data.len()})")
         val start = sec_offset + symbol.offset
         val end = start + symbol.size
-
-        # Bounds check against section size
-        val sym_end_in_sec = symbol.offset + symbol.size
-        if sym_end_in_sec > sec_size:
-            return Err("Symbol {symbol.name} extends beyond section (offset={symbol.offset}, size={symbol.size}, section_size={sec_size})")
-
-        # Bounds check against data length
-        if end > self.data.len():
-            return Err("Symbol {symbol.name} data extends beyond file (end={end}, data_len={self.data.len()})")
 
         # Extract bytes
         var result: [u8] = []
@@ -305,8 +300,8 @@ impl SmfReaderMemory:
                 val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
                 val sec_offset = smf_payload_file_offset(self.header, sec_offset_raw)
                 val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
-                if (sec_size >= 4 and
-                    sec_offset + 4 <= self.data.len()):
+                if (sec_size >= 4 and sec_offset >= 0 and
+                    sec_offset <= self.data.len() - 4):
                     val b0 = self.data[sec_offset]
                     val b1 = self.data[sec_offset + 1]
                     val b2 = self.data[sec_offset + 2]
@@ -325,8 +320,7 @@ impl SmfReaderMemory:
             val entry_off = self.sections_offset + i * section_entry_size
             val entry_end = entry_off + section_entry_size
             if entry_end > self.data.len():
-                i = i + 1
-                continue
+                return Err("Section entry {i} out of bounds")
             val sec_type = self.data[entry_off] as i32
             if sec_type == 1:
                 val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
@@ -334,7 +328,7 @@ impl SmfReaderMemory:
                 val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
                 if sec_size < 4:
                     return Err("Code section too small for ELF object")
-                if sec_offset + sec_size > self.data.len():
+                if sec_offset < 0 or sec_offset > self.data.len() - sec_size:
                     return Err("Code section extends beyond SMF data")
                 val b0 = self.data[sec_offset]
                 val b1 = self.data[sec_offset + 1]

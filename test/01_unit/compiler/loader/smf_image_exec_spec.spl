@@ -9,6 +9,7 @@ use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, sm
 use compiler.loader.smf_segment_load.{smf_section_extent}
 use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1, SmfImagePlanV1}
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType, SymbolBinding}
 use compiler.backend.linker.smf_meta.{smf_meta_section_bytes}
 use compiler.driver.smf_writer.{SmfDependencyEntry, serialize_smf_dependencies}
 use compiler.driver.cache.cache_validator.{read_smf_dependencies, read_smf_source_hash}
@@ -140,9 +141,8 @@ fn _reloc_table(data: [u8]) -> i64:
         i = i + 1
     -1
 
-# `data` with the section of wire type `kind` moved to file offset 2^63 - 16 and
-# given the same size: both are positive, their sum wraps to -32.
-fn _wrapping_section(data: [u8], kind: i64) -> [u8]:
+# `data` with the table entry of its section of wire type `kind` rewritten.
+fn _with_section(data: [u8], kind: i64, offset: i64, size: i64) -> [u8]:
     val reader = SmfReaderMemory.from_data(data).unwrap()
     val table = reader.header.section_table_offset as i64
     var damaged: [u8] = []
@@ -151,15 +151,45 @@ fn _wrapping_section(data: [u8], kind: i64) -> [u8]:
     var i = 0
     while i < (reader.header.section_count as i64):
         if (data[table + i * 64] as i64) == kind:
-            for field in [8, 16]:
-                damaged[table + i * 64 + field] = 0xf0 as u8
-                var k = 1
-                while k < 7:
-                    damaged[table + i * 64 + field + k] = 0xff as u8
-                    k = k + 1
-                damaged[table + i * 64 + field + 7] = 0x7f as u8
+            var k = 0
+            while k < 8:
+                damaged[table + i * 64 + 8 + k] = ((offset >> (8 * k)) & 0xff) as u8
+                damaged[table + i * 64 + 16 + k] = ((size >> (8 * k)) & 0xff) as u8
+                k = k + 1
         i = i + 1
     damaged
+
+# Offset and size are both 2^63 - 16: positive, their sum wraps to -32.
+fn _wrapping_section(data: [u8], kind: i64) -> [u8]:
+    _with_section(data, kind, 0x7FFFFFFFFFFFFFF0, 0x7FFFFFFFFFFFFFF0)
+
+# The header of a whole file over data cut inside the first section entry.
+# from_data refuses such a table, so the reader is built by hand.
+fn _reader_with_cut_table() -> SmfReaderMemory:
+    val whole = SmfReaderMemory.from_data(_image()).unwrap()
+    var cut: [u8] = []
+    var i = 0
+    while i < whole.sections_offset + 32:
+        cut.push(whole.data[i])
+        i = i + 1
+    SmfReaderMemory(data: cut, header: whole.header, symbols: whole.symbols,
+        symbols_parsed: false, string_table_offset: whole.string_table_offset,
+        string_table_end: whole.string_table_end, sections_offset: whole.sections_offset,
+        symbols_offset: whole.symbols_offset)
+
+fn _elf_error(reader: SmfReaderMemory) -> text:
+    match reader.read_elf_object():
+        case Ok(bytes): "read {bytes.len()} bytes"
+        case Err(message): message
+
+fn _code_error(data: [u8], section: i64, offset: i64, size: i64) -> text:
+    val reader = SmfReaderMemory.from_data(data).unwrap()
+    val symbol = SmfSymbol(name: "probe", section_index: section as i32, offset: offset, size: size,
+        ty: SymbolType.Function, binding: SymbolBinding.Global, is_generic_template: false,
+        template_param_count: 0, template_offset: 0)
+    match reader.read_code(symbol):
+        case Ok(bytes): "read {bytes.len()} bytes"
+        case Err(message): message
 
 fn _plan_error(data: [u8]) -> text:
     match smf_image_plan_v1(data):
@@ -353,22 +383,44 @@ describe "SMF image loader rejects damaged files":
             case Err(message): expect(message).to_equal("Reloc section extends beyond data")
 
     it "stops at a section entry that lies outside the data instead of skipping it":
-        # from_data refuses such a table, so the reader is built by hand: the
-        # header of a whole file over data cut inside the first section entry.
-        val whole = SmfReaderMemory.from_data(_image()).unwrap()
-        var cut: [u8] = []
-        var i = 0
-        while i < whole.sections_offset + 32:
-            cut.push(whole.data[i])
-            i = i + 1
-        expect(SmfReaderMemory.from_data(cut).is_err()).to_equal(true)
-        val reader = SmfReaderMemory(data: cut, header: whole.header, symbols: whole.symbols,
-            symbols_parsed: false, string_table_offset: whole.string_table_offset,
-            string_table_end: whole.string_table_end, sections_offset: whole.sections_offset,
-            symbols_offset: whole.symbols_offset)
+        val reader = _reader_with_cut_table()
+        expect(SmfReaderMemory.from_data(reader.data).is_err()).to_equal(true)
         match reader.read_relocations():
             case Ok(relocs): expect("{relocs.len()} relocations").to_equal("an error")
             case Err(message): expect(message).to_equal("Section entry 0 out of bounds")
+
+describe "SMF reader section and symbol ranges (linker and per-symbol loader)":
+    it "read_elf_object refuses a code section whose offset plus size wraps":
+        val reader = SmfReaderMemory.from_data(_wrapping_section(_image(), 1)).unwrap()
+        expect(_elf_error(reader)).to_equal("Code section extends beyond SMF data")
+
+    it "read_elf_object refuses a negative code section offset":
+        val reader = SmfReaderMemory.from_data(_with_section(_image(), 1, 0 - 16, 8)).unwrap()
+        expect(_elf_error(reader)).to_equal("Code section extends beyond SMF data")
+
+    it "read_elf_object stops at a section entry that lies outside the data":
+        expect(_elf_error(_reader_with_cut_table())).to_equal("Section entry 0 out of bounds")
+
+    it "has_elf_object finds no object at an offset that wraps":
+        val reader = SmfReaderMemory.from_data(_with_section(_image(), 1, 0x7FFFFFFFFFFFFFFE, 8)).unwrap()
+        expect(reader.has_elf_object()).to_equal(false)
+
+    it "read_code reads a symbol that ends with its section":
+        expect(_code_error(_image(), 0, 4, 8)).to_equal("read 8 bytes")
+        expect(_code_error(_image(), 0, 5, 8)).to_contain("extends beyond section")
+
+    it "read_code refuses a negative symbol offset, size or section index":
+        expect(_code_error(_image(), 0, 0 - 8, 4)).to_contain("extends beyond section")
+        expect(_code_error(_image(), 0, 4, 0 - 2)).to_contain("extends beyond section")
+        expect(_code_error(_image(), 0 - 1, 0, 0)).to_equal("Section entry -1 out of bounds")
+
+    it "read_code refuses a symbol whose offset plus size wraps":
+        val near = 0x7FFFFFFFFFFFFFF0
+        expect(_code_error(_image(), 0, near, near)).to_contain("extends beyond section")
+
+    it "read_code refuses a section whose offset plus size wraps":
+        val near = 0x7FFFFFFFFFFFFFF0
+        expect(_code_error(_wrapping_section(_image(), 1), 0, near - 12, 12)).to_contain("Section 0 extends beyond file")
 
 describe "SMF image jump tables":
     it "relocates a read-only table entry that points into a code section":
