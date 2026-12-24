@@ -1,5 +1,7 @@
 # A library module compiled to SMF is not loadable by the dynsmf reader, before and after the object-image layout
 
+**Status:** OPEN (P2)
+
 - Severity: P2, open (2026-12-24)
 - File: `src/os/smf/smf_dynlib.spl:469`
 
