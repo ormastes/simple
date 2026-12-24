@@ -70,7 +70,7 @@ fn _image_of(store: _PureStore, with_rows: bool) -> text:
 
 # "" when the schema, written as an image, loads again; else what is wrong.
 fn _schema_problem(store: _PureStore) -> text:
-    match _image_load(_store_new(), _image_of(store, false)):
+    match _image_load(_store_new(), _image_of(store, false), true):
         Ok(_): ""
         Err(problem): problem
 
@@ -127,8 +127,9 @@ fn _decode_names(cells: [DbValue], from: i64) -> [text]?:
         i = i + 1
     Some(names)
 
-# Fills `store` from a complete image; Err leaves it unusable.
-fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
+# Fills `store` from a complete image, its rows only `with_rows`; Err leaves it
+# unusable.
+fn _image_load(store: _PureStore, content: text, with_rows: bool) -> Result<bool, text>:
     val lines = content.split("\n")
     val format = lines[0]
     val v3 = format == "simple-pure-db-v3"
@@ -142,7 +143,7 @@ fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
         val declared = _pdb_v2_decimal_length(lines[1])
         if declared.is_none():
             return Err("invalid pure database payload length")
-        if payload.byte_len() != declared.unwrap() as i64 or sha256_text(payload) != lines[2]:
+        if payload.byte_len() != declared.unwrap() or sha256_text(payload) != lines[2]:
             return Err("truncated or corrupt pure database payload")
         i = 3
     elif format != "simple-pure-db-v1":
@@ -160,6 +161,8 @@ fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
         if parts.len() != 3:
             return Err("malformed pure database record")
         val kind = parts[0]
+        if kind == "row" and not with_rows:
+            continue
         var payload = parts[2]
         if parts[1] != owner_field or owner == "":
             owner_field = parts[1]
@@ -170,7 +173,7 @@ fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
                     return Err("invalid pure database record escape")
                 owner = decoded.unwrap()
             if v3:
-                if _pdb_v2_escape(owner) != owner_field:
+                if _pdb_v2_escape(owner) != owner_field.replace("\0", "%00"):
                     return Err("noncanonical pure database v3 record escape")
                 val cells = _decode_cells(owner)
                 if cells.is_none() or cells.unwrap().len() != 1:
@@ -183,7 +186,8 @@ fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
             val decoded = _pdb_unescape_fast(payload)
             if decoded.is_none():
                 return Err("invalid pure database record escape")
-            if v3 and _pdb_escape_fast(decoded.unwrap()) != payload:
+            # Earlier versions wrote a zero byte as it is.
+            if v3 and _pdb_escape_fast(decoded.unwrap()) != payload.replace("\0", "%00"):
                 return Err("noncanonical pure database v3 record escape")
             payload = decoded.unwrap()
         if kind == "table":
@@ -364,6 +368,14 @@ val _WAL_VOID = "VOID"
 # Names another image, without a checksum to show that it is meant to.
 val _WAL_UNMATCHED: i32 = 3
 
+# The image that the header of a log names, else "". Version 1 has no checksum
+# that shows a damaged one.
+fn _wal_image(line: text) -> text:
+    val parts = line.split("|")
+    if parts.len() == 3 and _wal_header(parts[1]) == line + "\n":
+        return parts[1]
+    if parts.len() == 2 and parts[0] + "|" == _WAL_MAGIC_V1 and parts[1].byte_len() == 64: parts[1] else: ""
+
 fn _wal_header_state(line: text, image_sha: text) -> i32:
     val parts = line.split("|")
     if line.starts_with(_WAL_MAGIC):
@@ -491,6 +503,10 @@ fn _wal_frame(store: _PureStore, mark: i64) -> text:
             ops.push("X" + owner + "|" + entry.pos.to_text() + "|" + _encode_cells(table.rows[entry.pos]))
         elif entry.kind == _UNDO_DELETE:
             ops.push("Y" + owner + "|" + entry.pos.to_text())
+    _wal_line(ops)
+
+# One transaction as it stands in the log.
+fn _wal_line(ops: [text]) -> text:
     val payload = _pdb_escape_fast(ops.join("\n"))
     "TX|" + payload.byte_len().to_text() + "|" + sha256_text(payload) + "|" + payload + "\n"
 
@@ -500,7 +516,7 @@ fn _wal_frame_ops(line: text) -> [text]?:
     if parts.len() != 4 or parts[0] != "TX":
         return None
     val declared = _pdb_v2_decimal_length(parts[1])
-    if declared.is_none() or parts[3].byte_len() != declared.unwrap() as i64 or sha256_text(parts[3]) != parts[2]:
+    if declared.is_none() or parts[3].byte_len() != declared.unwrap() or sha256_text(parts[3]) != parts[2]:
         return None
     if val Some(payload) = _pdb_unescape_fast(parts[3]):
         return Some(payload.split("\n"))
@@ -537,7 +553,7 @@ fn _wal_apply(store: _PureStore, op: text) -> text:
         if top > table.top_rowid: table.top_rowid = top
         return ""
     if (kind == "X" and parts.len() == 4) or (kind == "Y" and parts.len() == 3):
-        val pos = _pdb_v2_decimal_length(parts[2]) ?? -1
+        val pos = (_pdb_v2_decimal_length(parts[2]) ?? -1) as i32
         if pos < 0 or pos >= table.rows.len() as i32 or not table.live[pos]:
             return "invalid WAL row position"
         if kind == "Y":

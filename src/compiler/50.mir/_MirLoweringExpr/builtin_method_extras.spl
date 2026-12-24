@@ -974,6 +974,68 @@ impl MirLowering:
         self.remember_local_hir_type(result_local.id, option_type, 2, 0)
         result_local
 
+    me emit_join_word_check_v1(word: LocalId):
+        """Stop unless `word` is a text handle: `join` takes text elements only
+        (decision 39), and the interpreter stops with the same message."""
+        val is_text = self.emit_rt_is_tagged_string_cond(word)
+        var b = self.builder
+        val stop_block = b.new_block(Some("join_not_text"))
+        val go_block = b.new_block(Some("join_text"))
+        b.terminate_if(mir_operand_copy(is_text), go_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("join needs text elements")
+        var b_go = self.builder
+        b_go.switch_to_block(go_block)
+        self.builder = b_go
+
+    me emit_join_operand_check_v1(local: LocalId):
+        """The check of one element of `[a, b].join(sep)`. A text local passes;
+        a word that holds its own kind is tested; every other value is a plain
+        number, bool or address and stops."""
+        if self.local_is_str(local) or self.is_tagged_text_local(local.id):
+            return
+        if self.is_runtime_value_local(local.id):
+            self.emit_join_word_check_v1(local)
+            return
+        var b = self.builder
+        val no_text = b.emit_const_int(0)
+        self.builder = b
+        self.emit_join_word_check_v1(no_text)
+
+    me emit_join_array_check_v1(receiver: HirExpr, arr: LocalId):
+        """Test every element of the receiver of `xs.join(sep)` before the
+        runtime joins it, unless its element type is known to be text:
+        rt_array_join_any cannot tell a tagged integer from a char pointer. It
+        gave empty text below 8192 and crashed above."""
+        if val elem = self.builtin_array_elem_mir_type(receiver, arr):
+            if self.builtin_mir_value_class(elem) == 5:
+                return
+        val loop_ty = MirType.i64()
+        var b_init = self.builder
+        val len_local = b_init.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(arr)], loop_ty)
+        val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
+        val zero = b_init.emit_const_int(0)
+        b_init.emit_copy(counter, zero)
+        val one = b_init.emit_const_int(1)
+        val cond_block = b_init.new_block(Some("join_check_cond"))
+        val body_block = b_init.new_block(Some("join_check_body"))
+        val exit_block = b_init.new_block(Some("join_check_exit"))
+        b_init.terminate_goto(cond_block)
+        b_init.switch_to_block(cond_block)
+        val in_range = b_init.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+        b_init.terminate_if(mir_operand_copy(in_range), body_block, exit_block)
+        b_init.switch_to_block(body_block)
+        val word = b_init.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], loop_ty)
+        self.builder = b_init
+        self.emit_join_word_check_v1(word)
+        var b_next = self.builder
+        val incremented = b_next.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+        b_next.emit_copy(counter, incremented)
+        b_next.terminate_goto(cond_block)
+        b_next.switch_to_block(exit_block)
+        self.builder = b_next
+
     me builtin_mir_value_class(type_: MirType) -> i64:
         """0 other, 1 integer, 3 float, 4 bool, 5 text."""
         var value_class = 0
