@@ -69,10 +69,11 @@ class SimpleWindowManager {
     this.reconnecting  = false;
 
     // Drag/resize ghost state.
-    // { id, surfaceId, ghostEl } while the pointer is held, else null. The id is
+    // { id, surfaceId, ghostEl, ... } while the pointer is held, else null. The id is
     // echoed by window_geometry, so late replies never touch a newer gesture.
     this._gesture      = null;
     this._gestureSeq   = 0;
+    this._hostAnswers  = true;
 
     // Periodic ack timer.
     this._ackTimer = null;
@@ -330,6 +331,9 @@ class SimpleWindowManager {
       // Simple's frames (window_geometry, ...) here.
       if (window.simpleUI && window.simpleUI.onFrame) {
         window.simpleUI.onFrame((frame) => this.receiveFrame(frame));
+      } else {
+        this._hostAnswers = false;
+        console.error('SimpleWindowManager: simpleUI.onFrame is missing; window drag, resize and snap cannot work');
       }
       this.sessionId = 'electron-ipc';
       if (window.simpleUI && typeof window.simpleUI.notifyWmReady === 'function') {
@@ -979,7 +983,7 @@ class SimpleWindowManager {
 
   _updateDesktopBackdropPointer(event) {
     if (!this._desktopBackdropPointerEnabled()) return false;
-    const rect = this.desktop.getBoundingClientRect();
+    const rect = this._desktopRect();
     if (!rect.width || !rect.height) return false;
     const x = Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100));
     const y = Math.max(0, Math.min(100, ((event.clientY - rect.top) / rect.height) * 100));
@@ -1131,6 +1135,8 @@ class SimpleWindowManager {
         this._windowGestureWarned = false;
         if (!this.windowGestureSupported) {
           console.error('[WM] server does not advertise window_gesture capability — window drag, resize, and snap disabled');
+          // A gesture held across the reconnect can no longer be finished.
+          this._cancelGhost();
         }
         // Send open_session or resume_session.
         if (this._pendingResume) {
@@ -1262,7 +1268,7 @@ class SimpleWindowManager {
   // Hover coalescing, press/release pairing, the chrome-press hover rule and
   // denial reporting are Simple (HostWmPointerLane / WmBridge in wm_bridge.spl).
   _sendHostWmPointer(e, kind = 'down') {
-    const r = this.desktop ? this.desktop.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    const r = this._desktopRect();
     this._send({
       t: 'host_wm_pointer', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
       payload: {
@@ -1279,31 +1285,49 @@ class SimpleWindowManager {
     });
   }
 
+  // Desktop rect. Cached for a held gesture: reading it after each painted
+  // frame would force a layout per pointer move.
+  _desktopRect() {
+    return this._gesture?.desktopRect ?? this.desktop?.getBoundingClientRect() ??
+      { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+  }
+
   // window_gesture frame: raw pointer position plus the desktop size. The
   // gesture itself is Simple (wm_gesture_route.spl).
-  _sendWindowGesture(kind, e, extra = {}) {
-    if (this.windowGestureSupported === false) {
-      if (!this._windowGestureWarned) {
-        this._windowGestureWarned = true;
-        console.error('[WM] ignoring window_gesture — server does not advertise window_gesture capability');
-      }
-      return;
-    }
-    if (!this.desktop) return;
-    const r = this.desktop.getBoundingClientRect();
-    this._send({
+  _windowGestureFrame(kind, e, extra = {}) {
+    const r = this._desktopRect();
+    return {
       t: 'window_gesture', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
       payload: {
         kind,
         gesture: this._gesture ? this._gesture.id : 0,
         x: e ? Math.round(e.clientX - r.left) : 0,
         y: e ? Math.round(e.clientY - r.top) : 0,
-        buttons: e ? e.buttons : 0,
+        buttons: e?.buttons,
         width: Math.round(r.width),
         height: Math.round(r.height),
         ...extra
       }
-    });
+    };
+  }
+
+  // False when Simple will not answer: the frame was dropped, or the host has
+  // no reply path. The user is told once per action, not per move or preview.
+  _sendWindowGesture(kind, e, extra = {}) {
+    const answered = this._hostAnswers && this.windowGestureSupported !== false;
+    if (!answered && (kind === 'drag_begin' || kind === 'resize_begin' || kind === 'snap_apply')) {
+      this._showSystemHud('Window controls', 'not supported by this host', 2600);
+    }
+    if (this.windowGestureSupported === false) {
+      if (!this._windowGestureWarned) {
+        this._windowGestureWarned = true;
+        console.error('[WM] ignoring window_gesture — server does not advertise window_gesture capability');
+      }
+      return false;
+    }
+    if (!this.desktop) return false;
+    this._send(this._windowGestureFrame(kind, e, extra));
+    return answered;
   }
 
   _sendLaunch(appId, sourceEl = null) {
@@ -13384,7 +13408,6 @@ class SimpleWindowManager {
         if (!el) continue;
         el.style.left = `${geo.x}px`;
         el.style.top = `${geo.y}px`;
-        if (geo.kind === 'drag' && !landed && phase !== 'cancel') continue;
         el.style.width = `${geo.w}px`;
         el.style.height = `${geo.h}px`;
       }
@@ -13396,6 +13419,12 @@ class SimpleWindowManager {
       if (ghost) ghost.dataset.snapZone = geo.snap_zone || 'free';
     }
     if (landed) this._markSnapCommitted(winEl, geo.snap_zone);
+    if (held && phase === 'move') {
+      const next = this._gesture.nextMove;
+      this._gesture.nextMove = null;
+      this._gesture.moveInFlight = !!next;
+      if (next) this._send(next);
+    }
     if (phase !== 'end' && phase !== 'cancel') return;
     // The reply may belong to an earlier gesture than the one now held.
     if (this._gesture && !held) return;
@@ -13652,10 +13681,10 @@ class SimpleWindowManager {
     const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(windowId);
     const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
     this._sendWindowCmd('focus', { window_id_hint: windowId, ...source });
-    this._sendWindowGesture('snap_apply', null, {
+    const answered = this._sendWindowGesture('snap_apply', null, {
       window_id_hint: windowId, ...source, zone, ...this._paintedRect(this._windowElementById(windowId))
     });
-    this._showSystemHud('Snap layout', zone, 1500);
+    if (answered) this._showSystemHud('Snap layout', zone, 1500);
     this._snapLayoutFeedbackTimer = setTimeout(() => {
       this._toggleSnapLayoutPalette(null, null, false);
       this._snapLayoutFeedbackTimer = 0;
@@ -14191,13 +14220,13 @@ class SimpleWindowManager {
 
   _onTitlebarMousedown(e, winEl) {
     if (e.target.closest('.wm-traffic-lights')) return;
-    this._beginWindowGesture('drag_begin', e, winEl, '');
+    if (!this._beginWindowGesture('drag_begin', e, winEl, '')) return;
     this._setDragFeedback(winEl, this._gesture.ghostEl, true);
   }
 
   _onResizeMousedown(e, winEl, direction) {
     const edge = String(direction || '');
-    this._beginWindowGesture('resize_begin', e, winEl, edge);
+    if (!this._beginWindowGesture('resize_begin', e, winEl, edge)) return;
     winEl.dataset.resizeActive = 'true';
     winEl.dataset.resizeDirection = edge;
     const ghost = this._gesture.ghostEl;
@@ -14209,7 +14238,7 @@ class SimpleWindowManager {
   }
 
   // Bring to front (server decides z-order) and hand the gesture to Simple with
-  // the window's painted rect.
+  // the window's painted rect. False when no gesture is held afterwards.
   _beginWindowGesture(kind, e, winEl, direction) {
     const surfaceId = winEl.dataset.surfaceId ?? '';
     const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(surfaceId);
@@ -14217,11 +14246,14 @@ class SimpleWindowManager {
     const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
     this._sendWindowCmd('focus', { window_id_hint: surfaceId, ...source });
     this._cancelGhost();
-    this._gesture = { id: ++this._gestureSeq, surfaceId, ghostEl: isElectronWindow ? null : this._createGhost(winEl) };
+    this._gesture = { id: ++this._gestureSeq, surfaceId, desktopRect: this._desktopRect(), moveInFlight: false, nextMove: null, ghostEl: isElectronWindow ? null : this._createGhost(winEl) };
     this._sendWindowGesture(kind, e, {
       window_id_hint: surfaceId, ...source, direction, ...this._paintedRect(winEl)
     });
+    // A dropped begin must leave nothing held: no later frame would end it.
+    if (this.windowGestureSupported === false) this._cancelGhost();
     e.preventDefault();
+    return !!this._gesture;
   }
 
   _paintedRect(winEl) {
@@ -14232,7 +14264,21 @@ class SimpleWindowManager {
   }
 
   _onMousemove(e) {
-    if (this._gesture) this._sendWindowGesture('pointer_move', e);
+    const gesture = this._gesture;
+    if (!gesture) return;
+    // One move at a time: while one is unanswered only the newest is kept.
+    // pointer_up is never held back and carries its own position. A move with
+    // no button held ends the gesture where the last move left it, so the kept
+    // move goes out first.
+    const frame = this._windowGestureFrame('pointer_move', e);
+    if (gesture.moveInFlight && e.buttons !== 0) {
+      gesture.nextMove = frame;
+      return;
+    }
+    if (gesture.nextMove) this._send(gesture.nextMove);
+    gesture.nextMove = null;
+    gesture.moveInFlight = true;
+    this._send(frame);
   }
 
   _onMouseup(e) {
@@ -14364,7 +14410,7 @@ class SimpleWindowManager {
       const hash = cid.indexOf('#');
       const surfId = hash >= 0 ? cid.slice(0, hash) : cid;
       const widId  = hash >= 0 ? cid.slice(hash + 1) : '';
-      const r = this.desktop ? this.desktop.getBoundingClientRect() : { left: 0, top: 0 };
+      const r = this._desktopRect();
       this._sendInputEvent(surfId, widId, {
         kind: 'pointer_down',
         x: Math.round(e.clientX - r.left),
@@ -14380,7 +14426,7 @@ class SimpleWindowManager {
       const hash = cid.indexOf('#');
       const surfId = hash >= 0 ? cid.slice(0, hash) : cid;
       const widId  = hash >= 0 ? cid.slice(hash + 1) : '';
-      const r = this.desktop ? this.desktop.getBoundingClientRect() : { left: 0, top: 0 };
+      const r = this._desktopRect();
       this._sendInputEvent(surfId, widId, {
         kind: 'pointer_up',
         x: Math.round(e.clientX - r.left),
@@ -14395,7 +14441,7 @@ class SimpleWindowManager {
       if (!widget) return;
       const surfId = widget.dataset.surfaceId ?? '';
       if (!surfId) return;
-      const r = this.desktop ? this.desktop.getBoundingClientRect() : { left: 0, top: 0 };
+      const r = this._desktopRect();
       this._sendInputEvent(surfId, '', {
         kind: 'pointer_move',
         x: Math.round(e.clientX - r.left),

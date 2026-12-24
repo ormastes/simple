@@ -45,7 +45,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_
     native_file_worker_record_source_v1, library_unit_own_paths_from_env_v1, library_unit_own_match_error_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1,
     file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
-use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_excluded, hir_shard_claim_reason_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_inventory_refusal_v1, hir_shard_recovery_excluded, hir_shard_claim_reason_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{native_mir_fork_at_claim_loop_v1, native_mir_fork_exit_v1,
     native_mir_fork_child_cap_v1, native_mir_fork_batch_v1, native_mir_fork_budget_cap_v1,
     native_mir_fork_solo_rows_v1, native_mir_fork_front_load_v1,
@@ -1943,16 +1943,19 @@ impl CompilerDriver:
                 for staged_idx in mir_source_indices:
                     val staged_lookup = self.ctx.sources[staged_idx].module_name
                     var staged_name = staged_lookup
+                    # The storage registry knows a module by its MIR name.
+                    var staged_registry_name = ""
                     # The ledger inventory must match in every unit of a
                     # per-file pool, whatever HIR subset each one holds.
                     if mir_physical_ownership_active and self.ctx.hir_modules.has(staged_lookup):
+                        staged_registry_name = mir_layout_canonical_module_name(self.ctx.hir_modules[staged_lookup].name)
                         staged_name = driver_mir_schedule_name_v1(mir_unit_scoped, true,
                             self.ctx.hir_modules[staged_lookup].name, staged_lookup,
                             self.ctx.sources[staged_idx].path)
                     elif mir_physical_ownership_active:
                         staged_name = driver_mir_schedule_name_v1(mir_unit_scoped, false, "", staged_lookup,
                             self.ctx.sources[staged_idx].path)
-                    staged_schedule = staged_schedule.push(staged_name)
+                    staged_schedule = staged_schedule.push(if staged_registry_name != "": staged_registry_name else: staged_name)
                     staged_source_names = staged_source_names.push(staged_name)
                 self.native_staged_codegen.scheduled_names = staged_schedule
                 staged_pending = self.ctx.mir_modules.keys().len()
@@ -1980,7 +1983,8 @@ impl CompilerDriver:
             if mir_shard_queue != "":
                 if mir_shard_key == "" or not hir_shard_recovery_inventory(
                         mir_shard_queue, mir_shard_key, staged_source_names):
-                    self.ctx.add_error("MIR shard ledger inventory refused for this worker")
+                    self.ctx.add_error("MIR shard ledger inventory refused for this worker: " +
+                        hir_shard_recovery_inventory_refusal_v1(mir_shard_queue, mir_shard_key, staged_source_names))
                     _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
                 # Excluded rows are never claimed; tell recovery so an exhausted
@@ -2129,7 +2133,9 @@ impl CompilerDriver:
                         for so_idx in mir_source_indices:
                             val so_module = self.ctx.sources[so_idx].module_name
                             if mir_physical_ownership_active and self.ctx.hir_modules.contains_key(so_module):
-                                solo_names = solo_names.push(mir_layout_canonical_module_name(self.ctx.hir_modules[so_module].name))
+                                # Ledger rows, as the inventory names them.
+                                solo_names = solo_names.push(driver_mir_schedule_name_v1(mir_unit_scoped, true,
+                                    self.ctx.hir_modules[so_module].name, so_module, self.ctx.sources[so_idx].path))
                             else:
                                 solo_names = solo_names.push(so_module)
                         mir_walk_order = native_mir_fork_front_load_v1(solo_order, solo_names, solo_rows)
@@ -2184,6 +2190,13 @@ impl CompilerDriver:
                     mir_layout_canonical_module_name(self.ctx.hir_modules[source_lookup_name].name)
                 else:
                     source_lookup_name
+                # The ledger row of this module: its inventory name. The MIR
+                # module, its object and its symbols keep name_direct.
+                val ledger_direct = if mir_physical_ownership_active:
+                    driver_mir_schedule_name_v1(mir_unit_scoped, true,
+                        self.ctx.hir_modules[source_lookup_name].name, source_lookup_name, src_direct.path)
+                else:
+                    source_lookup_name
                 if mir_shard_queue != "":
                     # Another worker owns it, or this worker's share is full:
                     # not lowered here. direct_pos still advances; the entry
@@ -2195,9 +2208,9 @@ impl CompilerDriver:
                         self.native_staged_codegen.shard_claimed_names.len(), mir_shard_cap)
                     if self.native_staged_codegen.shard_claimed_names.len() < mir_shard_cap:
                         val mir_shard_claim = native_mir_shard_claim_v1(
-                            mir_shard_queue, name_direct, mir_shard_key)
+                            mir_shard_queue, ledger_direct, mir_shard_key)
                         if mir_shard_claim < 0:
-                            self.ctx.add_error("MIR shard ledger refused claim for {name_direct}: {hir_shard_claim_reason_v1(mir_shard_claim)}")
+                            self.ctx.add_error("MIR shard ledger refused claim for {ledger_direct}: {hir_shard_claim_reason_v1(mir_shard_claim)}")
                             val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
@@ -2211,16 +2224,16 @@ impl CompilerDriver:
                     # cached object as the PASS instead of lowering it. Both
                     # output lowers anyway: the SMF part needs the module's MIR.
                     if mir_shard_only_paths.len() > 0:
-                        val recorded_source = native_file_worker_record_source_v1(mir_shard_queue, name_direct, src_direct.path)
+                        val recorded_source = native_file_worker_record_source_v1(mir_shard_queue, ledger_direct, src_direct.path)
                         if recorded_source.is_err():
                             self.ctx.add_error(recorded_source.unwrap_err())
                             val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                     if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
-                        if not native_mir_shard_publish_pass_v1(mir_shard_queue, name_direct,
+                        if not native_mir_shard_publish_pass_v1(mir_shard_queue, ledger_direct,
                                 reused.cached_object, reused.functions, reused.statics, reused.capsule):
-                            self.ctx.add_error("MIR shard ledger refused cached object for {name_direct}")
+                            self.ctx.add_error("MIR shard ledger refused cached object for {ledger_direct}")
                             val _ = mem_snapshot_mir_finish_with_outcome_v1("mir-failed")
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
@@ -2228,6 +2241,8 @@ impl CompilerDriver:
                         continue
                     self.native_staged_codegen.shard_claimed_names =
                         self.native_staged_codegen.shard_claimed_names.push(name_direct)
+                    if ledger_direct != name_direct:
+                        self.native_staged_codegen.shard_ledger_names[name_direct] = ledger_direct
                     # MIR shard HIR residency (driver_mir_shard_hir_residency_v1.spl):
                     # this worker holds interface-only HIR for every unclaimed
                     # module; the claimed module's body comes back from the

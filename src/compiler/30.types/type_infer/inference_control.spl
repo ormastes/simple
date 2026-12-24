@@ -16,7 +16,7 @@ use compiler.hir.hir_types.{HirTypeKind}
 use compiler.hir.hir.*
 use compiler.hir.hir_definitions.{HirBlock, HirStmt, HirParam, HirConst, HirClass, HirStruct, HirEnum, HirVariant, HirField, HirImpl, HirTrait}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
-use compiler.hir.return_type_interface_v1.{rti_bootstrap_optional_body_return_v1}
+use compiler.hir.return_type_interface_v1.{rti_bootstrap_optional_body_return_v1, rti_declared_return_v1}
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
 use compiler.traits.traits.*
@@ -567,6 +567,14 @@ impl HmInferContext:
 
     me infer_block(block: HirBlock) -> Result<HirType, TypeInferError>:
         """Infer type of a block."""
+        # An `if` inside a branch of a returned value is no branch of it.
+        val branch_return = self.branch_return
+        self.branch_return = false
+        val result = self._infer_block_items_v1(block)
+        self.branch_return = branch_return
+        result
+
+    me _infer_block_items_v1(block: HirBlock) -> Result<HirType, TypeInferError>:
         val stmts: [HirStmt] = block.stmts
         var stmt_idx = 0
         var last_stmt_ty = HirType(kind: HirTypeKind.Unit, span: block.span)
@@ -1406,6 +1414,10 @@ impl HmInferContext:
                             fn_.span))
                     else:
                         if fn_.body.has:
+                            val is_return = match fn_.body.value.kind:
+                                case HirExprKind.Return(_): true
+                                case _: false
+                            if not is_return: self.note_return_type_v1(fn_.body.value, resolved_body, declared)
                             self.array_cross_site = "return"
                             match self.check_expr(fn_.body.value, declared_return):
                                 case Err(e): self.error(e)
@@ -1415,7 +1427,7 @@ impl HmInferContext:
                                 case Err(e): self.error(e)
                                 case _: pass
                 case Err(e):
-                    if fn_.body.has: self.count_options_in_branches_v1(fn_.body.value, declared_return)
+                    if fn_.body.has: self.count_return_after_error_v1(fn_.body.value, declared_return)
                     self.error(e)
         else:
             # No return type annotation - just synthesize
@@ -1579,12 +1591,23 @@ impl HmInferContext:
         # introduce level-0 variables that generalize must not quantify).
         self.module_env_vars = self.env_free_var_ids()
 
+        var written_returns: [HirType] = []
+        self.erased_result_spans = {}
+        for key in fn_keys:
+            val fn_: HirFunction = module.functions[key]
+            val written = rti_declared_return_v1(module, fn_)
+            written_returns.push(written)
+            if written.kind != fn_.return_type.kind or written.kind == HirTypeKind.Error:
+                self.erased_result_spans[fn_.span.start * 0x40000000 + fn_.span.end] = true
+
         var infer_idx = 0
         while infer_idx < fn_keys.len():
             val fn_: HirFunction = module.functions[fn_keys[infer_idx]]
             val symbol = module.symbols.get_symbol(fn_.symbol)
             if symbol.?:
+                self.written_return_type = Some(written_returns[infer_idx])
                 self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module, fn_))
+                self.written_return_type = None
             infer_idx = infer_idx + 1
         if self.option_census: self.count_options_in_constants_v1(module)
 

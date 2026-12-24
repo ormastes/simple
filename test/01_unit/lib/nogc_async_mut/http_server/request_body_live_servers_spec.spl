@@ -1,0 +1,131 @@
+"""Both HTTP servers give the handler the exact body of a request, whatever bytes it
+holds and however the network splits it.
+
+They used to read a connection as text. One byte that is not UTF-8, for example
+in a picture, made the whole read empty: std.http_server never answered and
+std.web.http.server answered 400. The second one also took the first read for
+the whole request.
+
+Rows: http1_request_with_binary_body_loses_the_whole_read_2026-12-24 and
+web_http_server_answers_400_when_a_request_needs_two_reads_2026-12-24."""
+
+use std.spec
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_location_config, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_kill, process_spawn_async}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val PNG: [u8] = [137, 80, 78, 71]
+val KOREAN: [u8] = [237, 149, 156, 237, 149, 156, 237, 149, 156]
+
+fn describe_bytes(body: [u8], text_len: i64) -> text:
+    var sum = 0
+    for byte in body:
+        sum = (sum * 31 + byte.to_i64()) % 1000003
+    "bytes {body.len()} sum {sum} text {text_len}"
+
+fn joined(parts: [[u8]]) -> [u8]:
+    var all: [u8] = []
+    for part in parts:
+        for byte in part:
+            all.push(byte)
+    all
+
+fn letters(count: i64) -> [u8]:
+    "A".repeat(count).bytes()
+
+fn with_length(count: i64) -> [u8]:
+    "POST /up HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {count}\r\n\r\n".bytes()
+
+fn free_address() -> text:
+    """An address nobody listens on; the system chooses the port."""
+    match TcpListener.bind("127.0.0.1:0"):
+        Err(_): ""
+        Ok(listener):
+            val address = listener.local_addr() ?? ""
+            val _closed = listener.close()
+            address
+
+fn exchange(address: text, reads: [[u8]]) -> text:
+    """Send the parts with a pause between them and return the answer."""
+    var answer = ""
+    match TcpStream.connect(address):
+        Err(_): answer = "no connection"
+        Ok(client):
+            val _timed = client.set_read_timeout_status(5000)
+            val _nodelay = client.set_nodelay(true)
+            var at = 0
+            for read in reads:
+                if at > 0:
+                    sleep_ms(300)
+                val _sent = client.write_all(read)
+                at = at + 1
+            var open = true
+            while open:
+                match client.read(65536):
+                    Err(_): open = false
+                    Ok(chunk):
+                        open = chunk.len() > 0
+                        for byte in chunk:
+                            answer = answer + (byte as i64).chr()
+            val _closed = client.close_status()
+    answer
+
+fn wrong_answers(address: text) -> [text]:
+    """The answers that do not name the exact body. It expects nothing itself, so that the
+    caller can end the server first."""
+    val png = describe_bytes(PNG, 0)
+    val long = letters(30000)
+    val cases = [
+        ([joined([with_length(4), "ABCD".bytes()])], describe_bytes("ABCD".bytes(), 4)),
+        ([with_length(8), "ABC".bytes(), "DEF".bytes(), "GH".bytes()], describe_bytes("ABCDEFGH".bytes(), 8)),
+        ([joined([with_length(9), KOREAN.slice(0, 4)]), KOREAN.slice(4, 9)], describe_bytes(KOREAN, 9)),
+        ([joined([with_length(30000), long])], describe_bytes(long, 30000)),
+        ([joined([with_length(4), PNG])], png),
+        ([with_length(4), PNG], png),
+        ([joined([with_length(99999999), PNG])], "HTTP/1.1 413")]
+    var wrong: [text] = []
+    for one in cases:
+        val answer = exchange(address, one.0)
+        if not answer.contains(one.1):
+            wrong.push("expected {one.1}, got {answer}")
+    wrong
+
+fn describe_body(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", describe_bytes(request.body_bytes, request.body.byte_len()))
+
+describe "std.http_server":
+    it "gives the handler the exact body":
+        var location = default_location_config()
+        location.handler_type = "describe"
+        var config = default_server_config()
+        config.listen_addr = free_address()
+        config.worker_count = 1
+        config.locations = [location]
+        var registry = HandlerRegistry.new()
+        registry.register("describe", describe_body)
+        var server = HttpServer.new(config)
+        server.set_handler_registry(registry)
+        expect(server.start().is_ok()).to_equal(true)
+        val wrong = wrong_answers(config.listen_addr)
+        val _stopped = server.stop()
+        expect(wrong).to_equal([])
+
+describe "std.web.http.server":
+    it "gives the handler the exact body":
+        # run() never returns, so the server is a program of its own.
+        val configured = env_get("SIMPLE_BIN") ?? ""
+        val simple = if configured == "": "bin/simple" else: configured
+        val address = free_address()
+        val pid = process_spawn_async("env", ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpret", "HTTP_BODY_PORT=" + address.split(":")[1], simple, "run", "test/fixtures/lib/http_request_body/web_server.spl"])
+        expect(pid > 0).to_equal(true)
+        var tries = 0
+        while tries < 300 and exchange(address, [joined([with_length(0)])]) == "no connection":
+            tries = tries + 1
+            sleep_ms(200)
+        val wrong = wrong_answers(address)
+        val _killed = process_kill(pid)
+        expect(wrong).to_equal([])

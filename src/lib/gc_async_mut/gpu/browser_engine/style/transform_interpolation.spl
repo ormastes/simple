@@ -1,0 +1,287 @@
+# Interpolation of CSS `transform` lists (CSS Transforms Level 1, "Interpolation
+# of Transforms" and "Interpolation of 2D matrices").
+#
+# Parsing folds each function into its primitive (translateX(a) is
+# translate(a, 0)), so two functions match exactly when their names match.
+
+use std.common.format.{format_fixed}
+use std.common.math.special.{atan2_f64}
+use std.common.render_scene.matrix4.{sin_deg, cos_deg, tan_deg}
+
+val _DEG_PER_RAD: f64 = 57.29577951308232
+
+# One function: lower-case primitive name, and a value and unit per argument
+# (unit "" for plain numbers, "deg" for every angle).
+pub class TransformPart:
+    name: text
+    nums: [f64]
+    units: [text]
+
+fn _part(name: text, nums: [f64], units: [text]) -> TransformPart:
+    TransformPart(name: name, nums: nums, units: units)
+
+# The list of a `transform` value, [] for none. None when a function is not a
+# 2D one (rotateX, perspective, matrix3d) or an argument is not a plain number.
+pub fn parse_transform_parts(raw: text) -> [TransformPart]?:
+    val value = raw.trim().lower()
+    var parts: [TransformPart] = []
+    if value == "none":
+        return Some(parts)
+    val pieces = value.split(")")
+    if pieces.len() < 2 or pieces[pieces.len() - 1].trim() != "":
+        return None
+    var i = 0
+    while i < pieces.len() - 1:
+        val halves = pieces[i].split("(")
+        if halves.len() != 2:
+            return None
+        if val Some(part) = _parse_part(halves[0].trim(), halves[1]):
+            parts.push(part)
+        else:
+            return None
+        i = i + 1
+    Some(parts)
+
+fn _parse_part(name: text, args: text) -> TransformPart?:
+    var nums: [f64] = []
+    var units: [text] = []
+    val is_angle = name.starts_with("rotate") or name.starts_with("skew")
+    val is_length = name.starts_with("translate")
+    for raw_arg in args.split(","):
+        val arg = raw_arg.trim()
+        var cut = arg.byte_len()
+        while cut > 0 and not "0123456789.".contains(arg.substring(cut - 1, cut)):
+            cut = cut - 1
+        var unit = arg.substring(cut, arg.byte_len())
+        var num = 0.0
+        if val Some(parsed) = arg.substring(0, cut).parse_f64():
+            num = parsed
+        else:
+            return None
+        if is_angle:
+            if unit == "rad": num = num * _DEG_PER_RAD
+            elif unit == "turn": num = num * 360.0
+            elif unit == "grad": num = num * 0.9
+            elif unit != "deg" and not (unit == "" and num == 0.0): return None
+            unit = "deg"
+        elif is_length:
+            if unit == "":
+                if num != 0.0: return None
+                unit = "px"
+        elif unit == "%" and name.starts_with("scale"):
+            num = num / 100.0
+            unit = ""
+        elif unit != "":
+            return None
+        nums.push(num)
+        units.push(unit)
+    val n = nums.len()
+    if name == "translate" and n == 1 or name == "translatex" and n == 1:
+        return Some(_part("translate", [nums[0], 0.0], [units[0], "px"]))
+    if name == "translatey" and n == 1:
+        return Some(_part("translate", [0.0, nums[0]], ["px", units[0]]))
+    # Without perspective a z offset or z scale does not show.
+    if name == "translatez" and n == 1:
+        return Some(_part("translate", [0.0, 0.0], ["px", "px"]))
+    if name == "translate" and n == 2 or name == "translate3d" and n == 3:
+        return Some(_part("translate", [nums[0], nums[1]], [units[0], units[1]]))
+    if name == "scale" and n == 1:
+        return Some(_part("scale", [nums[0], nums[0]], ["", ""]))
+    if name == "scalex" and n == 1:
+        return Some(_part("scale", [nums[0], 1.0], ["", ""]))
+    if name == "scaley" and n == 1:
+        return Some(_part("scale", [1.0, nums[0]], ["", ""]))
+    if name == "scale" and n == 2 or name == "scale3d" and n == 3:
+        return Some(_part("scale", [nums[0], nums[1]], ["", ""]))
+    if (name == "rotate" or name == "rotatez") and n == 1:
+        return Some(_part("rotate", nums, units))
+    if name == "skew" and n == 1:
+        return Some(_part("skew", [nums[0], 0.0], ["deg", "deg"]))
+    if name == "skew" and n == 2 or (name == "skewx" or name == "skewy") and n == 1 or name == "matrix" and n == 6:
+        return Some(_part(name, nums, units))
+    None
+
+pub fn transform_parts_text(parts: [TransformPart]) -> text:
+    if parts.len() == 0:
+        return "none"
+    var out: [text] = []
+    for part in parts:
+        var args: [text] = []
+        var i = 0
+        while i < part.nums.len():
+            args.push(_num_text(part.nums[i]) + part.units[i])
+            i = i + 1
+        out.push(part.name + "(" + args.join(", ") + ")")
+    out.join(" ")
+
+# Never an exponent: the layout's length scanner does not read one.
+fn _num_text(v: f64) -> text:
+    val micro = (v * 1000000.0).round().to_i64()
+    if micro % 1000000 == 0: "{micro / 1000000}" else: format_fixed(v, 6)
+
+fn _identity_of(part: TransformPart) -> TransformPart:
+    if part.name == "scale":
+        return _part("scale", [1.0, 1.0], part.units)
+    if part.name == "matrix":
+        return _part("matrix", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], part.units)
+    _part(part.name, [0.0; part.nums.len()], part.units)
+
+# None when the values cannot be interpolated (a singular matrix, or units that
+# need the layout to be combined); the caller then switches at half way.
+# reason: animation progress is a plain f64 throughout the animation engine.
+# @allow(primitive_api)
+pub fn interpolate_transform_parts(from: [TransformPart], to: [TransformPart], t: f64) -> [TransformPart]?:
+    var out: [TransformPart] = []
+    val n = if from.len() > to.len(): from.len() else: to.len()
+    var i = 0
+    while i < n:
+        val a = if i < from.len(): from[i] else: _identity_of(to[i])
+        val b = if i < to.len(): to[i] else: _identity_of(from[i])
+        if a.name != b.name:
+            var rest_a: [TransformPart] = []
+            var rest_b: [TransformPart] = []
+            while i < n:
+                if i < from.len(): rest_a.push(from[i]) else: rest_a.push(_identity_of(to[i]))
+                if i < to.len(): rest_b.push(to[i]) else: rest_b.push(_identity_of(from[i]))
+                i = i + 1
+            if val Some(mixed) = _interpolate_matrices(rest_a, rest_b, t):
+                for part in mixed:
+                    out.push(part)
+                return Some(out)
+            return None
+        if a.name == "matrix":
+            if val Some(mixed) = _interpolate_matrices([a], [b], t):
+                for part in mixed:
+                    out.push(part)
+            else:
+                return None
+        elif val Some(part) = _interpolate_pair(a, b, t):
+            out.push(part)
+        else:
+            return None
+        i = i + 1
+    Some(out)
+
+fn _interpolate_pair(a: TransformPart, b: TransformPart, t: f64) -> TransformPart?:
+    var nums: [f64] = []
+    var units: [text] = []
+    var i = 0
+    while i < a.nums.len():
+        # A zero length takes the unit of the other side.
+        if a.units[i] != b.units[i] and a.nums[i] != 0.0 and b.nums[i] != 0.0:
+            return None
+        nums.push(a.nums[i] + (b.nums[i] - a.nums[i]) * t)
+        units.push(if a.nums[i] == 0.0: b.units[i] else: a.units[i])
+        i = i + 1
+    Some(_part(a.name, nums, units))
+
+# `%` of a translation is of the element's own border box, `w` by `h` px.
+# reason: box sizes are plain px numbers in both layout paths that call this.
+# @allow(primitive_api)
+pub fn resolve_transform_percent(parts: [TransformPart], w: f64, h: f64) -> [TransformPart]:
+    var out: [TransformPart] = []
+    for part in parts:
+        if part.name == "translate" and (part.units[0] == "%" or part.units[1] == "%"):
+            val x = if part.units[0] == "%": part.nums[0] * w / 100.0 else: part.nums[0]
+            val y = if part.units[1] == "%": part.nums[1] * h / 100.0 else: part.nums[1]
+            val x_unit = if part.units[0] == "%": "px" else: part.units[0]
+            val y_unit = if part.units[1] == "%": "px" else: part.units[1]
+            out.push(_part("translate", [x, y], [x_unit, y_unit]))
+        else:
+            out.push(part)
+    out
+
+# How far a list of several functions moves the box, [x, y] in milli-px: a
+# rotation or scale before a translation turns or scales it. [] when `raw` is
+# not such a list or uses units other than px and %.
+# reason: milli-px offsets are plain i64 in the layout's inset folding.
+# @allow(primitive_api)
+pub fn transform_list_offset_milli(raw: text, w: i32, h: i32) -> [i64]:
+    if raw.split("(").len() < 3:
+        return []
+    if val Some(parts) = parse_transform_parts(raw):
+        if val Some(m) = _matrix_of(resolve_transform_percent(parts, w.to_f64(), h.to_f64())):
+            return [(m[4] * 1000.0).round().to_i64(), (m[5] * 1000.0).round().to_i64()]
+    []
+
+# [a, b, c, d, e, f] of the list; None when a length is not in px.
+fn _matrix_of(parts: [TransformPart]) -> [f64]?:
+    var m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    for part in parts:
+        val v = part.nums
+        var f = v
+        if part.name == "translate":
+            if part.units[0] != "px" and v[0] != 0.0 or part.units[1] != "px" and v[1] != 0.0:
+                return None
+            f = [1.0, 0.0, 0.0, 1.0, v[0], v[1]]
+        elif part.name == "scale":
+            f = [v[0], 0.0, 0.0, v[1], 0.0, 0.0]
+        elif part.name == "rotate":
+            f = [cos_deg(v[0]), sin_deg(v[0]), 0.0 - sin_deg(v[0]), cos_deg(v[0]), 0.0, 0.0]
+        elif part.name == "skew":
+            f = [1.0, tan_deg(v[1]), tan_deg(v[0]), 1.0, 0.0, 0.0]
+        elif part.name == "skewx":
+            f = [1.0, 0.0, tan_deg(v[0]), 1.0, 0.0, 0.0]
+        elif part.name == "skewy":
+            f = [1.0, tan_deg(v[0]), 0.0, 1.0, 0.0, 0.0]
+        m = [
+            m[0] * f[0] + m[2] * f[1], m[1] * f[0] + m[3] * f[1],
+            m[0] * f[2] + m[2] * f[3], m[1] * f[2] + m[3] * f[3],
+            m[0] * f[4] + m[2] * f[5] + m[4], m[1] * f[4] + m[3] * f[5] + m[5]
+        ]
+    Some(m)
+
+# [translate x, y, scale x, y, angle in degrees, m21, m22]. The residual
+# matrix's first row is always (1, 0) here. None for a singular matrix.
+fn _decompose(m: [f64]) -> [f64]?:
+    val det = m[0] * m[3] - m[1] * m[2]
+    if det > -0.000000000001 and det < 0.000000000001:
+        return None
+    var sx = (m[0] * m[0] + m[1] * m[1]).sqrt()
+    var sy = (m[2] * m[2] + m[3] * m[3]).sqrt()
+    if det < 0.0:
+        if m[0] < m[3]: sx = 0.0 - sx else: sy = 0.0 - sy
+    val cs = m[0] / sx
+    val sn = m[1] / sx
+    val r1x = m[2] / sy
+    val r1y = m[3] / sy
+    Some([
+        m[4], m[5], sx, sy, atan2_f64(sn, cs) * _DEG_PER_RAD,
+        cs * r1x + sn * r1y, cs * r1y - sn * r1x
+    ])
+
+# The recomposed matrix as translate rotate skewX scale, which the layout reads.
+# The translation is kept as is: the specification's pseudo-code multiplies it
+# by the residual matrix, which would move a skewed matrix at its own endpoints.
+fn _interpolate_matrices(from: [TransformPart], to: [TransformPart], t: f64) -> [TransformPart]?:
+    if val Some(ma) = _matrix_of(from):
+        if val Some(mb) = _matrix_of(to):
+            if val Some(da) = _decompose(ma):
+                if val Some(db) = _decompose(mb):
+                    return Some(_recompose(da, db, t))
+    None
+
+fn _recompose(da: [f64], db: [f64], t: f64) -> [TransformPart]:
+    var asx = da[2]
+    var asy = da[3]
+    var aa = da[4]
+    var ba = db[4]
+    # x flipped on one side and y on the other: use an unflipped rotation.
+    if asx < 0.0 and db[3] < 0.0 or asy < 0.0 and db[2] < 0.0:
+        asx = 0.0 - asx
+        asy = 0.0 - asy
+        aa = if aa < 0.0: aa + 180.0 else: aa - 180.0
+    # Take the short way round.
+    if aa - ba > 180.0: aa = aa - 360.0
+    elif ba - aa > 180.0: ba = ba - 360.0
+    val m21 = da[5] + (db[5] - da[5]) * t
+    val m22 = da[6] + (db[6] - da[6]) * t
+    val px = ["px", "px"]
+    var out = [_part("translate", [da[0] + (db[0] - da[0]) * t, da[1] + (db[1] - da[1]) * t], px)]
+    val angle = aa + (ba - aa) * t
+    if angle != 0.0:
+        out.push(_part("rotate", [angle], ["deg"]))
+    if m21 != 0.0:
+        out.push(_part("skewx", [atan2_f64(m21, m22) * _DEG_PER_RAD], ["deg"]))
+    out.push(_part("scale", [asx + (db[2] - asx) * t, (asy + (db[3] - asy) * t) * m22], ["", ""]))
+    out

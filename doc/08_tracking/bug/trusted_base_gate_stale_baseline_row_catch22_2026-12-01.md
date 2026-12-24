@@ -94,3 +94,19 @@ nil-option gate deltas against the merge-base). That is a separate trust questio
 Baselines outside the list, such as floors, perf or pixel thresholds, counts and
 required lists, keep the old behaviour: BASE's copy is used, and deleting a row from
 those could loosen a check.
+
+## Same fault in the moved-base revalidation (2026-12-25)
+
+`release-base-revalidate.shs` (since a06411757fc, #20406) re-runs rows on the
+merge with a moved release tip. It put the live tip's `scripts/check` in place
+without the overlay above, so a PR that removed fixed rows failed as STALE each
+time release moved: #20522, run `51611485497`, `push-private-import-baseline`,
+`9343 checked, 4 stale`. Its header listed this as a known limit; neither the
+commit nor the PR gives a reason for it.
+
+It now calls the live tip's launcher (`run-trusted-base-gate.shs
+--overlay-baselines <tree> --base <live tip>`), so both passes use one function
+and one list. The merge tree's index holds the three-way merged baseline, so
+rows that release gained meanwhile are kept. A row the PR adds still excuses
+nothing. The step runs the event base's copy: the fix works for PRs whose
+event base contains it.
