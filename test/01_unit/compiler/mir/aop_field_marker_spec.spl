@@ -40,7 +40,8 @@ fn woven(body: text, rules: [WeavingRule]) -> (MirModule, [text]):
     for name in ["lib.vault", "app.user"]:
         var lowering = hirlowering_for_module(name.replace(".", "/") + ".spl", surfaces)
         hirs[name] = lowering.lower_module(modules[name])
-        for e in lowering.errors: errors.push("hir: " + e.message)
+        for e in lowering.errors:
+            if not e.message.starts_with("[W-"): errors.push("hir: " + e.message)
     var lowering = MirLowering.new_for_target(hirs["app.user"].symbols, driver_mir_target_context(driver_core_compile_options_default()))
     lowering.mark_field_access = true
     for name in ["lib.vault", "app.user"]: lowering.prescan_module_struct_names(hirs, name)
@@ -124,6 +125,12 @@ describe "field advice":
             expect(shape.0 + ": {guards(built.0, \"deny\")}").to_equal(shape.0 + ": {shape.2}")
         val nested = USE + "struct In:\n    key: i64\n\nstruct Out:\n    inner: In\n\nfn f(a: Out, b: Out) -> bool:\n    a == b\n"
         expect(guards(woven(nested, on_get("In.key")).0, "deny")).to_equal(2)
+
+    it "guards the copy of a generic function that compares a struct by value":
+        # A class is compared by address in generic code, which reads no field.
+        val generic = "fn same<T>(a: T, b: T) -> bool:\n    a == b\n\n"
+        expect(guards(woven(USE + generic + "struct Rec:\n    key: i64\n\nfn f(a: Rec, b: Rec) -> bool:\n    same(a, b)\n", on_get("Rec.key")).0, "deny")).to_equal(2)
+        expect(guards(woven(USE + generic + "fn f(a: Safe, b: Safe) -> bool:\n    same(a, b)\n", on_get("Safe.key")).0, "deny")).to_equal(0)
 
     it "leaves out the advice itself, and no other function of that name":
         val rules = [WeavingRule(predicate_text: "get(Safe.key)", advice_function: "app.user.deny", form: AdviceForm.Before, priority: 50)]

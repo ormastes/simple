@@ -14,18 +14,19 @@ for tool in ftp busybox nc ss cksum perl python3; do
     command -v "$tool" >/dev/null || { echo "ERROR — nothing was checked (no $tool)"; exit 2; }
 done
 bin=$1; work=$(mktemp -d /tmp/ftpd-exit-XXXXXX) || exit 2
-home="$work/home"; server=""; port=0; checked=0; failed=0; held=""
+home="$work/home"; server=""; port=0; checked=0; failed=0; unclear=0; held=""
 cleanup() { [ -n "$server" ] && kill -9 "$server" 2>/dev/null; [ -n "$held" ] && kill $held 2>/dev/null; rm -rf "$work"; }
 trap cleanup EXIT
 . "$(dirname "$0")/processor_wait.shs"
-# A control connection that is gone would otherwise end this script silently.
-trap 'echo "FAIL — a control connection broke after $checked item(s)"; exit 1' PIPE
+# A control connection that is gone would otherwise end this script silently. It
+# fails the item it belongs to; the items after it still run.
+broke=0; trap 'broke=1; echo "     the control connection broke:"; tail -n 3 "$work/ctl" "$work/audit.log" "$work/log"' PIPE
 umask 077
 mkdir -p "$home/sub" "$work/outside" "$work/out"; echo secret >"$work/outside/secret.txt"
 ln -s "$work/outside" "$home/away"; echo hello >"$home/a.txt"
 pass=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); echo "$pass" >"$work/pw"
 
-item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ] && [ $broke -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; broke=0; }
 now_ms() { date +%s%3N; }
 rss() { awk '/VmRSS/{print $2}' "/proc/$server/status"; }
 same() { [ -f "$2" ] && [ "$(cksum <"$1")" = "$(cksum <"$2")" ]; }
@@ -71,17 +72,32 @@ echo "x${pass}Bob" >"$work/bad"; "$bin" account --name bob --home "$home" --pass
 [ $rc -eq 1 ] && grep -q 'not contain the account name' "$work/log"; item $? "a password with the account name is refused" "$(head -1 "$work/log")"
 config; bad=0; for args in "check --confg $work/ftpd.sdn" "check --config" "check $work/ftpd.sdn" "serve --config $work/ftpd.sdn --stop" "account --nam bob"; do
     # shellcheck disable=SC2086
-    timeout 10 "$bin" $args >"$work/log" 2>&1; [ $? -eq 2 ] && grep -qE 'unknown option|needs a value' "$work/log" || bad=$((bad + 1))
+    timeout 10 "$bin" $args >"$work/log" 2>&1; [ $? -eq 2 ] && grep -qE 'unknown (option|argument)|requires a value' "$work/log" || bad=$((bad + 1))
 done; item $bad "unknown and incomplete options are errors" "$bad of 5 let through"
+bad=0; for args in "--help" "serve --help" "serve -h --config $work/ftpd.sdn"; do
+    # shellcheck disable=SC2086
+    timeout 10 "$bin" $args >"$work/log" 2>"$work/err" && grep -q '^usage: ftpd' "$work/log" && [ ! -s "$work/err" ] || bad=$((bad + 1))
+done; item $bad "help that is asked for goes to stdout with 0" "$bad of 3 not"
+timeout 10 "$bin" >"$work/log" 2>"$work/err"; rc=$?
+[ $rc -eq 2 ] && [ ! -s "$work/log" ] && grep -q '^usage: ftpd' "$work/err"; item $? "a missing command explains itself on stderr" "rc=$rc"
 if unshare -r true 2>/dev/null; then
-    config; timeout 10 unshare -r "$bin" serve --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?
-    [ $rc -eq 1 ] && grep -q 'refused to run as root' "$work/log"; item $? "serve refuses to run as root" "$(head -1 "$work/log")"
+    # Asked first: this configuration does not exist.
+    timeout 10 unshare -r "$bin" serve --config "$work/none.sdn" >"$work/log" 2>&1; rc=$?
+    [ $rc -eq 3 ] && grep -q 'refused to run as root' "$work/log"; item $? "serve refuses to run as root" "$(head -1 "$work/log")"
 else echo "info not checked: serve as root (this host allows no user namespace)"; fi
 config; sed -i 's/127.0.0.1:0/0.0.0.0:0/' "$work/ftpd.sdn"
 "$bin" serve --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?
 [ $rc -eq 3 ] && grep -q allow_cleartext "$work/log"; item $? "cleartext on a non-loopback address refused" "rc=$rc"
 config; sed -i 's/127.0.0.1:0/[::1]:0/' "$work/ftpd.sdn"; "$bin" serve --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?
 [ $rc -eq 3 ] && grep -q 'no IPv6 yet' "$work/log"; item $? "IPv6 address refused with a reason" "$(head -1 "$work/log")"
+config; touch "$work/stop"; timeout 10 "$bin" serve --config "$work/ftpd.sdn" --stop-file "$work/stop" >"$work/log" 2>&1; rc=$?; rm -f "$work/stop"
+[ $rc -eq 3 ] && grep -q 'already there' "$work/log" && ! grep -q listening "$work/log"; item $? "a stop file that is already there refuses the start" "$(head -1 "$work/log")"
+# Twice: the first start must not leave a file that lets the second one pass.
+ln -s "$work" "$work/link"; rm -f "$work/ftpd-throttle.key"; config; bad=0
+for turn in 1 2; do
+    sed -i "s|^state_dir:.*|state_dir: \"$work/link\"|" "$work/ftpd.sdn"
+    timeout 10 "$bin" serve --config "$work/ftpd.sdn" >"$work/log" 2>&1; [ $? -eq 3 ] && grep -q "$work/link is a link" "$work/log" && [ ! -e "$work/ftpd-throttle.key" ] || bad=$((bad + 1))
+done; rm "$work/link"; item $bad "a link as state_dir is refused at every start" "$(head -1 "$work/log")"
 config; chmod 644 "$work/accounts.sdn"; "$bin" check --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?; chmod 600 "$work/accounts.sdn"
 [ $rc -eq 3 ] && grep -q 0600 "$work/log"; item $? "readable accounts file refused" "rc=$rc"
 config "tls:" "  allow_cleartext: true"; sed -i 's/127.0.0.1:0/0.0.0.0:0/' "$work/ftpd.sdn"; "$bin" check --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?
@@ -204,22 +220,31 @@ item $? "a client killed during STOR leaves the old file" "$lost of $seen replac
 
 # ---- the same while the server is too busy to read the end of the control
 # connection before the publish timer (PUBLISH_WAIT_MS, 100 ms) is due: stopped
-# for longer than that. When this script is slower than the timer, the server has
-# published before it stands still, for a client that was still there: that is
-# right, and the turn proves nothing. It is counted as early and repeated.
+# for longer than that, and it goes on only when the kernel has the end of that
+# connection (a killed client may live on for a second on a busy host). Right
+# after its last look the server stamps the entry, then syncs and renames. A
+# stamp from before the client's end is right, wherever the stop came: the turn
+# proves nothing and is repeated. A stamp from after it is a loss.
+left() { ss -Htn state close-wait "sport = :$port" | wc -l; }
 config; start; lost=0; seen=0; early=0; missed=0; turns=0
 while [ $seen -lt 5 ] && [ $turns -lt 25 ]; do
-    turns=$((turns + 1)); echo "good old content" >"$home/keep"; hold; passive; printf 'STOR keep\r\n' >&3; await '^150'
+    turns=$((turns + 1)); echo "good old content" >"$home/keep"; t0=$(now_ms); hold; passive; printf 'STOR keep\r\n' >&3; await '^150'
     { head -c 100000 "$work/f64"; sleep 6; } | nc 127.0.0.1 "$dport" >/dev/null & put=$!
     n=0; until [ "$(cat "$home"/.ftpd-*.part 2>/dev/null | wc -c)" -eq 100000 ] || [ $n -gt 60 ]; do n=$((n + 1)); sleep 0.1; done
     kill -9 $put; sleep 0.03; kill -STOP "$server"
     s=0; until sed 's/.*) //' "/proc/$server/stat" | grep -q '^T' || [ $s -gt 200 ]; do s=$((s + 1)); sleep 0.05; done
-    before=$(cat "$home/keep"); kill -9 $held; sleep 0.3; kill -CONT "$server"; sleep 0.4; release
-    if [ $n -gt 60 ] || [ $s -gt 200 ]; then missed=$((missed + 1)); continue; fi
-    if [ "$before" != "good old content" ]; then early=$((early + 1)); continue; fi
-    seen=$((seen + 1)); [ "$(cat "$home/keep")" = "good old content" ] || lost=$((lost + 1))
+    gone=$(left); kill -9 $held; wait $held 2>/dev/null; held=""
+    g=0; until [ "$(left)" -gt "$gone" ] || [ $g -gt 200 ]; do g=$((g + 1)); sleep 0.05; done; t1=$(now_ms); sleep 0.2; kill -CONT "$server"
+    w=0; until ! ls -A "$home" | grep -q '^\.ftpd-.*part$' || [ $w -gt 200 ]; do w=$((w + 1)); sleep 0.05; done; exec 3>&-
+    if [ $n -gt 60 ] || [ $s -gt 200 ] || [ $g -gt 200 ] || [ $w -gt 200 ]; then missed=$((missed + 1)); continue; fi
+    if [ "$(cat "$home/keep")" != "good old content" ]; then
+        decided=$(sed -n 's/.*"timestamp_ms":\([0-9]*\).*action=write target=\/keep outcome=ok.*/\1/p' "$work/audit.log" | tail -n 1)
+        if [ "${decided:-0}" -ge $t0 ] && [ "$decided" -lt $t1 ]; then early=$((early + 1)); continue; fi
+        lost=$((lost + 1))
+    fi
+    seen=$((seen + 1))
 done
-[ $lost -eq 0 ] && [ $seen -eq 5 ]; item $? "also when the server is busy at that moment" "$lost of $seen replaced; no result: $early published before the stop, $missed not under way or not stopped"; stop
+[ $lost -eq 0 ] && [ $seen -eq 5 ]; item $? "also when the server is busy at that moment" "$lost of $seen replaced; no result: $early decided before the client's end, $missed not under way, not stopped or not killed"; stop
 
 # ---- a careful client: upload under another name, then rename over the file
 config; start; hold; echo "version 0" >"$home/real"; bad=0; rm -f "$work/done" "$work/torn"
@@ -252,10 +277,31 @@ done
 [ $lost -eq 0 ] && [ $bad -eq 0 ] && ! ls -A "$home" | grep -q '^\.ftpd-.*part$'; item $? "a reset data connection publishes nothing" "$lost of 4 published, $bad without 426"
 release; stop
 
+# ---- what the server creates is private, whatever it may create otherwise
+rm -f "$work/audit.log" "$work/ftpd-throttle" "$work/ftpd-throttle.key"; config; umask 000; start; umask 077; stop
+modes=$(stat -c %a "$work/audit.log" "$work/ftpd-throttle.key" "$work/ftpd-throttle" 2>&1 | tr '\n' ' ')
+[ "$modes" = "600 600 600 " ] && [ $server_rc -eq 0 ]; item $? "audit log, throttle and its key are private under umask 000" "$modes"
+
+# ---- SIGTERM during an upload: it is finished first. A second signal changes nothing.
+# The replies are read off the wire: 226 and 421 arrive together, and busybox
+# loses the second one when it goes on to QUIT.
+config; start; rm -f "$home/last" "$home"/.ftpd-*.part; hold
+passive; printf 'STOR last\r\n' >&3; await '^150'
+{ head -c 100000 "$work/f64"; sleep 4; head -c 100000 "$work/f64"; } | nc -N 127.0.0.1 "$dport" >/dev/null & put=$!
+n=0; until [ "$(cat "$home"/.ftpd-*.part 2>/dev/null | wc -c)" -eq 100000 ] || [ $n -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+kill -TERM "$server"; sleep 0.5; kill -TERM "$server"; kill -0 "$server" 2>/dev/null; still=$?; early=$(grep -c '^[24]2' "$work/ctl")
+wait "$server"; rc=$?; server=""; wait $put; await '^421'; replies=$(tr -d '\r' <"$work/ctl" | cut -c1-3 | tr '\n' ' '); release
+[ $n -le 100 ] && [ $still -eq 0 ] && [ $early -eq 0 ] && [ $rc -eq 0 ] && [ "$replies" = "150 226 421 " ] && [ "$(wc -c <"$home/last")" -eq 200000 ] && grep -q '^ftpd stopped$' "$work/log"
+item $? "SIGTERM lets a running upload finish, then the server ends with 0" "server $rc, replies $replies, $(wc -c <"$home/last" 2>/dev/null) of 200000 bytes"
+
 # ---- the cost of a command does not depend on who else is connected
 # CPU time of the server per NOOP. One value moves by a factor of two on a busy
 # host, so: 20000 commands a value, without and with a crowd in turn, medians.
+# With fast and slow cores a change of core looks like a dearer command: the
+# server stays on one, the last of those that it may use.
 config "limits:" "  max_connections: 300" "  max_connections_per_peer: 300" "  preauth_deadline_ms: 300000"; start
+core=$(taskset -cp "$server" 2>/dev/null | sed -n 's/.*[^0-9]\([0-9][0-9]*\)$/\1/p')
+taskset -acp "${core:-none}" "$server" >/dev/null 2>&1 || core="any, not tied"
 cpu_ns() { cut -d' ' -f1 "/proc/$server/schedstat"; }
 cost() { # nanoseconds of server CPU per NOOP, one command at a time
     before=$(cpu_ns)
@@ -275,7 +321,7 @@ done
 # shellcheck disable=SC2086
 { m_alone=$(median $alone); m_beside=$(median $beside); }
 [ $opened -eq 5 ] && ! echo " $alone $beside " | grep -q ' 0 ' && [ $((m_beside * 2)) -le $((m_alone * 3)) ]
-item $? "a command costs the same beside 250 idle connections" "median $m_alone ns alone, $m_beside beside; alone $alone, beside$beside"; stop
+item $? "a command costs the same beside 250 idle connections" "core $core, median $m_alone ns alone, $m_beside beside; alone $alone, beside$beside"; stop
 
 # ---- limits of a transfer
 config "stall_timeout_ms: 2000" "max_upload_bytes: 1000000"; start; hold
@@ -319,9 +365,38 @@ modes=$(stat -c %a "$work/ftpd-throttle" "$work/audit.log" | tr '\n' ' '); [ "$m
 stop; cp "$work/both.sdn" "$work/accounts.sdn"
 
 # ---- transfers longer than the idle timeout, at a low rate
-config "stall_timeout_ms: 2500" "limits:" "  idle_timeout_ms: 3000"; start; hold; passive; printf 'STOR trickle\r\n' >&3; await '^150'; t0=$(now_ms)
-for i in 1 2 3 4 5 6 7 8; do printf x; sleep 1; done | nc -N 127.0.0.1 "$dport" >/dev/null; await '^226'; rc=$?
-[ $rc -eq 0 ] && [ "$(cat "$home/trickle")" = xxxxxxxx ]; item $? "8 s upload with a 3 s idle timeout" "$(( $(now_ms) - t0 )) ms"
+# The upload may break only when the client itself paused for the stall time: on
+# a loaded host it can. It takes the time of its own sends, and a turn it broke
+# is named and repeated. Only its last three pauses count, it sees the end one or
+# two sends late. A turn that broke without such a pause fails, and so does one
+# that got anything but 426, above all a 226 for a file that is not whole.
+cat >"$work/trickle.py" <<'PY'
+import socket, sys, time
+c = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 30)
+last, pauses = time.monotonic(), []
+def pause():
+    global last
+    now = time.monotonic(); pauses.append(now - last); last = now
+try:
+    for _ in range(8):
+        c.sendall(b'x'); pause(); time.sleep(1)
+    c.shutdown(socket.SHUT_WR); pause()
+except OSError:
+    pause()
+print(round(max(pauses[-3:]) * 1000), flush=True)
+try: c.recv(1)
+except TimeoutError: sys.exit(1)      # never closed by the server
+except OSError: pass
+PY
+config "stall_timeout_ms: 2500" "limits:" "  idle_timeout_ms: 3000"; start; hold; paused=""; turns=0; excused=0; whole=1
+while [ $whole -ne 0 ] && [ $excused -le 3 ]; do
+    turns=$((turns + 1)); passive; printf 'STOR trickle\r\n' >&3; await '^150'; t0=$(now_ms); longest=$(python3 -I "$work/trickle.py" "$dport" 2>/dev/null) || break
+    await '^[24]26'; grep -q '^226' "$work/ctl" && [ "$(cat "$home/trickle")" = xxxxxxxx ] && { whole=0; break; }
+    grep -q '^426' "$work/ctl" && [ "${longest:-0}" -ge 2400 ] || break
+    excused=$((excused + 1)); paused="$paused, turn $turns broke: the client paused for $longest ms"
+done
+if [ $excused -gt 3 ] && [ $broke -eq 0 ]; then unclear=$((unclear + 1)); echo "NO VERDICT 8 s upload with a 3 s idle timeout ($excused turns excused$paused)"
+else item $whole "8 s upload with a 3 s idle timeout" "$(( $(now_ms) - t0 )) ms in turn $turns, $excused excused, longest of its last pauses ${longest:-unknown} ms$paused"; fi
 passive; printf 'RETR f64\r\n' >&3; t0=$(now_ms)
 nc 127.0.0.1 "$dport" | { i=0; while [ $i -lt 16 ]; do dd bs=1048576 count=1 iflag=fullblock 2>/dev/null; sleep 0.5; i=$((i + 1)); done; cat; } | cksum >"$work/out/slow"
 await '^226' && [ "$(cat "$work/out/slow")" = "$(cksum <"$work/f64")" ]; item $? "8 s download with a 3 s idle timeout" "$(( $(now_ms) - t0 )) ms"
@@ -370,5 +445,6 @@ nc -l 127.0.0.1 51210 >"$work/out/act" & lst=$!; sleep 0.3; : >"$work/ctl"; prin
 [ "$(cat "$work/out/act")" = x ]; item $? "PORT to the client itself works when enabled" "$(wc -c <"$work/out/act") byte"
 release; t0=$(now_ms); stop; [ $server_rc -eq 0 ]; item $? "stops in order" "rc=$server_rc, $(( $(now_ms) - t0 )) ms"
 
+if [ "$failed" -eq 0 ] && [ $unclear -gt 0 ]; then echo "ERROR — $checked item(s) checked, $unclear without a verdict"; exit 2; fi
 if [ "$failed" -eq 0 ]; then echo "PASS — $checked item(s) checked"; exit 0; fi
 echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

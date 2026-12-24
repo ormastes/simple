@@ -516,6 +516,32 @@ impl HirLowering:
                 self.nested_fn_param_names[symbol.id] = names
             case _: ()
 
+    me warn_named_arg_function_value_v1(callee: HirExpr, args: [HirCallArg], span: Span):
+        """Decision 35: a lambda, or a local or parameter that holds a
+        function, has no parameter names, so a named argument is bound by
+        position there. Counted warning first (one line per site with this
+        code), then the error. A nested `fn` is bound by name above."""
+        var named = ""
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "" and named == "":
+                named = arg.name
+        if named == "":
+            return
+        var what = ""
+        match callee.kind:
+            case HirExprKind.Lambda(_, _, _): what = "a lambda"
+            case HirExprKind.Var(callee_symbol) | HirExprKind.NamedVar(callee_symbol, _):
+                if self.nested_fn_param_names.has(callee_symbol.id):
+                    return
+                if val info = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter:
+                        what = "`{info.name}`"
+            case _: ()
+        if what == "":
+            return
+        self.warning("[W-NAMED-ARG-FUNCTION-VALUE] argument names need a declared function; {what} is a function value, so `{named}:` is ignored and the arguments are bound by position (line {span.line}); this becomes an error", span)
+
     me nested_fn_named_call_v1(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> HirExpr?:
         """`inner(b: 1, a: 2)` for a nested `fn inner(a, b)`: the call in
         parameter order, without names. The interpreter and native code both
@@ -577,12 +603,27 @@ impl HirLowering:
             return None
         var stmts: [HirStmt] = []
         var by_slot: [HirCallArg] = args
+        # 0 literal, 1 plain local, 2 anything else. A plain local is passed
+        # itself (the callee's push is then seen as with a positional call)
+        # unless an argument written after it could change it.
+        var classes: [i64] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            classes.push(match arg.value.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_): 0
+                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): 1
+                case _: 2)
         index = 0
         while index < args.len():
             val arg: HirCallArg = args[index]
-            val literal = match arg.value.kind:
-                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_): true
-                case _: false
+            var literal = classes[index] == 0
+            if classes[index] == 1:
+                literal = true
+                var later = index + 1
+                while later < args.len():
+                    if classes[later] == 2:
+                        literal = false
+                    later = later + 1
             var entered = arg.value
             if not literal:
                 val held = self.symbols.define("__named_arg_{span.line}_{span.col}_{index}", SymbolKind.Variable, None, arg.span, Visibility.Private, false, None)
@@ -614,4 +655,5 @@ impl HirLowering:
                 if not arg.has_name and not hir_arg_is_spread_expr(arg.value):
                     positional = positional + 1
             if positional > field_order.len():
+                val record_name = self.symbols.symbol_name_scalar_raw(symbol_id)
                 self.error("constructor '{record_name}' accepts at most {field_order.len()} positional argument(s), but {positional} were provided", span)

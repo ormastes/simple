@@ -31,6 +31,10 @@ extern fn rt_privspawn_env_v1(spawn: i64, entry: text) -> i64
 extern fn rt_privspawn_cred_v1(spawn: i64, cred: i64) -> i64
 extern fn rt_privspawn_join_procs_v1(spawn: i64, dir_fd: i64, name: text) -> i64
 extern fn rt_privspawn_new_session_v1(spawn: i64) -> i64
+extern fn rt_privspawn_worker_v1(memory_bytes: i64) -> i64
+extern fn rt_privspawn_socket_v1(spawn: i64) -> i64
+extern fn rt_privspawn_stop_v1(pid: i64) -> i64
+extern fn rt_privdrop_jail_v1() -> i64
 extern fn rt_privspawn_run_v1(spawn: i64) -> i64
 extern fn rt_privspawn_free_v1(spawn: i64) -> i64
 extern fn rt_privspawn_wait_v1(pid: i64) -> i64
@@ -39,6 +43,10 @@ extern fn rt_privspawn_wait_v1(pid: i64) -> i64
 @when(os="windows"):
 fn privdrop_observe_v1() -> PrivDropObservedV1:
     PrivDropObservedV1(real_uid: 0, effective_uid: 0, real_gid: 0, effective_gid: 0, root_refused: false)
+# A yes/no question to the OS.
+@allow(primitive_api)
+pub fn privdrop_is_root_v1() -> bool:
+    false
 @else:
 @unsafe(reason: "real user id of this process; contract: never fails", capabilities: [ffi])
 extern fn getuid() -> u32
@@ -52,6 +60,12 @@ extern fn getegid() -> u32
 extern fn setuid(uid: u32) -> i32
 @unsafe(reason: "tries to join the root group again; contract: 0 means it worked, which is the failure here", capabilities: [ffi])
 extern fn setgid(gid: u32) -> i32
+
+# A yes/no question to the OS.
+@allow(primitive_api)
+pub fn privdrop_is_root_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        getuid() as i64 == 0 or geteuid() as i64 == 0
 
 fn privdrop_observe_v1() -> PrivDropObservedV1:
     unsafe(capabilities: [ffi]):
@@ -86,6 +100,7 @@ pub enum PrivDropStepV1:
     Unsupported
     Descriptors
     Wait
+    Jail
     Unknown
 
 # Distinct id types so a uid can never be passed where a gid is expected.
@@ -154,6 +169,7 @@ fn privdrop_step_v1(code: i64) -> PrivDropStepV1:
         case 14: PrivDropStepV1.Unsupported
         case 15: PrivDropStepV1.Descriptors
         case 16: PrivDropStepV1.Wait
+        case 17: PrivDropStepV1.Jail
         case _: PrivDropStepV1.Unknown
 
 # Decode a negative runtime status -(step * 65536 + errno).
@@ -294,3 +310,75 @@ pub fn privdrop_wait_v1(pid: PosixPidV1) -> Result<i64, PrivDropErrorV1>:
     if status < 0:
         return Err(privdrop_error_v1(status))
     Ok(status)
+
+# A second process of this program that only computes. It gets the one argument
+# --simple-worker, an empty environment and PRIVDROP_WORKER_FD_V1, one end of a
+# socket pair; nothing else is open. `socket_fd` is the other end, non-blocking,
+# and the caller's to close.
+@allow(primitive_api)
+pub struct PrivWorkerV1:
+    pid: PosixPidV1
+    socket_fd: i64
+
+pub val PRIVDROP_WORKER_ARG_V1: text = "--simple-worker"
+@allow(primitive_api)
+pub val PRIVDROP_WORKER_FD_V1: i64 = 3
+
+# `run_as` is needed, and possible, only for a caller with root rights.
+# The worker gets at most `memory_bytes` of address space and ends with the
+# thread that calls this. This process gives no core dump from here on and lets
+# no debugger of its own user in.
+@allow(primitive_api)
+pub fn privdrop_spawn_worker_v1(run_as: Option<PrivCredentialV1>, memory_bytes: i64) -> Result<PrivWorkerV1, PrivDropErrorV1>:
+    val spawn = privdrop_positive_v1(rt_privspawn_worker_v1(memory_bytes))?
+    val result = privdrop_run_worker_v1(spawn, run_as)
+    rt_privspawn_free_v1(spawn)
+    result
+
+fn privdrop_run_worker_v1(spawn: i64, run_as: Option<PrivCredentialV1>) -> Result<PrivWorkerV1, PrivDropErrorV1>:
+    match run_as:
+        case Some(credential):
+            val cred = privcred_handle_v1(credential)?
+            val rc = rt_privspawn_cred_v1(spawn, cred)
+            rt_privcred_free_v1(cred)
+            privdrop_done_v1(rc)?
+        case None: ()
+    val pid = PosixPidV1(value: privdrop_positive_v1(rt_privspawn_run_v1(spawn))?)
+    match privdrop_positive_v1(rt_privspawn_socket_v1(spawn)):
+        case Ok(socket_fd): Ok(PrivWorkerV1(pid: pid, socket_fd: socket_fd))
+        case Err(error):
+            rt_privspawn_stop_v1(pid.value)
+            Err(error)
+
+# First step of a worker. From here on it can read and write what is open, use
+# memory and the clock, and end. Err: it must end at once.
+pub fn privdrop_jail_self_v1() -> Result<(), PrivDropErrorV1>:
+    privdrop_done_v1(rt_privdrop_jail_v1())
+
+pub enum PrivWorkerEndV1:
+    # `how`: for a log.
+    Ended(how: text)
+    # Told to end; ask again later.
+    StillEnding
+    # It has another user and this process no root rights.
+    NoRight
+
+val _STILL_ENDING: i64 = 4294967296
+val _EPERM: i64 = 1
+
+# Tells a worker to end, if it still runs, and reaps it when it is gone. Never
+# waits.
+pub fn privdrop_stop_worker_v1(pid: PosixPidV1) -> PrivWorkerEndV1:
+    val status = rt_privspawn_stop_v1(pid.value)
+    if status == _STILL_ENDING:
+        return PrivWorkerEndV1.StillEnding
+    if status < 0:
+        if privdrop_error_v1(status).errno == _EPERM:
+            return PrivWorkerEndV1.NoRight
+        return PrivWorkerEndV1.Ended("ended, but its status is not known")
+    val signal = status % 128
+    if signal == 31:
+        return PrivWorkerEndV1.Ended("ended by the jail: it made a system call that is not allowed (SIGSYS)")
+    if signal != 0:
+        return PrivWorkerEndV1.Ended("ended by signal {signal}")
+    PrivWorkerEndV1.Ended("ended with exit code {status / 256 % 256}")

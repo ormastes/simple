@@ -1,0 +1,101 @@
+# Source -> HIR -> MIR: the float bit-cast externs carry a fixed signature, so
+# the LLVM backend emits its inline body instead of an undefined reference.
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.exact_extern_provenance.*
+use compiler.mir.mir.*
+use compiler.backend.{MirToLlvm}
+
+fn called_signature(hir: HirModule, providers: [HirModule], extern_name: text) -> MirSignature:
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir, providers)
+    expect(lowering.errors.len()).to_equal(0)
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), type_):
+                                if name == extern_name:
+                                    match type_.kind:
+                                        case MirTypeKind.FuncPtr(signature): return signature
+                                        case _: ()
+                            case _: ()
+                    case _: ()
+    panic("no direct call to {extern_name}")
+
+fn local_signature(source: text, extern_name: text) -> MirSignature:
+    val ast = parse_full_frontend(source, "bits.spl", "bits", Logger(level: 0))
+    var frontend = HirLowering.with_filename("bits.spl")
+    val hir = frontend.lower_module(ast)
+    expect(frontend.errors.len()).to_equal(0)
+    called_signature(hir, [], extern_name)
+
+fn imported_signature(provider_source: text, consumer_source: text, extern_name: text) -> MirSignature:
+    val logger = Logger(level: 0)
+    val path = "src/lib/provider.spl"
+    val provider_ast = parse_full_frontend(provider_source, path, "lib.provider", logger)
+    val consumer_ast = parse_full_frontend(consumer_source, "app/consumer.spl", "app.consumer", logger)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.provider"] = provider_ast
+    val surfaces = module_surfaces_from_modules(modules, [
+        SourceFile(path: path, content: provider_source, module_name: "lib.provider")
+    ]).unwrap()
+    var provider_lowering = hirlowering_for_module("lib.provider", surfaces)
+    provider_lowering.use_explicit_semantic_policy()
+    provider_lowering.begin_module(path)
+    val provider = provider_lowering.lower_module(provider_ast)
+    var consumer_lowering = hirlowering_for_module("app.consumer", surfaces)
+    consumer_lowering.use_explicit_semantic_policy()
+    consumer_lowering.begin_module("app/consumer.spl")
+    val consumer = consumer_lowering.lower_module(consumer_ast)
+    expect(provider_lowering.errors.len()).to_equal(0)
+    expect(consumer_lowering.errors.len()).to_equal(0)
+    called_signature(consumer, [provider, consumer], extern_name)
+
+fn declaration_line(name: text, signature: MirSignature, return_type: text) -> text:
+    var translator = MirToLlvm.create("float_bits", CodegenTarget.X86_64, nil)
+    translator.remember_function_return_type(name, return_type)
+    translator.remember_external_call_signature(name, signature)
+    translator.external_declare_line(name)
+
+val TO_BITS = "extern fn spl_f64_to_bits(value: f64) -> i64\n"
+val FROM_BITS = "extern fn spl_bits_to_f64(bits: i64) -> f64\n"
+
+describe "float bit-cast extern signatures":
+    it "records f64 to i64 and gives LLVM its inline body":
+        val signature = local_signature(TO_BITS + "fn invoke(v: f64) -> i64:\n    spl_f64_to_bits(v)\n", "spl_f64_to_bits")
+        expect(signature.params).to_equal([MirType.f64()])
+        expect(signature.params_known).to_equal(true)
+        expect(declaration_line("spl_f64_to_bits", signature, "i64")).to_contain("bitcast double %value to i64")
+
+    it "records i64 to f64 and gives LLVM its inline body":
+        val signature = local_signature(FROM_BITS + "fn invoke(v: i64) -> f64:\n    spl_bits_to_f64(v)\n", "spl_bits_to_f64")
+        expect(signature.params).to_equal([MirType.i64()])
+        expect(signature.return_type).to_equal(MirType.f64())
+        expect(declaration_line("spl_bits_to_f64", signature, "double")).to_contain("bitcast i64 %bits to double")
+
+    it "records the signature of an imported declaration":
+        val signature = imported_signature("pub " + TO_BITS,
+            "use lib.provider.\{spl_f64_to_bits\}\nfn invoke(v: f64) -> i64:\n    spl_f64_to_bits(v)\n", "spl_f64_to_bits")
+        expect(signature.params).to_equal([MirType.f64()])
+        expect(signature.params_known).to_equal(true)
+
+    it "refuses a declaration whose types are not the bit cast":
+        val signature = local_signature("extern fn spl_f64_to_bits(value: f64) -> f64\nfn invoke(v: f64) -> f64:\n    spl_f64_to_bits(v)\n", "spl_f64_to_bits")
+        expect(signature.params.len()).to_equal(0)
+
+    it "leaves other f64 externs on declared parameters":
+        val signature = local_signature("extern fn rt_math_sin(value: f64) -> f64\nfn invoke(v: f64) -> f64:\n    rt_math_sin(v)\n", "rt_math_sin")
+        expect(signature.params.len()).to_equal(0)
+        expect(signature.declared_params).to_equal([MirType.f64()])

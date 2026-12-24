@@ -1,0 +1,69 @@
+"""
+## Purpose and audience
+Live acceptance for bug windows_mcp_native_build_blocked_at_hir_entry_2026-09-01
+(TODO 1568): a pure-Simple Windows Stage 4 compiler must native-build the MCP
+server closure (`src/app/mcp/main.spl`) without the Rust driver, and the linked
+server must answer `--version`. Written for whoever verifies that row.
+## Operator workflow
+Set `SIMPLE_MCP_NATIVE_BUILD_BINARY` to the Stage 4 MSVC `simple.exe` and run
+`bin/release/x86_64-pc-windows-msvc/simple.exe test <this file>` from the repo
+root, with `SIMPLE_NATIVE_BUILD_RUST` unset.
+## Compatibility and limitations
+With the variable unset the live cases are reported pending, never passed. The
+build writes `build/mcp_stage4_acceptance/simple_mcp.exe`.
+## Verification guidance and troubleshooting
+The failure text carries the build's exit code, stdout and stderr. Record the
+`main_dispatch.spl` hir time from the stderr in the bug shard (42 s at 4 threads
+and 284 to 348 s at 32 threads when the bug was filed).
+"""
+# @tag: system, windows, mcp, native_build, acceptance
+# @timeout_secs 1800
+use std.io_runtime.{process_run, env_get, file_exists, dir_create_all}
+use std.spec.*
+
+val OUT_DIR = "build/mcp_stage4_acceptance"
+val OUT_EXE = "build/mcp_stage4_acceptance/simple_mcp.exe"
+
+fn candidate_or_gate() -> text:
+    val candidate = env_get("SIMPLE_MCP_NATIVE_BUILD_BINARY")
+    if candidate == "":
+        pending("BLOCKED: SIMPLE_MCP_NATIVE_BUILD_BINARY is unset (requires a pure-Simple Windows Stage 4 simple.exe)")
+        return ""
+    if not file_exists(candidate):
+        fail("INVALID: candidate binary does not exist: " + candidate)
+        return ""
+    candidate
+
+describe "Windows Stage 4 native-build of the MCP server (TODO 1568)":
+    it "runs without the Rust native-build driver":
+        step("Check that SIMPLE_NATIVE_BUILD_RUST is not set")
+        expect(env_get("SIMPLE_NATIVE_BUILD_RUST")).to_equal("")
+
+    it "native-builds src/app/mcp/main.spl and links simple_mcp.exe":
+        val candidate = candidate_or_gate()
+        if candidate == "":
+            return
+        step("Build the MCP entry closure with the candidate")
+        dir_create_all(OUT_DIR)
+        val (out, err, code) = process_run(candidate, [
+            "native-build", "--source", "src/compiler", "--source", "src/app", "--source", "src/lib",
+            "--entry-closure", "--entry", "src/app/mcp/main.spl", "-o", OUT_EXE
+        ])
+        if code != 0:
+            fail("native-build exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        expect(code).to_equal(0)
+        expect(file_exists(OUT_EXE)).to_equal(true)
+
+    it "the linked MCP server answers --version":
+        val candidate = candidate_or_gate()
+        if candidate == "":
+            return
+        step("Run the linked server")
+        if not file_exists(OUT_EXE):
+            fail("missing " + OUT_EXE + "; the build case did not link it")
+            return
+        val (out, err, code) = process_run(OUT_EXE, ["--version"])
+        if code != 0:
+            fail("simple_mcp.exe --version exited " + code.to_text() + ": stderr=" + err)
+        expect(code).to_equal(0)
+        expect(out.len()).to_be_greater_than(0)

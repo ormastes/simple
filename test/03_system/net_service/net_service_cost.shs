@@ -1,10 +1,11 @@
 #!/bin/sh
 # CPU cost of one echo beside idle connections (review of ad76cb86b59, fix 1).
 #
-#   net_service_cost.shs <pump_echo binary> <iodriver_defects binary> [idle connections] [echoes]
+#   net_service_cost.shs <pump_echo binary> <iodriver_defects binary> [idle connections] [echoes] [password workers]
 #
 # Run it with 250, 1000 and 5000 idle connections (the descriptor limit of
-# the shell must allow it).
+# the shell must allow it). With password workers the server also keeps the
+# pool of password_pool.spl.
 #
 # Measures the server's own CPU time (user + system, /proc/<pid>/stat) per
 # one-byte echo round trip, which is two events of the pump: wall time says
@@ -14,7 +15,7 @@
 # Limit: beside and after must be at most 1.5 times the slower fresh figure.
 # Prints one ok/FAIL line per item; exit 0 only when every item passed.
 set -u
-echo_bin=$1; io_bin=$2; idle=${3:-250}; echoes=${4:-20000}
+echo_bin=$1; io_bin=$2; idle=${3:-250}; echoes=${4:-20000}; workers=${5:-0}
 work=$(mktemp -d) || exit 2
 server=""; holders=""; checked=0; failed=0; run=0
 cleanup() { [ -n "$server" ] && kill $server 2>/dev/null; [ -n "$holders" ] && kill $holders 2>/dev/null; rm -rf "$work"; }
@@ -28,7 +29,7 @@ start() {
       # A slot keeps its whole send queue: the default of 1 MiB times 5,000
       # does not fit a test host.
       echo "  max_send_queue_bytes: 65536"; } >"$dir/c.sdn"
-    ( ulimit -n $((idle + 100)) 2>/dev/null; exec "$echo_bin" "$dir/c.sdn" "$dir/stop" ) >"$dir/log" 2>&1 &
+    ( ulimit -n $((idle + 100)) 2>/dev/null; [ "$workers" -eq 0 ] || set -- passwords "$workers" 2; [ "$workers" -ne 0 ] || set --; exec "$echo_bin" "$dir/c.sdn" "$dir/stop" "$@" ) >"$dir/log" 2>&1 &
     server=$!; n=0
     until grep -q '^listening' "$dir/log"; do
         n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$dir/log"; exit 2; }; sleep 0.1
@@ -36,6 +37,8 @@ start() {
     port=$(sed -n 's/^listening .*://p' "$dir/log")
 }
 stop() { touch "$dir/stop"; wait $server; server=""; }
+# Not from /proc/<pid>/fd: a server with a password pool hides that from its user.
+clients() { ss -Htn state established "sport = :$port" | wc -l; }
 ticks() { awk '{print $14 + $15}' "/proc/$server/stat"; }
 tick_hz=$(getconf CLK_TCK)
 # Microseconds of server CPU per echo over $echoes round trips.
@@ -52,12 +55,12 @@ start
 fresh=$(measure)
 "$io_bin" hold "127.0.0.1:$port" "$idle" "$work/release" >"$work/hold.log" 2>&1 &
 holders=$!
-n=0; until [ "$(ls "/proc/$server/fd" | wc -l)" -ge $((idle + 5)) ]; do n=$((n + 1)); [ $n -gt 3000 ] && break; sleep 0.1; done
-open=$(ls "/proc/$server/fd" | wc -l)
+n=0; until [ "$(clients)" -ge "$idle" ]; do n=$((n + 1)); [ $n -gt 3000 ] && break; sleep 0.1; done
+open=$(clients)
 beside=$(measure)
 touch "$work/release"; wait $holders; holders=""
-n=0; until [ "$(ls "/proc/$server/fd" | wc -l)" -le 8 ]; do n=$((n + 1)); [ $n -gt 300 ] && break; sleep 0.1; done
-left=$(ls "/proc/$server/fd" | wc -l)
+n=0; until [ "$(clients)" -eq 0 ]; do n=$((n + 1)); [ $n -gt 300 ] && break; sleep 0.1; done
+left=$(clients)
 after=$(measure)
 stop
 start
@@ -67,9 +70,9 @@ stop
 base=$fresh; [ "$fresh2" -gt "$base" ] && base=$fresh2
 [ "$base" -gt 0 ] || { echo "ERROR — nothing was measured (0 us per echo: use more echoes)"; exit 2; }
 echo "     server CPU per echo: fresh ${fresh} us, beside $idle idle ${beside} us, after they left ${after} us, fresh again ${fresh2} us"
-[ "$open" -ge $((idle + 5)) ]; item $? "the idle connections were open during the measurement" "$open descriptors"
+[ "$open" -ge "$idle" ]; item $? "the idle connections were open during the measurement" "$open connections"
 [ $((beside * 10)) -le $((base * 15)) ]; item $? "an echo beside $idle idle connections costs at most 1.5 times a fresh server" "${beside} us of ${base} us"
-[ $((after * 10)) -le $((base * 15)) ]; item $? "after they left the cost is the fresh one again" "${after} us of ${base} us, $left descriptors"
+[ $((after * 10)) -le $((base * 15)) ]; item $? "after they left the cost is the fresh one again" "${after} us of ${base} us, $left connections"
 
 [ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
 echo "FAIL — $checked item(s) checked, $failed failed"; exit 1
