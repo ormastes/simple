@@ -1783,6 +1783,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_privspawn_run_v1", privdrop_v1::rt_privspawn_run_v1);
     insert_simple!("rt_privspawn_free_v1", privdrop_v1::rt_privspawn_free_v1);
     insert_simple!("rt_privspawn_wait_v1", privdrop_v1::rt_privspawn_wait_v1);
+    insert_simple!("rt_privspawn_stop_v1", privdrop_v1::rt_privspawn_stop_v1);
+    insert_simple!("rt_privspawn_worker_v1", privdrop_v1::rt_privspawn_worker_v1);
+    insert_simple!("rt_privspawn_socket_v1", privdrop_v1::rt_privspawn_socket_v1);
+    insert_simple!("rt_privdrop_jail_v1", privdrop_v1::rt_privdrop_jail_v1);
     insert_simple!("rt_file_write_bytes", file_io::rt_file_write_bytes);
     insert_simple!("rt_file_write_bytes_array", file_io::rt_file_write_bytes);
     insert_simple!("rt_file_wrap_smf_dynlib", file_io::rt_file_wrap_smf_dynlib);
