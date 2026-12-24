@@ -1,5 +1,7 @@
 # check-rt-dual-implementation-ratchet gives a false FAIL from its shared census cache
 
+**Status:** OPEN (P3)
+
 - Severity: P3, open (2026-12-24)
 - File: `scripts/check/check-rt-dual-implementation-ratchet.shs:1342`
 

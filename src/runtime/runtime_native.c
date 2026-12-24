@@ -974,7 +974,11 @@ int64_t rt_current_task_id(void) {
    jit_sandbox_native.rs, jit_jir.rs). A core-C link has none, so no handle can
    exist here and each entry refuses; none reports success. The only caller,
    std.jit.sandboxed_jit, turns a create result <= 0 into a refused module and
-   scripts stay in the interpreter. A linked provider overrides these. */
+   scripts stay in the interpreter. A strong definition from a linked provider
+   overrides these where SPL_HOSTED_UNAVAILABLE_WEAK is weak (clang). It cannot
+   override the Rust runtime's twins (compiler_rust/runtime/src/
+   jit_sandbox_twins.rs): those are strong, so a provider linked beside them is
+   a duplicate symbol. */
 static int64_t spl_jit_sandbox_unavailable(void) {
     static const char message[] = "sandbox: no JIT provider in this runtime";
     return rt_string_new((const uint8_t*)message, sizeof(message) - 1);
