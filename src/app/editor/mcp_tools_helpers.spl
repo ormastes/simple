@@ -1,12 +1,21 @@
 # Editor MCP Tools — Helpers
 #
 # Wiki index, vault search, attachment handling, path utilities,
-# LSP request helpers, and formatting functions used by mcp_tools.spl.
+# LSP request helpers, formatting functions, and the dispatch of the tools
+# that mcp_tools.spl lists.
 
 use std.editor.services.md_search.*
 use std.editor.core.session.{EditSession}
 use std.editor.core.path_text.*
 use std.editor.services.lsp_client.{LspResponse}
+use std.editor.services.md_wiki_index.{MdWikiTemplate, MdWikiTemplateVar, MdWikiDailyNoteConfig}
+use std.editor.services.md_wiki_index.{md_wiki_backlinks, md_wiki_unresolved_links, md_wiki_tags}
+use std.editor.services.md_wiki_index.{md_wiki_properties_for_path, md_wiki_tasks_filtered, md_wiki_quick_switch}
+use std.editor.services.md_wiki_index.{md_wiki_embeds, md_wiki_callouts, md_wiki_attachments, md_wiki_graph_edges}
+use std.editor.services.md_wiki_index.{md_wiki_apply_template_vars, md_wiki_title_from_path, md_wiki_target_path}
+use std.editor.services.md_wiki_index.{md_wiki_daily_note_config_with_title, md_wiki_daily_note_path, md_wiki_daily_note_content}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
+use app.editor.mcp_tools.{editor_mcp_tools}
 use app.editor.editor_controller.{EditorController}
 
 use std.io_runtime.{read_file_text}
@@ -40,17 +49,177 @@ fn editor_mcp_lsp_request_kind(tool_name: text) -> text:
         i = i + 1
     kind
 
-# Route an editor MCP tool call to its implementation. The LSP parity tools all
-# share the `editor_mcp_active_lsp` request path; the first argument, when
-# present, is the request payload (query, new name, or item JSON).
+fn editor_mcp_ok(content: text) -> McpToolResult:
+    McpToolResult(ok: true, content: content)
+
+fn editor_mcp_refuse(reason: text) -> McpToolResult:
+    McpToolResult(ok: false, content: reason)
+
+fn editor_mcp_arg(args: [text], index: i64) -> text:
+    if index < args.len(): args[index] else: ""
+
+# "" when the list has the tool and every required argument is there and not blank.
+fn editor_mcp_refusal(tool_name: text, args: [text]) -> text:
+    for tool in editor_mcp_tools():
+        if tool.name == tool_name:
+            var i = 0
+            for param in tool.params:
+                if param.required and editor_mcp_arg(args, i).trim() == "":
+                    return "missing " + param.name + " argument"
+                i = i + 1
+            return ""
+    "unsupported editor MCP tool: " + tool_name
+
+# Route an editor MCP tool call to its implementation. The arguments stand in the
+# order of the tool's parameters in editor_mcp_tools().
 fn editor_mcp_dispatch(session: EditSession, tool_name: text, args: [text]) -> McpToolResult:
+    val refusal = editor_mcp_refusal(tool_name, args)
+    if refusal != "":
+        return editor_mcp_refuse(refusal)
+    val first = editor_mcp_arg(args, 0)
     val kind = editor_mcp_lsp_request_kind(tool_name)
-    if kind == "":
-        return McpToolResult(ok: false, content: "unsupported editor MCP tool: " + tool_name)
-    var payload = ""
-    if args.len() > 0:
-        payload = args[0]
-    editor_mcp_active_lsp(session, kind, payload)
+    if kind != "":
+        return editor_mcp_active_lsp(session, kind, first)
+    if tool_name == "editor.open_file":
+        session.open_file(first)
+        return editor_mcp_ok("opened " + first)
+    if tool_name == "editor.read_buffer":
+        if session.documents.len() == 0:
+            return editor_mcp_refuse("no active buffer")
+        return editor_mcp_ok(session.active_buffer().to_text())
+    if tool_name == "editor.list_open_files":
+        var listing = ""
+        for doc in session.documents:
+            listing = listing + doc.path() + "\n"
+        return editor_mcp_ok(listing)
+    if tool_name == "editor.goto_definition":
+        var ctrl = EditorController.new(session)
+        val response = ctrl._request_active_definition()
+        if response.ok:
+            return editor_mcp_ok(response.result_json)
+        return editor_mcp_refuse(response.error_text)
+    if tool_name == "editor.run_command":
+        var ctrl_cmd = EditorController.new(session)
+        return editor_mcp_ok(ctrl_cmd._execute_palette_command(first, "").status_msg)
+    if tool_name == "editor.wiki_vault_search":
+        val index = editor_mcp_vault_search_index(first)
+        return editor_mcp_ok(editor_mcp_format_vault_search(md_vault_search_index_search(index, args[1])))
+    if tool_name == "editor.wiki_search":
+        val index = md_vault_search_index_new("", editor_mcp_wiki_index(session).documents)
+        return editor_mcp_ok(editor_mcp_format_vault_search(md_vault_search_index_search(index, first)))
+    if tool_name == "editor.wiki_open":
+        val path = md_wiki_target_path(editor_mcp_wiki_index(session), first)
+        if path == "":
+            return editor_mcp_refuse("no open wiki note named " + first)
+        session.open_file(path)
+        return editor_mcp_ok("opened " + path)
+    if tool_name.starts_with("editor.wiki_vault_"):
+        val query = tool_name.replace("editor.wiki_vault_", "")
+        return editor_mcp_wiki_query(editor_mcp_wiki_vault_index(first), query, editor_mcp_arg(args, 1))
+    if editor_mcp_is_wiki_write(tool_name):
+        return editor_mcp_wiki_note_tool(session, tool_name, args)
+    val query = tool_name.replace("editor.wiki_", "")
+    var argument = first
+    if argument == "" and (query == "backlinks" or query == "properties"):
+        argument = editor_mcp_active_path(session)
+        if argument == "":
+            return editor_mcp_refuse("missing path argument")
+    editor_mcp_wiki_query(editor_mcp_wiki_index(session), query, argument)
+
+# One question to a wiki index: the open notes, or a whole vault root.
+fn editor_mcp_wiki_query(index: MdWikiIndex, query: text, argument: text) -> McpToolResult:
+    if query == "backlinks":
+        return editor_mcp_ok(editor_mcp_format_wiki_links(md_wiki_backlinks(index, argument)))
+    if query == "unresolved":
+        return editor_mcp_ok(editor_mcp_format_wiki_links(md_wiki_unresolved_links(index)))
+    if query == "tags":
+        return editor_mcp_ok(editor_mcp_format_wiki_tags(md_wiki_tags(index, argument)))
+    if query == "properties":
+        return editor_mcp_ok(editor_mcp_format_wiki_properties(md_wiki_properties_for_path(index, argument)))
+    if query == "tasks":
+        # "true" is the value of the old boolean parameter.
+        val state = if argument == "true" then "done" else: argument
+        return editor_mcp_ok(editor_mcp_format_wiki_tasks(md_wiki_tasks_filtered(index, state)))
+    if query == "quick_switch":
+        return editor_mcp_ok(editor_mcp_format_wiki_documents(md_wiki_quick_switch(index, argument)))
+    if query == "embeds":
+        return editor_mcp_ok(editor_mcp_format_wiki_embeds(md_wiki_embeds(index, argument)))
+    if query == "callouts":
+        return editor_mcp_ok(editor_mcp_format_wiki_callouts(md_wiki_callouts(index, argument)))
+    if query == "attachments":
+        return editor_mcp_ok(editor_mcp_format_wiki_attachments(md_wiki_attachments(index, argument)))
+    if query == "graph_edges":
+        return editor_mcp_ok(editor_mcp_format_wiki_graph_edges(md_wiki_graph_edges(index, argument)))
+    editor_mcp_refuse("unsupported wiki query: " + query)
+
+fn editor_mcp_is_wiki_write(tool_name: text) -> bool:
+    tool_name == "editor.wiki_set_property" or tool_name == "editor.wiki_create_note" or tool_name == "editor.wiki_attachment_insert" or tool_name.starts_with("editor.wiki_template_") or tool_name.starts_with("editor.wiki_daily_note")
+
+# Tools that write a note, or render a template for one.
+fn editor_mcp_wiki_note_tool(session: EditSession, tool_name: text, args: [text]) -> McpToolResult:
+    val first = args[0]
+    if tool_name == "editor.wiki_set_property":
+        val value = editor_mcp_arg(args, 2)
+        if args[1].contains("\n") or value.contains("\n"):
+            return editor_mcp_refuse("a property key or value is one line")
+        if not editor_mcp_set_markdown_property(first, args[1], value):
+            return editor_mcp_refuse("failed to set property")
+        return editor_mcp_ok("set " + args[1] + " in " + first)
+    if tool_name == "editor.wiki_create_note":
+        val given = editor_mcp_arg(args, 1)
+        val title = if given != "" then given else: md_wiki_title_from_path(first)
+        return editor_mcp_create_note(session, first, "# " + title + "\n\n")
+    if tool_name == "editor.wiki_attachment_insert":
+        val storage_dir = editor_mcp_arg(args, 3)
+        for part in storage_dir.split("/"):
+            if part == "..":
+                return editor_mcp_refuse("storage_dir must stay below the note's folder")
+        val stored = editor_mcp_insert_attachment(first, args[1], editor_mcp_arg(args, 2), storage_dir)
+        if stored == "":
+            return editor_mcp_refuse("failed to insert attachment")
+        return editor_mcp_ok("inserted attachment " + stored + " into " + first)
+    if tool_name == "editor.wiki_template_preview":
+        return editor_mcp_ok(editor_mcp_render_template(first, args[1], args[2], args, 3))
+    if tool_name == "editor.wiki_template_list":
+        return editor_mcp_ok(editor_mcp_template_list(first))
+    if tool_name == "editor.wiki_template_insert":
+        if not file_exists(first):
+            return editor_mcp_refuse("no template file " + first)
+        val rendered = editor_mcp_render_template(read_file_text(first), args[2], args[3], args, 4)
+        var existing = ""
+        if file_exists(args[1]):
+            existing = read_file_text(args[1])
+        val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
+        if not file_atomic_write_existing_parent(args[1], existing + sep + rendered):
+            return editor_mcp_refuse("failed to insert template")
+        return editor_mcp_ok("inserted " + first + " into " + args[1])
+    val config = editor_mcp_daily_note_config(args)
+    val path = md_wiki_daily_note_path(config, first)
+    val content = md_wiki_daily_note_content(config, first)
+    if tool_name == "editor.wiki_daily_note":
+        return editor_mcp_ok(path + "\n" + content)
+    editor_mcp_create_note(session, path, content)
+
+# A new note never replaces a file that is already there.
+fn editor_mcp_create_note(session: EditSession, path: text, content: text) -> McpToolResult:
+    if file_exists(path):
+        return editor_mcp_refuse("note exists: " + path)
+    if not file_atomic_write_existing_parent(path, content):
+        return editor_mcp_refuse("failed to create note")
+    session.open_file(path)
+    editor_mcp_ok("created " + path)
+
+fn editor_mcp_daily_note_config(args: [text]) -> MdWikiDailyNoteConfig:
+    val folder = editor_mcp_arg(args, 1)
+    val body = editor_mcp_arg(args, 2)
+    md_wiki_daily_note_config_with_title(
+        if folder != "" then folder else: "Daily",
+        editor_mcp_arg(args, 3),
+        editor_mcp_arg(args, 4),
+        if body != "" then body else: "# {{title}}\n\n")
+
+fn editor_mcp_render_template(body: text, title: text, date: text, args: [text], vars_from: i64) -> text:
+    md_wiki_apply_template_vars(MdWikiTemplate(name: "mcp", body: body), title, date, editor_mcp_template_vars(args, vars_from))
 
 fn editor_mcp_wiki_index(session: EditSession) -> MdWikiIndex:
     var docs: [MdWikiDocument] = []
@@ -97,17 +266,18 @@ fn editor_mcp_template_list(folder: text) -> text:
             out = out + file + "\n"
     out
 
-fn editor_mcp_insert_attachment(target_path: text, attachment_path: text, label: text, storage_dir: text) -> bool:
+# The path written into the note; "" when nothing was inserted.
+fn editor_mcp_insert_attachment(target_path: text, attachment_path: text, label: text, storage_dir: text) -> text:
     var existing = ""
     if val read = file_read_nullable(target_path):
         existing = read
     # absent: a missing target is created with just the attachment link
     val stored_path = editor_mcp_attachment_storage_path(target_path, attachment_path, storage_dir)
     if stored_path == "":
-        return false
+        return ""
     val embed = editor_mcp_attachment_embed(stored_path, label)
     val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
-    file_write(target_path, existing + sep + embed + "\n")
+    if file_write(target_path, existing + sep + embed + "\n"): stored_path else: ""
 
 fn editor_mcp_attachment_storage_path(target_path: text, attachment_path: text, storage_dir: text) -> text:
     if storage_dir == "":
@@ -211,10 +381,10 @@ fn editor_mcp_template_vars(args: [text], start: i64) -> [MdWikiTemplateVar]:
         val item = args[i].trim()
         val eq = item.index_of("=") ?? -1
         if eq > 0:
-            vars.push(md_wiki_template_var(item.slice(0, eq).trim(), item.slice(eq + 1, item.byte_len()).trim()))
+            vars.push(MdWikiTemplateVar(key: item.slice(0, eq).trim(), value: item.slice(eq + 1, item.byte_len()).trim()))
             i = i + 1
         elif i + 1 < args.len():
-            vars.push(md_wiki_template_var(item, args[i + 1]))
+            vars.push(MdWikiTemplateVar(key: item, value: args[i + 1]))
             i = i + 2
         else:
             i = i + 1
@@ -265,7 +435,7 @@ fn editor_mcp_markdown_property_content(content: text, key: text, value: text) -
             out = out + "\n---"
             closed = true
         elif not closed:
-            val sep = md_wiki_find_char(trimmed, ":", 0)
+            val sep = trimmed.index_of(":") ?? -1
             val existing_key = if sep > 0 then trimmed.slice(0, sep).trim() else: ""
             if existing_key == key:
                 out = out + "\n" + line
