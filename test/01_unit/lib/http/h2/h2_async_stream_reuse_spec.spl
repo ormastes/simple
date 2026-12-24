@@ -1,0 +1,120 @@
+"""The asynchronous HTTP/2 server serves a stream once, and only a stream the
+client may open (RFC 9113 5.1 and 5.1.1)."""
+# @req REQ-SSPEC-LIB
+
+use std.spec
+use std.http_server.h2_connection.{H2Connection}
+use std.http.h2.h2_frame.{
+    H2Frame, H2ContinuationFrame, H2DataFrame, H2HeadersFrame, H2RstStreamFrame, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM
+}
+
+# :method GET, :scheme https, :path /, :authority a
+val REQUEST: [u8] = [0x82, 0x87, 0x84, 0x41, 0x01, 0x61]
+# a: b
+val FIELD: [u8] = [0x00, 0x01, 0x61, 0x01, 0x62]
+val OPEN = H2_FLAG_END_HEADERS
+val WHOLE = H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM
+
+fn headers(stream_id: i64, flags: i64, block: [u8]) -> H2Frame:
+    H2Frame.Headers(H2HeadersFrame(stream_id: stream_id, flags: flags, header_block: block))
+
+fn data(stream_id: i64, flags: i64, count: i64) -> H2Frame:
+    var bytes: [u8] = []
+    for index in 0..count:
+        bytes.push(120u8)
+    H2Frame.Data(H2DataFrame(stream_id: stream_id, flags: flags, data: bytes))
+
+fn reset(stream_id: i64) -> H2Frame:
+    H2Frame.RstStream(H2RstStreamFrame(stream_id: stream_id, error_code: 8))
+
+fn answers(frames: [H2Frame]) -> text:
+    """What the server does: "stream=body" per request, then its frames as "type:stream:error"."""
+    var conn = H2Connection.new(1, "peer", 1)
+    val preface = conn.take_pending_writes()
+    for frame in frames:
+        if not conn.is_goaway_sent():
+            conn.dispatch_frame(frame)
+    var seen = ""
+    for request in conn.take_decoded_requests():
+        seen = seen + "{request.0}={request.1.body} "
+    val wire = conn.take_pending_writes()
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        seen = seen + "{wire[at + 3]}:{wire[at + 8]}:{wire[at + 8 + length]} "
+        at = at + 9 + length
+    seen.trim()
+
+# REQUEST that also puts "x: one" into the header table (newest entry, index 62; :authority is not inserted before it).
+val STORE: [u8] = [0x82, 0x87, 0x84, 0x40, 0x01, 0x78, 0x03, 0x6f, 0x6e, 0x65]
+# A request that takes "x: one" from the table.
+val RECALL: [u8] = [0x82, 0x87, 0x84, 0xbe]
+
+fn recalled(frames: [H2Frame]) -> text:
+    """The value of x in the request on stream 9, sent as RECALL after these frames."""
+    var conn = H2Connection.new(1, "peer", 1)
+    for frame in frames + [headers(9, WHOLE, RECALL)]:
+        conn.dispatch_frame(frame)
+    for request in conn.take_decoded_requests():
+        if request.0 == 9:
+            for field in request.1.headers:
+                if field.0 == "x":
+                    return field.1
+    "not served, goaway={conn.is_goaway_sent()}"
+
+describe "HTTP/2 streams of the asynchronous server":
+    it "are served once each, in rising odd order":
+        expect(answers([headers(1, WHOLE, REQUEST), headers(3, WHOLE, REQUEST), headers(7, WHOLE, REQUEST)])).to_equal("1= 3= 7=")
+
+    it "may carry a body and trailers":
+        expect(answers([headers(1, OPEN, REQUEST), data(1, 0, 2), data(1, H2_FLAG_END_STREAM, 1)])).to_equal("1=xxx")
+        expect(answers([headers(1, OPEN, REQUEST), data(1, 0, 2), headers(1, WHOLE, FIELD)])).to_equal("1=xx")
+
+    it "that have ended take no further request: one RST_STREAM STREAM_CLOSED, and the connection goes on":
+        expect(answers([headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(3, WHOLE, REQUEST)])).to_equal("1= 3= 3:1:5")
+
+    it "that have ended take no further data: one RST_STREAM STREAM_CLOSED, and the connection goes on":
+        expect(answers([headers(1, WHOLE, REQUEST), data(1, 0, 5), data(1, 0, 5), headers(3, WHOLE, REQUEST)])).to_equal("1= 3= 3:1:5")
+
+    it "that the client has reset are not served by late data or headers":
+        expect(answers([headers(1, OPEN, REQUEST), reset(1), data(1, H2_FLAG_END_STREAM, 0)])).to_equal("")
+        expect(answers([headers(1, OPEN, REQUEST), reset(1), headers(1, WHOLE, FIELD), headers(3, WHOLE, REQUEST)])).to_equal("3=")
+
+    it "are not opened below the highest one, nor with an even number: GOAWAY PROTOCOL_ERROR":
+        expect(answers([headers(3, WHOLE, REQUEST), headers(1, WHOLE, REQUEST)])).to_equal("3= 7:0:1")
+        expect(answers([headers(2, WHOLE, REQUEST)])).to_equal("7:0:1")
+
+    it "give the connection window back for data that is not used":
+        var frames = [headers(1, WHOLE, REQUEST)]
+        for index in 0..3:
+            frames.push(data(1, 0, 16384))
+        # RST_STREAM for the first, WINDOW_UPDATE (49152 = 0xC000) after the third.
+        expect(answers(frames)).to_equal("1= 3:1:5 8:0:0")
+
+describe "the header table of the asynchronous HTTP/2 server":
+    it "takes every block in the order of arrival":
+        expect(recalled([headers(1, WHOLE, STORE)])).to_equal("one")
+        # The storing request is still waiting for its body.
+        expect(recalled([headers(1, OPEN, STORE)])).to_equal("one")
+        expect(recalled([headers(1, OPEN, STORE), headers(3, WHOLE, [0x82, 0x87, 0x84, 0x40, 0x01, 0x79, 0x00]), headers(5, WHOLE, [0x82, 0x87, 0x84, 0x40, 0x01, 0x78, 0x03, 0x74, 0x77, 0x6f])])).to_equal("two")
+
+    it "takes the blocks of streams that are reset or refused":
+        expect(recalled([headers(1, OPEN, STORE), reset(1)])).to_equal("one")
+        expect(recalled([headers(1, WHOLE, REQUEST), headers(1, WHOLE, STORE)])).to_equal("one")
+
+    it "takes a refused block that is continued":
+        val rest = H2Frame.Continuation(H2ContinuationFrame(stream_id: 1, flags: H2_FLAG_END_HEADERS, header_block: STORE.slice(4, 10)))
+        expect(recalled([headers(1, WHOLE, REQUEST), headers(1, H2_FLAG_END_STREAM, STORE.slice(0, 4)), rest])).to_equal("one")
+
+    it "takes trailers that are continued, and serves the request after them":
+        val rest = H2Frame.Continuation(H2ContinuationFrame(stream_id: 1, flags: H2_FLAG_END_HEADERS, header_block: FIELD.slice(2, 5)))
+        expect(answers([headers(1, OPEN, REQUEST), data(1, 0, 1), headers(1, H2_FLAG_END_STREAM, FIELD.slice(0, 2)), rest])).to_equal("1=x")
+
+    it "does not keep a header list above its limit: RST_STREAM, and the connection goes on":
+        # A 4000-byte value, stored once and named twenty times.
+        var big: [u8] = [0x82, 0x87, 0x84, 0x40, 0x01, 0x78, 0x7f, 0xa1, 0x1e]
+        for index in 0..4000:
+            big.push(120u8)
+        for index in 0..20:
+            big.push(0xbeu8)
+        expect(answers([headers(1, OPEN, big), data(1, H2_FLAG_END_STREAM, 1), headers(3, WHOLE, REQUEST)])).to_equal("3= 3:1:1")

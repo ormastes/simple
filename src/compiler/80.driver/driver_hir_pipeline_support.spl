@@ -8,6 +8,7 @@ use compiler.common.driver_core_modes.{CompileMode}
 use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
 use compiler.driver.driver_mem_snapshot.{mem_snapshot_record, mem_snapshot_record_promotion}
 use compiler.hir.hir.*
+use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
 use compiler.hir.hir_lowering.items.{
     bootstrap_hir_module_count,
     bootstrap_hir_modules_rollback_last,
@@ -249,11 +250,33 @@ pub fn driver_shown_fatal_count(total: i64, unbounded: bool) -> i64:
         return 10
     total
 
+# W-MUT-PARAM-REPLACE lines of this run, printed or not.
+var _replaced_mut_parameters: i64 = 0
+
+@allow(primitive_api)  # reason: warning text of the build log
+pub fn driver_hir_replace_warning_prints_v1(message: text) -> bool:
+    """Count one W-MUT-PARAM-REPLACE; the first `mir_verify_warning_cap` of a run print."""
+    if not message.contains("[W-MUT-PARAM-REPLACE]"): return false
+    _replaced_mut_parameters = _replaced_mut_parameters + 1
+    _replaced_mut_parameters <= mir_verify_warning_cap()
+
+@allow(primitive_api)  # reason: warning text of the build log
+pub fn driver_hir_replace_warnings_rest_v1() -> text:
+    """After the last module: the line for those not printed, or ""; the next run counts from 0."""
+    val rest = _replaced_mut_parameters - mir_verify_warning_cap()
+    _replaced_mut_parameters = 0
+    if rest <= 0: return ""
+    "[W-MUT-PARAM-REPLACE] {rest} more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit"
+
+pub fn driver_hir_print_replace_warnings_rest_v1():
+    val rest = driver_hir_replace_warnings_rest_v1()
+    if rest != "": eprint(rest)
+
 pub fn driver_collect_hir_errors(ctx: CompileContext, name: text, errors: [LoweringError]):
     for err in errors:
         val formatted = format_hir_lowering_error(name, err)
         if err.kind == LoweringErrorKind.Recovered:
-            if formatted.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+            if formatted.contains("[W-HIR-PRIVATE-IMPORT-001]") or driver_hir_replace_warning_prints_v1(formatted):
                 eprint(formatted)
             ctx.add_warning(formatted)
         else:

@@ -1755,14 +1755,16 @@ impl HirLowering:
                             if val mc_fn_field_type = mc_field_type:
                                 match mc_fn_field_type.kind:
                                     case HirTypeKind.Function(_, _, _):
+                                        val mc_field_callee = HirExpr(
+                                            kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
+                                            has_type_: true,
+                                            type_: mc_fn_field_type,
+                                            span: e.span
+                                        )
+                                        self.warn_named_arg_function_value_v1(mc_field_callee, hir_args, e.span)
                                         return HirExpr(
                                             kind: HirExprKind.Call(
-                                                HirExpr(
-                                                    kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
-                                                    has_type_: true,
-                                                    type_: mc_fn_field_type,
-                                                    span: e.span
-                                                ),
+                                                mc_field_callee,
                                                 hir_args,
                                                 []
                                             ),
@@ -2778,11 +2780,15 @@ impl HirLowering:
                 self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
+                self.lambda_literal_count = self.lambda_literal_count + 1
                 HirExprKind.Lambda(hir_params, hir_body, [])
 
             case ExprKind.Return(value):
-                val rv = self.float_slot_return_v1(self.lower_hir_expr(value))
-                self.validate_contextual_integer_return(rv)
+                var rv: HirExpr? = None
+                if val rv_src = value:
+                    val lowered_rv = self.float_slot_return_v1(self.lower_hir_expr(rv_src))
+                    self.validate_contextual_integer_return(lowered_rv)
+                    rv = lowered_rv
                 HirExprKind.Return(rv)
 
             case ExprKind.Break(label):
@@ -3017,9 +3023,11 @@ impl HirLowering:
         if optional_chain_spine_depth(receiver) > 0:
             return false
         val saved_errors = self.errors
+        val saved_warnings = self.warnings
         val saved_messages = self.diagnostic_messages
         val probe = self.lower_hir_expr(receiver)
         self.errors = saved_errors
+        self.warnings = saved_warnings
         self.diagnostic_messages = saved_messages
         val probe_type = self.binding_source_type(probe)
         match probe_type.kind:

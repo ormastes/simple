@@ -1,6 +1,6 @@
 # SMF packaging refuses relocated `.rodata`, probably a `match` jump table
 
-- Status: OPEN
+- Status: VERIFICATION PENDING (default SMF mode changed in source; needs a retest with a release candidate that contains it)
 - Severity: P2
 - Owner: `src/compiler/80.driver/smf_elf_parser.spl` (refusal), `src/compiler/70.backend/backend/llvm_backend_tools.spl` (object emission flags)
 
@@ -50,3 +50,19 @@ That covers every module; rewriting single functions as `if`/`elif` does not.
 The extra compile check of simple-caret-suite passes with a release candidate
 that contains the fix, and a spec packages `lib.common.process.observation_v4` itself, not only a small
 module with a dense integer `match`.
+
+## Update 2026-12-25: the default SMF mode no longer refuses it
+
+Release changed the default SMF mode to `object_image` (98db7ccfbc3, c22575c52e8). That mode does not call
+`smf_object_packaging_error`, the check that raised this error. Both compilers were run on
+`tests/standalone_suite_check.spl` of simple-caret-suite 6ca494872b, linux-x86_64
+(https://github.com/ormastes/simple/actions/runs/51622130796):
+
+| compiler | result |
+|---|---|
+| rc-1.0.0-rc.84, without the mode change | refused, same error as above |
+| phase 1 built from release c31ed86c4, with it | packaged; `pov4_clock_kind` is in the file |
+
+Not shown: that the packaged SMF runs. The check still applies to the explicit non-default modes and to the macOS
+fallback, so a dense `match` can still be refused there. PR #20473 (turn jump tables off for SMF parts) was closed
+because the default path does not need it; it is the starting point if one of those modes has to support this.

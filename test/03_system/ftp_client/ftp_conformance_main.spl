@@ -6,22 +6,35 @@
 #   ftp_conformance_main drop <host:port> <user> <password> <path>
 #   ftp_conformance_main facade <host:port> <user> <password> <local-dir>
 #   ftp_conformance_main timeouts <host:port> - - -
+#   ftp_conformance_main stepsilent <host:port> - - -
+#   ftp_conformance_main stepcancel <host:port> <user> <password> <path>
+#   ftp_conformance_main stepread <host:port> <user> <password> <path>
+#   ftp_conformance_main steptable <host:port> <user> <password> <path>
+#   ftp_conformance_main canceltable - - - -
 # `suite` runs the RemoteFs conformance suite, `range` prints the file from
-# <offset> on, `write` puts "XYZ" at <offset> of an existing file, `abandon` does the same and gives the upload up, `drop` gives up replacing the whole file, `facade` runs the older ftp_* functions of io/ftp_sffi, `timeouts` tries limits of a few ms on a silent peer. Test tool: the password is a generated one, given on argv.
+# <offset> on, `write` puts "XYZ" at <offset> of an existing file, `abandon` does the same and gives the upload up, `drop` gives up replacing the whole file, `facade` runs the older ftp_* functions of io/ftp_sffi, `timeouts` tries limits of a few ms on a silent peer.
+# The step* commands use RemoteFs in steps and print the longest step: `stepsilent` connects to a silent peer, `stepcancel` cancels in the
+# middle of replacing <path>, `stepread` reads <path> to its end or an error, `steptable` cancels every operation after every step and then
+# reads <path>, which must be a small file. `canceltable` runs unit/cancel_table.spl. Test tool: the password is a generated one, given on argv.
 
 use std.sffi.cli_args.{cli_get_args}
 use std.common.text_bytes.{bytes_to_text}
 use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{ftp_release_chunk}
 use std.nogc_async_mut.ftp.remote_fs_ftp.{FtpRemoteFs}
 use std.nogc_async_mut.remote_fs.conformance.{remote_fs_conformance}
-use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps, remote_nap}
+use std.nogc_sync_mut.fs_driver.error.{ENOTSUP, FsError, errno_of}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 use std.nogc_sync_mut.io.ftp_sffi.{
     ftp_connect, ftp_connect_timeout, ftp_connect_secure, ftp_login, ftp_quit, ftp_pwd, ftp_cwd, ftp_cdup, ftp_mkdir, ftp_rmdir, ftp_list,
     ftp_download, ftp_upload, ftp_append, ftp_delete, ftp_rename, ftp_size, ftp_get_modify_time, ftp_set_passive_mode,
     ftp_set_active_mode, ftp_set_binary_mode, ftp_set_ascii_mode, ftp_noop, ftp_get_welcome, ftp_is_connected
 }
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.io_runtime.{file_read, file_write}
+use .unit.cancel_table.{cancel_everywhere, cancel_operations}
 
 fn run_suite(fs: FtpRemoteFs, scratch: text) -> i64:
     val failures = remote_fs_conformance(fs.remote(), scratch)
@@ -35,10 +48,11 @@ fn run_suite(fs: FtpRemoteFs, scratch: text) -> i64:
     0
 
 fn run_range(fs: FtpRemoteFs, path: text, offset: i64) -> i64:
+    val files = fs.remote()
     var at = offset
     var out = ""
     while true:
-        match fs.read_range(path, at, 4):
+        match files.read_range(path, at, 4):
             case Err(error):
                 print "errno {errno_of(error)}: {fs.last_error()}"
                 return 1
@@ -51,15 +65,17 @@ fn run_range(fs: FtpRemoteFs, path: text, offset: i64) -> i64:
     1
 
 fn write_at(fs: FtpRemoteFs, path: text, offset: i64, commit: bool) -> Result<(), FsError>:
-    val transfer = fs.write_begin(path, offset, false)?
-    fs.write_chunk(transfer, "XYZ".bytes())?
-    fs.write_end(transfer, commit)
+    val files = fs.remote()
+    val transfer = files.write_begin(path, offset, false)?
+    files.write_chunk(transfer, "XYZ".bytes())?
+    files.write_end(transfer, commit)
 
 # Starts to replace the whole file and gives up in the middle.
 fn drop_replacement(fs: FtpRemoteFs, path: text) -> Result<(), FsError>:
-    val transfer = fs.write_begin(path, 0, true)?
-    fs.write_chunk(transfer, "XYZ".bytes())?
-    fs.write_end(transfer, false)
+    val files = fs.remote()
+    val transfer = files.write_begin(path, 0, true)?
+    files.write_chunk(transfer, "XYZ".bytes())?
+    files.write_end(transfer, false)
 
 fn run_drop(fs: FtpRemoteFs, path: text) -> i64:
     match drop_replacement(fs, path):
@@ -86,11 +102,12 @@ fn facade_failures(host: text, port: i64, user: text, password: text, local: tex
         bad.push("a refused connection is usable")
     if ftp_connect_secure(host, port).is_valid:
         bad.push("ftp_connect_secure pretends to be secure")
+    val refused = ftp_connect_timeout(host, port, 5000)
+    if ftp_login(refused, user, "{password}x") or ftp_is_connected(refused):
+        bad.push("a wrong password logs in, or leaves a connection")
     val conn = ftp_connect_timeout(host, port, 5000)
     if not conn.is_valid or not ftp_is_connected(conn) or ftp_get_welcome(conn) == "":
         return ["connect"]
-    if ftp_login(conn, user, "{password}x"):
-        bad.push("a wrong password logs in")
     if not ftp_login(conn, user, password):
         return ["login"]
     if not (ftp_set_passive_mode(conn) and ftp_set_binary_mode(conn)):
@@ -143,15 +160,263 @@ fn run_timeouts(addr: text) -> i64:
                 while stream.write([0u8; 65536]).is_ok():
                     continue
                 print "write limit {ms} ms: ended true"
+            # A closed connection would end every wait as well.
+            val alive = match probe_tcp_peer(stream.fd):
+                case TcpPeerProbe.Alive: true
+                case _: false
+            print "peer alive {alive}"
             0
+
+# The longest step so far, and whether the operation goes on.
+class Stepper:
+    steps: RemoteSteps
+    longest_ms: i64
+
+    me pending(handle: i64) -> bool:
+        val before = time_now_monotonic_ms()
+        val steps = self.steps
+        val state = steps.step(handle, 5)
+        val took = time_now_monotonic_ms() - before
+        if took > self.longest_ms:
+            self.longest_ms = took
+        match state:
+            case RemoteStep.Pending:
+                remote_nap(0)
+                true
+            case _: false
+
+    me finish(handle: i64) -> Result<(), FsError>:
+        while self.pending(handle):
+            continue
+        val steps = self.steps
+        steps.result(handle)
+
+fn step_code(result: Result<(), FsError>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(error):
+            match error:
+                case FsError.Transient(code): code.to_i64()
+                case _: errno_of(error)
+
+fn run_step_silent(addr: text) -> Result<(), FsError>:
+    val fs = FtpRemoteFs.connecting(addr, 3000)
+    val stepper = Stepper(steps: fs.steps(), longest_ms: 0)
+    val started = time_now_monotonic_ms()
+    val ended = stepper.finish(fs.begin_connect("u", "p")?)
+    print "stepsilent: code {step_code(ended)} after {time_now_monotonic_ms() - started} ms, longest step {stepper.longest_ms} ms"
+    ended
+
+fn step_login(fs: FtpRemoteFs, stepper: Stepper, user: text, password: text) -> Result<(), FsError>:
+    val connecting = fs.begin_connect(user, password)?
+    stepper.finish(connecting)
+
+fn run_step_cancel(addr: text, user: text, password: text, path: text) -> Result<(), FsError>:
+    val fs = FtpRemoteFs.connecting(addr, 5000)
+    val steps = fs.steps()
+    val stepper = Stepper(steps: steps, longest_ms: 0)
+    step_login(fs, stepper, user, password)?
+    val opening = steps.begin_write_begin(path, 0, true)?
+    stepper.finish(opening)?
+    val transfer = steps.result_write_begin(opening)?
+    val part = [65u8; 4000000]
+    for _ in 0..3:
+        val sent = steps.begin_write_chunk(transfer, part)?
+        stepper.finish(sent)?
+    # A step without a budget sends one piece of the part.
+    val sending = steps.begin_write_chunk(transfer, part)?
+    match steps.step(sending, 0):
+        case RemoteStep.Pending: pass
+        case _:
+            print "stepcancel: the part was over before the cancel"
+            return Err(FsError.InvalidArg)
+    steps.cancel(sending)
+    val ended = stepper.finish(sending)
+    print "stepcancel: code {step_code(ended)} connected {fs.is_connected()}, longest step {stepper.longest_ms} ms ({fs.last_error()})"
+    val listing = steps.begin_list("/")?
+    stepper.finish(listing)?
+    val found = steps.result_list(listing)?
+    for entry in found.entries:
+        print "left: {entry.name}"
+    steps.close()
+    Ok(())
+
+fn run_step_read(addr: text, user: text, password: text, path: text) -> Result<(), FsError>:
+    val fs = FtpRemoteFs.connecting(addr, 3000)
+    val steps = fs.steps()
+    val stepper = Stepper(steps: steps, longest_ms: 0)
+    step_login(fs, stepper, user, password)?
+    var at = 0
+    var more = true
+    while more:
+        val reading = steps.begin_read_range(path, at, 65536)?
+        val ended = stepper.finish(reading)
+        if ended.is_err():
+            print "stepread: code {step_code(ended)}, longest step {stepper.longest_ms} ms ({fs.last_error()})"
+            return ended
+        val part = steps.result_read_range(reading)?
+        at = at + part.len()
+        more = part.len() > 0
+        ftp_release_chunk(part)
+    print "stepread: {at} bytes, longest step {stepper.longest_ms} ms"
+    steps.close()
+    Ok(())
+
+fn read_whole(fs: FtpRemoteFs, stepper: Stepper, path: text) -> Result<text, FsError>:
+    var out = ""
+    var more = true
+    while more:
+        val reading = fs.begin_read_range(path, out.len(), 4)?
+        stepper.finish(reading)?
+        val part = fs.result_read_range(reading)?
+        out = out + bytes_to_text(part)
+        more = part.len() > 0
+    Ok(out)
+
+fn table_operation(name: text, fs: FtpRemoteFs, stepper: Stepper, user: text, password: text, path: text) -> Result<i64, FsError>:
+    match name:
+        case "connect": fs.begin_connect(user, password)
+        case "list": fs.begin_list("/")
+        case "stat": fs.begin_stat(path)
+        case "read": fs.begin_read_range(path, 0, 4)
+        case "read inside": fs.begin_read_range(path, 4, 4)
+        case "mkdir": fs.begin_mkdir("/cancelled")
+        case "rename": fs.begin_rename("/cancelled", "/moved")
+        case "rmdir": fs.begin_remove("/moved", true)
+        case "open": fs.begin_write_begin("/upload", 0, true)
+        case _:
+            val opening = fs.begin_write_begin("/upload", 0, true)?
+            stepper.finish(opening)?
+            stepper.finish(fs.begin_write_chunk(opening, "XYZ".bytes())?)?
+            fs.begin_write_end(opening, true)
+
+# As in production. On a busy host a good login took 4.7 to 26.6 s (2026-12-23).
+val _TABLE_WAIT_MS: i64 = 30000
+
+# Names the place of a failure and what the server said there.
+fn told(place: text, fs: FtpRemoteFs, ended: Result<(), FsError>) -> Result<(), FsError>:
+    if ended.is_err():
+        print "  {place}: {fs.last_error()}"
+    ended
+
+# What an operation needs on the server. The cancel before this one may have
+# come too late, or in time. Whether this worked shows in the operation itself.
+fn prepare(name: text, fs: FtpRemoteFs, stepper: Stepper):
+    val away = if name == "mkdir": "/cancelled" elif name == "rename": "/moved" else: ""
+    val there = if name == "rename": "/cancelled" elif name == "rmdir": "/moved" else: ""
+    if away != "":
+        quietly(stepper, fs.begin_remove(away, true))
+    if there != "":
+        quietly(stepper, fs.begin_mkdir(there))
+
+fn quietly(stepper: Stepper, begun: Result<i64, FsError>):
+    if begun.is_ok():
+        stepper.finish(begun.unwrap())
+
+# Only a server without REST may refuse, and only the read that needs it.
+fn may_refuse(name: text, fs: FtpRemoteFs, error: FsError) -> bool:
+    name == "read inside" and errno_of(error) == ENOTSUP and not fs.client.has_feature("REST")
+
+# "" when all is right, "over" when the operation ended well within `point` steps.
+fn cancel_after(name: text, point: i64, addr: text, user: text, password: text, path: text, content: text) -> Result<text, FsError>:
+    val fs = FtpRemoteFs.connecting(addr, _TABLE_WAIT_MS)
+    val stepper = Stepper(steps: fs.steps(), longest_ms: 0)
+    if name != "connect":
+        told("login before it", fs, step_login(fs, stepper, user, password))?
+    prepare(name, fs, stepper)
+    val begun = table_operation(name, fs, stepper, user, password, path)
+    if begun.is_err():
+        print "  begin: {fs.last_error()}"
+    val handle = begun?
+    for _ in 0..point:
+        match fs.step(handle, 0):
+            case RemoteStep.Pending: remote_nap(0)
+            case _:
+                val said = fs.last_error()
+                val ended = fs.result(handle)
+                val refused = match ended:
+                    case Ok(_): ""
+                    case Err(error): if may_refuse(name, fs, error): "" else: "ended by itself, errno {errno_of(error)}: {said}"
+                fs.close()
+                return Ok(if refused == "": "over" else: refused)
+    fs.cancel(handle)
+    match stepper.finish(handle):
+        case Ok(_): return Ok("done after a cancel")
+        case Err(error):
+            if errno_of(error) != errno_of(FsError.Interrupted):
+                return Ok("errno {errno_of(error)}: {fs.last_error()}")
+    if name == "connect" and fs.is_connected():
+        return Ok("half a login counts as a connection")
+    if not fs.is_connected():
+        told("login after it", fs, step_login(fs, stepper, user, password))?
+    val reading = read_whole(fs, stepper, path)
+    if reading.is_err():
+        print "  read after it: {fs.last_error()}"
+    val seen = reading?
+    fs.close()
+    Ok(if seen == content: "" else: "the next read gives <{seen}>")
+
+fn run_step_table(addr: text, user: text, password: text, path: text) -> Result<(), FsError>:
+    val fs = FtpRemoteFs.connecting(addr, _TABLE_WAIT_MS)
+    val stepper = Stepper(steps: fs.steps(), longest_ms: 0)
+    step_login(fs, stepper, user, password)?
+    val content = read_whole(fs, stepper, path)?
+    fs.close()
+    var bad = 0
+    for name in ["connect", "list", "stat", "read", "read inside", "mkdir", "rename", "rmdir", "open", "commit"]:
+        var point = 0
+        var more = true
+        val started = time_now_monotonic_ms()
+        while more:
+            var why = "point {point} has no end"
+            more = point < 1000
+            match cancel_after(name, point, addr, user, password, path, content):
+                case Ok(found): why = if more: found else: why
+                case Err(error):
+                    why = "errno {errno_of(error)} outside the operation"
+                    more = false
+            if why == "over" or why.starts_with("ended by itself"):
+                more = false
+            if why != "" and why != "over":
+                bad = bad + 1
+                print "not ok: {name}, step {point}: {why}, {time_now_monotonic_ms() - started} ms after its first point"
+            point = point + 1
+        print "steptable: {name} cancelled at {point - 1} points"
+    if bad == 0: Ok(()) else: Err(FsError.Corrupt)
+
+fn run_cancel_table() -> i64:
+    var bad = 0
+    for operation in cancel_operations():
+        for mode in ["line", "step", "silent"]:
+            val found = cancel_everywhere(operation, mode)
+            if found.join("") != "{operation}: all right":
+                bad = bad + 1
+                print "not ok: {found.join("; ")}"
+    # Handles tell connections apart only when compiled code has this counter.
+    val one = FtpRemoteFs.connecting("127.0.0.1:1", 1000)
+    val other = FtpRemoteFs.connecting("127.0.0.1:1", 1000)
+    if one._handle == other._handle or one._handle == 0:
+        bad = bad + 1
+        print "not ok: two connections share their handles"
+    if bad == 0: print "PASS - cancel table"
+    bad
 
 fn main() -> i64:
     val args = cli_get_args()
     if args.len() < 6:
-        print "usage: ftp_conformance_main suite|range|write|abandon|drop|facade|timeouts <host:port> <user> <password> <path> [offset]"
+        print "usage: ftp_conformance_main suite|range|write|abandon|drop|facade|timeouts|stepsilent|stepcancel|stepread|steptable|canceltable <host:port> <user> <password> <path> [offset]"
         return 2
     if args[1] == "timeouts":
         return run_timeouts(args[2])
+    if args[1] == "canceltable":
+        return run_cancel_table()
+    if args[1].starts_with("step"):
+        val ended = match args[1]:
+            case "stepsilent": run_step_silent(args[2])
+            case "stepcancel": run_step_cancel(args[2], args[3], args[4], args[5])
+            case "steptable": run_step_table(args[2], args[3], args[4], args[5])
+            case _: run_step_read(args[2], args[3], args[4], args[5])
+        return if ended.is_ok(): 0 else: 1
     if args[1] == "facade":
         return run_facade(args[2], args[3], args[4], args[5])
     match FtpClient.connect(args[2], 5000):

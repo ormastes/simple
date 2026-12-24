@@ -263,7 +263,34 @@ done
 if [ "$LANE" = language-reference ] || [ "$LANE" = sspec ]; then
     printf '%s\n' "$SIMPLE_TOOL_DIR" "$WHOLE_TEST_RUNNER_SHA256" > runner-pin
 fi
+if [ "$LANE" = typed-queue ]; then
+    [ "$TYPED_QUEUE_WRITER:$TYPED_QUEUE_LINUX_DELEGATED_CGROUP" = staged-writer:delegated ] || exit 4
+fi
 "$cli" --version
+EOF
+
+# The staging script has its own selftest. This stub checks the hosted wiring:
+# arguments, the sourced roles, and that the lane runs inside the delegation.
+cat > hosted-queue-inputs <<'EOF'
+#!/bin/sh
+set -eu
+command=$1
+shift
+case "$command" in
+    stage)
+        [ "$1" = "$RUNNER_TEMP/typed-queue-inputs" ] && [ "$2" = "$SIMPLE_TOOL_DIR/simple_build_runner" ] &&
+            [ -x "$3" ] && [ "$4" = "$RUNNER_TEMP/typed-queue" ] && [ "$TYPED_QUEUE_MEMORY_BYTES" = 1048576 ] || exit 3
+        [ -d "$1" ] || exit 2
+        mkdir "$4"
+        echo 'export TYPED_QUEUE_WRITER=staged-writer' > "$4/inputs.env" ;;
+    delegate)
+        [ ! -e no-delegation ] || exit 2
+        : > "$1"
+        shift
+        export TYPED_QUEUE_LINUX_DELEGATED_CGROUP=delegated
+        exec "$@" ;;
+    *) exit 3 ;;
+esac
 EOF
 
 CLI_DIGEST=$(sed -n 's/^cli_digest=//p' output)
@@ -277,12 +304,19 @@ unset GH_TOKEN GITHUB_TOKEN
 
 check_hosted_lane() (
     variant=$1
-    export LANE=$2 TEST_MODE=interpreter DOWNLOAD_OUTCOME=success
+    export LANE=$2 TEST_MODE=interpreter DOWNLOAD_OUTCOME=success TYPED_QUEUE_MEMORY_BYTES=1048576
     lane_root="$fixture/hosted-$variant-$LANE"
     bundle="$lane_root/build/whole-test-lanes/p4-cli-bundle"
     mkdir -p "$bundle" "$lane_root/scripts/check"
     cp actions-ok/runtime.tar.gz "$bundle/"
     cp hosted-lane-runner "$lane_root/scripts/check/run-whole-test-lanes.shs"
+    cp hosted-queue-inputs "$lane_root/scripts/check/prepare-typed-queue-inputs.shs"
+    if [ "$variant" != no-inputs ]; then
+        mkdir "$lane_root/typed-queue-inputs"
+        echo receipt > "$lane_root/typed-queue-inputs/writer.env"
+    fi
+    [ "$variant" != lane-fails ] || printf '#!/bin/sh\nexit 7\n' > "$lane_root/scripts/check/run-whole-test-lanes.shs"
+    [ "$variant" != no-delegation ] || : > "$lane_root/no-delegation"
     receipt="$bundle/resolution-receipt.sdn"
     case "$variant" in
         missing) ;;
@@ -308,14 +342,17 @@ check_hosted_lane() (
         extra-duplicate)
             cp actions-ok/resolution-receipt.sdn "$receipt"
             printf '  transport_version2: "fixture one"\n  transport_version2: "fixture two"\n' >> "$receipt" ;;
-        matching) cp actions-ok/resolution-receipt.sdn "$receipt" ;;
+        matching|no-inputs|no-delegation|lane-fails) cp actions-ok/resolution-receipt.sdn "$receipt" ;;
         *) exit 2 ;;
     esac
     cd "$lane_root"
     export RUNNER_TEMP="$lane_root"
     rc=0
     sh "$fixture/hosted-lane.sh" > hosted.log 2>&1 || rc=$?
-    if [ "$LANE" = unit ] || [ "$variant" = matching ] || [ "$variant" = extra ]; then
+    if [ "$variant" = lane-fails ]; then
+        # A lane that started keeps its own status, never a zero-execution receipt.
+        [ "$rc" -eq 7 ] && [ ! -e blocked-receipt ] || { cat hosted.log >&2; exit 1; }
+    elif [ "$LANE" = unit ] || [ "$variant" = matching ] || [ "$variant" = extra ]; then
         [ "$rc" -eq 0 ] && [ ! -e blocked-receipt ] && grep -Fxq -- '--version' invocations || {
             cat hosted.log >&2
             exit 1
@@ -332,6 +369,10 @@ check_hosted_lane() (
         }
         if [ "$variant" = missing ] || [ "$variant" = symlink ]; then
             grep -Fxq 'blocked_reason: resolution receipt missing, empty or not regular' blocked-receipt
+        elif [ "$variant" = no-inputs ]; then
+            grep -Fxq 'blocked_reason: typed queue inputs unavailable' blocked-receipt
+        elif [ "$variant" = no-delegation ]; then
+            grep -Fxq 'blocked_reason: delegated cgroup unavailable' blocked-receipt
         else
             grep -Fxq 'blocked_reason: resolver receipt mismatch' blocked-receipt
         fi
@@ -353,4 +394,8 @@ check_hosted_lane second-root language-reference
 check_hosted_lane extra language-reference
 check_hosted_lane extra-duplicate language-reference
 check_hosted_lane duplicate typed-queue
+check_hosted_lane matching typed-queue
+check_hosted_lane no-inputs typed-queue
+check_hosted_lane no-delegation typed-queue
+check_hosted_lane lane-fails typed-queue
 check_hosted_lane stale unit
