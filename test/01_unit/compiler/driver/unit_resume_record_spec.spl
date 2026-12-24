@@ -36,7 +36,10 @@ use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_rec
 use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_v1}
 use compiler.driver.driver_unit_order_index_v1.{unit_order_fresh_flags_v1, unit_order_index_stamp_v1,
     unit_order_row_sha256_v1}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_hir_records_publish_v1,
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker,
+    native_file_worker_closure_incomplete_path_v1, native_file_worker_hir_records_publish_v1,
     native_file_worker_record_source_v1, native_file_worker_terminal_state_v1,
     native_file_worker_object_path_v1, native_file_worker_deps_read_v1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_inputs_v1}
@@ -87,10 +90,9 @@ fn ur_object(root: text, index: i64, kind: text) -> text:
             "native-capsule-result-v1\ncapsule-{index}\n{object_path}\n{file_size_raw(object_path)}\n{file_hash_sha256_or_empty(object_path)}\n")
     object_path
 
-# What a passed unit leaves in its two ledgers for row `index`, then the
-# worker's completion record. Returns whether a record was filed.
-fn ur_finish(dir: text, root: text, hir_queue: text, mir_queue: text, identity: text,
-        contents: [text], index: i64, kind: text, mir_state: text, with_part: bool) -> bool:
+# What a passed unit leaves in its two ledgers for row `index`.
+fn ur_rows(dir: text, root: text, hir_queue: text, mir_queue: text, identity: text,
+        contents: [text], index: i64, kind: text, mir_state: text, with_part: bool) -> text:
     val paths = ur_paths()
     val path = paths[index]
     val name = ur_names()[index]
@@ -115,6 +117,12 @@ fn ur_finish(dir: text, root: text, hir_queue: text, mir_queue: text, identity: 
         val _mp = file_atomic_write_bytes("{mir_queue}/{sha256_text(name)}.smfpart",
             smf_part_encode_v1(object_bytes, manifest))
     val _mt = hir_shard_recovery_terminal(mir_queue, "0/1+fork-m0", name, mir_state, object_path != "")
+    name
+
+# The same, then the worker's completion record. Returns whether one was filed.
+fn ur_finish(dir: text, root: text, hir_queue: text, mir_queue: text, identity: text,
+        contents: [text], index: i64, kind: text, mir_state: text, with_part: bool) -> bool:
+    val name = ur_rows(dir, root, hir_queue, mir_queue, identity, contents, index, kind, mir_state, with_part)
     unit_resume_record_publish_v1(dir, hir_queue, mir_queue, name)
 
 # Job 1: rows `finished` pass (object kind per row); the job then stops and
@@ -151,7 +159,47 @@ fn ur_record_file(dir: text, contents: [text], index: i64, identity: text) -> te
     unit_resume_record_path_v1(dir, unit_resume_key_v1(dir, ur_paths()[index],
         unit_order_row_sha256_v1(contents, [], index), stamp, identity))
 
+# One unit of a and b: a is finished, then the unit ends with `code` inside b.
+struct UrHalfUnit:
+    root: text
+    dir: text
+    hir_queue: text
+    mir_queue: text
+    code: i64
+    incomplete: bool
+
+impl CompileInvoker for UrHalfUnit:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val _a = ur_rows(self.dir, self.root, self.hir_queue, self.mir_queue, ur_identity(), ur_contents(), 0, "capsule", "PASS", false)
+        val _noted = unit_order_resume_note_picks_v1(self.dir, self.hir_queue, ur_identity(), ur_paths(), ur_contents(), ["src"], "", [ur_paths()[1]])
+        val _b = hir_shard_recovery_claim(self.hir_queue, hir_owner, ur_paths()[1], "hir-claim-1")
+        if self.incomplete:
+            val _m = file_write(native_file_worker_closure_incomplete_path_v1(self.mir_queue, ur_paths()[1]), "x")
+        self.code
+
+# Runs that unit in the worker loop. Which of a and b then have a record?
+fn ur_half_unit(tag: text, code: i64, incomplete: bool) -> [bool]:
+    val root = ur_root(tag)
+    val dir = unit_resume_dir_v1("", root, ur_producer())
+    val hir_queue = ur_queue(root, "queue-1")
+    val mir_queue = ur_queue(root, "mir-queue-1")
+    val _on = env_set("SIMPLE_UNIT_RESUME_DIR", dir)
+    val rc = native_file_unit_worker_loop_v1(UrHalfUnit(root: root, dir: dir, hir_queue: hir_queue,
+        mir_queue: mir_queue, code: code, incomplete: incomplete), "0/1", mir_queue, hir_queue)
+    val _off = env_set("SIMPLE_UNIT_RESUME_DIR", "")
+    assert_equal(rc, 1)
+    [file_exists(ur_record_file(dir, ur_contents(), 0, ur_identity())),
+        file_exists(ur_record_file(dir, ur_contents(), 1, ur_identity()))]
+
 describe "cross-job unit resume":
+    it "keeps the record of a finished module when its unit fails later":
+        # @req REQ-SSPEC-COMPILER
+        step("the unit crashes, fails or is stopped inside b: a has its record, b has none")
+        assert_equal(ur_half_unit("crash", 139, false), [true, false])
+        assert_equal(ur_half_unit("failed", 1, false), [true, false])
+        step("a unit with an incomplete closure files nothing")
+        assert_equal(ur_half_unit("incomplete", 0, true), [false, false])
+
     it "leaves the per-queue skip-fresh blind after the cache step (the defect)":
         # @req REQ-SSPEC-COMPILER
         step("a new job's queue is empty, so the queue-based skip marks nothing fresh")

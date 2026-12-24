@@ -109,6 +109,17 @@ Rules, each one found the hard way:
 - Measure with `test/03_system/net_service/net_service_cost.shs` (server CPU
   per echo: fresh, beside N idle connections, after they left; limit 1.5).
 
+## Password workers (2026-12-23)
+
+`net_service/password_pool.spl` is a field of the pump and is kept as one part.
+It must not know the pump or a session. It is walked only in batches that set its
+`used` flag (an idle pool cost 60 us per event before). A worker process has one
+event scope per check, with a root of its own. What the service's function for late
+answers changes is kept through `core.late`, in the batches that called it. In the interpreter an array inside an
+enum payload is a copy, so only the native proof
+(`test/03_system/net_service/password_pool.shs`) shows that the session's
+password buffer is wiped.
+
 ### What a connection slot costs, and the check that is still missing (2026-12-23)
 
 - A slot and its session live as long as the server: what a session

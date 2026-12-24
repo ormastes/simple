@@ -731,9 +731,9 @@ impl HirLowering:
         else:
             element
         val added: HirExpr = if method_name == "extend":
-            hir_float_slot_literal_v1(args[at].value, slot)
+            hir_float_slot_literal_v1(args[at].value, slot, self)
         else:
-            hir_float_element_literal_v1(args[at].value, element)
+            hir_float_element_literal_v1(args[at].value, element, self)
         self.validate_contextual_integer_slot(added, slot)
         var slotted: [HirCallArg] = []
         for i in 0..args.len():
@@ -1573,6 +1573,9 @@ impl HirLowering:
                 hir_args = self.check_call_arity(lowered_call_callee, hir_args, e.span)
                 if self.immutable_receiver_symbol_id >= 0:
                     self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
+                if val by_name = self.nested_fn_named_call_v1(lowered_call_callee, hir_args, hir_type_args, e.span):
+                    return by_name
+                self.warn_named_arg_function_value_v1(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
                 val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
@@ -1619,6 +1622,8 @@ impl HirLowering:
                     val mc_lowered_receiver = self.lower_static_owner_receiver(method_receiver_t)
                     self.note_foreign_method_return(mc_lowered_receiver, method_name_t, e.span)
                     self.check_char_int_method(mc_lowered_receiver, method_name_t, e.span)
+                    if method_name_t == "contains" or method_name_t == "index_of":
+                        self.warn_class_equality_v1("`{method_name_t}`", mc_lowered_receiver, mc_lowered_receiver, e.span)
                     val mc_static_resolution = self.declared_static_method_resolution(mc_lowered_receiver.kind, method_name_t)
                     val mc_enum_owner = self.declared_enum_constructor_owner(mc_lowered_receiver, mc_static_resolution)
                     # Same-owner instance method on a declared-type binding:
@@ -2159,7 +2164,9 @@ impl HirLowering:
                     if val found_def = self.symbols.get_symbol_raw(found_symbol.id):
                         match found_def.kind:
                             case SymbolKind.Variable | SymbolKind.Parameter: ()
-                            case _: self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
+                            case _:
+                                self.mark_import_name_use_v1(ident_name_t, found_symbol.id)
+                                self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
                     val named_var_kind = HirExprKind.NamedVar(found_symbol, display_name)
                     named_var_kind
                 else:
@@ -2411,6 +2418,11 @@ impl HirLowering:
                         case HirBinOp.And | HirBinOp.Or:
                             self.check_char_condition(lowered_left)
                             self.check_char_condition(lowered_right)
+                        case HirBinOp.Eq | HirBinOp.NotEq:
+                            if not self.warn_class_equality_v1("`==` or `!=`", lowered_left, lowered_right, e.span):
+                                self.warn_class_equality_v1("`==` or `!=`", lowered_right, lowered_left, e.span)
+                        case HirBinOp.In | HirBinOp.NotIn:
+                            self.warn_class_equality_v1("`in`", lowered_right, lowered_right, e.span)
                         case _: pass
                     # `a ** b` on a bare `T`: integer and float power differ and
                     # one generic body cannot tell which `T` it runs for
@@ -2548,6 +2560,8 @@ impl HirLowering:
                 val lowered_method_receiver = self.lower_static_owner_receiver(method_receiver_t)
                 self.note_foreign_method_return(lowered_method_receiver, method_name_t, e.span)
                 self.check_char_int_method(lowered_method_receiver, method_name_t, e.span)
+                if method_name_t == "contains" or method_name_t == "index_of":
+                    self.warn_class_equality_v1("`{method_name_t}`", lowered_method_receiver, lowered_method_receiver, e.span)
                 val fallback_static_resolution = self.declared_static_method_resolution(lowered_method_receiver.kind, method_name_t)
                 val fallback_enum_owner = self.declared_enum_constructor_owner(lowered_method_receiver, fallback_static_resolution)
                 # Same instance-method resolution as arm A above (both arms are
@@ -2682,7 +2696,8 @@ impl HirLowering:
                 val literal_arms: [HirMatchArm] = match self.u64_literal_arms_kind_v1(HirExprKind.MatchCase(hir_scrutinee, hir_arms), e.span):
                     case HirExprKind.MatchCase(_, typed_arms): typed_arms
                     case _: hir_arms
-                self.build_match_expr(hir_scrutinee, literal_arms, scrutinee.span)
+                # An integer arm beside a float arm is converted (decision 26).
+                self.build_match_expr(hir_scrutinee, self.float_join_match_arms_v1(literal_arms, e.span), scrutinee.span)
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
@@ -2742,7 +2757,7 @@ impl HirLowering:
                 self.contextual_integer_return_type = lambda_return_type
                 var hir_body = self.lower_hir_expr(body)
                 if val declared = lambda_return_type:
-                    hir_body = hir_float_slot_literal_v1(hir_body, declared)
+                    hir_body = hir_float_slot_literal_v1(hir_body, declared, self)
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
                 self.closure_first_symbol_id = enclosing_first_symbol_id
@@ -2823,6 +2838,7 @@ impl HirLowering:
                 for (name, value) in fields:
                     hir_fields = hir_fields.push((name, self.lower_hir_expr(value)))
                 val symbol = self.symbols.lookup_or_invalid(type_)
+                self.mark_import_name_use_v1(type_, symbol.id)
                 val hir_type = if symbol.is_valid():
                     HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
                 else:
@@ -2831,6 +2847,7 @@ impl HirLowering:
 
             case ExprKind.EnumLit(enum_, variant, payload):
                 val symbol = self.symbols.lookup_or_invalid(enum_)
+                self.mark_import_name_use_v1(enum_, symbol.id)
                 val hir_type = if symbol.is_valid():
                     HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
                 else:

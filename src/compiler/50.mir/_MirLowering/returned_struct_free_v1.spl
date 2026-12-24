@@ -526,6 +526,44 @@ fn rsf_same_place_v1(a: HirExpr, b: HirExpr) -> bool:
         case _:
             false
 
+fn rsf_may_be_same_place_v1(a: HirExpr, b: HirExpr, exact: bool) -> bool:
+    """`exact`: the indexes are equal literals or the same variable. Otherwise only two different
+    literals tell elements apart."""
+    match a.kind:
+        case HirExprKind.Unwrap(inner):
+            return rsf_may_be_same_place_v1(inner, b, exact)
+        case HirExprKind.Field(ra, fa, _):
+            match b.kind:
+                case HirExprKind.Field(rb, fb, _):
+                    return fa == fb and rsf_may_be_same_place_v1(ra, rb, exact)
+                case _: return false
+        case HirExprKind.Index(ra, ia):
+            match b.kind:
+                case HirExprKind.Index(rb, ib):
+                    if not rsf_may_be_same_place_v1(ra, rb, exact):
+                        return false
+                    val literals = rsf_literal_match_v1(ia, ib)
+                    if exact:
+                        return literals == 0 or rsf_same_place_v1(ia, ib)
+                    return literals != 1
+                case _: return false
+        case _:
+            rsf_same_place_v1(a, b)
+
+fn rsf_literal_match_v1(a: HirExpr, b: HirExpr) -> i64:
+    """0 for two equal literals, 1 for two different ones, -1 when one is no literal."""
+    match a.kind:
+        case HirExprKind.IntLit(x, _):
+            match b.kind:
+                case HirExprKind.IntLit(y, _): return if x == y: 0 else: 1
+                case _: ()
+        case HirExprKind.StringLit(x, _):
+            match b.kind:
+                case HirExprKind.StringLit(y, _): return if x == y: 0 else: 1
+                case _: ()
+        case _: ()
+    -1
+
 fn rsf_is_place_prefix_v1(candidate: HirExpr, place: HirExpr) -> bool:
     if rsf_same_place_v1(candidate, place):
         return true
@@ -1363,6 +1401,24 @@ fn rsf_collect_return_leaves_v1(body: HirBlock) -> [HirExpr]?:
     if leaves.len() == 0:
         return None
     Some(leaves)
+
+# reason: a yes/no answer about one function
+@allow(primitive_api)
+pub fn rsf_makes_every_result_v1(fn_def: HirFunction) -> bool:
+    """Every result of `fn_def` is an `Ok(..)` or `Err(..)` written in its own body, so
+    no other holder has its box. False also when the results cannot all be listed."""
+    if fn_def.is_async or rsf_has_body_hazard_v1(fn_def.body):
+        return false
+    val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+    leaves.len() > 0 and leaves.all(\leaf: rsf_is_result_literal_v1(leaf))
+
+fn rsf_is_result_literal_v1(leaf: HirExpr) -> bool:
+    match leaf.kind:
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name): name == "Ok" or name == "Err"
+                case _: false
+        case _: false
 
 fn rsf_type_is_primitive_scalar_v1(t: HirType) -> bool:
     """bool / integer / float: a field read of this type copies a word and hands out no block."""
@@ -7207,7 +7263,14 @@ impl MirLowering:
         native code, not in the interpreter. Reported once per binding.
         ponytail: a `me` method that writes is missed; a method symbol does not
         say that it is `me` (native_record_element_binding_shares_2026-12-23)."""
-        val sid = rsf_place_root_local_v1(target)
+        var place = target
+        match target.kind:
+            case HirExprKind.Field(base, _, _):
+                match base.kind:
+                    case HirExprKind.Unwrap(inner): place = inner
+                    case _: ()
+            case _: ()
+        val sid = rsf_place_root_local_v1(place)
         if not self.element_alias_lines.contains(sid):
             return
         val line = self.element_alias_lines[sid]
@@ -7217,7 +7280,93 @@ impl MirLowering:
         var name = "?"
         if val info = self.symbols.get_symbol_raw(sid):
             name = info.name
-        self.advisory("W-RECORD-ALIAS", "this write through `{name}` (bound at line {line}) also changes the array or dictionary it was read from; a later release gives `{name}` its own copy. Write to the element itself, or store `{name}` back", Some(target.span))
+        self.advisory("W-RECORD-ALIAS", "this write through `{name}` (bound at line {line}) also changes the place it was read from; a later release gives `{name}` its own copy. Write to the element itself, or store `{name}` back", Some(target.span))
+
+    fn optional_record_type_v1(local: LocalId) -> bool:
+        if val held = self.find_local_hir_type(local.id):
+            match held.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Named(symbol, _):
+                            if val info = self.symbols.get_symbol_raw(symbol.id):
+                                return info.kind == SymbolKind.Struct
+                        case _: ()
+                case _: ()
+        false
+
+    me note_container_write_v1(target: HirExpr, line: i64):
+        """`xs[0].a = 9` also changes a record that was read from `xs[0]` before. A negative line stands
+        for a write that may be elsewhere: another index, or inside a call."""
+        if self.element_alias_places.len() == 0:
+            return
+        var at = target
+        while true:
+            match at.kind:
+                case HirExprKind.Field(base, _, _) | HirExprKind.Unwrap(base): at = base
+                case HirExprKind.Index(base, _): at = base
+                case _: return
+            for sid in self.element_alias_places.keys():
+                if self.element_alias_lines[sid] < 0:
+                    continue
+                if rsf_may_be_same_place_v1(at, self.element_alias_places[sid], true):
+                    self.element_alias_changed[sid] = line
+                elif not self.element_alias_changed.contains(sid) and rsf_may_be_same_place_v1(at, self.element_alias_places[sid], false):
+                    self.element_alias_changed[sid] = -line
+
+    me note_container_call_v1(receiver: HirExpr, args: [HirCallArg], resolution: MethodResolution, line: i64):
+        """A `me` method on the container, or on the object that holds it, may write to its records.
+        ponytail: only methods of this module; an imported one is not counted."""
+        match resolution:
+            case InstanceMethod(_, method_id):
+                if self.module_me_methods.contains(method_id.id):
+                    self.note_possible_write_v1(receiver, line)
+                self.note_mut_args_v1(method_id.id, args, 1, line)
+            case _: ()
+
+    me note_container_args_v1(callee: HirExpr, args: [HirCallArg], line: i64):
+        """A `mut` parameter may write to the records of the container it gets.
+        ponytail: only functions of this module; an imported one has no parameter list here."""
+        match callee.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                self.note_mut_args_v1(symbol.id, args, 0, line)
+            case _: ()
+
+    me note_mut_args_v1(callee: i64, args: [HirCallArg], receivers: i64, line: i64):
+        if not self.module_fn_params.has(callee):
+            return
+        val params = self.module_fn_params[callee]
+        for i in 0..args.len():
+            if i + receivers < params.len() and params[i + receivers].is_mutable:
+                self.note_possible_write_v1(args[i].value, line)
+
+    me note_possible_write_v1(owner: HirExpr, line: i64):
+        for sid in self.element_alias_places.keys():
+            if self.element_alias_lines[sid] < 0 or self.element_alias_changed.contains(sid):
+                continue
+            var at = self.element_alias_places[sid]
+            var walking = true
+            while walking:
+                if rsf_may_be_same_place_v1(owner, at, false):
+                    self.element_alias_changed[sid] = -line
+                match at.kind:
+                    case HirExprKind.Field(base, _, _) | HirExprKind.Unwrap(base): at = base
+                    case HirExprKind.Index(base, _): at = base
+                    case _: walking = false
+
+    me warn_element_alias_read_v1(sid: i64, span: Span):
+        if not self.element_alias_changed.contains(sid):
+            return
+        val written = self.element_alias_changed[sid]
+        self.element_alias_changed.remove(sid)
+        val line = self.element_alias_lines[sid]
+        self.element_alias_lines[sid] = -1
+        var name = "?"
+        if val info = self.symbols.get_symbol_raw(sid):
+            name = info.name
+        if written < 0:
+            self.advisory("W-RECORD-ALIAS-POSSIBLE", "line {0 - written} may have changed `{name}` (bound at line {line}) through the place it was read from; a later release gives `{name}` its own copy", Some(span))
+        else:
+            self.advisory("W-RECORD-ALIAS", "the write at line {written} also changed `{name}` (bound at line {line}), which was read from there; a later release gives `{name}` its own copy", Some(span))
 
     me rsf_inline_lambda_operand_ok_v1(expr: HirExpr, sid: i64, root_layout: text, lets: Dict<i64, HirStmt>) -> bool:
         if struct_param_builtin_operand_v1(expr, lets, self.symbols, 0):

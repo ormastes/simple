@@ -3,6 +3,7 @@
 # plus the RFC 2577 admission rule against bounce attacks.
 
 use std.common.net.addr.{IpAddr, ip_addr_parse, ip_addr_to_bytes}
+use std.common.net.peer_address.{addr_port_split}
 use std.common.text_bytes.{text_to_bytes}
 use std.common.ftp.wire_text.{ftp_decimal, ftp_find_byte, ftp_text_slice}
 
@@ -126,30 +127,6 @@ fn _address_bytes(host: text) -> [u8]:
         case Ok(addr): ip_addr_to_bytes(addr)
         case Err(_): []
 
-pub fn ftp_addr_split(addr: text) -> Result<FtpDataAddr, text>:
-    """Split `1.2.3.4:21` or `[::1]:21`; the host must be a literal address."""
-    val bytes = text_to_bytes(addr)
-    var colon = bytes.len() - 1
-    while colon >= 0 and (bytes[colon] as i64) != 58:
-        colon = colon - 1
-    if colon < 1:
-        return Err("address has no port")
-    val port = ftp_decimal(bytes, colon + 1, bytes.len(), 65535)
-    if port < 0:
-        return Err("address port is malformed")
-    var first = 0
-    var last = colon
-    if (bytes[0] as i64) == 91:
-        if (bytes[colon - 1] as i64) != 93:
-            return Err("address bracket is not closed")
-        first = 1
-        last = colon - 1
-    val host = ftp_text_slice(bytes, first, last)
-    val size = _address_bytes(host).len()
-    if size == 0 or (size == 16) != (first == 1):
-        return Err("address is not a literal IP address")
-    Ok(FtpDataAddr(host: host, port: port))
-
 # ::ffff:a.b.c.d names the same peer as a.b.c.d on a dual-stack socket.
 fn _same_address(a: [u8], b: [u8]) -> bool:
     val left = _unmapped(a)
@@ -178,10 +155,10 @@ pub fn ftp_data_addr_admitted(control_peer: text, requested: text) -> bool:
     """RFC 2577: a data connection may only involve the control peer's own
     address and a port of 1024 or above. Both arguments are `host:port` with a
     literal host; anything else is refused."""
-    match ftp_addr_split(control_peer):
+    match addr_port_split(control_peer):
         case Err(_): false
         case Ok(peer):
-            match ftp_addr_split(requested):
+            match addr_port_split(requested):
                 case Err(_): false
                 case Ok(wanted):
                     wanted.port >= 1024 and _same_address(_address_bytes(peer.host), _address_bytes(wanted.host))

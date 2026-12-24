@@ -18,6 +18,14 @@
 # opt in (check-shs-host-constructs.shs, check-no-global-git-config-write.shs,
 # stage2-build-input-app-dirs-check.shs); the executed programs stay BASE's.
 #
+# Gate input is blob bytes: every file this launcher writes for a gate to read
+# or run (the candidate tree, the candidate script data, the BASE programs) is
+# written with no attribute or conversion and then hashed against the blob id
+# of its index entry. A file that is missing, extra or different stops the run.
+# The gates are started with the same attribute source and configuration, so a
+# gate that writes files from a commit with checkout-index gets blob bytes too.
+# Archive-based gates are handled by the workflow job.
+#
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
 #       [--candidate-ref <PR_MERGE_SHA>] [--tier local] [--range <B..H>]
@@ -102,6 +110,110 @@ overlay_shrink_only_baselines() {
     done
 }
 
+# export_neutral_git_environment REPO
+# Every Git command started after this call, the gates included, reads no
+# attribute from a tree, an index or a working file and applies no line-ending
+# default. Set for the process, never written to a repository.
+export_neutral_git_environment() {
+    ng_empty=$(git -C "$1" hash-object -t tree --stdin < /dev/null) || die "cannot name the empty tree"
+    ng_count=${GIT_CONFIG_COUNT:-0}
+    case "$ng_count" in *[!0-9]*) die "GIT_CONFIG_COUNT is not a number" ;; esac
+    eval "GIT_CONFIG_KEY_$ng_count=core.autocrlf GIT_CONFIG_VALUE_$ng_count=false"
+    eval "export GIT_CONFIG_KEY_$ng_count GIT_CONFIG_VALUE_$ng_count"
+    ng_count=$((ng_count + 1))
+    eval "GIT_CONFIG_KEY_$ng_count=core.attributesFile GIT_CONFIG_VALUE_$ng_count=/dev/null"
+    eval "export GIT_CONFIG_KEY_$ng_count GIT_CONFIG_VALUE_$ng_count"
+    GIT_CONFIG_COUNT=$((ng_count + 1)) GIT_ATTR_SOURCE=$ng_empty GIT_ATTR_NOSYSTEM=1
+    export GIT_CONFIG_COUNT GIT_ATTR_SOURCE GIT_ATTR_NOSYSTEM
+}
+
+# materialize_index_blobs TROOT DEST WORK KIND [PATHSPEC...]
+# Write the stage-0 entries of TROOT's index (GIT_INDEX_FILE if the caller set
+# it) under DEST as their blob bytes. KIND all = every entry type, regular =
+# regular files only. Skip-worktree entries (outside a sparse cone) are left
+# out, as checkout-index leaves them out. The write runs with an empty
+# attribute source and conversion-neutral configuration; the proof is the pass
+# after it: each regular file is hashed unfiltered and must equal the blob id
+# of its entry. That holds for any Git version and any host setting, so a
+# setup this launcher cannot neutralise stops the run instead of passing.
+materialize_index_blobs() {
+    mb_troot=$1 mb_dest=$2 mb_work=$3 mb_kind=$4
+    shift 4
+    mkdir -p "$mb_work" || die "cannot create $mb_work"
+    git -C "$mb_troot" -c core.quotePath=false ls-files -t --stage -- "$@" > "$mb_work/entries" ||
+        die "cannot list index entries"
+    awk -v kind="$mb_kind" -v write="$mb_work/write" -v want="$mb_work/want" '
+        { tab = index($0, "\t"); p = substr($0, tab + 1); split(substr($0, 1, tab - 1), m, " ") }
+        m[4] != "0" { bad = 1; next }
+        m[1] != "H" { next }
+        m[2] == "100644" || m[2] == "100755" { print p > write; print m[3] "\t" p > want; next }
+        kind == "all" { print p > write }
+        END { exit bad }' "$mb_work/entries" || die "index has unmerged entries"
+    [ -s "$mb_work/want" ] || die "index has no regular file to materialise"
+    mb_empty=$(git -C "$mb_troot" hash-object -t tree --stdin < /dev/null) || die "cannot name the empty tree"
+    GIT_ATTR_SOURCE=$mb_empty GIT_ATTR_NOSYSTEM=1 git -C "$mb_troot" \
+        -c core.autocrlf=false -c core.attributesFile=/dev/null -c checkout.workers=0 \
+        checkout-index --prefix="$mb_dest/" --stdin < "$mb_work/write" ||
+        die "cannot materialise index entries"
+    files_equal_blobs "$mb_troot" "$mb_dest" "$mb_work"
+}
+
+# files_equal_blobs TROOT DIR WORK — WORK/want holds "<blob id>\t<path>" rows;
+# every DIR/<path> must exist and hash, unfiltered, to its blob id.
+files_equal_blobs() {
+    fb_gitdir=$(git -C "$1" rev-parse --absolute-git-dir) || die "cannot locate the Git directory"
+    fb_want=$(wc -l < "$3/want") || die "cannot count the index entries"
+    # Four hashers over consecutive slices; the slices are joined in order.
+    rm -f -- "$3"/slice.* && cut -f 2- "$3/want" | split -l "$(( fb_want / 4 + 1 ))" - "$3/slice." ||
+        die "cannot slice the index entries"
+    fb_pids=""
+    for fb_slice in "$3"/slice.*; do
+        ( cd "$2" && git --git-dir="$fb_gitdir" hash-object --no-filters --stdin-paths < "$fb_slice" ) \
+            > "$fb_slice.got" 2> "$fb_slice.err" &
+        fb_pids="$fb_pids $!"
+    done
+    fb_failed=0
+    for fb_pid in $fb_pids; do wait "$fb_pid" || fb_failed=1; done
+    [ "$fb_failed" -eq 0 ] ||
+        die "materialised file missing or unreadable: $(cat "$3"/slice.*.err | head -n 1)"
+    cat "$3"/slice.*.got > "$3/got" && fb_got=$(wc -l < "$3/got") && [ "$fb_want" -eq "$fb_got" ] ||
+        die "materialised file count differs from the index"
+    fb_bad=$(paste "$3/got" "$3/want" | awk -F '\t' '$1 != $2 { n++; if (n <= 5) printf " %s", $3 }
+        END { if (n) printf " (%d file(s))", n }')
+    [ -z "$fb_bad" ] || die "materialised bytes differ from the blob:$fb_bad"
+    echo "run-trusted-base-gate: $fb_want file(s) under $2 equal their blobs"
+}
+
+# extract_base_gate_programs TROOT BASE WORK
+# Install BASE's scripts/check and config/check into TROOT (the caller removed
+# the candidate's) as blob bytes, then compare the result with BASE: a program
+# that is missing, extra or different stops the run.
+extract_base_gate_programs() {
+    xb_troot=$1 xb_base=$2 xb_work=$3
+    mkdir -p "$xb_work" || die "cannot create $xb_work"
+    (
+        GIT_INDEX_FILE="$xb_work/index"
+        export GIT_INDEX_FILE
+        git -C "$xb_troot" read-tree --empty &&
+            git -C "$xb_troot" read-tree --no-sparse-checkout --prefix=scripts/check/ "$xb_base:scripts/check" &&
+            git -C "$xb_troot" read-tree --no-sparse-checkout --prefix=config/check/ "$xb_base:config/check" ||
+            die "cannot read the BASE gate programs"
+        materialize_index_blobs "$xb_troot" "$xb_troot" "$xb_work" all scripts/check config/check
+    ) || exit 2
+    base_gate_programs_complete "$xb_troot" "$xb_work"
+}
+
+# base_gate_programs_complete TROOT WORK — the two overlay directories hold
+# exactly the BASE entries (WORK/write) and each regular one equals its blob.
+base_gate_programs_complete() {
+    LC_ALL=C sort "$2/write" > "$2/base.paths"
+    ( cd "$1" && find scripts/check config/check ! -type d | LC_ALL=C sort ) > "$2/tree.paths" ||
+        die "cannot list the extracted gate programs"
+    bp_diff=$(LC_ALL=C comm -3 "$2/base.paths" "$2/tree.paths" | tr -d '\t' | head -n 5 | tr '\n' ' ')
+    [ -z "$bp_diff" ] || die "gate programs missing from or added to the BASE set: $bp_diff"
+    files_equal_blobs "$1" "$1" "$2"
+}
+
 # export_candidate_shs_data TROOT DEST
 # Candidate scripts as DATA (bug trusted_base_gate_new_scripts_check_file_unscanned):
 # the BASE overlay replaces the candidate's scripts/check, so a BASE checker that
@@ -111,22 +223,13 @@ overlay_shrink_only_baselines() {
 # executed: the dispatcher still runs BASE's programs from TROOT, and only
 # checkers that read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against BASE.
 # Skip-worktree entries (outside the CI job's sparse cone) are not materialised
-# in the trusted tree either, so they are left out (checkout-index refuses them).
+# in the trusted tree either, so they are left out.
 export_candidate_shs_data() {
     ec_troot=$1 ec_dest=$2
     mkdir "$ec_dest" || die "cannot create $ec_dest"
-    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- \
-        'scripts/*.shs' 'scripts/*.sh' 'scripts/*.spl' 'config/*.shs' \
-        > "$ec_dest.idx" || die "cannot list candidate script data"
-    awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
-        m[4] != "0" { bad = 1; next }
-        m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print p }
-        END { exit bad }' "$ec_dest.idx" > "$ec_dest.list" ||
-        die "candidate script data has unmerged index entries"
-    [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ script data"
-    git -C "$ec_troot" checkout-index --prefix="$ec_dest/" --stdin < "$ec_dest.list" ||
-        die "cannot export candidate script data"
-    rm -f -- "$ec_dest.idx" "$ec_dest.list"
+    materialize_index_blobs "$ec_troot" "$ec_dest" "$ec_dest.work" regular \
+        'scripts/*.shs' 'scripts/*.sh' 'scripts/*.spl' 'config/*.shs'
+    rm -rf -- "$ec_dest.work"
 }
 
 # selftest_ratchet ROOT BASELINE — toy ratchet with the real gates' verdict
@@ -157,7 +260,7 @@ run_selftest() (
     # command reach a real repository.
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
-        TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
+        GIT_ATTR_SOURCE TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
     export GIT_ATTR_NOSYSTEM=1
     g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
@@ -178,7 +281,8 @@ run_selftest() (
         t="$st/t-$c_name"; w="$st/w-$c_name"; mkdir -p "$w"
         g worktree add -q --detach "$t" HEAD || return 2
         rm -rf -- "$t/scripts/check" "$t/config/check"
-        git -C "$r" archive "$base" scripts/check config/check | tar -xf - -C "$t"
+        ( extract_base_gate_programs "$t" "$base" "$w/programs" ) > "$w/log" 2>&1 || {
+            echo "selftest: $c_name: BASE programs: $(cat "$w/log")"; return 1; }
         ( overlay_shrink_only_baselines "$r" "$base" "$t" "$w" scripts/check/demo_baseline.txt ) > "$w/log" 2>&1 || {
             echo "selftest: $c_name: overlay errored: $(cat "$w/log")"; return 1; }
         selftest_ratchet "$t" "$t/scripts/check/demo_baseline.txt" "$w"
@@ -233,7 +337,8 @@ run_selftest() (
         t="$st/dt-$c_name"
         gd worktree add -q --detach "$t" HEAD || return 2
         rm -rf -- "$t/scripts/check" "$t/config/check"
-        git -C "$d" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        ( extract_base_gate_programs "$t" "$c_base" "$st/dprog-$c_name" ) > "$st/dlog-$c_name" 2>&1 || {
+            echo "selftest: $c_name: BASE programs: $(cat "$st/dlog-$c_name")"; return 1; }
         # Emulate the CI job's sparse cone: a skip-worktree entry is not exported.
         if [ -n "$c_sparse" ]; then
             git -C "$t" update-index --skip-worktree -- "$c_sparse" && rm -f -- "$t/$c_sparse" || return 2
@@ -299,7 +404,7 @@ run_selftest() (
             [ "$(git -C "$t" write-tree)" = "$c_tree" ] || {
                 echo "selftest: ERROR $c_name: clone does not match the candidate index"; return 2; }
         rm -rf -- "$t/scripts/check" "$t/config/check" &&
-            gg archive "$c_base" scripts/check config/check | tar -xf - -C "$t" || {
+            ( extract_base_gate_programs "$t" "$c_base" "$st/gprog-$c_name" ) > "$st/glog-$c_name" 2>&1 || {
                 echo "selftest: ERROR $c_name: cannot materialize the BASE overlay"; return 2; }
         gg cat-file blob "$c_base:scripts/check/check-no-global-git-config-write.shs" |
             cmp -s - "$t/scripts/check/check-no-global-git-config-write.shs" || {
@@ -338,12 +443,221 @@ run_selftest() (
     gitcfg_case gitcfg-neutered-checker-not-trusted "$gbase" 1 "$addgitbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-no-global-git-config-write.shs" ||
         fails=$((fails + 1))
     gitcfg_case gitcfg-src-still-scanned "$gbase" 1 "$addgitsrc" || fails=$((fails + 1))
+    gitcfg_case gitcfg-script-data-bytes "$gbase" 1 "git config core.safecrlf false; $addgitbad; git add scripts; printf '*.shs text eol=crlf\n' > scripts/check/.gitattributes" ||
+        fails=$((fails + 1))
+
+    # Gate input is blob bytes, whatever attribute rule the candidate or the
+    # host carries. Entries are written to the index directly, so the fixture
+    # blobs are exactly the bytes named here. The scanner is a toy whole-line
+    # match; the tree is built by the launcher's own functions.
+    b="$st/brepo"
+    gb() { git -C "$b" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    put() {
+        put_oid=$(printf "$2" | gb hash-object -w --no-filters --stdin) &&
+            gb update-index --add --cacheinfo "100644,$put_oid,$1"
+    }
+    mkdir -p "$b"
+    init_selftest_repo "$b" &&
+        gb config --local filter.selftest.smudge 'tr A-Z a-z' &&
+        gb config --local filter.selftest.clean cat &&
+        put .gitattributes '*.txt text\n' && put src/ok.txt 'fine\n' &&
+        put scripts/check/ok.shs '#!/bin/sh\necho ok\n' && put scripts/check/data.txt 'row\n' &&
+        put config/check/keep.sdn 'x\n' && gb commit -q -m base ||
+        { rm -rf "$st"; echo "selftest: ERROR — blob fixture repository"; return 2; }
+    bbase=$(gb rev-parse HEAD)
+    # blob_case NAME EXPECT SETUP [HOST_RULE] — EXPECT is the scanner's exit
+    # status (1 = it saw the marked line) or "stop" (the launcher must refuse).
+    blob_case() {
+        c_name=$1 c_expect=$2 c_setup=$3 c_host=${4:-}
+        gb read-tree "$bbase" && eval "$c_setup" && gb commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/bt-$c_name"
+        git -C "$b" worktree add -q --no-checkout --detach "$t" HEAD && git -C "$t" read-tree HEAD || return 2
+        [ -z "$c_host" ] || { mkdir -p "$b/.git/info" && printf '%s\n' "$c_host" > "$b/.git/info/attributes"; }
+        ( materialize_index_blobs "$t" "$t" "$st/bw-$c_name" all ) > "$st/blog-$c_name" 2>&1
+        c_rc=$?
+        rm -f -- "$b/.git/info/attributes"
+        if [ "$c_rc" -ne 0 ]; then
+            c_rc=stop
+        elif grep -rlxE 'BAD( [$]Id[$])?' "$t/src" > /dev/null; then
+            c_rc=1
+        fi
+        if [ "$c_rc" != "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: got $c_rc, expected $c_expect ($(tail -n 1 "$st/blog-$c_name"))"
+            return 1
+        fi
+        echo "selftest: ok $c_name ($c_rc)"
+    }
+    blob_case bytes-1 1 "put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-2 1 "put .gitattributes '*.txt text eol=crlf\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-3 1 "put .gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/a.txt 'BAD\n'" ||
+        fails=$((fails + 1))
+    blob_case bytes-4 1 "put .gitattributes '*.txt ident\n'; put src/a.txt 'BAD \$Id\$\n'" || fails=$((fails + 1))
+    blob_case bytes-5 1 "put .gitattributes '*.txt filter=selftest\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-6 1 "put src/sub/.gitattributes '*.txt text eol=crlf\n'; put src/sub/a.txt 'BAD\n'" ||
+        fails=$((fails + 1))
+    blob_case bytes-7 1 "put src/sub/.gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/sub/a.txt 'BAD\n'" ||
+        fails=$((fails + 1))
+    blob_case bytes-8 0 "put .gitattributes '*.txt text eol=lf\n*.md text\n'; put src/sub/.gitattributes '*.bin -text\n'; put src/a.txt 'fine\n'" ||
+        fails=$((fails + 1))
+    blob_case bytes-9 stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
+    # A gate that writes files from a commit itself (private index, plain
+    # checkout-index) gets blob bytes in the environment the launcher exports.
+    gb read-tree "$bbase" &&
+        put .gitattributes '*.t1 text eol=crlf\n*.t2 working-tree-encoding=UTF-16\n*.t3 ident\n*.t4 filter=selftest\n' &&
+        put src/a.t1 'BAD\n' && put src/a.t2 'BAD\n' && put src/a.t3 'BAD $Id$\n' && put src/a.t4 'BAD\n' &&
+        put src/sub/.gitattributes '*.t5 text eol=crlf\n' && put src/sub/a.t5 'BAD\n' &&
+        gb commit -q -m gate-reads-commit || { rm -rf "$st"; echo "selftest: ERROR — commit fixture"; return 2; }
+    if (
+        export_neutral_git_environment "$b"
+        GIT_INDEX_FILE="$st/gate.index"; export GIT_INDEX_FILE
+        git -C "$b" read-tree HEAD && mkdir "$st/gate-tree" &&
+            git -C "$b" ls-files -- src > "$st/gate.paths" &&
+            git -C "$b" checkout-index --prefix="$st/gate-tree/" --stdin < "$st/gate.paths" || exit 1
+        while IFS= read -r c_path; do
+            git -C "$b" cat-file blob "HEAD:$c_path" | cmp -s - "$st/gate-tree/$c_path" || exit 1
+        done < "$st/gate.paths"
+    ) > "$st/gate.log" 2>&1; then
+        echo "selftest: ok gate-reads-commit"
+    else
+        echo "selftest: FAIL gate-reads-commit: a file written by a gate differs from its blob"
+        fails=$((fails + 1))
+    fi
+    # prog_case NAME EXPECT EDIT [HOST_RULE] — extract the BASE programs, apply
+    # EDIT to the extracted tree, then compare it with BASE again.
+    prog_case() {
+        c_name=$1 c_expect=$2 c_edit=$3 c_host=${4:-}
+        t="$st/pt-$c_name"
+        git -C "$b" worktree add -q --no-checkout --detach "$t" "$bbase" || return 2
+        [ -z "$c_host" ] || { mkdir -p "$b/.git/info" && printf '%s\n' "$c_host" > "$b/.git/info/attributes"; }
+        ( extract_base_gate_programs "$t" "$bbase" "$st/pw-$c_name" &&
+            cd "$t" && eval "$c_edit" && base_gate_programs_complete "$t" "$st/pw-$c_name"
+        ) > "$st/plog-$c_name" 2>&1
+        c_rc=$?
+        rm -f -- "$b/.git/info/attributes"
+        [ "$c_rc" -eq 0 ] && c_rc=ok || c_rc=stop
+        if [ "$c_rc" != "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: got $c_rc, expected $c_expect ($(tail -n 1 "$st/plog-$c_name"))"
+            return 1
+        fi
+        echo "selftest: ok $c_name ($c_rc)"
+    }
+    prog_case programs-intact ok ":" || fails=$((fails + 1))
+    prog_case programs-file-dropped stop "rm scripts/check/ok.shs" || fails=$((fails + 1))
+    prog_case programs-file-changed stop "echo 'exit 0' >> scripts/check/ok.shs" || fails=$((fails + 1))
+    prog_case programs-file-added stop "echo x > config/check/extra.sdn" || fails=$((fails + 1))
+    prog_case programs-bytes stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
+    # Each check behind the comparison stops the run on its own, with its own
+    # message: an empty selection, a file that cannot be hashed, a short hash
+    # list (git is replaced by a wrapper whose hash-object prints nothing).
+    # check_case NAME MESSAGE SCRIPT
+    check_case() {
+        ( eval "$3" ) > "$st/clog-$1" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -eq 0 ] || ! grep -Fq -- "$2" "$st/clog-$1"; then
+            echo "selftest: FAIL $1: rc=$c_rc, expected a stop with '$2' ($(tail -n 1 "$st/clog-$1"))"
+            return 1
+        fi
+        echo "selftest: ok $1 (stop)"
+    }
+    t="$st/ct"
+    real_git=$(command -v git) && mkdir "$st/shim" &&
+        printf '#!/bin/sh\nfor a do [ "$a" != hash-object ] || exit 0; done\nexec "%s" "$@"\n' "$real_git" > "$st/shim/git" &&
+        chmod +x "$st/shim/git" &&
+        git -C "$b" worktree add -q --no-checkout --detach "$t" "$bbase" && git -C "$t" read-tree "$bbase" &&
+        ( materialize_index_blobs "$t" "$t" "$st/cw" all ) > "$st/clog" 2>&1 ||
+        { rm -rf "$st"; echo "selftest: ERROR — check fixture tree"; return 2; }
+    check_case bytes-10 'index has no regular file to materialise' \
+        "materialize_index_blobs '$t' '$st/c10' '$st/cw10' regular 'absent/*'" || fails=$((fails + 1))
+    rm -f -- "$t/src/ok.txt"
+    check_case bytes-11 'materialised file missing or unreadable' "files_equal_blobs '$t' '$t' '$st/cw'" ||
+        fails=$((fails + 1))
+    printf 'fine\n' > "$t/src/ok.txt"
+    check_case bytes-12 'materialised file count differs from the index' \
+        "PATH='$st/shim':\$PATH; files_equal_blobs '$t' '$t' '$st/cw'" || fails=$((fails + 1))
+    for wt in "$st"/bt-* "$st"/pt-* "$st/ct"; do [ -d "$wt" ] && git -C "$b" worktree remove --force "$wt" 2>/dev/null; done
+
+    # The launcher itself, run on a fixture repository. BASE's tier runner is
+    # a stand-in that writes files from the commit with a plain checkout-index
+    # and reads the trusted tree; every file of both must equal its blob.
+    self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+    e="$st/erepo"
+    ge() { git -C "$e" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    eput() {
+        put_oid=$(printf "$2" | ge hash-object -w --no-filters --stdin) &&
+            ge update-index --add --cacheinfo "100644,$put_oid,$1"
+    }
+    protected=config/check/bootstrap_protected_scripts
+    mkdir -p "$e/config/check" "$e/scripts" "$st/e-tmp"
+    cat > "$st/e-runner" <<'RUNNER'
+#!/bin/sh
+set -eu
+r=$RUN_GATE_TIER_ROOT
+w=$(mktemp -d "${TMPDIR:-/tmp}/fixture-runner.XXXXXX")
+GIT_INDEX_FILE="$w/index"
+export GIT_INDEX_FILE
+git -C "$r" read-tree HEAD
+mkdir "$w/tree"
+git -C "$r" ls-files -- src > "$w/paths"
+git -C "$r" checkout-index --prefix="$w/tree/" --stdin < "$w/paths"
+n=0
+while IFS= read -r p; do
+    git -C "$r" cat-file blob "HEAD:$p" > "$w/blob"
+    cmp -s "$w/blob" "$w/tree/$p" || { echo "fixture-runner: written $p differs from its blob"; exit 1; }
+    cmp -s "$w/blob" "$r/$p" || { echo "fixture-runner: trusted $p differs from its blob"; exit 1; }
+    n=$((n + 1))
+done < "$w/paths"
+rm -rf -- "$w"
+[ "$n" -eq 6 ] || { echo "fixture-runner: $n of 6 file(s) checked"; exit 1; }
+echo "fixture-runner: ok"
+RUNNER
+    printf 'bootstrap_protected_scripts |path, banner_kind, sha256, syntax_shell|\n    scripts/p.sh, sh, %064d, sh\n' 0 \
+        > "$e/$protected.sdn"
+    : > "$e/$protected.xxh3_0000000000000000.csm"
+    printf '#!/bin/sh\n' > "$e/scripts/p.sh"
+    init_selftest_repo "$e" && ge config --local core.hooksPath /dev/null &&
+        ge config --local filter.selftest.smudge 'tr A-Z a-z' && ge config --local filter.selftest.clean cat &&
+        put_oid=$(ge hash-object -w --no-filters -- "$st/e-runner") &&
+        ge update-index --add --cacheinfo "100644,$put_oid,scripts/check/run-gate-tier.shs" &&
+        put_oid=$(ge hash-object -w --no-filters -- "$e/$protected.sdn") &&
+        ge update-index --add --cacheinfo "100644,$put_oid,$protected.sdn" &&
+        eput "$protected.xxh3_0000000000000000.csm" '' && eput scripts/p.sh '#!/bin/sh\n' &&
+        eput config/check/must_check_gates.sdn 'x\n' && ge commit -q -m base &&
+        ebase=$(ge rev-parse HEAD) &&
+        eput .gitattributes '*.t1 text eol=crlf\n*.t2 working-tree-encoding=UTF-16\n*.t3 ident\n*.t4 filter=selftest\n' &&
+        eput src/a.t1 'BAD\n' && eput src/a.t2 'BAD\n' && eput src/a.t3 'BAD $Id$\n' && eput src/a.t4 'BAD\n' &&
+        eput src/sub/.gitattributes '*.t5 text eol=crlf\n' && eput src/sub/a.t5 'BAD\n' &&
+        ge commit -q -m candidate && ehead=$(ge rev-parse HEAD) ||
+        { rm -rf "$st"; echo "selftest: ERROR — launcher fixture repository"; return 2; }
+    # launcher_case NAME EXPECT [HOST_RULE] — EXPECT ok: exit 0 and the
+    # stand-in ran clean; stop: the launcher refused before starting it.
+    launcher_case() {
+        [ -z "${3:-}" ] || { mkdir -p "$e/.git/info" && printf '%s\n' "$3" > "$e/.git/info/attributes"; }
+        ( TMPDIR="$st/e-tmp" sh "$self" --base "$ebase" --ref "$ehead" --repo "$e" ) > "$st/elog-$1" 2>&1
+        c_rc=$?
+        rm -f -- "$e/.git/info/attributes"
+        c_ran=0
+        ! grep -q '^fixture-runner: ' "$st/elog-$1" || c_ran=1
+        if [ "$c_rc" -eq 0 ] && grep -qx 'fixture-runner: ok' "$st/elog-$1"; then
+            c_got=ok
+        elif [ "$c_rc" -ne 0 ] && [ "$c_ran" -eq 0 ]; then
+            c_got=stop
+        else
+            c_got="rc=$c_rc"
+        fi
+        if [ "$c_got" != "$2" ]; then
+            echo "selftest: FAIL $1: got $c_got, expected $2 ($(tail -n 1 "$st/elog-$1"))"
+            return 1
+        fi
+        echo "selftest: ok $1 ($c_got)"
+    }
+    launcher_case launcher-run ok || fails=$((fails + 1))
+    launcher_case launcher-run-host-rule stop '*.t1 text eol=crlf' || fails=$((fails + 1))
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 18 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 39 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 18 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 39 fixture(s) checked"
 )
 
 while [ "$#" -gt 0 ]; do
@@ -410,6 +724,8 @@ if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sd
     exit 2
 fi
 
+export_neutral_git_environment "$REPO_ROOT"
+
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
 TRUSTED_ROOT="$scratch/worktree"
@@ -436,7 +752,7 @@ if [ -n "$CANDIDATE_REF" ]; then
     git --no-replace-objects -C "$TRUSTED_ROOT" diff-index --cached --quiet --ignore-submodules=none "$CANDIDATE_REF" -- ||
         die "copied index differs from exact PR candidate"
 fi
-git -C "$TRUSTED_ROOT" checkout-index --all --prefix="$TRUSTED_ROOT/"
+materialize_index_blobs "$TRUSTED_ROOT" "$TRUSTED_ROOT" "$scratch/candidate-tree" all
 
 # The one protected-script data exception is captured before the BASE overlay.
 # Never execute candidate validators or accept a worktree/index/ref mismatch.
@@ -584,8 +900,7 @@ for parent in scripts config; do
     fi
 done
 rm -rf -- "$TRUSTED_ROOT/scripts/check" "$TRUSTED_ROOT/config/check"
-git -C "$REPO_ROOT" archive -o "$scratch/base-gates.tar" "$BASE_SHA" scripts/check config/check
-tar -xf "$scratch/base-gates.tar" -C "$TRUSTED_ROOT"
+extract_base_gate_programs "$TRUSTED_ROOT" "$BASE_SHA" "$scratch/base-programs"
 
 # Take only this named input from the candidate index as regular blob data.
 # The BASE scanner still validates its declarations and removal-only policy.
