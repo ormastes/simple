@@ -23,6 +23,10 @@ DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
 
+# Versions the owner approved to ship without simple_smf_run. Each is a single
+# decision (rc.2: 2026-12-24); do not turn this into a pattern.
+SMF_RUN_WAIVED_VERSIONS="1.0.0-rc.1 1.0.0-rc.2"
+
 usage() {
   cat <<'EOF'
 Usage: sh scripts/release/qualify-sdk-install.shs [OPTIONS]
@@ -42,8 +46,9 @@ Optional:
   --evidence-base <uri>        Base URI for evidence_ref (default: local logs path)
   --source-root <dir>          Repo root for payload safety checker (optional)
   --require-standalone-spm     Require the SDK's SPM to work outside the SDK prefix
-  --without-smf-run            1.0.0-rc.1 only: the SDK ships no simple_smf_run;
+  --without-smf-run            Approved versions only: the SDK ships no simple_smf_run;
                                Gate 4 then requires a clean refusal of `simple smf-run`
+  --smf-run-waiver <version>   Print --without-smf-run if approved for <version>, else nothing, and exit
   --selftest                   Run isolated self-tests (positive + negative) and exit
   --help, -h                   Show this help
 EOF
@@ -189,10 +194,12 @@ qualify_archive() {
   }
 
   if [ "$_without_smf_run" -eq 1 ]; then
-    case "$(basename -- "$_archive")" in
-      simple-sdk-1.0.0-rc.1-*) ;;
-      *) echo "qualify-sdk-install: --without-smf-run is approved for 1.0.0-rc.1 only" >&2; exit 2 ;;
-    esac
+    _waived_version=
+    for _wv in $SMF_RUN_WAIVED_VERSIONS; do
+      case "$(basename -- "$_archive")" in simple-sdk-"$_wv"-*) _waived_version=$_wv ;; esac
+    done
+    [ -n "$_waived_version" ] || {
+      echo "qualify-sdk-install: --without-smf-run is approved only for: $SMF_RUN_WAIVED_VERSIONS" >&2; exit 2; }
   fi
 
   _archive_sha=$(verify_archive_sha256 "$_archive" "$_sha_file") || exit 1
@@ -801,8 +808,8 @@ EOF
         _smf_rc=0
         _smf_out=$(in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1) || _smf_rc=$?
         printf '%s\n' "$_smf_out"
-        if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" version)" != 1.0.0-rc.1 ]; then
-          echo "FAIL: --without-smf-run, but the SDK inside is not 1.0.0-rc.1"
+        if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" version)" != "$_waived_version" ]; then
+          echo "FAIL: --without-smf-run, but the SDK inside is not $_waived_version"
           _g4_ok=0
         elif [ -e "$_prefix/bin/simple_smf_run${_exe}" ]; then
           echo "FAIL: --without-smf-run, but the SDK contains simple_smf_run"
@@ -1168,9 +1175,11 @@ EOF
 
   case "$_bms_mode" in good|no_payload|br_*|nosmf*) _bms_full=1 ;; *) _bms_full=0 ;; esac
   if [ "$_bms_full" = 1 ]; then
-    _bms_tools=
-    [ "$_bms_mode" != nosmf_tool ] || { _bms_tools=$_bms_dir/bin; cp "$_bms_dir/bin/spm" "$_bms_tools/simple_smf_run"; }
-    sh "$SCRIPT_DIR/assemble-sdk-spk.shs" ${_bms_tools:+--tools-dir "$_bms_tools"} \
+    # assemble refuses an SDK without the lint and doc-coverage executables.
+    _bms_tools=$_bms_dir/tools; mkdir -p "$_bms_tools"
+    cp "$_bms_dir/bin/spm" "$_bms_tools/simple_lint"; cp "$_bms_dir/bin/spm" "$_bms_tools/simple_doc_coverage"
+    [ "$_bms_mode" != nosmf_tool ] || cp "$_bms_dir/bin/spm" "$_bms_tools/simple_smf_run"
+    sh "$SCRIPT_DIR/assemble-sdk-spk.shs" --tools-dir "$_bms_tools" \
       --version "$_bms_ver" \
       --platform "$_bms_plat" \
       --phase "4" \
@@ -1320,16 +1329,18 @@ run_selftest() {
   done
   echo "PASS: Gate 3 rejected a crashing program, a repeat without output and a stale output"
   # --without-smf-run: only an SDK without the tool, only with a clean refusal,
-  # only for 1.0.0-rc.1 (a renamed archive is refused), and never by default.
+  # only for the versions in SMF_RUN_WAIVED_VERSIONS (a renamed archive is
+  # refused, also between two of them), and never by default.
   for _sm in "nosmf 1.0.0-rc.1 1 0" "nosmf 1.0.0-rc.1 0 1" "good 1.0.0-rc.1 1 1" "nosmf_crash 1.0.0-rc.1 1 1" "nosmf_tool 1.0.0-rc.1 1 1" \
-    "nosmf 1.0.0 1 2" "nosmf 1.0.0-rc.2 1 2" "nosmf 1.0.0 1 1 renamed"; do
+    "nosmf 1.0.0-rc.2 1 0" "nosmf 1.0.0-rc.2 0 1" "nosmf_crash 1.0.0-rc.2 1 1" "nosmf 1.0.0 1 2" "nosmf 1.0.0-rc.3 1 2" "nosmf 1.0.0-rc.20 1 2" \
+    "nosmf 1.0.0 1 1 1.0.0-rc.1" "nosmf 1.0.0-rc.1 1 1 1.0.0-rc.2"; do
     # shellcheck disable=SC2086
     set -- $_sm
     _d_sm="$_st_tmp/smf_$1_$2_$3_$4"
     build_mock_sdk_archive "$_d_sm" "$2" "linux-x86_64" "$_sha" "$1"
     _spk_sm="$_d_sm/pkg_out/simple-sdk-$2-linux-x86_64.spk"
-    if [ "${5:-}" = renamed ]; then
-      _to_sm="$_d_sm/simple-sdk-1.0.0-rc.1-linux-x86_64.spk"
+    if [ -n "${5:-}" ]; then
+      _to_sm="$_d_sm/simple-sdk-$5-linux-x86_64.spk"
       cp "$_spk_sm" "$_to_sm"; sed "s/$(basename "$_spk_sm")/$(basename "$_to_sm")/" "${_spk_sm}.sha256" > "${_to_sm}.sha256"
       _spk_sm=$_to_sm
     fi
@@ -1344,7 +1355,10 @@ run_selftest() {
       2) [ ! -e "$_d_sm/out/receipts.sdn" ] ;;
     esac || { echo "SELFTEST FAIL: smf-run case '$_sm' has the wrong evidence" >&2; exit 1; }
   done
-  echo "PASS: --without-smf-run accepted only a 1.0.0-rc.1 SDK that refuses smf-run cleanly"
+  for _wv in 1.0.0-rc.1:--without-smf-run 1.0.0-rc.2:--without-smf-run 1.0.0-rc.3: 1.0.0-rc.20: 1.0.0:; do
+    [ "$(sh "$0" --smf-run-waiver "${_wv%%:*}")" = "${_wv#*:}" ] || { echo "SELFTEST FAIL: wrong smf-run waiver for ${_wv%%:*}" >&2; exit 1; }
+  done
+  echo "PASS: --without-smf-run accepted only an SDK of an approved version that refuses smf-run cleanly"
 
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
@@ -1431,6 +1445,9 @@ while [ "$#" -gt 0 ]; do
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
     --require-standalone-spm) REQUIRE_STANDALONE_SPM=1; shift ;;
     --without-smf-run) WITHOUT_SMF_RUN=1; shift ;;
+    --smf-run-waiver)
+      for _wv in $SMF_RUN_WAIVED_VERSIONS; do [ "$_wv" != "${2:?}" ] || echo "--without-smf-run"; done
+      exit 0 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "qualify-sdk-install: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac

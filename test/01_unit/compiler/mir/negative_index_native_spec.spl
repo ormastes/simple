@@ -1,0 +1,69 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-COMPILER
+"""
+A negative index in native code: `xs[i]` with -len <= i < 0 is element len + i,
+for a read, a store and `+=`, for every element type, in a nested place, in a
+record field, as a `mut` argument, and for `s[i]` on a text. Below -len and from
+len on the program stops.
+
+Native code stopped at every negative index.
+Row: native_negative_index_stops_2026-12-24.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+# The first places of `run_<place>` in the fixture; 19 is strict, 20 byte, 21 const.
+val PLACES: [text] = ["i64", "f64", "bool", "text", "record", "u64", "u32", "repeat literal", "slice", "tuple", "f32", "i32", "u8", "i64?", "text char", "nested", "field", "mut argument", "narrow index"]
+val OPERATIONS: [text] = ["read", "store", "+="]
+val STOPPED: text = "exit 97 after: "
+
+fn run(place: i64, operation: i64, index: i64) -> text:
+    native_program_run_case("negative_index", place * 100 + operation * 10 + index)
+
+fn wrong_places() -> text:
+    """Places where -1 is not the last element, -3 not the first, or -4 or 3 does not stop."""
+    var wrong = ""
+    for place in 0..PLACES.len():
+        for operation in 0..3:
+            val first = run(place, operation, 3)
+            if first == "": continue
+            val name = PLACES[place] + " " + OPERATIONS[operation]
+            val last = run(place, operation, 4)
+            if first == last and PLACES[place] != "repeat literal": wrong = wrong + name + " 0 and 2: " + first
+            if run(place, operation, 0) != last: wrong = wrong + name + " -1: " + run(place, operation, 0)
+            if run(place, operation, 1) != first: wrong = wrong + name + " -3: " + run(place, operation, 1)
+            # A [u8] read outside the array gives 0: decision 36 has its own steps for that stop.
+            val outside = if PLACES[place] == "u8" and operation == 0: "read 0\n" else: STOPPED
+            for index in [2, 5]:
+                if run(place, operation, index) != outside: wrong = wrong + name + " outside: " + run(place, operation, index)
+    wrong
+
+describe "a negative index, native":
+    if host_os() == "linux":
+        it "builds":
+            expect(native_program_build(file_read("test/fixtures/compiler/negative_index/every_place.spl"), "negative_index")).to_equal("")
+
+        it "names an element from the end in every place":
+            expect(wrong_places()).to_equal("")
+
+        it "gives these values":
+            expect(run(0, 0, 0)).to_equal("read 3\n")
+            expect(run(1, 2, 0)).to_equal("all 1.5 2.5 13.5\n")
+            expect(run(14, 0, 0)).to_equal("read 한\n")
+            expect(run(15, 1, 0)).to_equal("all [[1, 2, 3], [4, 5, 6], [7, 8, 0]]\n")
+            expect(run(17, 0, 1)).to_equal("all [11, 2, 3]\n")
+            expect(run(21, 0, 0)).to_equal("read 3 1\n")
+            expect(run(21, 1, 0)).to_equal("all [11, 2, 9]\n")
+            expect(run(21, 2, 0)).to_equal(STOPPED)
+
+        it "stops at a u64 index from 2^63 on, and in remove and insert":
+            for operation in 0..3:
+                expect(run(19, operation, 0)).to_equal(STOPPED)
+                expect(run(19, operation, 3)).to_not_equal(STOPPED)
+
+        it "reads back a byte stored from the end":
+            expect(run(20, 0, 0)).to_equal("read 9\n")
+            expect(run(20, 2, 1)).to_equal("sum 27\n")

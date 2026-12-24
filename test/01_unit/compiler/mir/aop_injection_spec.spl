@@ -69,7 +69,7 @@ use compiler.mir.mir_aop_injection.{extract_mir_block_info, classify_mir_inst_ki
     aop_weave_accounting_reset, aop_weave_accounting_add, aop_advices_requested, aop_weave_count,
     aspect_static_placement_v1, apply_weaving_result_checked_v1, apply_weaving_result,
     AspectPlacementKindV1, StaticAspectPlacementV1, inject_before_advice, inject_around_advice,
-    mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, aop_denials_v1, AopFunctionFactsV1}
+    mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, aop_denials_v1, AopFunctionFactsV1, AopAdviceErrorV1}
 use compiler.mir.mir_instructions.{MirModule, MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand,
     MirOperandKind, MirFunction, MirSignature, BlockId, LocalId}
 use compiler.mir.mir_types.{MirType, MirTypeKind, MirConstValue}
@@ -423,11 +423,14 @@ describe "MIR advice injection: field-access attribute sites":
 describe "MIR advice injection: a before advice that returns Err":
     it "returns the Err when both error types are text, else stops, and ignores advice without a Result":
         # @req REQ-AOP-MIRINJ-003
-        step("Decide the denial for three advices on a function that returns Result<_, text> and on one that returns none")
+        step("Decide the denial for four advices on a function that returns Result<_, text> and on one that returns none")
         val calls = [call(JoinPointKind.Execution, "m.deny", AdviceForm.Before, 0, 0),
             call(JoinPointKind.Execution, "m.other", AdviceForm.Before, 0, 0),
-            call(JoinPointKind.Execution, "m.log", AdviceForm.Before, 0, 0)]
-        val errors: Dict<text, text> = {"m.deny": "text", "m.other": "other"}
+            call(JoinPointKind.Execution, "m.log", AdviceForm.Before, 0, 0),
+            call(JoinPointKind.Execution, "m.kept", AdviceForm.Before, 0, 0)]
+        val errors: Dict<text, AopAdviceErrorV1> = {"m.deny": AopAdviceErrorV1(error_type: "text", makes_result: true),
+            "m.kept": AopAdviceErrorV1(error_type: "text", makes_result: false),
+            "m.other": AopAdviceErrorV1(error_type: "other", makes_result: true)}
         val rows: Dict<i64, AopFunctionFactsV1> = {1: AopFunctionFactsV1(attributes: [], error_type: "text")}
         val facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {"m": rows}
         val with_result = aop_denials_v1(calls, mir_fn("m.f", 1, [], 0), "m", errors, facts)
@@ -437,6 +440,7 @@ describe "MIR advice injection: a before advice that returns Err":
         expect(with_result[0].on_error == AdviceDenial.ReturnErr).to_equal(true)
         expect(with_result[1].on_error == AdviceDenial.Stop).to_equal(true)
         expect(with_result[2].on_error == AdviceDenial.Ignored).to_equal(true)
+        expect(with_result[3].on_error == AdviceDenial.ReturnNewErr).to_equal(true)  # its Err may be a stored one
         expect(without[0].on_error == AdviceDenial.Stop).to_equal(true)
         expect(without[2].on_error == AdviceDenial.Ignored).to_equal(true)
 
@@ -536,6 +540,28 @@ describe "MIR advice injection: an after advice that returns Err":
         match stopped.blocks[2].terminator:
             case MirTerminator.Abort(message): expect(message).to_equal("advice after_deny denied target")
             case _: fail("the denied block must stop the program")
+
+    it "returns a new Err around the text of an Err that may be stored, because a caller frees the box it gets":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave a denying advice whose Err may be a stored one")
+        val f = mir_fn("target", 1, [block(4, [get_field()], MirTerminator.Ret(None))], 4)
+        val deny = AdviceCallInfo(join_point_kind: JoinPointKind.FieldGet, advice_function: "deny", form: AdviceForm.Before,
+            block_id: 4, instruction_index: 0, on_error: AdviceDenial.ReturnNewErr)
+        val woven = apply_weaving_result_checked_v1(f, one(deny)).unwrap()
+        var advice_box = -1
+        match woven.blocks[0].instructions[0].kind:
+            case MirInstKind.Call(dest, _, _):
+                if val d = dest: advice_box = d.id
+            case _: fail("the advice call comes first")
+        # @capture(exec): what the denied block returns
+        step("Observe the returned box is the new one, not the advice's")
+        expect(names(woven.blocks[2])).to_equal(["rt_enum_payload", "rt_enum_new"])
+        match woven.blocks[2].terminator:
+            case MirTerminator.Ret(value):
+                match value.unwrap().kind:
+                    case MirOperandKind.Copy(local): expect(local.id != advice_box).to_equal(true)
+                    case _: fail("the denied block returns a local")
+            case _: fail("the denied block must return the Err")
 
     it "checks an after execution advice's Err before Ret and skips earlier aop_denied blocks":
         # @req REQ-AOP-MIRINJ-003

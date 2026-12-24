@@ -1,0 +1,73 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+#
+# The parser places a `_1` callback by syntax alone (decision 27). The types
+# refuse it where no function can stand. Before, native code used the address
+# of the function as the number, text or record and crashed or printed it.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """fn dbl(x: i64) -> i64: x * 2
+fn show(s: text) -> text: s
+fn same<T>(x: T) -> T: x
+fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)
+struct P:
+    n: i64
+struct Holder:
+    f: fn(i64) -> i64
+class C:
+    n: i64
+    fn ap(f: fn(i64) -> i64) -> i64: f(self.n)
+    fn plus(k: i64) -> i64: self.n + k
+"""
+
+fn errors_of(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+fn main_errors(name: text, lines: [text]) -> text:
+    errors_of(name, "fn main():\n    " + lines.join("\n    ") + "\n")
+
+val CODE = "E-HIR-PLACEHOLDER-002"
+
+describe "a placeholder callback where no function can stand":
+    it "is refused for a parameter of a nested call":
+        val got = main_errors("pcr_nested", ["val r = apply(dbl(dbl(_1)), 5)", "print r"])
+        expect(got).to_contain(CODE)
+        expect(got).to_contain("parameter `x` of `dbl` (`i64`)")
+        expect(got).to_contain("explicit lambda")
+
+    it "is refused as an operand":
+        val got = main_errors("pcr_operand", ["val r = apply(_1, 5)", "print \"\{r + 1\}\""])
+        expect(got).to_contain(CODE)
+        expect(got).to_contain("operand")
+
+    it "is refused for a nested call in an initializer":
+        expect(main_errors("pcr_init", ["val f = dbl(dbl(_1))", "print \"\{f\}\""])).to_contain("parameter `x` of `dbl`")
+
+    it "is refused in a text template, also from a method call":
+        expect(main_errors("pcr_method", ["val c = C(n: 4)", "val r = c.ap(_1)", "print \"a\{r\}\""])).to_contain(CODE)
+        expect(main_errors("pcr_tpl_arg", ["print show(\"n\{_1\}\")"])).to_contain("parameter `s` of `show` (`text`)")
+
+    it "is refused for a method parameter, a field, print and a declared type":
+        expect(main_errors("pcr_mparam", ["val c = C(n: 4)", "print c.plus(_1 + 1)"])).to_contain("parameter `k` of `plus`")
+        expect(main_errors("pcr_field", ["val p = P(n: _1 + 1)", "print p.n"])).to_contain("field `n` (`i64`)")
+        expect(main_errors("pcr_print", ["print apply(_1, 5)"])).to_contain(CODE)
+        expect(main_errors("pcr_val", ["val r: i64 = _1 + 1", "print r"])).to_contain("the declared type (`i64`)")
+        expect(main_errors("pcr_var", ["var r: text = \"v\{_1\}\"", "print r"])).to_contain("the declared type (`text`)")
+        expect(main_errors("pcr_local", ["val f = _1 + 1", "print dbl(f)"])).to_contain("parameter `x` of `dbl`")
+
+    it "is accepted where a function can stand":
+        val lines = ["val a = apply(_1 + 1, 4)", "val b = apply(dbl(_1), 4)", "val f = _1 * 2", "val g: fn(i64) -> i64 = _1 + 1",
+            "val h = Holder(f: _1 + 1)", "val s = same(_1 + 1)", "val run = apply(_1, 5)", "val c = C(n: 4)", "val m = c.ap(_1 + 1)",
+            "val xs = [1, 2].map(_1 + 1)", "print \"\{a\} \{b\} \{f(2)\} \{g(2)\} \{apply(f, 3)\} \{run(f)\} \{m\} \{xs\}\""]
+        expect(main_errors("pcr_ok", lines)).to_equal("")

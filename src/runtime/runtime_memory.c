@@ -33,6 +33,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 extern int8_t rt_transient_raw_owner_register(void* ptr, uint64_t bytes);
 extern int8_t rt_transient_raw_owner_register_state(
     void* ptr, uint64_t bytes, int8_t owned);
+extern int spl_object_entry_forget_v1(void* ptr, int moves);
 extern int8_t rt_transient_raw_owner_query(
     void* ptr, uint64_t* bytes, int8_t* owned);
 extern void rt_transient_raw_owner_unregister(void* ptr);
@@ -869,6 +870,9 @@ void* rt_realloc(void* ptr, int64_t size) {
         return next;
     }
 
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (!persistent_tracked && !spl_object_entry_forget_v1(ptr, 1)) return NULL;
+#endif
     void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
     if (persistent_tracked) {
         if ((uintptr_t)next != (uintptr_t)ptr) {
@@ -918,6 +922,7 @@ void rt_free(uint8_t* ptr) {
      * registry entry and a later double free. */
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     if (!rt_transient_raw_owner_thread_allows()) return;
+    if (!spl_object_entry_forget_v1(ptr, 0)) return;
 #endif
     rt_struct_alloc_unregister(ptr);
     rt_struct_type_unregister_ptr(ptr);

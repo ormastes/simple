@@ -1,0 +1,39 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/nogc_sync_mut/dns/build.spl
+# Prevention for dns_package_modules_have_no_imports_2026-12-23: every DNS_*
+# constant that a module of the package names is its own or on a `use` line.
+# This also covers functions that dns_standalone_imports_spec does not call.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+val DIR: text = "src/lib/nogc_sync_mut/dns/"
+
+fn _constants(line: text) -> [text]:
+    var plain = line
+    for mark in ["(", ")", "[", "]", "{", "}", ",", ":", ".", "=", "+", "\""]:
+        plain = plain.replace(mark, " ")
+    plain.split(" ").filter(\word: word.starts_with("DNS_"))
+
+fn _missing(module_name: text) -> [text]:
+    var known: [text] = []
+    var used: [text] = []
+    var in_use = false
+    for line in file_read(DIR + module_name + ".spl").split("\n"):
+        val code = line.split("#")[0]
+        if code.starts_with("use "):
+            in_use = true
+        if in_use or code.starts_with("val ") or code.starts_with("pub val "):
+            known = known + _constants(code)
+        else:
+            used = used + _constants(code)
+        if code.contains("}") or not code.contains("{") and code.starts_with("use "):
+            in_use = false
+    used.filter(\name: not known.contains(name))
+
+describe "the modules of the dns package":
+    it "name no DNS constant that they do not import":
+        for module_name in ["build", "parse", "query", "resolve", "utilities", "wire"]:
+            expect(_missing(module_name)).to_equal([])
+
+    it "are really read: utilities uses constants":
+        expect(file_read(DIR + "utilities.spl").contains("DNS_TYPE_A")).to_equal(true)
