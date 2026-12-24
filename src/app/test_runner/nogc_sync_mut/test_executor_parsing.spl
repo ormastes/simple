@@ -721,7 +721,11 @@ fn spec_verdict_counts(output: text) -> (i64, i64, bool):
         elif key == "executed": executed = _bdd_skip_decimal(pair[1])
         elif key == "passed": passed = _bdd_skip_decimal(pair[1])
         elif key == "failed": failed = _bdd_skip_decimal(pair[1])
-        elif key == "in_development" or key == "blocked": others = others + _bdd_skip_decimal(pair[1])
+        elif key == "in_development" or key == "blocked":
+            val other = _bdd_skip_decimal(pair[1])
+            if other < 0:
+                return (0, 0, true)
+            others = others + other
         elif key == "dropped": dropped = _bdd_skip_decimal(pair[1])
     if passed < 0 or failed < 0 or dropped != 0 or executed != passed + failed + others:
         return (0, 0, true)
@@ -729,7 +733,7 @@ fn spec_verdict_counts(output: text) -> (i64, i64, bool):
         return (0, 0, true)
     (passed, failed, true)
 
-fn summary_or_spec_marker_counts(output: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
+fn summary_or_spec_marker_counts(stdout: text, stderr: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
     """parse_test_output's pass/fail pair, or -- ONLY when the output has no
     summary-shaped line at all -- std.spec's anchored per-example
     `it ... ok/FAILED` rows. The third value is true when the rows were used.
@@ -737,13 +741,16 @@ fn summary_or_spec_marker_counts(output: text, summary_passed: i64, summary_fail
     every self-hosted green spec was refused as "no parseable summary".
     `simple run` may end the output with a SPEC FILE VERDICT record; then its
     counts are used, but only next to at least one row, and a FAILED row still
-    counts. Zero counted rows still leave (0, 0), which the caller refuses.
+    counts. The child prints its own record to stdout, so a stdout record wins
+    over one on stderr. Zero counted rows still leave (0, 0), which the caller
+    refuses.
     Bugs: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md
     doc/08_tracking/bug/test_runner_refuses_green_verdict_only_child_2026-12-24.md"""
+    val output = stdout + "\n" + stderr
     if summary_passed != 0 or summary_failed != 0 or output_has_summary_line(output):
         return (summary_passed, summary_failed, false)
     val (marker_passed, marker_failed) = count_spec_suffix_examples(output, true)
-    val (verdict_passed, verdict_failed, has_verdict) = spec_verdict_counts(output)
+    val (verdict_passed, verdict_failed, has_verdict) = spec_verdict_counts(stderr + "\n" + stdout)
     if has_verdict and marker_passed + marker_failed > 0:
         val worst_failed = if marker_failed > verdict_failed: marker_failed else: verdict_failed
         return (verdict_passed, worst_failed, true)
@@ -1168,7 +1175,7 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "child output was truncated by the bounded capture; example counts are unverifiable (see runtime_fork.c FORK_CAPTURE_LIMIT)", timed_out: false, cached: false)
 
     val (summary_passed, summary_failed, parsed_skipped, pending) = parse_test_output(combined)
-    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(combined, summary_passed, summary_failed)
+    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(stdout, stderr, summary_passed, summary_failed)
     val bdd_skipped = if exit_code == 0: _bdd_all_skipped_count(file_path, combined) else: 0
     val skipped = if bdd_skipped > 0: bdd_skipped else: parsed_skipped
     val (omissions, omission_problem) = parse_test_omission_evidence(combined)
