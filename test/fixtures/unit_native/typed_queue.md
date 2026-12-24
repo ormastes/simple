@@ -74,6 +74,23 @@ A complete API pass has 30 check/compile rows and four successful run rows in
 surfaces, including `nvme_queue_config` and `std.io_runtime`. It provides no
 release qualification or negative-case credit.
 
+### Hosted run
+
+Dispatch `whole-test-lanes.yml` with `lanes=typed-queue` and
+`typed_queue_memory_bytes`, the approved task limit. It has no default. The
+dispatch commit must contain this workflow. If the producer is not Phase 4 at
+that commit, the resolver rebuilds Phase 4 within its 45-minute job.
+
+Separate jobs build the manifest writer and Linux worker with the admitted CLI,
+and build and freeze the hosted runtime from the same checkout. The lane checks
+each input's receipt, generates the template at its final path, and runs under
+a delegated user cgroup. A missing input or delegation publishes a blocked
+receipt with zero executions. No hosted native run has passed yet.
+
+```sh
+sh scripts/check/prepare-typed-queue-inputs.shs --selftest
+```
+
 ## Incremental suffix scope
 
 Run the [frontend spec](../../01_unit/compiler/frontend/compiled_unit_suffix_scope_spec.spl)

@@ -1,0 +1,237 @@
+#!/bin/sh
+# Prepare the managed typed-queue lane's inputs on a hosted Linux runner.
+#
+#   build writer|worker COMPILER OUT   build one BuildRunner role with the admitted CLI
+#   build runtime COMPILER OUT         build and freeze the hosted runtime tuple
+#   stage INPUTS RUNNER COMPILER WORK  verify every role and write WORK/inputs.env
+#   delegate COMMAND...                run COMMAND under a delegated cgroup v2 parent
+#   --selftest                         offline controls, no compiler or cgroup
+#
+# Each role carries a receipt naming its source commit, the compiler that built
+# it and its SHA-256. None of this grants queue acceptance. The native lane
+# still pins and rechecks every input. The template embeds absolute paths, so
+# `stage` generates it on the machine that runs the lane.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+self="$_hs_root/scripts/check/prepare-typed-queue-inputs.shs"
+
+die() { echo "typed-queue-inputs: $*" >&2; exit 2; }
+regular() { [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ]; }
+sha() { host_sha256_file "$1"; }
+
+role_file() {
+    case $1 in
+        writer) echo simple_manifest_writer ;;
+        worker) echo simple_linux_worker ;;
+        runtime) echo runtime.tar.gz ;;
+        *) return 1 ;;
+    esac
+}
+
+write_receipt() { # ROLE COMPILER OUT
+    file=$(role_file "$1")
+    regular "$3/$file" || die "$1 build left no regular output"
+    {
+        echo 'schema=simple-typed-queue-input-v1'
+        echo "role=$1"
+        echo "source_commit=$(git rev-parse HEAD)"
+        echo "compiler_sha256=$(sha "$2")"
+        echo "sha256=$(sha "$3/$file")"
+    } > "$3/$1.env"
+}
+
+# Same recipe as the phase ladder's simple_build_runner essential.
+build_tool() { # ENTRY COMPILER OUTPUT
+    regular "$1" || die "missing entry $1"
+    SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 SIMPLE_FILE_WORKERS=1 SIMPLE_NO_STUB_FALLBACK=1 \
+        SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 RUST_LOG=error \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        "$2" native-build \
+        --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+        --source src/compositions/core_host_slim \
+        --source src/compiler --source src/app --source src/lib \
+        --entry-closure --entry "$1" --mode dynload --low-memory --threads 1 \
+        --runtime-bundle core-c-bootstrap --output "$3"
+}
+
+# Mirrors the Rust authority builds in bootstrap-from-scratch.sh, including the
+# order: the non-LTO runtime must be the last archive written to deps/. The
+# canonical tuple owner selects, copies and freezes the files.
+build_runtime() ( # OUTPUT
+    target=x86_64-unknown-linux-gnu
+    export CARGO_TARGET_DIR="$_hs_root/build/typed-queue-inputs/cargo"
+    cargo_build() {
+        cargo build --locked --manifest-path src/compiler_rust/Cargo.toml \
+            --profile bootstrap --target "$target" "$@"
+    }
+    cargo_build -p simple-driver
+    cargo_build -p simple-native-all -p spl_hosted_runtime
+    cargo_build -p simple-compiler-backfill
+    CARGO_PROFILE_BOOTSTRAP_LTO=off cargo_build -p simple-runtime --features runtime-symbol-table
+    BOOTSTRAP_STAGE3_FACADE_PATH="$_hs_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+    export BOOTSTRAP_STAGE3_FACADE_PATH
+    . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+    frozen="$_hs_root/build/typed-queue-inputs/frozen"
+    bootstrap_stage3_copy_seed_tuple "$CARGO_TARGET_DIR/$target/bootstrap" "$frozen" \
+        simple libsimple_native_all.a libsimple_compiler_backfill.a "$target"
+    # The seed executable is part of the tuple but never a lane input.
+    tar -czf "$1" --exclude=./simple -C "$frozen" .
+)
+
+build_role() { # ROLE COMPILER OUT
+    [ "$#" -eq 3 ] || die 'usage: build writer|worker|runtime COMPILER OUT'
+    file=$(role_file "$1") || die "unknown role $1"
+    regular "$2" || die "missing admitted compiler $2"
+    [ -x "$2" ] || die "admitted compiler is not executable"
+    mkdir -p "$3"
+    [ ! -e "$3/$file" ] || die "refusing to replace $3/$file"
+    cd "$_hs_root"
+    case $1 in
+        writer) build_tool src/app/bootstrap_builder/manifest_main.spl "$2" "$3/$file" ;;
+        worker) build_tool src/app/bootstrap_builder/linux_worker.spl "$2" "$3/$file" ;;
+        runtime) build_runtime "$3/$file" ;;
+    esac
+    write_receipt "$1" "$2" "$3"
+}
+
+field() { # KEY RECEIPT
+    awk -F= -v key="$1" '$1 == key { if (++n > 1 || NF != 2) exit 1; value = $2 }
+        END { if (n != 1) exit 1; print value }' "$2"
+}
+
+stage_inputs() { # INPUTS RUNNER COMPILER WORK
+    [ "$#" -eq 4 ] || die 'usage: stage INPUTS RUNNER COMPILER WORK'
+    inputs=$1 runner=$2 compiler=$3 work=$4
+    memory=${TYPED_QUEUE_MEMORY_BYTES:-}
+    case $memory in ''|0*|*[!0-9]*) die 'TYPED_QUEUE_MEMORY_BYTES must be a positive decimal integer' ;; esac
+    case $work in /*) ;; *) die 'work directory must be absolute' ;; esac
+    # The paths are written to a sourced file.
+    case $work$runner in *[!A-Za-z0-9_./-]*) die 'unsupported character in an input path' ;; esac
+    [ ! -e "$work" ] || die "work directory exists: $work"
+    regular "$runner" && [ -x "$runner" ] || die 'missing BuildRunner in the verified CLI bundle'
+    regular "$compiler" || die 'missing admitted compiler'
+    commit=$(git rev-parse HEAD)
+    compiler_sha=$(sha "$compiler")
+    for role in writer worker runtime; do
+        receipt="$inputs/$role.env"
+        file="$inputs/$(role_file "$role")"
+        regular "$receipt" && regular "$file" || die "missing $role input"
+        [ "$(field schema "$receipt")" = simple-typed-queue-input-v1 ] &&
+            [ "$(field role "$receipt")" = "$role" ] || die "invalid $role receipt"
+        [ "$(field source_commit "$receipt")" = "$commit" ] || die "$role was built from another commit"
+        [ "$(field compiler_sha256 "$receipt")" = "$compiler_sha" ] || die "$role names another compiler"
+        [ "$(field sha256 "$receipt")" = "$(sha "$file")" ] || die "$role bytes differ from the receipt"
+    done
+    mkdir -p "$work/bin" "$work/runtime" "$work/template-workspace"
+    for role in writer worker; do
+        name=$(role_file "$role")
+        cp "$inputs/$name" "$work/bin/$name"
+        chmod 700 "$work/bin/$name"
+    done
+    tar -xzf "$inputs/runtime.tar.gz" -C "$work/runtime"
+    "$work/bin/simple_manifest_writer" --template "$work/bin/simple_linux_worker" \
+        "$work/template-workspace" "$work/host-template.sdn" 1 --memory-limit-bytes "$memory" ||
+        die 'template generation failed'
+    regular "$work/host-template.sdn" || die 'template generation left no template'
+    cat > "$work/inputs.env" <<ENV
+export TYPED_QUEUE_RUNNER=$runner
+export TYPED_QUEUE_WRITER=$work/bin/simple_manifest_writer
+export TYPED_QUEUE_TEMPLATE=$work/host-template.sdn
+export TYPED_QUEUE_RUNTIME=$work/runtime
+ENV
+}
+
+# The Linux worker accepts its own cgroup or the immediate parent, with memory
+# already enabled for children. Move this shell to a leaf first: cgroup v2
+# refuses to enable a controller while the parent itself holds processes.
+delegate_inner() {
+    IFS= read -r line < /proc/self/cgroup
+    case $line in 0::/*) ;; *) die 'expected a cgroup v2 membership' ;; esac
+    root="/sys/fs/cgroup${line#0::}"
+    mkdir "$root/lane" || die 'cannot create the lane cgroup'
+    echo $$ > "$root/lane/cgroup.procs" || die 'cannot enter the lane cgroup'
+    echo +memory > "$root/cgroup.subtree_control" || die 'memory controller is not delegated'
+    export TYPED_QUEUE_LINUX_DELEGATED_CGROUP="$root"
+    exec "$@"
+}
+
+selftest() (
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/typed-queue-inputs.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    good="$tmp/good"
+    mkdir -p "$good" "$tmp/tree/deps"
+    printf '#!/bin/sh\nexit 0\n' > "$tmp/runner"
+    cp "$tmp/runner" "$tmp/compiler"
+    cp "$tmp/runner" "$good/simple_linux_worker"
+    cat > "$good/simple_manifest_writer" <<'STUB'
+#!/bin/sh
+[ "$#" -eq 7 ] && [ "$1" = --template ] && [ -x "$2" ] && [ -d "$3" ] && [ ! -e "$4" ] &&
+    [ "$5" = 1 ] && [ "$6" = --memory-limit-bytes ] && [ "$7" = 1048576 ] || exit 9
+echo SIMPLE-BUILD-RUN-4 > "$4"
+STUB
+    echo fixture > "$tmp/tree/deps/libspl_hosted_runtime.rlib"
+    tar -czf "$good/runtime.tar.gz" -C "$tmp/tree" .
+    chmod +x "$tmp/runner" "$tmp/compiler"
+    cd "$_hs_root"
+    for role in writer worker runtime; do write_receipt "$role" "$tmp/compiler" "$good"; done
+
+    checks=0
+    TYPED_QUEUE_MEMORY_BYTES=1048576 sh "$self" stage "$good" "$tmp/runner" "$tmp/compiler" "$tmp/work"
+    (
+        . "$tmp/work/inputs.env"
+        [ "$TYPED_QUEUE_RUNNER" = "$tmp/runner" ] && [ -x "$TYPED_QUEUE_WRITER" ] &&
+            [ -s "$TYPED_QUEUE_TEMPLATE" ] && [ -f "$TYPED_QUEUE_RUNTIME/deps/libspl_hosted_runtime.rlib" ]
+    ) || die 'selftest: complete inputs were not staged'
+    checks=$((checks + 1))
+    refuse() { # NAME EXPECTED INPUTS [MEMORY]
+        rc=0
+        TYPED_QUEUE_MEMORY_BYTES=${4-1048576} sh "$self" stage "$3" "$tmp/runner" "$tmp/compiler" \
+            "$tmp/work-$1" > "$tmp/log" 2>&1 || rc=$?
+        if [ "$rc" -ne 2 ] || ! grep -Fq "$2" "$tmp/log" || [ -e "$tmp/work-$1/inputs.env" ]; then
+            cat "$tmp/log" >&2
+            die "selftest: $1 was not refused"
+        fi
+        checks=$((checks + 1))
+    }
+    refuse memory-empty 'TYPED_QUEUE_MEMORY_BYTES' "$good" ''
+    refuse memory-zero 'TYPED_QUEUE_MEMORY_BYTES' "$good" 0
+    for role in writer worker runtime; do
+        cp -R "$good" "$tmp/missing-$role"
+        rm "$tmp/missing-$role/$(role_file "$role")"
+        refuse "missing-$role" "missing $role input" "$tmp/missing-$role"
+        cp -R "$good" "$tmp/changed-$role"
+        echo changed >> "$tmp/changed-$role/$(role_file "$role")"
+        refuse "changed-$role" "$role bytes differ" "$tmp/changed-$role"
+    done
+    for change in source_commit:'another commit' compiler_sha256:'another compiler' role:'invalid writer receipt'; do
+        key=${change%%:*}
+        cp -R "$good" "$tmp/wrong-$key"
+        sed "s/^$key=.*/$key=0/" "$good/writer.env" > "$tmp/wrong-$key/writer.env"
+        refuse "wrong-$key" "${change#*:}" "$tmp/wrong-$key"
+    done
+    cp -R "$good" "$tmp/duplicate"
+    sed -n 's/^sha256=/&/p' "$good/writer.env" >> "$tmp/duplicate/writer.env"
+    refuse duplicate 'writer bytes differ' "$tmp/duplicate"
+    printf '#!/bin/sh\nexit 1\n' > "$tmp/bad-writer"
+    cp -R "$good" "$tmp/no-template"
+    cp "$tmp/bad-writer" "$tmp/no-template/simple_manifest_writer"
+    write_receipt writer "$tmp/compiler" "$tmp/no-template"
+    refuse no-template 'template generation failed' "$tmp/no-template"
+    echo "PASS — typed-queue input staging verified ($checks checks, no compiler or cgroup)"
+)
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+case $command in
+    build) build_role "$@" ;;
+    stage) stage_inputs "$@" ;;
+    delegate)
+        [ "$#" -gt 0 ] || die 'usage: delegate COMMAND...'
+        [ "$(host_os)" = linux ] && command -v systemd-run >/dev/null 2>&1 ||
+            die 'delegation requires Linux with systemd-run'
+        exec systemd-run --user --scope --quiet -p Delegate=yes sh "$self" delegate-inner "$@" ;;
+    delegate-inner) delegate_inner "$@" ;;
+    --selftest) selftest ;;
+    *) die 'usage: build|stage|delegate|--selftest' ;;
+esac
