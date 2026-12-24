@@ -782,12 +782,17 @@ impl Lowerer {
                 let optional_slot = registry_fields
                     .as_ref()
                     .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
-                    .is_some_and(|(_, ty)| self.is_optional_source_type(*ty));
-                let value = if optional_slot { Self::narrowed_view_retarget(value, true, ctx) } else { value };
+                    .map(|(_, ty)| *ty)
+                    .filter(|ty| self.is_optional_source_type(*ty));
+                let mut value = match optional_slot {
+                    Some(slot) => self.narrowed_value_for_slot(value, slot, ctx),
+                    None => value,
+                };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
+                    value = self.narrowed_value_for_slot(value, *field_ty, ctx);
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
-                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot)?;
+                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot, ctx)?;
                     self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
                     self.reject_array_element_mismatch(*field_ty, &value, &slot)?;
                     self.reject_closure_early_return_mismatch(*field_ty, &value, &slot, ctx)?;
@@ -864,10 +869,18 @@ impl Lowerer {
     /// `Dict.get`, so `d.get(k)` diverged from the annotated form too.
     pub(super) fn lower_dict(&mut self, pairs: &[(Expr, Expr)], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let mut hir_pairs = Vec::new();
+        let value_slot = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Dict { value, .. }) if self.is_optional_source_type(*value) => Some(*value),
+            _ => None,
+        });
 
         for (key, value) in pairs {
             let key_hir = self.lower_expr(key, ctx)?;
             let value_hir = self.lower_expr(value, ctx)?;
+            let value_hir = match value_slot {
+                Some(slot) => self.narrowed_value_for_slot(value_hir, slot, ctx),
+                None => value_hir,
+            };
             hir_pairs.push((key_hir, value_hir));
         }
 
