@@ -138,11 +138,18 @@ class CancelMidway:
     key: [u8]
     asked: i64
     sent: [TcpStream]
+    # Sends its next query as soon as the listener has read the CancelRequest.
+    follower: TcpStream?
 
     me ask() -> bool:
         self.asked = self.asked + 1
         if self.asked == 3: self.sent.push(send_cancel(self.port, self.key))
-        self.wire.poll_cancel()
+        val before = self.wire.server.counters["cancel_requests"]
+        val stop = self.wire.poll_cancel()
+        if self.wire.server.counters["cancel_requests"] > before:
+            if val Some(client) = self.follower:
+                expect(client.write_all(query_packet("SELECT 1")).is_ok()).to_equal(true)
+        stop
 
 fn rejected(wire: PgWireListener, port: i64, request: [u8]) -> text:
     val client = login(wire, port)
@@ -388,7 +395,7 @@ describe "secure PostgreSQL subset server":
             expect(tags(send_pgwire_exchange(wire, client, [], "Z"))).to_equal("TDCZ")
             expect(send_pgwire_exchange(wire, stranger, [], "closed")).to_equal(["closed"])
             step("stop a statement of 60 to the 6th rows after it began, on a server that is full")
-            val midway = CancelMidway(wire: wire, port: 47868, key: key, asked: 0, sent: [])
+            val midway = CancelMidway(wire: wire, port: 47868, key: key, asked: 0, sent: [], follower: None)
             wire.server.db.stop_statements_when(\: midway.ask())
             val limits = wire.cfg.limits
             wire.cfg.limits.max_sessions = 1
@@ -414,13 +421,12 @@ describe "secure PostgreSQL subset server":
             expect(tags(send_pgwire_exchange(wire, client, query_packet("SELECT 1"), "Z"))).to_equal("TDCZ")
             step("ignore a late request that comes while another client's statement runs")
             val other = login(wire, 47868)
-            val meanwhile = CancelMidway(wire: wire, port: 47868, key: key, asked: 0, sent: [])
+            val meanwhile = CancelMidway(wire: wire, port: 47868, key: key, asked: 0, sent: [], follower: Some(client))
             wire.server.db.stop_statements_when(\: meanwhile.ask())
             expect(tags(send_pgwire_exchange(wire, other, query_packet("SELECT count(*) FROM n a CROSS JOIN n b CROSS JOIN n c"), "Z"))).to_equal("TDCZ")
             expect(meanwhile.sent.len()).to_equal(1)
-            expect(wire.server.counters["cancel_requests"]).to_be_greater_than(3)
             wire.server.db.stop_statements_when(\: wire.poll_cancel())
-            expect(tags(send_pgwire_exchange(wire, client, query_packet("SELECT 1"), "Z"))).to_equal("TDCZ")
+            expect(tags(send_pgwire_exchange(wire, client, [], "Z"))).to_equal("TDCZ")
             step("cancel a statement that waits for the transaction of another client")
             send_pgwire_exchange(wire, other, query_packet("BEGIN; INSERT INTO n VALUES (100)"), "ZT")
             queue_query(wire, client, "DELETE FROM n")
