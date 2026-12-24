@@ -56,3 +56,13 @@ both a `defer` and a lambda.
 arguments and called. This covers `map`, `reduce`, `find`, the `map` of an optional or a
 result, and a direct call of `val h = \x: ..`. Spec: `lambda_exit_native_spec`. Open until
 a compiler built from the repair shows it.
+
+The review found three more wrong values, repaired in the same branch:
+
+- Two `?` in one lambda with different error types: the later type replaced the earlier one, and
+  the text error printed as a number. Every end of the lambda (`return`, `?`, last value, and a
+  `return` without a value) is now compared; a difference is refused with a message.
+- `var h = \j: ..` that is assigned again took its result type from the last value only, so
+  `return "big"` next to a number printed a number. It is refused with E-HIR-LAMBDA-VARIABLE-001.
+- `[u8]` with 200 through a `map` whose callback is called gave -56 (u16 and u32 alike): the load
+  of the call result forgot that the declared type is unsigned (`translate_load`).
