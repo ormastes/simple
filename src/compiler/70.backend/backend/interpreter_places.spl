@@ -33,12 +33,44 @@ extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 # outside a `me` frame is not a write-back and stays refused.
 var _interp_receiver_write_back_depth: i64 = 0
 
+# Names no program can write, for the value at the root of a place while a
+# method or an assignment stores into it (pin_place_root). A store that reaches
+# the HELD one is refused: `o.unwrap()` may be a copy of a struct in `o`.
+val INTERP_TEMP_ROOT = "$temp_root"
+val INTERP_HELD_ROOT = "$held_root"
+
 fn interp_receiver_write_back_enter():
     _interp_receiver_write_back_depth = _interp_receiver_write_back_depth + 1
 
 fn interp_receiver_write_back_exit():
     if _interp_receiver_write_back_depth > 0:
         _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
+
+fn interp_place_root_runs_code(place: HirExpr) -> bool:
+    """A Field/Index chain whose root is neither a variable nor `*r`: storing
+    into it reads the root again, so `box().items.push(1)` called box() twice."""
+    var cur = place
+    var chain = false
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+                chain = true
+            case HirExprKind.Index(ib, _):
+                cur = ib
+                chain = true
+            case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.Unary(_, _): return false
+            case _: return chain
+    false
+
+fn interp_is_mutating_builtin(method: text) -> bool:
+    """The array and dict methods that store the changed value back."""
+    match method:
+        case "push" | "append" | "pop" | "insert" | "remove" | "extend" | "concat": true
+        case "clear" | "reverse" | "sort" | "set" | "write_span" | "fill_span": true
+        case _: false
 
 fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
     """A value no variable holds, so a mutating method on it has nothing to
@@ -906,6 +938,26 @@ impl InterpreterBackendImpl:
             case _:
                 Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
 
+    fn pin_place_root(place: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`place` with its root evaluated once and bound in the current scope,
+        which the caller opens and closes. Only for interp_place_root_runs_code."""
+        match place.kind:
+            case HirExprKind.Field(fb, fname, fres):
+                val field_base: HirExpr = self.pin_place_root(fb, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.Field(field_base, fname, fres)))
+            case HirExprKind.Index(ib, ix):
+                val index_base: HirExpr = self.pin_place_root(ib, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.Index(index_base, ix)))
+            case _:
+                val root = self.eval_expr(place, ctx)?
+                val name = if interp_receiver_is_temporary(place.kind): INTERP_TEMP_ROOT else: INTERP_HELD_ROOT
+                ctx.env.define(name, root)
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), name)))
+
+    fn assign_pinned_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        val pinned = self.copyout_prepin_expr(self.pin_place_root(place, ctx)?, ctx)?
+        self.assign_compound_place(pinned, op, value, ctx, span)
+
     fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Write `value` to an assignable place: a variable, or a field of a
         class instance / value-type struct (nested struct fields are rebuilt
@@ -951,10 +1003,9 @@ impl InterpreterBackendImpl:
             case _:
                 name = ""
         if name == "":
-            # `row().items.reverse()`: the struct rebuilt here belongs to no one.
-            if _interp_receiver_write_back_depth > 0 and interp_receiver_is_temporary(place_kind):
-                return Ok(())
             return self.assign_compound_place(place, None, value, ctx, span)
+        if name == INTERP_HELD_ROOT:
+            return Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
         # Plain fn receivers stay local value copies (no caller writeback); only
         # a `me` frame (with `<me:struct>`) publishes the receiver back to caller.
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
@@ -1174,6 +1225,11 @@ impl InterpreterBackendImpl:
                 case _: ()
         if interp_has_vs_frames_v1():
             interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
+        if interp_copyout_pin_candidate(target) and interp_place_root_runs_code(target):
+            ctx.env.push_scope()
+            val pinned_res = self.assign_pinned_place(target, op, new_value, ctx, span)
+            ctx.env.pop_scope()
+            return pinned_res
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
         # `target.kind` may be a struct-shadowed `Field` whose pattern
         # test is always-true on stage4, so DISC-DISPATCH on the target's
