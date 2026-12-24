@@ -800,8 +800,8 @@ pub(crate) fn compile_file_to_object(
         return Err(format!("semantic: {}", write.located_message(&file_path.display().to_string())));
     }
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(file_path, None);
-    for m in simple_parser::capture_write_check::find_captured_local_mutations(&ast) {
-        eprintln!("{}: {}", file_path.display(), m.message());
+    for line in simple_parser::capture_write_check::warnings(&ast) {
+        eprintln!("{}: {line}", file_path.display());
     }
     let is_freestanding = matches!(
         target.os,
