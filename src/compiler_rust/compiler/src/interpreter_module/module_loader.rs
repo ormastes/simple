@@ -4017,6 +4017,8 @@ thread_local! {
 pub(crate) struct ClosureOriginGuard {
     origin: Option<bool>,
     top_level: Option<Option<Arc<str>>>,
+    /// `CURRENT_EXEC_MODULE` before a closure written in another module ran.
+    exec: Option<Option<Arc<str>>>,
 }
 
 impl ClosureOriginGuard {
@@ -4026,7 +4028,7 @@ impl ClosureOriginGuard {
         let top_level = origin_is_test
             .is_none()
             .then(|| TOP_LEVEL_MODULE.with(|c| c.borrow_mut().take()));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 
     /// Top-level code of module `module_path` (an imported module's
@@ -4038,18 +4040,29 @@ impl ClosureOriginGuard {
         let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(module_path.is_some_and(is_test_file_path))));
         let key = module_path.map(|p| super::module_cache::module_owner_key(Path::new(p)));
         let top_level = Some(TOP_LEVEL_MODULE.with(|c| c.replace(key)));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 
     /// A closure body (lambda, block closure, owner-less nested `fn`) runs as
     /// the module that wrote it: its captured env's stamps (`stamp_closure_origin`).
+    /// Its private functions, imports and module variables are the writer's,
+    /// whoever runs it
+    /// (seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24).
     /// An unstamped env leaves the caller to the invoking frame.
     pub(crate) fn enter_closure(env: &Env) -> Self {
         let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(env.closure_in_test())));
         let top_level = env
             .closure_caller()
             .map(|caller| TOP_LEVEL_MODULE.with(|c| c.replace(Some(Arc::clone(caller)))));
-        ClosureOriginGuard { origin, top_level }
+        let exec = env.closure_caller().and_then(|caller| {
+            let owner = exec_owner_of(caller);
+            crate::interpreter::CURRENT_EXEC_MODULE.with(|c| {
+                let mut current = c.borrow_mut();
+                // Same module: keep `None` (the entry's top level) as it is.
+                (current.as_deref().unwrap_or("<entry>") != &*owner).then(|| current.replace(owner))
+            })
+        });
+        ClosureOriginGuard { origin, top_level, exec }
     }
 
     /// An owned fn body run without a named frame (a decorator applied as a
@@ -4066,7 +4079,7 @@ impl ClosureOriginGuard {
             Arc::from(owner)
         };
         let top_level = Some(TOP_LEVEL_MODULE.with(|c| c.replace(Some(caller))));
-        ClosureOriginGuard { origin, top_level }
+        ClosureOriginGuard { origin, top_level, exec: None }
     }
 }
 
@@ -4076,6 +4089,24 @@ impl Drop for ClosureOriginGuard {
         if let Some(prev) = self.top_level.take() {
             TOP_LEVEL_MODULE.with(|c| *c.borrow_mut() = prev);
         }
+        if let Some(prev) = self.exec.take() {
+            crate::interpreter::CURRENT_EXEC_MODULE.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+}
+
+/// `caller` (a `private_call_caller` key) as `CURRENT_EXEC_MODULE` and
+/// `FUNCTION_MODULE_OWNER` spell it: the entry file is `<entry>` there.
+pub(crate) fn exec_owner_of(caller: &Arc<str>) -> Arc<str> {
+    let is_entry = crate::interpreter::CURRENT_FILE.with(|c| {
+        c.borrow()
+            .as_deref()
+            .is_some_and(|entry| super::module_cache::module_owner_key(entry) == *caller)
+    });
+    if is_entry {
+        Arc::from("<entry>")
+    } else {
+        Arc::clone(caller)
     }
 }
 
@@ -4348,10 +4379,13 @@ mod private_call_visibility_tests {
                     let _closure = ClosureOriginGuard::enter_closure(&written);
                     assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/sub/lamlib.spl", "closure writer");
                     {
-                        // ... and a named fn it calls is that fn's owner again.
+                        // ... and a named fn it calls is that fn's owner again
+                        // (its frame sets the module first and restores it).
+                        set_owner(Some("/zz_fx_caller/src/app/runner/run.spl"));
                         let _named = ClosureOriginGuard::enter(None);
                         assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/runner/run.spl", "no leak");
                     }
+                    set_owner(Some("/zz_fx_caller/src/app/sub/lamlib.spl"));
                     let _owned = ClosureOriginGuard::enter_owned("/zz_fx_caller/src/app/sub/deco.spl");
                     assert_eq!(slashes(&private_call_caller()), "/zz_fx_caller/src/app/sub/deco.spl", "decorator owner");
                 }

@@ -1,0 +1,45 @@
+# @cover src/os/services/audio/audio_service.spl 1%
+# HDA sound must not switch interrupts on while nothing delivers them: the
+# interrupt table of crt0.s stops the kernel on every vector.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use os.kernel.interrupts.idt.{idt_delivers_interrupts}
+
+val AUDIO_PATH: text = "src/os/services/audio/audio_service.spl"
+val DESKTOP_PATH: text = "examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl"
+val GUARD: text = "    if not idt_delivers_interrupts():\n        return SIMPLEOS_HDA_IRQ_ROUTE_FAILED\n"
+
+fn position(source: text, needle: text) -> i64:
+    source.index_of(needle) ?? -1
+
+fn start_body() -> text:
+    val source = file_read(AUDIO_PATH)
+    val from = position(source, "fn simpleos_hda_start() -> i64:")
+    val until = position(source, "fn simpleos_hda_submit_pcm_i16(")
+    if from < 0 or until < from:
+        return ""
+    source.substring(from, until)
+
+describe "HDA sound and undelivered interrupts":
+    it "refuses before it touches the device or enables interrupts":
+        val body = start_body()
+        val guard = position(body, GUARD)
+        val absent = position(body, "return SIMPLEOS_HDA_NO_DEVICE")
+        val device = position(body, "if not hda_pci_enable(index):")
+        val enable = position(body, "X86Interrupt.enable()")
+        expect(absent).to_be_greater_than(0)
+        expect(guard).to_be_greater_than(absent)
+        expect(device).to_be_greater_than(guard)
+        expect(enable).to_be_greater_than(device)
+
+    it "says that no hardware interrupt reaches its handler":
+        expect(idt_delivers_interrupts()).to_equal(false)
+
+    it "lets the desktop go on when sound does not start":
+        val entry = file_read(DESKTOP_PATH)
+        val refused = position(entry, "[hda-init] unavailable status=")
+        val next = position(entry, "val audio_offload_status = simpleos_audio_offload_start()")
+        expect(refused).to_be_greater_than(0)
+        expect(next).to_be_greater_than(refused)
+        expect(entry.substring(refused, next).contains("return")).to_equal(false)

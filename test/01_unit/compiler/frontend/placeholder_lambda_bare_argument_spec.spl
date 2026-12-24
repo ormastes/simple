@@ -5,11 +5,13 @@
 
 `conv(xs, "v={dbl(_1)}")` makes one callback: the argument of `conv`. That may
 not depend on where `conv` and `dbl` are declared, although an imported
-function's parameter types are not known at this point. Only an expression with
+function's parameter types are not known at this point (decision 27). Only an expression with
 a placeholder, `dbl(_1 + 1)`, makes a callback of its own.
+With no argument to go to, the placeholder belongs to the `val` or `var`.
 """
 use std.spec.*
-use compiler.core.ast.{ast_reset}
+use compiler.core.ast.{ast_reset, decl_count, decl_get_tag, decl_get_body, DECL_VAL, DECL_VAR}
+use compiler.core.ast_stmt.{STMT_VAL_DECL, STMT_VAR_DECL, stmt_count, stmt_get_expr, stmt_get_tag}
 use compiler.core.ast_expr.{
     EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA, EXPR_INTERPOLATED_STRING,
     expr_count, expr_owner_tag, expr_owner_str, expr_owner_args, expr_owner_left, expr_owner_len
@@ -87,11 +89,53 @@ describe "a bare placeholder outside a template":
         expect(both_paths(source, "both", 0, "dbl")).to_equal("callback value")
         expect(both_paths(source, "both", 1, "dbl")).to_equal("callback value")
 
-    it "is a callback itself for a parameter that takes a function":
-        val apply_ = "fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)\n"
-        expect(both_paths(apply_ + "fn main():\n    val a = apply(_1, 4)\n", "main", 0, "apply")).to_equal("value callback")
-        expect(both_paths(apply_ + "fn main():\n    val a = show(apply(_1, 4))\n", "show", 0, "apply")).to_equal("value callback")
-        expect(both_paths("fn main():\n    val a = show(apply(_1, 4))\n" + apply_, "show", 0, "apply")).to_equal("value callback")
+    it "is never a callback itself, whatever the parameter types in this file":
+        for apply_ in ["", "fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)\n"]:
+            expect(both_paths(apply_ + "fn main():\n    val a = show(apply(_1, 4))\n", "show", 0, "apply")).to_equal("callback value")
+            expect(both_paths("fn main():\n    show(apply(_1 + 1, 4))\n" + apply_, "show", 0, "apply")).to_equal("value callback")
+
+    it "does not depend on a parameter type that takes no function":
+        expect(both_paths("fn dbl(n: i64) -> i64: n * 2\nfn main():\n    show(dbl(_1 + 1))\n", "show", 0, "dbl")).to_equal("value callback")
+
+    it "is a callback itself only for a higher-order name":
+        expect(both_paths("fn main():\n    show(map(_1))\n", "show", 0, "map")).to_equal("value callback")
+
+fn initializers() -> text:
+    """The initializer of each `val` and `var`, in source order."""
+    var out: [text] = []
+    for sid in 0..stmt_count():
+        if stmt_get_tag(sid) == STMT_VAL_DECL or stmt_get_tag(sid) == STMT_VAR_DECL:
+            val init = stmt_get_expr(sid)
+            out = out.push(if expr_owner_tag(init) == EXPR_LAMBDA: "callback {expr_owner_args(init).len()}" else: "value")
+    for did in 0..decl_count():
+        if decl_get_tag(did) == DECL_VAL or decl_get_tag(did) == DECL_VAR:
+            out = out.push(if expr_owner_tag(decl_get_body(did)[0]) == EXPR_LAMBDA: "module callback" else: "module value")
+    out.join(", ")
+
+fn both_initializers(source: text) -> text:
+    parse_driver(source)
+    val driver = initializers()
+    parse_legacy(source)
+    val core = initializers()
+    if driver == core: driver else: "driver: {driver}, core: {core}"
+
+describe "the initializer of a declaration":
+    it "is a callback when a placeholder has no argument to go to":
+        expect(both_initializers("fn main():\n    val a = _1 + 1\n    var b = dbl(_1)\n    val c = _2 - _1\n    val d: fn(i64) -> i64 = _\n")).to_equal("callback 1, callback 1, callback 2, callback 1")
+        expect(both_initializers("val a = _1 + 1\nvar b = dbl(_1)\n")).to_equal("module callback, module callback")
+
+    it "is a callback for a placeholder in a template":
+        expect(both_initializers("fn main():\n    val a = \"v=" + OB + "_1" + CB + "\"\n")).to_equal("callback 1")
+        expect(both_initializers("val a = \"v=" + OB + "dbl(_1)" + CB + "\"\n")).to_equal("module callback")
+
+    it "is a value when an argument took the placeholder, or there is none":
+        expect(both_initializers("fn main():\n    val a = xs.map(_1 + 1)\n    val b = \"v=" + OB + "xs.map(_1 + 1)" + CB + "\"\n    val _ = f(1)\n    val (c, _) = f(2)\n")).to_equal("value, value, value, value")
+
+    it "is a value when `_` is a pattern or a loop variable in it":
+        for init in ["if val _ = f(): 1 else: 2", "if val Some((_, b)) = f(): b else: 2", "[for _ in 0..3: 1]", "[1 for _ in 0..3]", "match f():\n        case Some(_): 1\n        case _: 2"]:
+            val got = both_initializers("fn main():\n    val a = {init}\n")
+            # `if val` adds a `val` of its own for the bound value.
+            expect(init + " -> " + got.replace("value, value", "value")).to_equal(init + " -> value")
 
 describe "an expression with a placeholder":
     it "makes a callback of the inner call's argument":

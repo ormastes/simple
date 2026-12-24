@@ -4,6 +4,7 @@
  *
  * Arrays here use the layout compiled code inlines: u64 len @8, u64 cap @16,
  * items POINTER @24, tagged int slots. */
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,12 +54,22 @@ static RuntimeValue *slots(RuntimeValue v) { return A(v)->items; }
 static uint8_t *bytes(RuntimeValue v) { return A(v)->items; }
 
 /* used by the extracted rt_extras.c bodies */
+int64_t rt_map_has(RuntimeValue map, RuntimeValue key) { (void)map; (void)key; return 0; } /* no dicts here */
+RuntimeValue rt_array_concat(RuntimeValue a, RuntimeValue b);
+RuntimeValue rt_array_clear(RuntimeValue arr);
+RuntimeValue rt_array_clone(RuntimeValue arr);
+RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end);
+RuntimeValue rt_array_remove(RuntimeValue arr, int64_t i);
+RuntimeValue rt_array_sort(RuntimeValue arr);
 RuntimeValue rt_array_new(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 0, 0); A(v)->len = 0; return v; }
-int8_t rt_array_push(RuntimeValue v, RuntimeValue x) { slots(v)[A(v)->len++] = x; return 1; }
-RuntimeValue rt_array_copy(RuntimeValue v) {
-    int p = A(v)->gc_flags & PACKED; RuntimeValue r = arr((int)A(v)->len, p, 0);
-    memcpy(A(r)->items, A(v)->items, A(v)->len * (p ? 1 : 8)); return r;
+RuntimeValue rt_array_new_with_cap_u64(int64_t cap) { RuntimeValue v = rt_array_new(cap); A(v)->gc_flags |= 0x10; return v; }
+int8_t rt_typed_words_u64_push(RuntimeValue v, int64_t w) { slots(v)[A(v)->len++] = w; return 1; }
+RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 1, 0); A(v)->len = 0; return v; }
+int8_t rt_array_push(RuntimeValue v, RuntimeValue x) {
+    if (A(v)->gc_flags & PACKED) bytes(v)[A(v)->len++] = (uint8_t)(x >> 3); else slots(v)[A(v)->len++] = x;
+    return 1;
 }
+RuntimeValue rt_array_copy(RuntimeValue v);
 
 static void test_contains(void) {
     /* font_execution_plan_into's executable-target order: "cpu" is LAST. */
@@ -85,7 +96,7 @@ static void test_contains(void) {
     }
     CHECK(rt_contains(arr(0, 0, 0), INT(0)) == 0);
     CHECK(rt_contains(str("simpleos"), str("leo")) == 1);
-    /* rt_extras.c tuples share HEAP_ARRAY but keep slots inline @16. */
+    /* A tuple is an array too. */
     RuntimeValue t = rt_tuple_new(3);
     rt_tuple_set(t, 0, INT(7)); rt_tuple_set(t, 1, str("mid")); rt_tuple_set(t, 2, str("cpu"));
     CHECK(rt_contains(t, INT(7)) == 1);
@@ -101,7 +112,7 @@ static void test_siblings(void) {
     RuntimeValue p = arr(4, 1, 0);
     memcpy(bytes(p), "abcd", 4);
     s = rt_slice(p, 2, 4, 1);
-    CHECK(A(s)->len == 2 && slots(s)[0] == INT('c') && slots(s)[1] == INT('d'));
+    CHECK(A(s)->len == 2 && (A(s)->gc_flags & PACKED) && memcmp(bytes(s), "cd", 2) == 0); /* stays packed */
     RuntimeValue b = arr(3, 0, 0);
     slots(b)[0] = INT('x'); slots(b)[1] = INT('y'); slots(b)[2] = INT('z');
     RuntimeValue tx = rt_bytes_to_text(b);
@@ -109,6 +120,9 @@ static void test_siblings(void) {
     RuntimeValue c = rt_value_clone(a);
     CHECK(c != a && A(c)->len == 5 && slots(c)[0] == INT(100) && slots(c)[4] == INT(104));
 }
+
+static jmp_buf stopped;
+__attribute__((noreturn)) void rt_array_range_fail(void) { longjmp(stopped, 1); }
 
 static void test_write_span(void) {
     /* FontAtlasPixels.write_glyph_rows: a [u32] glyph row into the atlas. */
@@ -158,9 +172,10 @@ static void test_fill_span(void) {
     CHECK(bytes(p)[1] == 0xAA && bytes(p)[2] == 0 && bytes(p)[5] == 0 && bytes(p)[6] == 0xAA);
     CHECK(rt_array_fill_span(w, 1, 2, 9) == 2);
     CHECK(slots(w)[0] == 0 && slots(w)[1] == INT(9) && slots(w)[2] == INT(9) && slots(w)[3] == 0);
-    serial[0] = 0;
-    CHECK(rt_array_fill_span(w, 3, 2, 1) == -1 && slots(w)[3] == 0);
-    CHECK(strstr(serial, "fill_span") != NULL);
+    /* a range that does not fit stops, and writes nothing */
+    if (setjmp(stopped) == 0) { rt_array_fill_span(w, 3, 2, 1); CHECK(!"fill_span went on"); }
+    CHECK(slots(w)[3] == 0);
+    CHECK(rt_array_fill_span(3, 0, 1, 1) == -1);
     CHECK(rt_array_fill_span(w, 0, 0, 1) == 0);
 }
 
@@ -180,9 +195,51 @@ static void test_min_max(void) {
     CHECK(rt_array_min(arr(0, 0, 0)) == 3 && rt_array_max(3) == 3);
 }
 
+/* [u8] arrays hold one byte per item, literals 8: every mix must keep its items. */
+static void test_packed_concat(void) {
+    for (int mix = 0; mix < 4; mix++) {
+        int pa = mix & 1, pb = mix >> 1;
+        RuntimeValue a = arr(9, pa, 0), b = arr(3, pb, 1);
+        for (int i = 0; i < 9; i++) if (pa) bytes(a)[i] = 0xF0 + i; else slots(a)[i] = INT(0xF0 + i);
+        for (int i = 0; i < 3; i++) if (pb) bytes(b)[i] = 1 + i; else slots(b)[i] = INT(1 + i);
+        RuntimeValue c = rt_array_concat(a, b);
+        int packed = A(c)->gc_flags & PACKED;
+        CHECK(A(c)->len == 12 && !packed == !(pa && pb));
+        for (int i = 0; i < 12; i++) {
+            int want = i < 9 ? 0xF0 + i : i - 8;
+            CHECK(packed ? bytes(c)[i] == want : slots(c)[i] == INT(want));
+        }
+    }
+    RuntimeValue p = arr(9, 1, 1);
+    for (int i = 0; i < 9; i++) bytes(p)[i] = 10 + i;
+    RuntimeValue q = rt_array_clone(p);
+    RuntimeValue o = rt_array_copy(p);
+    bytes(o)[0] = 77;
+    CHECK(o != p && bytes(p)[0] == 10 && bytes(o)[8] == 18);
+    /* rt_array_copy shares an array this large; an explicit clone must not. */
+    RuntimeValue big = arr((1 << 20) + 1, 1, 1);
+    RuntimeValue twin = rt_array_clone(big);
+    CHECK(twin != big && A(twin)->len == (1 << 20) + 1 && bytes(twin) != bytes(big));
+    rt_array_clear(p);
+    CHECK(A(p)->len == 0);
+    CHECK((A(q)->gc_flags & PACKED) && A(q)->len == 9);
+    CHECK(bytes(q)[8] == 18);
+    RuntimeValue s = rt_array_slice(q, 2, 5);
+    CHECK(s != 3 && A(s)->len == 3 && bytes(s)[0] == 12 && bytes(s)[2] == 14);
+    CHECK(rt_array_remove(q, 1) == INT(11) && A(q)->len == 8 && bytes(q)[1] == 12 && bytes(q)[7] == 18);
+    bytes(q)[0] = 200;
+    rt_array_sort(q);
+    CHECK(bytes(q)[0] == 12 && bytes(q)[6] == 18 && bytes(q)[7] == 200);
+    RuntimeValue w = arr(3, 0, 1);
+    slots(w)[0] = INT(7); slots(w)[1] = INT(300); slots(w)[2] = INT(-1);
+    CHECK(rt_array_remove(w, 0) == INT(7) && slots(w)[0] == INT(300) && slots(w)[2] == 3);
+    rt_array_sort(w);
+    CHECK(slots(w)[0] == INT(-1) && slots(w)[1] == INT(300));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max();
+    test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max(); test_packed_concat();
     printf("%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

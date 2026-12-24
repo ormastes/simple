@@ -970,6 +970,76 @@ int64_t rt_current_task_id(void) {
 }
 #endif
 
+/* The JIT sandbox exists only in the seed interpreter (interpreter_extern/
+   jit_sandbox_native.rs, jit_jir.rs). A core-C link has none, so no handle can
+   exist here and each entry refuses; none reports success. The only caller,
+   std.jit.sandboxed_jit, turns a create result <= 0 into a refused module and
+   scripts stay in the interpreter. A strong definition from a linked provider
+   overrides these where SPL_HOSTED_UNAVAILABLE_WEAK is weak (clang). It cannot
+   override the Rust runtime's twins (compiler_rust/runtime/src/
+   jit_sandbox_twins.rs): those are strong, so a provider linked beside them is
+   a duplicate symbol. */
+static int64_t spl_jit_sandbox_unavailable(void) {
+    static const char message[] = "sandbox: no JIT provider in this runtime";
+    return rt_string_new((const uint8_t*)message, sizeof(message) - 1);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_create(int64_t imports) {
+    (void)imports;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_set_budget(int64_t handle, int64_t steps, int64_t task_micros, int64_t memory_bytes) {
+    (void)handle; (void)steps; (void)task_micros; (void)memory_bytes;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_compile(int64_t handle, int64_t source, int64_t trust) {
+    (void)handle; (void)source; (void)trust;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_jit_sandbox_has_function(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_arg_i64(int64_t handle, int64_t value) {
+    (void)handle; (void)value;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_invoke(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_result_i64(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_error(int64_t handle) {
+    (void)handle;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_steps_used(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_cleanup(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_compile_ir(int64_t handle, int64_t module_id, int64_t ir_bytes, int64_t limits_blob) {
+    (void)handle; (void)module_id; (void)ir_bytes; (void)limits_blob;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_ir_function_count(int64_t handle, int64_t module_id) {
+    (void)handle; (void)module_id;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_desc(int64_t handle, int64_t module_id, int64_t function_index, int64_t desc, int64_t args) {
+    (void)handle; (void)module_id; (void)function_index; (void)desc; (void)args;
+    return (int64_t)(uintptr_t)rt_array_new(0);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_entry_count(int64_t handle, int64_t module_id, int64_t function_index) {
+    (void)handle; (void)module_id; (void)function_index;
+    return -1;
+}
+
 #undef SPL_HOSTED_UNAVAILABLE_WEAK
 
 /* Core-C fallbacks. Full hosted builds provide stronger implementations. */
@@ -16538,6 +16608,8 @@ SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_passed = 0;
 SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int rt_bdd_current_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int64_t rt_bdd_skipped = 0;
+/* Set by a harness that resets or formats the results: it owns the exit code. */
+SPL_BSS_SECTION("spl_bdd") static int rt_bdd_harness_owns_exit = 0;
 
 static void rt_bdd_print_text(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -16679,12 +16751,14 @@ void rt_bdd_expect_truthy(int64_t value) {
 }
 
 int64_t rt_bdd_format_results(void) {
+    rt_bdd_harness_owns_exit = 1;
     rt_bdd_describe_end();
     (void)rt_bdd_skipped;
     return atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
 
 void rt_bdd_clear_state(void) {
+    rt_bdd_harness_owns_exit = 1;
     atomic_store_explicit(&rt_bdd_passed, 0, memory_order_seq_cst);
     atomic_store_explicit(&rt_bdd_failed, 0, memory_order_seq_cst);
     rt_bdd_current_failed = 0;
@@ -27967,6 +28041,9 @@ SPL_TEXT_SECTION("spl_runtime_shutdown")
 void __simple_runtime_shutdown(void) {
     fflush(stdout);
     fflush(stderr);
+    /* A compiled spec has no harness that turns a failed example into an exit
+     * code: main returns the value of __simple_main. exit() runs atexit work. */
+    if (!rt_bdd_harness_owns_exit && rt_bdd_failed_total() > 0) exit(1);
 }
 
 /* ================================================================
