@@ -5,6 +5,9 @@
 # driver/src/main.rs parse_file_execution_options.
 use std.spec.{describe, it, expect}
 use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.run.main.{run_clean_log_args}
+use app.cli._CliMain.unenforced_restriction.{cli_unenforced_restriction_option_v1, cli_unenforced_restriction_error_v1,
+    cli_restriction_option_takes_value_v1}
 
 fn argv_of(args: [text], script: text) -> text:
     val plan = cli_script_argv_v1(args, script)
@@ -32,3 +35,56 @@ describe "direct script argv (seed parity)":
         expect(plan.target).to_equal("x86_64-unknown-linux-gnu")
         expect(argv_of(["f.spl", "--link"], "f.spl")).to_equal("error: --link requires a value")
         expect(argv_of(["f.spl", "--link="], "f.spl")).to_equal("error: --link= requires a non-empty shared library path")
+
+# cli_unenforced_restriction_options_2026-12-24: the seed enforces these
+# (driver/src/cli/sandbox.rs); this CLI refuses them instead of dropping them.
+fn refused(args: [text]) -> text:
+    cli_unenforced_restriction_option_v1(args, false)
+
+describe "restriction options this binary cannot enforce":
+    it "refuses each option after the script, after run and before the command":
+        for option in ["--sandbox", "--no-network"]:
+            expect(refused(["f.spl", option])).to_equal(option)
+            expect(refused(["run", "f.spl", option])).to_equal(option)
+            expect(refused([option, "run", "f.spl"])).to_equal(option)
+        for option in ["--time-limit", "--memory-limit", "--fd-limit", "--thread-limit",
+                "--network-allow", "--network-block", "--read-only", "--read-write"]:
+            expect(refused(["f.spl", option, "1"])).to_equal(option)
+            expect(refused(["run", "f.spl", option + "=1"])).to_equal(option)
+            expect(refused([option, "1", "f.spl"])).to_equal(option)
+        expect(refused(["run", "f.spl", "--sandbox", "--read-only", "/tmp"])).to_equal("--sandbox")
+        expect(refused(["test", "a_spec.spl", "--no-network"])).to_equal("--no-network")
+
+    it "names the option and says it is not enforced":
+        val message = cli_unenforced_restriction_error_v1("--read-only")
+        expect(message).to_start_with("error: --read-only is not enforced by this binary")
+
+    it "leaves arguments after -- to the program":
+        expect(refused(["f.spl", "--", "--sandbox", "--read-only", "/tmp"])).to_equal("")
+        expect(refused(["run", "f.spl", "--", "--no-network"])).to_equal("")
+        expect(argv_of(["f.spl", "--", "--sandbox", "--read-only", "/tmp", "--time-limit=3"], "f.spl")).to_equal("--sandbox --read-only /tmp --time-limit=3")
+
+    it "does not refuse other options or longer names":
+        expect(refused(["f.spl", "--gc-log", "--notui", "--startup-metrics", "--fix-all", "--timeout", "5"])).to_equal("")
+        expect(refused(["f.spl", "--sandbox-status", "--memory-limit-bytes", "4", "--read-only-tmpfs=false"])).to_equal("")
+        expect(argv_of(["f.spl", "--notui", "--startup-metrics", "--fix-all", "--lang", "ko", "x"], "f.spl")).to_equal("x")
+
+    it "lets a registered tool own the options after its name, but not a program route":
+        expect(cli_unenforced_restriction_option_v1(["scv", "--read-only", "x"], true)).to_equal("")
+        for command in ["run", "test", "test-daemon", "watch", "watch-daemon", "smf-run", "repl", "debug", "dap", "record", "jupyter-kernel", "leak-check"]:
+            expect(cli_unenforced_restriction_option_v1([command, "f.spl", "--read-only", "x"], true)).to_equal("--read-only")
+        # Only the first argument can name the owning command: `--timeout scv run f.spl`
+        # runs f.spl with `scv` as the timeout value.
+        expect(refused(["--timeout", "scv", "run", "f.spl", "--sandbox"])).to_equal("--sandbox")
+        expect(refused(["--gc-log", "scv", "--read-only", "x"])).to_equal("--read-only")
+
+    it "keeps them in what the run wrapper forwards, so the child CLI refuses them":
+        # src/app/run/main.spl delegates to `simple run`; it must not drop them on the way.
+        expect(run_clean_log_args(["--sandbox", "--read-only", "/tmp", "f.spl"]).join(" ")).to_equal("--sandbox --read-only /tmp f.spl")
+        expect(run_clean_log_args(["f.spl", "--no-network", "--time-limit=5"]).join(" ")).to_equal("f.spl --no-network --time-limit=5")
+        expect(refused(["run"] + run_clean_log_args(["--quiet", "f.spl", "--read-write", "/tmp"]))).to_equal("--read-write")
+        # The wrapper takes its option shapes from the one list.
+        expect(cli_restriction_option_takes_value_v1("--read-only")).to_equal(true)
+        expect(cli_restriction_option_takes_value_v1("--read-only=/tmp")).to_equal(false)
+        expect(cli_restriction_option_takes_value_v1("--sandbox")).to_equal(false)
+        expect(run_clean_log_args(["--time-limit", "5", "--quiet", "f.spl", "--quiet"]).join(" ")).to_equal("--time-limit 5 f.spl --quiet")

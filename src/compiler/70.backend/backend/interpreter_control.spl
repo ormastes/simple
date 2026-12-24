@@ -21,7 +21,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_option}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
@@ -1405,11 +1405,20 @@ impl InterpreterBackendImpl:
         """`discard`: the match's value is discarded (a statement-level match),
         so each arm body runs with discard_tail (eval_discarded_expr)."""
         val sv = self.eval_expr(scrutinee, ctx)?
+        val sv_present = match sv:
+            case Value.Option(sv_inner): sv_inner.is_some()
+            case _: false
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
                 case HirPatternKind.Enum(_type, variant, _payload):
                     not self.enum_pattern_head_matches(variant, sv)
+                # A bare `None` arm over a scrutinee whose HIR type is no
+                # declared option (`val p = Some(4)`, `xs.pop()`, an untyped
+                # place) is lowered as a binding of that name, which takes any
+                # value: over a present option it is the None test.
+                case HirPatternKind.Binding(none_sym, _):
+                    sv_present and resolve_sym_name(none_sym, ctx) == "None"
                 case _: false
             if enum_mismatch:
                 continue
@@ -1765,7 +1774,7 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
                         self.write_back(receiver, backend_value_array_v1(elements.slice(0, elements.len() - 1)), ctx, span)?
-                        return Ok(interp_read_option(popped))
+                        return Ok(interp_read_accessor(popped, ctx))
                     case "reverse":
                         var rev: [Value] = []
                         var ri = elements.len() - 1
@@ -2022,11 +2031,11 @@ impl InterpreterBackendImpl:
                     case "first":
                         if a.len() == 0:
                             ctx.env.mark_array_accessor("first")
-                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_option(elements[0]))
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[0], ctx))
                     case "last":
                         if a.len() == 0:
                             ctx.env.mark_array_accessor("last")
-                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_option(elements[elements.len() - 1]))
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[elements.len() - 1], ctx))
                     case "count_of":
                         if a.len() == 1:
                             var cnt_i = 0
