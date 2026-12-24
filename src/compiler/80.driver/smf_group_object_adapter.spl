@@ -130,7 +130,9 @@ fn group_object_reloc_kind_elf(kind: i64, e_machine: i64) -> Result<i64, text>:
     if kind == 1: return Ok(1)
     if kind == 2: return Ok(2)
     if kind == 4: return Ok(3)
-    if kind == 9: return Ok(4)
+    # GOTPCRELX (41) and REX_GOTPCRELX (42) compute the same value as GOTPCREL;
+    # they only permit a linker relaxation, which is not applied.
+    if kind == 9 or kind == 41 or kind == 42: return Ok(4)
     if kind == 10: return Ok(5)
     Err("unsupported x86_64 ELF relocation type {kind}")
 
@@ -157,7 +159,13 @@ fn group_object_target(target_os: text, target_arch: text) ->
         else: Arch.X86_64
     Ok((platform, arch))
 
-fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjectV1, text>:
+# whole_image: the object is one module of a whole-object image. Code section
+# symbols and relocations against them are kept (a jump table in read-only
+# data points at `.text.f + offset`; the image lays each code section out as
+# one block, so the anchor has a base), and a module without symbols or
+# without code (types or constants only) is accepted. The group path maps code
+# per function and refuses all three.
+fn group_object_parse_elf(bytes: [u8], expected_arch: Arch, whole_image: bool) -> Result<GroupObjectV1, text>:
     val expected_machine = match expected_arch:
         case Arch.X86_64: 62
         case Arch.Aarch64: 183
@@ -172,6 +180,8 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         val arch_name = expected_arch.name()
         return Err("expected little-endian {arch_name} ELF64 relocatable object")
     val object = elf_parse_object(bytes)?
+    if whole_image and object.symbols.len() == 0 and object.sections.len() <= 65534:
+        return Ok(GroupObjectV1([], [], []))
     if object.sections.len() == 0 or object.sections.len() > 65534 or
             object.symbols.len() == 0 or object.symbols.len() > 1000000:
         return Err("ELF section or symbol inventory is empty or too large")
@@ -221,7 +231,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
             _ = group_object_align(0, align)?
         sections.push(GroupObjectSectionV1(name, kind, align, data))
         index = index + 1
-    if code_count == 0:
+    if code_count == 0 and not whole_image:
         return Err("ELF object has no allocated code section")
     _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
@@ -244,7 +254,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
             return Err("ELF symbol has unsupported section index")
         elif sections[source_section].kind == 0:
             symbols.push(group_object_empty_symbol())
-        elif sections[source_section].kind == 1 and sym_kind == 3:
+        elif sections[source_section].kind == 1 and sym_kind == 3 and not whole_image:
             # Code is mapped per function; a section anchor has no one base.
             symbols.push(group_object_empty_symbol())
         else:
@@ -277,10 +287,12 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         if sym_index < 0 or sym_index >= symbols.len() or
                 not symbols[sym_index].valid:
             return Err("ELF relocation symbol is missing")
-        if symbols[sym_index].kind == 3 and
+        if symbols[sym_index].kind == 3 and not whole_image and
                 sections[symbols[sym_index].section].kind == 1:
-            return Err("ELF code section-anchor relocation is unsupported")
-        val kind = group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine)?
+            return Err("ELF code section-anchor relocation is unsupported (section {sections[source].name}, offset {reloc.r_offset})")
+        val kind = match group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine):
+            case Ok(value): value
+            case Err(message): return Err("{message} against symbol {symbols[sym_index].name} (section {sections[source].name}, offset {reloc.r_offset})")
         val width = if kind == 1: 8 else: 4
         if not group_object_in_bounds(sections[source].data,
                 reloc.r_offset, width):
@@ -700,7 +712,7 @@ pub fn smf_group_object_from_bytes_v1(
         return Err("Windows group object requires COFF")
     if not elf and target_os != "windows":
         return Err("non-Windows group object requires ELF64")
-    val image = if elf: group_object_parse_elf(object_bytes, arch)?
+    val image = if elf: group_object_parse_elf(object_bytes, arch, false)?
         else: group_object_parse_coff(object_bytes)?
     var writer = group_object_writer(image, platform, arch)?
     val wire = match writer.write():
@@ -714,3 +726,229 @@ pub fn smf_group_object_from_bytes_v1(
             return Err("SMF writer returned an invalid byte")
         bytes.push(byte as u8)
     Ok(bytes)
+
+
+# ---------------------------------------------------------------------------
+# Whole-object image: the default `compile -o x.smf` payload.
+#
+# Unlike the grouped route above, nothing is cut to fit per-function mappings:
+# every allocated object section becomes one SMF section, every symbol and
+# every relocation is kept, and the loader (99.loader/smf_image_exec.spl) maps
+# the lot as one contiguous image. What the object holds and SMF cannot carry
+# is an error naming the module and the symbol.
+# ---------------------------------------------------------------------------
+
+# Metadata sections every cache reader of a compiled SMF checks.
+struct SmfObjectImageNotesV1:
+    source_hash: i64
+    deps_bytes: [u8]
+    meta_bytes: [u8]
+    driver_manifest_bytes: [u8]
+    launch_metadata_bytes: [u8]
+
+fn smf_object_image_widen(bytes: [u8]) -> [i64]:
+    var out: [i64] = []
+    for byte in bytes:
+        out.push(byte as i64)
+    out
+
+# The compiled entry is `__simple_main` in a hosted object; the loader looks
+# the entry up as `main`.
+fn smf_object_image_entry_name(image: GroupObjectV1) -> Result<text, text>:
+    var found = ""
+    for candidate in ["__simple_main", "spl_main", "main"]:
+        if found == "":
+            for symbol in image.symbols:
+                if symbol.valid and symbol.name == candidate and symbol.section >= 0 and
+                        image.sections[symbol.section].kind == 1 and symbol.kind == 2:
+                    found = candidate
+    if found == "":
+        return Err("no entry function (main) is defined")
+    if found != "main":
+        for symbol in image.symbols:
+            if symbol.valid and symbol.name == "main":
+                return Err("symbol main is taken while the entry function is {found}")
+    Ok(found)
+
+fn smf_object_image_writer(image: GroupObjectV1, platform: Platform,
+        arch: Arch, notes: SmfObjectImageNotesV1) -> Result<SmfWriter, text>:
+    val entry = smf_object_image_entry_name(image)?
+    var writer = SmfWriter.create_target(platform, arch)
+    writer.source_hash = notes.source_hash
+    var section_indices: [i64] = []
+    for section in image.sections:
+        if section.kind == 0:
+            section_indices.push(-1)
+        else:
+            val ty = if section.kind == 1: SectionType.Code
+                elif section.kind == 2: SectionType.Data
+                else: SectionType.RoData
+            val flags = if section.kind == 1: SECTION_FLAG_READ + SECTION_FLAG_EXEC
+                elif section.kind == 2: SECTION_FLAG_READ + SECTION_FLAG_WRITE
+                else: SECTION_FLAG_READ
+            section_indices.push(writer.sections.len())
+            writer.sections.push(SmfSection(section.name, ty, flags,
+                smf_object_image_widen(section.data), section.alignment))
+    var symbol_indices: [i64] = []
+    for symbol in image.symbols:
+        if not symbol.valid:
+            symbol_indices.push(-1)
+            continue
+        var smf_section = -1
+        var source_kind = 0
+        if symbol.section >= 0:
+            if symbol.section >= image.sections.len() or section_indices[symbol.section] < 0:
+                return Err("symbol {symbol.name} is in a section the image does not carry")
+            smf_section = section_indices[symbol.section]
+            source_kind = image.sections[symbol.section].kind
+        val size = match group_object_symbol_size(image, symbol):
+            case Ok(value): value
+            case Err(message): return Err("symbol {symbol.name}: {message}")
+        val name = if symbol.name == entry: "main" else: symbol.name
+        symbol_indices.push(writer.add_symbol(SmfWriterSymbol(
+            name, group_object_binding(symbol.binding),
+            group_object_symbol_type(symbol, source_kind),
+            smf_section, symbol.value, size, 0, false, false)))
+    for reloc in image.relocations:
+        if reloc.symbol < 0 or reloc.symbol >= symbol_indices.len() or
+                symbol_indices[reloc.symbol] < 0:
+            return Err("a relocation in section {image.sections[reloc.section].name} at offset {reloc.offset} targets a symbol the image does not carry")
+        writer.add_relocation(SmfRelocation(reloc.offset,
+            symbol_indices[reloc.symbol], group_object_reloc_type(reloc.kind),
+            reloc.addend, section_indices[reloc.section]))
+    # Marks a whole-object image. The loader runs nothing without it: a
+    # code-only SMF looks the same once its relocations are gone.
+    _ = writer.add_note_section("note.image", [1])
+    if notes.deps_bytes.len() > 0:
+        _ = writer.add_note_section("note.deps", smf_object_image_widen(notes.deps_bytes))
+    if notes.driver_manifest_bytes.len() > 0:
+        _ = writer.add_driver_manifest_section(notes.driver_manifest_bytes)
+    if notes.launch_metadata_bytes.len() > 0:
+        _ = writer.add_launch_metadata_section(notes.launch_metadata_bytes)
+    if notes.meta_bytes.len() > 0:
+        _ = writer.add_note_section(".simple_meta", smf_object_image_widen(notes.meta_bytes))
+    Ok(writer)
+
+fn smf_object_image_parse(module_name: text, object_bytes: [u8],
+        target_os: text, arch: Arch) -> Result<GroupObjectV1, text>:
+    val prefix = "SMF module {module_name}: "
+    if object_bytes.len() < 20 or object_bytes.len() > 134217728:
+        return Err(prefix + "object byte size {object_bytes.len()} is outside 20..134217728")
+    val elf = object_bytes[0] == 0x7f and object_bytes[1] == 0x45 and
+        object_bytes[2] == 0x4c and object_bytes[3] == 0x46
+    if not elf and target_os != "windows":
+        return Err(prefix + "the object is not ELF64; Mach-O objects cannot be packaged as a loadable SMF image yet")
+    if elf and target_os == "windows":
+        return Err(prefix + "Windows SMF image requires a COFF object")
+    val parsed = if elf: group_object_parse_elf(object_bytes, arch, true)
+        else: group_object_parse_coff(object_bytes)
+    match parsed:
+        case Ok(value): Ok(value)
+        case Err(message): Err(prefix + message)
+
+# Static link of several module objects into one: sections are appended,
+# local symbols stay per module, a global name binds every reference to its
+# one definition (a weak one yields to a strong one), and what stays undefined
+# is left for the loader's runtime table. Two strong definitions are an error
+# naming the symbol and both modules.
+class SmfObjectImageLinkV1:
+    sections: [GroupObjectSectionV1]
+    symbols: [GroupObjectSymbolV1]
+    relocations: [GroupObjectRelocationV1]
+    # Global name -> index in `symbols` (defined, or the shared undefined entry).
+    globals: Dict<text, i64>
+    owners: Dict<text, text>
+
+    static fn create() -> SmfObjectImageLinkV1:
+        SmfObjectImageLinkV1(sections: [], symbols: [], relocations: [], globals: {}, owners: {})
+
+    me add(module_name: text, part: GroupObjectV1) -> Result<bool, text>:
+        val section_base = self.sections.len()
+        for section in part.sections:
+            self.sections.push(section)
+        var remap: [i64] = []
+        for symbol in part.symbols:
+            if not symbol.valid:
+                remap.push(-1)
+                continue
+            val section = if symbol.section >= 0: symbol.section + section_base else: -1
+            val moved = GroupObjectSymbolV1(symbol.name, section, symbol.value,
+                symbol.size, symbol.binding, symbol.kind, true)
+            if symbol.binding == 0 or symbol.name == "":
+                remap.push(self.symbols.len())
+                self.symbols.push(moved)
+                continue
+            if not self.globals.contains_key(symbol.name):
+                self.globals[symbol.name] = self.symbols.len()
+                if section >= 0:
+                    self.owners[symbol.name] = module_name
+                remap.push(self.symbols.len())
+                self.symbols.push(moved)
+                continue
+            val known = self.globals[symbol.name]
+            val existing = self.symbols[known]
+            if section >= 0 and existing.section >= 0 and existing.binding == 1 and symbol.binding == 1:
+                return Err("symbol {symbol.name} is defined in module {self.owners[symbol.name]} and in module {module_name}")
+            if section >= 0 and (existing.section < 0 or (existing.binding == 2 and symbol.binding == 1)):
+                # The definition replaces an earlier reference or weak copy in
+                # place, so every index already handed out now names it.
+                self.symbols[known] = moved
+                self.owners[symbol.name] = module_name
+            remap.push(known)
+        for reloc in part.relocations:
+            if reloc.symbol < 0 or reloc.symbol >= remap.len() or remap[reloc.symbol] < 0:
+                return Err("SMF module {module_name}: a relocation at offset {reloc.offset} targets a symbol the object does not carry")
+            self.relocations.push(GroupObjectRelocationV1(reloc.section + section_base,
+                reloc.offset, remap[reloc.symbol], reloc.kind, reloc.addend))
+        Ok(true)
+
+    fn image() -> GroupObjectV1:
+        GroupObjectV1(self.sections, self.symbols, self.relocations)
+
+# reason: module names, object bytes and target names in, SMF bytes or a diagnostic out
+@allow(primitive_api)
+pub fn smf_object_image_from_parts_v1(
+    module_names: [text], objects: [[u8]], target_os: text, target_arch: text,
+    notes: SmfObjectImageNotesV1
+) -> Result<[u8], text>:
+    """Convert the relocatable ELF64/COFF objects of one program to a loadable
+    SMF image.
+
+    Sections, symbols and relocations are carried whole and references
+    between modules are bound. Anything SMF cannot represent (TLS, an unknown
+    relocation type, a COFF code section-anchor relocation, Mach-O) fails here with
+    the module named; nothing is dropped.
+    """
+    if module_names.len() == 0 or module_names.len() != objects.len():
+        return Err("SMF image needs one object per module name")
+    val label = if module_names.len() == 1: "SMF module {module_names[0]}: "
+        else: "SMF image of {module_names.len()} modules: "
+    val (platform, arch) = match group_object_target(target_os, target_arch):
+        case Ok(value): value
+        case Err(message): return Err(label + message)
+    var link = SmfObjectImageLinkV1.create()
+    var index = 0
+    while index < module_names.len():
+        val part = smf_object_image_parse(module_names[index], objects[index], target_os, arch)?
+        match link.add(module_names[index], part):
+            case Ok(_): pass
+            case Err(message): return Err(if message.starts_with("SMF module "): message else: label + message)
+        index = index + 1
+    var writer = match smf_object_image_writer(link.image(), platform, arch, notes):
+        case Ok(value): value
+        case Err(message): return Err(label + message)
+    val wire = match writer.write():
+        case Ok(value): value
+        case Err(error): return Err(label + "SMF writer rejected the object: {error.message()}")
+    var bytes: [u8] = []
+    for byte in wire:
+        bytes.push(byte as u8)
+    Ok(bytes)
+
+# reason: object bytes and target names in, SMF bytes or a diagnostic out
+@allow(primitive_api)
+pub fn smf_object_image_from_bytes_v1(
+    module_name: text, object_bytes: [u8], target_os: text, target_arch: text,
+    notes: SmfObjectImageNotesV1
+) -> Result<[u8], text>:
+    smf_object_image_from_parts_v1([module_name], [object_bytes], target_os, target_arch, notes)

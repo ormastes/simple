@@ -1,0 +1,361 @@
+# SMF object image: the default `compile -o x.smf` payload and its loader.
+#
+# One relocatable object goes through smf_object_image_from_bytes_v1 (writer)
+# and smf_image_plan_v1 / smf_image_link_v1 (loader, pure). The native run of
+# the same path is scripts/check/check-smf-image-native.shs.
+
+use std.spec.{describe, it, expect}
+use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, smf_object_image_from_parts_v1, SmfObjectImageNotesV1}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.smf_meta.{smf_meta_section_bytes}
+use compiler.driver.smf_writer.{SmfDependencyEntry, serialize_smf_dependencies}
+use compiler.driver.cache.cache_validator.{read_smf_dependencies, read_smf_source_hash}
+use std.io_runtime.{file_write_bytes, getpid}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_writer_config_x86_64, elf_write_object
+}
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _info(symbol: i64, kind: i64) -> i64:
+    symbol * 4294967296 + kind
+
+# main: call rt_println (PLT32); mov eax, [rip + g] (PC32); ret
+# .rodata: "hi\0"   .data: g = 42, then the address of the string (ABS64)
+fn _object(entry_name: text, call_kind: i64) -> [u8]:
+    val code: [i64] = [0xe8, 0, 0, 0, 0, 0x8b, 0x05, 0, 0, 0, 0, 0xc3]
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, code, 0, 0),
+        ElfWriterSection(".rodata", 1, 2, [0x68, 0x69, 0], 0, 0),
+        ElfWriterSection(".data", 1, 3, [42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("greeting", 0x01, 0, 2, 0, 3),
+        ElfWriterSymbol(entry_name, 0x12, 0, 1, 0, 12),
+        ElfWriterSymbol("g", 0x11, 0, 3, 0, 8),
+        ElfWriterSymbol("rt_println", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(1, _info(3, call_kind), -4, ".text"),
+        ElfWriterReloc(7, _info(2, 2), -4, ".text"),
+        ElfWriterReloc(8, _info(0, 1), 0, ".data")
+    ]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+# mov rax, [rip + GOT(g)] (REX_GOTPCRELX); call [rip + GOT(rt_println)] (GOTPCRELX); ret
+fn _got_object() -> [u8]:
+    val code: [i64] = [0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xc3]
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, code, 0, 0),
+        ElfWriterSection(".data", 1, 3, [42, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, 14),
+        ElfWriterSymbol("g", 0x11, 0, 2, 0, 8),
+        ElfWriterSymbol("rt_println", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(3, _info(1, 42), -4, ".text"),
+        ElfWriterReloc(9, _info(2, 41), -4, ".text")
+    ]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+# main: mov eax, 7; ret. .rodata: one jump-table entry (PC32 against the code
+# SECTION symbol plus 5, as LLVM writes a switch table), then a marker.
+fn _jump_table_object() -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text.f", 1, 6, [0xb8, 7, 0, 0, 0, 0xc3], 0, 0),
+        ElfWriterSection(".rodata.f", 1, 2, [0, 0, 0, 0, 0xab, 0xcd, 0xef, 0x01], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("", 0x03, 0, 1, 0, 0),
+        ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, 6)
+    ]
+    val relocs: [ElfWriterReloc] = [ElfWriterReloc(0, _info(0, 2), 5, ".rodata.f")]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+# Entry module: call helper (PLT32, defined in the other module); ret.
+# It also carries a module initializer.
+fn _entry_module() -> [u8]:
+    val code: [i64] = [0xe8, 0, 0, 0, 0, 0xc3, 0x90, 0x90, 0xc3]
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, code, 0, 0)]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, 6),
+        ElfWriterSymbol("__module_init_app", 0x12, 0, 1, 8, 1),
+        ElfWriterSymbol("helper", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [ElfWriterReloc(1, _info(2, 4), -4, ".text")]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+# A module with only an initializer (ret) under `init_name`.
+fn _init_module(init_name: text) -> [u8]:
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, [0xc3], 0, 0)]
+    val symbols: [ElfWriterSymbol] = [ElfWriterSymbol(init_name, 0x12, 0, 1, 0, 1)]
+    val relocs: [ElfWriterReloc] = []
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+# Library module: helper (mov eax, 42; ret) under `name`.
+fn _library_module(name: text) -> [u8]:
+    val code: [i64] = [0xb8, 42, 0, 0, 0, 0xc3]
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, code, 0, 0)]
+    val symbols: [ElfWriterSymbol] = [ElfWriterSymbol(name, 0x12, 0, 1, 0, 6)]
+    val relocs: [ElfWriterReloc] = []
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+fn _notes() -> SmfObjectImageNotesV1:
+    SmfObjectImageNotesV1(source_hash: 77,
+        deps_bytes: serialize_smf_dependencies([SmfDependencyEntry(module_path: "dep.spl", content_hash: 5)]),
+        meta_bytes: [9 as u8], driver_manifest_bytes: [], launch_metadata_bytes: [])
+
+fn _image() -> [u8]:
+    smf_object_image_from_bytes_v1("demo", _object("__simple_main", 4), "linux", "x86_64", _notes()).unwrap()
+
+fn _le(bytes: [u8], at: i64, width: i64) -> i64:
+    var value = 0
+    var k = width - 1
+    while k >= 0:
+        value = value * 256 + (bytes[at + k] as i64)
+        k = k - 1
+    value
+
+fn _le32s(bytes: [u8], at: i64) -> i64:
+    val value = _le(bytes, at, 4)
+    if value >= 2147483648: value - 4294967296 else: value
+
+# File offset of the relocation table (section wire type 5).
+fn _reloc_table(data: [u8]) -> i64:
+    val reader = SmfReaderMemory.from_data(data).unwrap()
+    val table = reader.header.section_table_offset as i64
+    var i = 0
+    while i < (reader.header.section_count as i64):
+        if (data[table + i * 64] as i64) == 5:
+            return _le(data, table + i * 64 + 8, 8)
+        i = i + 1
+    -1
+
+fn _plan_error(data: [u8]) -> text:
+    match smf_image_plan_v1(data):
+        case Ok(_): "planned"
+        case Err(message): message
+
+fn _link_error(data: [u8], base: i64, hosts: [i64]) -> text:
+    match smf_image_plan_v1(data):
+        case Err(message): "plan: " + message
+        case Ok(plan):
+            match smf_image_link_v1(plan, base, hosts, 0):
+                case Ok(_): "linked"
+                case Err(message): message
+
+describe "SMF object image writer":
+    it "keeps every relocation, the undefined runtime symbol and the cache metadata":
+        val reader = SmfReaderMemory.from_data(_image()).unwrap()
+        expect(reader.read_relocations().unwrap().len()).to_equal(3)
+        expect(smf_meta_section_bytes(_image())).to_equal([9 as u8])
+        # The cache validator's own readers see the source hash and the deps.
+        val path = "build/test_smf_image_exec_{getpid()}.smf"
+        expect(file_write_bytes(path, _image())).to_equal(true)
+        expect(read_smf_source_hash(path)).to_equal(77)
+        val deps = read_smf_dependencies(path)
+        expect(deps.len()).to_equal(1)
+        expect(deps[0].module_path).to_equal("dep.spl")
+        val plan = smf_image_plan_v1(_image()).unwrap()
+        expect(plan.host_names).to_equal(["rt_println"])
+
+    it "names the module and the symbol when a relocation cannot be carried":
+        # 42 = R_X86_64_REX_GOTPCRELX is fine; 22 = R_X86_64_GOTTPOFF (TLS) is not.
+        val res = smf_object_image_from_bytes_v1("demo", _object("__simple_main", 22), "linux", "x86_64", _notes())
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("SMF module demo: ")
+        expect(res.unwrap_err()).to_contain("rt_println")
+
+    it "refuses an object with no entry function instead of writing one that cannot start":
+        val res = smf_object_image_from_bytes_v1("demo", _object("helper", 4), "linux", "x86_64", _notes())
+        expect(res.unwrap_err()).to_contain("SMF module demo: no entry function")
+
+    it "refuses a Mach-O object by name":
+        val macho: [u8] = [0xcf as u8, 0xfa as u8, 0xed as u8, 0xfe as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        val res = smf_object_image_from_bytes_v1("demo", macho, "linux", "aarch64", _notes())
+        expect(res.unwrap_err()).to_contain("Mach-O")
+
+describe "SMF image loader layout and relocation":
+    it "finds main by name and keeps code, read-only data and data on separate pages":
+        val plan = smf_image_plan_v1(_image()).unwrap()
+        expect(plan.entry_offset).to_equal(0)
+        expect(plan.veneer_base).to_equal(16)
+        expect(plan.code_end).to_equal(4096)
+        expect(plan.got_base).to_equal(4096)
+        expect(plan.rodata_end).to_equal(8192)
+        expect(plan.total).to_equal(12288)
+
+    it "routes the runtime call through a veneer and resolves data and string addresses":
+        val plan = smf_image_plan_v1(_image()).unwrap()
+        val base = 0x10000000
+        val host = 0x7f0000001000
+        val image = smf_image_link_v1(plan, base, [host], 0).unwrap()
+        expect(image.len()).to_equal(12288)
+        # call rel32 -> veneer at 16
+        expect(_le32s(image, 1)).to_equal(16 - 5)
+        # veneer: jmp [rip + got slot 0]
+        expect(image[16] as i64).to_equal(0xff)
+        expect(image[17] as i64).to_equal(0x25)
+        expect(_le32s(image, 18)).to_equal(4096 - 22)
+        expect(_le(image, 4096, 8)).to_equal(host)
+        # mov eax, [rip + g]: g is the first data byte, on the third page
+        expect(_le32s(image, 7)).to_equal(8192 - 11)
+        expect(image[8192] as i64).to_equal(42)
+        # .data + 8 holds the absolute address of the string, after the GOT
+        # slot and the trap slot
+        expect(_le(image, 8200, 8)).to_equal(base + 4096 + 16)
+        expect(image[4096 + 16] as i64).to_equal(0x68)
+
+    it "gives GOT-relative loads a slot for a defined symbol and for a runtime symbol":
+        val smf = smf_object_image_from_bytes_v1("demo", _got_object(), "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.got_symbols.len()).to_equal(2)
+        val base = 0x10000000
+        val host = 0x7f0000001000
+        val image = smf_image_link_v1(plan, base, [host], 0).unwrap()
+        expect(_le32s(image, 3)).to_equal(4096 - 7)
+        expect(_le32s(image, 9)).to_equal(4104 - 13)
+        expect(_le(image, 4096, 8)).to_equal(base + 8192)
+        expect(_le(image, 4104, 8)).to_equal(host)
+
+    it "fails when a runtime symbol has no address":
+        expect(_link_error(_image(), 0x10000000, [0])).to_contain("rt_println")
+
+    it "sends a call to a name with no address to the trap, which gets the name":
+        val plan = smf_image_plan_v1(_image()).unwrap()
+        val trap = 0x7f0000002000
+        val image = smf_image_link_v1(plan, 0x10000000, [0], trap).unwrap()
+        # veneer at 16: lea rdi, [rip + name]; jmp [rip + trap slot]
+        expect(image[16] as i64).to_equal(0x48)
+        expect(image[17] as i64).to_equal(0x8d)
+        expect(image[18] as i64).to_equal(0x3d)
+        val name_at = 23 + _le32s(image, 19)
+        expect(image[name_at] as i64).to_equal(0x72)
+        expect(image[name_at + 9] as i64).to_equal(0x6e)
+        expect(image[name_at + 10] as i64).to_equal(0)
+        expect(image[23] as i64).to_equal(0xff)
+        expect(image[24] as i64).to_equal(0x25)
+        expect(_le(image, 29 + _le32s(image, 25), 8)).to_equal(trap)
+
+    it "refuses a name with no address when the code takes its address":
+        val smf = smf_object_image_from_bytes_v1("demo", _got_object(), "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        val linked = smf_image_link_v1(plan, 0x10000000, [0], 0x7f0000002000)
+        expect(linked.unwrap_err()).to_contain("rt_println by address")
+
+describe "SMF image loader rejects damaged files":
+    it "rejects a truncated file":
+        val full = _image()
+        var cut: [u8] = []
+        var i = 0
+        while i < full.len() - 40:
+            cut.push(full[i])
+            i = i + 1
+        expect(_plan_error(cut)).to_not_equal("planned")
+
+    it "rejects a relocation whose target is out of 32-bit range":
+        # A PC-relative data access with a huge addend cannot be encoded.
+        val data = _image()
+        var damaged: [u8] = []
+        for byte in data:
+            damaged.push(byte)
+        val table = _reloc_table(data)
+        # entry 1 (offset 7, Rel32): addend is the last 8 bytes of the 24-byte entry
+        damaged[table + 24 + 16 + 4] = 0x7f as u8
+        damaged[table + 24 + 16 + 5] = 0
+        damaged[table + 24 + 16 + 6] = 0
+        damaged[table + 24 + 16 + 7] = 0
+        expect(_link_error(damaged, 0x10000000, [0x7f0000001000])).to_contain("out of 32-bit range")
+
+    it "rejects a relocation that names a symbol outside the table":
+        val data = _image()
+        var damaged: [u8] = []
+        for byte in data:
+            damaged.push(byte)
+        val table = _reloc_table(data)
+        damaged[table + 8] = 0xee as u8
+        damaged[table + 9] = 0xee as u8
+        expect(_plan_error(damaged)).to_not_equal("planned")
+
+    it "rejects a section whose file offset escapes the file":
+        val data = _image()
+        val reader = SmfReaderMemory.from_data(data).unwrap()
+        var damaged: [u8] = []
+        for byte in data:
+            damaged.push(byte)
+        # section entry 0: file offset is the u64 at +16 of the 64-byte entry
+        val entry = reader.header.section_table_offset as i64
+        damaged[entry + 16 + 3] = 0x7f as u8
+        expect(_plan_error(damaged)).to_not_equal("planned")
+
+describe "SMF image jump tables":
+    it "relocates a read-only table entry that points into a code section":
+        val smf = smf_object_image_from_bytes_v1("switch", _jump_table_object(), "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        val image = smf_image_link_v1(plan, 0x10000000, [], 0).unwrap()
+        var table = -1
+        var i = 4
+        while i + 4 <= image.len():
+            if (image[i] as i64) == 0xab and (image[i + 1] as i64) == 0xcd and (image[i + 2] as i64) == 0xef and (image[i + 3] as i64) == 0x01:
+                table = i - 4
+            i = i + 1
+        expect(table).to_be_greater_than(0)
+        # entry = (code base 0 + 5) - table address
+        expect(_le32s(image, table)).to_equal(5 - table)
+
+describe "SMF image of several modules":
+    it "binds a call to the function another module defines and lists the module initializer":
+        val smf = smf_object_image_from_parts_v1(["app", "lib"], [_entry_module(), _library_module("helper")],
+            "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.host_names.len()).to_equal(0)
+        expect(plan.entry_offset).to_equal(0)
+        expect(plan.init_offsets).to_equal([8])
+        val image = smf_image_link_v1(plan, 0x10000000, [], 0).unwrap()
+        # app .text is 9 bytes at 0; lib .text follows at 9: call rel32 = 9 - 5.
+        expect(_le32s(image, 1)).to_equal(4)
+        expect(image[9] as i64).to_equal(0xb8)
+
+    it "binds the same way when the defining module comes first":
+        val smf = smf_object_image_from_parts_v1(["lib", "app"], [_library_module("helper"), _entry_module()],
+            "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.host_names.len()).to_equal(0)
+        expect(plan.entry_offset).to_equal(6)
+        val image = smf_image_link_v1(plan, 0x10000000, [], 0).unwrap()
+        expect(_le32s(image, 7)).to_equal(0 - 11)
+
+    it "accepts a module with no code (types or constants only)":
+        val no_sections: [ElfWriterSection] = []
+        val no_symbols: [ElfWriterSymbol] = []
+        val no_relocs: [ElfWriterReloc] = []
+        val empty = _to_u8(elf_write_object(elf_writer_config_x86_64(), no_sections, no_symbols, no_relocs))
+        val data_only_sections: [ElfWriterSection] = [ElfWriterSection(".data", 1, 3, [7, 0, 0, 0, 0, 0, 0, 0], 0, 0)]
+        val data_only_symbols: [ElfWriterSymbol] = [ElfWriterSymbol("LIMIT", 0x11, 0, 1, 0, 8)]
+        val data_only = _to_u8(elf_write_object(elf_writer_config_x86_64(), data_only_sections, data_only_symbols, no_relocs))
+        val smf = smf_object_image_from_parts_v1(["app", "consts", "types", "lib"],
+            [_entry_module(), data_only, empty, _library_module("helper")], "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.entry_offset).to_equal(0)
+        expect(plan.host_names.len()).to_equal(0)
+
+    it "names the symbol and both modules when two modules define it":
+        val res = smf_object_image_from_parts_v1(["one", "two"], [_library_module("helper"), _library_module("helper")],
+            "linux", "x86_64", _notes())
+        expect(res.unwrap_err()).to_contain("symbol helper is defined in module one and in module two")
+
+    it "runs module initializers in name order, as the native entry does, whatever the module order":
+        val smf = smf_object_image_from_parts_v1(["z", "app", "lib"],
+            [_init_module("__module_init_zeta"), _entry_module(), _library_module("helper")],
+            "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        # z .text (1 byte) at 0, app .text at 1: __module_init_app at 1 + 8, zeta at 0.
+        expect(plan.init_offsets).to_equal([9, 0])

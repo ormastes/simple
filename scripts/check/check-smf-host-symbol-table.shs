@@ -1,0 +1,136 @@
+#!/bin/sh
+# Keep the SMF loader's runtime name table in step with what compiled code can
+# reference.
+#
+# The generated table in src/runtime/runtime_alloc_observer.c is the ONLY way code loaded from an SMF
+# (simple_smf_run, `simple run x.smf`) reaches the host runtime: the loader
+# resolves an undefined symbol through spl_host_symbol_address_v1 and nothing
+# else (no dlsym). A name missing from the table is a load error, so a runtime
+# helper the backend starts to emit must not be forgotten. The table is
+# GENERATED from two existing lists, never edited by hand:
+#   1. `extern fn` declarations in src/lib/**/*.spl (what a program can call
+#      through the standard library), runtime prefixes only;
+#   2. "rt_*" names the native backend emits (string literals in 50.mir,
+#      60.mir_opt and 70.backend, interpreter files excluded);
+# plus the libc/libm helpers LLVM lowers to. Some families are left out (see
+# EXCLUDED): a loaded program that needs one gets an error naming the symbol.
+#
+#   sh scripts/check/check-smf-host-symbol-table.shs             verify
+#   sh scripts/check/check-smf-host-symbol-table.shs --generate  rewrite the table
+#   sh scripts/check/check-smf-host-symbol-table.shs --selftest
+#
+# Verdict (last line): PASS — <n> name(s) checked ... exit 0 / FAIL — ... exit 1
+# / ERROR — nothing was checked exit 2.
+set -u
+LC_ALL=C; export LC_ALL
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# The table lives INSIDE the C file, between two marker lines, not in an
+# include: the runtime object cache is keyed by the content of the .c files,
+# so a regenerated include would leave a stale table in cached objects.
+TABLE=src/runtime/runtime_alloc_observer.c
+BEGIN_MARK='/* BEGIN GENERATED host symbol table (check-smf-host-symbol-table.shs --generate) */'
+END_MARK='/* END GENERATED host symbol table */'
+# Left out on purpose: display, GPU, audio, physics and network families,
+# privilege and hardware access, and the compiler's own JIT. Nothing here is a
+# sandbox (loaded code is native code in this process); the list only keeps
+# the table, and the runtime functions it holds in the binary, small.
+EXCLUDED='^rt_(sdl|sdl2|sdl3|gpu|winit|glfw|audio|rocm|vulkan|vk|opencl|cuda|metal|font|engine2d|gui|browser|image|fb|editor|http|socket|tcp|udp|net|tls|tls13|epoll|kqueue|driver|simpleos|sosix|torch|webgpu|window|opengl|wgpu|directx|d3d12|oneapi|intel|lyon|rapier2d|gamepad|tile|ssh|sftp|dh|mlkem|rsa|privspawn|privcred|ptrace|sandbox|mmio|dma|serial|hal|windows|win|riscv64|arm|swi|cranelift|jit|ast|dwarf|mcp|counterpart|package|workspace|coverage|debug)_'
+# libc/libm names LLVM emits calls to, and runtime entry points the backend
+# calls that carry no rt_ prefix.
+EXTRAS='memcpy memmove memset memcmp fmod fmodf pow sqrt sin cos tan exp log floor ceil round trunc print_raw sys_get_args spl_str_slice'
+
+# names <root>: sorted unique names, one per line.
+names() {
+    {
+        if [ -d "$1/src/lib" ]; then
+            /usr/bin/grep -rhoE --include='*.spl' '^[[:space:]]*(pub )?extern fn [A-Za-z_][A-Za-z0-9_]*' "$1/src/lib" |
+                sed -E 's/.*extern fn //' | /usr/bin/grep -E '^(rt|spl|simple|native|rc|arc|sffi)_'
+        fi
+        for d in "$1/src/compiler/50.mir" "$1/src/compiler/60.mir_opt" "$1/src/compiler/70.backend"; do
+            [ -d "$d" ] || continue
+            find "$d" -name '*.spl' ! -name 'interpreter*' -exec /usr/bin/grep -hoE '"(rt|__simple_rt|__simple_intrinsic)_[a-z0-9_]+"' {} + | tr -d '"'
+        done
+        for n in $EXTRAS; do echo "$n"; done
+    } | /usr/bin/grep -vE "$EXCLUDED" | /usr/bin/grep -vE '_$' | sort -u
+}
+
+# render: names on stdin -> the C include on stdout.
+render() {
+    awk '
+    { n[NR] = $0 }
+    END {
+        for (i = 1; i <= NR; i++) printf "SPL_HOST_SYMBOL_DECL(%d, %s)\n", i, n[i]
+        print "static const SplHostSymbolEntry spl_host_symbol_table[] = {"
+        for (i = 1; i <= NR; i++) printf "    SPL_HOST_SYMBOL_ROW(%d, %s),\n", i, n[i]
+        print "};"
+    }'
+}
+
+# region <file>: the lines between the two markers.
+region() {
+    awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == e { on = 0 } on { print } $0 == b { on = 1 }' "$1"
+}
+
+# splice <file>: replace the region with stdin.
+splice() {
+    tmp_splice=$(mktemp) || return 1
+    cat > "$tmp_splice.new"
+    awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v f="$tmp_splice.new" '
+        $0 == b { print; while ((getline line < f) > 0) print line; skip = 1; next }
+        $0 == e { skip = 0 }
+        !skip { print }' "$1" > "$tmp_splice" && cat "$tmp_splice" > "$1"
+    rm -f "$tmp_splice" "$tmp_splice.new"
+}
+
+verify() { # root
+    if [ ! -f "$1/$TABLE" ] || ! /usr/bin/grep -qF "$BEGIN_MARK" "$1/$TABLE" || ! /usr/bin/grep -qF "$END_MARK" "$1/$TABLE"; then
+        echo "ERROR — nothing was checked ($TABLE or its table markers are missing under $1)"; return 2
+    fi
+    tmp=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    names "$1" > "$tmp.names"; render < "$tmp.names" > "$tmp"
+    count=$(wc -l < "$tmp.names" | tr -d ' ')
+    if [ "$count" -eq 0 ]; then
+        rm -f "$tmp" "$tmp.names"; echo "ERROR — nothing was checked (no names found under $1)"; return 2
+    fi
+    region "$1/$TABLE" > "$tmp.region"
+    if cmp -s "$tmp" "$tmp.region"; then
+        rm -f "$tmp.region"
+        rm -f "$tmp" "$tmp.names"
+        echo "PASS — $count name(s) checked, $TABLE matches the standard library externs and the backend's emitted names"
+        return 0
+    fi
+    /usr/bin/grep -oE '^SPL_HOST_SYMBOL_DECL\([0-9]+, [A-Za-z0-9_]+' "$1/$TABLE" | sed -E 's/.*, //' | sort -u > "$tmp.have"
+    missing=$(comm -23 "$tmp.names" "$tmp.have" | tr '\n' ' ')
+    stale=$(comm -13 "$tmp.names" "$tmp.have" | tr '\n' ' ')
+    rm -f "$tmp" "$tmp.names" "$tmp.have" "$tmp.region"
+    echo "FAIL — $count name(s) checked, $TABLE is out of date; missing: ${missing:-none}; stale: ${stale:-none}; run --generate"
+    return 1
+}
+
+selftest() {
+    d=$(mktemp -d) || return 2
+    mkdir -p "$d/src/lib" "$d/src/compiler/50.mir" "$d/src/runtime"
+    printf 'extern fn rt_alpha(x: i64) -> i64\nextern fn rt_sdl2_open() -> i64\nextern fn lua_x() -> i64\n' > "$d/src/lib/a.spl"
+    printf 'val n = "rt_beta"\n' > "$d/src/compiler/50.mir/b.spl"
+    printf 'val n = "rt_gamma"\n' > "$d/src/compiler/50.mir/interpreter_x.spl"
+    printf '%s\n%s\n' "$BEGIN_MARK" "$END_MARK" > "$d/$TABLE"
+    names "$d" | render | splice "$d/$TABLE"
+    fails=0
+    verify "$d" > /dev/null || fails=$((fails + 1))
+    /usr/bin/grep -q 'rt_alpha)' "$d/$TABLE" && /usr/bin/grep -q 'rt_beta)' "$d/$TABLE" && /usr/bin/grep -q 'memcpy)' "$d/$TABLE" || fails=$((fails + 1))
+    /usr/bin/grep -qE 'rt_sdl2_open|lua_x|rt_gamma' "$d/$TABLE" && fails=$((fails + 1))
+    printf 'val m = "rt_new_helper"\n' >> "$d/src/compiler/50.mir/b.spl"
+    out=$(verify "$d"); rc=$?
+    { [ $rc -eq 1 ] && echo "$out" | /usr/bin/grep -q 'missing: rt_new_helper'; } || fails=$((fails + 1))
+    rm -f "$d/$TABLE"; verify "$d" > /dev/null; [ $? -eq 2 ] || fails=$((fails + 1))
+    rm -rf "$d"
+    if [ "$fails" -ne 0 ]; then echo "FAIL — selftest: $fails of 5 fixture(s) wrong"; return 1; fi
+    echo "PASS — 5 selftest fixture(s) checked"
+}
+
+case "${1:-}" in
+    --selftest) selftest; exit $? ;;
+    --generate) names "$ROOT" | render | splice "$ROOT/$TABLE"; echo "PASS — $(names "$ROOT" | wc -l | tr -d ' ') name(s) written to $TABLE"; exit 0 ;;
+    "") selftest > /dev/null || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }; verify "$ROOT"; exit $? ;;
+    *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+esac
