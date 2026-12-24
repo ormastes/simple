@@ -1,0 +1,105 @@
+# Purpose: a client that resets its connection while its password check waits
+# gives back its place in the queue and its descriptor, also when the next
+# client arrives in the same event. Real sockets, but no worker processes: the
+# one worker is busy from the start and never answers.
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.common.io.types.{Shutdown}
+use std.io_runtime.{file_delete, list_dir}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCore}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+val HOST = "127.0.0.1".bytes()
+
+# Why each connection ended.
+var _ends: [text] = []
+var _audit_log: text = ""
+
+fn echo_and_check(data: [u8]) -> [SvcAction]:
+    [SvcAction.Send(data), SvcAction.CheckPassword(1, "verifier", [120u8])]
+
+fn new_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: echo_and_check(data),
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: _ends.push(reason),
+        pending_frame_bytes: \: 0
+    )
+
+fn descriptors() -> i64:
+    list_dir("/proc/self/fd").len()
+
+# Until `active` clients are connected and `waiting` checks wait, 5 s at most.
+fn run_until(pump: ServicePump, active: i64, waiting: i64) -> bool:
+    for turn in 0..500:
+        if pump.core.active == active and pump.core.passwords.count == waiting:
+            return true
+        if pump.run_once(64, 10).is_err():
+            return false
+    false
+
+fn client(addr: text) -> TcpStream:
+    match TcpStream.connect(addr):
+        case Ok(stream): stream
+        case Err(e): panic("no connection: {e.message}")
+
+fn busy_pump() -> ServicePump:
+    # A pump listens only with an open audit log.
+    _audit_log = "/tmp/net_service_reset_{time_now_unix_micros()}.log"
+    expect(svc_audit_open(_audit_log, false).is_ok()).to_equal(true)
+    var pump = ServicePump.new("reset", svc_limits_default(),
+        server_lifecycle_v1_new("reset", server_lifecycle_default_quota()), new_session)
+    var checks = PasswordPoolCore.new(1, 7, 600000)
+    checks.worker_started(0)
+    checks.submit(1, 1, HOST, 0, "verifier", [120u8])
+    checks.next_to_send(pump.now_ms())
+    pump.core.passwords = checks
+    pump.password_workers.core = checks
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    pump
+
+describe "a client whose password check waits":
+    it "gives back its place and its descriptor after a reset, also when the next one connects in the same event":
+        var pump = busy_pump()
+        val addr = pump.listener_addr(1)
+        var before = 0
+        for round in 0..6:
+            val gone = client(addr)
+            expect(gone.write([33u8]).is_ok()).to_equal(true)
+            expect(run_until(pump, 1, 1)).to_equal(true)
+            # Its echo is unread, so closing resets the connection.
+            gone.close()
+            val next = client(addr)
+            expect(run_until(pump, 1, 0)).to_equal(true)
+            expect(_ends).to_equal(["peer_reset"])
+            next.close()
+            expect(run_until(pump, 0, 0)).to_equal(true)
+            _ends.clear()
+            if round == 0:
+                before = descriptors()
+        expect(descriptors()).to_equal(before)
+        file_delete(_audit_log)
+
+    it "keeps its place when it only ended its input":
+        var pump = busy_pump()
+        val half = client(pump.listener_addr(1))
+        expect(half.write([33u8]).is_ok()).to_equal(true)
+        expect(run_until(pump, 1, 1)).to_equal(true)
+        expect(half.shutdown(Shutdown.Write).is_ok()).to_equal(true)
+        for turn in 0..10:
+            pump.run_once(64, 10)
+        expect(pump.core.active).to_equal(1)
+        expect(pump.core.passwords.count).to_equal(1)
+        half.close()
+        file_delete(_audit_log)

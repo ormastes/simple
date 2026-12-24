@@ -314,6 +314,79 @@ announced to the requesting session through `on_child` and gets its own `S`
 from `new_session` with that `kind`; the pump enforces `SvcLimits` before `on_open`;
 `run_once` is the hook for a combined multi-service boot loop on SimpleOS.
 
+### 4.1b Password checks — `std.nogc_async_mut.net_service.password_pool`
+
+An Argon2id check in the pump would stop every other client, so child
+processes do it. The header of the module is the interface; in short:
+
+```simple
+fn main() -> i64:
+    if password_worker_if_asked(cli_get_args()): return 0   # first line
+    ...
+    pump.check_passwords_with(PasswordPoolConfig(workers: 0, memory_mib: 512,
+        waiting_per_worker: 4, deadline_ms: 5000,
+        run_as: Some(credential), service_uid: Some(credential.uid)), late)?
+    pump.listen(...)?            # then privdrop_self_v1
+
+SvcAction.CheckPassword(job, verifier, password)      # "" = unknown name, no password, disabled
+on_password(job, answer, now_ms) -> [SvcAction]
+late(conn_id, job, answer, now_ms)                    # the connection has ended
+```
+
+| Answer | Meaning | To the client | Throttle |
+|---|---|---|---|
+| Match, NoMatch | checked | success, failure | `record` |
+| Damaged | the record cannot be read; the audit log says so | failure, as NoMatch | `record`, as NoMatch |
+| Busy | the queue is full, the address has its quarter of the places (an IPv6 /64 is one address), or the client is gone | temporary failure | `release` |
+| Unavailable | no worker runs, or no pool | temporary failure | `release` |
+| WorkerEnded | the worker ended or was late during this check | temporary failure | `record_cancelled`: one failure for the address, none for the account |
+| NoResult | the service itself ends, before or during the check | temporary failure | none |
+
+- Exactly one answer per check. Until `on_close` it goes to `on_password`, also
+  while the connection closes; afterwards to `late`, a function of the service.
+  `conn_id` is never used twice, so a job number is unique per connection only.
+- A started check is finished and counts although the client has hung up:
+  otherwise a client could try passwords at any rate and leave before each
+  answer. One that still waits when its connection ends is not started any
+  more: Busy at once, and its place is free. While a check waits, a reset or an
+  error of the connection ends it. The end of the client's input does not: that
+  may be a half close, so the check keeps its place, runs and counts.
+- The pump never waits for a worker to end. It sends SIGKILL, starts the next
+  one when it is due (250 ms and more), and asks for the old one in each event.
+  There are at most two processes for one place.
+- A drain waits for started checks, at most `drain_timeout_ms`; what is still
+  open then gets NoResult, started or not.
+- A session that answers Busy, Unavailable or NoResult with the next check
+  loses its client (`password_check_repeated`): it would be refused again at
+  once, and the pump would never wait.
+- `late` may change the state of the service, but must not hold the pump. A
+  late NoMatch is a `record(.., false, ..)`; a late Match records nothing.
+- The worker checks with `password_policy_login_v1`; a service cannot choose a
+  cheaper cost. It reads the verifier of the accounts file. Each check runs in
+  an event scope: without it a worker grew by 11 KB per check.
+- Native build: with the runtime bundle `core-c-bootstrap` one program has the
+  pool and the TLS client. The default bundle of rc.78 has the pool, but not the
+  TLS client.
+- Nothing is read from the client until the answer; a client that has finished
+  sending still gets it.
+- The login deadline goes on. A check takes at most `deadline_ms`, a queued one
+  up to `(waiting_per_worker + 1) * deadline_ms` (25 s by default): a service
+  with a shorter `preauth_deadline_ms` can close a client that still waits.
+- The pool wipes the password it is given. The session's own input buffer is
+  the session's to wipe.
+- A worker is this program started again with the one argument
+  `--simple-worker`. It has descriptors 0-3 only (three times `/dev/null` and
+  its socket), an empty environment, `run_as` as identity, its own session and
+  160 MiB of address space; it ends with the service; it enters a seccomp
+  jail before it reads: a system call outside the list ends it, and the audit
+  log says so (`action=password_worker`). A worker started again after the
+  service gave up root has the service's own identity, in the same jail and not
+  dumpable; a root helper that stays alive would be the larger target.
+- Linux only. Elsewhere, on the seed's Rust runtime and on SimpleOS (until two
+  ring-3 programs run at once) the pool does not start: every check is
+  Unavailable, keys and sessions go on working.
+- Proof: `test/03_system/net_service/password_pool.shs`.
+
 ### 4.2 Policy (L1) — `std.nogc_async_mut.net_service.policy`
 
 ```simple
@@ -330,8 +403,8 @@ pub fn svc_limits_default() -> SvcLimits
 
 pub class AuthThrottle:
     static fn new(max_failures: i64, window_ms: i64, lock_ms: i64) -> AuthThrottle
-    fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64     # 0 = may try now, -1 = locked
-    me record(peer_addr: text, account: text, success: bool, now_ms: i64)
+    fn delay_ms(client_key: text, account: text, now_ms: i64) -> i64     # 0 = may try now, -1 = locked
+    me record(client_key: text, account: text, success: bool, now_ms: i64)
 
 pub struct SvcAuditEvent:
     service: text
