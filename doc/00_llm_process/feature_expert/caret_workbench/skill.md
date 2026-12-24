@@ -304,7 +304,9 @@ correctly leaves workers it did not start).
 `simple cs` exits 2 on `--sandbox`, `--read-only` and the other restriction
 options (`src/app/cli/_CliMain/unenforced_restriction.spl`), because `cs` enforces
 none. Words after `--ctl`, `--monitor` and `--screen` are not checked: `/launch`
-hands them to the agent program. `bin/cs` does not pass this check.
+hands them to the agent program. The launchers `bin/cs` and `bin/caret_suite` (check in
+`bin/caret`) and their `.cmd` forms refuse the same options; `caret_launcher_restriction_options_spec`
+compares their list with the CLI's.
 
 ## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
 
