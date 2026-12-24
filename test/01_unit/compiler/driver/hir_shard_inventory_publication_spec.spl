@@ -2,7 +2,8 @@
 # Purpose: frozen HIR inventory publication must accept identical workers,
 # refuse divergent ones, and name why (s3-wa replacement generation, 2026-10-25).
 use std.spec
-use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_inventory_mismatch_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_inventory_mismatch_v1,
+    hir_shard_recovery_excluded, hir_shard_recovery_refusal_reason_v1}
 use std.io_runtime.{dir_create_all, file_read, getpid}
 
 fn inventory_fixture(label: text) -> text:
@@ -38,3 +39,34 @@ describe "HIR frozen inventory publication":
         expect(hir_shard_recovery_inventory(queue, "", ["src/a.spl"])).to_equal(false)
         expect(hir_shard_recovery_inventory(queue, "closure-x", [])).to_equal(false)
         expect(hir_shard_recovery_inventory_mismatch_v1("", "closure-x", ["src/a.spl"]).starts_with("no published inventory")).to_equal(true)
+
+# bug mir_shard_ledger_inventory_overlay_name_refused_2026-12-24: the MIR
+# worker said only "refused", so the differing row had to be reconstructed.
+describe "MIR ledger refusal reason":
+    it "names the row that differs from the published inventory":
+        val queue = inventory_fixture("reason-row")
+        expect(hir_shard_recovery_inventory(queue, "f", ["app.a", "compositions.k.app.b"])).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "f", ["app.a", "app.b"])).to_equal(false)
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "f", ["app.a", "app.b"])).to_equal(
+            "row 1 differs: published=compositions.k.app.b worker=app.b")
+
+    it "names every input the inventory refuses before reading the ledger":
+        val queue = inventory_fixture("reason-input")
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "", ["app.a"])).to_equal("empty source fingerprint")
+        expect(hir_shard_recovery_refusal_reason_v1(queue + "-absent", "inventory", "f", ["app.a"])).to_contain("queue directory missing")
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "f", [])).to_equal("empty source inventory")
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "f", ["app.a", ""])).to_contain("row 1 has an empty")
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "f", ["app.a"])).to_contain("no published inventory record")
+
+    it "says so when the record matches on a second read":
+        val queue = inventory_fixture("reason-match")
+        expect(hir_shard_recovery_inventory(queue, "f", ["app.a"])).to_equal(true)
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "inventory", "f", ["app.a"])).to_contain("matches on a second read")
+
+    it "names a differing exclusion record, an empty one included":
+        val queue = inventory_fixture("reason-excluded")
+        expect(hir_shard_recovery_excluded(queue, "f", ["app.a"])).to_equal(true)
+        expect(hir_shard_recovery_excluded(queue, "f", [])).to_equal(false)
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "excluded", "f", [])).to_equal("row count differs: published=1 worker=0")
+        expect(hir_shard_recovery_refusal_reason_v1(queue, "excluded", "f", ["app.b"])).to_equal(
+            "row 0 differs: published=app.a worker=app.b")

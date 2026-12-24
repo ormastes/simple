@@ -20,6 +20,8 @@ use compiler.driver.driver_source_loading.{
     _driver_collect_explicit_compiler_source, _driver_module_name_collision}
 use compiler.driver.driver_entry_closure_core.{
     driver_closure_original_sources_v2, driver_module_owner_filename_v1}
+use compiler.driver.driver_mir_physical_owners.{driver_mir_schedule_name_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_excluded}
 
 extern fn rt_getpid() -> i64
 extern fn rt_time_now_unix_micros() -> i64
@@ -131,3 +133,50 @@ describe "a selected composition overlay keeps its file identity":
             expect(message).to_contain("'{ov}' is a composition overlay selected by source root '{root}/src/compositions/zzov'")
             expect(message).to_contain("replaces '{base}' of source root '{root}/src'")
             expect(message.contains("rename")).to_equal(false)
+
+# bug mir_shard_ledger_inventory_overlay_name_refused_2026-12-24: every worker
+# must publish the same MIR ledger rows, and only some hold the overlay's HIR.
+describe "MIR ledger row names of composition overlays":
+    it "are the same whether or not the worker holds the lowered overlay":
+        val root = fresh_root("ledger")
+        val ov = write(root, OV, COUNTER)
+        val package = write(root, "src/compositions/zzov/zzpkg/rt/__init__.spl", COUNTER)
+        val other = write(root, OTHER, COUNTER)
+        val roots = [root + "/src/compositions/zzov", root + "/src"]
+        val sources = [row(ov, roots, false), row(package, roots, false), row(other, roots, false)]
+        val modules = parsed(sources)
+        val surfaces = surfaces_of(sources)
+        var held: [text] = []
+        var unheld: [text] = []
+        for source in sources:
+            var lowering = hirlowering_for_module(driver_module_owner_filename_v1(source.module_name, source.path), surfaces)
+            val hir = lowering.lower_module(modules[source.module_name])
+            expect(lowering.errors.len()).to_equal(0)
+            held.push(driver_mir_schedule_name_v1(true, true, hir.name, source.module_name, source.path))
+            unheld.push(driver_mir_schedule_name_v1(true, false, "", source.module_name, source.path))
+        expect(held[0]).to_equal("zzpkg.sel")
+        expect(held[2]).to_equal("compositions.zzother.zzpkg.sel")
+        expect(unheld).to_equal(held)
+        val queue = root + "/mir-queue"
+        expect(rt_dir_create(queue, true)).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "sources", unheld)).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "sources", held)).to_equal(true)
+        # The exclusion record names the same rows under the same rule.
+        expect(hir_shard_recovery_excluded(queue, "sources", [unheld[0], unheld[1]])).to_equal(true)
+        expect(hir_shard_recovery_excluded(queue, "sources", [held[0], held[1]])).to_equal(true)
+
+    it "are the module names of the overlays the phase builds select":
+        val src = sosix_cwd() + "/src"
+        val roots = [src + "/compositions/kernel_llvm_cranelift", src + "/compositions/cuda_disabled",
+            src + "/compositions/core_host_slim", src + "/compiler", src + "/app", src + "/lib"]
+        for relative in ["kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl",
+                "kernel_llvm_cranelift/app/cli/bootstrap_backend_installer.spl",
+                "core_host_slim/app/build/cli_entry.spl",
+                "core_host_slim/app/cli/startup_aspect_packs.spl",
+                "core_host_slim/app/optimize/sprof_collection_profile.spl",
+                "core_host_slim/compiler/loader/runtime/__init__.spl",
+                "core_host_slim/plugins/backend_registry/full_static_backend_registry.spl"]:
+            val source = row(src + "/compositions/" + relative, roots, false)
+            expect(source.module_name.starts_with("compositions.")).to_equal(false)
+            expect(driver_mir_schedule_name_v1(true, false, "", source.module_name, source.path)).to_equal(
+                driver_mir_schedule_name_v1(true, true, source.module_name, source.module_name, source.path))
