@@ -232,6 +232,32 @@ In the self-hosted compiler the non-baselined case is the staged warning
 
 ---
 
+## When Module Values Are Evaluated
+
+A module-level `val` or `var` is evaluated once, when the program starts. It
+keeps what it got: after `val OLD = box`, a later `box = ...` does not change
+`OLD`.
+
+The values of a module run in the order in which they are written. A value that
+names a later one, or calls a function of the module that reads one, waits for it:
+
+```simple:skip
+val COUNT = NAMES.len()      # runs second
+val NAMES = ["a", "b"]       # runs first
+```
+
+Values that need each other are a compile error. A need in one branch of an `if`,
+or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
+
+```simple:skip
+val P: i64 = if FAST: 5 else: Q    # the module values `P` and `Q` need each other
+val Q: i64 = P + 1
+```
+
+Native code does not see a need that goes through a method or a function value,
+or a circle through a function call: the later value is then read as empty. Write
+the needed value first in that case.
+
 ## Access Control Policies
 
 Each directory has one of three access policies:

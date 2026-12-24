@@ -7,12 +7,16 @@
 # names binds its variables and runs no statement. The Rust seed has the same
 # order, but it does not run what only an unused `use lazy` or a `use` inside a
 # function names: seed_unused_lazy_import_runs_no_statement_2026-12-23.
+#
+# A binding that needs a later one of its module waits for it; without such a
+# need the written order stays (decision 28, addition of 2026-12-24).
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserModule, ParserFunction, ParserFunctionHeader, ParserConst, StmtKind}
 use compiler.frontend.parser_types_expr.*
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.module_path_naming.{module_numbered_compiler_candidates_v1}
 
@@ -110,6 +114,178 @@ pub fn hir_module_initializers_in_order(module: HirModule) -> [HirConst]:
         val selected: HirConst = all[index]
         out.push(selected)
     out
+
+fn named_symbols(start: [HirNode], in_lambdas: bool) -> [i64]:
+    """The symbols that `start` names, with or without those that only the body
+    of a lambda names."""
+    var pending = start
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    var at = 0
+    while at < pending.len():
+        val node: HirNode = pending[at]
+        at = at + 1
+        var children: [HirNode] = []
+        match node:
+            case HirNode.Expr(expression):
+                # The generated visitors take an absent expression for a leaf.
+                if expression == None:
+                    continue
+                match expression.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if not seen.has(symbol.id):
+                            seen[symbol.id] = true
+                            out.push(symbol.id)
+                    case HirExprKind.Lambda(_, _, _):
+                        if not in_lambdas: continue
+                    case _: ()
+                children = hir_children_of(node)
+            case _: children = hir_children_of(node)
+        for child in children:
+            pending.push(child)
+    out
+
+# reason: symbol numbers, as in the HIR tables
+@allow(primitive_api)
+pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) -> [i64]:
+    """The order in which `items` run, as indices. A binding waits for the
+    bindings that it names or that a function of the module it calls names, and
+    a statement for every binding before it, as in the interpreter."""
+    var out: [i64] = []
+    var index_of: Dict<i64, i64> = {}
+    var left: [i64] = []
+    for raw_item in items:
+        val item: HirConst = raw_item
+        index_of[item.symbol.id] = left.len()
+        left.push(left.len())
+    if left.len() < 2:
+        return left
+    var function_at: Dict<i64, i64> = {}
+    var function_count = 0
+    for raw_function in functions:
+        val function: HirFunction = raw_function
+        function_at[function.symbol.id] = function_count
+        function_count = function_count + 1
+    var function_names: Dict<i64, [i64]> = {}
+    var statements: [bool] = []
+    var direct: [[i64]] = []
+    var called: [[i64]] = []
+    for position in left:
+        val item: HirConst = items[position]
+        val is_statement = initializer_is_statement(item.name)
+        statements.push(is_statement)
+        var needs: [i64] = []
+        var through_calls: [i64] = []
+        if not is_statement:
+            var names = named_symbols([HirNode.Expr(item.value)], true)
+            val direct_count = names.len()
+            var seen: Dict<i64, bool> = {}
+            for id in names:
+                seen[id] = true
+            var at = 0
+            while at < names.len():
+                val id = names[at]
+                val target = index_of.get(id) ?? -1
+                if target >= 0 and target != position:
+                    if at < direct_count: needs.push(target) else: through_calls.push(target)
+                val callee = function_at.get(id) ?? -1
+                if callee >= 0:
+                    if not function_names.has(id):
+                        val body_of: HirFunction = functions[callee]
+                        function_names[id] = named_symbols(hir_children_of_block(body_of.body), true)
+                    for inner in function_names[id]:
+                        if not seen.has(inner):
+                            seen[inner] = true
+                            names.push(inner)
+                at = at + 1
+        direct.push(needs)
+        called.push(through_calls)
+    var done: [bool] = []
+    for position in left:
+        done.push(false)
+    # 0: as above. Without progress, for one item: 1: a binding that is ready may
+    # pass a waiting statement; 2: calls no longer count (functions that read
+    # each other's values); 3: nor what only a lambda names; 4: the first one
+    # left.
+    var relax = 0
+    while left.len() > 0:
+        val tried = relax
+        var still: [i64] = []
+        var statement_waits = false
+        for position in left:
+            var ready = true
+            if relax == 4: ready = true
+            elif statements[position]:
+                ready = still.len() == 0
+                if not ready: statement_waits = true
+            else:
+                if statement_waits and relax == 0: ready = false
+                val named = if ready and relax == 3: named_symbols([HirNode.Expr(items[position].value)], false) else: []
+                for need in direct[position]:
+                    if not done[need] and (relax < 3 or named.contains(items[need].symbol.id)): ready = false
+                if relax < 2:
+                    for need in called[position]:
+                        if not done[need]: ready = false
+            if ready:
+                done[position] = true
+                out.push(position)
+                relax = 0
+            else:
+                still.push(position)
+        relax = if still.len() < left.len(): 0 else: tried + 1
+        left = still
+    out
+
+fn literal_initializer(kind: HirExprKind) -> bool:
+    match kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): true
+        case HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.StringLit(_, None): true
+        case _: false
+
+pub struct InitializerCycle:
+    """Two bindings of a module of which each needs the other one first."""
+    first: HirConst
+    second: HirConst
+
+pub fn module_initializer_cycle(items: [HirConst]) -> InitializerCycle?:
+    """The first bindings that need each other. A need inside a branch counts: if
+    the branch is taken, no order is right. One inside a lambda does not."""
+    var index_of: Dict<i64, i64> = {}
+    var position = 0
+    for raw_item in items:
+        val item: HirConst = raw_item
+        # A literal needs nothing, and no cycle goes through it.
+        if not literal_initializer(item.value.kind) and not initializer_is_statement(item.name):
+            index_of[item.symbol.id] = position
+        position = position + 1
+    var needs: Dict<i64, [i64]> = {}
+    # 1: on the current path, 2: done.
+    var state: Dict<i64, i64> = {}
+    for start in index_of.values():
+        var stack: [i64] = [start]
+        while stack.len() > 0:
+            val at = stack[stack.len() - 1]
+            val item: HirConst = items[at]
+            if (state.get(at) ?? 0) == 2:
+                stack.pop()
+                continue
+            if not needs.has(at):
+                needs[at] = named_symbols([HirNode.Expr(item.value)], false)
+            state[at] = 1
+            var next = -1
+            for id in needs[at]:
+                val target = index_of.get(id) ?? -1
+                if target >= 0 and next < 0:
+                    val seen = state.get(target) ?? 0
+                    if seen == 1:
+                        return Some(InitializerCycle(first: items[target], second: item))
+                    if seen == 0: next = target
+            if next < 0:
+                state[at] = 2
+                stack.pop()
+            else:
+                stack.push(next)
+    None
 
 pub struct ModuleInitialization:
     """A module and what it runs, in order. `unmatched_import` is a `use` that
