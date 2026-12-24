@@ -25,6 +25,7 @@ use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos, sleep_ms}
 use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open}
 use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_invalid_field}
 use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN, PUMP_RECV_MAX_BYTES}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPool, PasswordPoolConfig}
 use std.nogc_async_mut.net_service.pump_types.{SvcPeer, SvcChildPhase, SvcSession, PumpOp}
 use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_start, event_end_keep, event_end_finish, event_over_high_water}
 use std.sffi.system_env_core.{env_get_nilable}
@@ -80,6 +81,8 @@ pub class ServicePump:
     full_keep: bool
     # Sessions are told of a drain inside the next batch, not from begin_drain.
     drain_announced: bool
+    # Its core is also core.passwords.
+    password_workers: PasswordPool
 
     # `new_session(slot)` is called once per connection slot, the first time
     # the slot is used; `on_open` then starts every connection that gets it.
@@ -93,7 +96,7 @@ pub class ServicePump:
             dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
             start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
             error_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
-            drain_announced: true)
+            drain_announced: true, password_workers: PasswordPool.none())
 
     # Wall time at start plus monotonic progress: never steps.
     fn now_ms() -> i64:
@@ -105,6 +108,21 @@ pub class ServicePump:
         self.reclaim.healthy()
 
     # ---- service API ----
+
+    # Starts the workers for SvcAction.CheckPassword. Before listen() and before
+    # the service gives up root rights. Err: every check will be Unavailable.
+    # `late` gets the answers of connections that have ended: conn_id, job,
+    # answer, now. It must not hold the pump.
+    me check_passwords_with(config: PasswordPoolConfig, late: fn(i64, i64, PasswordAnswer, i64) -> ()) -> Result<(), text>:
+        if self.lifecycle.state != ServerLifecycleState.Created or self.password_workers.pids.len() > 0:
+            return Err("password workers start once, before listen()")
+        match PasswordPool.start(config, self.driver, self.now_ms()):
+            case Err(problem): Err(problem)
+            case Ok(pool):
+                self.password_workers = pool
+                self.core.passwords = pool.core
+                self.core.late.give = late
+                Ok(())
 
     # Opens a service listener and returns its id. The first one moves the
     # lifecycle to Ready.
@@ -171,7 +189,7 @@ pub class ServicePump:
     me _wait(timeout_ms: i64):
         # Requests that are already queued (listeners to close at the start
         # of a drain) do not wait for a descriptor.
-        if self.core.ops.len() > 0:
+        if self.core.ops.len() > 0 or self.core.passwords.has_verdict():
             return
         var wait = timeout_ms
         val next = self.core.next_deadline()
@@ -204,6 +222,10 @@ pub class ServicePump:
             self.core.announce_drain(now)
         self._perform(now)
         val count = self.driver.poll_count(max_events, 0)
+        now = self.now_ms()
+        self._end_reset_waiting(now)
+        # Closes their sockets before an accept below can take their slots.
+        self._perform(now)
         var i = 0
         while i < count:
             # Not the time of a check that ran just before.
@@ -212,7 +234,16 @@ pub class ServicePump:
             self._perform(now)
             self._checkpoint()
             i = i + 1
+        # The driver looks at 64 descriptors at most and takes them in turn.
+        self.core.passwords.all_seen = count < max_events and count < 64
+        # Answers first: a check that is finished counts, also when the login
+        # time ran out while the service was busy.
+        self.core.answer_passwords(self.now_ms())
         self.core.tick_round(self.round_ms, self.now_ms())
+        self.password_workers.step(self.driver, self.round_ms, self.now_ms())
+        for note in self.password_workers.notes:
+            self.core.report("password_worker", note)
+        self.password_workers.notes.clear()
         self._perform(self.now_ms())
         # No result of this poll is left: forget the accepts of dropped listeners.
         i = 0
@@ -224,6 +255,20 @@ pub class ServicePump:
         self.driver.release_completions()
         self.lifecycle.set_active_connections(self.core.active)
         count
+
+    # A client that reset its connection while its password check waits is gone:
+    # its place is free for the next one. Such a socket has no peer address any
+    # more; asking for it reads nothing. A client that only ended its input may
+    # still wait for the answer, so it keeps its place.
+    me _end_reset_waiting(now_ms: i64):
+        var i = 0
+        while i < self.core.passwords.count:
+            val conn_id = self.core.passwords.waiting_conn(i)
+            val slot = self.core.find(conn_id)
+            if slot >= 0 and _peer_addr_of(self.core.conns[slot].socket.fd) == "":
+                self.core.finish(conn_id, "peer_reset", now_ms)
+            else:
+                i = i + 1
 
     # Ends the batch's scope. What survives it is what the kept parts reach:
     # the fixed part of the pump, one keep per field (the pump itself would
@@ -237,6 +282,7 @@ pub class ServicePump:
     #
     # Every array and object field of ServicePump and PumpCore that a batch
     # may change must be listed here. Numbers and flags are stored in place.
+    # The password pool says itself whether it changed (`used`).
     # A text or closure field must not be assigned during a batch: the
     # runtime keeps nothing for such a value. Nothing is allocated between
     # start and finish.
@@ -256,12 +302,19 @@ pub class ServicePump:
                 event_end_keep(self.reclaim, self.fd_slot)
                 event_end_keep(self.reclaim, self.core.ops)
                 event_end_keep(self.reclaim, self.core.touched)
+                if self.core.passwords.used:
+                    event_end_keep(self.reclaim, self.password_workers)
+                # What the service's function changed is reached from here only.
+                if self.core.late.used:
+                    event_end_keep(self.reclaim, self.core.late)
                 var k = 0
                 while k < self.core.touched.len():
                     event_end_keep(self.reclaim, self.core.conns[self.core.touched[k]])
                     k = k + 1
             event_end_finish(self.reclaim)
         self.core.clear_touched()
+        self.core.late.used = false
+        self.core.passwords.used = false
         self.batch_began = false
 
     # Between two completions: a batch that allocated much (a key
@@ -295,7 +348,7 @@ pub class ServicePump:
             return Err("service is not running")
         val end = self.now_ms() + self.lifecycle.quota.drain_timeout_ms
         var left = self.lifecycle.quota.drain_timeout_ms
-        while self.core.active > 0 and left > 0:
+        while (self.core.active > 0 or self.core.passwords.is_working()) and left > 0:
             # A failed audit write must not keep a draining service alive.
             if self._drain_turn(left):
                 left = end - self.now_ms()
@@ -316,6 +369,8 @@ pub class ServicePump:
     me _close_all():
         val now = self.now_ms()
         self.core.finish_all("drain_timeout", now)
+        self.password_workers.stop(self.driver, now)
+        self.core.answer_passwords(now)
         self._perform(now)
         var i = 0
         while i < self.dial_op.len():
@@ -477,6 +532,8 @@ pub class ServicePump:
                 else:
                     self.core.finish(self.core.conns[i].sock_conn, "peer_reset", now_ms)
                 return
+        if self.password_workers.completed(op_id, result, self.driver.poll_recv_bytes(index), self.driver, now_ms):
+            return
         i = 0
         while i < self.listeners.len():
             var listener = self.listeners[i]

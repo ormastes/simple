@@ -66,7 +66,12 @@ impl<'a> MirLowerer<'a> {
                 };
                 // `P(v: 3)` with `v: f64` stores a float constant.
                 let raw = self.float_slot_from_int_literal(*decl_ty, field, field_regs[i])?;
-                let boxed = self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?;
+                // `S<f64>(v: Some(3.5))`: the literal has no type of its own.
+                let boxed = if self.is_optional_any(*decl_ty) && self.is_f64_optional(field) {
+                    self.f64_option_some_as_tagged_float(raw, false, true, false)?.0
+                } else {
+                    self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?
+                };
                 // ...and the other direction: a TAGGED value (`any`, erased
                 // `T`, `T?`) stored into a RAW scalar field must be decoded,
                 // as a `val` binding, a return and a call argument already

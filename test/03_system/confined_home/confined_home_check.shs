@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs confined_home_check_main in a prepared home, then swaps a folder for a
+# link that leads out of the home while files are transferred in it:
+#   confined_home_check.shs <native confined_home_check_main> <the same of a by_path.shs tree> [rounds]
+# The second program opens by path after a check. The swap must catch it, which
+# shows that the first one passes for a reason.
+# Compile it; the seed cannot run it (no renameat).
+set -u
+[ $# -ge 2 ] || { sed -n '2,7p' "$0"; exit 2; }
+run=$1 by_path=$2 rounds=${3:-20000}
+work=$(mktemp -d) || exit 2
+swapper=
+trap '[ -z "$swapper" ] || kill "$swapper" 2>/dev/null; rm -rf "$work"' EXIT
+home=$work/home
+fail() { echo "FAIL — $1"; exit 1; }
+prepare() {
+    rm -rf "$home" "$work/outside"
+    mkdir -p "$home/sub" "$work/outside" || exit 2
+    printf secret >"$work/outside/secret.txt"; chmod 644 "$work/outside/secret.txt"
+    : >"$work/outside/outside-only"
+    ln -s ../outside "$home/way" || exit 2
+}
+outside() { (cd "$work/outside" && ls -A && cat secret.txt && stat -c %a secret.txt); }
+
+prepare; mkfifo "$home/pipe" || exit 2
+before=$(outside)
+items=33                                                    # calls of tally.item
+"$run" items "$home" >"$work/said" 2>&1; rc=$?
+grep -v '^ok ' "$work/said"
+[ $rc -eq 0 ] || fail "items ended with $rc"
+done=$(grep -c '^ok ' "$work/said")
+[ "$done" -eq $items ] || fail "$done of $items item(s) checked"
+[ "$(outside)" = "$before" ] || fail "an item changed something outside the home"
+
+# <program>: its transfers while the same program swaps; sets rc
+during_swap() {
+    prepare; printf mine >"$home/sub/secret.txt"
+    "$1" swap "$home" >"$work/swapped" 2>&1 & swapper=$!
+    "$1" transfer "$home" "$rounds" >"$work/moved" 2>&1; rc=$?
+    : >"$home/stop"
+    wait "$swapper"; swap_rc=$?; swapper=
+    cat "$work/moved" "$work/swapped"
+    [ $swap_rc -eq 0 ] || fail "the swapping process ended with $swap_rc"
+}
+during_swap "$run"
+[ $rc -eq 0 ] || fail "transfer ended with $rc"
+[ "$(outside)" = "$before" ] || fail "a transfer changed something outside the home"
+
+during_swap "$by_path"
+[ $rc -eq 1 ] && grep -q 'escaped [1-9]' "$work/moved" || fail "the program that opens by path was not caught"
+echo "PASS — $done item(s), $rounds round(s) of transfers during the swap, nothing outside touched; opening by path is caught"

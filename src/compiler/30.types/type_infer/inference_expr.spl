@@ -170,6 +170,7 @@ impl HmInferContext:
                         match then_result:
                             case Ok(then_ty):
                                 if not then_terminates:
+                                    self.note_option_branch_v1(then_, then_ty, expected)
                                     match self.subsume(then_ty, expected):
                                         case Err(e): return Err(e)
                                         case _: pass
@@ -197,6 +198,7 @@ impl HmInferContext:
                                             if else_terminates:
                                                 Ok(())
                                             else:
+                                                self.note_option_branch_v1(else_.unwrap(), else_ty, expected)
                                                 self.subsume(else_ty, expected)
                                         case Err(e): Err(e)
                                 else:
@@ -234,6 +236,7 @@ impl HmInferContext:
                         case Ok(found_arm_ty): found_arm_ty
                         case Err(e): return Err(e)
                     if not arm_terminates:
+                        self.note_option_branch_v1(typed_arm.then_, arm_ty, expected)
                         self.subsume(arm_ty, expected)?
                         var arm_path: [NarrowingFact] = []
                         for fact in false_facts:
@@ -258,6 +261,7 @@ impl HmInferContext:
                         case Ok(found_else_ty): found_else_ty
                         case Err(e): return Err(e)
                     if not else_terminates:
+                        self.note_option_branch_v1(else_block, else_ty, expected)
                         self.subsume(else_ty, expected)?
                         surviving_paths = surviving_paths.push(false_facts)
                 else:
@@ -307,6 +311,7 @@ impl HmInferContext:
                                                         case _: pass
                                                 case _: pass
                                         if not checked_tail:
+                                            self.note_option_branch_v1(typed_arm.body, arm_type, expected)
                                             match self.subsume(arm_type, expected):
                                                 case Ok(_): pass
                                                 case Err(e):
@@ -347,10 +352,17 @@ impl HmInferContext:
                 val resolved_expected = self.resolve(expected)
                 match resolved_expected.kind:
                     case Array(elem_ty, _):
-                        for elem in elems:
+                        for i in 0..elems.len():
                             self.array_cross_site = "element of an outer array"
-                            match self.check_expr(elem, elem_ty):
-                                case Err(e): return Err(e)
+                            match self.check_expr(elems[i], elem_ty):
+                                case Err(e):
+                                    if not self.option_census: return Err(e)
+                                    val mark = self.errors.len()
+                                    for later in i + 1..elems.len():
+                                        self.array_cross_site = "element of an outer array"
+                                        val _ = self.check_expr(elems[later], elem_ty)
+                                    self.keep_census_since_v1(mark)
+                                    return Err(e)
                                 case _: pass
                         Ok(())
                     case _:
@@ -667,7 +679,7 @@ impl HmInferContext:
                 case _: pass
         self.error(TypeInferError.Other(message, at))
 
-    me report_array_push_crossing(method_name: text, receiver_ty: HirType, value_ty: HirType, at: Span):
+    me report_array_push_crossing(method_name: text, receiver_ty: HirType, given: HirExpr, value_ty: HirType, at: Span):
         """The same rule for one element: an optional value given to `push`,
         `insert` or `append` of an array of plain primitives stores the
         Option itself. A plain narrower value (`u8` into `[i64]`) widens and
@@ -677,6 +689,9 @@ impl HmInferContext:
             case HirTypeKind.Array(el, _): self.array_elem_scalar_name(self.resolve(el))
             case _: ""
         if elem_name == "":
+            match recv.kind:
+                case HirTypeKind.Array(el, _): self.note_option_into_plain_v1("element", given, value_ty, el)
+                case _: pass
             return
         val value: HirType = self.resolve(value_ty)
         match value.kind:
@@ -769,6 +784,145 @@ impl HmInferContext:
                 self.report_optional_key_declaration("{fn_.name}({param.name})", param.type_, param.span)
             self.report_optional_key_declaration("{fn_.name} ->", fn_.return_type, fn_.span)
 
+    me note_option_into_plain_v1(site: text, value: HirExpr, given: HirType, declared: HirType):
+        """Decision 34 (2026-12-24): a value declared `T?` does not go into a
+        place of type `T` unopened. `[W-OPTION-INTO-PLAIN]` counts the places
+        before that is an error everywhere. It only adds a line: the check
+        that follows accepts or refuses as before. A guarded local has type `T`
+        here; a `var`, a field and an index never do. Not reported: the direct
+        result of `pop`/`first`/`last`/`get` (decision 21) and a number, text
+        or name of another type, which the generic mismatch covers."""
+        # Every value that enters a place comes here: leave at once for a type
+        # that is plainly not optional.
+        match given.kind:
+            case Optional(_) | Infer(_, _) | Dict(_, _): pass
+            case Named(_, type_args):
+                if type_args.len() != 1: return
+            case _: return
+        match value.kind:
+            case DictLit(entries, _, _):
+                match self.resolve(given).kind:
+                    case Dict(_, given_value):
+                        match self.resolve(declared).kind:
+                            case Dict(_, declared_value):
+                                if entries.len() > 0:
+                                    val (_, first_value) = entries[0]
+                                    self.note_option_into_plain_v1("element", first_value, given_value, declared_value)
+                            case _: pass
+                    case _: pass
+                return
+            case _: pass
+        val target: HirType = self.resolve(declared)
+        if not self._option_assign_is_non_optional_target(target): return
+        val inner = self.optional_key_inner(given)
+        if inner.is_none(): return
+        val payload: HirType = inner.unwrap()
+        if not self.option_payload_fits_v1(payload, target): return
+        if self.option_from_container_v1(value): return
+        # `o.is_some() and g(o)`: only the warning is left out, the type of `o`
+        # stays `T?`, so a strict profile refuses what it refused before.
+        if self.narrowing.is_present(local_symbol_id_v1(value)): return
+        # The payload of an enum pattern as an argument is an error already.
+        if site == "argument" and self.is_optional_payload_arg(value): return
+        var at = value.span
+        if at.line <= 0:
+            if val statement = self.statement_span: at = statement
+        val place = match site:
+            case "": "value"
+            case "declaration": "binding"
+            case "element of a tuple" | "element of an outer array": "element"
+            case _: site
+        self.report_array_elem_message("[W-OPTION-INTO-PLAIN] ({place}) a value of type `{self.nil_compare_type_name(payload)}?` goes into a place of type `{self.nil_compare_type_name(target)}` in function `{self.current_fn_name}`: nothing opens it, and this becomes an error; open it (`if val v = x`, `x ?? default`, `x.unwrap()`) or declare the place optional", at)
+
+    me note_option_branch_v1(branch: HirBlock, given: HirType, declared: HirType):
+        if branch.has:
+            self.note_option_into_plain_v1("branch", branch.value, given, declared)
+
+    fn option_payload_fits_v1(payload: HirType, target: HirType) -> bool:
+        match payload.kind:
+            case HirTypeKind.Int(_, _):
+                match target.kind:
+                    case HirTypeKind.Int(_, _): return true
+                    case _: return false
+            case _: pass
+        val tag = self.option_arg_kind_tag(payload)
+        tag != "" and tag == self.option_arg_kind_tag(target)
+
+    me option_from_container_v1(value: HirExpr) -> bool:
+        match value.kind:
+            case Var(symbol): self.container_read_locals.contains_key(symbol.id)
+            case NamedVar(symbol, _): self.container_read_locals.contains_key(symbol.id)
+            case MethodCall(receiver, method, _, _):
+                if not (method == "pop" or method == "first" or method == "last" or method == "get"): return false
+                val mark = self.errors.len()
+                val receiver_ty = self.synthesize_expr(receiver)
+                self.keep_census_since_v1(mark)
+                match receiver_ty:
+                    case Ok(ty):
+                        match self.resolve(ty).kind:
+                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: true
+                            case _: false
+                    case Err(_): false
+            case _: false
+
+    fn imported_record_type_v1(value: HirExpr) -> HirType?:
+        """The type of `P(..)` for an imported struct or class `P`, whose check
+        ended with `undefined`."""
+        match value.kind:
+            case HirExprKind.Call(callee, _, type_args):
+                val symbol = match callee.kind:
+                    case Var(id): id
+                    case NamedVar(id, _): id
+                    case _: return None
+                if not self.symbol_kinds.contains_key(symbol.id): return None
+                val kind = self.symbol_kinds[symbol.id]
+                if kind != "struct" and kind != "class": return None
+                Some(HirType(kind: HirTypeKind.Named(symbol, type_args), span: value.span))
+            case _: None
+
+    me keep_census_since_v1(mark: i64):
+        """Drop what was reported since `mark`, except the lines of the two
+        counted optional warnings."""
+        if self.errors.len() <= mark: return
+        val named = self.error_fn_names.len() == self.errors.len()
+        var kept: [TypeInferError] = []
+        var kept_names: [text] = []
+        for i in 0..self.errors.len():
+            val reported: TypeInferError = self.errors[i]
+            val counted = match reported:
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-DICT-OPTIONAL-KEY]")
+                case _: false
+            if i < mark or counted:
+                kept.push(reported)
+                if named: kept_names.push(self.error_fn_names[i])
+        self.errors = kept
+        if named: self.error_fn_names = kept_names
+
+    me count_options_in_branches_v1(value: HirExpr, declared: HirType):
+        """`return if c: o else: 3`: the branches disagree, so the value has no
+        type to compare with `declared`. Check each branch, for the count only."""
+        if not self.option_census: return
+        val is_choice = match value.kind:
+            # A `match` can arrive as a block: the subject, then the tests.
+            case Block(block):
+                if block.has: self.count_options_in_branches_v1(block.value, declared)
+                false
+            case If(_, _, _): true
+            case IfChain(_, _): true
+            case MatchCase(_, _): true
+            case _: false
+        if not is_choice: return
+        val mark = self.errors.len()
+        val narrowed = self.narrowing.scopes.len()
+        val counting = self.counting_only
+        self.counting_only = true
+        self.narrowing.push_scope()
+        val _ = self.check_expr(value, declared)
+        self.counting_only = counting
+        while self.narrowing.scopes.len() > narrowed:
+            self.narrowing.pop_scope()
+        self.keep_census_since_v1(mark)
+
     me _subsume_inferred(expr: HirExpr, inferred: HirType, expected: HirType) -> Result<(), TypeInferError>:
         """Validate an already-synthesized expression type against `expected`."""
         val expected_resolved: HirType = self.resolve(expected)
@@ -838,8 +992,11 @@ impl HmInferContext:
                 # (driver_hir_pipeline_passes.spl, SIMPLE_TYPECHECK_PROFILE),
                 # so this is warn-first and promotes with that profile.
                 # doc/08_tracking/bug/native_scalar_nil_compare_payload_bits_2026-10-10.md
+                self.note_option_into_plain_v1(cross_site, expr, inferred, expected)
                 self._subsume_inferred(expr, inferred, expected)
-            case Err(e): Err(e)
+            case Err(e):
+                self.count_options_in_branches_v1(expr, expected)
+                Err(e)
 
     me infer_expr(expr: HirExpr, mode: InferMode) -> Result<HirType, TypeInferError>:
         """Infer expression type using bidirectional type checking.
@@ -1143,7 +1300,9 @@ impl HmInferContext:
                                         Ok(value_ty)
                         else:
                             Ok(value_ty)
-                    case Err(e): Err(e)
+                    case Err(e):
+                        if val declared = self.current_return_type: self.count_options_in_branches_v1(v, declared)
+                        Err(e)
             case _:
                 Ok(HirType(kind: HirTypeKind.Unit, span: span))
 
