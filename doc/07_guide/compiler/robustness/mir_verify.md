@@ -79,6 +79,19 @@ so no line is not a zero), add up unique lines (`sort -u`), and match the code w
 the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
+`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
+elements are of different kinds. A later release refuses them (decision 37):
+
+```simple
+val d = [1, "x", true]          # warning: mixes integer and text
+val d: list = [1, "x", true]    # fine
+```
+
+Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
+beside a value, an integer beside a float, integers of two widths, and two
+different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
+too. The same cap and level switch apply.
+
 ## Level switch
 
 ```

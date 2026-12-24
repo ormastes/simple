@@ -1,0 +1,135 @@
+"""
+# Browser top-100 corpus: manifest and archive opening
+
+`config/ui/browser_top100_corpus_manifest_v1.sdn` lists the sites and the
+digests of their captures. The captures live outside git, one directory per
+archive digest, written by `scripts/tool/capture-browser-corpus.shs`:
+
+    <store>/<archive_sha256>/site.warc
+    <store>/<archive_sha256>/replay.sdn
+
+`replay_corpus_open` turns one captured site into the `ReplayManifest` that
+`FetchEngine.new_with_replay` and `browser_session_replay_drain` already take.
+It fails closed: the index must hash to the manifest's `index_sha256`, and
+every body span must hash to the digest in that index when it is served. A
+failure yields a manifest that refuses every request; the network is never
+used. Checking the whole archive is `capture-browser-corpus.shs verify`.
+"""
+
+use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_text}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{ReplayManifest, replay_manifest_parse}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.env.variables.{env_get}
+
+pub val REPLAY_CORPUS_MANIFEST_PATH: text = "config/ui/browser_top100_corpus_manifest_v1.sdn"
+pub val REPLAY_CORPUS_SCHEMA_V1: text = "simple.browser-top100-corpus-manifest/v1"
+pub val REPLAY_CORPUS_STORE_ENV: text = "SIMPLE_BROWSER_CORPUS_DIR"
+val _SITES_HEADER: text = "sites |corpus_id, rank, domain, start_url, state, captured_at, archive_sha256, index_sha256, archive_bytes, records, rights, terms_reviewed, viewport, font_bundle, critical_selectors, journey_id, cohort|"
+
+# reason: `rank` is the ordinal in the ranking list named by the manifest
+@allow(primitive_api)
+pub class ReplayCorpusSite:
+    corpus_id: text
+    rank: i64
+    domain: text
+    start_url: text
+    captured: bool
+    archive_sha256: text
+    index_sha256: text
+    viewport: text
+    critical_selectors: text
+    journey_id: text
+    cohort: text
+
+pub class ReplayCorpus:
+    sites: [ReplayCorpusSite]
+    store_default: text
+    load_error: text
+
+    fn site(corpus_id: text) -> ReplayCorpusSite?:
+        for candidate in self.sites:
+            if candidate.corpus_id == corpus_id:
+                return Some(candidate)
+        None
+
+    fn store_root() -> text:
+        """`$SIMPLE_BROWSER_CORPUS_DIR`, else the manifest's `store_default`."""
+        val configured = env_get(REPLAY_CORPUS_STORE_ENV)
+        if configured != "": configured else: self.store_default
+
+fn _corpus_failed(reason: text) -> ReplayCorpus:
+    ReplayCorpus(sites: [], store_default: "", load_error: reason)
+
+fn _corpus_is_digest(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    for c in value:
+        if not "0123456789abcdef".contains(c):
+            return false
+    true
+
+pub fn replay_corpus_parse(content: text) -> ReplayCorpus:
+    """Parse the corpus manifest. Any malformed row fails the whole manifest."""
+    var sites: [ReplayCorpusSite] = []
+    var store_default = ""
+    var schema_seen = false
+    var in_table = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if not in_table:
+            if line == "schema: \"{REPLAY_CORPUS_SCHEMA_V1}\"":
+                schema_seen = true
+            elif line.starts_with("store_default: \""):
+                store_default = line.replace("store_default: \"", "").replace("\"", "")
+            elif line == _SITES_HEADER:
+                in_table = true
+            elif line.starts_with("sites "):
+                return _corpus_failed("unexpected table header: {line}")
+            continue
+        val f = line.split(", ")
+        if f.len() != 17:
+            return _corpus_failed("row needs 17 fields: {line}")
+        val rank = f[1].to_int() ?? 0
+        val captured = f[4] == "captured"
+        if rank < 1 or (not captured and f[4] != "pending"):
+            return _corpus_failed("invalid rank or state for {f[0]}")
+        if f[16] != "dev" and f[16] != "holdout":
+            return _corpus_failed("invalid cohort for {f[0]}")
+        if captured and not (_corpus_is_digest(f[6]) and _corpus_is_digest(f[7])):
+            return _corpus_failed("invalid digest for {f[0]}")
+        for existing in sites:
+            if existing.corpus_id == f[0]:
+                return _corpus_failed("duplicate corpus id: {f[0]}")
+        sites.push(ReplayCorpusSite(
+            corpus_id: f[0], rank: rank, domain: f[2], start_url: f[3],
+            captured: captured, archive_sha256: f[6], index_sha256: f[7],
+            viewport: f[12], critical_selectors: f[14], journey_id: f[15],
+            cohort: f[16]
+        ))
+    if not schema_seen:
+        return _corpus_failed("missing schema line")
+    if sites.len() == 0:
+        return _corpus_failed("no sites listed")
+    ReplayCorpus(sites: sites, store_default: store_default, load_error: "")
+
+pub fn replay_corpus_load(path: text) -> ReplayCorpus:
+    if val Some(content) = browser_file_read_text(path):
+        return replay_corpus_parse(content)
+    _corpus_failed("cannot read {path}")
+
+fn _corpus_refuse(reason: text) -> ReplayManifest:
+    ReplayManifest(entries: [], load_error: reason)
+
+pub fn replay_corpus_open(site: ReplayCorpusSite, store_root: text) -> ReplayManifest:
+    """The replay source of one captured site, or a manifest that refuses every request."""
+    if not site.captured:
+        return _corpus_refuse("{site.corpus_id} is not captured")
+    val dir = "{store_root}/{site.archive_sha256}/"
+    if val Some(index) = browser_file_read_text(dir + "replay.sdn"):
+        val actual = sha256_text(index)
+        if actual != site.index_sha256:
+            return _corpus_refuse("index digest mismatch for {site.corpus_id}: {actual}")
+        return replay_manifest_parse(index, dir)
+    _corpus_refuse("no archive for {site.corpus_id} under {store_root}")

@@ -8884,6 +8884,7 @@ impl MirLowering:
                             v = field_word
                     if field_hir_types[fi].kind == HirTypeKind.Any:
                         v = self.tag_any_field_value_v1(v)
+                    v = self.list_of_typed_array_v1(chosen.kind, v, Some(field_hir_types[fi])) ?? v
                     if erased_owner_state == 1:
                         match field_hir_types[fi].kind:
                             case HirTypeKind.TypeParam(tp_name, _):
@@ -9963,7 +9964,7 @@ impl MirLowering:
             case HirTypeKind.Int(64, true) | HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Any: true
             case _: false
 
-    me any_callable_lambda_body_supported(body: HirExpr) -> bool:
+    me any_callable_lambda_body_supported(body: HirExpr, allow_unit: bool = false) -> bool:
         # Admit the scalar expression forms used by the contextual lambda
         # bridge, including calls with a proven scalar signature and no
         # effects. Throws/await/assignments need separate protocol admission.
@@ -9995,7 +9996,7 @@ impl MirLowering:
                     match callable.kind:
                         case HirTypeKind.Function(params, result, effects):
                             if effects.len() != 0 or params.len() != args.len(): return false
-                            if not self.any_callable_scalar_type_supported(result): return false
+                            if not self.any_callable_scalar_type_supported(result) and not (allow_unit and result.kind == HirTypeKind.Unit): return false
                             for param in params:
                                 if not self.any_callable_scalar_type_supported(param): return false
                             for arg in args:
@@ -10005,6 +10006,12 @@ impl MirLowering:
                 false
             case _: false
 
+    fn any_callable_unit_body_v1(call: HirExpr) -> HirExpr:
+        # A call without a result has no word to box: run it, then yield nil.
+        val nil_value = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: call.span), span: call.span)
+        val block = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(call), span: call.span)], has: true, value: nil_value, span: call.span)
+        HirExpr(kind: HirExprKind.Block(block), has_type_: false, type_: nil_value.type_, span: call.span)
+
     me lower_any_callable_argument(value: HirExpr, expected: HirType) -> MirOperand?:
         # The expected callable supplies static arity authority. Never invoke
         # an arbitrary Any/raw pointer as if it used this tagged ABI.
@@ -10013,7 +10020,7 @@ impl MirLowering:
             case HirTypeKind.Function(params, _, _): expected_arity = params.len()
             case _: return None
         match value.kind:
-            case HirExprKind.Lambda(params, body, _):
+            case HirExprKind.Lambda(params, body, captures):
                 if params.len() != expected_arity:
                     self.error_fatal("dynamic callback arity differs from its inferred callable slot", Some(value.span))
                     return None
@@ -10024,7 +10031,7 @@ impl MirLowering:
                                 self.error_fatal("dynamic callback effect protocol has no admitted adapter", Some(value.span))
                                 return None
                         case _: ()
-                if not self.any_callable_lambda_body_supported(body):
+                if not self.any_callable_lambda_body_supported(body, true):
                     self.error_fatal("dynamic callback lambda body has no admitted scalar effect adapter", Some(value.span))
                     return None
                 for param in params:
@@ -10034,6 +10041,17 @@ impl MirLowering:
                             if not self.any_callable_scalar_type_supported(param.type_):
                                 self.error_fatal("dynamic callback parameter type has no admitted tagged scalar adapter", Some(value.span))
                                 return None
+                match body.kind:
+                    case HirExprKind.Call(callee, _, _):
+                        if val body_callable = self.enum_match_expr_type(callee):
+                            match body_callable.kind:
+                                case HirTypeKind.Function(_, body_result, _):
+                                    if body_result.kind == HirTypeKind.Unit:
+                                        val unit_lambda = HirExpr(kind: HirExprKind.Lambda(params, self.any_callable_unit_body_v1(body), captures),
+                                            has_type_: value.has_type_, type_: value.type_, span: value.span)
+                                        return self.lower_lambda_value(unit_lambda, true)
+                                case _: ()
+                    case _: ()
                 return self.lower_lambda_value(value, true)
             case _: ()
         val actual_type = self.enum_match_expr_type(value)
@@ -10049,7 +10067,7 @@ impl MirLowering:
                     if self.callable_has_any_word_abi(callable_type):
                         val existing = self.lower_expr(value)
                         return mir_operand_copy(existing)
-                    if not self.any_callable_scalar_type_supported(result):
+                    if not self.any_callable_scalar_type_supported(result) and result.kind != HirTypeKind.Unit:
                         self.error_fatal("dynamic callback result type has no admitted tagged scalar adapter", Some(value.span))
                         return None
                     var adapter_params: [HirParam] = []
@@ -10065,7 +10083,8 @@ impl MirLowering:
                         adapter_params = adapter_params.push(HirParam(symbol: symbol, name: "__any_arg_{index}", type_: params[index], has_default: false, default: arg_expr, span: value.span, is_mutable: false))
                         adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: value.span))
                         index = index + 1
-                    val body = HirExpr(kind: HirExprKind.Call(value, adapter_args, []), has_type_: true, type_: result, span: value.span)
+                    var body = HirExpr(kind: HirExprKind.Call(value, adapter_args, []), has_type_: true, type_: result, span: value.span)
+                    if result.kind == HirTypeKind.Unit: body = self.any_callable_unit_body_v1(body)
                     val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, body, []), has_type_: false, type_: expected, span: value.span)
                     return self.lower_lambda_value(adapter, true)
                 case _: ()
@@ -12072,18 +12091,32 @@ impl MirLowering:
                                     case _: ()
                             lw.remember_local_hir_type(argument_local.id, param_hir, 0, 0)
                         else:
-                            val param_ann = params[qi].type_
+                            var param_ann = params[qi].type_
+                            if qi < param_records.len() and param_records[qi] == "u64":
+                                # The caller passes an element of a `[u64]`.
+                                val untyped = match param_ann.kind:
+                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+                                    case _: false
+                                if untyped:
+                                    param_ann = HirType(kind: HirTypeKind.Int(64, false), span: params[qi].span)
                             if param_ann != None:
                                 match param_ann.kind:
                                     case HirTypeKind.Infer(_, _): ()
                                     case HirTypeKind.Str:
                                         lw.mark_tagged_text_local(argument_local.id)
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
+                                    case HirTypeKind.Int(64, false):
+                                        # The word is passed as I64. Read as I64, 2^64-1
+                                        # is -1 and `x > 7u64` is false for it.
+                                        var u64_builder = lw.builder
+                                        argument_local = u64_builder.emit_cast(mir_operand_copy(argument_local), MirType(kind: MirTypeKind.U64))
+                                        lw.builder = u64_builder
+                                        lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
                                     case _:
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
                         # The caller proved the record this parameter receives
                         # (an array-HOF element, `array_hof_element_record_owner`).
-                        if qi < param_records.len() and param_records[qi] != "" and not lw.struct_value_syms.contains(argument_local.id):
+                        if qi < param_records.len() and param_records[qi] != "" and param_records[qi] != "u64" and not lw.struct_value_syms.contains(argument_local.id):
                             lw.struct_value_syms[argument_local.id] = param_records[qi]
                         lw.bind_local(psym, argument_local)
                     qi = qi + 1
@@ -12133,7 +12166,8 @@ impl MirLowering:
                         # collection_gaps_2026_11_03 (class 3).
                         val capture_mir_type = self.lookup_local_type(source_local)
                         match capture_mir_type.kind:
-                            case MirTypeKind.Dict(_, _) | MirTypeKind.Array(_, _):
+                            # A captured u64 read as I64 compares signed.
+                            case MirTypeKind.Dict(_, _) | MirTypeKind.Array(_, _) | MirTypeKind.U64:
                                 var collection_builder = lw.builder
                                 collection_builder.set_local_type(loaded_local, capture_mir_type)
                                 lw.builder = collection_builder
