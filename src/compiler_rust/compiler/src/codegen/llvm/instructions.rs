@@ -413,7 +413,10 @@ impl LlvmBackend {
                         .build_right_shift(l, r, false, "shr")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_right_shift", &e))?,
                     BinOp::Pow => self.build_int_pow(l, r, builder, module)?,
-                    // Operators that require runtime support — return first operand as fallback
+                    // Operators that require runtime support — return first operand as fallback.
+                    // MIR `In`/`NotIn` never reach here: the MirInst::BinOp dispatch in
+                    // functions.rs lowers them via `build_membership_binop` (rt_contains).
+                    // Returning `l` for them was seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.
                     BinOp::In | BinOp::NotIn | BinOp::MatMul | BinOp::Parallel => l,
                     _ => return Err(crate::error::factory::unsupported_operation("integer binop", &op)),
                 };

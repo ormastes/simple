@@ -20,7 +20,7 @@ export LC_ALL=C
 
 if [ "${FTP_STEPS_INNER:-}" != 1 ]; then
     [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <ftp command> <conformance command> [<ftpd binary>]"; exit 2; }
-    for tool in podman unshare python3 nc ip strace /usr/bin/time; do
+    for tool in podman unshare setpriv python3 nc ip tc strace /usr/bin/time; do
         command -v "$tool" >/dev/null || { echo "ERROR — nothing was checked (no $tool)"; exit 2; }
     done
     work=$(mktemp -d /tmp/ftp-steps-XXXXXX) || exit 2
@@ -34,16 +34,16 @@ port=2121
 user=ftpu
 pass=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 export SIMPLE_FTP_PASSWORD="$pass"
-checked=0; failed=0; server=""
+checked=0; failed=0; server=""; longest="?"
 mkdir -p "$work/home/$user" "$work/home/$(basename "$HOME")" "$work/keep" "$work/anon" "$work/out" "$work/log"
 mount --rbind "$HOME" "$work/keep" && mount --bind "$work/home" /home && mount --rbind "$work/keep" "$HOME" \
     && ip link set lo up || { echo "ERROR — nothing was checked (namespace setup)"; exit 2; }
-trap 'kill -9 $server 2>/dev/null' EXIT
-root="/home/$user"
+trap 'kill -9 $server 2>/dev/null; rm -rf /home/ftpd' EXIT # the caller could not remove what uid 1000 of this namespace owns
+root="/home/$user"; own=/home/ftpd
 
 ok() { # <name> <condition exit>
     checked=$((checked + 1))
-    if [ "$2" -eq 0 ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; sed 's/^/     | /' "$work/out/last" | tail -4; fi
+    if [ "$2" -eq 0 ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; sed 's/^/     | /' "$work/out/last" | tail -8; fi
 }
 run() { $ftp "$@" >"$work/out/last" 2>&1; rc=$?; }
 # Same, with the peak memory in KB left in $peak (meaningful for native binaries only).
@@ -96,6 +96,11 @@ $conformance suite "127.0.0.1:$port" "$user" "$pass" /scratch >"$work/out/last" 
 [ $rc -eq 0 ] && said "^PASS"; ok "twisted: RemoteFs conformance suite" $?
 grep '^not ok' "$work/out/last"
 
+# Longer than a second for one way there and back: a short attempt never connects.
+tc qdisc add dev lo root netem delay 600ms
+client ls / --timeout 8; [ $rc -eq 0 ] && said "	three.bin$"; ok "twisted: a far server is reached" $?
+tc qdisc del dev lo root
+
 mkdir "$work/facade"
 $conformance facade "127.0.0.1:$port" "$user" "$pass" "$work/facade" >"$work/out/last" 2>&1; rc=$?
 [ $rc -eq 0 ] && said "^PASS"; ok "twisted: ftp_sffi functions" $?
@@ -115,11 +120,13 @@ kept() { [ "$(cat "$root/kept" 2>/dev/null)" = "old content" ] && [ "$(ls -A "$r
 arrived() { find "$root" -type f -size +1000k 2>/dev/null | grep -q .; }
 cancelled_put() { # <remote>, then a signal in the middle
     $ftp put "127.0.0.1:$port" "$work/big" "$1" --user "$user" >"$work/out/last" 2>&1 & pid=$!
-    n=0; until arrived; do n=$((n + 1)); [ $n -gt 600 ] && break; sleep 0.05; done
+    n=0; until arrived; do n=$((n + 1)); [ $n -gt 600 ] && break; sleep 0.05; done; reached=$n
     "$2"; wait $pid; rc=$?; sleep 0.3
 }
+# No step may wait for the server; 300 ms is for a busy host.
+short_steps() { longest=$(sed -n 's/.*longest step \([0-9]*\) ms.*/\1/p' "$work/out/last"); [ -n "$longest" ] && [ "$longest" -le 300 ]; }
 stop_client() { kill -TERM $pid; }
-only_kept() { rm -f "$root"/* "$root"/.ftpd-*; echo "old content" >"$root/kept"; }
+only_kept() { rm -f "$root"/* "$root"/.ftpd-*; echo "old content" >"$root/kept"; [ "$root" != "$own/home" ] || chown 1000:1000 "$root/kept"; }
 broken_put() { # <remote>: the fifth read of the local file fails
     strace -f -qq -o /dev/null -P "$work/three.mib" -e trace=read,pread64 -e inject=read,pread64:error=EIO:when=5+ \
         $ftp put "127.0.0.1:$port" "$work/three.mib" "$1" --user "$user" >"$work/out/last" 2>&1; rc=$?
@@ -128,15 +135,21 @@ head -c 3145728 /dev/urandom >"$work/three.mib"
 upload_checks() { # <server name>; $root holds nothing but the file `kept`
     only_kept; client put "$work/three.bin" /kept; [ $rc -eq 0 ] && cmp -s "$work/three.bin" "$root/kept" && [ "$(ls -A "$root")" = kept ]; ok "$1: put replaces a file" $?
     only_kept; client put "$work/out" /kept; [ $rc -eq 1 ] && said "cannot read the local file" && kept; ok "$1: a local directory as the source keeps the old file" $?
-    only_kept; client put "$work/out" /fresh; [ $rc -eq 1 ] && kept; ok "$1: a local directory as the source leaves no new file" $?
+    only_kept; client put "$work/out" /fresh; [ $rc -eq 1 ] && said "cannot read the local file" && kept; ok "$1: a local directory as the source leaves no new file" $?
     only_kept; broken_put /kept; [ $rc -eq 1 ] && said "cannot read the local file" && kept; ok "$1: a read error in the middle keeps the old file" $?
     only_kept; broken_put /fresh; [ $rc -eq 1 ] && said "cannot read the local file" && kept; ok "$1: a read error in the middle leaves no new file" $?
     only_kept; $conformance drop "127.0.0.1:$port" "$user" "$pass" /kept >"$work/out/last" 2>&1; rc=$?
     [ $rc -eq 0 ] && kept; ok "$1: a dropped RemoteFs replacement keeps the old file" $?
+    only_kept; $conformance stepcancel "127.0.0.1:$port" "$user" "$pass" /kept >"$work/out/last" 2>&1; rc=$?
+    [ $rc -eq 0 ] && said "code 4 connected true" && said "left: kept" && short_steps && kept; ok "$1: cancel in steps in the middle of a replacement keeps the old file, longest step $longest ms (native only)" $?
+    only_kept; $conformance steptable "127.0.0.1:$port" "$user" "$pass" /kept >"$work/out/last" 2>&1; rc=$?
+    [ $rc -eq 0 ] && [ "$(grep -c '^steptable: ' "$work/out/last")" -eq 10 ] && [ "$(cat "$root/kept")" = "old content" ] && [ -z "$(ls -A "$root" | grep '^ft')" ]
+    ok "$1: cancel after every step of every operation: the next read is right" $?; grep -E '^(not ok|  [a-z])' "$work/out/last" | head -40
+    rm -rf "$root/cancelled" "$root/moved"
     truncate -s 8G "$work/big"
     only_kept; cancelled_put /kept stop_client; [ $rc -eq 1 ] && said interrupted && kept; ok "$1: SIGTERM during an upload keeps the old file (native only)" $?
     only_kept; cancelled_put /fresh stop_client; [ $rc -eq 1 ] && said interrupted && kept; ok "$1: SIGTERM during an upload leaves no new file (native only)" $?
-    only_kept; cancelled_put /kept kill_server; [ $rc -eq 1 ] && [ "$(cat "$root/kept")" = "old content" ]; ok "$1: a lost connection keeps the old file" $?
+    only_kept; cancelled_put /kept kill_server; [ $rc -eq 1 ] && [ $reached -le 600 ] && ! said "timed out" && [ "$(cat "$root/kept")" = "old content" ]; ok "$1: a lost connection keeps the old file" $?
     rm -f "$work/big"
 }
 kill_server() { kill -9 "$server"; }
@@ -144,12 +157,16 @@ twisted_stop; whole=$root; mv "$root" "$work/whole"; mkdir "$root"; echo "old co
 twisted_start; upload_checks twisted; twisted_stop
 rm -rf "$root"; mv "$work/whole" "$root"
 if [ -n "$ftpd" ]; then
-    root="$work/ftpd-home"; mkdir -m 700 "$root" "$work/ftpd"; tport=$port; port=2122
-    (umask 077; echo "$pass" >"$work/ftpd/pw"; "$ftpd" account --name "$user" --home "$root" --password-file "$work/ftpd/pw" >"$work/ftpd/accounts.sdn")
+    # ftpd refuses root, and this namespace is root: it runs as uid 1000, which
+    # cannot enter $work, so all it needs is below /home.
+    root="$own/home"; mkdir "$own"; mkdir -m 700 "$root" "$own/state"; cp "$ftpd" "$own/ftpd"; tport=$port; port=2122
+    as_user() { setpriv --reuid 1000 --regid 1000 --clear-groups "$own/ftpd" "$@"; }
+    (umask 077; echo "$pass" >"$own/state/pw"; chown -R 1000:1000 "$root" "$own/state"
+        as_user account --name "$user" --home "$root" --password-file "$own/state/pw" >"$own/state/accounts.sdn"; chown 1000:1000 "$own/state/accounts.sdn")
     ftpd_start() { # <extra configuration line>
-        { echo "listen: [\"127.0.0.1:$port\"]"; echo "state_dir: \"$work/ftpd\""; echo "auth:"; echo "  accounts: \"$work/ftpd/accounts.sdn\""
-          echo "audit:"; echo "  path: \"$work/ftpd/audit.log\""; echo 'passive_ports: "50100-50119"'; echo "$1"; } >"$work/ftpd/ftpd.sdn"
-        "$ftpd" serve --config "$work/ftpd/ftpd.sdn" >"$work/log/ftpd" 2>&1 & server=$!
+        { echo "listen: [\"127.0.0.1:$port\"]"; echo "state_dir: \"$own/state\""; echo "auth:"; echo "  accounts: \"$own/state/accounts.sdn\""
+          echo "audit:"; echo "  path: \"$own/state/audit.log\""; echo 'passive_ports: "50100-50119"'; echo "$1"; } >"$own/ftpd.sdn"
+        setpriv --reuid 1000 --regid 1000 --clear-groups "$own/ftpd" serve --config "$own/ftpd.sdn" >"$work/log/ftpd" 2>&1 & server=$! # not as_user: $! has to be ftpd itself
         wait_port $port || { echo "ERROR — nothing was checked (ftpd did not start)"; tail -3 "$work/log/ftpd"; exit 2; }
     }
     ftpd_stop() { kill -9 $server; wait $server 2>/dev/null; }
@@ -170,14 +187,18 @@ twisted_start
 truncate -s 8G "$root/big"
 broken_get() { # <signal> <timeout>
     (client get /big "$work/out/big" --timeout "$2"; echo "$rc" >"$work/rc") & pid=$!
-    n=0; until [ "$(partial_size)" -gt 1000000 ]; do n=$((n + 1)); [ $n -gt 600 ] && break; sleep 0.05; done
+    n=0; until [ "$(partial_size)" -gt 1000000 ]; do n=$((n + 1)); [ $n -gt 600 ] && break; sleep 0.05; done; reached=$n
     started=$(now); kill "-$1" "$server"; wait $pid; took=$(($(now) - started)); rc=$(cat "$work/rc")
 }
 broken_get STOP 3
 [ "$rc" -eq 1 ] && said "timed out" && [ $took -ge 2 ] && [ $took -le 6 ] && clean; ok "twisted: stalled download times out in ${took}s and leaves no file" $?
 twisted_stop; twisted_start
+$conformance stepread "127.0.0.1:$port" "$user" "$pass" /big >"$work/out/last" 2>&1 & pid=$!
+sleep 2; kill -STOP "$server"; wait $pid; rc=$?
+[ $rc -eq 1 ] && said "code 110" && said "stalled or too slow" && short_steps; ok "twisted: a stall in the middle of a file holds no step, longest $longest ms (native only)" $?
+twisted_stop; twisted_start
 broken_get KILL 5
-[ "$rc" -eq 1 ] && clean; ok "twisted: download without 226 is an error and leaves no file" $?
+[ "$rc" -eq 1 ] && [ $reached -le 600 ] && ! said "timed out" && clean; ok "twisted: download without 226 is an error and leaves no file" $?
 twisted_stop; twisted_start
 truncate -s 8G "$work/big"
 (client put "$work/big" /up --timeout 3; echo "$rc" >"$work/rc") & pid=$!
@@ -224,6 +245,8 @@ transcript() {
         verb=${line%% *}; name=${line#* }; name=${name#/}
         case $1:$verb in
             *:USER) reply "331 password" ;;
+            passecho:PASS) reply "500 unknown command: $line" ;;
+            passlate:PASS) printf '230 in\r\n500 unknown command: %s\r\n' "$line" ;;
             *:PASS) reply "230 in" ;;
             srvecho:SIZE) reply "550 $name: SIZE is not available here" ;;
             srv*:EPSV) collect; reply "229 Extended (|||$dport|)" ;;
@@ -249,6 +272,7 @@ transcript() {
             noepsv:FEAT) features EPSV SIZE ;;
             *:FEAT) features SIZE ;;
             *:OPTS|*:TYPE|*:CWD) reply "200 fine" ;;
+            srvmute:MKD) while read -r line; do :; done; return ;;
             *:PWD) reply '257 "/" is current' ;;
             *:SIZE) reply "213 $(wc -c <"$work/data")" ;;
             *:MLST) reply "250-Listing"; reply " type=file;size=12;modify=20200105101112; /a"; reply "250 End" ;;
@@ -308,11 +332,15 @@ for bad in lowport octets; do
 done
 scripted short client get /f "$work/out/f"; [ $rc -eq 1 ] && said "5 of 16 bytes" && clean; ok "scripted: short data with 226 is an error" $?
 scripted aborted client get /f "$work/out/f"; [ $rc -eq 1 ] && said "426" && clean; ok "scripted: full data with 426 is an error" $?
-scripted vanish client get /f "$work/out/f"; [ $rc -eq 1 ] && clean; ok "scripted: full data without a final reply is an error" $?
+scripted vanish client get /f "$work/out/f"; [ $rc -eq 1 ] && sent RETR && ! said "timed out" && clean; ok "scripted: full data without a final reply is an error" $?
+for echo in passecho passlate; do
+    scripted $echo client ls /; [ $rc -eq 1 ] && sent "PASS $pass" && ! said "$pass"; ok "scripted: a server that repeats the password ($echo) does not get it into the error" $?
+done
+scripted srvmute client mkdir /d --timeout 2; [ $rc -eq 1 ] && said "unknown whether it happened"; ok "scripted: an unanswered change is told as unknown" $?
 scripted full client put "$work/data" /f; [ $rc -eq 1 ] && said "no space left"; ok "scripted: 452 is a typed error" $?
 for quiet in silent trickle; do
     started=$(now); scripted $quiet client ls / --timeout 2; took=$(($(now) - started))
-    [ $rc -eq 1 ] && said "timed out" && [ $took -le 5 ]; ok "scripted: $quiet greeting times out in ${took}s" $?
+    [ $rc -eq 1 ] && said "no answer after 2 s" && [ $took -le 5 ]; ok "scripted: $quiet greeting times out in ${took}s" $?
 done
 printf -- '-rw-r--r-- 1 u g 1 Jan 5 2020 a\r\n' >"$work/data"
 scripted lines measured ls /; [ $rc -eq 0 ] && said "	a$" && [ "$peak" -lt 16000 ]; ok "scripted: 900-line greeting in pieces takes $peak KB (native only)" $?
@@ -333,9 +361,14 @@ scripted long client get /f "$work/out/f"; [ $rc -eq 1 ] && said "more than the 
 head -c 4000000 /dev/urandom >"$work/slow"
 scripted slow client put "$work/slow" /f --timeout 4; [ $rc -eq 0 ] && cmp -s "$work/slow" "$work/part"; ok "scripted: a slow but steady peer gets a whole upload" $?
 scripted longline client ls / --timeout 10; [ $rc -eq 1 ] && said "protocol error"; ok "scripted: endless reply line is refused" $?
+timed_steps() { /usr/bin/time -o "$work/rss" -f '%U %S' $conformance stepsilent "127.0.0.1:$port" - - - >"$work/out/last" 2>&1; rc=$?; }
+$conformance canceltable - - - - >"$work/out/last" 2>&1; rc=$?
+[ $rc -eq 0 ] && said "^PASS - cancel table"; ok "scripted: cancel after every line and every step of every operation" $?
 conform() { $conformance "$@" >"$work/out/last" 2>&1; rc=$?; }
 started=$(now); scripted silent conform timeouts "127.0.0.1:$port" - - -; took=$(($(now) - started))
-[ $rc -eq 0 ] && [ "$(grep -c 'ended true$' "$work/out/last")" -eq 6 ] && [ $took -le 10 ]; ok "scripted: limits of 1 to 4 ms end a wait" $?
+[ $rc -eq 0 ] && [ "$(grep -c 'ended true$' "$work/out/last")" -eq 6 ] && said "^peer alive true$" && [ $took -le 10 ]; ok "scripted: limits of 1 to 4 ms end a wait" $?
+scripted silent timed_steps
+[ $rc -eq 1 ] && said "code 110 after 3" && short_steps && tail -1 "$work/rss" | awk '{ exit !($1 + $2 < 0.5) }'; ok "scripted: a silent server holds no step of connecting, longest $longest ms, $(tail -1 "$work/rss") s of CPU (native only)" $?
 scripted rest conform range "127.0.0.1:$port" u p /f 10
 [ $rc -eq 0 ] && said "^range: abcdef$" && sent "REST 10" && sent "RETR /f"; ok "scripted: a read inside a file resumes with REST" $?
 
@@ -349,7 +382,7 @@ put_on srvplain "$work/new" /fresh; [ $rc -eq 0 ] && cmp -s "$work/new" "$srv/fr
 put_on srv552 "$work/new" /kept; [ $rc -eq 1 ] && said "no space left" && said quota && kept; ok "scripted: 552 after the data keeps the old file" $?
 put_on srv552 "$work/new" /fresh; [ $rc -eq 1 ] && said "no space left" && kept; ok "scripted: 552 after the data leaves no new file" $?
 put_on srvearly "$work/new" /kept; [ $rc -eq 1 ] && said "no space left" && kept && ! sent DELE; ok "scripted: 452 before the data deletes nothing" $?
-put_on srvearly "$work/new" /fresh; [ $rc -eq 1 ] && kept && ! sent DELE; ok "scripted: 452 for a new name deletes nothing" $?
+put_on srvearly "$work/new" /fresh; [ $rc -eq 1 ] && said "no space left" && kept && ! sent DELE; ok "scripted: 452 for a new name deletes nothing" $?
 put_on srvshort "$work/new" /kept; [ $rc -eq 1 ] && said "2 bytes instead of 13" && kept; ok "scripted: 226 for a short file is an error and keeps the old one" $?
 put_on srvshort "$work/new" /fresh; [ $rc -eq 1 ] && said "2 bytes instead of 13" && kept; ok "scripted: 226 for a short new file is an error" $?
 put_on srvnorename "$work/new" /kept; [ $rc -eq 1 ] && said "unchanged" && kept; ok "scripted: a refused rename keeps the old file" $?

@@ -738,6 +738,73 @@ fn am_stmt_jumps_out(st: HirStmt, loop_depth: i64) -> bool:
             return am_block_jumps_out(b, loop_depth)
     false
 
+# A yes/no question about a body.
+@allow(primitive_api)
+pub fn am_has_return(e: HirExpr) -> bool:
+    """A `return` of this body, not of a lambda in it. The kinds `am_children`
+    leaves out are read here; return_scan_kinds_spec.spl fails for a new kind that
+    neither of the two names, and until then such a kind counts."""
+    if am_is_return(e):
+        return true
+    val kids = am_children(e)
+    if kids.unknown:
+        match e.kind:
+            case HirExprKind.Comprehension(_, value, clauses):
+                for clause in clauses:
+                    match clause.kind:
+                        case HirCompClauseKind.For(_, iter):
+                            if am_has_return(iter):
+                                return true
+                        case HirCompClauseKind.If(cond):
+                            if am_has_return(cond):
+                                return true
+                return am_has_return(value)
+            case HirExprKind.With(items, body):
+                for item in items:
+                    if am_has_return(item.context_expr):
+                        return true
+                return am_block_has_return(body)
+            case HirExprKind.HostGpuLane(_, _, marker, body): return am_has_return(marker) or am_block_has_return(body)
+            case HirExprKind.CfgSelect(_, arms, else_):
+                for arm in arms:
+                    if am_block_has_return(arm):
+                        return true
+                if val other = else_:
+                    return am_block_has_return(other)
+                return false
+            # These hold no statement of this body.
+            case HirExprKind.CustomBlock(_, _): return false
+            case HirExprKind.InlineAsm(_): return false
+            case HirExprKind.InlineAsmMatch(_): return false
+            case HirExprKind.Error: return false
+            case _: return true
+    if kids.lambda:
+        return false
+    for x in kids.exprs:
+        if am_has_return(x):
+            return true
+    for b in kids.blocks:
+        if am_block_has_return(b):
+            return true
+    false
+
+fn am_block_has_return(b: HirBlock) -> bool:
+    for st in b.stmts:
+        val tag = am_stmt_tag(st.kind)
+        if tag == 0 and am_has_return(am_stmt_expr(st.kind)):
+            return true
+        if tag == 1 and am_has_return(am_let_init(st.kind)):
+            return true
+        if tag == 2 and (am_has_return(am_assign_target(st.kind)) or am_has_return(am_assign_value(st.kind))):
+            return true
+        if tag == 3:
+            if val inner = am_stmt_block(st.kind):
+                if am_block_has_return(inner):
+                    return true
+    if b.has:
+        return am_has_return(b.value)
+    false
+
 fn am_is_return(e: HirExpr) -> bool:
     match e.kind:
         case HirExprKind.Return(_): true
