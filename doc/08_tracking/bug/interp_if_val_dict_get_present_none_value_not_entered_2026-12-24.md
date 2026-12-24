@@ -1,9 +1,9 @@
-# Interpreter: if val over get of a dictionary whose value is a present None is not entered
+# Interpreter: if val over a read that yields a present None IS entered (the id says the opposite; decision 38 addendum: not entered)
 
 **Status:** OPEN (P2)
 
-val d: {text: u64?} = {"b": None, "c": Some(big)}; if val w = d.get("b"): ... is not entered on the self-hosted interpreter (the key is present, its value is None), while if val w = xs.last() over a [u8?] whose last element is Some is entered and binds the optional. So a present None value and a missing key cannot be told apart through if val. Native gives 0 for the whole case (row native_if_val_over_read_of_optional_elements_gives_zero_2026-12-24). Needs a rule: does if val over d.get bind V (here u64?) when the key is present, as it does for an array of optionals.
+CORRECTED 2026-12-24: the first text of this row said the interpreter does not enter; that was read off a compound value and is wrong. Decided (coordinator, with decision 38): if val x = d.get(k) with a key that is present and holds None is NOT entered, on every lane. Measured directly on release 1f67dfd6112 (~/.cache/c21f/values4-keep/d38/n.spl, eight cases: {text: u64?} get of a present None, a missing key, a present Some; the same three for {text: i64?}; [Some(1), None].last(); [None, Some(1)].last()): decided 0 0 1 0 0 1, interpreter 1 0 1 1 0 1 1 1, native 0 0 1 0 0 1 0 1. So the self-hosted interpreter enters for a present None dictionary value (both value types) and for an array whose last element is None; native code does not enter and is as decided. The defect is on the interpreter.
 
 ## Evidence
 
-2026-12-24: review 131, probe rev131/a.spl case 7: interpreter 101 where 111 was expected, on 95f23a93cb3 and its parent.
+2026-12-24: probe rerun on 1e3f20adb24 with the same result. Native needs no row for this. The wrong binder values natively are row native_if_val_over_read_of_optional_elements_gives_zero_2026-12-24.
