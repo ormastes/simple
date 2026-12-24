@@ -28,6 +28,10 @@ acknowledged commits survived `kill -9` in three of three rounds).
 ## 2. Missing protocol features
 
 - TLS: SSLRequest is answered with `N`. Statements and data are plaintext.
+  A trial on 2026-12-23 put the pure-Simple TLS 1.3 server behind a native test
+  program (not in the repository): Node and Go completed the handshake with
+  X25519, but the echoed data arrived as zeros, and a client that offers only
+  P-256 was refused. So it cannot carry the protocol yet.
 - `SET`, `SHOW` (except `SHOW server_stats`), `pg_catalog` and COPY.
 - Cancelling (done on 2026-12-24) works between rows of a SELECT, UPDATE or
   DELETE and between statements. CREATE INDEX, writing a commit to disk and
