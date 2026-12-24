@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-SYSTEM
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/seed_loses_struct_store_at_u64_index_2026-12-23.md -- tagged because the deployed seed lacks the repair and the spec is red with it. Remove the tag when a seed with the repair is deployed as bin/simple; until then run it with SIMPLE_BIN set to such a seed
+
+"""Compiled `xs[i] = v` stores at every integer index type, and `xs[i]` reads at a u64.
+
+Purpose and audience: evidence for the compiler team that no array store is lost.
+
+A `u64` index reached the runtime in a heap box. The C runtime took only a
+tagged integer for a position, stored nothing and reported nothing. The spec
+body runs in the interpreter, which was always right, so the fixture is run as
+a child process: interpreted, through the JIT, and as a native-build binary.
+
+`SIMPLE_BIN` selects the compiler under test (default `bin/simple`).
+`env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE` is load-bearing: the
+test runner exports interpreter mode and the child would inherit it.
+"""
+
+use std.spec.step
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, file_read, remove_file_if_exists, shell}
+
+val FIXTURES = "test/fixtures/compiler/array_store_index_types"
+val BUILD_DIR = "build/native_array_store_index_types"
+val CLEAN_ENV = "env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE "
+val COMPILER = r"${SIMPLE_BIN:-bin/simple}"
+
+fn native_build(name: text) -> i64:
+    val binary = BUILD_DIR + "/" + name
+    expect(dir_create_all(BUILD_DIR)).to_equal(true)
+    expect(remove_file_if_exists(binary)).to_equal(true)
+    shell(
+        CLEAN_ENV + "SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 " + COMPILER +
+        " native-build --entry " + FIXTURES + "/" + name + ".spl -o " + binary +
+        " >" + binary + ".log 2>&1"
+    ).exit_code
+
+describe "compiled array store at an index of any integer type":
+    it "stores in the interpreter":
+        step("Run the fixture interpreted")
+        val ran = shell("env SIMPLE_EXECUTION_MODE=interpreter " + COMPILER + " run " + FIXTURES + "/main.spl 2>/dev/null")
+        expect(ran.stdout).to_equal(file_read(FIXTURES + "/expected.txt"))
+
+    it "stores through the JIT":
+        step("Run the fixture through the JIT")
+        val ran = shell(CLEAN_ENV + COMPILER + " run " + FIXTURES + "/main.spl 2>/dev/null")
+        expect(ran.stdout).to_equal(file_read(FIXTURES + "/expected.txt"))
+
+    it "stores in a native-build binary":
+        step("Build the fixture and run the binary")
+        expect(native_build("main")).to_equal(0)
+        val ran = shell(BUILD_DIR + "/main")
+        expect(ran.exit_code).to_equal(0)
+        expect(ran.stdout).to_equal(file_read(FIXTURES + "/expected.txt"))
+
+    it "stores through compound, nested and write-back places":
+        step("Run writes.spl interpreted, through the JIT and as a binary")
+        val wanted = file_read(FIXTURES + "/writes_expected.txt")
+        val source = COMPILER + " run " + FIXTURES + "/writes.spl 2>/dev/null"
+        expect(shell("env SIMPLE_EXECUTION_MODE=interpreter " + source).stdout).to_equal(wanted)
+        expect(shell(CLEAN_ENV + source).stdout).to_equal(wanted)
+        expect(native_build("writes")).to_equal(0)
+        expect(shell(BUILD_DIR + "/writes").stdout).to_equal(wanted)
+
+    it "takes the largest u64 for past the end, not for the last element":
+        step("Store at 0 - 1 through the JIT and in a binary")
+        val wanted = file_read(FIXTURES + "/max_store_expected.txt")
+        val stopped = shell(CLEAN_ENV + COMPILER + " run " + FIXTURES + "/max_store.spl 2>&1").stdout
+        expect(stopped).to_contain("array index out of bounds")
+        expect(native_build("max_store")).to_equal(0)
+        expect(shell(BUILD_DIR + "/max_store").stdout).to_equal(wanted)
+        for name in ["max_read_text", "max_read_f64", "max_read_i32", "max_read_loop", "max_read_literal"]:
+            step("Read at 0 - 1: " + name)
+            val ran = shell(CLEAN_ENV + COMPILER + " run " + FIXTURES + "/" + name + ".spl 2>&1")
+            expect(name + " " + ran.stdout.contains("last").to_string()).to_equal(name + " false")
+            expect(ran.stdout.contains("end") or ran.stdout.contains("out of bounds")).to_equal(true)
+            expect(native_build(name)).to_equal(0)
+            val built = shell(BUILD_DIR + "/" + name + " 2>&1")
+            expect(name + " " + built.stdout.contains("last").to_string()).to_equal(name + " false")
+            expect(built.stdout.contains("end") or built.stdout.contains("out of bounds")).to_equal(true)
+
+    it "refuses an index that is no integer when compiling":
+        for name in ["refused_f64", "refused_bool", "refused_text", "refused_One"]:
+            step("Build " + name)
+            val code = native_build(name)
+            val log = file_read(BUILD_DIR + "/" + name + ".log")
+            val reason = if name == "refused_f64": "the index is declared as `i64` but receives `f64`" else: "must be an integer"
+            expect(name + " " + (code != 0 and log.contains(reason)).to_string()).to_equal(name + " true")
