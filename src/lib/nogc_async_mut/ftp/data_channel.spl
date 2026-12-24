@@ -69,6 +69,7 @@ pub class FtpChannel:
     conn_id: i64                                            # the data connection, once connected
     opened_ms: i64                                          # 0 once the transfer runs
     active_ms: i64                                          # when bytes last moved
+    armed_ms: i64                                           # active_ms when the deadline of the transfer was set
     stall_ms: i64                                           # the longest pause of a running transfer
     max_file_bytes: i64                                     # largest uploaded file; 0 = any size
     min_free_bytes: i64                                     # space an upload must leave on the disk
@@ -82,7 +83,7 @@ pub class FtpChannel:
     static fn new(files: FtpFiles, stall_ms: i64, max_file_bytes: i64, min_free_bytes: i64) -> FtpChannel:
         FtpChannel(files: files, path: ByteFifo.with_capacity(FTP_PATH_BYTES), control_peer: ByteFifo.with_capacity(128),
             key: 0, serial: 0, listener_id: -1, port: 0, active: false, connected: false,
-            conn_id: 0, opened_ms: 0, active_ms: 0, stall_ms: stall_ms, max_file_bytes: max_file_bytes,
+            conn_id: 0, opened_ms: 0, active_ms: 0, armed_ms: 0, stall_ms: stall_ms, max_file_bytes: max_file_bytes,
             min_free_bytes: min_free_bytes, already: 0, cancel: false, job: FTP_JOB_NONE, done: false, error: FTP_DATA_OK, bytes: 0)
 
     # Ends the present use: the data connection, if any, closes itself.
@@ -152,6 +153,7 @@ pub class FtpChannel:
     me start(now_ms: i64) -> [SvcAction]:
         self.opened_ms = 0
         self.active_ms = now_ms
+        self.armed_ms = now_ms
         if self.job == FTP_JOB_STOR:
             return [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(false)]
         [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(true), self.next_action()]
@@ -167,9 +169,12 @@ pub class FtpChannel:
             return [SvcAction.Close("no transfer command")]
         if self.opened_ms > 0:
             return []
-        if now_ms >= self.active_ms + self.stall_ms:
+        # The deadline is reached, but the clock may be much later than it. So
+        # when bytes moved since it was set, the pump is asked again.
+        if self.active_ms == self.armed_ms and now_ms >= self.active_ms + self.stall_ms:
             # The client took nothing for the whole time, so no grace for it.
             return [SvcAction.Abort("transfer stalled")]
+        self.armed_ms = self.active_ms
         [SvcAction.SetDeadline(self.active_ms + self.stall_ms)]
 
     me flushed_to(queued: i64, now_ms: i64) -> [SvcAction]:
