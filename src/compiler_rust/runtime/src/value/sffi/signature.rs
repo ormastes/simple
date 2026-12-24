@@ -25,19 +25,7 @@ fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
     }
     let len = crate::value::collections::rt_array_len(data);
     if len >= 0 {
-        let mut out = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let value = crate::value::collections::rt_array_get(data, i);
-            if !value.is_int() {
-                return None;
-            }
-            let byte = value.as_int();
-            if !(0..=255).contains(&byte) {
-                return None;
-            }
-            out.push(byte as u8);
-        }
-        return Some(out);
+        return crate::value::collections::runtime_byte_array_to_vec(data);
     }
 
     let len = crate::value::collections::rt_string_len(data);

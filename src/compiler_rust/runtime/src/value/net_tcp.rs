@@ -347,26 +347,6 @@ fn runtime_text_ptr_len(text: crate::value::RuntimeValue) -> Option<(i64, i64)> 
     Some((ptr as i64, len))
 }
 
-fn runtime_byte_array_to_vec(data: crate::value::RuntimeValue) -> Option<Vec<u8>> {
-    let len = crate::value::collections::rt_array_len(data);
-    if len < 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let value = crate::value::collections::rt_array_get(data, i);
-        if !value.is_int() {
-            return None;
-        }
-        let byte = value.as_int();
-        if !(0..=255).contains(&byte) {
-            return None;
-        }
-        out.push(byte as u8);
-    }
-    Some(out)
-}
-
 fn timeout_nanos_from_ms(millis: i64) -> i64 {
     if millis <= 0 {
         -1
