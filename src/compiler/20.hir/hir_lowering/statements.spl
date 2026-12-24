@@ -13,7 +13,7 @@ use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.common.diagnostics.span.{Span}
 use compiler.core.capture_write_check.{cw_is_mutating_method}
-use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1, hir_float_element_literal_v1, hir_int_valued_v1, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
@@ -800,6 +800,32 @@ impl HirLowering:
     # literal beside the whole value (`(if c: y else: 0.1) * 3.0`) is one too.
     me literal_arms_expr_v1(raw_kind: HirExprKind, span: Span) -> HirExpr:
         val kind = self.u64_literal_arms_kind_v1(raw_kind, span)
+        val f64_type = HirType(kind: HirTypeKind.Float(64), span: span)
+        match kind:
+            case HirExprKind.If(cond, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    val joined: [HirBlock] = self.float_join_blocks_v1([then_, else_block], span)
+                    if joined.len() == 2:
+                        return HirExpr(kind: HirExprKind.If(cond, joined[0], Some(joined[1])), has_type_: true, type_: f64_type, span: span)
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    var blocks: [HirBlock] = []
+                    for arm in arms:
+                        val if_arm: HirIfArm = arm
+                        blocks.push(if_arm.then_)
+                    blocks.push(chain_else_block)
+                    val joined: [HirBlock] = self.float_join_blocks_v1(blocks, span)
+                    if joined.len() == blocks.len():
+                        var joined_arms: [HirIfArm] = []
+                        var i = 0
+                        for arm in arms:
+                            val if_arm: HirIfArm = arm
+                            joined_arms.push(HirIfArm(cond: if_arm.cond, then_: joined[i], span: if_arm.span))
+                            i = i + 1
+                        return HirExpr(kind: HirExprKind.IfChain(joined_arms, Some(joined[i])), has_type_: true, type_: f64_type, span: span)
+            case _: ()
         var all_f32 = true
         var arms_seen = 0
         match kind:
@@ -828,6 +854,97 @@ impl HirLowering:
         if all_f32 and arms_seen > 1:
             return HirExpr(kind: kind, has_type_: true, type_: HirType(kind: HirTypeKind.Float(32), span: span), span: span)
         HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+    # Class of an arm for the float join: 0 none of these, 1 an f64, 2 a
+    # plain float literal, 3 an f32, 4 an integer value, 5 a plain integer
+    # literal (also negated).
+    fn float_join_arm_class_v1(block: HirBlock, span: Span) -> i64:
+        if not block.has:
+            return 0
+        val literal_class = self.plain_number_literal_class_v1(block.value.kind)
+        if literal_class == 1:
+            return 2
+        if literal_class > 1:
+            return 5
+        var declared = HirType(kind: HirTypeKind.Error, span: span)
+        if block.value.has_type_:
+            declared = block.value.type_
+        val arm_type: HirType = self.binding_block_value_type(block.value.kind, declared, span)
+        match arm_type.kind:
+            case HirTypeKind.Float(bits): return (if bits == 32: 3 else: 1)
+            case HirTypeKind.Int(_, _): return 4
+            case _: ()
+        if hir_int_valued_v1(block.value, self): 4 else: 0
+
+    # Decision 26 (a), (d): the value of an `if` or `match` has the join of
+    # its arm types, never the type of the first arm. An integer arm beside
+    # a float arm is converted and the value is an f64; so is an f32 beside
+    # an f64 or beside a computed integer. Returns the arms with every value
+    # an f64, or an empty list when this join does not apply (one type
+    # already, an arm of another kind, or literals beside f32 arms, which
+    # are f32 by decision 13). Arms that never yield take no part.
+    # Bug: native_int_arm_beside_float_arm_takes_first_arm_type_2026-12-24
+    me float_join_blocks_v1(blocks: [HirBlock], span: Span) -> [HirBlock]:
+        var classes: [i64] = []
+        var f64_arms = 0
+        var float_literals = 0
+        var f32_arms = 0
+        var int_arms = 0
+        var int_literals = 0
+        for block in blocks:
+            if self.binding_block_diverges(block):
+                classes.push(-1)
+            else:
+                val arm_class = self.float_join_arm_class_v1(block, span)
+                classes.push(arm_class)
+                if arm_class == 0:
+                    return []
+                if arm_class == 1:
+                    f64_arms = f64_arms + 1
+                elif arm_class == 2:
+                    float_literals = float_literals + 1
+                elif arm_class == 3:
+                    f32_arms = f32_arms + 1
+                elif arm_class == 4:
+                    int_arms = int_arms + 1
+                else:
+                    int_literals = int_literals + 1
+        var wanted = false
+        if f32_arms > 0:
+            wanted = f64_arms > 0 or int_arms > 0
+        else:
+            wanted = (f64_arms + float_literals) > 0 and (int_arms + int_literals) > 0
+        if not wanted:
+            return []
+        val f64_type = HirType(kind: HirTypeKind.Float(64), span: span)
+        var joined: [HirBlock] = []
+        var i = 0
+        for block in blocks:
+            val arm_class = classes[i]
+            i = i + 1
+            var arm = block
+            if arm_class == 5:
+                arm.value = hir_float_element_literal_v1(block.value, f64_type, Some(self))
+            elif arm_class == 3 or arm_class == 4:
+                arm.value = HirExpr(kind: HirExprKind.Cast(block.value, f64_type), has_type_: true, type_: f64_type, span: block.value.span)
+            joined.push(arm)
+        joined
+
+    me float_join_match_arms_v1(arms: [HirMatchArm], span: Span) -> [HirMatchArm]:
+        var bodies: [HirBlock] = []
+        for arm in arms:
+            val match_arm: HirMatchArm = arm
+            bodies.push(match_arm.body)
+        val joined: [HirBlock] = self.float_join_blocks_v1(bodies, span)
+        if joined.len() != arms.len():
+            return arms
+        var out: [HirMatchArm] = []
+        var i = 0
+        for arm in arms:
+            val match_arm: HirMatchArm = arm
+            out.push(HirMatchArm(pattern: match_arm.pattern, has_guard: match_arm.has_guard, guard: match_arm.guard, body: joined[i], span: match_arm.span))
+            i = i + 1
+        out
 
     # A plain literal arm beside unsigned arms of which one is a u64 is a u64,
     # as a literal operand beside a u64 is (`if c: 1 else: a`): MIR joins the
