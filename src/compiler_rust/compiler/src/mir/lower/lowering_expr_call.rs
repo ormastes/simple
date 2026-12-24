@@ -6,6 +6,9 @@ use crate::method_registry::GLOBAL_REGISTRY;
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
 
+/// Frees a float box after a call unless it is the call's result.
+const FLOAT_RELEASE_UNLESS_RETURNED: &str = "rt_float_release_fresh_unless_returned";
+
 impl<'a> MirLowerer<'a> {
     pub(super) fn split_enum_qualified_name<'b>(name: &'b str) -> Option<(&'b str, &'b str)> {
         name.split_once("::")
@@ -525,7 +528,15 @@ impl<'a> MirLowerer<'a> {
             // `A?` of a type parameter reads a tagged payload, not the raw
             // bits of the float.
             if self.is_optional_any(param_ty) && self.is_f64_optional(arg_expr) {
-                *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg, false, true, false)?.0;
+                let track = release_for
+                    .is_some_and(|name| self.borrow_summary.param_only_answered(name, i, args.len()));
+                let (value, tokens) = self.f64_option_some_as_tagged_float(*arg_reg, track, true, false)?;
+                *arg_reg = value;
+                // The callee may answer the float box, never the option.
+                release_tokens.extend(tokens.into_iter().map(|(release, tokens)| match release {
+                    "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, tokens),
+                    _ => (release, tokens),
+                }));
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
@@ -548,9 +559,16 @@ impl<'a> MirLowerer<'a> {
                     && (matches!(arg_expr.ty, TypeId::F32 | TypeId::F64)
                         || (arg_expr.ty == TypeId::ANY && matches!(arg_expr.kind, HirExprKind::Float(_))));
                 *arg_reg = self.box_arg_for_any_param(*arg_reg, arg_expr)?;
-                if is_erased_float_arg
-                    && release_for.is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()))
-                {
+                let release = release_for.filter(|_| is_erased_float_arg).and_then(|name| {
+                    if self.borrow_summary.any_param_non_escaping(name, i, args.len()) {
+                        Some("rt_float_release_fresh")
+                    } else if self.borrow_summary.param_only_answered(name, i, args.len()) {
+                        Some(FLOAT_RELEASE_UNLESS_RETURNED)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(release) = release {
                     let token = self.with_func(|func, id| {
                         let token = func.new_vreg();
                         func.block_mut(id).unwrap().instructions.push(MirInst::Call {
@@ -560,7 +578,7 @@ impl<'a> MirLowerer<'a> {
                         });
                         token
                     })?;
-                    release_tokens.push(("rt_float_release_fresh", vec![token]));
+                    release_tokens.push((release, vec![token]));
                 }
                 continue;
             }
@@ -886,7 +904,7 @@ impl<'a> MirLowerer<'a> {
         use crate::mir::function::MirLocal;
 
         let some_disc = Self::enum_variant_discriminant("Some");
-        let track_coerced = track && wrap_for_any && self.releases_coerced_option_box();
+        let track_coerced = track && wrap_flat && self.releases_coerced_option_box();
         let (slot_addr, token_addrs, coerced_payload_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
             let id_reg = func.new_vreg();
             let disc_reg = func.new_vreg();
@@ -1095,7 +1113,7 @@ impl<'a> MirLowerer<'a> {
             if let Some(addr) = coerced_payload_addr {
                 let token = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
-                tokens.push(("rt_float_release_fresh_unless_returned", vec![token, value]));
+                tokens.push((FLOAT_RELEASE_UNLESS_RETURNED, vec![token, value]));
             }
             (dest, tokens)
         })
@@ -1954,7 +1972,10 @@ impl<'a> MirLowerer<'a> {
                         ty: TypeId::STRING,
                     });
                 }
-                for (release, tokens) in release_tokens {
+                for (release, mut tokens) in release_tokens {
+                    if release == FLOAT_RELEASE_UNLESS_RETURNED && tokens.len() == 1 {
+                        tokens.push(dest);
+                    }
                     block.instructions.push(MirInst::Call {
                         dest: None,
                         target: CallTarget::from_name(release),

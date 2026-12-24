@@ -1,4 +1,5 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir._MirLoweringExpr.optional_record_owner.*
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
 use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
@@ -42,6 +43,7 @@ use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_release_symbol, resource_method_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  # explicit: a glob is not an import-origin for surface projection
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
@@ -2099,7 +2101,7 @@ impl MirLowering:
                             self.push_chain_copy_depth = 0
                         if not let_type_is_unannotated:
                             if val init_slot_type = let_type:
-                                init_local = self.lower_expr_for_slot(let_init, init_slot_type)
+                                init_local = self.lower_declared_value_v1(let_init, init_slot_type)
                             else:
                                 init_local = self.lower_expr(let_init)
                         else:
@@ -3120,7 +3122,7 @@ impl MirLowering:
                             packed_literal = self.lower_assigned_u64_array_lit_v1(target, stored)
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val typed_lambda = if op.?: None else: self.lower_assigned_lambda_v1(target, stored) ?? self.lower_assigned_function_field_v1(target, stored)
-                        val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_expr(stored)
+                        val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_assigned_value_v1(target, op.?, stored)
                         val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, lowered_value, list_slot) ?? lowered_value
                         self.lower_assign(target, op, value_local, stored.kind)
                         if val list_local = declared_list:
@@ -3812,6 +3814,8 @@ impl MirLowering:
                     # `d[k]` is lowered ONCE and reused by both the compound
                     # read and the write, so a side-effecting key expression
                     # runs exactly once (same rule as the array arm below).
+                    # A key read ends the block, so the text is looked up first.
+                    val shared_text: LocalId? = if op.is_none() and self.local_is_str(value_local): text_read_handle_v1(self.builder.instructions, value_local) else: None
                     val dict_key = self.lower_dict_key(index, Some(base))
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
@@ -3858,7 +3862,7 @@ impl MirLowering:
                         self.builder = b_dmove
                         dict_value = dmove_local
                     self.note_container_elem_type(receiver, dict_value)
-                    val boxed_value = self.box_runtime_value(dict_value)
+                    val boxed_value = if dict_value.id == value_local.id and shared_text.is_some(): shared_text.unwrap() else: self.box_runtime_value(dict_value)
                     val dict_set_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_dict_set"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -3869,7 +3873,7 @@ impl MirLowering:
                     self.builder = b_dset
                     self.release_unused_tuple_key_v1(receiver, count_before, made_key)
                     return
-                var index_local: LocalId = self.lower_expr(index)
+                var index_local: LocalId = self.lower_plain_operand_v1(index)
                 index_local = self.option_payload_for_int_sink(
                     index_local, HirType(kind: HirTypeKind.Int(64, true), span: index.span))
                 if self.current_gpu_lowering_caps.uses_raw_buffer_params:
@@ -3986,7 +3990,9 @@ impl MirLowering:
                     b_u64_set.emit_call(u64_set_op, [mir_operand_copy(receiver), mir_operand_copy(index_local), mir_operand_copy(u64_bits)], MirType(kind: MirTypeKind.I8))
                     self.builder = b_u64_set
                     return
-                val boxed_value = self.box_runtime_value(elem_value)
+                # The replaced element is not freed, so a copy per store is a leak
+                # (native_text_list_store_leaks_replaced_element_2026-12-24).
+                val boxed_value = self.stored_element_word_v1(elem_value)
 
                 # Create function operand for rt_array_set(ptr, i64, i64) -> void.
                 # Mirror the rt_array_get callee shape (see expr_dispatch.spl
@@ -4772,7 +4778,7 @@ impl MirLowering:
                         val typed: LocalId = self.lower_expr(self.int_slot_value_v1(init, settled))
                         self.remember_local_hir_type(typed.id, settled, 0, 0)
                         return typed
-        self.lower_expr(init)
+        self.lower_untyped_binding_v1(symbol_id, init)
 
     me untyped_lambda_read_v1(value: HirExpr, symbol_id: i64) -> LocalId?:
         """`g` as a value after `val g = \\x: ..`: lifted with the function type
@@ -8171,7 +8177,7 @@ impl MirLowering:
         rather than crashing on a null call.
         """
         # Step 1: Lower the iterable expression
-        val collection_local: LocalId = self.lower_expr(iter)
+        val collection_local: LocalId = self.lower_plain_operand_v1(iter)
         var element_type = MirType.i64()
         # HirSymbol.type_ is `HirType?` (hir_types.spl:106) and is a MIXED
         # population -- only 13 of 56 `symbols.define(` sites box it -- so the

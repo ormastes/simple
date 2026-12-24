@@ -722,3 +722,22 @@ Traps:
   348 in boot-s6 were `untyped-fn` (return type inferred from the body; not closable with a `pass` stub).
 - Bug: `doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md`. Probe:
   `test/01_unit/compiler/driver/hir_interface_load_probe.spl` (modes full/split/measure/diff/import).
+
+## Type inference registers facts: scope it with a module batch (2026-12-24)
+
+- The trait solver writes reverse-reference facts into process-wide lists. A transient scope around type
+  inference needs `reverse_reference_module_begin_v1`, seal before scope end, publish after, abort on rerun.
+  Without it the cache save read freed texts: simple-p3 crashed in 10 of 20 one-module builds.
+- `[reverse-reference] WARNING registration inside a transient scope` names a scope that lacks the batch. The
+  build stays correct, but every family counts as incomplete and more is rebuilt.
+- Record: `doc/08_tracking/bug/db/native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24.sdn`.
+
+## Neither `push` nor an index store promotes (2026-12-24)
+
+- Native code makes a new text object for the slot of a list or dictionary, also when a stored text is written
+  back. In an open transient scope that object belongs to the scope, even if the container lives as long as the
+  process. `remove` only moves slots.
+- A process-wide table therefore takes entries only outside a scope (`span_intern_v1.spl`), or its owner
+  promotes it after pause. A paused scope cannot be resumed.
+- A freed key is not just a miss: a new copy of the same text can get its address, and the lookup then succeeds.
+- Record: `doc/08_tracking/bug/db/span_intern_path_freed_with_transient_scope_2026-12-24.sdn`.

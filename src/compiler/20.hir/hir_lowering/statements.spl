@@ -142,6 +142,23 @@ fn _binding_narrow_int_literal_join(arm_kinds: [HirExprKind], arm_types: [HirTyp
 fn binding_int_is_sized(type_: HirType) -> bool:
     hir_narrow_int_code(type_) != 0 or hir_type_is_u64(type_)
 
+fn hir_is_plain_place(place: HirExpr) -> bool:
+    """`xs`, `s.xs`, `rows[0]`: the receivers that `_ea_is_plain_place` guards."""
+    match place.kind:
+        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): true
+        case HirExprKind.Field(base, _, _): hir_is_plain_place(base)
+        case HirExprKind.Index(base, index):
+            val fixed = match index.kind:
+                case HirExprKind.IntLit(_, _): true
+                case _: hir_is_plain_place(index)
+            fixed and hir_is_plain_place(base)
+        case _: false
+
+fn hir_accessor_reads_place(kind: HirExprKind) -> bool:
+    match kind:
+        case HirExprKind.MethodCall(receiver, _, _, _): hir_is_plain_place(receiver)
+        case _: false
+
 fn binding_join_arm_conflicts(left: HirType, right: HirType) -> bool:
     if binding_type_is_unknown(left) or binding_type_is_unknown(right):
         return false
@@ -320,7 +337,9 @@ impl HirLowering:
                     case _: ()
             # A sized integer read by `d.get(k)` or `a.last()` keeps its type:
             # without it a u64 of 2^63 or more prints and compares as negative.
-            if bind_optional_payload or source.implicit_option_binding:
+            # A `pop`, `first` or `last` of a call result has no guard before it:
+            # it can be absent, so its binding is no `T`.
+            if bind_optional_payload or (source.implicit_option_binding and hir_accessor_reads_place(binding_kind)):
                 val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
                 if binding_int_is_sized(element): return element
             self.binding_kind_type(binding_kind, source.span)
@@ -354,6 +373,15 @@ impl HirLowering:
                 return -1
             case _: return -1
 
+    fn class_equality_is_trait_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.DynTrait(_): return true
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    return info.kind == SymbolKind.Trait
+            case _: ()
+        false
+
     me warn_class_equality_v1(what: text, operand: HirExpr, other: HirExpr, span: Span) -> bool:
         """W-CLASS-EQ-IDENTITY (decision 38, step a): `==`, `!=`, `in`,
         `contains` or `index_of` over class instances. The rule is identity;
@@ -368,6 +396,10 @@ impl HirLowering:
                 if other_name == "None":
                     return false
             case _: ()
+        # A trait object against a class is identity on both lanes already,
+        # in both directions: nothing to count.
+        if self.class_equality_is_trait_v1(self.binding_source_type(other)):
+            return false
         var owner = self.class_equality_owner_v1(self.binding_source_type(operand), 0)
         if owner < 0:
             # `val a = C(n: 1)` has no declared type yet; the Let lowering

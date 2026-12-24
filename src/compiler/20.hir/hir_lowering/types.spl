@@ -142,6 +142,11 @@ class HirLowering:
     # by the `[E-OPT-CAST-001]` check; never a type.
     local_optional_call_init: Dict<i64, bool> = {}
     errors: [LoweringError]
+    # Warnings (`warning(..)`, the "[W-...]" codes) are kept apart from
+    # errors: a reader of `errors` sees failures only. Both stay, in the
+    # order they were reported, in the flat stream below, which is what the
+    # driver prints and counts from.
+    warnings: [LoweringError] = []
     # Flat diagnostic projections avoid reading a nested Span back out of an
     # array-of-struct element on the no-GC bootstrap ABI.
     diagnostic_messages: [text]
@@ -1696,11 +1701,15 @@ impl HirLowering:
         self.diagnostic_recovered = self.diagnostic_recovered.push(false)
 
     me record_recovered_diagnostic(message: text, span: Span, label: text):
-        self.errors = self.errors.push(LoweringError(
+        val record = LoweringError(
             message: message,
             span: span,
             kind: LoweringErrorKind.Recovered
-        ))
+        )
+        if label == "warning":
+            self.warnings = self.warnings.push(record)
+        else:
+            self.errors = self.errors.push(record)
         val rendered = "HIR lowering {label} in {self.module_filename}: {message}"
         self.diagnostic_messages = self.diagnostic_messages.push(rendered)
         self.diagnostic_recovered = self.diagnostic_recovered.push(true)
@@ -1708,14 +1717,17 @@ impl HirLowering:
     me recovered(message: text, span: Span):
         self.record_recovered_diagnostic(message, span, "error")
 
+    # Every new "[W-...]" message is reported through `warning`, never through
+    # `recovered`: only `warning` keeps the record out of `errors`, and a
+    # reader of `errors` takes each entry as a failure.
     me warning(message: text, span: Span):
         self.record_recovered_diagnostic(message, span, "warning")
 
     me promote_diagnostics_transient_owner() -> bool:
         # These parallel owners form one diagnostic record stream. Promote all
-        # three or fail closed; promoting only errors leaves scalar projections
+        # of them or fail closed; promoting only errors leaves scalar projections
         # dangling after the per-file lowering scope ends.
-        val errors_ok = _hir_diagnostic_promote_raw(self.errors)
+        val errors_ok = _hir_diagnostic_promote_raw(self.errors) and _hir_diagnostic_promote_raw(self.warnings)
         val messages_ok = _hir_diagnostic_promote_raw(self.diagnostic_messages)
         val recovered_ok = _hir_diagnostic_promote_raw(self.diagnostic_recovered)
         errors_ok and messages_ok and recovered_ok
