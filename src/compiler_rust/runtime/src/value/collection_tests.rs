@@ -5197,6 +5197,107 @@ mod packed_f64_tests {
         }
     }
 
+    fn tagged(values: &[i64]) -> RuntimeValue {
+        let array = rt_array_new(1);
+        for v in values {
+            assert!(rt_array_push(array, RuntimeValue::from_int(*v)));
+        }
+        array
+    }
+
+    /// `[f64]` in both directions, and integers that do not fit the inline form.
+    /// A `[u8]` keeps the low byte of an integer above 255, as push does.
+    #[test]
+    fn extend_mixed_layouts_keeps_floats_and_wide_integers() {
+        let floats = edge_values();
+        let count = floats.len() as i64;
+        let into_boxed = boxed(&[7.5]);
+        assert!(rt_array_extend_i64(into_boxed, packed(&floats), count));
+        let into_packed = packed(&[7.5]);
+        assert!(rt_array_extend_i64(into_packed, boxed(&floats), count));
+        assert_packed_f64(into_packed);
+        let want = render(boxed(&[&[7.5], floats.as_slice()].concat()));
+        assert_eq!(render(into_boxed), want);
+        assert_eq!(render(into_packed), want);
+
+        let wide = [300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX];
+        for source in [tagged(&wide), words(&wide)] {
+            for dst in [tagged(&[9]), words(&[9])] {
+                assert!(rt_array_extend_i64(dst, source, 5));
+                let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+                assert_eq!(got, [9, 300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX]);
+            }
+            let bytes = rt_byte_array_new(1);
+            let pushed = rt_byte_array_new(1);
+            assert!(rt_array_extend_i64(bytes, source, 5));
+            for v in wide {
+                assert!(rt_array_push(pushed, RuntimeValue::from_int(v)));
+            }
+            let got: Vec<i64> = (0..5).map(|i| rt_array_get(bytes, i).as_int()).collect();
+            assert_eq!(got, [44, 255, 3, 0, 255]);
+            assert_eq!(render(bytes), render(pushed));
+        }
+    }
+
+    const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
+
+    /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
+    /// and the destination when the extend returns.
+    #[test]
+    fn extend_type_trap_child() {
+        let Ok(op) = std::env::var(EXTEND_TRAP_ENV) else {
+            return;
+        };
+        let bytes = rt_byte_array_new(1);
+        let texts = tagged(&[1]);
+        assert!(rt_array_push(texts, rt_string_new(b"a".as_ptr(), 1)));
+        let (dst, src) = match op.as_str() {
+            "bytes_from_text" => (bytes, texts),
+            "words_from_text" => (words(&[7]), texts),
+            "bytes_from_f64" => (bytes, packed(&[1.5, 2.5])),
+            "f64_from_ints" => (packed(&[1.5]), tagged(&[1, 2])),
+            "control" => (bytes, tagged(&[1, 2])),
+            other => panic!("unknown op {other}"),
+        };
+        let _ = rt_array_extend_i64(dst, src, 2);
+        println!("NO-TRAP {op} {}", render(dst));
+    }
+
+    /// The trap ends the process, so each case runs in a child of its own. The
+    /// control shows that the child returns when the elements do fit.
+    #[test]
+    fn extend_by_an_element_of_another_type_traps() {
+        let exe = std::env::current_exe().expect("test binary");
+        let not_an_integer =
+            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
+        for (op, line) in [
+            ("bytes_from_text", Some(not_an_integer)),
+            ("words_from_text", Some(not_an_integer)),
+            ("bytes_from_f64", Some(not_an_integer)),
+            ("f64_from_ints", Some(F64_STORE_PANIC_LINE)),
+            ("control", None),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "value::collections::tests::packed_f64_tests::extend_type_trap_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(EXTEND_TRAP_ENV, op)
+                .output()
+                .expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stdout.contains("NO-TRAP"), line.is_none(), "{op}: {stdout}");
+            let status = if line.is_some() { 70 } else { 0 };
+            assert_eq!(out.status.code(), Some(status), "{op}: {stderr}");
+            if let Some(line) = line {
+                assert!(stderr.lines().any(|l| l == line), "{op}: {stderr}");
+            }
+        }
+    }
+
     /// `packed f64 + [u64]` (reachable only through `any`/unsafe) is the
     /// boxed array of both sides' values, in either order — the C lane's
     /// rt_array_concat answers the same.
