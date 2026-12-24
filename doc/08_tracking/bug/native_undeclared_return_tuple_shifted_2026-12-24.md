@@ -4,7 +4,7 @@
 - Severity: P1 (wild pointer, the program dies)
 - Found: 2026-12-24, linux_aarch64, compiler v1.0.0-rc.78 (`native-build --release`). Not tried with a newer compiler.
 - Related: `native_untyped_return_fn_drops_tail_value_2026-09-13` (`len()` of such a
-  result), `untyped_param_receives_untagged_word_2026-12-24` (the same for parameters, fixed)
+  result), `imported_untyped_param_receives_untagged_word_2026-12-24` (the same for parameters, fixed)
 
 ## Symptom
 
@@ -76,4 +76,15 @@ finished programs covers all of their code:
 
 ## Test
 
-`test/03_system/net_service/dns_native_main.spl`: compile it and run it.
+`test/03_system/net_service/dns_native_main.spl` alone is not the reproducer: the DNS functions
+have their types now, so it passes while the compiler fault is open. A green run does not
+close this row.
+
+The reproducer is that test against the old library file:
+
+```
+git show 730b925063f:src/lib/nogc_async_mut/dns/types.spl > src/lib/nogc_async_mut/dns/types.spl
+```
+
+Then compile the test natively, run it, and restore the file. The row closes when the test
+passes that way in a native program (exit 0).

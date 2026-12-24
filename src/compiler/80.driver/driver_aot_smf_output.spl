@@ -5,6 +5,7 @@ use compiler.driver.cache.action_key.{interface_digest_of_source}
 use compiler.driver.cache.compile_options_hash.{compile_options_hash_to_bytes, smf_compile_options_identity_hash_v1}
 use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, smf_effective_target_triple_v1, update_smf_manifest_entry}
 use std.io_runtime.{is_file}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 # Driver AOT SMF and self-contained outputs.
 
 use compiler.backend.backend_helpers.{
@@ -25,7 +26,8 @@ use compiler.driver.smf_writer.{
     SmfDependencyEntry
 }
 use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes}
-use compiler.driver.smf_elf_parser.{extract_code_from_object, smf_object_packaging_error}
+use compiler.driver.smf_elf_parser.{extract_code_from_object, extract_elf_relocations, smf_object_packaging_error}
+use compiler.driver.smf_writer.{generate_smf_object_image}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.common.driver_core_types.{
     CompileOptions,
@@ -264,15 +266,28 @@ impl CompilerDriver:
         if module_count == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no MIR modules; nothing to package"))
-        val mode = ctx.options.smf_output_mode
-        val assembled = smf_package_spooled_parts_v1(self.native_staged_codegen.smf_part_objects, mode)
-        self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
-            self.native_staged_codegen.smf_part_objects)
-        if assembled.is_err():
-            return Err(CompileResult.CodegenError(assembled.unwrap_err()))
-        val all_object_bytes = assembled.unwrap()
+        val mode = smf_effective_output_mode_v1(ctx.options.smf_output_mode)
+        if mode != ctx.options.smf_output_mode:
+            eprint("warning: this SMF holds code only and cannot be run: Mach-O objects are not converted to a loadable image yet")
+        val part_names = smf_object_spool_part_names_v1(self.native_staged_codegen.smf_part_objects)
+        var image_objects: [[u8]] = []
+        var all_object_bytes: [u8] = []
+        if mode == "object_image":
+            val spooled = smf_spooled_objects_v1(self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
+            if spooled.is_err():
+                return Err(CompileResult.CodegenError(spooled.unwrap_err()))
+            image_objects = spooled.unwrap()
+        else:
+            val assembled = smf_package_spooled_parts_v1(self.native_staged_codegen.smf_part_objects, mode)
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
+            if assembled.is_err():
+                return Err(CompileResult.CodegenError(assembled.unwrap_err()))
+            all_object_bytes = assembled.unwrap()
 
-        if all_object_bytes.len() == 0:
+        if mode != "object_image" and all_object_bytes.len() == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no object code across {module_count} module(s)"))
 
@@ -300,6 +315,19 @@ impl CompilerDriver:
         # validator (validate_smf, smf_cache, object_provider) checks; absent,
         # each of them refuses the artifact.
         val options_bytes = compile_options_hash_to_bytes(smf_compile_options_identity_hash_v1(ctx.options))
+        if mode == "object_image":
+            # Default: the whole object as a loadable image (sections, symbols,
+            # relocations). Whatever SMF cannot carry is a compile error here.
+            var opts = SmfBuildOptions.create(target)
+            opts.deps = deps
+            opts.source_hash = entry_source_hash
+            opts.driver_manifest_bytes = manifest_bytes
+            opts.launch_metadata_bytes = launch_metadata_bytes
+            opts.unit_identity_bytes = identity_bytes
+            opts.compile_options_bytes = options_bytes
+            match generate_smf_object_image(part_names, image_objects, opts):
+                case Ok(image): return Ok(image)
+                case Err(message): return Err(CompileResult.CodegenError(message))
         val smf_bytes = if mode == "elf_embedded":
             var opts = SmfBuildOptions.create(target)
             opts.deps = deps
@@ -329,12 +357,37 @@ impl CompilerDriver:
             generate_smf_with_options(all_object_bytes, opts)
         Ok(smf_bytes)
 
+# Every spooled module object, in module name order (the order of
+# smf_object_spool_part_names_v1): the input of the object-image writer.
+fn smf_spooled_objects_v1(spool: SmfObjectSpoolV1) -> Result<[[u8]], text>:
+    if spool.error != "":
+        return Err("SMF object spool: {spool.error}")
+    var objects: [[u8]] = []
+    for name in smf_object_spool_part_names_v1(spool):
+        val part = smf_object_spool_get_v1(spool, name)
+        if part.is_err():
+            return Err("SMF object spool: {part.unwrap_err()}")
+        objects.push(part.unwrap())
+    Ok(objects)
+
 fn smf_package_spooled_parts_v1(spool: SmfObjectSpoolV1, smf_mode: text) -> Result<[u8], text>:
     if spool.error != "":
         return Err("SMF object spool: {spool.error}")
     val names = smf_object_spool_part_names_v1(spool)
     if names.len() == 0:
         return Err("SMF compile produced no MIR modules; nothing to package")
+    if smf_mode == "object_image":
+        return Err("SMF object_image output is built from the module objects (smf_spooled_objects_v1), not from packaged code")
+    if smf_mode == "code_only":
+        # Raw code bytes carry no relocation. An object that needs one would
+        # run with every call and string address left at zero.
+        for name in names:
+            val probe_res = smf_object_spool_get_v1(spool, name)
+            if probe_res.is_err():
+                return Err("SMF object spool: {probe_res.unwrap_err()}")
+            val dropped = extract_elf_relocations(probe_res.unwrap())
+            if dropped.len() > 0:
+                return Err("SMF part {name}: code_only output cannot carry its {dropped.len()} code relocation(s) (first at code offset {dropped[0].offset}, symbol index {dropped[0].sym_idx}); use the default object_image mode")
     if names.len() > 1 and (smf_mode == "elf_embedded" or smf_mode == "reloc_sections"):
         # Still validate every part first so malformed input surfaces clearly.
         for name in names:
@@ -386,6 +439,12 @@ fn _smf_manifest_append_bytes(dst: [u8], src: [u8]) -> [u8]:
         out = out.push(src[i])
         i = i + 1
     out
+
+# The object image is built from ELF64 or COFF. A Mach-O host keeps the
+# code-only payload it had (its relocations are still dropped: not a loadable
+# program, see smf_default_code_only_drops_relocations_and_data_2026-12-24).
+fn smf_effective_output_mode_v1(requested: text) -> text:
+    if requested == "object_image" and Target.host().os == "macos": "code_only" else: requested
 
 fn smf_module_driver_manifest_bytes_v1(module: MirModule) -> [u8]:
     var payload: [u8] = []
