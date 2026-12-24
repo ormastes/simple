@@ -1,30 +1,199 @@
-# Which bindings of a body are tested for absence (decision 21).
+# Which bindings of a body are used as an optional (decision 21 and its addition).
 #
 # `val p = xs.pop()` has the type `T?` when a presence test names `p` anywhere
-# in its scope, closures included; otherwise it is a place of type `T` and an
-# empty array stops the program at the binding. One rule for every lane.
+# in its scope, closures included, or when `p` goes to a place that accepts an
+# absence: a parameter, a field, a result, a binding or an element of type `T?`,
+# `any` or a type parameter. Otherwise it is a place of type `T` and an empty
+# array stops the program at the binding. A place of unknown type accepts it:
+# the option then stops where a plain `T` is needed.
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 
 # reason: a set of raw symbol ids, the key every lowering table uses.
 # @allow(primitive_api)
-pub fn hir_presence_tested_symbols_v1(body: HirBlock) -> Dict<i64, bool>:
-    """Ids of the variables that a presence test in `body` names."""
-    var tested: Dict<i64, bool> = {}
+pub fn hir_optional_use_symbols_v1(body: HirBlock, result: HirType, symbols: SymbolTable, field_names: Dict<text, [text]>, field_types: Dict<text, [HirType]>) -> Dict<i64, bool>:
+    """Ids of the variables that `body` uses as an optional. The field tables
+    are keyed by the struct's name."""
+    var used: Dict<i64, bool> = {}
+    # `val q = p` without a type: `p` is what `q` is.
+    var copies: [(i64, i64)] = []
+    if body.has and hir_type_accepts_absence(result):
+        for id in value_symbols(body.value): used[id] = true
     var work: [HirNode] = hir_children_of_block(body)
     while work.len() > 0:
         val node: HirNode = work.pop().unwrap()
+        var optional_values: [HirExpr] = []
         match node:
             case HirNode.Expr(expr):
-                for subject in presence_test_subjects(expr):
-                    val id = presence_subject_symbol(subject)
-                    if id >= 0:
-                        tested[id] = true
+                optional_values = presence_test_subjects(expr) + absence_place_values(expr, result, symbols, field_names, field_types)
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(symbol, declared, init):
+                        match declared.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                for source in value_symbols(init): copies.push((symbol.id, source))
+                            case _:
+                                if hir_type_accepts_absence(declared): optional_values = [init]
+                    case HirStmtKind.Assign(target, op, value):
+                        if op.is_none():
+                            val target_id = presence_subject_symbol(target)
+                            if target_id >= 0:
+                                for source in value_symbols(value): copies.push((target_id, source))
+                            elif not target.has_type_ or hir_type_accepts_absence(target.type_):
+                                optional_values = [value]
+                    case _: ()
             case _: ()
+        for value in optional_values:
+            for id in value_symbols(value): used[id] = true
         for child in hir_children_of(node):
             work.push(child)
-    tested
+    var changed = copies.len() > 0
+    while changed:
+        changed = false
+        for (copy, source) in copies:
+            if used.contains(copy) and not used.contains(source):
+                used[source] = true
+                changed = true
+    used
+
+fn argument_accepts_absence(type_: HirType) -> bool:
+    """The `T` of a callee can stand for `i64?`. Inside its own body `T` is a plain type."""
+    match type_.kind:
+        case HirTypeKind.TypeParam(_, _): true
+        case _: hir_type_accepts_absence(type_)
+
+fn hir_type_accepts_absence(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+        case _: false
+
+fn value_symbols(value: HirExpr) -> [i64]:
+    """The variables whose value `value` hands on, through branches and blocks."""
+    var found: [i64] = []
+    var work: [HirExpr] = [value]
+    while work.len() > 0:
+        val expr: HirExpr = work.pop().unwrap()
+        match expr.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): found.push(symbol.id)
+            case HirExprKind.Block(block):
+                if block.has: work.push(block.value)
+            case HirExprKind.If(_, then_, else_):
+                if then_.has: work.push(then_.value)
+                if val other = else_:
+                    if other.has: work.push(other.value)
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    if arm.then_.has: work.push(arm.then_.value)
+                if val other = else_:
+                    if other.has: work.push(other.value)
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    if arm.body.has: work.push(arm.body.value)
+            case _: ()
+    found
+
+fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, field_names: Dict<text, [text]>, field_types: Dict<text, [HirType]>) -> [HirExpr]:
+    """The values that `expr` hands to a place that accepts an absence."""
+    match expr.kind:
+        case HirExprKind.Return(value):
+            if val returned = value:
+                if hir_type_accepts_absence(result): return [returned]
+            []
+        case HirExprKind.Lambda(_, body, _): [body]
+        case HirExprKind.Call(callee, args, _):
+            val owner = symbols.symbol_name_scalar_raw(presence_subject_symbol(callee))
+            if field_names.contains(owner) and field_types.contains(owner):
+                val listed = args.enumerate().map(\a: (if a.1.has_name: a.1.name else: field_name_at(field_names[owner], a.0), a.1.value))
+                return absence_fields(listed, field_names[owner], field_types[owner])
+            absence_arguments(args, callee_parameter_types(callee, symbols))
+        case HirExprKind.MethodCall(receiver, _, args, resolution):
+            match resolution:
+                case MethodResolution.InstanceMethod(_, method) | MethodResolution.TraitMethod(_, method) | MethodResolution.FreeFunction(method) | MethodResolution.StaticMethod(_, method):
+                    absence_arguments(args, method_parameter_types(method.id, args.len(), symbols))
+                case _:
+                    # `ys.push(p)`: the element type decides.
+                    val plain = match place_type_kind(receiver, symbols):
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): not hir_type_accepts_absence(element)
+                        case HirTypeKind.Str | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+                        case _: false
+                    if plain: [] else: absence_arguments(args, None)
+        case HirExprKind.StaticCall(_, _, args, resolution):
+            match resolution:
+                case MethodResolution.StaticMethod(_, method): absence_arguments(args, method_parameter_types(method.id, args.len(), symbols))
+                case _: absence_arguments(args, None)
+        case HirExprKind.StructLit(type_, fields):
+            val owner = match type_.kind:
+                case HirTypeKind.Named(symbol, _): symbols.symbol_name_scalar_raw(symbol.id)
+                case _: ""
+            if field_names.contains(owner) and field_types.contains(owner): absence_fields(fields, field_names[owner], field_types[owner])
+            else: fields.map(\f: f.1)
+        case HirExprKind.ArrayLit(elements, declared):
+            if val element = declared:
+                if hir_type_accepts_absence(element): return elements
+            []
+        case HirExprKind.DictLit(entries, _, declared):
+            if val element = declared:
+                if hir_type_accepts_absence(element): return entries.map(\e: e.1)
+            []
+        case _: []
+
+fn place_type_kind(place: HirExpr, symbols: SymbolTable) -> HirTypeKind:
+    """The type an expression carries, else the type its variable was given."""
+    if place.has_type_ and place.type_.kind != HirTypeKind.Error:
+        return place.type_.kind
+    if val symbol = symbols.get_symbol_raw(presence_subject_symbol(place)):
+        val entry: HirSymbol = symbol
+        if val given = entry.type_: return given.kind
+    HirTypeKind.Error
+
+fn field_name_at(names: [text], index: i64) -> text:
+    if index < names.len(): names[index] else: ""
+
+fn absence_fields(values: [(text, HirExpr)], names: [text], types: [HirType]) -> [HirExpr]:
+    var found: [HirExpr] = []
+    for (name, value) in values:
+        val index = names.index_of(name) ?? -1
+        if index < 0 or index >= types.len() or argument_accepts_absence(types[index]): found.push(value)
+    found
+
+fn absence_arguments(args: [HirCallArg], parameters: [HirType]?) -> [HirExpr]:
+    """A named argument and an unknown parameter list accept an absence."""
+    var values: [HirExpr] = []
+    var position = 0
+    for arg in args:
+        val plain = match parameters:
+            case Some(types): not arg.has_name and position < types.len() and not argument_accepts_absence(types[position])
+            case None: false
+        if not plain: values.push(arg.value)
+        position = position + 1
+    values
+
+fn callee_parameter_types(callee: HirExpr, symbols: SymbolTable) -> [HirType]?:
+    val id = presence_subject_symbol(callee)
+    if id < 0:
+        return None
+    symbol_parameter_types(id, symbols)
+
+fn symbol_parameter_types(id: i64, symbols: SymbolTable) -> [HirType]?:
+    if val symbol = symbols.get_symbol_raw(id):
+        val entry: HirSymbol = symbol
+        if val declared = entry.declared_param_types_v1:
+            return Some(declared)
+        if val signature = entry.type_:
+            match signature.kind:
+                case HirTypeKind.Function(parameters, _, _): return Some(parameters)
+                case _: ()
+    None
+
+fn method_parameter_types(id: i64, count: i64, symbols: SymbolTable) -> [HirType]?:
+    """Without the receiver, when the signature lists it."""
+    if val types = symbol_parameter_types(id, symbols):
+        val listed: [HirType] = types
+        if listed.len() == count + 1:
+            return Some(listed.slice(1))
+        return Some(listed)
+    None
 
 fn presence_subject_symbol(subject: HirExpr) -> i64:
     match subject.kind:
