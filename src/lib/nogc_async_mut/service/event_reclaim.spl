@@ -93,10 +93,12 @@ pub class EventReclaim:
 
     # budget_bytes <= 0 disables the budget. Call it outside any scope.
     static fn new(budget_bytes: i64) -> EventReclaim:
-        val works = not _walk_skips_scalar_words() and _scope_reclaims()
-        EventReclaim(budget_bytes: budget_bytes, base_bytes: heap_aux_live_bytes(),
+        val meter = EventReclaim(budget_bytes: budget_bytes, base_bytes: heap_aux_live_bytes(),
             base_objects: heap_registry_count(), scope_base_bytes: 0, events: 0, unscoped: 0, poisoned: false,
-            functional: works, scope_id: 0, opened_ms: 0, max_open_ms: 60000, root_proven: false, marker: [])
+            functional: false, scope_id: 0, opened_ms: 0, max_open_ms: 60000, root_proven: false, marker: [])
+        meter.functional = not _walk_skips_scalar_words() and _scope_reclaims(meter)
+        meter.rebase()
+        meter
 
     # Restart the measurement, e.g. after pools are filled.
     me rebase():
@@ -138,9 +140,6 @@ fn _fill(n: i64) -> [u8]:
         i = i + 1
     out
 
-fn _probe_fill() -> i64:
-    _fill(_PROBE_BYTES).len()
-
 # SIMPLE_TRANSIENT_PTRMAP=enforce (or 1) makes the keep walk skip every word
 # of an object that is declared a scalar. The runtime itself says an i64 field
 # may carry an allocation or a handle (rt_ptrmap.h), and such a value would be
@@ -153,15 +152,20 @@ fn _walk_skips_scalar_words() -> bool:
 # while it is open and gone after its end. A stub that answers true without
 # freeing, a counter that does not move, or a scope held elsewhere all give
 # false.
-fn _scope_reclaims() -> bool:
+# The meter holds the bytes while they are counted: the compiler frees an array
+# that nothing holds, and the probe would then see nothing.
+fn _scope_reclaims(meter: EventReclaim) -> bool:
     val before = heap_aux_live_bytes()
     if not transient_scope_begin():
         return false
-    val filled = _probe_fill()
+    meter.marker = _fill(_PROBE_BYTES)
+    val filled = meter.marker.len()
     val during = heap_aux_live_bytes()
     if not transient_scope_end():
         return false
     val after = heap_aux_live_bytes()
+    # Freed by the scope: forget it unread.
+    meter.marker = []
     filled == _PROBE_BYTES and during - before >= _PROBE_BYTES and after - before < _PROBE_BYTES / 16
 
 # No way on from here: memory in use may already be free, or would be at the
