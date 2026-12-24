@@ -1,12 +1,31 @@
-#![allow(primitive_api)] # the method shapes of RemoteFs
-# RemoteFs over the FTP client.
+#![allow(primitive_api)] # the method shapes of RemoteFs and RemoteSteps
+# RemoteFs over the FTP client, in steps and waited for.
 
 use std.common.ftp.listing.{FtpEntryKind}
-use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client.{FtpClient, FtpListing}
+use std.nogc_async_mut.ftp.client_channel.{FtpTurn, ftp_is_done}
+use std.nogc_async_mut.ftp.client_errors.{ftp_timeout_error}
 use std.nogc_async_mut.ftp.client_upload.{FtpUpload}
 use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_path_normalize, remote_stat}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps, remote_fs_over}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+# An operation may take this many timeouts, and a transfer besides that a
+# millisecond for each byte, the least rate the client accepts.
+val _OPERATION_TIMEOUTS: i64 = 10
+# The time for putting things in order after that, or after a cancel.
+val _CLEAN_UP_MS: i64 = 5000
+
+# Handles are numbered through within a connection, and no two connections of
+# this program share a number.
+val _HANDLES_OF_ONE: i64 = 4294967296
+var _connections: AtomicI64 = atomic_i64_new(1)
+
+fn _first_handle() -> i64:
+    _connections.fetch_add(1, MemoryOrdering.Relaxed) * _HANDLES_OF_ONE
 
 fn _is_dir(kind: FtpEntryKind) -> bool:
     match kind:
@@ -15,56 +34,297 @@ fn _is_dir(kind: FtpEntryKind) -> bool:
         case FtpEntryKind.Parent: true
         case _: false
 
+fn _remote_listing(listing: FtpListing) -> RemoteListing:
+    var out: [DirEntry] = []
+    for entry in listing.entries:
+        val size = if entry.size > 0: entry.size else: 0
+        out.push(DirEntry(name: entry.name, inode: Inode(id: 0), is_dir: _is_dir(entry.kind), size: size))
+    RemoteListing(entries: out, skipped: listing.skipped)
+
+enum FtpOperation:
+    Connect
+    Login
+    Plain                                     # over when the client is
+    List
+    Stat
+    OpenRead                                  # then Read
+    Read
+    OpenWrite
+    Write                                     # any later part of an upload
+
 pub class FtpRemoteFs:
-    """A logged-in FtpClient as a file system. Sequential read_range calls
-    share one download; the server's REST STREAM is needed to start inside a
-    file and to overwrite the middle of one."""
+    """An FTP server as a file system. Sequential read_range calls share one
+    download; the server's REST STREAM is needed to start inside a file and to
+    overwrite the middle of one."""
     client: FtpClient
+    operation_ms: i64                         # overall limit of one operation, see _begun()
+    _user: text
+    _password: text                            # only until it is sent
     _read_path: text                           # "" when no download is open
     _read_at: i64
-    _uploads: [FtpUpload]                      # the open one, or none
-    _last_id: i64
+    _read_max: i64
+    _upload: FtpUpload
+    _transfer: i64                             # id of the open upload; -1 none
+    _chunk: [u8]                               # that is being written
+    _operation: FtpOperation
+    _handle: i64
+    _state: RemoteStep
+    _taken: bool                               # the bytes of a read were handed over
+    _until: i64
+    _stopping: bool
+    _error: FsError                           # of a Failed operation
 
     static fn new(client: FtpClient) -> FtpRemoteFs:
+        """Over a logged-in client."""
         FtpRemoteFs(
-            client: client, _read_path: "", _read_at: 0, _uploads: [], _last_id: 0
+            client: client, operation_ms: client.control.timeout_ms * _OPERATION_TIMEOUTS, _user: "", _password: "",
+            _read_path: "", _read_at: 0, _read_max: 0, _upload: FtpUpload.new(client), _transfer: -1, _chunk: [],
+            _operation: FtpOperation.Plain, _handle: _first_handle(), _state: RemoteStep.Failed, _taken: false, _until: 0, _stopping: false,
+            _error: FsError.StaleHandle
         )
 
+    static fn connecting(addr: text, timeout_ms: i64) -> FtpRemoteFs:
+        """For begin_connect(). `addr` is `host[:port]`, `timeout_ms` the
+        longest wait for the server without progress."""
+        FtpRemoteFs.new(FtpClient.unconnected(addr, timeout_ms))
+
     fn is_connected() -> bool:
-        self.client.is_connected()
+        self.client.is_logged_in()
 
     fn last_error() -> text:
         self.client.last_error()
 
+    # ------------------------------------------------------------ beginning
+
+    me _free() -> Result<(), FsError>:
+        match self._state:
+            case RemoteStep.Pending: Err(FsError.Busy)
+            case _: Ok(())
+
     # Paths are absolute; the client gives up an open download by itself.
     me _enter(path: text) -> Result<text, FsError>:
+        self._free()?
         self._read_path = ""
         remote_path_normalize("/", path)
 
-    me list(path: text) -> Result<RemoteListing, FsError>:
-        val full = self._enter(path)?
-        val listing = self.client.list(full)?
-        var out: [DirEntry] = []
-        for entry in listing.entries:
-            val size = if entry.size > 0: entry.size else: 0
-            out.push(DirEntry(name: entry.name, inode: Inode(id: 0), is_dir: _is_dir(entry.kind), size: size))
-        Ok(RemoteListing(entries: out, skipped: listing.skipped))
+    # A new handle when the client has begun. `bytes` is what the operation
+    # has to wait for besides an answer.
+    me _begun(begun: Result<(), FsError>, operation: FtpOperation, bytes: i64) -> Result<i64, FsError>:
+        begun?
+        self._handle = self._handle + 1
+        self._operation = operation
+        self._state = RemoteStep.Pending
+        self._taken = false
+        self._stopping = false
+        self._until = time_now_monotonic_ms() + self.operation_ms + bytes
+        Ok(self._handle)
 
-    me stat(path: text) -> Result<FileStat, FsError>:
-        val full = self._enter(path)?
-        val entry = self.client.stat(full)?
-        Ok(remote_stat(_is_dir(entry.kind), entry.size, entry.mtime_us, entry.mode))
+    me begin_connect(user: text, password: text) -> Result<i64, FsError>:
+        """Connect and log in. The password travels unencrypted. When it fails
+        or is cancelled, nothing is connected and it can begin again. Handles
+        of an earlier connection stay invalid."""
+        self._free()?
+        self.client.begin_connect()?
+        self._handle = _first_handle()
+        self._read_path = ""
+        self._transfer = -1
+        self._upload = FtpUpload.new(self.client)
+        val handle = self._begun(Ok(()), FtpOperation.Connect, 0)?
+        self._user = user
+        self._password = password
+        Ok(handle)
 
-    me read_range(path: text, offset: i64, max_bytes: i64) -> Result<[u8], FsError>:
+    me begin_list(path: text) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        self._begun(self.client.begin_list(full), FtpOperation.List, 0)
+
+    me begin_stat(path: text) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        self._begun(self.client.begin_stat(full), FtpOperation.Stat, 0)
+
+    me begin_read_range(path: text, offset: i64, max_bytes: i64) -> Result<i64, FsError>:
+        self._free()?
         val full = remote_path_normalize("/", path)?
         if offset < 0 or max_bytes <= 0:
             return Err(FsError.InvalidArg)
-        if full != self._read_path or offset != self._read_at:
-            self._read_path = ""
-            self.client.retrieve_open(full, offset)?
-            self._read_path = full
-            self._read_at = offset
-        match self.client.retrieve_read(max_bytes):
+        self._read_max = max_bytes
+        if full == self._read_path and offset == self._read_at:
+            val reading = self._begun(self.client.begin_receive(), FtpOperation.Read, 0)
+            if reading.is_err():
+                self._read_path = ""          # the next try opens the file again
+            return reading
+        self._read_path = ""
+        val handle = self._begun(self.client.begin_retrieve(full, offset), FtpOperation.OpenRead, 0)?
+        self._read_path = full
+        self._read_at = offset
+        Ok(handle)
+
+    me begin_write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        if self._transfer >= 0:
+            return Err(FsError.Busy)
+        self._upload = FtpUpload.new(self.client)
+        val handle = self._begun(self._upload.begin_open(full, offset, truncate), FtpOperation.OpenWrite, 0)?
+        self._transfer = handle
+        Ok(handle)
+
+    me _writing(transfer: i64) -> Result<(), FsError>:
+        self._free()?
+        if transfer != self._transfer or transfer < 0: Err(FsError.StaleHandle) else: Ok(())
+
+    me begin_write_chunk(transfer: i64, data: [u8]) -> Result<i64, FsError>:
+        self._writing(transfer)?
+        self._chunk = data
+        self._begun(self._upload.begin_write(), FtpOperation.Write, data.len())
+
+    me begin_write_end(transfer: i64, commit: bool) -> Result<i64, FsError>:
+        self._writing(transfer)?
+        self._transfer = -1
+        val under_way = self.client.under_way_ms()
+        self._begun(if commit: self._upload.begin_finish() else: self._upload.begin_abandon(), FtpOperation.Write, under_way)
+
+    me begin_mkdir(path: text) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        self._begun(self.client.begin_make_directory(full), FtpOperation.Plain, 0)
+
+    me begin_remove(path: text, is_dir: bool) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        self._begun(if is_dir: self.client.begin_remove_directory(full) else: self.client.begin_delete_file(full), FtpOperation.Plain, 0)
+
+    me begin_rename(from: text, to: text) -> Result<i64, FsError>:
+        val source = self._enter(from)?
+        val target = self._enter(to)?
+        self._begun(self.client.begin_rename_path(source, target), FtpOperation.Plain, 0)
+
+    # ------------------------------------------------------------ steps
+
+    fn _is_pending(handle: i64) -> bool:
+        match self._state:
+            case RemoteStep.Pending: handle == self._handle
+            case _: false
+
+    me step(handle: i64, budget_ms: i64) -> RemoteStep:
+        if handle != self._handle:
+            return RemoteStep.Failed
+        val end = time_now_monotonic_ms() + budget_ms
+        while self._is_pending(handle):
+            val now = time_now_monotonic_ms()
+            if now >= self._until:
+                self._out_of_time()
+            else:
+                match self._turn():
+                    case Err(error): self._finish(RemoteStep.Failed, if self._stopping: self._error else: error)
+                    case Ok(turn):
+                        match turn:
+                            case FtpTurn.Done:
+                                # What was cancelled is never Done.
+                                if self._stopping: self._finish(RemoteStep.Failed, self._error) else: self._finish(RemoteStep.Done, FsError.StaleHandle)
+                            case FtpTurn.Waiting: return self._state
+                            case FtpTurn.Working:
+                                if now >= end:
+                                    return self._state
+        self._state
+
+    me _turn() -> Result<FtpTurn, FsError>:
+        val turn = match self._operation:
+            case FtpOperation.OpenWrite: self._upload.poll([])?
+            case FtpOperation.Write: self._upload.poll(self._chunk)?
+            case _: self.client.poll()?
+        if not ftp_is_done(turn) or self._stopping:
+            return Ok(turn)
+        match self._operation:
+            case FtpOperation.Connect:
+                val password = self._password
+                self._password = ""
+                self._go_on(self.client.begin_login(self._user, password), FtpOperation.Login)
+            case FtpOperation.OpenRead: self._go_on(self.client.begin_receive(), FtpOperation.Read)
+            case _: Ok(FtpTurn.Done)
+
+    # The operation has a second part.
+    me _go_on(begun: Result<(), FsError>, operation: FtpOperation) -> Result<FtpTurn, FsError>:
+        begun?
+        self._operation = operation
+        Ok(FtpTurn.Working)
+
+    me _finish(state: RemoteStep, error: FsError):
+        self._state = state
+        self._error = error
+        self._chunk = []
+        self._password = ""
+        # A broken download must not read as one that has ended.
+        match state:
+            case RemoteStep.Failed: self._read_path = ""
+            case _: pass
+        # An upload that did not open or was given up is over.
+        if not self._upload.is_open():
+            self._transfer = -1
+
+    me _stop(error: FsError, why: text):
+        self._stopping = true
+        self._error = error
+        self._until = time_now_monotonic_ms() + _CLEAN_UP_MS
+        self._read_path = ""
+        self._chunk = []                      # nothing of it is sent any more
+        match self._operation:
+            case FtpOperation.OpenWrite: self._upload.stop()
+            case FtpOperation.Write: self._upload.stop()
+            case _: self.client.stop()
+        self.client.control.detail = why
+
+    # What the server may hold or have done when the connection is closed now.
+    fn _loose_ends() -> text:
+        val left = self._upload.unfinished()
+        val unknown = if self.client.is_undecided(): "; unknown whether it happened" else: ""
+        if left == "": unknown else: "; {left}"
+
+    me _out_of_time():
+        if not self._stopping:
+            self._stop(ftp_timeout_error(), "not complete after {self.operation_ms} ms")
+            return
+        self.client.control.detail = "no answer to the clean-up{self._loose_ends()}"
+        self.client.close()
+        self._upload = FtpUpload.new(self.client)
+        self._finish(RemoteStep.Failed, self._error)
+
+    me cancel(handle: i64):
+        if self._is_pending(handle) and not self._stopping:
+            self._stop(FsError.Interrupted, "cancelled")
+
+    # ------------------------------------------------------------ results
+
+    fn result(handle: i64) -> Result<(), FsError>:
+        if handle != self._handle:
+            return Err(FsError.StaleHandle)
+        match self._state:
+            case RemoteStep.Pending: Err(FsError.Busy)
+            case RemoteStep.Done: Ok(())
+            case RemoteStep.Failed: Err(self._error)
+
+    fn result_list(handle: i64) -> Result<RemoteListing, FsError>:
+        self.result(handle)?
+        match self._operation:
+            case FtpOperation.List: Ok(_remote_listing(self.client.listing()))
+            case _: Err(FsError.InvalidArg)
+
+    fn result_stat(handle: i64) -> Result<FileStat, FsError>:
+        self.result(handle)?
+        match self._operation:
+            case FtpOperation.Stat:
+                val entry = self.client.found()
+                Ok(remote_stat(_is_dir(entry.kind), entry.size, entry.mtime_us, entry.mode))
+            case _: Err(FsError.InvalidArg)
+
+    me result_read_range(handle: i64) -> Result<[u8], FsError>:
+        """Takes the bytes from the connection only now, so nothing keeps a
+        second copy of them."""
+        self.result(handle)?
+        match self._operation:
+            case FtpOperation.Read: pass
+            case _: return Err(FsError.InvalidArg)
+        if self._taken:
+            return Err(FsError.StaleHandle)
+        self._taken = true
+        match self.client.retrieve_take(self._read_max):
             case Err(error):
                 self._read_path = ""
                 Err(error)
@@ -74,55 +334,39 @@ pub class FtpRemoteFs:
                     self._read_path = ""
                 Ok(part)
 
-    me write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
-        val full = self._enter(path)?
-        if self._uploads.len() > 0:
-            return Err(FsError.Busy)
-        match FtpUpload.open(self.client, full, offset, truncate):
-            case Err(error): Err(error)
-            case Ok(upload):
-                self._uploads = [upload]
-                self._last_id = self._last_id + 1
-                Ok(self._last_id)
-
-    me write_chunk(transfer: i64, data: [u8]) -> Result<(), FsError>:
-        if self._uploads.len() == 0 or transfer != self._last_id:
-            return Err(FsError.StaleHandle)
-        self._uploads[0].write(data)
-
-    me write_end(transfer: i64, commit: bool) -> Result<(), FsError>:
-        if self._uploads.len() == 0 or transfer != self._last_id:
-            return Err(FsError.StaleHandle)
-        val upload = self._uploads[0]
-        self._uploads = []
-        if commit: upload.finish() else: upload.abandon()
-
-    me mkdir(path: text) -> Result<(), FsError>:
-        val full = self._enter(path)?
-        self.client.make_directory(full)
-
-    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
-        val full = self._enter(path)?
-        if is_dir: self.client.remove_directory(full) else: self.client.delete_file(full)
-
-    me rename(from: text, to: text) -> Result<(), FsError>:
-        val source = self._enter(from)?
-        val target = self._enter(to)?
-        self.client.rename_path(source, target)
+    fn result_write_begin(handle: i64) -> Result<i64, FsError>:
+        self.result(handle)?
+        match self._operation:
+            case FtpOperation.OpenWrite: Ok(handle)
+            case _: Err(FsError.InvalidArg)
 
     me close():
         self._read_path = ""
-        self._uploads = []
-        self.client.quit()
+        self._transfer = -1
+        if self._is_pending(self._handle):
+            self.client.control.detail = "closed{self._loose_ends()}"
+            self.client.close()
+            self._finish(RemoteStep.Failed, FsError.Interrupted)
+        else:
+            self.client.leave()
+
+    # ------------------------------------------------------------ the interfaces
+
+    me steps() -> RemoteSteps:
+        val fs = self
+        RemoteSteps(
+            begin_list: \path: fs.begin_list(path), begin_stat: \path: fs.begin_stat(path),
+            begin_read_range: \path, offset, max_bytes: fs.begin_read_range(path, offset, max_bytes),
+            begin_write_begin: \path, offset, truncate: fs.begin_write_begin(path, offset, truncate),
+            begin_write_chunk: \transfer, data: fs.begin_write_chunk(transfer, data),
+            begin_write_end: \transfer, commit: fs.begin_write_end(transfer, commit),
+            begin_mkdir: \path: fs.begin_mkdir(path), begin_remove: \path, is_dir: fs.begin_remove(path, is_dir),
+            begin_rename: \from, to: fs.begin_rename(from, to), step: \handle, budget_ms: fs.step(handle, budget_ms),
+            cancel: \handle: fs.cancel(handle), result: \handle: fs.result(handle), result_list: \handle: fs.result_list(handle),
+            result_stat: \handle: fs.result_stat(handle), result_read_range: \handle: fs.result_read_range(handle),
+            result_write_begin: \handle: fs.result_write_begin(handle), is_connected: \: fs.is_connected(),
+            last_error: \: fs.last_error(), close: \: fs.close()
+        )
 
     me remote() -> RemoteFs:
-        val fs = self
-        RemoteFs(
-            scheme: "ftp", is_connected: \: fs.is_connected(), list: \path: fs.list(path), stat: \path: fs.stat(path),
-            read_range: \path, offset, max_bytes: fs.read_range(path, offset, max_bytes),
-            write_begin: \path, offset, truncate: fs.write_begin(path, offset, truncate),
-            write_chunk: \transfer, data: fs.write_chunk(transfer, data),
-            write_end: \transfer, commit: fs.write_end(transfer, commit),
-            mkdir: \path: fs.mkdir(path), remove: \path, is_dir: fs.remove(path, is_dir),
-            rename: \from, to: fs.rename(from, to), close: \: fs.close()
-        )
+        remote_fs_over("ftp", self.steps())
