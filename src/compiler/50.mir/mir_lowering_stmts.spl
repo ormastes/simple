@@ -3640,6 +3640,9 @@ impl MirLowering:
                                 self.remember_local_hir_type(current_local.id, value_hir, 0, 0)
                         else:
                             current_local = self.decode_runtime_value(current_local, current_type)
+                    elif self.field_is_declared_any_v1(base, receiver, field_index):
+                        self.mark_runtime_value_local(current_local.id)
+                        self.remember_local_hir_type(current_local.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
                     rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
@@ -3658,6 +3661,8 @@ impl MirLowering:
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
                                         assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
+                                case HirTypeKind.Any:
+                                    assigned_field_value = self.tag_any_field_value_v1(assigned_field_value)
                                 case HirTypeKind.Named(_, _):
                                     if not op.?:
                                         assigned_field_value = self.option_record_receiver_payload_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value)
@@ -4728,15 +4733,22 @@ impl MirLowering:
                     val is_bitfield = bitfield_sym >= 0 and self.bitfield_map.contains(bitfield_sym)
                     if not is_bitfield:
                         val field_idx = self.resolve_field_index(base, base_local, field_name, resolved)
+                        # A field declared `any` holds a tagged word; the slot is raw.
+                        val any_field = self.field_is_declared_any_v1(base, base_local, field_idx)
+                        var b_get = self.builder
+                        var init_local = b_get.emit_get_field(mir_operand_copy(base_local), field_idx, if any_field: MirType.i64() else: inner_mir_type)
+                        self.builder = b_get
+                        if any_field:
+                            self.mark_runtime_value_local(init_local.id)
+                            init_local = self.decode_runtime_value(init_local, inner_mir_type)
                         var b_field = self.builder
-                        val init_local = b_field.emit_get_field(mir_operand_copy(base_local), field_idx, inner_mir_type)
                         b_field.emit_store(mir_operand_copy(slot), mir_operand_copy(init_local))
                         self.builder = b_field
                         has_wb = true
                         wb = MirMutRefArgWriteback(
                             slot: slot,
                             inner_mir_type: inner_mir_type,
-                            place_kind: 2,
+                            place_kind: if any_field: 7 else: 2,
                             symbol_id: -1,
                             base_local: base_local,
                             index_local: LocalId(id: -1),
@@ -4889,9 +4901,10 @@ impl MirLowering:
             self.builder = b_load
             if wb.place_kind == 1:
                 self.lower_assign_var(wb.symbol_id, None, updated, wb.target_span, HirExprKind.UnitLit)
-            elif wb.place_kind == 2:
+            elif wb.place_kind == 2 or wb.place_kind == 7:
+                val field_word = if wb.place_kind == 7: self.tag_any_field_value_v1(updated) else: updated
                 var b_field = self.builder
-                b_field.emit_set_field(mir_operand_copy(wb.base_local), wb.field_idx, mir_operand_copy(updated))
+                b_field.emit_set_field(mir_operand_copy(wb.base_local), wb.field_idx, mir_operand_copy(field_word))
                 self.builder = b_field
             elif wb.place_kind == 3:
                 self.note_container_elem_type(wb.base_local, updated)
@@ -5151,16 +5164,6 @@ impl MirLowering:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                     has_any_or_tp = true
                 case _: ()
-        if has_any_or_tp:
-            for arg in args:
-                if arg.has_name:
-                    self.error_fatal("named argument to Any-bearing method requires declared parameter binding", Some(arg.span))
-                    var b_err = self.builder
-                    val dummy = b_err.emit_const_int(0)
-                    self.builder = b_err
-                    for _a in args:
-                        operands = operands.push(mir_operand_copy(dummy))
-                    return MirMethodCallOperands(operands: operands, writebacks: [])
         var plan = MirNamedCallPlanV1(explicit_slots: [], explicit_arity: args.len(), source_kind: 0, matched_key: "", default_params: [])
         match self._resolve_callable_named_call_plan_v1(callee_symbol, param_offset, args):
             case Ok(resolved_plan):
@@ -5174,6 +5177,16 @@ impl MirLowering:
                     operands = operands.push(mir_operand_copy(dummy))
                 return MirMethodCallOperands(operands: operands, writebacks: [])
         val use_source_order = plan.source_kind == 0
+        if has_any_or_tp and use_source_order:
+            for arg in args:
+                if arg.has_name:
+                    self.error_fatal("named argument to Any-bearing method requires declared parameter binding", Some(arg.span))
+                    var b_err = self.builder
+                    val dummy = b_err.emit_const_int(0)
+                    self.builder = b_err
+                    for _a in args:
+                        operands = operands.push(mir_operand_copy(dummy))
+                    return MirMethodCallOperands(operands: operands, writebacks: [])
         var supplied_by_slot: Dict<i64, MirOperand> = {}
         var supplied_in_source_order: [MirOperand] = []
         var explicit_index = 0
