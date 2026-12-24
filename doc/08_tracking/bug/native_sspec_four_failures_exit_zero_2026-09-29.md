@@ -1,6 +1,6 @@
 # Native SPipe spec reports failures but exits zero
 
-Status: open; test gates must inspect the example verdict.
+Status: verification_pending; until a released compiler carries the fix, test gates must inspect the example verdict.
 
 `test/02_integration/compiler/cache/cold_hir_compact_output_index_spec.spl`
 reported `4 examples, 4 failures` in a native executable on 2026-09-29,

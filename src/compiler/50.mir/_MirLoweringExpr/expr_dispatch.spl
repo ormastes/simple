@@ -54,6 +54,7 @@ use compiler.hir.hir_definitions.*
 use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
 use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.blocks.value.BlockValue
@@ -104,6 +105,20 @@ fn _sffi_hir_expr_payload_req(tuple: i64, index: i64) -> HirExpr:
 
 # Unset and explicitly-empty environment values are both disabled through the
 # canonical nullable owner.
+# Whether `()` is a legitimate value of the type, so `return ()` may return it.
+fn hir_type_can_hold_unit_v1(declared: HirType) -> bool:
+    match declared.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): true
+        case HirTypeKind.Tuple(items): items.len() == 0
+        case HirTypeKind.Optional(inner): hir_type_can_hold_unit_v1(inner)
+        case _: false
+
+fn hir_expr_is_unit_value_v1(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.UnitLit: true
+        case HirExprKind.TupleLit(items): items.len() == 0
+        case _: false
+
 fn hir_expr_is_scalar_literal(expression: HirExpr) -> bool:
     """A numeric/bool literal, or a negated numeric literal (`-5`, `-1.5`):
     its lowered scalar MIR word proves its type."""
@@ -3759,6 +3774,12 @@ impl MirLowering:
             match init.kind:
                 case HirExprKind.ArrayLit(elements, _): 
                     self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                    if val shown = self.local_mir_type_of(local):
+                        match shown.kind:
+                            case MirTypeKind.Array(element, _):
+                                # `[u64]` promises raw words to every store and read; these are tagged.
+                                if element.kind == MirTypeKind.U64: self.read_as_list_of_any_v1(local)
+                            case _: ()
                 case _: ()
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
@@ -3792,28 +3813,27 @@ impl MirLowering:
         if val list_type = self.find_local_hir_type(container.id):
             match list_type.kind:
                 case HirTypeKind.Array(current, _):
-                    val first = current.kind == HirTypeKind.Any
-                    if first and known:
-                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
-                        return
-                    if known and hir_types_equal(current, stored):
-                        return
-                    # The tuples or floats of the literal stay readable, the new element does not.
-                    if self.inferred_array_elem_state[container.id] == 3:
-                        match current.kind:
-                            case HirTypeKind.Float(_): return
-                            case _: ()
-                        if self.list_element_needs_type_v1(current):
+                    val started_empty = self.inferred_array_elem_state[container.id] == 4
+                    if current.kind == HirTypeKind.Any:
+                        if known and started_empty:
+                            self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
                             return
-                    if not first:
-                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
-                        self.runtime_elem_value_type.remove(container.id)
-                        # Every element is a tagged word: the handle is the same, the read is not.
-                        var builder = self.builder
-                        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
-                        self.builder = builder
-                    self.inferred_array_elem_state[container.id] = 2
+                    elif known and hir_types_equal(current, stored):
+                        return
+                    # The tuples of the literal stay readable, the new element does not.
+                    if not started_empty and self.list_element_needs_type_v1(current):
+                        return
+                    self.read_as_list_of_any_v1(container)
                 case _: ()
+
+    me read_as_list_of_any_v1(container: LocalId):
+        """Every element is a tagged word: the handle is the same, the read is not."""
+        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
+        self.runtime_elem_value_type.remove(container.id)
+        var builder = self.builder
+        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
+        self.builder = builder
+        self.inferred_array_elem_state[container.id] = 2
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
@@ -6175,8 +6195,11 @@ impl MirLowering:
                 case _: ()
         local
 
-    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId):
-        """Emit an explicit bounds_check intrinsic before MIR indexed access."""
+    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false):
+        """Emit an explicit check before MIR indexed access. With `from_end`, an
+        index from -len to -1 passes: only for an access by a runtime getter or
+        setter, which reads element len + i. An access by address needs the plain
+        check, and so does `remove`, where a negative index has no meaning."""
         # NOTE: avoid Option.unwrap() here -- the seed interpreter mishandles
         # .unwrap() on a "present" struct optional (a present optional is
         # stored as the bare payload; see mir_lowering_stmts.spl lower_stmt
@@ -6209,13 +6232,27 @@ impl MirLowering:
         if val len_local = len_result:
             val optional_dest: LocalId? = None
             b.emit(MirInst(
-                kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                kind: MirInstKind.Intrinsic(optional_dest, if from_end: self.index_check_name_v1(index_local) else: "bounds_check", [
                     mir_operand_copy(index_local),
                     mir_operand_copy(len_local)
                 ]),
                 span: b.current_span
             ))
         self.builder = b
+
+    me index_check_name_v1(index_local: LocalId) -> text:
+        """`index_check` lets -len..-1 pass. An unsigned index has no negative
+        value: a u64 from 2^63 on only looks like one, so it keeps `bounds_check`."""
+        if self.current_gpu_lowering_caps.uses_raw_buffer_params: return "bounds_check"
+        if val index_type = self.local_mir_type_of(index_local):
+            match index_type.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "bounds_check"
+                case _: ()
+        if val declared = self.find_local_hir_type(index_local.id):
+            match declared.kind:
+                case HirTypeKind.Int(_, false): return "bounds_check"
+                case _: ()
+        "index_check"
 
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
         # Bare-lift accumulator + explicit tail: explicit Some(...) on return
@@ -7341,6 +7378,25 @@ impl MirLowering:
         # else it is the explicit twin of the implicit-tail E-SFFI-016
         # (function_lowering.spl). `main` keeps its backend-owned i64 exit.
         # bug=cranelift_bare_return_in_valued_fn_verifier_2026-11-18
+        # `return ()` in a value-returning function is the unit twin of a bare
+        # `return`: its tuple pointer would leave as the declared value.
+        if val unit_candidate = return_value:
+            if hir_expr_is_unit_value_v1(unit_candidate):
+                val unit_builder = self.builder
+                match unit_builder.current_function:
+                    case Some(unit_fn):
+                        if unit_fn.name == "main":
+                            return_value = None
+                        else:
+                            val unit_declared: HirType? = self.resolved_call_hir_return_type(unit_fn.symbol)
+                            if val unit_type = unit_declared:
+                                if not hir_type_can_hold_unit_v1(unit_type):
+                                    self.error_fatal(
+                                        "E-SFFI-016: `return ()` in non-unit function '" + unit_fn.name + "'; return a value of the declared type",
+                                        Some(unit_fn.span)
+                                    )
+                    case None:
+                        ()
         var bare_return = true
         if val present_rv = value:
             bare_return = false
@@ -7647,11 +7703,12 @@ impl MirLowering:
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             var b_text_len = self.builder
+            val text_check = self.index_check_name_v1(index_local)
             val text_len_res = b_text_len.emit_call(text_len_op, [mir_operand_copy(tagged_base)], MirType.i64())
             if val text_len = text_len_res:
                 val optional_dest: LocalId? = None
                 b_text_len.emit(MirInst(
-                    kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                    kind: MirInstKind.Intrinsic(optional_dest, text_check, [
                         mir_operand_copy(index_local),
                         mir_operand_copy(text_len)
                     ]),
@@ -7926,9 +7983,10 @@ impl MirLowering:
         val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
+        val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
         if not gpu_raw_pointer and not typed_u8_runtime_read and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
-            self.emit_bounds_check_for_index(base.type_, base_local, index_local)
+            self.emit_bounds_check_for_index(base.type_, base_local, index_local, by_getter)
         # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
         # gap (a) follow-up, part 2): a tuple's physical storage is a raw
         # rt_alloc(field_count*8) block with NO rt_array header
@@ -7947,7 +8005,7 @@ impl MirLowering:
         # `translate_get_field` already use for tuple/struct field reads.
         # (`is_tuple_base` was already computed above from the same
         # base_mir_type match -- no need to re-scan self.builder.locals.)
-        if (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base:
+        if by_getter:
             # `[u8]` has two runtime layouts: packed bytes from byte-producing
             # APIs and tagged word slots from ordinary array construction.
             # `rt_array_get` returns those representations differently, so
@@ -8637,6 +8695,17 @@ impl MirLowering:
         # cannot dispatch (as_cast_trait_to_trait_unsupported_natively).
         if not conversion_call and self.native_trait_owner_for_type(target) != "":
             return self.lower_native_trait_as(operand_local, operand, target, span, false)
+        # `(xs.last() as i64)`: a scalar option converts its payload, and an absent
+        # one stops the program. Read as an enum it gave the discriminant 0.
+        var opened_option = false
+        if self.kept_exists_int_locals.contains(operand_local.id):
+            # A kept `x.?` cast to bool is its truth, also for an absent `x`.
+            match target.kind:
+                case HirTypeKind.Bool: return self.kept_exists_truth_v1(operand_local)
+                case _: ()
+        if hir_type_is_plain_scalar(target) and self.local_is_declared_scalar_optional(operand_local):
+            operand_local = self.option_scalar_payload_via(operand_local, "rt_unwrap_or_trap")
+            opened_option = true
         val mir_target = self.lower_type(target)
         var target_is_integer = false
         match target.kind:
@@ -8658,7 +8727,7 @@ impl MirLowering:
         # receiver -> ud2/SIGILL, which is what killed Stage 3 here (rc 132).
         # lower_index_expr_from_hir above already pairs the flag with an
         # explicit `!= nil` test for exactly this reason; mirror it.
-        if operand.has_type_ and operand.type_ != None:
+        if not opened_option and operand.has_type_ and operand.type_ != None:
             match operand.type_.kind:
                 case HirTypeKind.Named(symbol, _):
                     val enum_name = self.symbols.symbol_name_scalar_raw(symbol.id)
@@ -11448,8 +11517,11 @@ impl MirLowering:
                 if val foreign_symbol = self.symbols.get_symbol_raw(pre_sym_id):
                     if val foreign_owner = foreign_symbol.defining_module:
                         if foreign_owner != "" and foreign_owner != self.current_module_id:
+                            # The owner knows a variable by its declared
+                            # name, not by the alias this module gave it.
+                            val owner_name = if foreign_symbol.kind == SymbolKind.Const or foreign_symbol.kind == SymbolKind.Variable: foreign_symbol.name else: named_var_name
                             val qualified_retry_id = self.symbols.lookup_qualified_type_raw(
-                                foreign_owner, named_var_name)
+                                foreign_owner, owner_name)
                             if qualified_retry_id >= 0 and qualified_retry_id != pre_sym_id:
                                 if val retry_glob = self.try_lower_global_read(qualified_retry_id):
                                     return retry_glob

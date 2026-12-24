@@ -185,6 +185,7 @@ impl MirToLlvm:
         self.emit_runtime_declaration(provider_symbols, "declare void @rt_println(ptr)")
         self.emit_runtime_declaration(provider_symbols, "declare void @rt_print_str(ptr, i64)")
         self.emit_runtime_declaration(provider_symbols, "declare void @rt_println_str(ptr, i64)")
+        self.emit_runtime_declaration(provider_symbols, "declare void @rt_eprint_str(ptr, i64)")
         self.emit_runtime_declaration(provider_symbols, "declare void @rt_eprintln_str(ptr, i64)")
         self.emit_runtime_declaration(provider_symbols, "declare void @rt_panic(ptr, i64) noreturn")
         self.emit_runtime_declaration(provider_symbols, "declare ptr @rt_array_new(i64) nounwind willreturn")
@@ -245,6 +246,25 @@ impl MirToLlvm:
             self.builder.emit("  %below = icmp slt i64 %index, %len")
             self.builder.emit("  %valid = and i1 %nonnegative, %below")
             self.builder.emit("  br i1 %valid, label %done, label %failed")
+            self.builder.emit("failed:")
+            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+            self.builder.emit("  br label %done")
+            self.builder.emit("done:")
+            self.builder.emit("  ret void")
+            self.builder.emit("}")
+            # An index in range costs the same as above; -len..-1 is looked at
+            # only in the branch that leaves the fast path.
+            self.builder.emit("define private void @simple.index.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+            self.builder.emit("  %below = icmp slt i64 %index, %len")
+            self.builder.emit("  %valid = and i1 %nonnegative, %below")
+            self.builder.emit("  br i1 %valid, label %done, label %outside")
+            self.builder.emit("outside:")
+            self.builder.emit("  %from_end = add i64 %index, %len")
+            self.builder.emit("  %reaches = icmp sge i64 %from_end, 0")
+            self.builder.emit("  %negative = icmp slt i64 %index, 0")
+            self.builder.emit("  %named = and i1 %negative, %reaches")
+            self.builder.emit("  br i1 %named, label %done, label %failed")
             self.builder.emit("failed:")
             self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
             self.builder.emit("  br label %done")
@@ -338,14 +358,20 @@ impl MirToLlvm:
                 self.builder.emit("  %fb = call i8 @rt_typed_f64_set(ptr %arr, i64 %idx, double %val) cold")
                 self.builder.emit("  ret i8 %fb")
                 self.builder.emit("}")
-                self.builder.emit("define private i64 @simple.dense.u8_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                # Decision 36, step 1: every read keeps the value of rt_bytes_u8_at.
+                # A read outside 0..len goes through `past`, which counts its place.
+                # The packed path has no extra work; word slots compare the length.
+                # `memory(read, inaccessiblemem)` on that call hides its writes to the
+                # place and the line counter: nothing else reads those two, and the
+                # array header stays cacheable in a loop.
+                self.builder.emit("define private i64 @simple.dense.u8_at(ptr %arr, i64 %idx, ptr %site, i64 %site_len) alwaysinline nounwind willreturn {")
                 self.builder.emit("entry:")
                 self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
                 self.builder.emit("  %tag = and i64 %raw, 7")
                 self.builder.emit("  %istag = icmp eq i64 %tag, 1")
                 self.builder.emit("  %big = icmp uge i64 %raw, 4096")
                 self.builder.emit("  %ptr_ok = and i1 %istag, %big")
-                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %past")
                 self.builder.emit("hdr:")
                 self.builder.emit("  %untagged = and i64 %raw, -8")
                 self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
@@ -356,29 +382,37 @@ impl MirToLlvm:
                 self.builder.emit("  %fl_b = and i8 %fl, 8")
                 self.builder.emit("  %is_bytes = icmp ne i8 %fl_b, 0")
                 self.builder.emit("  %packed_ok = and i1 %isarr, %is_bytes")
-                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %other")
                 self.builder.emit("bounds:")
                 self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
                 self.builder.emit("  %len = load i64, ptr %lenp, align 8")
-                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
-                self.builder.emit("  %nidx0 = add i64 %len, %idx")
-                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
-                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
-                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("  %inb = icmp ult i64 %idx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %past")
                 self.builder.emit("fast:")
                 self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
                 self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
                 self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
                 self.builder.emit("  br i1 %dp_ok, label %load_elem, label %slow")
                 self.builder.emit("load_elem:")
-                self.builder.emit("  %ep = getelementptr inbounds i8, ptr %dp, i64 %nidx")
+                self.builder.emit("  %ep = getelementptr inbounds i8, ptr %dp, i64 %idx")
                 self.builder.emit("  %b = load i8, ptr %ep, align 1")
                 self.builder.emit("  %val = zext i8 %b to i64")
                 self.builder.emit("  ret i64 %val")
+                self.builder.emit("other:")
+                self.builder.emit("  br i1 %isarr, label %words, label %past")
+                self.builder.emit("words:")
+                self.builder.emit("  %wlenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %wlen = load i64, ptr %wlenp, align 8")
+                self.builder.emit("  %winb = icmp ult i64 %idx, %wlen")
+                self.builder.emit("  br i1 %winb, label %slow, label %past")
                 self.builder.emit("slow:")
                 self.builder.emit("  %fb = call i64 @rt_bytes_u8_at(ptr %arr, i64 %idx) cold")
                 self.builder.emit("  ret i64 %fb")
+                self.builder.emit("past:")
+                self.builder.emit("  %pv = call i64 @simple.dense.u8_at_past_end(ptr %arr, i64 %idx, ptr %site, i64 %site_len) cold memory(read, inaccessiblemem: readwrite)")
+                self.builder.emit("  ret i64 %pv")
                 self.builder.emit("}")
+                self.emit_u8_read_past_end_helpers()
                 self.builder.emit("define private i64 @simple.dense.u64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
                 self.builder.emit("entry:")
                 self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
@@ -744,6 +778,7 @@ impl MirToLlvm:
         self.defined_func_names["rt_println"] = true
         self.defined_func_names["rt_print_str"] = true
         self.defined_func_names["rt_println_str"] = true
+        self.defined_func_names["rt_eprint_str"] = true
         self.defined_func_names["rt_eprintln_str"] = true
         self.defined_func_names["rt_panic"] = true
         self.defined_func_names["__simple_intrinsic_bounds_check"] = true
@@ -1027,6 +1062,114 @@ impl MirToLlvm:
             elif callee == "@rt_typed_bytes_u32_le_at" or callee == "@rt_bytes_u32_le_at":
                 width = 4
         return width
+
+    me emit_u8_read_past_end_helpers():
+        """Out-of-line half of simple.dense.u8_at. W-U8-READ-PAST-END is an index
+        below -len or from len on: an error later. N-U8-NEGATIVE-INDEX is an index
+        that counts from the end: allowed, and listed apart. Each is printed once
+        per place and at most 200 times in the program (the counters are one
+        global for all linked modules)."""
+        # COFF merges equal definitions only through a comdat; Mach-O has none.
+        var merged = ""
+        if self.target_os != "macos":
+            self.builder.emit("$simple.u8_past_end_lines = comdat any")
+            merged = ", comdat"
+        self.builder.emit("@simple.u8_past_end_lines = linkonce_odr hidden global [2 x i32] zeroinitializer{merged}")
+        self.builder.emit("@.simple_u8_more = private unnamed_addr constant [32 x i8] c\"200 places shown, more not shown\"")
+        self.builder.emit("@.simple_u8_tag0 = private unnamed_addr constant [21 x i8] c\"[W-U8-READ-PAST-END] \"")
+        self.builder.emit("@.simple_u8_tag1 = private unnamed_addr constant [22 x i8] c\"[N-U8-NEGATIVE-INDEX] \"")
+        self.builder.emit("@.simple_u8_why0 = private unnamed_addr constant [39 x i8] c\": a [u8] read outside the array gives 0\"")
+        self.builder.emit("@.simple_u8_why1 = private unnamed_addr constant [48 x i8] c\": a negative index of a [u8] counts from the end\"")
+        self.builder.emit("define private i64 @simple.dense.u8_at_past_end(ptr %arr, i64 %idx, ptr %site, i64 %site_len) noinline nounwind willreturn {")
+        self.builder.emit("entry:")
+        self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+        self.builder.emit("  %tag = and i64 %raw, 7")
+        self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+        self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+        self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+        self.builder.emit("  br i1 %ptr_ok, label %hdr, label %other")
+        self.builder.emit("hdr:")
+        self.builder.emit("  %untagged = and i64 %raw, -8")
+        self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+        self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+        self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+        self.builder.emit("  br i1 %isarr, label %bounds, label %other")
+        self.builder.emit("bounds:")
+        self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+        self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+        self.builder.emit("  %inb = icmp ult i64 %idx, %len")
+        self.builder.emit("  br i1 %inb, label %read, label %past")
+        self.builder.emit("other:")
+        self.builder.emit("  %olen = call i64 @rt_array_len(ptr %arr)")
+        self.builder.emit("  %oinb = icmp ult i64 %idx, %olen")
+        self.builder.emit("  br i1 %oinb, label %read, label %past")
+        self.builder.emit("past:")
+        self.builder.emit("  %plen = phi i64 [ %len, %bounds ], [ %olen, %other ]")
+        self.builder.emit("  %back = add i64 %plen, %idx")
+        self.builder.emit("  %from_end = icmp ult i64 %back, %plen")
+        self.builder.emit("  call void @simple.dense.u8_past_end(ptr %site, i64 %site_len, i1 %from_end) cold")
+        self.builder.emit("  br label %read")
+        self.builder.emit("read:")
+        self.builder.emit("  %fb = call i64 @rt_bytes_u8_at(ptr %arr, i64 %idx)")
+        self.builder.emit("  ret i64 %fb")
+        self.builder.emit("}")
+        # One write for the whole line: threads and processes that share a log
+        # must not mix their lines.
+        self.builder.emit("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+        self.builder.emit("define private void @simple.dense.u8_past_end(ptr %site, i64 %site_len, i1 %from_end) noinline cold nounwind willreturn {")
+        self.builder.emit("entry:")
+        self.builder.emit("  %bit = select i1 %from_end, i8 2, i8 1")
+        self.builder.emit("  %before = atomicrmw or ptr %site, i8 %bit monotonic")
+        self.builder.emit("  %known = and i8 %before, %bit")
+        self.builder.emit("  %first = icmp eq i8 %known, 0")
+        self.builder.emit("  br i1 %first, label %count, label %done")
+        self.builder.emit("count:")
+        self.builder.emit("  %which = zext i1 %from_end to i64")
+        self.builder.emit("  %lines = getelementptr inbounds [2 x i32], ptr @simple.u8_past_end_lines, i64 0, i64 %which")
+        self.builder.emit("  %n = atomicrmw add ptr %lines, i32 1 monotonic")
+        self.builder.emit("  %wanted = icmp ule i32 %n, 200")
+        self.builder.emit("  br i1 %wanted, label %print, label %done")
+        self.builder.emit("print:")
+        self.builder.emit("  %last = icmp eq i32 %n, 200")
+        self.builder.emit("  %tag_text = select i1 %from_end, ptr @.simple_u8_tag1, ptr @.simple_u8_tag0")
+        self.builder.emit("  %tag_len = select i1 %from_end, i64 22, i64 21")
+        self.builder.emit("  %place = getelementptr inbounds i8, ptr %site, i64 1")
+        self.builder.emit("  %place_len = select i1 %last, i64 0, i64 %site_len")
+        self.builder.emit("  %reason = select i1 %from_end, ptr @.simple_u8_why1, ptr @.simple_u8_why0")
+        self.builder.emit("  %reason_len = select i1 %from_end, i64 48, i64 39")
+        self.builder.emit("  %why = select i1 %last, ptr @.simple_u8_more, ptr %reason")
+        self.builder.emit("  %why_len = select i1 %last, i64 32, i64 %reason_len")
+        self.builder.emit("  %why_at = add i64 %tag_len, %place_len")
+        self.builder.emit("  %end_at = add i64 %why_at, %why_len")
+        self.builder.emit("  %line_len = add i64 %end_at, 1")
+        self.builder.emit("  %line = alloca i8, i64 %line_len, align 1")
+        self.builder.emit("  %line_place = getelementptr inbounds i8, ptr %line, i64 %tag_len")
+        self.builder.emit("  %line_why = getelementptr inbounds i8, ptr %line, i64 %why_at")
+        self.builder.emit("  %line_end = getelementptr inbounds i8, ptr %line, i64 %end_at")
+        self.builder.emit("  call void @llvm.memcpy.p0.p0.i64(ptr %line, ptr %tag_text, i64 %tag_len, i1 false)")
+        self.builder.emit("  call void @llvm.memcpy.p0.p0.i64(ptr %line_place, ptr %place, i64 %place_len, i1 false)")
+        self.builder.emit("  call void @llvm.memcpy.p0.p0.i64(ptr %line_why, ptr %why, i64 %why_len, i1 false)")
+        self.builder.emit("  store i8 10, ptr %line_end, align 1")
+        self.builder.emit("  call void @rt_eprint_str(ptr %line, i64 %line_len)")
+        self.builder.emit("  br label %done")
+        self.builder.emit("done:")
+        self.builder.emit("  ret void")
+        self.builder.emit("}")
+
+    me u8_read_site_args() -> text:
+        """Site arguments of simple.dense.u8_at for the current instruction: a
+        `seen` byte (one bit for each kind of line) followed by the place, and the
+        length of that text."""
+        var place = "unknown line"
+        if val span = self.current_inst_span:
+            val parts = span.file.replace("\\", "/").split("/")
+            place = "{parts[parts.len() - 1]}:{span.line}:{span.col}"
+        val line = "{self.current_function_name} at {place}"
+        val line_len = escaped_string_byte_len(line)
+        val site = "@.u8site.{self.string_counter}"
+        self.string_counter = self.string_counter + 1
+        self.emit_module_constant_global("{site} = private global <{{ i8, [{line_len} x i8] }}> <{{ i8 0, [{line_len} x i8] c\"{escape_llvm_string(line)}\" }}>")
+        "ptr {site}, i64 {line_len}"
 
     me inline_bytes_zero_global() -> text:
         """Name of the shared all-zero 128-byte global used as the safe

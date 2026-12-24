@@ -34,6 +34,7 @@ pub class BrowserReplayPump:
     session: BrowserSession
     served: i64
     misses: [text]
+    limit_reached: bool
 
 fn _replay_response(manifest: ReplayManifest, request: BrowserRequest) -> Result<BrowserResponse, text>:
     val fetch_request = FetchRequest(
@@ -62,12 +63,20 @@ fn _replay_response(manifest: ReplayManifest, request: BrowserRequest) -> Result
 
 pub fn browser_session_replay_drain(session: BrowserSession, manifest: ReplayManifest) -> BrowserReplayPump:
     """Answer queued requests from `manifest` until the session stops asking or
-    BROWSER_REPLAY_PUMP_LIMIT is reached. Misses are committed as failed fetches."""
+    BROWSER_REPLAY_PUMP_LIMIT is reached. Misses are committed as failed fetches.
+    `limit_reached` means requests were left unanswered: such a load is incomplete,
+    even with no misses."""
+    browser_session_replay_drain_up_to(session, manifest, BROWSER_REPLAY_PUMP_LIMIT)
+
+# reason: `limit` is a plain count of requests, like BROWSER_REPLAY_PUMP_LIMIT
+@allow(primitive_api)
+pub fn browser_session_replay_drain_up_to(session: BrowserSession, manifest: ReplayManifest, limit: i64) -> BrowserReplayPump:
+    """`browser_session_replay_drain` with an explicit request limit."""
     var s = session
     var served: i64 = 0
     var misses: [text] = []
     var answered: i64 = 0
-    while answered < BROWSER_REPLAY_PUMP_LIMIT:
+    while answered < limit:
         val next = s.take_pending_request()
         if next.is_none():
             break
@@ -87,4 +96,4 @@ pub fn browser_session_replay_drain(session: BrowserSession, manifest: ReplayMan
                     status: 0, headers: "", body: "", error: message
                 )
                 val _ = s.commit_network_response(failed)
-    BrowserReplayPump(session: s, served: served, misses: misses)
+    BrowserReplayPump(session: s, served: served, misses: misses, limit_reached: s.has_pending_requests())

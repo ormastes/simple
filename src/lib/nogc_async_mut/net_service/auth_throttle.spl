@@ -1,9 +1,11 @@
 #![allow(primitive_api)] # throttle API works on the pump clock in milliseconds and on failure counts; no unit type exists for either
 # Authentication throttle shared by every service (plan section D5).
 #
-# Per ADDRESS (the peer host) it is strict: each failure doubles the wait
-# before the next attempt, starting at one second, and `max_failures` inside
-# `window_ms` lock the address for `lock_ms` (`delay_ms` answers -1).
+# Per ADDRESS (`client_key`, taken as it is: a caller that has an address makes
+# the key with peer_limit_key of std.common.net.peer_address) it is strict:
+# each failure doubles the wait before the next attempt, starting at one
+# second, and `max_failures` inside `window_ms` lock the address for `lock_ms`
+# (`delay_ms` answers -1).
 #
 # Per account NAME it only delays, by at most THROTTLE_NAME_DELAY_MAX_MS, and
 # the attempt is then really checked: a stranger who guesses at a name cannot
@@ -42,7 +44,6 @@
 use std.io_runtime.{file_read_bytes_at, file_size, file_write_bytes, file_rename, file_exists, file_delete}
 use std.nogc_sync_mut.io.file_ops.{package_chmod, file_create_exclusive}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
-use std.nogc_async_mut.net_service.limits.{svc_peer_host}
 
 val THROTTLE_FIRST_DELAY_MS: i64 = 1000
 val THROTTLE_NAME_DELAY_MAX_MS: i64 = 4000
@@ -171,8 +172,8 @@ pub class AuthThrottle:
         hmac_sha256_bytes(self.secret, message)
 
     # Index cells a lookup of this address looks at (cost tests).
-    fn lookup_steps(peer_addr: text) -> i64:
-        val key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+    fn lookup_steps(client_key: text) -> i64:
+        val key = self._key(KIND_ADDRESS, client_key)
         var c = self._first_cell(key)
         var steps = 1
         while self._cell(c) != 0 and steps < self.cells:
@@ -304,12 +305,12 @@ pub class AuthThrottle:
 
     # ---- the two questions of a service ----
 
-    # Milliseconds the next attempt of `account` from `peer_addr` must wait:
+    # Milliseconds the next attempt of `account` from `client_key` must wait:
     # 0 = now, -1 = refuse (the address is locked). A wait caused by the name
     # alone is at most THROTTLE_NAME_DELAY_MAX_MS and ends in a real check.
     # Changes nothing: rows that have expired make room when a result is recorded.
-    fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64:
-        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+    fn delay_ms(client_key: text, account: text, now_ms: i64) -> i64:
+        val address_key = self._key(KIND_ADDRESS, client_key)
         val a = self._find(address_key)
         var by_address = if a < 0 and now_ms < self.strict_until_ms: self.strict_next_ms - now_ms else: 0
         if a >= 0:
@@ -338,8 +339,8 @@ pub class AuthThrottle:
     # each. Above 0: wait that long and ask again. -1: the address is locked.
     # The reservation is a time: a client that disappears holds nothing.
     # A service asks delay_ms first, makes the client wait, then asks here.
-    me grant(peer_addr: text, account: text, now_ms: i64) -> i64:
-        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+    me grant(client_key: text, account: text, now_ms: i64) -> i64:
+        val address_key = self._key(KIND_ADDRESS, client_key)
         val a = self._find(address_key)
         if a >= 0:
             if self._locked(a, now_ms):
@@ -397,13 +398,14 @@ pub class AuthThrottle:
     #
     # After a check has STARTED there is no release, also when the client
     # hangs up: the check finishes and its result counts. Wrong:
-    # record(.., false, ..) as usual. Right: record nothing. A service that
-    # cancels a started check calls record_cancelled. Otherwise one address
+    # record(.., false, ..) as usual. Right: record nothing. A check that was
+    # started and has no result (cancelled, or PasswordAnswer.WorkerEnded):
+    # record_cancelled. Otherwise one address
     # could keep a name reserved by granting and hanging up.
     # Release only after a 0 from grant for this same attempt: otherwise it
     # frees the running check of another connection of the same address.
-    me release(peer_addr: text, account: text, now_ms: i64):
-        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+    me release(client_key: text, account: text, now_ms: i64):
+        val address_key = self._key(KIND_ADDRESS, client_key)
         if now_ms < self.strict_until_ms and self._find(address_key) < 0:
             self.strict_next_ms = now_ms
         val n = self._find(self._key(KIND_NAME, account))
@@ -413,14 +415,14 @@ pub class AuthThrottle:
 
     # A started check that the service cancelled: one failure for the
     # address, none for the name.
-    me record_cancelled(peer_addr: text, now_ms: i64):
-        self._address_failed(self._key(KIND_ADDRESS, svc_peer_host(peer_addr)), now_ms)
+    me record_cancelled(client_key: text, now_ms: i64):
+        self._address_failed(self._key(KIND_ADDRESS, client_key), now_ms)
 
     # The result of a checked attempt. A success clears the name's failures
     # and remembers the address for the name; the address's own count stays
     # (an address that owns one valid account must not reset itself).
-    me record(peer_addr: text, account: text, success: bool, now_ms: i64):
-        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+    me record(client_key: text, account: text, success: bool, now_ms: i64):
+        val address_key = self._key(KIND_ADDRESS, client_key)
         val name_key = self._key(KIND_NAME, account)
         if success:
             self._remember(name_key, address_key, now_ms)
