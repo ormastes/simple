@@ -20,6 +20,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_lowering.items.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.jit_interpreter.{JitInterpreterBackend, JitInterpreterConfig}
 
 fn advice_run(names: [text], texts: [text]) -> text:
     """The result of `main` of the first module; every module is loaded."""
@@ -43,6 +44,24 @@ fn advice_run(names: [text], texts: [text]) -> text:
         case Ok(BackendResult.Value(Value.String(s))): s
         case Ok(_): "no text"
         case Err(e): "error: " + e.message
+
+fn jit_run(source: text, config: JitInterpreterConfig) -> text:
+    """The integer result of `main` on the backend that compiles hot functions."""
+    val path = "hot.spl"
+    var modules: Dict<text, ParserModule> = {}
+    modules["hot"] = parse_full_frontend(source, path, "hot", Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: path, content: source, module_name: "hot")]).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    val hir = lowering.lower_module(modules["hot"])
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = JitInterpreterBackend.new(config)
+    match backend.process_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "{n} compiled {backend.jit_compiled.len()}"
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+val HOT = "pub fn count(n: i64) -> i64:\n    n + 1\nfn main() -> i64:\n    var total = 0\n    for i in 0..6:\n        total = total + count(i)\n    total\n"
 
 val FIXTURE = "test/fixtures/aop_attr_advice/"
 
@@ -118,3 +137,10 @@ describe "Interpreter: a rule it cannot run":
     it "refuses around advice and an advice function that does not exist":
         expect(rules_run(DENY + "on pc\{ execution(* count(..)) \} use first around priority 10\n", "    \"\{count(4)\}\"\n")).to_contain("around")
         expect(rules_run("on pc\{ execution(* count(..)) \} use nowhere before priority 10\n", "    \"\{count(4)\}\"\n")).to_contain("nowhere")
+
+describe "Backend that compiles hot functions":
+    it "runs the advice of a function it would compile":
+        val deny = "pub fn deny() -> Result<(), text>:\n    Err(\"no entry\")\n" + HOT + "on pc\{ execution(* count(..)) \} use deny before priority 10\n"
+        expect(jit_run(HOT, JitInterpreterConfig.hybrid(2))).to_start_with("21 compiled")
+        for config in [JitInterpreterConfig.hybrid(2), JitInterpreterConfig.always_jit()]:
+            expect(jit_run(deny, config)).to_start_with("error: advice hot.deny denied hot.count")
