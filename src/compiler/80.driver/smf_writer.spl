@@ -20,6 +20,7 @@ use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes, smf_u64_to_bytes, text
 extern fn rt_text_to_bytes(s: text) -> [u8]
 use compiler.driver.smf_elf_parser.{extract_code_from_object, extract_elf_relocations, elf_reloc_type_to_smf, ElfRelocEntry, ElfSymEntry}
 use compiler.backend.linker.smf_enums.{Arch}
+use compiler.driver.smf_group_object_adapter.{smf_object_image_from_parts_v1, SmfObjectImageNotesV1}
 use compiler.backend.linker.smf_writer.{smf_build_aspect_pack_image, smf_build_simpleos_library_image}
 use compiler.backend.linker.smf_meta.{smf_meta_compile_options_record, smf_meta_unit_identity_record, SMF_META_SECTION_NAME}
 
@@ -178,6 +179,24 @@ fn smf_build_meta_bytes(options: SmfBuildOptions) -> [u8]:
     if options.unit_identity_bytes.len() > 0:
         meta = _smf_writer_append_bytes(meta, smf_meta_unit_identity_record(options.unit_identity_bytes))
     meta
+
+# The default `compile -o x.smf` payload: the whole objects of a program's
+# modules (sections, symbols, relocations, references between modules bound)
+# with every metadata section a cache reader checks. What SMF cannot carry is
+# an error naming the module and the symbol.
+# reason: object bytes in, SMF bytes or a diagnostic out; module_names label errors
+@allow(primitive_api)
+pub fn generate_smf_object_image(module_names: [text], objects: [[u8]], options: SmfBuildOptions) -> Result<[u8], text>:
+    var deps_bytes: [u8] = []
+    if options.deps.len() > 0:
+        deps_bytes = serialize_smf_dependencies(options.deps)
+    val notes = SmfObjectImageNotesV1(
+        source_hash: options.source_hash,
+        deps_bytes: deps_bytes,
+        meta_bytes: smf_build_meta_bytes(options),
+        driver_manifest_bytes: options.driver_manifest_bytes,
+        launch_metadata_bytes: options.launch_metadata_bytes)
+    smf_object_image_from_parts_v1(module_names, objects, options.target.os, options.target.arch, notes)
 
 # Generate SMF from ELF64/Mach-O 64-bit object code or raw code bytes with build options
 fn generate_smf_with_options(object_code: [u8], options: SmfBuildOptions) -> [u8]:

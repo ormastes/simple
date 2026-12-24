@@ -66,9 +66,9 @@ fn _pure_ed25519_sha512_secret(data: [u8]) -> Ed25519SecretRunV1:
     var st = sha512_family_iv(64)
     var w = sha512_family_block()
     sha512_family_absorb(st, data, 0, w)
-    val digest = sha512_family_words_to_bytes(st, 8)
-    val wiped = _ed25519_wipe_i64(st) + _ed25519_wipe_i64(w)
-    Ed25519SecretRunV1(output: digest, wiped: wiped)
+    var run = Ed25519SecretRunV1(output: sha512_family_words_to_bytes(st, 8), wiped: 0)
+    run.wiped = _ed25519_wipe_i64(st) + _ed25519_wipe_i64(w)
+    run
 
 # ============================================================================
 # Extended Point Structs
@@ -515,13 +515,11 @@ fn pure_ed25519_keypair_from_seed(seed: [u8]) -> ([u8], [u8]):
 fn _ed25519_pubkey_run(seed: [u8]) -> Ed25519SecretRunV1:
     """Derive the public key and wipe h = SHA-512(seed), the clamped scalar a and its reduction."""
     var digest = _pure_ed25519_sha512_secret(seed)
-    var h = digest.output
-    digest.output = []
-    var a = _pure_ed25519_clamp(h)
+    var a = _pure_ed25519_clamp(digest.output)
     var scalar = _pure_ed25519_reduce_32_to_scalar(a)
     val big_a = ed_scalar_mul_basepoint(scalar)
     val pk = ed_point_encode(big_a)
-    val wiped = digest.wiped + _ed25519_wipe_u8(h) + _ed25519_wipe_u8(a) + _ed25519_wipe_u8(scalar)
+    val wiped = digest.wiped + _ed25519_wipe_u8(digest.output) + _ed25519_wipe_u8(a) + _ed25519_wipe_u8(scalar)
     Ed25519SecretRunV1(output: pk, wiped: wiped)
 
 fn ed25519_pubkey(seed: [u8]) -> [u8]:
@@ -534,24 +532,20 @@ fn ed25519_pubkey(seed: [u8]) -> [u8]:
 fn _pure_ed25519_sign_run(private_seed: [u8], public_key: [u8], message: [u8]) -> Ed25519SecretRunV1:
     """Sign and wipe h, a, the nonce preimage prefix || M, its hash and the nonce scalar r."""
     var digest = _pure_ed25519_sha512_secret(private_seed)
-    var h = digest.output
-    digest.output = []
-    var a = _pure_ed25519_clamp(h)
+    var a = _pure_ed25519_clamp(digest.output)
 
     # prefix = h[32..64], written straight into the pre-sized nonce preimage (no separate prefix copy).
     var prefix_msg: [u8] = [0u8; 32 + message.len()]
     var i: u64 = 0
     while i < 32:
-        prefix_msg[i] = h[32 + i]
+        prefix_msg[i] = digest.output[32 + i]
         i = i + 1
     i = 0
     while i < message.len():
         prefix_msg[32 + i] = message[i]
         i = i + 1
     var nonce_digest = _pure_ed25519_sha512_secret(prefix_msg)
-    var r_hash = nonce_digest.output
-    nonce_digest.output = []
-    var r = sc_reduce(r_hash)
+    var r = sc_reduce(nonce_digest.output)
 
     val big_r = ed_scalar_mul_basepoint(r)
     val r_enc = ed_point_encode(big_r)
@@ -581,8 +575,8 @@ fn _pure_ed25519_sign_run(private_seed: [u8], public_key: [u8], message: [u8]) -
         else:
             sig.push(s[i - 32])
         i = i + 1
-    val wiped = digest.wiped + nonce_digest.wiped + _ed25519_wipe_u8(h) + _ed25519_wipe_u8(a) +
-        _ed25519_wipe_u8(prefix_msg) + _ed25519_wipe_u8(r_hash) + _ed25519_wipe_u8(r)
+    val wiped = digest.wiped + nonce_digest.wiped + _ed25519_wipe_u8(digest.output) + _ed25519_wipe_u8(a) +
+        _ed25519_wipe_u8(prefix_msg) + _ed25519_wipe_u8(nonce_digest.output) + _ed25519_wipe_u8(r)
     Ed25519SecretRunV1(output: sig, wiped: wiped)
 
 fn pure_ed25519_sign(private_seed: [u8], public_key: [u8], message: [u8]) -> [u8]:

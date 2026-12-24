@@ -62,22 +62,9 @@ static void sm_memcpy_rv(RuntimeValue *dst, const RuntimeValue *src, uint32_t n)
 
 /* --- Comparison --------------------------------------------------- */
 
-/* Compare two RuntimeValues for ordering.
- * Returns <0, 0, >0 (like strcmp).
- * We compare the raw int64_t bit-patterns so integers stay in numeric
- * order (tag bits are lowest 3, so two TAG_INT values compare correctly
- * after the shift inherent in the encoding). */
-static inline int sm_cmp(RuntimeValue a, RuntimeValue b)
-{
-    /* Fast path: raw numeric comparison on the 64-bit values.
-     * Works correctly for TAG_INT (values are shifted left 3, so
-     * ordering is preserved).  For heap/float/special tags the
-     * ordering is deterministic though not semantically meaningful
-     * beyond providing a stable total order. */
-    if (a < b) return -1;
-    if (a > b) return  1;
-    return 0;
-}
+/* <0, 0, >0 by value: numbers, boxed or not, and text by content. */
+extern RuntimeValue rt_native_cmp(RuntimeValue left, RuntimeValue right);
+static inline int sm_cmp(RuntimeValue a, RuntimeValue b) { return (int)rt_native_cmp(a, b); }
 
 /* --- Lookup: linear or binary search ------------------------------ */
 
@@ -125,7 +112,7 @@ static inline uint32_t sm_insert_index(int32_t result)
 
 static inline SortedMap *decode_btreemap(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (SortedMap *)0;
+    if (!HAS_HEADER(v)) return (SortedMap *)0;
     SortedMap *m = (SortedMap *)DECODE_PTR(v);
     if (!m || m->hdr.type != HEAP_BTREEMAP) return (SortedMap *)0;
     return m;
@@ -133,7 +120,7 @@ static inline SortedMap *decode_btreemap(RuntimeValue v)
 
 static inline SortedMap *decode_btreeset(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (SortedMap *)0;
+    if (!HAS_HEADER(v)) return (SortedMap *)0;
     SortedMap *m = (SortedMap *)DECODE_PTR(v);
     if (!m || m->hdr.type != HEAP_BTREESET) return (SortedMap *)0;
     return m;
@@ -200,7 +187,7 @@ static RuntimeValue sm_make_array(const RuntimeValue *items, uint32_t count)
 
 RuntimeValue __rt_btreemap_new(void)
 {
-    SortedMap *m = (SortedMap *)malloc(sizeof(SortedMap));
+    SortedMap *m = (SortedMap *)rt_object_alloc(sizeof(SortedMap));
     if (!m) return NIL_VALUE;
     runtime_heap_header_init(&m->hdr, HEAP_BTREEMAP);
     m->hdr.size = (uint32_t)sizeof(SortedMap);
@@ -349,7 +336,7 @@ RuntimeValue __rt_btreemap_drop(RV map)
 
 RuntimeValue __rt_btreeset_new(void)
 {
-    SortedMap *m = (SortedMap *)malloc(sizeof(SortedMap));
+    SortedMap *m = (SortedMap *)rt_object_alloc(sizeof(SortedMap));
     if (!m) return NIL_VALUE;
     runtime_heap_header_init(&m->hdr, HEAP_BTREESET);
     m->hdr.size = (uint32_t)sizeof(SortedMap);
