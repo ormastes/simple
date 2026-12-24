@@ -23,30 +23,20 @@ fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
     if data.is_nil() {
         return None;
     }
-    let len = crate::value::collections::rt_array_len(data);
-    if len >= 0 {
-        let mut out = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let value = crate::value::collections::rt_array_get(data, i);
-            if !value.is_int() {
-                return None;
-            }
-            let byte = value.as_int();
-            if !(0..=255).contains(&byte) {
-                return None;
-            }
-            out.push(byte as u8);
-        }
-        return Some(out);
+    // A null handle reads as an empty array.
+    if data.to_raw() & !7 == 0 || crate::value::collections::is_owned_array(data) {
+        return crate::value::collections::runtime_byte_array_to_vec(data);
     }
 
+    // C's text accessors take a value that is no text object for a C string
+    // pointer and hand it back as the data; never run `strlen` on one.
+    let ptr = crate::value::collections::rt_string_data(data);
+    if ptr.is_null() || ptr as u64 == data.to_raw() {
+        return None;
+    }
     let len = crate::value::collections::rt_string_len(data);
     if len < 0 {
         return None;
-    }
-    let ptr = crate::value::collections::rt_string_data(data);
-    if ptr.is_null() {
-        return if len == 0 { Some(Vec::new()) } else { None };
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
     Some(bytes.to_vec())
@@ -852,6 +842,19 @@ mod tests {
         assert_eq!(rt_rsa_pss_sha384_verify_checked(nil, nil, nil), -1);
         assert_eq!(rt_rsa_pss_sha512_verify_checked(nil, nil, nil), -1);
         assert_eq!(rt_ecdsa_p256_verify_checked(nil, nil, nil), -1);
+    }
+
+    #[test]
+    fn text_reads_as_its_bytes_and_a_bad_array_is_not_read_as_text() {
+        use crate::value::collections::{rt_array_new, rt_array_push, rt_string_new};
+        for text in ["", "r", "caf\u{e9}"] {
+            let value = unsafe { rt_string_new(text.as_ptr(), text.len() as u64) };
+            assert_eq!(runtime_byte_array_to_vec(value), Some(text.as_bytes().to_vec()));
+        }
+        let bad = rt_array_new(1);
+        assert!(rt_array_push(bad, RuntimeValue::from_int(256)));
+        assert_eq!(runtime_byte_array_to_vec(bad), None);
+        assert_eq!(runtime_byte_array_to_vec(RuntimeValue::from_int(1 << 20)), None);
     }
 
     #[test]

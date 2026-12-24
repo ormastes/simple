@@ -1,0 +1,36 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLowering/asm_and_targets.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An array literal keeps its elements after a non-fatal type warning
+
+Reproducer for `native_array_literal_empty_after_type_advisory_2026-12-24`.
+An element read from a `list` erases to `Any`; outside the critical profile
+MIR records that as a non-fatal `E-MIR-TYPE-Any` warning in `errors`. Array
+literal lowering compared `errors.len()` around each element and returned a
+constant 0 (a null length-0 array) when it grew, so `xs[0]` hit the bounds
+check. Sub-lowering guards now look only at fatal errors
+(`fatal_errors_since_v1`).
+
+The fixture is lowered with this tree's compiler, linked with this tree's C
+runtime and run; the expected text is what the interpreter prints. The link
+line uses Linux linker flags, so other hosts skip the case.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{AE_DIR, ae_run}
+
+describe "Array literal after a non-fatal type warning, native":
+    it "guards sub-lowerings on fatal errors only":
+        step("Read the array literal guard in the lowering source")
+        val source = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+        expect(source).to_contain("if self.fatal_errors_since_v1(errors_before):")
+        expect(source.contains("if self.errors.len() != errors_before:")).to_equal(false)
+    if host_os() != "linux":
+        skip("keeps every element like the interpreter does", "the link line uses Linux linker flags")
+    else:
+        it "keeps every element like the interpreter does":
+            step("Run the fixture: array and dict literals of list reads, and a constant list field literal as control")
+            expect(ae_run(file_read(AE_DIR + "list_literal_after_advisory.spl"), "list_literal_after_advisory")).to_equal("200 8 2\n200 8 2\n1 33 2\n")

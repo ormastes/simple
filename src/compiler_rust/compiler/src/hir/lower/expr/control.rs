@@ -5520,7 +5520,7 @@ impl Lowerer {
                 kind: PointerKind::Shared,
                 inner,
                 ..
-            }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. }))
+            }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. } | HirType::Dict { .. }))
                 || (self.module.types.same_declared_type(default_hir.ty, *inner)
                     && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
                         || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
