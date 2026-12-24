@@ -1,0 +1,65 @@
+# @cover src/lib/common/jwt/encode.spl
+# @cover src/lib/common/jwt/sign.spl
+# @cover src/lib/common/jwt/verify_policy_v1.spl
+"""The claims of a verified token are the text that was signed, also outside ASCII. A
+segment that is not UTF-8 is refused: with a replacement character two different claims
+could become equal.
+
+Row: jwt_base64url_decode_breaks_text_above_127_2026-12-24."""
+
+use std.spec
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.jwt.encode.{base64url_decode, base64url_encode, base64url_encode_bytes}
+use std.common.jwt.sign.{jwt_sign_eddsa, jwt_sign_hs256, jwt_verify_signature_eddsa, jwt_verify_signature_hs256}
+use std.common.jwt.verify.{verify_jwt_with_jwks}
+
+val KEY: [u8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+val NAMES = ["한글", "é", "è", "😀", "Ã©", "plain"]
+val REFUSED = "malformed JWT: segment is not UTF-8 text"
+
+fn claims(name: text) -> text:
+    "{" + "\"sub\":\"{name}\"" + "}"
+
+# Claims whose subject is one byte that is not UTF-8.
+fn raw_claims(byte: u8) -> [u8]:
+    var out = "{\"sub\":\"".bytes()
+    out.push(byte)
+    for b in "\"}".bytes(): out.push(b)
+    out
+
+fn outcome(result: Result<text, text>) -> text:
+    match result:
+        Ok(payload): payload
+        Err(reason): "refused: " + reason
+
+fn signed_part(alg: text, payload: [u8]) -> text:
+    base64url_encode("{" + "\"alg\":\"{alg}\",\"kid\":\"k\"" + "}") + "." + base64url_encode_bytes(payload)
+
+fn jwks() -> text:
+    val x = base64url_encode_bytes(ed25519_pubkey(KEY))
+    "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"x\":\"" + x + "\"}]}"
+
+describe "the text of a JWT":
+    it "comes back from its own encoder":
+        for name in NAMES:
+            expect(base64url_decode(base64url_encode(name))).to_equal(name)
+
+    it "is the signed text after each verification":
+        for name in NAMES:
+            val hs = jwt_sign_hs256(claims(name), KEY)
+            expect(outcome(jwt_verify_signature_hs256(hs, KEY))).to_equal(claims(name))
+            val ed = jwt_sign_eddsa(claims(name), KEY, "k").unwrap()
+            expect(outcome(jwt_verify_signature_eddsa(ed, ed25519_pubkey(KEY)))).to_equal(claims(name))
+            expect(outcome(verify_jwt_with_jwks(ed, jwks(), ["EdDSA"]))).to_equal(claims(name))
+
+    it "is refused when its bytes are not UTF-8, with a right signature":
+        for byte in [0xFFu8, 0xE9u8, 0xE8u8]:
+            val hs = signed_part("HS256", raw_claims(byte))
+            val hs_token = hs + "." + base64url_encode_bytes(hmac_sha256_bytes(KEY, hs.bytes()))
+            expect(outcome(jwt_verify_signature_hs256(hs_token, KEY))).to_equal("refused: " + REFUSED)
+            val ed = signed_part("EdDSA", raw_claims(byte))
+            val ed_token = ed + "." + base64url_encode_bytes(pure_ed25519_sign(KEY, ed25519_pubkey(KEY), ed.bytes()))
+            expect(outcome(jwt_verify_signature_eddsa(ed_token, ed25519_pubkey(KEY)))).to_equal("refused: " + REFUSED)
+            expect(outcome(verify_jwt_with_jwks(ed_token, jwks(), ["EdDSA"]))).to_equal("refused: " + REFUSED)
+            expect(base64url_decode(base64url_encode_bytes(raw_claims(byte)))).to_equal("")
