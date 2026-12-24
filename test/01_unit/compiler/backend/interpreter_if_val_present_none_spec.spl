@@ -1,0 +1,72 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `if val` over a present None is not entered
+
+`interp_if_val_dict_get_present_none_value_not_entered_2026-12-24` (the id
+says the opposite of the defect): the HIR interpreter entered the body of
+`if val x = d.get(k)` when the key held None, and of `if val x = xs.last()`
+when the last element was None. Decision 38, second point and its addition:
+for every read that answers "an element, or nothing" on a container of
+optionals, the body runs exactly when an element is there. One fixture runs
+on both lanes.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val IV_FIXTURE = "test/fixtures/compiler/if_val_present_none/accessors.spl"
+val IV_ALL = "0 11 0 | 0 11 0 | 0 11 0 | 0 11 0 | 0 11 0 | 7 7 9 | 5 1"
+
+fn iv_interpret(call: text) -> text:
+    val source = file_read(IV_FIXTURE) + "\nfn main() -> text:\n    " + call + "\n"
+    val ast = parse_full_frontend(source, "iv.spl", "iv", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("iv.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "if val over a read of a container of optionals, interpreter":
+    it "skips a None last element":
+        expect(iv_interpret("by_last()")).to_equal("0 11 0")
+
+    it "skips a None first element":
+        expect(iv_interpret("by_first()")).to_equal("0 11 0")
+
+    it "skips a popped None":
+        expect(iv_interpret("by_pop()")).to_equal("0 11 0")
+
+    it "skips a None at an index":
+        expect(iv_interpret("by_get()")).to_equal("0 11 0")
+
+    it "skips a key that holds None":
+        expect(iv_interpret("by_dict_get()")).to_equal("0 11 0")
+
+    it "takes the else branch and the default of ??":
+        expect(iv_interpret("by_else()")).to_equal("7 7 9")
+
+    it "ends a while val at a popped None":
+        expect(iv_interpret("by_while()")).to_equal("5 1")
+
+describe "if val over a read of a container of optionals, native":
+    if host_os() != "linux":
+        skip("gives the same answers", "the link line uses Linux linker flags")
+    else:
+        it "gives the same answers":
+            expect(native_program_output(file_read(IV_FIXTURE) + "\nfn main() -> i64:\n    print report()\n    0\n", "if_val_present_none")).to_equal(IV_ALL + "\n")
