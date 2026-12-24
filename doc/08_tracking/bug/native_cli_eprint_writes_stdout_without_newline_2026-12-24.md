@@ -1,5 +1,7 @@
 # Stage-2-built tool prints _cli_eprint text on stdout with no newline
 
+**Status:** OPEN (P2)
+
 - Severity: P2, open
 - Found: 2026-12-24, lane rel100-smf-run
 
