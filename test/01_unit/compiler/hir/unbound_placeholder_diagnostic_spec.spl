@@ -11,6 +11,8 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.common.config.{Logger}
+use compiler.types.type_infer.inference.*
+use compiler.types.type_infer.context.*
 
 fn lower_errors(name: text, src: text) -> [text]:
     val parsed = parse_full_frontend(src, name, name, Logger(level: 0))
@@ -21,9 +23,22 @@ fn lower_errors(name: text, src: text) -> [text]:
         msgs.push(e.message)
     msgs
 
+fn type_errors(src: text) -> [text]:
+    val parsed = parse_full_frontend(src, "ph_type.spl", "ph_type", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ph_type.spl")
+    val module = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        msgs.push(e.message)
+    var context = HmInferContext.new()
+    context.infer_module(module)
+    for e in context.errors:
+        msgs.push("{e}")
+    msgs
+
 describe "unbound numbered placeholder diagnostic":
     it "reports the placeholder rule and explicit lambda hint for bare _1":
-        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn show(v: i64) -> i64: v\nfn main() -> i64:\n    show(ap(_1, 4))\n"
+        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn main() -> i64:\n    ap(_1, 4)\n"
         val msgs = lower_errors("ph_unbound_1.spl", src)
         expect(msgs.len() > 0).to_equal(true)
         expect(msgs[0]).to_contain("E-HIR-PLACEHOLDER-001")
@@ -31,7 +46,7 @@ describe "unbound numbered placeholder diagnostic":
         expect(msgs[0]).to_contain("explicit lambda")
 
     it "reports the same rule for multi-digit numbered placeholders like _12":
-        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn show(v: i64) -> i64: v\nfn main() -> i64:\n    show(ap(_12, 4))\n"
+        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn main() -> i64:\n    ap(_12, 4)\n"
         val msgs = lower_errors("ph_unbound_12.spl", src)
         expect(msgs.len() > 0).to_equal(true)
         expect(msgs[0]).to_contain("E-HIR-PLACEHOLDER-001")
@@ -53,3 +68,12 @@ describe "unbound numbered placeholder diagnostic":
         val msgs = lower_errors("ph_bare.spl", "fn main() -> i64:\n    _\n")
         expect(msgs.len() > 0).to_equal(true)
         expect(msgs[0]).to_contain("unresolved name: _")
+
+describe "a placeholder in an argument that takes no function":
+    # The place of the callback is decided without the types (decision 27);
+    # the types only refuse it.
+    it "is an error where the callback was made":
+        val decls = "fn ap(f: i64, x: i64) -> i64: f + x\nfn show(v: i64) -> i64: v\nfn take(f: fn(i64) -> i64) -> i64: f(4)\nfn main() -> i64:\n    "
+        expect(type_errors(decls + "show(ap(_1, 4))\n").len() > 0).to_equal(true)
+        expect(type_errors(decls + "take(show(_1 + 1))\n").len() > 0).to_equal(true)
+        expect(type_errors(decls + "take(ap(_1, 4))\n").len()).to_equal(0)
