@@ -6,7 +6,7 @@
 
 use std.spec.{describe, it, expect}
 use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, smf_object_image_from_parts_v1, SmfObjectImageNotesV1}
-use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1, SmfImagePlanV1}
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
 use compiler.backend.linker.smf_meta.{smf_meta_section_bytes}
 use compiler.driver.smf_writer.{SmfDependencyEntry, serialize_smf_dependencies}
@@ -174,9 +174,30 @@ describe "SMF object image writer":
         expect(res.unwrap_err()).to_contain("SMF module demo: ")
         expect(res.unwrap_err()).to_contain("rt_println")
 
-    it "refuses an object with no entry function instead of writing one that cannot start":
-        val res = smf_object_image_from_bytes_v1("demo", _object("helper", 4), "linux", "x86_64", _notes())
-        expect(res.unwrap_err()).to_contain("SMF module demo: no entry function")
+    it "writes a library module (no main) with its symbols; the plan has no entry to run":
+        val smf = smf_object_image_from_bytes_v1("demo", _object("helper", 4), "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.entry_offset).to_equal(0 - 1)
+        var has_helper = false
+        for symbol in plan.symbols:
+            if symbol.name == "helper":
+                has_helper = true
+        expect(has_helper).to_equal(true)
+
+    it "refuses to link an image built for another architecture, relocations or not":
+        val smf = smf_object_image_from_bytes_v1("lib", _library_module("__simple_main"), "linux", "x86_64", _notes()).unwrap()
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.relocs.len()).to_equal(0)
+        expect(plan.platform_code).to_equal(1)
+        val foreign = SmfImagePlanV1(data: plan.data, symbols: plan.symbols, relocs: plan.relocs,
+            section_base: plan.section_base, section_file_offset: plan.section_file_offset,
+            section_size: plan.section_size, host_names: plan.host_names, host_symbols: plan.host_symbols,
+            got_symbols: plan.got_symbols, host_of_symbol: plan.host_of_symbol,
+            got_of_symbol: plan.got_of_symbol, veneer_base: plan.veneer_base, got_base: plan.got_base,
+            names_base: plan.names_base, code_end: plan.code_end, rodata_end: plan.rodata_end,
+            total: plan.total, entry_offset: plan.entry_offset, init_offsets: plan.init_offsets,
+            x86_64: false, platform_code: plan.platform_code)
+        expect(smf_image_link_v1(foreign, 0x10000000, [], 0).unwrap_err()).to_contain("not built for x86_64")
 
     it "refuses a Mach-O object by name":
         val macho: [u8] = [0xcf as u8, 0xfa as u8, 0xed as u8, 0xfe as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

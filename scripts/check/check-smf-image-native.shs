@@ -17,20 +17,55 @@
 # --runner     simple_smf_run built from src/app/smf_run/main.spl.
 # --work       scratch directory INSIDE the checkout (default build/smf_image_native).
 #
+#   sh scripts/check/check-smf-image-native.shs --check-table <simple_smf_run>
+# Only checks the UNSTRIPPED runner against the generated name table
+# (src/runtime/runtime_alloc_observer.c): every listed name must have an
+# address in the binary (or be a libc/libm import). Needs llvm-nm or nm. The
+# full run does the same check first.
+#
 # Run from the repository root. Verdict is the last line:
 # PASS — <n> check(s) ... exit 0 / FAIL — ... exit 1 / ERROR — nothing was checked exit 2.
 set -u
-RUNNER=""; COMPILER=""; OBJ2SMF=""; WORK="build/smf_image_native"
+RUNNER=""; COMPILER=""; OBJ2SMF=""; WORK="build/smf_image_native"; TABLE_ONLY=0
+TABLE_SOURCE=src/runtime/runtime_alloc_observer.c
+# check_table <runner>: prints one verdict line; 0 pass, 1 fail, 2 nothing checked.
+check_table() {
+    NM=$(command -v llvm-nm || command -v nm) || { echo "ERROR — nothing was checked (no llvm-nm or nm)"; return 2; }
+    [ -f "$TABLE_SOURCE" ] && [ -x "$1" ] || { echo "ERROR — nothing was checked (need $TABLE_SOURCE and an executable runner)"; return 2; }
+    t=$(mktemp) || return 2
+    /usr/bin/grep '^    SPL_HOST_SYMBOL_ROW(' "$TABLE_SOURCE" | sed -E 's/.*, ([A-Za-z0-9_]+)\).*/\1/' | LC_ALL=C sort -u > "$t.table"
+    # Defined symbols and strong imports (libc, libm). A weak undefined entry
+    # (w, v) is exactly a listed name with no address.
+    # A weak undefined entry counts only when a shared library the runner loads
+    # defines the name (libm's fmodf); otherwise it is 0 when the program runs.
+    { "$NM" "$1" 2>/dev/null | awk 'NF >= 2 && $(NF - 1) != "w" && $(NF - 1) != "v" { print $NF }'
+      for lib in $(ldd "$1" 2>/dev/null | awk '$3 ~ /^\// { print $3 }'); do
+          "$NM" -D --defined-only "$lib" 2>/dev/null | awk 'NF >= 3 { print $NF }'
+      done; } | sed 's/@.*//' | LC_ALL=C sort -u > "$t.have"
+    listed=$(wc -l < "$t.table" | tr -d ' ')
+    if [ "$listed" -eq 0 ] || ! /usr/bin/grep -qx 'spl_host_symbol_address_v1' "$t.have"; then
+        rm -f "$t" "$t.table" "$t.have"
+        echo "ERROR — nothing was checked (no table rows, or $1 is stripped or holds no loader)"; return 2
+    fi
+    lacking=$(LC_ALL=C comm -23 "$t.table" "$t.have" | tr '\n' ' ')
+    rm -f "$t" "$t.table" "$t.have"
+    if [ -n "$lacking" ]; then
+        echo "FAIL — $listed listed name(s) checked in $1, no address for: $lacking(root its runtime member in smf_mmap_native.spl, or run check-smf-host-symbol-table.shs --refresh-absent)"; return 1
+    fi
+    echo "PASS — $listed listed name(s) checked, each has an address in $1"
+}
 while [ $# -gt 0 ]; do
     case "$1" in
         --runner) RUNNER=$2; shift 2 ;;
         --compiler) COMPILER=$2; shift 2 ;;
         --obj2smf) OBJ2SMF=$2; shift 2 ;;
         --work) WORK=$2; shift 2 ;;
+        --check-table) RUNNER=$2; TABLE_ONLY=1; shift 2 ;;
         *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
     esac
 done
 PROGRAMS=test/fixtures/smf_image/programs
+if [ "$TABLE_ONLY" -eq 1 ]; then check_table "$RUNNER"; exit $?; fi
 if [ ! -x "$RUNNER" ] || [ ! -x "$COMPILER" ] || [ ! -d "$PROGRAMS" ]; then
     echo "ERROR — nothing was checked (need executable --runner and --compiler, run from the repository root)"; exit 2
 fi
@@ -40,6 +75,10 @@ fi
 mkdir -p "$WORK" || { echo "ERROR — nothing was checked (cannot create $WORK)"; exit 2; }
 
 checked=0; failed=""
+checked=$((checked + 1))
+table_verdict=$(check_table "$RUNNER"); table_rc=$?
+echo "  name table: $table_verdict"
+[ $table_rc -eq 0 ] || failed="$failed name-table"
 # one <name> <entry file under programs/> <expected exit> <expected stdout line, or empty>
 # The entry's whole directory is copied, so files it imports come along.
 one() {
@@ -75,7 +114,7 @@ one() {
     rc=$?
     out=$(head -1 "$WORK/$name.out")
     echo "  $name: exit=$rc stdout='$out' smf=$(wc -c < "$smf" | tr -d ' ') bytes"
-    if [ $rc -ne "$want_rc" ] || [ "$out" != "$want_out" ]; then
+    if [ $rc -ne "$want_rc" ] || { [ "$want_out" != "(message)" ] && [ "$out" != "$want_out" ]; }; then
         echo "  $name: expected exit=$want_rc stdout='$want_out'; stderr: $(head -1 "$WORK/$name.err" | cut -c1-200)"
         failed="$failed $name"
     fi
@@ -105,9 +144,35 @@ stopped() { # name: stderr names the symbol and stdout has no line after the sto
     fi
 }
 stopped lazycall after
+# std through the runtime's hash functions, and a compiler-emitted rt_any_lt.
+one sha sha.spl 0 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+one anylt anylt.spl 0 "anylt 3 apple"
+# A library module (no main) compiles to SMF; the runner refuses to run it.
+# "(message)": the runner's own error text, checked below on either stream.
+one lib lib/three.spl 1 "(message)"
+checked=$((checked + 1))
+if ! cat "$WORK/lib.out" "$WORK/lib.err" | /usr/bin/grep -q 'defines no main'; then
+    echo "  lib: expected the runner to say the file defines no main"; failed="$failed lib(message)"
+fi
 # A module initializer that fails: main must not run.
 one initfail initfail/app.spl 1 ""
 stopped initfail 'main ran'
+
+# A file for another architecture (header arch byte 7 set to aarch64): refused
+# before anything is mapped, relocations or not.
+checked=$((checked + 1))
+header=$(LC_ALL=C /usr/bin/grep -abo 'SMF' "$WORK/a.smf" 2>/dev/null | tail -1 | cut -d: -f1)
+if [ -n "$header" ]; then
+    cp "$WORK/a.smf" "$WORK/wrongarch.smf"
+    printf '\001' | dd of="$WORK/wrongarch.smf" bs=1 seek=$((header + 7)) conv=notrunc 2>/dev/null
+    "$RUNNER" "$WORK/wrongarch.smf" > "$WORK/wrongarch.out" 2> "$WORK/wrongarch.err"
+    rc=$?
+    message=$(cat "$WORK/wrongarch.out" "$WORK/wrongarch.err" | head -1 | cut -c1-160)
+    echo "  wrong architecture: exit=$rc message='$message'"
+    if [ $rc -ne 1 ] || ! echo "$message" | /usr/bin/grep -q 'another machine'; then failed="$failed wrongarch"; fi
+else
+    echo "  wrong architecture: a.smf has no header to patch"; failed="$failed wrongarch"
+fi
 
 # Damaged files: an error message and exit 1, never a signal.
 damaged() { # label file
@@ -148,4 +213,4 @@ fi
 
 if [ "$checked" -eq 0 ]; then echo "ERROR — nothing was checked"; exit 2; fi
 if [ -n "$failed" ]; then echo "FAIL — $checked check(s) run, failed:$failed"; exit 1; fi
-echo "PASS — $checked check(s): 11 programs compiled to SMF and run natively; damaged and code-only files rejected with an error"
+echo "PASS — $checked check(s): 14 programs compiled to SMF and run natively; name table, library, wrong-architecture, damaged and code-only files checked"

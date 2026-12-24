@@ -53,3 +53,7 @@ ever bind (`module_loader_compat.spl`, "Unresolved symbol at index").
 - aarch64, COFF/Windows: see the header of `smf_image_exec.spl`.
 - No dependency order between module initializers (same as the native entry).
 - Program arguments are not forwarded to a loaded `main`.
+
+## After review of 98db7ccfbc3
+
+a module without main is written as an image without an entry (library module) instead of being refused, and simple_smf_run refuses to RUN it (the file defines no main). Library readers checked with the same file in both layouts (pub fn three, pub fn four): native-build --emit-shared and native-build -o on the .smf answer SCV-E-ADMISSION extra-root-admitted-nothing for both; smf_artifact_has_export is false for three, four and main in both and smf_dlopen_bytes answers admitted smf bytes required for both. The old code-only file held the single symbol main and no export, so no reader lost anything. The loader now checks the architecture always and the platform before a run. Harness: PASS, 23 checks, 14 programs (new: sha256 through std, rt_any_lt, library module, wrong-architecture file).

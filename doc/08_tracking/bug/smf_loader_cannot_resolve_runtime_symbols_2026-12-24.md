@@ -35,3 +35,7 @@ error naming it. `moduleloader_execute_smf` and `simple_smf_run` use this path.
   the runner's process.
 - The lazy loader (`loader/module_loader.spl`) and the grouped Phase 4 route
   are unchanged.
+
+## After review of 98db7ccfbc3
+
+the family exclusions are gone; a name is left out only when the hosted ELF runtime has no address for it (scripts/check/smf_host_symbol_absent_elf.txt, generated from libsimple_rt.a). Weak table references do not take archive members into the binary, so the loader roots one function of each member it does not use itself (smf_mmap_native.spl) and check-smf-image-native.shs --check-table verifies the BUILT runner: PASS, 1573 listed names, each has an address. Runner 1,496,104 bytes stripped (1,159,944 before). Still out, although a native program can link them: 270 names of members built in some runtime profiles only (runtime_dynload with spl_dlopen and rt_cuda_*, platform/async_driver, counterpart_abi_runtime); a root would fail the link of a loader binary in a profile without them. A call to one stops with the error naming it. Listing them needs retained_symbols on the link line, chosen by profile.

@@ -46,7 +46,7 @@ use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_write_exec
     native_make_executable, native_make_ro, native_flush_icache,
     native_free_exec_memory, native_call_function_0, native_host_symbol_address}
 use compiler.backend.linker.smf_meta.{smf_meta_entry_named}
-use std.io_runtime.{file_read_bytes}
+use std.io_runtime.{file_read_bytes, host_os, host_arch}
 
 val SMF_IMAGE_PAGE: i64 = 4096
 val SMF_IMAGE_VENEER_SIZE: i64 = 16
@@ -68,6 +68,9 @@ pub struct SmfImagePlanV1:
     host_symbols: [i64]
     # GOT slot index per symbol index (host symbols and GotRel32 targets).
     got_symbols: [i64]
+    # Per symbol index: its place in host_symbols / got_symbols, or -1.
+    host_of_symbol: [i64]
+    got_of_symbol: [i64]
     veneer_base: i64
     got_base: i64
     # NUL-terminated host names, read by the trap of a name with no address.
@@ -75,23 +78,18 @@ pub struct SmfImagePlanV1:
     code_end: i64
     rodata_end: i64
     total: i64
+    # Offset of `main`, or -1: a library image, which is not run.
     entry_offset: i64
     # Module initializers (`__module_init*`), sorted by name; they run before
     # main, as the native entry shim runs them.
     init_offsets: [i64]
     x86_64: bool
+    # Header platform code (Platform: 1 Linux, 2 Windows, 3 macOS, 4 FreeBSD).
+    platform_code: i64
 
 fn _smf_image_align(value: i64, alignment: i64) -> i64:
     val a = if alignment <= 1: 1 else: alignment
     ((value + a - 1) / a) * a
-
-fn _smf_image_index_of(items: [i64], wanted: i64) -> i64:
-    var i = 0
-    while i < items.len():
-        if items[i] == wanted:
-            return i
-        i = i + 1
-    -1
 
 # Lay out the image of one SMF. Pure: reads `data` only.
 # reason: raw SMF file bytes in, layout plan or loader diagnostic out
@@ -147,6 +145,11 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
     var host_names: [text] = []
     var host_symbols: [i64] = []
     var got_symbols: [i64] = []
+    var host_of_symbol: [i64] = []
+    var got_of_symbol: [i64] = []
+    for _symbol in symbols:
+        host_of_symbol.push(-1)
+        got_of_symbol.push(-1)
     for reloc in relocs:
         val target = reloc.symbol_index
         if target < 0 or target >= symbols.len():
@@ -156,7 +159,8 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
         if undefined:
             if symbol.name == "":
                 return Err("SMF relocation targets an unnamed undefined symbol (index {target})")
-            if _smf_image_index_of(host_symbols, target) < 0:
+            if host_of_symbol[target] < 0:
+                host_of_symbol[target] = host_symbols.len()
                 host_symbols.push(target)
                 host_names.push(symbol.name)
         else:
@@ -165,7 +169,8 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
                 return Err("SMF symbol {symbol.name} is in section {target_section}, which is not code or data")
             if symbol.offset < 0 or symbol.offset > sizes[target_section]:
                 return Err("SMF symbol {symbol.name} offset {symbol.offset} is outside section {target_section}")
-        if (undefined or reloc.reloc_type == 4) and _smf_image_index_of(got_symbols, target) < 0:
+        if (undefined or reloc.reloc_type == 4) and got_of_symbol[target] < 0:
+            got_of_symbol[target] = got_symbols.len()
             got_symbols.push(target)
 
     var offset = 0
@@ -235,16 +240,14 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
             if symbol.offset < 0 or symbol.offset >= sizes[entry_section]:
                 return Err("SMF entry point 'main' offset {symbol.offset} is outside its code section")
             entry_offset = bases[entry_section] + symbol.offset
-    if entry_offset < 0:
-        return Err("SMF entry point 'main' not found")
     val arch_byte = reader.header.arch.to_u8() as i64
     Ok(SmfImagePlanV1(data: data, symbols: symbols, relocs: relocs,
         section_base: bases, section_file_offset: file_offsets, section_size: sizes,
-        host_names: host_names, host_symbols: host_symbols, got_symbols: got_symbols,
+        host_names: host_names, host_symbols: host_symbols, got_symbols: got_symbols, host_of_symbol: host_of_symbol, got_of_symbol: got_of_symbol,
         veneer_base: veneer_base, got_base: got_base, names_base: names_base, code_end: code_end,
         rodata_end: rodata_end, total: total, entry_offset: entry_offset,
         init_offsets: init_offsets,
-        x86_64: arch_byte == 0))
+        x86_64: arch_byte == 0, platform_code: reader.header.platform.to_u8() as i64))
 
 # Relocated bytes of a planned image mapped at `base`. `host_addrs` holds one
 # address per plan.host_names entry; 0 = the runtime does not offer the name.
@@ -260,8 +263,8 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
         return Err("SMF image base address is invalid")
     if host_addrs.len() != plan.host_names.len():
         return Err("SMF image needs {plan.host_names.len()} runtime addresses, got {host_addrs.len()}")
-    if (plan.relocs.len() > 0 or plan.host_names.len() > 0) and not plan.x86_64:
-        return Err("SMF image relocation is implemented for x86_64 only")
+    if not plan.x86_64:
+        return Err("SMF image is not built for x86_64: the loader runs x86_64 code only")
     var image: [u8] = []
     var fill = 0
     while fill < plan.total:
@@ -282,7 +285,7 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
     var slot = 0
     while slot < plan.got_symbols.len():
         val symbol_index = plan.got_symbols[slot]
-        val host = _smf_image_index_of(plan.host_symbols, symbol_index)
+        val host = plan.host_of_symbol[symbol_index]
         var address = 0
         if host >= 0:
             address = host_addrs[host]
@@ -318,7 +321,7 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
             image[name_at + name_k] = name_bytes[name_k]
             name_k = name_k + 1
         var jump_at = at
-        var jump_slot = plan.got_base + _smf_image_index_of(plan.got_symbols, plan.host_symbols[veneer]) * 8
+        var jump_slot = plan.got_base + plan.got_of_symbol[plan.host_symbols[veneer]] * 8
         if host_addrs[veneer] == 0:
             if trap_addr == 0:
                 return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
@@ -352,12 +355,12 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
         val place_offset = plan.section_base[source] + reloc.offset
         val place = base + place_offset
         val symbol = plan.symbols[reloc.symbol_index]
-        val host = _smf_image_index_of(plan.host_symbols, reloc.symbol_index)
+        val host = plan.host_of_symbol[reloc.symbol_index]
         var target = 0
         if host >= 0 and host_addrs[host] == 0 and reloc.reloc_type != 3:
             return Err("SMF image uses runtime symbol {symbol.name} by address, and it is not offered to loaded code")
         if reloc.reloc_type == 4:
-            target = base + plan.got_base + _smf_image_index_of(plan.got_symbols, reloc.symbol_index) * 8
+            target = base + plan.got_base + plan.got_of_symbol[reloc.symbol_index] * 8
         elif host >= 0:
             if reloc.reloc_type == 1:
                 target = host_addrs[host]
@@ -398,6 +401,11 @@ pub fn smf_image_execute_main_v1(path: text) -> Result<i64, text>:
     val plan = match smf_image_plan_v1(data):
         case Ok(value): value
         case Err(message): return Err("SMF load failed for {path}: {message}")
+    if plan.entry_offset < 0:
+        return Err("SMF load failed for {path}: the file defines no main (a library module); there is nothing to run")
+    val host_platform = if host_os() == "linux": 1 elif host_os() == "freebsd": 4 else: -1
+    if not plan.x86_64 or host_arch() != "x86_64" or plan.platform_code != host_platform:
+        return Err("SMF load failed for {path}: the file is built for another machine or system (platform code {plan.platform_code}); this loader runs x86_64 code of the host system only")
     var host_addrs: [i64] = []
     for name in plan.host_names:
         host_addrs.push(native_host_symbol_address(name))

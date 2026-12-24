@@ -5,15 +5,16 @@
 # The generated table in src/runtime/runtime_alloc_observer.c is the ONLY way code loaded from an SMF
 # (simple_smf_run, `simple run x.smf`) reaches the host runtime: the loader
 # resolves an undefined symbol through spl_host_symbol_address_v1 and nothing
-# else (no dlsym). A name missing from the table is a load error, so a runtime
+# else (no dlsym). A call to a name missing from the table stops the loaded
+# program, so a runtime
 # helper the backend starts to emit must not be forgotten. The table is
 # GENERATED from two existing lists, never edited by hand:
 #   1. `extern fn` declarations in src/lib/**/*.spl (what a program can call
 #      through the standard library), runtime prefixes only;
 #   2. "rt_*" names the native backend emits (string literals in 50.mir,
 #      60.mir_opt and 70.backend, interpreter files excluded);
-# plus the libc/libm helpers LLVM lowers to. Some families are left out (see
-# EXCLUDED): a loaded program that needs one gets an error naming the symbol.
+# plus the libc/libm helpers LLVM lowers to, minus the names the hosted ELF
+# runtime does not define (see ABSENT).
 #
 #   sh scripts/check/check-smf-host-symbol-table.shs             verify
 #   sh scripts/check/check-smf-host-symbol-table.shs --generate  rewrite the table
@@ -30,11 +31,25 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TABLE=src/runtime/runtime_alloc_observer.c
 BEGIN_MARK='/* BEGIN GENERATED host symbol table (check-smf-host-symbol-table.shs --generate) */'
 END_MARK='/* END GENERATED host symbol table */'
-# Left out on purpose: display, GPU, audio, physics and network families,
-# privilege and hardware access, and the compiler's own JIT. Nothing here is a
-# sandbox (loaded code is native code in this process); the list only keeps
-# the table, and the runtime functions it holds in the binary, small.
-EXCLUDED='^rt_(sdl|sdl2|sdl3|gpu|winit|glfw|audio|rocm|vulkan|vk|opencl|cuda|metal|font|engine2d|gui|browser|image|fb|editor|http|socket|tcp|udp|net|tls|tls13|epoll|kqueue|driver|simpleos|sosix|torch|webgpu|window|opengl|wgpu|directx|d3d12|oneapi|intel|lyon|rapier2d|gamepad|tile|ssh|sftp|dh|mlkem|rsa|privspawn|privcred|ptrace|sandbox|mmio|dma|serial|hal|windows|win|riscv64|arm|swi|cranelift|jit|ast|dwarf|mcp|counterpart|package|workspace|coverage|debug)_'
+# Names the hosted ELF runtime has no address for in a binary that holds the
+# loader: other platforms' functions, optional backends that are not built
+# in, and the functions of archive members that exist in some runtime
+# profiles only (PROFILE_ONLY). They get no row; a loaded program that calls
+# one stops with an error naming it. Nothing else is left out: a loaded
+# program may link what a `simple run` program may call (the table is not a
+# sandbox). --refresh-absent <libsimple_rt.a> rewrites the list (needs
+# llvm-nm or nm); check-smf-image-native.shs --check-table verifies on a
+# built runner that every listed name has an address.
+#
+# PROFILE_ONLY: the loader roots one function of every other member
+# (smf_mmap_native.spl). A root of these would fail the link of a loader
+# binary in a profile that does not build them (runtime_c_sources.sdn:
+# runtime_dynload only with include_dynload, it holds spl_dlopen and
+# rt_cuda_*; platform/async_driver not in core_c; counterpart_abi_runtime not
+# in native_cpp). Listing them needs a link-line change that knows the
+# profile (retained_symbols in archive_retention.spl).
+PROFILE_ONLY='runtime_dynload.o platform_async_driver.o counterpart_abi_runtime.o'
+ABSENT=scripts/check/smf_host_symbol_absent_elf.txt
 # libc/libm names LLVM emits calls to, and runtime entry points the backend
 # calls that carry no rt_ prefix.
 EXTRAS='memcpy memmove memset memcmp fmod fmodf pow sqrt sin cos tan exp log floor ceil round trunc print_raw sys_get_args spl_str_slice'
@@ -51,7 +66,33 @@ names() {
             find "$d" -name '*.spl' ! -name 'interpreter*' -exec /usr/bin/grep -hoE '"(rt|__simple_rt|__simple_intrinsic)_[a-z0-9_]+"' {} + | tr -d '"'
         done
         for n in $EXTRAS; do echo "$n"; done
-    } | /usr/bin/grep -vE "$EXCLUDED" | /usr/bin/grep -vE '_$' | sort -u
+    } | /usr/bin/grep -vE '_$' | sort -u > "${TMPDIR:-/tmp}/smf-host-names.$$"
+    if [ -f "$1/$ABSENT" ]; then
+        /usr/bin/grep -vE '^(#|$)' "$1/$ABSENT" | sort -u | comm -23 "${TMPDIR:-/tmp}/smf-host-names.$$" -
+    else
+        cat "${TMPDIR:-/tmp}/smf-host-names.$$"
+    fi
+    rm -f "${TMPDIR:-/tmp}/smf-host-names.$$"
+}
+
+# refresh_absent <root> <archive>: every candidate name that the archive's
+# members outside PROFILE_ONLY (and libc/libm, taken from EXTRAS) do not define.
+refresh_absent() {
+    NM=$(command -v llvm-nm || command -v nm) || { echo "ERROR — nothing was checked (no llvm-nm or nm)"; return 2; }
+    [ -f "$2" ] || { echo "ERROR — nothing was checked ($2 is missing)"; return 2; }
+    tmp=$(mktemp) || return 2
+    { "$NM" --defined-only "$2" 2>/dev/null | awk -v skip=" $PROFILE_ONLY " '
+          /:$/ { member = $0; sub(/:$/, "", member); next }
+          NF == 3 && $2 ~ /^[TDBRWV]$/ && index(skip, " " member " ") == 0 { print $3 }'
+      for n in $EXTRAS; do echo "$n"; done; } | sort -u > "$tmp.defined"
+    [ -s "$tmp.defined" ] || { rm -f "$tmp" "$tmp.defined"; echo "ERROR — nothing was checked (no symbols read from $2)"; return 2; }
+    mv "$1/$ABSENT" "$tmp.old" 2>/dev/null
+    names "$1" > "$tmp.all"
+    { echo "# Names std or the backend can reference that the hosted ELF runtime does not define"
+      echo "# outside its profile-only members. Generated: check-smf-host-symbol-table.shs --refresh-absent <libsimple_rt.a>"
+      comm -23 "$tmp.all" "$tmp.defined"; } > "$1/$ABSENT"
+    echo "PASS — $(/usr/bin/grep -vc '^#' "$1/$ABSENT") absent name(s) of $(wc -l < "$tmp.all" | tr -d ' ') candidates written to $ABSENT"
+    rm -f "$tmp" "$tmp.defined" "$tmp.all" "$tmp.old"
 }
 
 # render: names on stdin -> the C include on stdout.
@@ -113,6 +154,7 @@ selftest() {
     printf 'extern fn rt_alpha(x: i64) -> i64\nextern fn rt_sdl2_open() -> i64\nextern fn lua_x() -> i64\n' > "$d/src/lib/a.spl"
     printf 'val n = "rt_beta"\n' > "$d/src/compiler/50.mir/b.spl"
     printf 'val n = "rt_gamma"\n' > "$d/src/compiler/50.mir/interpreter_x.spl"
+    mkdir -p "$d/scripts/check"; printf '# absent\nrt_sdl2_open\n' > "$d/$ABSENT"
     printf '%s\n%s\n' "$BEGIN_MARK" "$END_MARK" > "$d/$TABLE"
     names "$d" | render | splice "$d/$TABLE"
     fails=0
@@ -130,6 +172,7 @@ selftest() {
 
 case "${1:-}" in
     --selftest) selftest; exit $? ;;
+    --refresh-absent) refresh_absent "$ROOT" "${2:-}"; exit $? ;;
     --generate) names "$ROOT" | render | splice "$ROOT/$TABLE"; echo "PASS — $(names "$ROOT" | wc -l | tr -d ' ') name(s) written to $TABLE"; exit 0 ;;
     "") selftest > /dev/null || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }; verify "$ROOT"; exit $? ;;
     *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
