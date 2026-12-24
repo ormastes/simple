@@ -338,13 +338,46 @@ impl Lowerer {
             return expr;
         }
         let Some(inner) = self.module.types.optional_inner(expr.ty) else { return expr };
-        HirExpr {
+        let checked = HirExpr {
             kind: HirExprKind::BuiltinCall {
                 name: "rt_unwrap_or_trap".to_string(),
-                args: vec![expr],
+                args: vec![expr.clone()],
+            },
+            ty: inner,
+        };
+        // The checked helper also opens a `Result`, so a present `Result`
+        // element is read as the word it is (`f.is_ok()` was false for
+        // `Ok(3)`); only the absent one goes to the helper, which stops.
+        if !matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name == "Result") {
+            return checked;
+        }
+        HirExpr {
+            kind: HirExprKind::If {
+                condition: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_is_some".to_string(),
+                        args: vec![expr.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                }),
+                then_branch: Box::new(HirExpr { kind: expr.kind, ty: inner }),
+                else_branch: Some(Box::new(checked)),
             },
             ty: inner,
         }
+    }
+
+    /// The element type behind `ty` (`T` or `T?`) answers `method` itself:
+    /// it declares the method, or it is a `Result` and the method is one of
+    /// `Result` (every Option reader but the two presence tests).
+    fn element_answers(&self, ty: TypeId, method: &str) -> bool {
+        let element = self.module.types.optional_inner(ty).unwrap_or(ty);
+        let result_method = matches!(
+            method,
+            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "and_then" | "or_else"
+        );
+        self.has_declared_user_method(element, method)
+            || (result_method && matches!(self.module.types.get(element), Some(HirType::Enum { name, .. }) if name == "Result"))
     }
 
     fn has_declared_user_method(&self, ty: TypeId, method: &str) -> bool {
@@ -994,6 +1027,8 @@ impl Lowerer {
     /// The tested accessor binding behind the checked read `expr`.
     fn tested_accessor_subject(expr: &HirExpr, ctx: &FunctionContext) -> Option<usize> {
         match &expr.kind {
+            // The `Result` form of `tested_accessor_payload`.
+            HirExprKind::If { else_branch: Some(checked), .. } => Self::tested_accessor_subject(checked, ctx),
             HirExprKind::BuiltinCall { name, args } if name == "rt_unwrap_or_trap" => match args.as_slice() {
                 [HirExpr { kind: HirExprKind::Local(index), .. }] if ctx.tested_accessor_locals.contains(index) => Some(*index),
                 _ => None,
@@ -2432,6 +2467,11 @@ impl Lowerer {
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
+        // `p.unwrap()` with `p` a tested accessor binding whose element
+        // answers `unwrap` itself (a `Result`, or a type that declares the
+        // method): the call is the element's, on the checked payload.
+        let own_method = self.element_answers(receiver_hir.ty, method);
+        let receiver_hir = if own_method { self.tested_accessor_payload(receiver_hir, ctx) } else { receiver_hir };
         let receiver_hir = if super::stmt_lowering::keeps_option_receiver(method) {
             receiver_hir
         } else {
@@ -2442,7 +2482,7 @@ impl Lowerer {
         // (`[3].last().unwrap_or(9)` gave 9). Retyped here, so a reader that no
         // builtin arm takes still sees it.
         let receiver_hir = match method {
-            "is_some" | "is_none" => self.array_accessor_as_optional(receiver_hir),
+            "is_some" | "is_none" if !own_method => self.array_accessor_as_optional(receiver_hir),
             "expect" | "unwrap_or" => self.scalar_accessor_as_optional(receiver_hir),
             _ => receiver_hir,
         };

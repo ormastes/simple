@@ -4537,7 +4537,7 @@ impl Lowerer {
     fn optional_reference_payload_inner(&self, subject_ty: TypeId) -> Option<TypeId> {
         let inner = self.module.types.optional_inner(subject_ty)?;
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -4584,7 +4584,7 @@ impl Lowerer {
             return Some(inner);
         }
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -7178,9 +7178,10 @@ impl Lowerer {
                 // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
                 // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
                 // The spec library registers its own env-gated hooks
-                // (`_dir_prevention_init`); those are in every spec and are
-                // not the spec's, so they are not recorded.
-                if !self.body_diagnostic_file().replace('\\', "/").contains("src/lib/") {
+                // (`_dir_prevention_init` in `src/lib/**/spec.spl`); those are
+                // in every spec and are not the spec's, so they are not
+                // recorded.
+                if !self.in_spec_library_file() {
                     crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
                 }
                 if !args.is_empty() {
@@ -7195,7 +7196,7 @@ impl Lowerer {
 
             "after_each" => {
                 // Not lowered at all; see before_each.
-                if !self.body_diagnostic_file().replace('\\', "/").contains("src/lib/") {
+                if !self.in_spec_library_file() {
                     crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
                 }
                 Ok(Some(vec![]))
@@ -7203,6 +7204,12 @@ impl Lowerer {
 
             _ => Ok(None),
         }
+    }
+
+    /// The file being lowered is the spec library itself.
+    fn in_spec_library_file(&self) -> bool {
+        let file = self.body_diagnostic_file().replace('\\', "/");
+        file.contains("src/lib/") && file.ends_with("/spec.spl")
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).
