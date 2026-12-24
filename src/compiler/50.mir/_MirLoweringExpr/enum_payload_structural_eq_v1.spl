@@ -10,6 +10,8 @@ use compiler.mir.mir_instructions.{MirTerminator}
 use compiler.mir.mir_instruction_support.{MirBinOp, MirOperand, MirOperandKind, MirCallOrigin, mir_operand_copy, mir_operand_const_int}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.mir.native_trait_metadata.{NativeTraitImplementation}
+use compiler.mir._MirLowering.native_trait_dispatch.{word_eq_signature_v1}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
@@ -78,7 +80,9 @@ impl MirLowering:
     me enum_eq_slot_needs_structural_v1(slot_type: HirType, visiting: [text]) -> bool:
         """Whether comparing a payload slot of `slot_type` requires compiler-lowered
         structural equality because `rt_native_eq` cannot inspect raw struct/class
-        aggregates or raw-vs-tagged text slots."""
+        aggregates, trait objects or raw-vs-tagged text slots."""
+        if self.native_trait_owner_for_type(slot_type) != "":
+            return true
         match slot_type.kind:
             case HirTypeKind.Str:
                 return true
@@ -158,9 +162,18 @@ impl MirLowering:
         val hash_input = if instance_key == "": self.current_module_id + "\n" + table_key else: self.current_module_id + "\n" + table_key + "\n" + instance_key
         val name = "__enum_eq_" + short + "_" + sha256_text(hash_input).substring(0, 16)
         val body_instance: HirType? = if instance_key == "": None else: instance
+        self.define_word_eq_function_v1(name, table_key, short, body_instance, None)
+
+    me native_trait_eq_function_v1(implementation: NativeTraitImplementation) -> text:
+        """Name of the shared `==` of one concrete type behind a trait table."""
+        val name = "__simple_trait_eq_" + sha256_text(self.current_module_id + "\n" + implementation.concrete_owner)
+        self.define_word_eq_function_v1(name, "", "", None, Some(implementation))
+
+    me define_word_eq_function_v1(name: text, table_key: text, short: text, body_instance: HirType?, record: NativeTraitImplementation?) -> text:
+        """Emit `name` once: the `==` of `record`, else of the enum `table_key`."""
         for existing in self.native_trait_thunks:
             if existing.name == name: return name
-        val signature = MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+        val signature = word_eq_signature_v1()
         val symbol = self.symbols.define(name, SymbolKind.Function, None,
             Span.empty(), Visibility.Private, false, None)
         self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_thunk_writes", name, symbol.id)
@@ -235,7 +248,7 @@ impl MirLowering:
                 case LocalKind.Arg(1): right_arg = local.id
                 case _: ()
         self.builder = builder
-        val eq_word = self.emit_enum_eq_body_v1(left_arg, right_arg, table_key, short, body_instance)
+        val eq_word = if val implementation = record: self.emit_record_eq_body_v1(left_arg, right_arg, implementation) else: self.emit_enum_eq_body_v1(left_arg, right_arg, table_key, short, body_instance)
         var done = self.builder
         done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(eq_word))))
         val function = done.end_function()
@@ -300,6 +313,25 @@ impl MirLowering:
         self.native_trait_thunks = thunks
         name
 
+    me emit_record_eq_body_v1(left: LocalId, right: LocalId, implementation: NativeTraitImplementation) -> LocalId:
+        """`==` of two data words of one type behind a trait, as 1 or 0. A class
+        object equals itself only; a struct has no identity, so its contents
+        count. Every type that becomes a trait object gets this function,
+        compared or not. So a layout that `==` refuses does not stop the build
+        here; such a value is equal to itself only."""
+        val errors_before = self.errors.len()
+        var b = self.builder
+        var equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left), mir_operand_copy(right), MirType.bool())
+        self.builder = b
+        if not implementation.reference_semantics:
+            val contents = self.enum_eq_slot_compare_v1(left, right, implementation.concrete_type, false)
+            if self.errors.len() == errors_before: equal = contents
+            self.errors = self.errors[0..errors_before]
+        b = self.builder
+        val word = b.emit_cast(mir_operand_copy(equal), MirType.i64())
+        self.builder = b
+        word
+
     me enum_eq_function_for_locals_v1(left_local: LocalId, right_local: LocalId) -> text:
         """Resolve the structural equality helper for a `bin_is_enum_eq` pair."""
         var best_owner: i64 = -1
@@ -355,6 +387,9 @@ impl MirLowering:
 
     me enum_eq_slot_compare_v1(raw_l: LocalId, raw_r: LocalId, slot_type: HirType, tuple_slot: bool) -> LocalId:
         """Compare one decoded enum payload slot structurally, returning a Bool local."""
+        val trait_owner = self.native_trait_owner_for_type(slot_type)
+        if trait_owner != "":
+            return self.lower_native_trait_eq_v1(raw_l, trait_owner, raw_r, trait_owner)
         match slot_type.kind:
             case HirTypeKind.Str:
                 return self.emit_text_word_eq(raw_l, raw_r)

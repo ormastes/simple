@@ -26,6 +26,7 @@ use compiler.driver.driver_log_helpers.{log_debug, log_phase}
 use compiler.semantics.resolve.{resolve_methods, resolve_methods_quiet, resolve_methods_module_owner}
 use compiler.semantics.critical_alloc_closure.{CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES, critical_alloc_nodes_from_hir_v1, critical_alloc_closure_check_v1, critical_alloc_format_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use compiler.driver.driver_safety_severity.{
@@ -103,6 +104,35 @@ impl CompilerDriver:
         (ctx, not ctx.has_errors())
 
 export publish_module_typecheck_receipt_v1
+
+fn gate_warning_code_v1(message: text) -> text:
+    """The rule in `[<phase>] <module>: <place>: [<rule>] ...`."""
+    val parts = message.split("[")
+    if parts.len() < 3: return "other"
+    parts[2].split("]")[0]
+
+pub fn print_gate_warnings_v1(name: text, warnings: [text]):
+    """Print the warnings of the default gate for one module. `ctx.warnings` is
+    only collected. Each rule prints as many lines as `mir_verify_warning_cap`
+    allows, then one line with the full number, so that a build log can be
+    counted. A module can be checked by several workers: count unique lines."""
+    val cap = mir_verify_warning_cap()
+    var codes: [text] = []
+    var counts: Dict<text, i64> = {}
+    for message in warnings:
+        val code = gate_warning_code_v1(message)
+        val seen = counts[code] ?? 0
+        if seen == 0: codes.push(code)
+        counts[code] = seen + 1
+        if seen < cap: eprint(message)
+    for code in codes:
+        eprint("[typecheck-count] {code} count={counts[code] ?? 0} module={name}")
+
+pub fn print_cached_gate_warnings_v1(name: text, warnings: [text]):
+    """The same lines for a module from the HIR cache, which may be loaded as an
+    interface and then has no receipt of its own."""
+    val gate = warnings.filter(fn(w: text) -> bool: w.starts_with("[typecheck] "))
+    print_gate_warnings_v1(name, gate)
 
 pub fn publish_module_typecheck_receipt_v1(ctx: CompileContext, receipt: HirTypecheckReceiptV1):
     if val facts = receipt.api_signatures:
@@ -239,6 +269,7 @@ pub fn run_fn_value_typecheck_gate_pass(
         for message in receipt.messages:
             out = out.push(message)
         publish_module_typecheck_receipt_v1(ctx, receipt)
+        print_gate_warnings_v1(name, receipt.warnings)
     out
 
 pub fn run_safety_warn_pass(ctx: CompileContext,
