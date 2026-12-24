@@ -6,8 +6,9 @@ use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
 use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
-use compiler.mir._MirLoweringExpr.switch_operators_calls.{erased_callback_hir_bindings_swap_v1}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.{erased_callback_hir_bindings_swap_v1, hir_type_is_scalar_option_v1}
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.hir.hir_exists_places_v1.*
 # MIR Lowering - Statement and Control Flow Lowering
 #
 # Statement and control flow lowering from HIR to MIR:
@@ -253,12 +254,6 @@ fn mir_for_elem_trace_on() -> bool:
         else:
             mir_for_elem_trace_state = 0
     mir_for_elem_trace_state == 1
-
-fn mir_optional_join_strict() -> bool:
-    """Robust/critical safety profile (set by the CLI as SIMPLE_SAFETY_PROFILE):
-    an ambiguous untyped optional arm join is a type error, not a guess."""
-    val profile = env_get_opt("SIMPLE_SAFETY_PROFILE") ?? ""
-    profile == "robust" or profile == "critical"
 
 fn mir_elem_type_is_unspecific(t: MirType) -> bool:
     """True when an array/slice element type carries no real element info.
@@ -2101,6 +2096,7 @@ impl MirLowering:
                         # Preserve its terminator before any coercion or bind.
                         if self.builder.current_block_has_explicit_terminator():
                             return
+                        self.note_kept_exists_join_v1(let_init, init_local)
                         if val trait_expected = let_type:
                             init_local = self.coerce_native_trait_assignment(init_local, let_init.kind, trait_expected, let_init.span)
                         # [mir-let-instcount-probe] DIAGNOSTIC, default OFF (SIMPLE_MIRB_TRACE=1).
@@ -4599,6 +4595,12 @@ impl MirLowering:
         self.local_symbol_index_slots = saved_index_slots
         lifted
 
+    me lower_bool_place_join_v1(value: HirExpr, declared: HirType) -> LocalId:
+        """An `if` / `match` with an `x.?` arm in a `bool` place: every arm is
+        lowered for `bool`, where `x.?` asks whether x is present."""
+        val tail = HirBlock(stmts: [], has: true, value: value, span: value.span)
+        self.lower_block_expected(tail, Some(declared)) ?? LocalId(id: 0)
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
@@ -4696,10 +4698,18 @@ impl MirLowering:
                                         match exists_payload.kind:
                                             case HirTypeKind.Bool: bool_payload = true
                                             case _: ()
+                                    # A place written as bool, not a binder.
+                                    case HirTypeKind.Bool: bool_payload = false
                                     case _: ()
                             if not bool_payload:
                                 return self.lower_cond_operand(value)
                         case _: ()
+                case _: ()
+            # Each arm of an `if` or `match` in a bool place is such a place.
+            match declared.kind:
+                case HirTypeKind.Bool:
+                    if hir_join_has_exists_arm_v1(value):
+                        return self.lower_bool_place_join_v1(value, declared)
                 case _: ()
         var thread_cond_slot = false
         var expected_enum_slot = false
@@ -4725,6 +4735,12 @@ impl MirLowering:
                 case HirExprKind.MatchCase(scrutinee, arms):
                     if expected_enum_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
+                case HirExprKind.Block(block):
+                    # `match` on a bool or tuple; without the slot type an arm 3
+                    # was read as nil.
+                    if hir_type_is_scalar_option_v1(declared):
+                        self.vm_check_desugared_match_block(value, block)
+                        return self.lower_block_expected(block, Some(declared)) ?? LocalId(id: 0)
                 case _: ()
         if expected_enum_slot:
             val prev_expected_enum = self.expected_enum_construct_hir_type
@@ -4766,7 +4782,7 @@ impl MirLowering:
         if param_index < 0 or param_index >= param_types.len():
             return self.lower_expr(arg.value)
         val declared_param_type: HirType = param_types[param_index]
-        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg.value, declared_param_type), declared_param_type)
+        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(arg.value, declared_param_type), declared_param_type), declared_param_type)
         arg_local = self.coerce_native_trait_object(arg_local, arg.value, declared_param_type)
         match declared_param_type.kind:
             case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
@@ -6751,7 +6767,7 @@ impl MirLowering:
         if not saw_absent and not saw_optional:
             return dest
         if ambiguous != "":
-            if mir_optional_join_strict():
+            if optional_join_strict_v1():
                 self.error_fatal("E-OPT-JOIN: untyped if/match binding joins nil / T / T? arms ambiguously ({ambiguous}); annotate the binding as `T?`", None)
             self.optional_join_word_slot(dest)
             return dest

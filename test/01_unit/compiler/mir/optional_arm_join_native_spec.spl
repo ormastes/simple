@@ -1,0 +1,91 @@
+# @cover src/compiler/20.hir/hir_exists_places_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The value of an if or match keeps that it is absent
+
+`val m = match a: case _: a.?` read an absent option as true, because its arm
+gave the word without its presence. `val m: bool = b.?` over a `bool?` read None
+as true and Some(false) as false. In a place declared bool, `x.?` asks whether x
+is present, whatever its payload, also as an arm; without a declared type it is
+the option itself.
+
+Both programs check themselves and return the number of wrong lines.
+
+Bug: dotq_match_arm_value_compiled_reads_true_2026-12-24
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+use test.helpers.native_program_run.{native_program_output}
+
+val DIR = "test/fixtures/repro/rel100_c21f/"
+
+fn interpreted(name: text) -> text:
+    val module = parse_full_frontend(file_read(DIR + name + ".spl"), name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(wrong))): "wrong lines: {wrong}"
+        case Ok(_): "no number"
+        case Err(e): "error: " + e.message
+
+fn verdict(payload: text, body: text) -> text:
+    """The first error or warning for `f(c: bool, a: payload?)`, or "right"."""
+    val source = "struct Flag:\n    on: bool\nfn yn(b: bool) -> text:\n    if b: \"T\" else: \"F\"\nfn f(c: bool, a: " + payload + "?) -> text:\n" + body
+    val module = parse_full_frontend(source, "p.spl", "p", Logger(level: 0))
+    var lowering = HirLowering.with_filename("p.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0: return lowering.errors[0].message
+    if lowering.warnings.len() > 0: return lowering.warnings[0].message
+    val receipt = collect_module_typecheck_receipt_v1("p", hir, TypecheckPassSeverity.Advisory)
+    if receipt.errors.len() > 0: receipt.errors[0] else: "right"
+
+val UNDECLARED_IF = "    val m = if c: a.? else: false\n    if m.is_some(): \"T\" else: \"F\"\n"
+val UNDECLARED_MATCH = "    val m = match c:\n        case true: a.?\n        case _: false\n    if m.is_some(): \"T\" else: \"F\"\n"
+
+describe "x.? as the value of an if or match":
+    if host_os() != "linux":
+        skip("compiled", "the link line uses Linux linker flags")
+    else:
+        it "keeps the value and its absence, compiled":
+            step("Compile and run optional_arm_joins.spl")
+            expect(native_program_output(file_read(DIR + "optional_arm_joins.spl"), "optional_arm_joins_native")).to_equal("")
+        it "asks for presence in a bool place, compiled":
+            step("Compile and run exists_bool_places.spl")
+            expect(native_program_output(file_read(DIR + "exists_bool_places.spl"), "exists_bool_places_native")).to_equal("")
+
+    it "gives the same in the HIR interpreter":
+        step("Interpret both programs")
+        expect(interpreted("optional_arm_joins")).to_equal("wrong lines: 0")
+        expect(interpreted("exists_bool_places")).to_equal("wrong lines: 0")
+
+    it "is accepted as an arm of every declared bool place, for every payload":
+        for payload in ["i64", "text", "bool"]:
+            step("Check a binding, an argument and a field for " + payload)
+            expect(verdict(payload, "    val m: bool = if c: a.? else: false\n    yn(m)\n")).to_equal("right")
+            expect(verdict(payload, "    val m: bool = match c:\n        case true: a.?\n        case _: false\n    yn(m)\n")).to_equal("right")
+            expect(verdict(payload, "    yn(if c: a.? else: false)\n")).to_equal("right")
+            expect(verdict(payload, "    yn(Flag(on: if c: a.? else: false).on)\n")).to_equal("right")
+
+    it "is refused beside a bool without a declared type":
+        for payload in ["i64", "text"]:
+            step("Check an if and a match for " + payload)
+            expect(verdict(payload, UNDECLARED_IF)).to_contain("E-OPT-BOOL-JOIN")
+            expect(verdict(payload, UNDECLARED_MATCH)).to_contain("write .is_some() for presence, or declare the place bool")
+
+    it "is a counted warning for a `bool?` beside a bool":
+        step("Check an if and a match for bool")
+        expect(verdict("bool", UNDECLARED_IF)).to_contain("[W-OPT-BOOL-JOIN]")
+        expect(verdict("bool", UNDECLARED_MATCH)).to_contain("[W-OPT-BOOL-JOIN]")

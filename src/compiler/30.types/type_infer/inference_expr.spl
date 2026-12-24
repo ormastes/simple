@@ -19,6 +19,7 @@ use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
 use compiler.hir.hir_definitions.{HirExpr, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction}
 use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
 use compiler.traits.traits.*
@@ -80,6 +81,14 @@ impl HmInferContext:
             check(42, text)                  => Err (type mismatch)
         """
         val span = expr.span
+        if hir_kind_has_arms_v1(expr.kind):
+            match self.resolve(expected).kind:
+                case HirTypeKind.Bool:
+                    # Each arm in a bool place is a bool place: `x.?` asks there
+                    # whether x is present, whatever its payload.
+                    if val read_arms = exists_arms_typed_v1(expr, HirType(kind: HirTypeKind.Bool, span: span)):
+                        return self.check_expr(read_arms, expected)
+                case _: pass
 
         # Special case: Lambda with expected function type
         # Propagate parameter types from expected into lambda
@@ -1996,7 +2005,10 @@ impl HmInferContext:
                         val resolved_base = self.resolve(base_ty)
                         if expr.implicit_option_binding and self.if_val_type_is_never_absent(resolved_base):
                             self.report_array_elem_message("warning[SPL-PAT-001]: `if val x = e` / `while val x = e` expects Option<T>, found '{self.nil_compare_type_name(resolved_base)}' in function '{self.current_fn_name}': the value is never nil, so the test is always true; bind it directly (`val x = e`), or make the value `T?` if absence is intended", base.span)
-                        if self._option_assign_unwrap_inner(resolved_base).is_some():
+                        if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool:
+                            # In a bool place it is the presence.
+                            Ok(expr.type_)
+                        elif self._option_assign_unwrap_inner(resolved_base).is_some():
                             Ok(resolved_base)
                         else:
                             Ok(HirType(kind: HirTypeKind.Optional(resolved_base), span: span))

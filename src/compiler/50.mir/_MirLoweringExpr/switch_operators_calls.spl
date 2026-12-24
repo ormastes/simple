@@ -23,6 +23,7 @@ use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope
 use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_exists_places_v1.*
 use compiler.hir.hir_types.{SymbolKind}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.return_type_interface_v1.*
@@ -241,6 +242,28 @@ fn int_list_contains(xs: [i64], v: i64) -> bool:
         if xs[i] == v:
             return true
         i = i + 1
+    false
+
+# reason: a yes-or-no question about a type
+@allow(primitive_api)
+pub fn hir_type_is_scalar_option_v1(type_: HirType?) -> bool:
+    if val found = type_:
+        match found.kind:
+            case HirTypeKind.Optional(payload): return hir_type_is_plain_scalar(payload)
+            case _: ()
+    false
+
+# reason: a yes-or-no question about a type
+@allow(primitive_api)
+pub fn hir_type_is_wordless_option_v1(type_: HirType?) -> bool:
+    """`f64?`, `bool?` or `char?`."""
+    if val found = type_:
+        match found.kind:
+            case HirTypeKind.Optional(payload):
+                match payload.kind:
+                    case HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: return true
+                    case _: ()
+            case _: ()
     false
 
 pub fn hir_type_is_plain_scalar(type_: HirType) -> bool:
@@ -1015,6 +1038,19 @@ impl MirLowering:
         val present = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
         self.builder = b
         present
+
+    me note_kept_exists_join_v1(value: HirExpr, joined: LocalId):
+        """A binding of an `if` / `match` over `x.?` arms of an integer is itself a kept
+        `x.?`: as a condition a present 0 counts as false there too."""
+        if value.has_type_:
+            match value.type_.kind:
+                case HirTypeKind.Optional(payload):
+                    match payload.kind:
+                        case HirTypeKind.Int(_, _):
+                            if hir_join_is_kept_exists_v1(value):
+                                self.kept_exists_int_locals[joined.id] = true
+                        case _: ()
+                case _: ()
 
     me kept_exists_truth_v1(local: LocalId) -> LocalId:
         """A kept `x.?` value as a condition: present and not 0."""
@@ -8384,25 +8420,10 @@ impl MirLowering:
                     # `HostCapacityV1(cgroup_readable: cgroup_table.?)` and
                     # trapping MIR fork admission at live=1 on Linux.
                     match expression.kind:
-                        case HirExprKind.ExistsCheck(exists_base):
-                            var bool_payload = false
-                            if exists_base.has_type_:
-                                match exists_base.type_.kind:
-                                    case HirTypeKind.Optional(base_payload):
-                                        match base_payload.kind:
-                                            case HirTypeKind.Bool: bool_payload = true
-                                            case _: ()
-                                    case _: ()
-                            if expression.has_type_:
-                                match expression.type_.kind:
-                                    case HirTypeKind.Optional(exists_payload):
-                                        match exists_payload.kind:
-                                            case HirTypeKind.Bool: bool_payload = true
-                                            case _: ()
-                                    case _: ()
-                            if not bool_payload:
-                                return Some(self.lower_cond_operand(expression))
-                        case _: ()
+                        case HirExprKind.ExistsCheck(_): return Some(self.lower_cond_operand(expression))
+                        case _:
+                            if hir_join_has_exists_arm_v1(expression):
+                                return Some(self.lower_bool_place_join_v1(expression, expected))
                 case _: ()
             # `x: f64` initialised from an int literal is a float constant.
             if val float_literal = self.lower_literal_for_typed_slot(expression, expected):
@@ -13291,7 +13312,7 @@ impl MirLowering:
                         mut_ref_writebacks = mut_ref_writebacks.push(mut_ref_prep.writeback)
                     continue
             var arg_local = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
-                self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index))
+                self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index))
             elif current_arg_index < call_param_types.len():
                 # Named free-call args are passed in SOURCE order (HIR
                 # call_arity rejects a misbinding positional), so this slot's

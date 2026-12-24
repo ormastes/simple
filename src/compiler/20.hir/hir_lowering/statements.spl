@@ -20,6 +20,7 @@ use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, HirUnaryOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
+use compiler.hir.hir_exists_places_v1.{exists_in_bool_place_v1, exists_arms_typed_v1, optional_join_strict_v1}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
@@ -92,6 +93,12 @@ fn _binding_plain_int_lit_fits(kind: HirExprKind, code: i64) -> bool:
                             return v <= (1 << (code - 1))
                         case _: false
                 case _: false
+        case _: false
+
+fn hir_value_is_nil_v1(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.NilLit: true
+        case HirExprKind.NamedVar(_, name): name == "None"
         case _: false
 
 # `panic(..)` as the value of an arm never yields: it takes no part in the
@@ -936,11 +943,159 @@ impl HirLowering:
             case HirTypeKind.Float(bits): bits == 32
             case _: false
 
+    # The arms of an `if` with an else, a `match`, or the block that a match on
+    # a bool or a tuple was turned into; empty for anything else. An arm that is
+    # itself such a value stands for its own arms.
+    fn join_arm_blocks_v1(kind: HirExprKind) -> [HirBlock]:
+        var blocks: [HirBlock] = []
+        match kind:
+            case HirExprKind.If(_, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    blocks = [then_, else_block]
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    for arm in arms:
+                        val if_arm: HirIfArm = arm
+                        blocks.push(if_arm.then_)
+                    blocks.push(chain_else_block)
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    val match_arm: HirMatchArm = arm
+                    blocks.push(match_arm.body)
+            case HirExprKind.Block(inner):
+                blocks = [inner]
+            case _: ()
+        var leaves: [HirBlock] = []
+        for block in blocks:
+            var nested: [HirBlock] = []
+            if block.has:
+                nested = self.join_arm_blocks_v1(block.value.kind)
+            if nested.len() == 0:
+                leaves.push(block)
+            for leaf in nested:
+                leaves.push(leaf)
+        leaves
+
+    # The type of an arm value as far as HIR knows it, Error otherwise.
+    fn join_arm_value_type_v1(value: HirExpr, span: Span) -> HirType:
+        var declared = HirType(kind: HirTypeKind.Error, span: span)
+        if value.has_type_:
+            declared = value.type_
+        val known: HirType = self.binding_block_value_type(value.kind, declared, span)
+        if not binding_type_is_unknown(known):
+            return known
+        match value.kind:
+            # `x.?` is a `T?` like `x`.
+            case HirExprKind.ExistsCheck(base):
+                val base_type: HirType = self.join_arm_value_type_v1(base, span)
+                match base_type.kind:
+                    case HirTypeKind.Optional(_): return base_type
+                    case _: return known
+            case _: ()
+        val is_bool = match value.kind:
+            case HirExprKind.Unary(HirUnaryOp.Not, _): true
+            case HirExprKind.Binary(op, _, _):
+                match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or: true
+                    case _: false
+            case _: false
+        if is_bool: HirType(kind: HirTypeKind.Bool, span: span) else: known
+
+    # `T?` for an `if` or `match` over scalars of one type `T` of which an arm
+    # is nil or a `T?`; Error when that does not hold or is not known here.
+    # The type of the node reaches every arm, and an arm in a `T?` place makes
+    # the option. Untyped, the join kept the bare word of the arm: 3 is also the
+    # word of nil, and an `x.?` arm lost whether x is present.
+    # Bug: dotq_match_arm_value_compiled_reads_true_2026-12-24
+    fn optional_join_type_v1(blocks: [HirBlock], span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var payload: HirType = unknown
+        var has_optional_arm = false
+        for block in blocks:
+            if self.binding_block_diverges(block) or float_join_panic_arm_v1(block):
+                continue
+            if not block.has:
+                return unknown
+            if hir_value_is_nil_v1(block.value):
+                has_optional_arm = true
+                continue
+            var arm_payload: HirType = self.join_arm_value_type_v1(block.value, span)
+            var arm_is_optional = false
+            match arm_payload.kind:
+                case HirTypeKind.Optional(inner):
+                    arm_payload = inner
+                    arm_is_optional = true
+                case _: ()
+            match arm_payload.kind:
+                case HirTypeKind.Bool | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char:
+                    if not arm_is_optional:
+                        return unknown
+                case _: return unknown
+            has_optional_arm = has_optional_arm or arm_is_optional
+            if binding_type_is_unknown(payload):
+                payload = arm_payload
+            elif not hir_types_equal(payload, arm_payload):
+                return unknown
+        if not has_optional_arm or binding_type_is_unknown(payload):
+            return unknown
+        HirType(kind: HirTypeKind.Optional(payload), span: span)
+
+    # `kind` with the type `joined`, also on the match inside its block.
+    fn typed_join_expr_v1(source_kind: HirExprKind, joined: HirType, span: Span) -> HirExpr:
+        var kind = source_kind
+        if val typed_arms = exists_arms_typed_v1(HirExpr(kind: source_kind, has_type_: false, type_: joined, span: span), joined):
+            kind = typed_arms.kind
+        match kind:
+            case HirExprKind.Block(inner):
+                if inner.has:
+                    var typed_block = inner
+                    typed_block.value = self.typed_join_expr_v1(inner.value.kind, joined, inner.value.span)
+                    return HirExpr(kind: HirExprKind.Block(typed_block), has_type_: true, type_: joined, span: span)
+            case _: ()
+        HirExpr(kind: kind, has_type_: true, type_: joined, span: span)
+
+    # `val m = if c: x.? else: false`: a `T?` and a bool have no common type.
+    # For `bool?` they have, and the value is the option, not its presence.
+    me optional_beside_bool_v1(init: HirExpr, has_annotation: bool, span: Span) -> HirExpr:
+        if has_annotation:
+            return init
+        var bool_arms = 0
+        var bool_option_arms = 0
+        var option_arms = 0
+        for block in self.join_arm_blocks_v1(init.kind):
+            if not block.has or self.binding_block_diverges(block):
+                continue
+            val arm_type: HirType = self.join_arm_value_type_v1(block.value, span)
+            match arm_type.kind:
+                case HirTypeKind.Bool: bool_arms = bool_arms + 1
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Bool: bool_option_arms = bool_option_arms + 1
+                        case _: option_arms = option_arms + 1
+                case _:
+                    match block.value.kind:
+                        case HirExprKind.ExistsCheck(_): option_arms = option_arms + 1
+                        case _: ()
+        if bool_arms == 0:
+            return init
+        if option_arms > 0:
+            self.error("E-OPT-BOOL-JOIN: one arm is an optional value and another is a bool; write .is_some() for presence, or declare the place bool", init.span)
+        elif bool_option_arms > 0 and not optional_join_strict_v1():
+            self.warning("[W-OPT-BOOL-JOIN] one arm is a `bool?` and another a bool, so the value is a `bool?`; write .is_some() for presence, or declare the place bool", init.span)
+            val joined = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Bool, span: span)), span: span)
+            return self.typed_join_expr_v1(init.kind, joined, span)
+        init
+
     # The `if` / `match` value as an expression: an f32 when every arm that
     # yields a value is an f32 after the literal arms were typed, so that a
     # literal beside the whole value (`(if c: y else: 0.1) * 3.0`) is one too.
     me literal_arms_expr_v1(raw_kind: HirExprKind, span: Span) -> HirExpr:
         val kind = self.u64_literal_arms_kind_v1(raw_kind, span)
+        val optional_join: HirType = self.optional_join_type_v1(self.join_arm_blocks_v1(kind), span)
+        if not binding_type_is_unknown(optional_join):
+            return self.typed_join_expr_v1(kind, optional_join, span)
         val f64_type = HirType(kind: HirTypeKind.Float(64), span: span)
         match kind:
             case HirExprKind.If(cond, then_, else_):
@@ -2759,8 +2914,9 @@ impl HirLowering:
                 self.lower_hir_contextual_integer_initializer(v_init, v_annotated_hir_type)
             else:
                 self.lower_hir_expr(v_init)
-            var v_hir_init = if v_has_annotation: self.retain_attributed_collection_type(v_lowered_init, v_hir_type) else: v_lowered_init
+            var v_hir_init = if v_has_annotation: exists_in_bool_place_v1(self.retain_attributed_collection_type(v_lowered_init, v_hir_type), v_hir_type) else: v_lowered_init
             self.validate_presence_binding(v_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
+            v_hir_init = self.optional_beside_bool_v1(v_hir_init, v_has_annotation, s.span)
             v_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(v_hir_init)
             var v_sym_type = v_hir_type
             if not v_has_annotation:
@@ -2843,8 +2999,9 @@ impl HirLowering:
                 # No initializer: is_uninit_marker tells this synthesized NilLit
                 # apart from a source-written `nil`; see interp_is_uninit_marker_init.
                 HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
-            var vr_hir_init = if vr_has_annotation: self.retain_attributed_collection_type(vr_lowered_init, vr_hir_type) else: vr_lowered_init
+            var vr_hir_init = if vr_has_annotation: exists_in_bool_place_v1(self.retain_attributed_collection_type(vr_lowered_init, vr_hir_type), vr_hir_type) else: vr_lowered_init
             self.validate_presence_binding(vr_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
+            vr_hir_init = self.optional_beside_bool_v1(vr_hir_init, vr_has_annotation, s.span)
             vr_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(vr_hir_init)
             if not vr_has_annotation:
                 val inferred = self.binding_initializer_type_v1(vr_hir_init, s.bind_optional_payload)
@@ -3057,8 +3214,9 @@ impl HirLowering:
                     self.lower_hir_contextual_integer_initializer(init, annotated_hir_type)
                 else:
                     self.lower_hir_expr(init)
-                var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
+                var hir_init = if has_annotation: exists_in_bool_place_v1(self.retain_attributed_collection_type(lowered_init, hir_type), hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
+                hir_init = self.optional_beside_bool_v1(hir_init, has_annotation, s.span)
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 var sym_type = hir_type
                 if not has_annotation:
@@ -3121,8 +3279,9 @@ impl HirLowering:
                 else:
                     # No initializer: is_uninit_marker marks the synthesized NilLit (see above).
                     HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
-                var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
+                var hir_init = if has_annotation: exists_in_bool_place_v1(self.retain_attributed_collection_type(lowered_init, hir_type), hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
+                hir_init = self.optional_beside_bool_v1(hir_init, has_annotation, s.span)
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 if not has_annotation:
                     val inferred = self.binding_initializer_type_v1(hir_init, s.bind_optional_payload)
