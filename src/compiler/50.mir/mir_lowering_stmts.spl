@@ -4,6 +4,7 @@ use compiler.mir._MirLoweringExpr.result_err_record_owner.*
 use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.{erased_callback_hir_bindings_swap_v1}
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
 # MIR Lowering - Statement and Control Flow Lowering
@@ -3922,7 +3923,7 @@ impl MirLowering:
 
     fn slot_types_literals_v1(declared: HirType) -> bool:
         """Whether a literal in a slot of this type is stored by the declared type."""
-        self.hir_is_untyped_list_v1(declared) or self.has_narrow_integer_elements(declared)
+        self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared)
 
     fn has_narrow_integer_elements(declared: HirType) -> bool:
         match declared.kind:
@@ -3968,6 +3969,8 @@ impl MirLowering:
             case HirExprKind.Block(block):
                 joined.kind = HirExprKind.Block(self.int_slot_block_v1(block, declared))
                 return joined
+            case HirExprKind.NullCoalesce(_, _) | HirExprKind.Call(_, _, _):
+                if self.slot_holds_list_v1(declared): return self.list_payload_value_v1(value, declared)
             case _: ()
         match declared.kind:
             case HirTypeKind.Optional(payload):
@@ -4090,10 +4093,12 @@ impl MirLowering:
 
     me int_stored_value_v1(container: HirExpr, value: HirExpr) -> HirExpr:
         """`value` as stored into an element of the array or dict `container`."""
+        if self.place_is_list_v1(container):
+            return self.literal_in_list_slot_v1(value, Some(HirType(kind: HirTypeKind.Any, span: value.span)))
         if val container_type = self.enum_match_expr_type(container):
             match container_type.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element):
-                    if element.kind == HirTypeKind.Any or self.declared_list_target_v1(container).?:
+                    if element.kind == HirTypeKind.Any:
                         return self.literal_in_list_slot_v1(value, Some(HirType(kind: HirTypeKind.Any, span: value.span)))
                     return self.int_elem_value_v1(value, element)
                 case _: ()

@@ -81,7 +81,8 @@ val d: list = [1, "x", true]    # fine
 
 Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
 beside a value, an integer beside a float, integers of two widths, and two
-different records. The same cap and level switch apply.
+different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
+too. The same cap and level switch apply.
 
 ## Level switch
 

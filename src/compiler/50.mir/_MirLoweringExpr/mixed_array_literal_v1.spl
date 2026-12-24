@@ -3,6 +3,10 @@
 use compiler.mir.mir_data.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLoweringExpr.builtin_method_extras.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir.mir_lowering_stmts.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 
@@ -46,3 +50,59 @@ impl MirLowering:
                             return HirExpr(kind: HirExprKind.ArrayLit(inner, slot), has_type_: element.has_type_, type_: element.type_, span: element.span)
                     case _: ()
         element
+
+    fn slot_holds_list_v1(declared: HirType) -> bool:
+        """`list`, or a type with a `list` somewhere inside."""
+        match declared.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Any or self.slot_holds_list_v1(element)
+            case HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner) | HirTypeKind.Dict(_, inner): self.slot_holds_list_v1(inner)
+            case HirTypeKind.Result(ok_type, err_type): self.slot_holds_list_v1(ok_type) or self.slot_holds_list_v1(err_type)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.slot_holds_list_v1(slot): return true
+                false
+            case _: false
+
+    me list_slot_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """The literals of `value` that fill a `list` inside `declared` are lists."""
+        if self.slot_holds_list_v1(declared): self.int_slot_value_v1(value, declared) else: value
+
+    me list_payload_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`Some([1, "x"])`, `Ok(..)`, `Err(..)` and `o ?? [1, "x"]` in a slot that holds a `list`."""
+        match value.kind:
+            case HirExprKind.NullCoalesce(left, right):
+                return HirExpr(kind: HirExprKind.NullCoalesce(self.list_slot_value_v1(left, declared), self.list_slot_value_v1(right, declared)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case HirExprKind.Call(callee, args, type_args):
+                val variant = match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name
+                    case _: ""
+                if args.len() == 1:
+                    val first: HirCallArg = args[0]
+                    var payload = first.value
+                    match declared.kind:
+                        case HirTypeKind.Optional(inner):
+                            if variant == "Some": payload = self.list_slot_value_v1(payload, inner)
+                        case HirTypeKind.Result(ok_type, err_type):
+                            if variant == "Ok": payload = self.list_slot_value_v1(payload, ok_type)
+                            if variant == "Err": payload = self.list_slot_value_v1(payload, err_type)
+                        case _: ()
+                    val stored = HirCallArg(has_name: first.has_name, name: first.name, value: payload, span: first.span)
+                    return HirExpr(kind: HirExprKind.Call(callee, [stored], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case _: ()
+        value
+
+    me place_is_list_v1(place: HirExpr) -> bool:
+        """A variable or a field that is declared `list`."""
+        if self.declared_list_target_v1(place).?: return true
+        match place.kind:
+            case HirExprKind.Field(owner, name, _):
+                if val field_type = self.declared_field_hir_type(owner, name): return self.hir_is_untyped_list_v1(field_type)
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                if val known = self.receiver_declared_type(place): return self.hir_is_untyped_list_v1(known)
+            case _: ()
+        false
+
+    me is_untyped_literal_beside_list_v1(value: HirExpr, other: HirExpr) -> bool:
+        match value.kind:
+            case HirExprKind.ArrayLit(elements, None): elements.len() > 0 and self.place_is_list_v1(other)
+            case _: false
