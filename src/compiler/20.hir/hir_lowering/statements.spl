@@ -288,6 +288,24 @@ impl HirLowering:
         val f32_type = HirType(kind: HirTypeKind.Float(32), span: operand.span)
         HirExpr(kind: HirExprKind.Cast(operand, f32_type), has_type_: true, type_: f32_type, span: operand.span)
 
+    # The type an untyped `val` / `var` takes from its initializer:
+    # `binding_source_type`, and for arithmetic it leaves untyped, f64 when
+    # an operand is an f64 (`val g = f * 2.0`, `val g = -f`). Asked once for
+    # each binding, here and not in `binding_kind_type`, which is asked again
+    # at every level of a chain (review 151: a chain of 60 terms lowered
+    # four times slower).
+    me binding_initializer_type_v1(init: HirExpr, bind_optional_payload: bool) -> HirType:
+        val known: HirType = self.binding_source_type(init, bind_optional_payload)
+        match known.kind:
+            case HirTypeKind.Error: ()
+            case _: return known
+        match init.kind:
+            case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _):
+                if self.float_join_computed_class_v1(init, init.span, 0) == 1:
+                    return HirType(kind: HirTypeKind.Float(64), span: init.span)
+            case _: ()
+        known
+
     me binding_source_type(source: HirExpr, bind_optional_payload: bool = false) -> HirType:
         val resolved: HirType = if source.has_type_:
             source.type_
@@ -522,17 +540,11 @@ impl HirLowering:
                     case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
                         if self.binding_is_i64_v1(sum_left) and self.binding_is_i64_v1(sum_right):
                             return HirType(kind: HirTypeKind.Int(64, true), span: span)
-                        # `val g = f * 2.0` with an f64 operand is an f64 binding.
-                        if self.float_join_computed_class_v1(HirExpr(kind: source_kind, has_type_: false, type_: unknown, span: span), span, 0) == 1:
-                            return HirType(kind: HirTypeKind.Float(64), span: span)
                     case _: ()
             # `val neg = -4` is an i64 binding like `val four = 4`.
             case HirExprKind.Unary(_, _):
                 if hir_contextual_integer_literal_value(source_kind).is_some():
                     return HirType(kind: HirTypeKind.Int(64, true), span: span)
-                # `val g = -f` with an f64 `f` is an f64 binding.
-                if self.float_join_computed_class_v1(HirExpr(kind: source_kind, has_type_: false, type_: unknown, span: span), span, 0) == 1:
-                    return HirType(kind: HirTypeKind.Float(64), span: span)
             case _: ()
         val symbol = _hir_expr_symbol_or_invalid(source_kind)
         if symbol.is_valid():
@@ -1060,9 +1072,13 @@ impl HirLowering:
                 match binary_op:
                     case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: ()
                     case _: return 0
-                val left_class = self.float_join_computed_class_v1(left, span, depth + 1)
+                # The right side first: in a chain it is the short one, and
+                # a side that is no number ends the walk (text `+`).
                 val right_class = self.float_join_computed_class_v1(right, span, depth + 1)
-                if left_class == 0 or right_class == 0:
+                if right_class == 0:
+                    return 0
+                val left_class = self.float_join_computed_class_v1(left, span, depth + 1)
+                if left_class == 0:
                     return 0
                 if left_class == 1 or right_class == 1:
                     return 1
@@ -2716,7 +2732,7 @@ impl HirLowering:
             v_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(v_hir_init)
             var v_sym_type = v_hir_type
             if not v_has_annotation:
-                val inferred = self.binding_source_type(v_hir_init, s.bind_optional_payload)
+                val inferred = self.binding_initializer_type_v1(v_hir_init, s.bind_optional_payload)
                 match inferred.kind:
                     case HirTypeKind.Error: ()
                     case _: v_sym_type = inferred
@@ -2798,7 +2814,7 @@ impl HirLowering:
             self.validate_presence_binding(vr_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
             vr_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(vr_hir_init)
             if not vr_has_annotation:
-                val inferred = self.binding_source_type(vr_hir_init, s.bind_optional_payload)
+                val inferred = self.binding_initializer_type_v1(vr_hir_init, s.bind_optional_payload)
                 match inferred.kind:
                     case HirTypeKind.Error: ()
                     case _: vr_sym_type = inferred
@@ -3012,7 +3028,7 @@ impl HirLowering:
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 var sym_type = hir_type
                 if not has_annotation:
-                    val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
+                    val inferred = self.binding_initializer_type_v1(hir_init, s.bind_optional_payload)
                     match inferred.kind:
                         case HirTypeKind.Error: ()
                         case _: sym_type = inferred
@@ -3074,7 +3090,7 @@ impl HirLowering:
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 if not has_annotation:
-                    val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
+                    val inferred = self.binding_initializer_type_v1(hir_init, s.bind_optional_payload)
                     match inferred.kind:
                         case HirTypeKind.Error: ()
                         case _: sym_type = inferred
