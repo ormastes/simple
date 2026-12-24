@@ -1530,17 +1530,23 @@ mod tests {
         for value in [RuntimeValue::NIL, text, int(1 << 20)] {
             assert_eq!(runtime_byte_array_to_vec(value), former_reader(value));
         }
-        for bad in [int(256), int(-1), text] {
+        for bad in [int(256), int(-1), text, RuntimeValue::from_float(0.0)] {
             let array = rt_array_new(1);
             assert!(rt_array_push(array, bad));
             assert_eq!(former_reader(array), None);
             assert_eq!(runtime_byte_array_to_vec(array), None);
         }
-        // The one difference: a nil element was read as the byte 0.
-        let array = rt_array_new(1);
-        assert!(rt_array_push(array, RuntimeValue::NIL));
-        assert_eq!(former_reader(array), Some(vec![0]));
-        assert_eq!(runtime_byte_array_to_vec(array), None);
+        // The difference: these elements were read as a byte, and are refused.
+        for (element, byte) in [
+            (RuntimeValue::NIL, 0),
+            (RuntimeValue::TRUE, 1),
+            (RuntimeValue::FALSE, 2),
+        ] {
+            let array = rt_array_new(1);
+            assert!(rt_array_push(array, element));
+            assert_eq!(former_reader(array), Some(vec![byte]));
+            assert_eq!(runtime_byte_array_to_vec(array), None);
+        }
     }
 
     #[test]
@@ -1568,7 +1574,10 @@ mod tests {
             };
             let (k, n, p, a) = (array(&key), array(&nonce), array(&plain), array(&aad));
             let sealed = unsafe { super::rt_tls13_aes128_gcm_encrypt(k, n, p, a) };
-            assert_eq!(runtime_byte_array_to_vec(sealed), Some([&cipher[..], &tag[..]].concat()));
+            assert_eq!(
+                runtime_byte_array_to_vec(sealed),
+                Some([&cipher[..], &tag[..]].concat())
+            );
         }
         let boxed = |bytes: &[u8]| runtime_array_from_bytes(bytes);
         let bad = rt_array_new(16);
