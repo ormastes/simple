@@ -1,0 +1,35 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A text stored from another list is shared, not copied
+
+`o[i] = xs[j]` on `[text]` made a new text per store and never freed the replaced
+one. The slot now takes the text that was read. Row:
+`native_text_list_store_leaks_replaced_element_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{ae_native_ir, ae_link_run}
+
+val ASS_SOURCE = "test/fixtures/compiler/array_store_shared_text.spl"
+
+fn body_of(ir: text, name: text) -> text:
+    val opening = ir.split("@ae." + name + "(").filter(\part: part.contains("bb0:"))
+    expect(opening.len() > 0).to_equal(true)
+    opening.last().unwrap().split("\n}")[0]
+
+describe "A text element stored into another list, native":
+    if host_os() != "linux":
+        skip("shares the text that was read", "the link line uses Linux linker flags")
+    else:
+        it "stores the handle that was read and makes no text":
+            step("The loop of `o[i % 2] = xs[i % 2]` reads and stores, without rt_string_new")
+            val body = body_of(ae_native_ir(file_read(ASS_SOURCE), true), "store_only")
+            expect(body).to_contain("@rt_array_set(")
+            expect(body.contains("@rt_string_new(")).to_equal(false)
+        it "keeps the text when the source list is dropped, changed, returned from or read before":
+            step("The release pass is on; 300 rounds must give the first result")
+            val out = ae_link_run(ae_native_ir(file_read(ASS_SOURCE), true), "array_store_shared_text")
+            expect(out).to_equal("0 3 aa1bb1cc2 aa1cc1bb2 bb1zz1zz1 n0-1q1r abcddefgh yz aa1cc1bb1 one 1, one 1, two 1, four 1, three 1\n")

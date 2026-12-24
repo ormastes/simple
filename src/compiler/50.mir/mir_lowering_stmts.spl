@@ -45,6 +45,7 @@ use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
 use std.io_runtime.{env_get_opt}
+use compiler.mir.array_move.rc_retain_v1.{rcr_read_element_handle}
 use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh,
     am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1}
 
@@ -3963,7 +3964,12 @@ impl MirLowering:
                     b_u64_set.emit_call(u64_set_op, [mir_operand_copy(receiver), mir_operand_copy(index_local), mir_operand_copy(u64_bits)], MirType(kind: MirTypeKind.I8))
                     self.builder = b_u64_set
                     return
-                val boxed_value = self.box_runtime_value(elem_value)
+                # The replaced element is not freed, so a copy per store is a leak
+                # (native_text_list_store_leaks_replaced_element_2026-12-24).
+                val shared: LocalId? = match value_kind:
+                    case HirExprKind.Index(_, _): (if op.is_none(): rcr_read_element_handle(self.builder.instructions, elem_value) else: None)
+                    case _: None
+                val boxed_value = shared ?? self.box_runtime_value(elem_value)
 
                 # Create function operand for rt_array_set(ptr, i64, i64) -> void.
                 # Mirror the rt_array_get callee shape (see expr_dispatch.spl
