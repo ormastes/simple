@@ -1416,11 +1416,10 @@ impl MirLowering:
                     result_type = MirType.bool()
                     supported = true
             case HirTypeKind.Char:
-                if default_expr == None or is_nil_projection:
-                    # A char payload is a raw scalar word; enum_payload_value
-                    # passes it through, as the Ok(c) match binding does.
-                    result_type = MirType(kind: MirTypeKind.Char)
-                    supported = true
+                # A char payload is a raw scalar word; enum_payload_value
+                # passes it through, as the Ok(c) match binding does.
+                result_type = MirType(kind: MirTypeKind.Char)
+                supported = true
             case HirTypeKind.Unit:
                 supported = true
             case HirTypeKind.Array(_, _):
@@ -1428,18 +1427,19 @@ impl MirLowering:
                 # word intact; element decoding happens on indexing. An
                 # `unwrap_or(default)` default must itself lower to a runtime
                 # array handle (checked on the mismatch edge below). A nil
-                # fallback (`.ok`/`.err` projection) is not an array and stays
-                # rejected: admitting it would tag a nil word as an array.
+                # fallback (`.ok`/`.err` projection) is not tagged as an array:
+                # it stays a handle-or-nil word tested by its presence bit.
                 var nil_fallback = false
                 if val fallback_probe = default_expr:
                     match fallback_probe.kind:
                         case HirExprKind.NilLit: nil_fallback = true
                         case _: ()
-                if not nil_fallback:
-                    result_is_array = true
-                    supported = true
+                result_is_array = not nil_fallback
+                supported = true
             case HirTypeKind.Dict(_, _):
-                if default_expr == None:
+                if is_nil_projection:
+                    supported = true
+                elif default_expr == None:
                     # The boxed Result already owns a tagged dictionary
                     # handle. Preserve that word and its declared key/value
                     # types; do not allocate, clone, or decode it as an int.
@@ -1569,11 +1569,15 @@ impl MirLowering:
                 self.lower_declared_enum_payload_expression(payload_type, fallback_expr)
             else:
                 self.lower_expr(fallback_expr)
-            if result_is_array and not self.local_is_runtime_array(fallback):
+            val fallback_terminated = self.builder.current_block_has_explicit_terminator()
+            if result_is_array and not fallback_terminated and not self.local_is_runtime_array(fallback):
                 self.error_fatal("Result unwrap_or array default is not a runtime array handle", Some(fallback_expr.span))
-            if is_text and self.is_runtime_value_local(fallback.id):
+            if is_text and not fallback_terminated and self.is_runtime_value_local(fallback.id):
                 fallback = self.decode_runtime_value(fallback, result_type)
-            if is_nil_projection and result_type.kind == MirTypeKind.Bool:
+            if fallback_terminated:
+                # `r ?? return x`: this edge never reaches the merge.
+                b_err = self.builder
+            elif is_nil_projection and result_type.kind == MirTypeKind.Bool:
                 b_err = self.builder
                 b_err.emit_const(result_local, MirConstValue.Bool(false), MirType.bool())
                 b_err.terminate_goto(merge_block)
@@ -1619,7 +1623,7 @@ impl MirLowering:
         # doc/08_tracking/bug/native_if_val_presence_test_dropped_2026-11-15.md
         if is_nil_projection:
             match payload_type.kind:
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_) | HirTypeKind.Unit | HirTypeKind.Tuple(_):
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_) | HirTypeKind.Unit | HirTypeKind.Tuple(_) | HirTypeKind.Array(_, _) | HirTypeKind.Dict(_, _):
                     self.presence_word_locals[result_local.id] = has_payload.id
                     if is_text:
                         self.mark_decoded_text_option_local(result_local.id)

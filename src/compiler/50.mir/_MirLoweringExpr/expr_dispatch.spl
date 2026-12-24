@@ -1829,6 +1829,68 @@ impl MirLowering:
             case _: ()
         None
 
+    me result_coalesce_ok_type_v1(operand: HirExpr, operand_local: LocalId, right: HirExpr) -> HirType?:
+        """The Ok type when `operand ?? right` reads a Result. An optional read
+        (`d[k]`, `rr.ok`) reports the type of its payload, which may be a Result
+        too; there the test is for absence, not for Err."""
+        match operand.kind:
+            case HirExprKind.Field(_, field_name, _):
+                if field_name == "ok" or field_name == "err":
+                    return None
+            case HirExprKind.Index(base, _):
+                if val base_type = self.enum_match_expr_type(base):
+                    match base_type.kind:
+                        case HirTypeKind.Dict(_, _): return None
+                        case _: ()
+            case _: ()
+        var ok_type = self.result_ok_hir_type(operand)
+        if ok_type == None:
+            # A method call often has its type only on the lowered local.
+            var lowered_type = self.find_local_hir_type(operand_local.id)
+            if lowered_type == None:
+                lowered_type = self.owner_row_method_return_type_v1(operand)
+            if val found_type = lowered_type:
+                match found_type.kind:
+                    case HirTypeKind.Result(found_ok, _): ok_type = Some(found_ok)
+                    case _: ()
+        if ok_type == None:
+            return None
+        if val right_type = self.enum_match_expr_type(right):
+            match right_type.kind:
+                case HirTypeKind.Result(_, _):
+                    if val found_ok = ok_type:
+                        match found_ok.kind:
+                            case HirTypeKind.Result(_, _): ()
+                            case _:
+                                match operand.kind:
+                                    # `xs.first() ?? r`: the element, not a Result to open.
+                                    case HirExprKind.MethodCall(_, _, _, _): ()
+                                    case _: self.error_fatal("the default of `??` on a Result is the plain value, not another Result; use match", Some(right.span))
+                                return None
+                case _: ()
+        ok_type
+
+    fn result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType) -> HirExpr:
+        """`operand.ok` with its type spelled out. `Result<T?, E>` gives `T?`:
+        an Ok without a value is as absent as an Err (decision 25)."""
+        val option_type = match ok_type.kind:
+            case HirTypeKind.Optional(_): ok_type
+            case _: HirType(kind: HirTypeKind.Optional(ok_type), span: operand.span)
+        HirExpr(kind: HirExprKind.Field(operand, "ok", None), has_type_: true, type_: option_type, span: operand.span)
+
+    me lower_result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType, operand_local: LocalId) -> LocalId:
+        val nil_type = HirType(kind: HirTypeKind.Unit, span: operand.span)
+        val nil_fallback = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: nil_type, span: operand.span)
+        val projected = self.lower_result_unwrap_core(operand, ok_type, Some(nil_fallback), false, operand_local, true)
+        match ok_type.kind:
+            case HirTypeKind.Optional(_):
+                # The word is the payload's own Option handle or nil: presence
+                # is that Option's, not the variant tag's.
+                self.presence_word_locals.remove(projected.id)
+                self.remember_local_hir_type(projected.id, ok_type, 0, 0)
+            case _: ()
+        projected
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -11662,7 +11724,7 @@ impl MirLowering:
             case TupleLit(elements):
                 self.lower_tuple_lit(elements)
 
-            case NullCoalesce(left, right):
+            case NullCoalesce(coalesce_operand, right):
                 # `x ?? default` -- Some(v) yields v, nil yields default.
                 # Must branch on rt_is_some(x), NOT on truthiness of the
                 # decoded payload: `Some(0) ?? 3` must yield 0, not 3.
@@ -11677,7 +11739,20 @@ impl MirLowering:
                 # ("PHI nodes not grouped at top of basic block!"). Mirror the
                 # ExistsCheck (`.?`) fix just below, which sidesteps this the
                 # same way `lower_if` (mir_lowering_stmts.spl) does.
+                var left = coalesce_operand
                 var left_local = self.lower_optional_probe_operand(left)
+                if val result_ok = self.result_coalesce_ok_type_v1(coalesce_operand, left_local, right):
+                    var ok_needs_width = false
+                    match result_ok.kind:
+                        # `.ok` has no nil word beside a char, a narrow or an
+                        # unsigned integer: both sides meet in the declared width.
+                        case HirTypeKind.Int(ok_bits, ok_signed): ok_needs_width = ok_bits != 64 or not ok_signed
+                        case HirTypeKind.Char: ok_needs_width = true
+                        case _: ()
+                    if ok_needs_width:
+                        return self.lower_result_unwrap_core(coalesce_operand, result_ok, Some(right), false, left_local, true)
+                    left = self.result_coalesce_operand_v1(coalesce_operand, result_ok)
+                    left_local = self.lower_result_coalesce_operand_v1(coalesce_operand, result_ok, left_local)
                 # A STATICALLY non-optional primitive scalar on the left has
                 # no nil state: `v ?? d` is `v`. Branching on rt_is_some(v)
                 # here read the payload bits against the raw nil sentinel,
