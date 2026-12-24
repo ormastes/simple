@@ -453,6 +453,7 @@ impl HirLowering:
         An `if val`/`while val` binder (bind_optional_payload) binds the
         payload and is never marked."""
         self.if_val_scope = if bind_optional_payload: self.symbols.current_scope.id else: -1
+        if bind_optional_payload: self.name_if_val_shadow_v1(symbol_id)
         if has_annotation or bind_optional_payload or sym_type.is_some():
             return
         match init.kind:
@@ -1396,6 +1397,21 @@ impl HirLowering:
                 case _: ()
         -1
 
+    me name_if_val_shadow_v1(symbol_id: i64):
+        """The interpreter finds a variable by name, and the `else` of
+        `if val x` runs while the absent `x` is still in its innermost scope.
+        A binding that hides an outer `x` is therefore stored as `x~`, one
+        nested in it as `x~~`; source code can write neither."""
+        val name = self.symbols.symbol_name_scalar_raw(symbol_id)
+        val block_scope = self.symbols.current_scope
+        self.leave_if_val_scope_v1()
+        val hidden = self.symbols.lookup_or_invalid(name)
+        self.symbols.current_scope = block_scope
+        if not hidden.is_valid() or hidden.id == symbol_id: return
+        val hidden_name = self.symbols.symbol_name_scalar_raw(hidden.id)
+        val base = if hidden_name.ends_with("~"): hidden_name else: name
+        self.symbols.rename_symbol(SymbolId(id: symbol_id), base + "~")
+
     me take_if_val_scope_v1() -> bool:
         """True for the `if` of an `if val x = e`: the parser writes it as the
         block `val x = e; if x != nil: .. else: ..`."""
@@ -2200,7 +2216,7 @@ impl HirLowering:
                         # `use m.{x as y}`: y names m's variable; x may be
                         # another variable of this module.
                         if found_def.kind == SymbolKind.Const or found_def.kind == SymbolKind.Variable:
-                            display_name = ident_name_t
+                            display_name = if found_def.name.ends_with("~"): found_def.name else: ident_name_t
                             # A `use` inside a function names a variable that
                             # the module scope may name otherwise.
                             val owner = found_def.defining_module ?? ""
