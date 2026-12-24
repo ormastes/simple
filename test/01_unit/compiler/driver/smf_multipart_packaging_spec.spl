@@ -4,11 +4,13 @@
 # @req REQ-SSPEC-COMPILER
 
 use std.spec.{describe, it, expect}
-use compiler.driver.driver_aot_smf_output.{smf_package_spooled_parts_v1}
+use compiler.driver.driver_aot_smf_output.{smf_package_spooled_parts_v1, smf_spooled_objects_v1, smf_render_launch_metadata}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1}
+use compiler.backend.linker.smf_meta.{smf_meta_section_bytes}
 use compiler.driver.driver_build.smf_object_spool_v1.{
     smf_object_spool_begin_v1, smf_object_spool_put_v1, smf_object_spool_release_v1
 }
-use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.smf_writer.{SmfBuildOptions, SmfDependencyEntry, Target, generate_smf_with_options, generate_smf_object_image}
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
 use compiler.backend.linker.elf_writer.{
     ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
@@ -154,3 +156,59 @@ describe "Multi-part SMF packaging":
         spool = smf_object_spool_release_v1(spool)
         expect(res.is_err()).to_equal(true)
         expect(res.unwrap_err()).to_contain("empty code section")
+
+fn _build_elf64_text_with_call() -> [u8]:
+    # call rel32 to an undefined symbol: one R_X86_64_PLT32 against .text.
+    val code: [i64] = [0xe8, 0, 0, 0, 0, 0xc3]
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, code, 0, 0)]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("main", 0x12, 0, 1, 0, 6),
+        ElfWriterSymbol("rt_println", 0x10, 0, 0, 0, 0)
+    ]
+    val relocs: [ElfWriterReloc] = [ElfWriterReloc(1, 4294967296 + 4, -4, ".text")]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+describe "SMF packaging never drops relocations silently":
+    it "code_only refuses a module whose code has relocations, naming the module":
+        val dir = "build/test_smf_multipart_loud_{getpid()}"
+        var spool = smf_object_spool_begin_v1(dir)
+        spool = smf_object_spool_put_v1(spool, "caller", _build_elf64_text_with_call())
+        val res = smf_package_spooled_parts_v1(spool, "code_only")
+        spool = smf_object_spool_release_v1(spool)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("SMF part caller: code_only output cannot carry its 1 code relocation(s)")
+
+    it "the image writer gets every module object, in module name order":
+        val dir = "build/test_smf_multipart_image_{getpid()}"
+        var spool = smf_object_spool_begin_v1(dir)
+        spool = smf_object_spool_put_v1(spool, "mod_b", _build_elf64_text([0xC3]))
+        spool = smf_object_spool_put_v1(spool, "mod_a", _build_elf64_text_with_call())
+        val res = smf_spooled_objects_v1(spool)
+        spool = smf_object_spool_release_v1(spool)
+        val objects = res.unwrap()
+        expect(objects.len()).to_equal(2)
+        expect(objects[0]).to_equal(_build_elf64_text_with_call())
+        expect(objects[1]).to_equal(_build_elf64_text([0xC3]))
+
+    it "the default payload keeps the driver's metadata sections and still loads":
+        # Every section collect_smf_bytes attaches: deps, launch metadata,
+        # driver manifest, unit identity and compile options.
+        var opts = SmfBuildOptions.create(Target(os: "linux", arch: "x86_64"))
+        opts.deps = [SmfDependencyEntry(module_path: "dep.spl", content_hash: 5)]
+        opts.source_hash = 77
+        opts.driver_manifest_bytes = [0x53 as u8, 0x56 as u8, 0x52 as u8, 0x44 as u8, 0, 0, 1, 0]
+        opts.launch_metadata_bytes = smf_render_launch_metadata().bytes()
+        opts.unit_identity_bytes = "unit".bytes()
+        opts.compile_options_bytes = [1 as u8, 2 as u8, 3 as u8, 4 as u8]
+        val smf = generate_smf_object_image(["caller"], [_build_elf64_text_with_call()], opts).unwrap()
+        expect(smf_meta_section_bytes(smf).len()).to_be_greater_than(8)
+        val plan = smf_image_plan_v1(smf).unwrap()
+        expect(plan.host_names).to_equal(["rt_println"])
+        expect(plan.entry_offset).to_equal(0)
+
+    it "the loader refuses the code-only payload instead of running code whose relocations are gone":
+        var opts = SmfBuildOptions.create(Target(os: "linux", arch: "x86_64"))
+        val code_only = generate_smf_with_options([0xb8 as u8, 3, 0, 0, 0, 0xc3 as u8], opts)
+        val res = smf_image_plan_v1(code_only)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("holds code only")

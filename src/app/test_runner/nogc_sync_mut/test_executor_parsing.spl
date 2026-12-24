@@ -680,31 +680,80 @@ fn count_real_examples(output: text) -> (i64, i64):
 fn output_has_summary_line(output: text) -> bool:
     """True when the output carries ANY line shaped like a pass/fail summary
     that parse_test_output reads (Results:/test result:/Passed:/Failed:/
-    "N examples, M failures") or the seed's SPEC FILE VERDICT record.
+    "N examples, M failures"). A SPEC FILE VERDICT record is not one of them:
+    spec_verdict_counts reads it.
     Deliberately broader than the parser's acceptance: a malformed or zero
     summary must keep its own verdict and never be overridden by markers."""
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line)
         val trimmed = clean.trim()
-        if trimmed.starts_with("Results:") or trimmed.starts_with("test result:") or trimmed.starts_with("Passed:") or trimmed.starts_with("Failed:") or trimmed.starts_with("SPEC FILE VERDICT:"):
+        if trimmed.starts_with("Results:") or trimmed.starts_with("test result:") or trimmed.starts_with("Passed:") or trimmed.starts_with("Failed:"):
             return true
-        if trimmed.starts_with("[spec-timing]"):
+        if trimmed.starts_with("[spec-timing]") or trimmed.starts_with("SPEC FILE VERDICT:"):
             continue
         if clean.contains("example") and clean.contains("failure"):
             return true
     false
 
-fn summary_or_spec_marker_counts(output: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
+fn spec_verdict_counts(output: text) -> (i64, i64, bool):
+    """(passed, failed, present) from the last SPEC FILE VERDICT record, which is
+    the child's own: a spec may print other records before it. A record that is
+    malformed, dropped examples or does not add up gives (0, 0, true), which the
+    caller refuses."""
+    var record = ""
+    for raw_line in output.split("\n"):
+        val trimmed = strip_ansi(raw_line).trim()
+        if trimmed.starts_with("SPEC FILE VERDICT:"):
+            record = trimmed
+    if record == "":
+        return (0, 0, false)
+    var outcome = ""
+    var executed: i64 = -1
+    var passed: i64 = -1
+    var failed: i64 = -1
+    var others: i64 = 0
+    var dropped: i64 = -1
+    for token in record.split(" "):
+        val pair = token.split("=")
+        if pair.len() != 2: continue
+        val key = pair[0]
+        if key == "outcome": outcome = pair[1]
+        elif key == "executed": executed = _bdd_skip_decimal(pair[1])
+        elif key == "passed": passed = _bdd_skip_decimal(pair[1])
+        elif key == "failed": failed = _bdd_skip_decimal(pair[1])
+        elif key == "in_development" or key == "blocked":
+            val other = _bdd_skip_decimal(pair[1])
+            if other < 0:
+                return (0, 0, true)
+            others = others + other
+        elif key == "dropped": dropped = _bdd_skip_decimal(pair[1])
+    if passed < 0 or failed < 0 or dropped != 0 or executed != passed + failed + others:
+        return (0, 0, true)
+    if failed == 0 and outcome != "OK":
+        return (0, 0, true)
+    (passed, failed, true)
+
+fn summary_or_spec_marker_counts(stdout: text, stderr: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
     """parse_test_output's pass/fail pair, or -- ONLY when the output has no
     summary-shaped line at all -- std.spec's anchored per-example
     `it ... ok/FAILED` rows. The third value is true when the rows were used.
     The pure-Simple interpreter prints no summary line, so without this
     every self-hosted green spec was refused as "no parseable summary".
-    Zero counted rows still leave (0, 0), which the caller refuses.
-    Bug: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md"""
+    `simple run` may end the output with a SPEC FILE VERDICT record; then its
+    counts are used, but only next to at least one row, and a FAILED row still
+    counts. The child prints its own record to stdout, so a stdout record wins
+    over one on stderr. Zero counted rows still leave (0, 0), which the caller
+    refuses.
+    Bugs: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md
+    doc/08_tracking/bug/test_runner_refuses_green_verdict_only_child_2026-12-24.md"""
+    val output = stdout + "\n" + stderr
     if summary_passed != 0 or summary_failed != 0 or output_has_summary_line(output):
         return (summary_passed, summary_failed, false)
     val (marker_passed, marker_failed) = count_spec_suffix_examples(output, true)
+    val (verdict_passed, verdict_failed, has_verdict) = spec_verdict_counts(stderr + "\n" + stdout)
+    if has_verdict and marker_passed + marker_failed > 0:
+        val worst_failed = if marker_failed > verdict_failed: marker_failed else: verdict_failed
+        return (verdict_passed, worst_failed, true)
     (marker_passed, marker_failed, true)
 
 # The whole value must be digits equal to 0 ("0", "00"); "0x" or "0 of 3" is
@@ -1126,7 +1175,7 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "child output was truncated by the bounded capture; example counts are unverifiable (see runtime_fork.c FORK_CAPTURE_LIMIT)", timed_out: false, cached: false)
 
     val (summary_passed, summary_failed, parsed_skipped, pending) = parse_test_output(combined)
-    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(combined, summary_passed, summary_failed)
+    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(stdout, stderr, summary_passed, summary_failed)
     val bdd_skipped = if exit_code == 0: _bdd_all_skipped_count(file_path, combined) else: 0
     val skipped = if bdd_skipped > 0: bdd_skipped else: parsed_skipped
     val (omissions, omission_problem) = parse_test_omission_evidence(combined)

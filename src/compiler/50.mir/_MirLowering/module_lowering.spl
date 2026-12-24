@@ -4972,7 +4972,7 @@ impl MirLowering:
             val planned: HirConst = raw_planned
             initializer_steps.push(MirInitializerStepV1(symbol_id: planned.symbol.id, name: planned.name))
         if dynamic.len() == 0:
-            if self.errors.len() == initializer_errors_before:
+            if not self.fatal_errors_since_v1(initializer_errors_before):
                 var empty_builder = self.builder
                 var empty_module = empty_builder.module
                 empty_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -5036,7 +5036,7 @@ impl MirLowering:
         if bootstrap_module_index >= 0:
             bootstrap_mir_functions_add(init_function.name, init_function, bootstrap_module_index)
         self.lower_global_initializer_wrapper(module_name_raw, init_name, bootstrap_module_index)
-        if self.errors.len() == initializer_errors_before:
+        if not self.fatal_errors_since_v1(initializer_errors_before):
             var planned_builder = self.builder
             var planned_module = planned_builder.module
             planned_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -5082,7 +5082,7 @@ impl MirLowering:
             val field_offset: i64 = declared_offsets[fi]
             val errors_before = self.errors.len()
             val lowered_field_type = self.lower_type(hir_field.type_)
-            if self.errors.len() > errors_before:
+            if self.fatal_errors_since_v1(errors_before):
                 # Interpolating an enum value prints an opaque `<enum@0x..>`
                 # handle, which names nothing. Print the runtime discriminant
                 # too -- it is DefaultHasher(variant-name) truncated to u32, so
@@ -5299,32 +5299,27 @@ impl MirLowering:
                         return ""
                 if name != "" and self.struct_field_order.has(name):
                     val field_names = self.struct_field_order[name]
+                    val declared_types = self.struct_field_hir_type.get(name) ?? []
                     var field_type_names: [text] = []
-                    # Same argument matching as the struct literal lowering: a
-                    # name wins, else the next positional argument. An omitted
-                    # field must not take the class of the named argument that
-                    # happens to stand at its index.
-                    # Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
-                    var positional: [i64] = []
-                    for pai in 0..args.len():
-                        if not args[pai].has_name:
-                            positional.push(pai)
-                    var pos_i = 0
+                    # An omitted field must not take the class of another argument.
+                    # Bugs: ctor_omitted_field_takes_other_argument_class_2026-12-24,
+                    # ctor_spread_counts_as_argument_in_class_scan_2026-12-24
+                    val set_fields = constructor_argument_fields_v1(args, field_names)
                     var fi = 0
                     while fi < field_names.len():
                         val want = field_names[fi]
                         var chosen_idx = -1
                         var ai = 0
                         while ai < args.len():
-                            if args[ai].has_name and args[ai].name == want:
-                                chosen_idx = ai
+                            if set_fields[ai] == want: chosen_idx = ai
                             ai = ai + 1
-                        if chosen_idx < 0 and pos_i < positional.len():
-                            chosen_idx = positional[pos_i]
-                            pos_i = pos_i + 1
                         var nested = ""
                         if chosen_idx >= 0 and chosen_idx < args.len():
                             nested = self.prescan_expr_for_struct_types(args[chosen_idx].value)
+                        # The class one instance puts into `v: T` is not the
+                        # field's: every instance shares this table.
+                        # Bug: ctor_type_parameter_field_class_in_scan_2026-12-24
+                        if fi < declared_types.len() and self.hir_type_is_bare_type_param(declared_types[fi]): nested = ""
                         field_type_names.push(nested)
                         fi = fi + 1
                     if not self.struct_field_type_name.has(name):

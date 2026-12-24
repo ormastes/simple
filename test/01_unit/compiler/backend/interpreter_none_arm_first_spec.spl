@@ -1,0 +1,54 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Bug: interp_none_arm_first_takes_present_option_2026-12-24
+"""
+`match p:` with the `None` arm written first, HIR interpreter. Where the
+scrutinee's type is inferred (`val p = Some(4)`, `xs.last()`, an untyped
+parameter), lowering gives the bare `None` arm as a binding named None, which
+took every value: a present option answered the None arm. A scrutinee declared
+`T?` (a parameter, a call result) was right. Every expected line is the answer
+of the Rust seed interpreter (release 03346e3afad) for the same program.
+The third example: with the None arm no longer taking everything, `last`,
+`pop`, `first`, array `get` and dict `get` must answer a stored nil as absent,
+as they do a stored None (decision 38): interp_read_option. The last value of
+its second program is a stored nil read by an untested `val p = xs.last()`: that
+place is `T?`, so it holds the absent value and does not stop.
+The fourth example: a place declared with a plain type stops on a stored nil, as
+it does on a stored None (nil is never widened into a plain place).
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn naf_run(src: text) -> text:
+    val module = parse_full_frontend(src, "naf_main.spl", "naf_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("naf_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: a None arm written first":
+    it "an inferred option, a declared one, a call result and a direct last()":
+        expect(naf_run("fn opt(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\nfn none_first(p: i64?) -> text:\n    match p:\n        case None: \"none\"\n        case Some(x): \"some=\" + x.to_text()\nfn main() -> text:\n    val p = Some(4)\n    val a = match p:\n        case None: \"none\"\n        case Some(x): \"some=\" + x.to_text()\n    val z: i64? = None\n    val c = match z:\n        case None: \"none\"\n        case Some(x): \"some=\" + x.to_text()\n    val q = opt(7)\n    val b = match q:\n        case None: \"none\"\n        case Some(x): \"some=\" + x.to_text()\n    var xs: [i64] = [1, 2]\n    val r = match xs.last():\n        case None: \"none\"\n        case Some(x): \"some=\" + x.to_text()\n    a + \" \" + c + \" \" + b + \" \" + none_first(opt(5)) + \" \" + none_first(opt(0)) + \" \" + r\n")).to_equal("str:some=4 none some=7 some=5 none some=2")
+    it "pop() in the scrutinee, a tested binding and an untyped parameter":
+        expect(naf_run("fn main() -> text:\n    var ys: [i64] = [0, 2]\n    var out = \"\"\n    match ys.pop():\n        case None: out = out + \"a_none\"\n        case Some(y): out = out + \"a=\" + y.to_text()\n    match ys.pop():\n        case None: out = out + \" b_none\"\n        case Some(y) if y == 0: out = out + \" b=\" + y.to_text()\n        case _: out = out + \" b_other\"\n    match ys.pop():\n        case None: out = out + \" c_none\"\n        case Some(y): out = out + \" c=\" + y.to_text()\n    out\n\n")).to_equal("str:a=2 b=0 c_none")
+        expect(naf_run("fn main() -> text:\n    var out = \"\"\n    var xs = [3, 4]\n    val p = xs.pop()\n    match p:\n        case None: out = out + \" nnone\"\n        case Some(v): out = out + \" n=\" + v.to_text()\n    out\n")).to_equal("str: n=4")
+        expect(naf_run("fn tail(xs) -> text:\n    val p = xs.last()\n    match p:\n        case None: \"none\"\n        case Some(v): \"last=\" + v.to_text()\nfn main() -> text:\n    tail([8, 9]) + \" \" + tail([])\n")).to_equal("str:last=9 none")
+    it "a stored nil or None of an array or dict of optionals is absent; an undeclared place does not stop on it":
+        expect(naf_run("fn main() -> text:\n    var xs: [i64?] = [Some(5), nil]\n    match xs.last():\n        case None: \"none\"\n        case Some(x): \"some\"\n")).to_equal("str:none")
+        expect(naf_run("fn show(o: i64?) -> text:\n    (o ?? 9).to_text()\nfn main() -> text:\n    var xs: [i64?] = [Some(1), nil]\n    val p = xs.last()\n    var ys: [i64?] = [Some(1), None]\n    val a = match ys.last():\n        case None: \"none\"\n        case Some(x): \"some\"\n    val b = match xs.pop():\n        case Some(x): \"some\"\n        case None: \"none\"\n    val c = if val Some(x) = ys.get(1): \"some\" else: \"none\"\n    var d: Dict<text, i64?> = {\"j\": Some(2), \"k\": nil}\n    val e = match d.get(\"k\"):\n        case None: \"none\"\n        case Some(x): \"some\"\n    val f = match d.get(\"j\"):\n        case None: \"none\"\n        case Some(x): \"some\"\n    val g = match xs.last():\n        case None: \"none\"\n        case Some(x): \"some\"\n    a + \" \" + b + \" \" + c + \" \" + e + \" \" + f + \" \" + g + \" \" + show(p)\n")).to_equal("str:none none none none some some 9")
+    it "a stored nil stops at a plain i64 place, as a stored None does":
+        for stored in ["nil", "None"]:
+            for read in ["last", "first", "pop"]:
+                val head = "    var xs: [i64?] = [" + stored + "]\n"
+                expect(naf_run("fn main() -> text:\n" + head + "    val p: i64 = xs." + read + "()\n    \"passed\"\n")).to_equal("err:unwrap called on None")
+                expect(naf_run("fn give() -> i64:\n" + head + "    return xs." + read + "()\nfn main() -> text:\n    val r = give()\n    \"passed\"\n")).to_equal("err:unwrap called on None")
+                expect(naf_run("fn give() -> i64:\n" + head + "    xs." + read + "()\nfn main() -> text:\n    val r = give()\n    \"passed\"\n")).to_equal("err:unwrap called on None")

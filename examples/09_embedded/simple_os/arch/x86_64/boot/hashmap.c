@@ -58,6 +58,7 @@ typedef struct {
 
 extern void *malloc(size_t sz);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+extern RuntimeValue rt_value_is_int(RuntimeValue v), rt_value_as_int(RuntimeValue v);
 extern RuntimeValue rt_array_new(RuntimeValue cap_val);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 
@@ -67,7 +68,8 @@ extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 
 static uint64_t rv_hash(RuntimeValue v)
 {
-    uint64_t h = (uint64_t)v;
+    /* An integer by its value: two boxes of one number are the same key. */
+    uint64_t h = (uint64_t)(rt_value_is_int(v) ? rt_value_as_int(v) : v);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
@@ -109,7 +111,7 @@ static RuntimeValue *alloc_slots(uint32_t cap)
 /* Decode a RuntimeValue to a HashMap*, validating the heap tag and type. */
 static HashMap *decode_hashmap(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (HashMap *)0;
+    if (!HAS_HEADER(v)) return (HashMap *)0;
     HashMap *m = (HashMap *)DECODE_PTR(v);
     if (!m) return (HashMap *)0;
     if (m->hdr.type != HEAP_HASHMAP && m->hdr.type != HEAP_HASHSET)
@@ -203,7 +205,7 @@ static inline void maybe_grow(HashMap *m)
 
 RuntimeValue __rt_hashmap_new(void)
 {
-    HashMap *m = (HashMap *)malloc(sizeof(HashMap));
+    HashMap *m = (HashMap *)rt_object_alloc(sizeof(HashMap));
     if (!m) return NIL_VALUE;
 
     runtime_heap_header_init(&m->hdr, HEAP_HASHMAP);
@@ -336,7 +338,7 @@ RuntimeValue __rt_hashmap_entries(RuntimeValue map)
 
 RuntimeValue __rt_hashset_new(void)
 {
-    HashMap *m = (HashMap *)malloc(sizeof(HashMap));
+    HashMap *m = (HashMap *)rt_object_alloc(sizeof(HashMap));
     if (!m) return NIL_VALUE;
 
     runtime_heap_header_init(&m->hdr, HEAP_HASHSET);
