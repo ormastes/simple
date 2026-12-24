@@ -94,6 +94,18 @@ fn _binding_plain_int_lit_fits(kind: HirExprKind, code: i64) -> bool:
                 case _: false
         case _: false
 
+# `panic(..)` as the value of an arm never yields: it takes no part in the
+# float join of the other arms.
+fn float_join_panic_arm_v1(block: HirBlock) -> bool:
+    if not block.has:
+        return false
+    match block.value.kind:
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name): name == "panic"
+                case _: false
+        case _: false
+
 # Decision 22: a plain (or negated plain) integer literal arm beside one
 # narrow integer type takes that narrow type when every literal fits in range.
 fn _binding_narrow_int_literal_join(arm_kinds: [HirExprKind], arm_types: [HirType], span: Span) -> HirType:
@@ -446,11 +458,17 @@ impl HirLowering:
                     case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
                         if self.binding_is_i64_v1(sum_left) and self.binding_is_i64_v1(sum_right):
                             return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                        # `val g = f * 2.0` with an f64 operand is an f64 binding.
+                        if self.float_join_computed_class_v1(HirExpr(kind: source_kind, has_type_: false, type_: unknown, span: span), span, 0) == 1:
+                            return HirType(kind: HirTypeKind.Float(64), span: span)
                     case _: ()
             # `val neg = -4` is an i64 binding like `val four = 4`.
             case HirExprKind.Unary(_, _):
                 if hir_contextual_integer_literal_value(source_kind).is_some():
                     return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                # `val g = -f` with an f64 `f` is an f64 binding.
+                if self.float_join_computed_class_v1(HirExpr(kind: source_kind, has_type_: false, type_: unknown, span: span), span, 0) == 1:
+                    return HirType(kind: HirTypeKind.Float(64), span: span)
             case _: ()
         val symbol = _hir_expr_symbol_or_invalid(source_kind)
         if symbol.is_valid():
@@ -926,7 +944,7 @@ impl HirLowering:
         var floats = 0
         var narrow = 0
         for inner_block in inner:
-            if not self.binding_block_diverges(inner_block):
+            if not self.binding_block_diverges(inner_block) and not float_join_panic_arm_v1(inner_block):
                 val inner_class = self.float_join_arm_class_v1(inner_block, span)
                 if inner_class == 4 or inner_class == 5:
                     ints = ints + 1
@@ -957,6 +975,13 @@ impl HirLowering:
                 match unary_op:
                     case HirUnaryOp.Neg: return self.float_join_computed_class_v1(operand, span, depth + 1)
                     case _: return 0
+            # `f.abs()` is what `f` is, for a float.
+            case HirExprKind.MethodCall(receiver, method, method_args, _):
+                if method == "abs" and method_args.len() == 0:
+                    val receiver_class = self.float_join_computed_class_v1(receiver, span, depth + 1)
+                    if receiver_class == 1 or receiver_class == 3:
+                        return receiver_class
+                return 0
             case HirExprKind.Binary(binary_op, left, right):
                 match binary_op:
                     case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: ()
@@ -1003,7 +1028,7 @@ impl HirLowering:
         var int_arms = 0
         var int_literals = 0
         for block in blocks:
-            if self.binding_block_diverges(block):
+            if self.binding_block_diverges(block) or float_join_panic_arm_v1(block):
                 classes.push(-1)
             else:
                 val arm_class = self.float_join_arm_class_v1(block, span)
