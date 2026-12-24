@@ -7,3 +7,5 @@ Decision 35: argument names in a call of a function value are refused, with the 
 ## Evidence
 
 2026-12-24: review 129 of 27baa31e2cb (review129.md). Main row: lambda_call_ignores_argument_names_2026-12-24.
+
+2026-12-24 (w13 lane B): fixed in source. A module-level value (`SymbolKind.Const`), a function-typed field (`h.f(...)`, rewritten to `Call(Field)` in the MethodCall arm, which now calls the warning) and a list element (`fs[0](...)`, an `Index` callee) are now reported. Declared methods/functions are not. Test: `test/01_unit/compiler/backend/interpreter_named_call_arguments_spec.spl`. Stays open until a rebuilt release binary confirms.

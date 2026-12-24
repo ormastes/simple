@@ -1,0 +1,54 @@
+# The dispatcher's restriction check (unenforced_restriction.spl) over a whole
+# command line. It reads the line the way the dispatcher does: global options
+# and their values come off first, so they neither hide the command that owns
+# the options nor end the scan when a value is `--`.
+use app.cli._CliMain.startup_policy.{str_eq, cli_internal_flag_action, cli_test_command_prefix, cli_without_consumed_test_modes}
+use app.cli._CliMain.unenforced_restriction.{cli_restriction_option_name_v1, cli_unenforced_restriction_option_v1}
+use app.cli.command_registry.{cli_registry_has_command_v1}
+
+# The restriction option this command line asks for and would not get, or "".
+# `args`: the command line without log options.
+# reason: classifies raw argv text; the result is the option name for the error message
+@allow(primitive_api)
+pub fn cli_command_line_restriction_v1(args: [text]) -> text:
+    var asked = false
+    for arg in args:
+        if cli_restriction_option_name_v1(arg) != "": asked = true
+    if not asked: return ""
+
+    val (_test_at, _timeout, mode_positions) = cli_test_command_prefix(args)
+    val words = cli_without_consumed_test_modes(args, mode_positions)
+    var at = 0
+    while at < words.len() and not str_eq(cli_internal_flag_action(words[at]), "keep"):
+        if str_eq(cli_internal_flag_action(words[at]), "skip_next"):
+            at = at + 1
+            # Swallowed as a value, it would be dropped like any other.
+            if at < words.len() and cli_restriction_option_name_v1(words[at]) != "":
+                return cli_restriction_option_name_v1(words[at])
+        at = at + 1
+    if at >= words.len(): return ""
+
+    var line: [text] = []
+    while at < words.len():
+        line.push(words[at])
+        at = at + 1
+    val registered = cli_registry_has_command_v1(line[0])
+    val option = cli_unenforced_restriction_option_v1(line, registered)
+    if option != "": return option
+    # A command and `-c` receive the line without global options. A script
+    # receives its own words unchanged (script_argv.spl).
+    if not registered and not line[0].starts_with("-"): return ""
+    cli_unenforced_restriction_option_v1(_without_global_options_v1(line), registered)
+
+# Global options and their values removed, as filter_internal_flags does.
+fn _without_global_options_v1(line: [text]) -> [text]:
+    var kept: [text] = []
+    var i = 0
+    while i < line.len():
+        val action = cli_internal_flag_action(line[i])
+        if str_eq(action, "keep"): kept.push(line[i])
+        if str_eq(action, "skip_next"): i = i + 1
+        i = i + 1
+    kept
+
+export cli_command_line_restriction_v1
