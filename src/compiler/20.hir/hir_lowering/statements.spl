@@ -94,6 +94,18 @@ fn _binding_plain_int_lit_fits(kind: HirExprKind, code: i64) -> bool:
                 case _: false
         case _: false
 
+# `panic(..)` as the value of an arm never yields: it takes no part in the
+# float join of the other arms.
+fn float_join_panic_arm_v1(block: HirBlock) -> bool:
+    if not block.has:
+        return false
+    match block.value.kind:
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name): name == "panic"
+                case _: false
+        case _: false
+
 # Decision 22: a plain (or negated plain) integer literal arm beside one
 # narrow integer type takes that narrow type when every literal fits in range.
 fn _binding_narrow_int_literal_join(arm_kinds: [HirExprKind], arm_types: [HirType], span: Span) -> HirType:
@@ -275,6 +287,24 @@ impl HirLowering:
             return operand
         val f32_type = HirType(kind: HirTypeKind.Float(32), span: operand.span)
         HirExpr(kind: HirExprKind.Cast(operand, f32_type), has_type_: true, type_: f32_type, span: operand.span)
+
+    # The type an untyped `val` / `var` takes from its initializer:
+    # `binding_source_type`, and for arithmetic it leaves untyped, f64 when
+    # an operand is an f64 (`val g = f * 2.0`, `val g = -f`). Asked once for
+    # each binding, here and not in `binding_kind_type`, which is asked again
+    # at every level of a chain (review 151: a chain of 60 terms lowered
+    # four times slower).
+    me binding_initializer_type_v1(init: HirExpr, bind_optional_payload: bool) -> HirType:
+        val known: HirType = self.binding_source_type(init, bind_optional_payload)
+        match known.kind:
+            case HirTypeKind.Error: ()
+            case _: return known
+        match init.kind:
+            case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _):
+                if self.float_join_computed_class_v1(init, init.span, 0) == 1:
+                    return HirType(kind: HirTypeKind.Float(64), span: init.span)
+            case _: ()
+        known
 
     me binding_source_type(source: HirExpr, bind_optional_payload: bool = false) -> HirType:
         val resolved: HirType = if source.has_type_:
@@ -936,7 +966,8 @@ impl HirLowering:
 
     # Class of an arm for the float join: 0 none of these, 1 an f64, 2 a
     # plain float literal, 3 an f32, 4 an integer value, 5 a plain integer
-    # literal (also negated).
+    # literal (also negated), 6 a float whose width is not decided here
+    # (an integer times an f32).
     fn float_join_arm_class_v1(block: HirBlock, span: Span) -> i64:
         if not block.has:
             return 0
@@ -955,8 +986,11 @@ impl HirLowering:
             case _: ()
         # A computed float that has no type of its own yet (`f * 1.5`, `-f`).
         val computed = self.float_join_computed_class_v1(block.value, span, 0)
-        if computed == 1 or computed == 3:
+        if computed == 1 or computed == 3 or computed == 6:
             return computed
+        # `1.0 / 4.0`: plain float literals only, an f64.
+        if computed == 2:
+            return 1
         # An integer value that has no type of its own yet (`-n`, `n + 1`):
         # the float slot conversion gives exactly such a value a cast.
         match block.value.kind:
@@ -989,8 +1023,9 @@ impl HirLowering:
         var ints = 0
         var floats = 0
         var narrow = 0
+        var undecided = 0
         for inner_block in inner:
-            if not self.binding_block_diverges(inner_block):
+            if not self.binding_block_diverges(inner_block) and not float_join_panic_arm_v1(inner_block):
                 val inner_class = self.float_join_arm_class_v1(inner_block, span)
                 if inner_class == 4 or inner_class == 5:
                     ints = ints + 1
@@ -998,8 +1033,12 @@ impl HirLowering:
                     floats = floats + 1
                 elif inner_class == 3:
                     narrow = narrow + 1
+                elif inner_class == 6:
+                    undecided = undecided + 1
                 else:
                     return 0
+        if undecided > 0:
+            return (if ints == 0 and floats == 0 and narrow == 0: 6 else: 0)
         if ints > 0 and floats == 0 and narrow == 0:
             return 4
         if floats > 0 and ints == 0 and narrow == 0:
@@ -1011,28 +1050,42 @@ impl HirLowering:
     # Class of a number expression by its operands, as float_join_arm_class_v1
     # numbers them: `-f` is what `f` is; `l op r` over numbers is an f64 when
     # one side is an f64, or a plain float literal beside an integer; an f32
-    # when it is f32 with f32 or with a plain literal (decision 13). 0 when a
-    # side is not known to be a number, and for f32 with a computed integer.
+    # when it is f32 with f32 or with a plain literal (decision 13); 6, a
+    # float of a width not decided here, for f32 with a computed integer.
+    # 0 when a side is not known to be a number.
     fn float_join_computed_class_v1(value: HirExpr, span: Span, depth: i64) -> i64:
-        if depth > 8:
+        if depth > 64:
             return 0
         match value.kind:
             case HirExprKind.Unary(unary_op, operand):
                 match unary_op:
                     case HirUnaryOp.Neg: return self.float_join_computed_class_v1(operand, span, depth + 1)
                     case _: return 0
+            # `f.abs()` is what `f` is, for a float.
+            case HirExprKind.MethodCall(receiver, method, method_args, _):
+                if method == "abs" and method_args.len() == 0:
+                    val receiver_class = self.float_join_computed_class_v1(receiver, span, depth + 1)
+                    if receiver_class == 1 or receiver_class == 3:
+                        return receiver_class
+                return 0
             case HirExprKind.Binary(binary_op, left, right):
                 match binary_op:
                     case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: ()
                     case _: return 0
-                val left_class = self.float_join_computed_class_v1(left, span, depth + 1)
+                # The right side first: in a chain it is the short one, and
+                # a side that is no number ends the walk (text `+`).
                 val right_class = self.float_join_computed_class_v1(right, span, depth + 1)
-                if left_class == 0 or right_class == 0:
+                if right_class == 0:
+                    return 0
+                val left_class = self.float_join_computed_class_v1(left, span, depth + 1)
+                if left_class == 0:
                     return 0
                 if left_class == 1 or right_class == 1:
                     return 1
+                if left_class == 6 or right_class == 6:
+                    return 6
                 if left_class == 3 or right_class == 3:
-                    return (if left_class == 4 or right_class == 4: 0 else: 3)
+                    return (if left_class == 4 or right_class == 4: 6 else: 3)
                 if left_class == 2 or right_class == 2:
                     return (if left_class == 2 and right_class == 2: 2 else: 1)
                 return 4
@@ -1066,15 +1119,20 @@ impl HirLowering:
         var f32_arms = 0
         var int_arms = 0
         var int_literals = 0
+        var undecided_arms = 0
+        var value_arms = 0
         for block in blocks:
-            if self.binding_block_diverges(block):
+            if self.binding_block_diverges(block) or float_join_panic_arm_v1(block):
                 classes.push(-1)
             else:
                 val arm_class = self.float_join_arm_class_v1(block, span)
                 classes.push(arm_class)
                 if arm_class == 0:
                     return []
-                if arm_class == 1:
+                value_arms = value_arms + 1
+                if arm_class == 6:
+                    undecided_arms = undecided_arms + 1
+                elif arm_class == 1:
                     f64_arms = f64_arms + 1
                 elif arm_class == 2:
                     float_literals = float_literals + 1
@@ -1085,7 +1143,10 @@ impl HirLowering:
                 else:
                     int_literals = int_literals + 1
         var wanted = false
-        if f32_arms > 0:
+        if undecided_arms > 0:
+            # Beside any other number the value is an f64; alone it stays.
+            wanted = undecided_arms < value_arms
+        elif f32_arms > 0:
             wanted = f64_arms > 0 or int_arms > 0
         else:
             wanted = (f64_arms + float_literals) > 0 and (int_arms + int_literals) > 0
@@ -1100,7 +1161,7 @@ impl HirLowering:
             var arm = block
             if arm_class == 5:
                 arm.value = hir_float_element_literal_v1(block.value, f64_type, Some(self))
-            elif arm_class == 3 or arm_class == 4:
+            elif arm_class == 3 or arm_class == 4 or arm_class == 6:
                 arm.value = HirExpr(kind: HirExprKind.Cast(block.value, f64_type), has_type_: true, type_: f64_type, span: block.value.span)
             joined.push(arm)
         joined
@@ -2671,7 +2732,7 @@ impl HirLowering:
             v_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(v_hir_init)
             var v_sym_type = v_hir_type
             if not v_has_annotation:
-                val inferred = self.binding_source_type(v_hir_init, s.bind_optional_payload)
+                val inferred = self.binding_initializer_type_v1(v_hir_init, s.bind_optional_payload)
                 match inferred.kind:
                     case HirTypeKind.Error: ()
                     case _: v_sym_type = inferred
@@ -2753,7 +2814,7 @@ impl HirLowering:
             self.validate_presence_binding(vr_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
             vr_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(vr_hir_init)
             if not vr_has_annotation:
-                val inferred = self.binding_source_type(vr_hir_init, s.bind_optional_payload)
+                val inferred = self.binding_initializer_type_v1(vr_hir_init, s.bind_optional_payload)
                 match inferred.kind:
                     case HirTypeKind.Error: ()
                     case _: vr_sym_type = inferred
@@ -2967,7 +3028,7 @@ impl HirLowering:
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 var sym_type = hir_type
                 if not has_annotation:
-                    val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
+                    val inferred = self.binding_initializer_type_v1(hir_init, s.bind_optional_payload)
                     match inferred.kind:
                         case HirTypeKind.Error: ()
                         case _: sym_type = inferred
@@ -3029,7 +3090,7 @@ impl HirLowering:
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
                 hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 if not has_annotation:
-                    val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
+                    val inferred = self.binding_initializer_type_v1(hir_init, s.bind_optional_payload)
                     match inferred.kind:
                         case HirTypeKind.Error: ()
                         case _: sym_type = inferred
