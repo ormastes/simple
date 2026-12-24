@@ -8,12 +8,13 @@
 use std.common.account.{account_find}
 use std.common.ftp.command.{ftp_command_parse}
 use std.common.ftp.data_addr.{
-    FtpDataAddr, ftp_addr_split, ftp_data_addr_admitted, ftp_epsv_render, ftp_eprt_parse, ftp_port_parse, ftp_port_render
+    FtpDataAddr, ftp_data_addr_admitted, ftp_epsv_render, ftp_eprt_parse, ftp_port_parse, ftp_port_render
 }
 use std.common.ftp.listing.{FtpListEntry, ftp_entry_kind_name, ftp_mlsd_line_render, ftp_time_render}
 use std.common.ftp.path.{ftp_entry_name_admitted, ftp_path_quote, ftp_path_resolve}
 use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_decimal_text}
 use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
+use std.common.net.peer_address.{addr_port_split}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.data_channel.{
     FtpChannel, fifo_set, fifo_text, fifo_wipe, FTP_JOB_RETR, FTP_JOB_STOR, FTP_JOB_LIST, FTP_JOB_NLST, FTP_JOB_MLSD,
@@ -86,6 +87,7 @@ class FtpConn:
     abort_line: i64                                         # during a transfer: start of the last waiting line
     abort_at: i64                                           # and how far the search for ABOR got
     budget: i64
+    burst: bool                                             # the deadline is the one of a burst, see process
     wait: i64
     user: ByteFifo
     password: ByteFifo
@@ -111,7 +113,7 @@ class FtpConn:
         FtpConn(server: shared.id, slot: slot, channel: channel, owner: channel, socket: SvcSocket(fd: -1), kind: 0, conn_id: 0, peer_addr: ByteFifo.with_capacity(128),
             local_addr: ByteFifo.with_capacity(128), input: ByteFifo.with_capacity(INPUT_BYTES), overlong: false,
             scanned: 0, abort_line: 0, abort_at: 0,
-            budget: 0, wait: WAIT_NONE, user: ByteFifo.with_capacity(NAME_BYTES),
+            budget: 0, burst: false, wait: WAIT_NONE, user: ByteFifo.with_capacity(NAME_BYTES),
             password: ByteFifo.with_capacity(PASSWORD_BYTES), authed: false, held: false, failures: 0, login_until: 0, job: 0,
             cwd: ByteFifo.with_capacity(FTP_PATH_BYTES), rename_from: ByteFifo.with_capacity(FTP_PATH_BYTES),
             restart: 0, in_place: false, binary: false, extended_only: false, extended_reply: false, port_tries: 0, passive_until: 0,
@@ -136,6 +138,7 @@ class FtpConn:
         self.overlong = false
         self.scanned = 0
         self.budget = 0
+        self.burst = false
         self.wait = WAIT_NONE
         self.authed = false
         self.failures = 0
@@ -228,6 +231,8 @@ class FtpConn:
                 return [SvcAction.Close("transfer is over")]
             return self.owner.woken(now_ms)
         self.budget = COMMANDS_PER_EVENT
+        val burst = self.burst
+        self.burst = false
         var out: [SvcAction] = []
         if self.wait == WAIT_LOGIN:
             out = self.try_login(now_ms)
@@ -238,6 +243,9 @@ class FtpConn:
             return [SvcAction.SetDeadline(now_ms)]
         elif self.wait == WAIT_LAST_LOOK:
             out = self.end_job()
+        elif burst and self.passive_until > 0 and now_ms >= self.passive_until:
+            # Only the burst was due, the clock is later: the pump decides.
+            return [SvcAction.SetDeadline(self.passive_until)]
         elif self.passive_until > 0 and now_ms >= self.passive_until:
             out = if self.wait == WAIT_TRANSFER: self.finish_job(now_ms) else: self.drop_channel()
         elif self.passive_until > 0:
@@ -307,6 +315,7 @@ class FtpConn:
                     continue
                 return out
             if self.budget <= 0:
+                self.burst = true
                 out.push(SvcAction.SetDeadline(now_ms + 1))
                 return out
             self.budget = self.budget - 1
@@ -706,7 +715,7 @@ class FtpConn:
 
     me listening(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
         self.wait = WAIT_NONE
-        val port = match ftp_addr_split(event.local_addr):
+        val port = match addr_port_split(event.local_addr):
             case Ok(addr): addr.port
             case Err(_): self.channel.port
         self.channel.listener_id = event.listener_id
@@ -962,6 +971,8 @@ class FtpConn:
                 else: _reply(426, "Data connection broke")
             self.audit_incomplete("incomplete")
             return self.drop_with(reply)
+        # The time of this entry must be later than the look at the client above:
+        # the exit test (ftpd_exit.shs, "busy at that moment") relies on it.
         if file_job and not self.audit(action, path, "ok", amount):
             return self.drop_with(_reply(451, "Refused: the audit log is not available"))
         if job == FTP_JOB_STOR:
@@ -976,7 +987,7 @@ class FtpConn:
 # Host of `host:port`, "" when malformed. A dual-stack listener reports an
 # IPv4 client as ::ffff:a.b.c.d; it speaks PASV and PORT, so give it a.b.c.d.
 fn _host_of(addr: text) -> text:
-    val host = match ftp_addr_split(addr):
+    val host = match addr_port_split(addr):
         case Ok(parts): parts.host
         case Err(_): ""
     val bytes = match ip_addr_parse(host):
