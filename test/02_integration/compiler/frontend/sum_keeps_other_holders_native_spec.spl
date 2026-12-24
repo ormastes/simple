@@ -1,0 +1,58 @@
+"""
+# A native sum leaves the list of every other holder alone
+
+`x = x + [v]` and `x += v` make a new list. The program is built with the
+compiler SOURCE of this tree (native_build_main.spl), so the case tests the
+change without a new compiler binary; it takes some minutes.
+Bug: native_sum_rewrite_changes_other_holder_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+val DIRECTORY = "test/fixtures/compiler/collection_desugar"
+
+# Lines of the program in order. A store to a field, and a push on a list that
+# somebody else holds as well, are the general sharing of native lists
+# (native_array_store_shares_source_2026-12-24): their lines are in OPEN.
+val EXPECTED: [text] = [
+    "param += : callee 3 caller 2",
+    "param x + [v] : callee 3 caller 2",
+    "param x + [v, w] : callee 4 caller 2",
+    "local x + [v] : new 3 old 2",
+    "local += : new 3 old 2",
+    "stored in a field : new 3 field 2",
+    "stored in a list : new 3 element 2",
+    "dictionary value : new 3 held 2",
+    "kept in a val : new 3 old 2",
+    "list element : new 3 held 2",
+    "param += two : callee 4 caller 2",
+    "param += list : callee 5 caller 2",
+    "+= two, stored in a field : new 4 field 2",
+    "dictionary value, variable key : held before 3 held after 3",
+    "built : [0, 1, 2, 3, 4]",
+    "one list per round : [[0], [0, 1], [0, 1, 2]]",
+    "walk and sum : 4",
+    "text and number : ab 7",
+    "result of a call : new 4 field 2",
+    "sum with an empty list : [1, 2] [1, 2, 3]",
+    "result of same(a), += : new 3 old 2",
+    "the old lists, read again : [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] 594",
+]
+val OPEN: [text] = ["field of a param", "the field is the target", "result of same(a), push"]
+
+fn native_lines() -> [text]:
+    val compiler = env_get("SIMPLE_BINARY") ?? ""
+    if compiler == "": return ["SIMPLE_BINARY is not set"]
+    val directory = "build/test/sum_keeps_other_holders_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(directory)
+    val program = directory + "/probe"
+    val (out, err, code) = process_run_timeout("env", ["-u", "SIMPLE_MCDC_MODE", "SIMPLE_EXECUTION_MODE=interpreter", "SIMPLE_LIB=src", compiler, "run", "--mode=interpreter", "src/app/cli/native_build_main.spl", "native-build", "--mode", "one-binary", "--entry-closure", "--source", DIRECTORY, "--entry", DIRECTORY + "/sum_keeps_other_holders.spl", "--backend", "llvm", "--threads", "2", "-o", program], 1800000)
+    if code != 0: return ["build exit={code}", out, err]
+    val (shown, problem, run_code) = process_run_timeout(program, [], 60000)
+    if run_code != 0: return ["run exit={run_code}", shown, problem]
+    shown.trim().split("\n")
+
+describe "a sum in native code":
+    it "leaves the caller, a field, a list and a second name alone":
+        val lines = native_lines()
+        expect(lines.filter(\l: not OPEN.contains(l.split(" : ")[0])).join("\n")).to_equal(EXPECTED.join("\n"))

@@ -1,0 +1,80 @@
+"""
+# A sum becomes a push only where nobody else holds the list
+
+`x = x + [v]` makes a new list. The frontend may write it as `x.push(v)` only
+when `x` is a list this function built and nobody else has yet; a parameter
+without `mut`, a stored, passed or captured list keeps the sum.
+Bug: native_sum_rewrite_changes_other_holder_2026-12-24
+"""
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.desugar.collection_desugar.{collection_desugar_rewrite_count}
+
+fn pushes(source: text) -> i64:
+    """How many sums of the source became a push."""
+    val parsed = parse_full_frontend(source, "testdata/sum_owner.spl", "sum_owner", Logger(level: 0))
+    if parsed.functions.len() == 0: return -1
+    collection_desugar_rewrite_count()
+
+fn body(lines: [text]) -> i64:
+    pushes("struct Holder:\n    items: [i64]\n\nfn keep(q: [i64]) -> i64: q.len()\n\nfn make() -> [i64]: [1]\n\nfn f(n: i64, other: [i64]) -> i64:\n    " + lines.join("\n    ") + "\n    0\n")
+
+describe "a sum on a list that only this function holds":
+    it "becomes a push in a loop that builds a list":
+        expect(body(["var b: [i64] = []", "for i in 0..n:", "    b = b + [i]"])).to_equal(1)
+    it "becomes a push for += with one element":
+        expect(body(["var b = [1]", "b += [2]"])).to_equal(1)
+    it "stays a push when the list is read before":
+        expect(body(["var b = [1]", "while b.len() < n:", "    b = b + [b[0]]"])).to_equal(1)
+        expect(body(["var b = [1]", "for x in b: print x", "b = b + [2]"])).to_equal(1)
+        expect(body(["var b = [1]", "if n > 1: return b[0]", "b = b + [2]"])).to_equal(1)
+    it "stays a push when the list is handed on only afterwards":
+        expect(body(["var b = [1]", "b = b + [2]", "val h = Holder(items: b)", "keep(b)"])).to_equal(1)
+    it "stays a push for a list built anew in every round":
+        expect(body(["var all: [[i64]] = []", "for i in 0..n:", "    var row: [i64] = []", "    for k in 0..n:", "        row = row + [k]", "    all.push(row)"])).to_equal(1)
+    it "stays a push for a mut parameter, a field and an element":
+        expect(pushes("fn f(mut p: [i64]):\n    p = p + [1]\n")).to_equal(1)
+        expect(body(["var h = Holder(items: [1])", "h.items = h.items + [2]"])).to_equal(1)
+        expect(body(["var d: Dict<text, [i64]> = \{\}", "val k = \"k\"", "d[k] = [1]", "d[k] = d[k] + [2]"])).to_equal(1)
+
+describe "a list from outside that a loop extends":
+    it "is copied once, then every round is a push":
+        expect(body(["for i in 0..n:", "    other = other + [i]"])).to_equal(1)
+        expect(body(["while other.len() < n: other += [1]"])).to_equal(1)
+        expect(body(["var b = make()", "for i in 0..n: b = b + [i]"])).to_equal(1)
+    it "stays a sum when the loop also hands it on":
+        expect(body(["for i in 0..n:", "    other = other + [i]", "    keep(other)"])).to_equal(0)
+        expect(body(["keep(other)", "for i in 0..n:", "    other = other + [i]"])).to_equal(0)
+        expect(body(["var b = make()", "for i in 0..n:", "    b = b + [i]", "    keep(b)"])).to_equal(0)
+
+describe "a sum on a list that somebody else may hold":
+    it "stays a sum for a parameter without mut":
+        expect(body(["other = other + [1]"])).to_equal(0)
+        expect(body(["other += [1]"])).to_equal(0)
+    it "stays a sum after the list was stored":
+        expect(body(["var b = [1]", "val h = Holder(items: b)", "b = b + [2]"])).to_equal(0)
+        expect(body(["var b = [1]", "val k = [b]", "b += [2]"])).to_equal(0)
+        expect(body(["var b = [1]", "var k: [[i64]] = []", "k.push(b)", "b = b + [2]"])).to_equal(0)
+    it "stays a sum after a second name, a call or a return value took it":
+        expect(body(["var b = [1]", "val c = b", "b = b + [2]"])).to_equal(0)
+        expect(body(["var b = [1]", "keep(b)", "b = b + [2]"])).to_equal(0)
+    it "stays a sum when one round stores the list and the next one sums":
+        expect(body(["var b = [1]", "var k: [[i64]] = []", "for i in 0..n:", "    b = b + [i]", "    k.push(b)"])).to_equal(0)
+        expect(body(["var b = [1]", "var k: [[i64]] = []", "while n > k.len():", "    if n > 3:", "        b = b + [n]", "    k.push(b)"])).to_equal(0)
+    it "stays a sum when the list is what the loop walks over":
+        expect(body(["var b = [1]", "for x in b:", "    b = b + [x]"])).to_equal(0)
+    it "stays a sum when a lambda reads the list":
+        expect(body(["var b = [1]", "val g = \\k: b.len() + k", "b = b + [2]"])).to_equal(0)
+    it "stays a sum when the list came from somewhere else":
+        expect(body(["var b = other", "b = b + [2]"])).to_equal(0)
+        expect(body(["var h = Holder(items: [1])", "var b = h.items", "b = b + [2]"])).to_equal(0)
+        expect(body(["var b = [1]", "b = other", "b = b + [2]"])).to_equal(0)
+    it "stays a sum when a loop takes the list after the sum":
+        expect(body(["var b = [1]", "var c = b", "for i in 0..n:", "    b = b + [i]", "    c = b"])).to_equal(0)
+    it "stays a sum when a lambda names the list on another path of the loop":
+        expect(body(["var b = [1]", "for i in 0..n:", "    b = b + [i]", "    val g = \\k: b.len() + k"])).to_equal(0)
+    it "stays a sum for a name of the module":
+        expect(pushes("var LOG: [i64] = []\n\nfn f(v: i64):\n    LOG = LOG + [v]\n")).to_equal(0)
+    it "stays a sum when the name is declared twice":
+        expect(body(["var b = [1]", "if n > 1:", "    var b = other", "    b = b + [2]"])).to_equal(0)
