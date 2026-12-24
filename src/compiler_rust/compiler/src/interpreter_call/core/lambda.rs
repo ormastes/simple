@@ -65,11 +65,6 @@ fn exec_lambda_impl(
         mark_nodes_locals, publish_and_repoint, refresh_live_bound_globals, sync_live_bound_globals,
     };
 
-    // The body's lexical caller for the private-fn call rule is where the
-    // lambda was written, not the frame invoking it.
-    let _closure_origin =
-        crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-
     // Diagram tracing for lambda execution
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call("<lambda>");
@@ -118,6 +113,9 @@ fn exec_lambda_impl(
     }
 
     call_env.release_scope();
+    // The body runs as the module that wrote it, not as the frame invoking
+    // it. The arguments above and the write-back below are the invoker's code.
+    let closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured_env);
     let _lambda_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _lambda_expected_guard = crate::interpreter::push_expected_target_type(None);
     let result = if let Expr::DoBlock(nodes) = body {
@@ -141,6 +139,7 @@ fn exec_lambda_impl(
     };
     drop(_lambda_expected_guard);
     drop(_lambda_return_guard);
+    drop(closure_origin);
     local_env.release_scope();
     sync_live_bound_globals(&local_env, call_env);
 

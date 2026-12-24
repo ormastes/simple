@@ -42,6 +42,7 @@ use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_release_symbol, resource_method_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  # explicit: a glob is not an import-origin for surface projection
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
@@ -3790,6 +3791,8 @@ impl MirLowering:
                     # `d[k]` is lowered ONCE and reused by both the compound
                     # read and the write, so a side-effecting key expression
                     # runs exactly once (same rule as the array arm below).
+                    # A key read ends the block, so the text is looked up first.
+                    val shared_text: LocalId? = if op.is_none() and self.local_is_str(value_local): text_read_handle_v1(self.builder.instructions, value_local) else: None
                     val dict_key = self.lower_dict_key(index, Some(base))
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
@@ -3836,7 +3839,7 @@ impl MirLowering:
                         self.builder = b_dmove
                         dict_value = dmove_local
                     self.note_container_elem_type(receiver, dict_value)
-                    val boxed_value = self.box_runtime_value(dict_value)
+                    val boxed_value = if dict_value.id == value_local.id and shared_text.is_some(): shared_text.unwrap() else: self.box_runtime_value(dict_value)
                     val dict_set_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_dict_set"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -3964,7 +3967,9 @@ impl MirLowering:
                     b_u64_set.emit_call(u64_set_op, [mir_operand_copy(receiver), mir_operand_copy(index_local), mir_operand_copy(u64_bits)], MirType(kind: MirTypeKind.I8))
                     self.builder = b_u64_set
                     return
-                val boxed_value = self.box_runtime_value(elem_value)
+                # The replaced element is not freed, so a copy per store is a leak
+                # (native_text_list_store_leaks_replaced_element_2026-12-24).
+                val boxed_value = self.stored_element_word_v1(elem_value)
 
                 # Create function operand for rt_array_set(ptr, i64, i64) -> void.
                 # Mirror the rt_array_get callee shape (see expr_dispatch.spl
@@ -6916,6 +6921,10 @@ impl MirLowering:
     me lower_if_impl_v1(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower if expression, omitting an unused Unit join temp only when discarded by lower_stmt."""
         val effective_expected = mir_expected_join_type_v1(expected_type)
+        var has_plain = false
+        if effective_expected == None:
+            if val plain_else = else_:
+                has_plain = self.join_has_plain_arm_v1([then_, plain_else])
         # The If dispatcher decodes and validates its mandatory payloads, but
         # keep this boundary fail-safe for any other caller. Without this
         # guard, `cond.kind` below becomes a nil aggregate dereference and the
@@ -7042,7 +7051,9 @@ impl MirLowering:
             # printed 0).
             if then_result.?:
                 val then_local_fb = LocalId(id: 0)
-                val then_local = then_result ?? then_local_fb
+                self.builder = b3
+                val then_local = self.decode_scalar_call_arm_v1(then_result ?? then_local_fb, [], effective_expected, has_plain)
+                b3 = self.builder
                 # A Unit/Never arm result or Unit/else-less join slot never copies
                 # into `result` (avoids `Copy` defining `void` / `Never` poisoning).
                 if if_has_else and not result_slot_unit and not self.merge_result_is_payloadless(then_local):
@@ -7077,7 +7088,7 @@ impl MirLowering:
                 if else_result.?:
                     val else_local_fb = LocalId(id: 0)
                     self.builder = b5
-                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected)
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected, has_plain)
                     b5 = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b5.emit_copy(result, else_local)
@@ -7184,6 +7195,13 @@ impl MirLowering:
         only when discarded by lower_stmt.
         """
         val effective_expected = mir_expected_join_type_v1(expected_type)
+        var has_plain = false
+        if effective_expected == None:
+            if val plain_else = else_:
+                var arm_blocks: [HirBlock] = [plain_else]
+                for if_arm in arms:
+                    arm_blocks.push(if_arm.then_)
+                has_plain = self.join_has_plain_arm_v1(arm_blocks)
         if arms == None or arms.len() == 0:
             self.error_fatal("empty HIR IfChain arms payload", None)
             var b_empty_chain = self.builder
@@ -7319,7 +7337,7 @@ impl MirLowering:
                 if arm_result.?:
                     val arm_fallback = LocalId(id: 0)
                     self.builder = b_then
-                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected)
+                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected, has_plain)
                     b_then = self.builder
                     if chain_has_else and not result_slot_unit and not self.merge_result_is_payloadless(arm_local):
                         b_then.emit_copy(result, arm_local)
@@ -7351,7 +7369,7 @@ impl MirLowering:
                 if else_result.?:
                     val else_fallback = LocalId(id: 0)
                     self.builder = b_else
-                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected)
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected, has_plain)
                     b_else = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b_else.emit_copy(result, else_local)

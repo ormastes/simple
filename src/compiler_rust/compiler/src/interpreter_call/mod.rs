@@ -810,21 +810,11 @@ fn candidate_declared_by(
 
 /// Owner key of the module that WROTE the code now running, in the form
 /// `FUNCTION_MODULE_OWNER` records: `CURRENT_EXEC_MODULE` alone is `None` at
-/// the entry's top level (an `it` body included) and is the INVOKER's module
-/// inside a closure body. Entry-file fns are owned by `<entry>`, not by the
-/// entry file's key.
+/// the entry's top level (an `it` body included). Entry-file fns are owned by
+/// `<entry>`, not by the entry file's key.
 fn lexical_caller_owner() -> Arc<str> {
     let caller = crate::interpreter::interpreter_module::private_call_caller();
-    let caller_is_entry = crate::interpreter::CURRENT_FILE.with(|c| {
-        c.borrow()
-            .as_deref()
-            .is_some_and(|entry| *crate::interpreter::normalize_path_key(entry).to_string_lossy() == *caller)
-    });
-    if caller_is_entry {
-        Arc::from("<entry>")
-    } else {
-        caller
-    }
+    crate::interpreter::interpreter_module::exec_owner_of(&caller)
 }
 
 /// The calling module's OWN declaration of `name`, when `found` (what a
@@ -2138,8 +2128,7 @@ pub(crate) fn evaluate_identifier_user_call(
             let own: Vec<Arc<FunctionDef>> = overloads
                 .iter()
                 .filter(|candidate| {
-                    function_module_owner(candidate)
-                        .is_some_and(|o| *o == *caller || *o == *current_exec)
+                    function_module_owner(candidate).is_some_and(|o| *o == *caller)
                 })
                 .cloned()
                 .collect();
@@ -3662,7 +3651,7 @@ pub(crate) fn evaluate_call(
             )
         }
         Value::BlockClosure { nodes, env: captured } => {
-            let _closure_origin =
+            let closure_origin =
                 crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
             core::publish_and_repoint(env);
             let mut local_env = Env::clone(&captured);
@@ -3681,6 +3670,7 @@ pub(crate) fn evaluate_call(
                 Err(CompileError::ArmReturn(value)) => Ok(*value),
                 other => other,
             };
+            drop(closure_origin);
             local_env.release_scope();
             core::sync_live_bound_globals(&local_env, env);
             result

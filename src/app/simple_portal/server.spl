@@ -1,6 +1,7 @@
 # simple_portal hosted/filesystem server
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.net.http_core.{body_decision}
 use std.http_server.response.{
     build_html, build_json, build_text, serialize_response
 }
@@ -75,22 +76,26 @@ class SimplePortalServer:
                 val method = parsed.0
                 val path = parsed.1
                 var headers = ""
-                var content_length = 0
+                var fields: [(text, text)] = []
                 loop:
                     match stream.read_line_bounded(8192):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
                             headers = headers + header_line + "\n"
-                            if header_line.lower().starts_with("content-length:"):
-                                val raw_len = header_line.split(":")
-                                if raw_len.length() >= 2:
-                                    content_length = (raw_len[1].trim().to_int() ?? 0)
+                            val colon = header_line.index_of(":")
+                            if colon > 0:
+                                fields.push((header_line.slice(0, colon), header_line.slice(colon + 1, header_line.byte_len()).trim()))
                         Err(_):
                             break
+                val framing = body_decision(fields, self.max_body_bytes.to_i32(), false)
+                if framing.0 != "":
+                    val _ = stream.write_text(self._error("The request body was refused.", framing.0.slice(0, 3).to_int() ?? 400))
+                    val _ = stream.close()
+                    return
                 var body = ""
-                if content_length > 0 and content_length <= self.max_body_bytes:
-                    match stream.read_bytes(content_length):
+                if framing.1 > 0:
+                    match stream.read_bytes(framing.1):
                         Ok(data):
                             body = data
                         Err(_):
@@ -371,6 +376,7 @@ fn _status_reason(status: i64) -> text:
         405: "Method Not Allowed"
         413: "Request Entity Too Large"
         500: "Internal Server Error"
+        501: "Not Implemented"
         _: "Error"
 
 fn _parse_request_line(request_line: text) -> (text, text):

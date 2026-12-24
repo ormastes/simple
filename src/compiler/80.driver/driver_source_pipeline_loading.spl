@@ -76,6 +76,10 @@ use compiler.driver.driver_build.native_full_inventory_sources.{
     native_full_inventory_source_paths_v1,
     native_full_inventory_requires_cold_index_v1,
     native_cold_entry_snapshot_path_v1, native_cold_source_roots_snapshot_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_path_v1, package_stdlib_identity_v1, package_stdlib_active_v1, package_stdlib_root_v1,
+    package_stdlib_snapshot_id_v1, package_stdlib_judges_v1, package_stdlib_loaded_error_v1,
+    package_stdlib_visibility_reads_v1, package_stdlib_request_error_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
     NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
     NativeEntryClosureDriverInputsV1, native_entry_closure_handoff_take_prepared_v1,
@@ -374,6 +378,15 @@ impl CompilerDriver:
             val handoff = native_entry_closure_handoff_take_prepared_v1()
             handoff_list = handoff.requests
             prepared_inputs = handoff.inputs
+        # A named request that nothing here opened must not fall through to a
+        # load that knows no package and so would verify none.
+        if handoff_list.len() == 0:
+            val unopened_request = package_stdlib_request_error_v1(
+                sosix_env_get_nullable("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "")
+            if unopened_request != "":
+                self.ctx.add_error(unopened_request)
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
         if post_mir_source_proof_requested and handoff_list.len() != 1:
             self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
             return (self.ctx, false)
@@ -435,6 +448,7 @@ impl CompilerDriver:
         var visibility_snapshot_selected: Dict<text, text> = {}
         var visibility_snapshot_id = ""
         var visibility_resolver_index: DriverEntryResolverIndexV1? = None
+        var package_resolver_index: DriverEntryResolverIndexV1? = None
         var preclosed_row_by_identity: Dict<text, i64> = {}
         # Array handoff, not `Option<Struct>`: binding a struct-payload optional
         # across compiled Stage 2 frames caused SEGV while opening the request.
@@ -477,10 +491,19 @@ impl CompilerDriver:
                 driver_entry_scan_cache_release()
                 return (self.ctx, false)
             visibility_resolver_index = Some(prepared_visibility_index.unwrap())
+            # Packaged stdlib policies resolve against the package's own index.
+            for package in package_stdlib_active_v1():
+                val prepared_package_index = driver_entry_resolver_index_prepare_v1(
+                    package.root, package_stdlib_snapshot_id_v1(package), package.digests)
+                if prepared_package_index.is_err():
+                    self.ctx.add_error(prepared_package_index.unwrap_err())
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                package_resolver_index = Some(prepared_package_index.unwrap())
             driver_inputs = []
             var selected_row = 0
             for identity in inputs.selection.identities:
-                driver_inputs = driver_inputs.push(preclosed_snapshot_root + "/" + identity)
+                driver_inputs = driver_inputs.push(package_stdlib_path_v1(preclosed_snapshot_root, identity))
                 preclosed_row_by_identity[identity] = selected_row
                 selected_row = selected_row + 1
             log_phase("phase1:load_sources:preclosed:admitted selected={driver_inputs.len()} closure_walks=0", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
@@ -1087,7 +1110,8 @@ impl CompilerDriver:
             # API admits the exact authored source graph without those filters.
             val loaded = if admitted_preclosed.is_some():
                 val selected = admitted_preclosed.unwrap()
-                val identity = input_path.substring(preclosed_snapshot_root.byte_len() + 1)
+                val package_identity = package_stdlib_identity_v1(input_path)
+                val identity = if package_identity != "": package_identity else: input_path.substring(preclosed_snapshot_root.byte_len() + 1)
                 if not preclosed_row_by_identity.has(identity):
                     self.ctx.add_error("preclosed source identity missing")
                     return (self.ctx, false)
@@ -1707,9 +1731,26 @@ impl CompilerDriver:
         # The complete inventory proves negatives. Positive policy source
         # bytes are bounded-read and SHA-checked independently of compile
         # sources, then parsed once and shared through reference owners.
+        if package_stdlib_root_v1() != "":
+            val frozen_root = self.ctx.options.native_source_snapshot_root
+            for source_row in 0..owned_paths.len():
+                val path = owned_paths[source_row]
+                if not package_stdlib_judges_v1(path) or
+                        (frozen_root != "" and path.starts_with(frozen_root + "/")): continue
+                var package_error = package_stdlib_loaded_error_v1(path, owned_identities[source_row])
+                # Without a published request no evidence is built below, so
+                # the policy files are verified here.
+                if package_error == "" and visibility_snapshot_id == "":
+                    val observed = package_stdlib_visibility_reads_v1(path)
+                    if observed.is_err(): package_error = observed.unwrap_err()
+                if package_error != "":
+                    self.ctx.add_error(package_error)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
         if visibility_snapshot_id != "":
             for source_row in 0..owned_paths.len():
                 val path = owned_paths[source_row]
+                if package_stdlib_identity_v1(path) != "": continue
                 if not visibility_snapshot_selected.contains_key(path) or
                         visibility_snapshot_selected[path] != owned_identities[source_row]:
                     self.ctx.add_error("manifest observation source digest mismatch: " + path)
@@ -1722,7 +1763,10 @@ impl CompilerDriver:
         for source_row in 0..owned_paths.len():
             var evidence = VisibilityManifestEvidenceV1()
             if visibility_snapshot_id != "":
-                val observed = if visibility_roots_prevalidated:
+                val from_package = package_stdlib_identity_v1(owned_paths[source_row]) != ""
+                val observed = if from_package:
+                    package_stdlib_visibility_reads_v1(owned_paths[source_row])
+                elif visibility_roots_prevalidated:
                     visibility_manifest_reads_prevalidated_v1(owned_paths[source_row],
                         preclosed_snapshot_root, visibility_snapshot_id,
                         visibility_inventory, visibility_snapshot_selected)
@@ -1738,12 +1782,14 @@ impl CompilerDriver:
                 for row in observations.reads:
                     if not row.exists: continue
                     if not visibility_policies.contains_key(row.manifest_path):
-                        if not visibility_resolver_index.?:
+                        val policy_index = if from_package: package_resolver_index else: visibility_resolver_index
+                        val policy_selected = if from_package: package_stdlib_active_v1()[0].digests else: visibility_snapshot_selected
+                        if not policy_index.?:
                             self.ctx.add_error("manifest resolver index unavailable")
                             driver_entry_scan_cache_release()
                             return (self.ctx, false)
                         val loaded = self.load_visibility_manifest_policy_v1(row,
-                            observations.root, visibility_resolver_index!, visibility_snapshot_selected)
+                            observations.root, policy_index!, policy_selected)
                         if loaded.is_err():
                             self.ctx.add_error(loaded.unwrap_err())
                             driver_entry_scan_cache_release()

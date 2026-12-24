@@ -65,6 +65,7 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_types.{MirType}
 use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use std.io_runtime.{env_get_opt}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
 use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
@@ -1936,6 +1937,14 @@ impl MirLowering:
             match left_inner.kind:
                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                     left_is_scalar = true
+                # `a ?? b ?? d` over `V?`: the inner result is a `V?` as well.
+                # Not for a builtin read (`m.get(k)`): its word is already
+                # decoded, and an option of `V` holds a tagged one.
+                case HirTypeKind.TypeParam(_, _):
+                    val right_is_read = match right.kind:
+                        case HirExprKind.MethodCall(_, _, _, _): true
+                        case _: false
+                    left_is_scalar = not right_is_read and self.presence_word_bit(left_local.id) < 0 and not self.current_fn_is_class_erased_container_method_v1()
                 case _: ()
             if left_is_scalar:
                 if self.enum_payload_is_builtin_none(right):
@@ -3488,6 +3497,14 @@ impl MirLowering:
         self.builder = borrowed
         self.mark_runtime_value_local(result.id)
         result
+
+    me stored_element_word_v1(value: LocalId) -> LocalId:
+        """`value` as an element of an array or a dictionary. A text that was
+        read from another one is shared; `box_runtime_value` copies its characters."""
+        if self.local_is_str(value):
+            if val handle = text_read_handle_v1(self.builder.instructions, value):
+                return handle
+        self.box_runtime_value(value)
 
     me box_runtime_value(local: LocalId) -> LocalId:
         # A presence-bit int word (`d.get(k)`, a `var` holding one, an inline
@@ -7119,6 +7136,40 @@ impl MirLowering:
             case _:
                 return result
 
+    fn callee_registry_name_v1(symbol: SymbolId, name: text) -> text:
+        """The name of the function `symbol` calls in the return registries: its
+        link name, which has its module, or `name` when no link is known."""
+        if self.provider_callable_has_link(symbol): self.provider_callable_symbol_name(symbol, name) else: name
+
+    fn callee_return_shape_v1(symbol: SymbolId, name: text) -> text?:
+        """The registered shape of the result of a call of `symbol`. A list is
+        registered under the bare name too, so that row can belong to a function
+        of this name in another module: the callee's own row must agree."""
+        val shape = bootstrap_fn_ret_shape_lookup(name)
+        if (shape ?? "") == "__runtime_array__":
+            if (bootstrap_fn_ret_shape_lookup(self.callee_registry_name_v1(symbol, name)) ?? "") != "__runtime_array__":
+                return None
+            if self.callee_declares_no_list_v1(symbol):
+                return None
+        shape
+
+    fn callee_declares_no_list_v1(symbol: SymbolId) -> bool:
+        """True when the declaration of `symbol` itself has a result that is no
+        list. An `extern` or `@export("C")` function links under its bare name,
+        so the row of a list function of that name is found as its own."""
+        if val present_callee = self.symbols.get_symbol_raw(symbol.id):
+            val callee: HirSymbol = present_callee
+            if val present_type = callee.type_:
+                val callee_type: HirType = present_type
+                match callee_type.kind:
+                    case HirTypeKind.Function(_, result, _):
+                        return match result.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit: true
+                            case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _): true
+                            case _: false
+                    case _: ()
+        false
+
     me remember_call_hir_return(local: LocalId, symbol: SymbolId):
         _mir_last_call_result_local_v1 = local.id
         _mir_last_call_symbol_id_v1 = symbol.id
@@ -7130,7 +7181,7 @@ impl MirLowering:
         if optional_call_symbol != None:
             if val present_call_symbol = optional_call_symbol:
                 val call_symbol: HirSymbol = present_call_symbol
-                val return_shape = bootstrap_fn_ret_shape_lookup(call_symbol.name)
+                val return_shape = self.callee_return_shape_v1(symbol, call_symbol.name)
                 if return_shape != None:
                     # A callee returning a struct it IMPORTS registered the import
                     # symbol's dotted-owner key; the layout lives under the key the
@@ -7139,7 +7190,7 @@ impl MirLowering:
                     val raw_shape = return_shape ?? ""
                     if raw_shape == "__runtime_array__":
                         self.runtime_array_locals[local.id] = true
-                        self.remember_direct_array_return_element(local, call_symbol.name)
+                        self.remember_direct_array_return_element(local, self.callee_registry_name_v1(symbol, call_symbol.name))
                     elif self.mir_layout_or_runtime_key_is_enum(raw_shape):
                         self.struct_value_syms[local.id] = raw_shape
                     else:
@@ -7168,7 +7219,7 @@ impl MirLowering:
                     self.mark_runtime_value_local(local.id)
                     if val present_call_symbol = optional_call_symbol:
                         val call_symbol: HirSymbol = present_call_symbol
-                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(call_symbol.name):
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
                             val rebound = self.rebind_record_element_owner(element, shape)
                             self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Array(rebound, size), span: found_type.span), 0, 0)
                     # Same recovery as the Named arm below: the name-keyed
@@ -7184,7 +7235,7 @@ impl MirLowering:
                     self.mark_runtime_value_local(local.id)
                     if val present_call_symbol = optional_call_symbol:
                         val call_symbol: HirSymbol = present_call_symbol
-                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(call_symbol.name):
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
                             val rebound = self.rebind_record_element_owner(element, shape)
                             self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Slice(rebound), span: found_type.span), 0, 0)
                 case HirTypeKind.Optional(optional_inner):
@@ -12063,7 +12114,7 @@ impl MirLowering:
                     match opt_merge.kind:
                         case HirTypeKind.Optional(merge_inner):
                             match merge_inner.kind:
-                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.TypeParam(_, _):
                                     coalesce_keep_optional_handle = true
                                     result_type = MirType.i64()
                                     coalesce_missing_type = true
@@ -12084,7 +12135,7 @@ impl MirLowering:
                             case HirTypeKind.Named(_, _): nc_inner_opt = Some(bare_left_type)
                             case _: ()
                 var coalesce_erased_type_param: HirType? = None
-                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local):
+                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and not self.current_fn_is_class_erased_container_method_v1() and (self.local_is_erased_type_param_option_v1(left_local) or self.presence_word_bit(left_local.id) < 0):
                     if val nc_tp = nc_inner_opt:
                         val nc_tp_name = self.erased_type_param_name_v1(nc_tp)
                         var expr_allows_erased_tp = coalesce_missing_type

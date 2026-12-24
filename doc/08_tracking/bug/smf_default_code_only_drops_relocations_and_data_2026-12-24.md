@@ -1,5 +1,7 @@
 # `compile -o x.smf` drops relocations and data: the file cannot run
 
+**Status:** VERIFICATION PENDING (P1)
+
 - Severity: P1 (blocks the SDK: `simple smf-run hello.smf` must print)
 - Found: 2026-12-24, lane rel100-smf-run
 - Evidence: `rel100-sdk-out-20261222/baseline-20261223/smf-run-crash/`

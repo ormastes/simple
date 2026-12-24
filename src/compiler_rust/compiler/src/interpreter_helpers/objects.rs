@@ -103,6 +103,7 @@ pub(crate) fn spawn_actor_with_expr(
                         Value::Lambda {
                             body, env: lambda_env, ..
                         } => {
+                            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
                             let mut local_env = Env::clone(&lambda_env);
                             let _ = evaluate_expr(
                                 &body,

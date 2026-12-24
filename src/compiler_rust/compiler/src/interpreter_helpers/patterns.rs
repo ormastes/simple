@@ -2024,11 +2024,14 @@ fn handle_method_call_with_self_update_inner(
             // the mutation path agree with the read path.
             // doc/08_tracking/bug/after_all_hook_module_global_write_lost_after_in_group_mutation_2026-08-31.md
             if !env.is_local(obj_name) && ARRAY_MUTATING_METHODS.contains(&method.as_str()) {
-                let global_arr = MODULE_GLOBALS.with(|cell| match cell.borrow().get(obj_name) {
-                    Some(v @ Value::Array(_)) => Some(v.clone()),
-                    _ => None,
-                });
-                if let Some(v) = global_arr {
+                // The owner's store comes first: the flat map holds one entry per
+                // bare name, so it can hold another module's list
+                // (seed_same_named_module_lists_share_a_push_2026-12-24).
+                let live = env
+                    .live_owned_global(obj_name)
+                    .flatten()
+                    .or_else(|| MODULE_GLOBALS.with(|cell| cell.borrow().get(obj_name).cloned()));
+                if let Some(v @ Value::Array(_)) = live {
                     env.insert(obj_name.clone(), v);
                 }
             }
