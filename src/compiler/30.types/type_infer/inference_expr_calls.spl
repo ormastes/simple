@@ -203,8 +203,8 @@ impl HmInferContext:
             named[arg.name] = true
         var position = 0
         var has_spread = false
-        for raw_arg in args:
-            val arg: HirCallArg = raw_arg
+        for arg_index in 0..args.len():
+            val arg: HirCallArg = args[arg_index]
             var field_index = -1
             if arg.has_name:
                 for index in 0..fields.len():
@@ -231,7 +231,20 @@ impl HmInferContext:
                 position = position + 1
             val field: HirField = fields[field_index]
             self.array_cross_site = "field"
-            self.check_expr(arg.value, field.type_)?
+            match self.check_expr(arg.value, field.type_):
+                case Ok(_): pass
+                case Err(e):
+                    if not self.option_census: return Err(e)
+                    # The named values after it, for the counted warning only.
+                    val mark = self.errors.len()
+                    for later in arg_index + 1..args.len():
+                        for raw_field in fields:
+                            val named_field: HirField = raw_field
+                            if args[later].has_name and named_field.name == args[later].name:
+                                self.array_cross_site = "field"
+                                val _ = self.check_expr(args[later].value, named_field.type_)
+                    self.keep_census_since_v1(mark)
+                    return Err(e)
         # Field defaults and omitted-slot initialization remain owned by
         # constructor lowering. HM checks the explicit values and spread.
         Ok(result)
@@ -254,10 +267,26 @@ impl HmInferContext:
             if not self.env.contains_key(sym_key) and (sym_name == "" or not self.env.contains_key(sym_name)):
                 val is_ext_type = self.external_type_symbols.contains_key(sym_id.id) and self.external_type_symbols[sym_id.id]
                 val sym_kind = if self.symbol_kinds.contains_key(sym_id.id): self.symbol_kinds[sym_id.id] else: ""
-                if is_ext_type and sym_kind != "enum":
+                # The constructor of an imported type whose module is loaded is
+                # `undefined` below, which ends the check of the function: count
+                # its fields first, then let that happen.
+                val is_record = self.option_census and (sym_kind == "struct" or sym_kind == "class")
+                if is_record and not is_ext_type and not self.counting_only:
+                    val mark = self.errors.len()
+                    self.counting_only = true
+                    val _ = self.infer_function_call(callee, args, type_args, span)
+                    self.counting_only = false
+                    self.keep_census_since_v1(mark)
+                elif is_record or (is_ext_type and sym_kind != "enum"):
                     for raw_arg in args:
                         val arg: HirCallArg = raw_arg
-                        self.synthesize_expr(arg.value)?
+                        val given = self.synthesize_expr(arg.value)?
+                        # Positional values: the order of the fields is not known here.
+                        if arg.has_name:
+                            val owner = if self.symbol_owners.contains_key(sym_id.id): self.symbol_owners[sym_id.id] else: ""
+                            val field_key = "{owner}::{sym_name}::{arg.name}"
+                            if self._type_field_known_v1(field_key):
+                                self.note_option_into_plain_v1("field", arg.value, given, self._type_field_at_v1(field_key))
                     return Ok(HirType(kind: HirTypeKind.Named(sym_id, type_args), span: span))
         val direct_symbol = self.direct_function_symbol(callee)
         match self._infer_expr_synth(callee, direct_symbol.?):
@@ -309,7 +338,16 @@ impl HmInferContext:
                         self.synthesize_expr(arg.value)
                     match arg_result:
                         case Ok(ty): arg_types = arg_types.push(ty)
-                        case Err(e): return Err(e)
+                        case Err(e):
+                            if not self.option_census: return Err(e)
+                            # The positional values after it, for the counted warning only.
+                            val mark = self.errors.len()
+                            for later in i + 1..args.len():
+                                if later < expected_params.len() and not args[later].has_name:
+                                    self.array_cross_site = "argument"
+                                    val _ = self.check_expr(args[later].value, expected_params[later])
+                            self.keep_census_since_v1(mark)
+                            return Err(e)
                     i = i + 1
 
                 val ret_ty = self.fresh_var(span)
@@ -467,13 +505,15 @@ impl HmInferContext:
                                 case _: ()
                             return Ok(self.resolve(result_ok))
                 var argument_index = 0
+                var argument_types: [HirType] = []
                 while argument_index < argument_count:
                     match self.synthesize_expr(args[argument_index].value):
                         case Err(e): return Err(e)
                         case Ok(argument_ty):
+                            argument_types.push(argument_ty)
                             val stores_element = method_name == "push" or method_name == "append" or (method_name == "insert" and argument_index == 1)
                             if stores_element and argument_index == argument_count - 1:
-                                self.report_array_push_crossing(method_name, receiver_ty, argument_ty, span)
+                                self.report_array_push_crossing(method_name, receiver_ty, args[argument_index].value, argument_ty, span)
                             if argument_index == 0 and dict_key_method_name(method_name):
                                 match self.resolve(receiver_ty).kind:
                                     case Dict(key_ty, _): self.report_optional_dict_key("method {method_name}", key_ty, argument_ty, args[argument_index].value, span)
@@ -528,7 +568,13 @@ impl HmInferContext:
                         val scheme: TypeScheme = self.env[method_key]
                         if scheme.vars.len() == 0:
                             match scheme.ty.kind:
-                                case Function(_, ret, _):
+                                case Function(method_params, ret, _):
+                                    # `self` is not always among the parameters.
+                                    val skipped = method_params.len() - argument_count
+                                    if skipped == 0 or skipped == 1:
+                                        for i in 0..argument_count:
+                                            if not args[i].has_name:
+                                                self.note_option_into_plain_v1("method argument", args[i].value, argument_types[i], method_params[i + skipped])
                                     val resolved_ret = self.resolve(ret)
                                     val is_opt_ret = match resolved_ret.kind:
                                         case Optional(_): true
