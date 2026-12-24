@@ -154,7 +154,10 @@ warning `W-MUT-PARAM-REPLACE` (the first 10 places are printed,
 `SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` more); return the value and assign it at the
 call. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
 `val old = r` before `r = ...` keeps the old list or struct, but shares a
-dictionary, which is the same warning if `old` is read later.
+dictionary, which is the same warning if `old` is read later. A record that can
+contain itself (`struct Node: kids: [Node]`) is replaced only by a value that
+surely does not hold the parameter: literals, constructors, and the parameter's
+own fields and elements. Anything else is the error `E-MUT-PARAM-SELF`.
 
 After transferring an isolated value, read it through its new owner.
 

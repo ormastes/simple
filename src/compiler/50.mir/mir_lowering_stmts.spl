@@ -3094,7 +3094,6 @@ impl MirLowering:
 
                     case Assign(target, op, value):
                         val declared_list = self.declared_list_target_v1(target)
-                        val replaced_sid = self.bind_kept_mut_param_v1(target, op.is_some(), value)
                         val stored = self.declared_list_assigned_v1(target, self.int_assigned_value_v1(target, value))
                         var packed_literal: LocalId? = None
                         if not op.? and declared_list.is_none():
@@ -3102,7 +3101,6 @@ impl MirLowering:
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val lowered_value: LocalId = packed_literal ?? self.lower_assigned_value_v1(target, op.?, stored)
                         val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, lowered_value, list_slot) ?? lowered_value
-                        if replaced_sid >= 0: self.bind_local(replaced_sid, LocalId(id: self.kept_mut_param_place))
                         self.lower_assign(target, op, value_local, stored.kind)
                         if val list_local = declared_list:
                             if self.find_local_hir_type(value_local.id).is_none():
@@ -3155,7 +3153,8 @@ impl MirLowering:
     me replace_mut_param_contents_v1(symbol_id: i64, local: LocalId, value: LocalId, value_kind: HirExprKind) -> bool:
         """`r = v` on a `mut` list, dictionary or struct parameter changes the caller's value (decision 44):
         its contents are replaced behind the handle, once the new value is complete. The same handle coming
-        back (`r = f(r)`) is left alone. Other types answer false and keep the plain store."""
+        back (`r = f(r)`) is left alone. Other types answer false and keep the plain store. HIR refuses a new
+        value that may hold the parameter itself (E-MUT-PARAM-SELF): the caller's value would hold itself."""
         if not self.mut_param_syms.contains(symbol_id):
             return false
         val declared = self.find_local_hir_type(local.id)
@@ -3207,50 +3206,6 @@ impl MirLowering:
         val got = called ?? b.new_temp(result)
         self.builder = b
         got
-
-    fn literal_holds_symbol_v1(e: HirExpr, sid: i64) -> bool:
-        """A list, tuple, dictionary, record or enum value written out with the bare variable `sid` as a
-        part, at any depth."""
-        var parts: [HirExpr] = []
-        match e.kind:
-            case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements): parts = elements
-            case HirExprKind.DictLit(entries, _, _):
-                for entry in entries: parts.push(entry.1)
-            case HirExprKind.StructLit(_, fields):
-                for field in fields: parts.push(field.1)
-            case HirExprKind.Call(callee, args, _):
-                match callee.kind:
-                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
-                        if val built = self.symbols.get_symbol_raw(symbol.id):
-                            if built.kind == SymbolKind.Struct or built.kind == SymbolKind.Class or built.kind == SymbolKind.EnumVariant:
-                                for arg in args: parts.push(arg.value)
-                    case _: ()
-            case _: ()
-        for part in parts:
-            val whole = match part.kind:
-                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id == sid
-                case _: self.literal_holds_symbol_v1(part, sid)
-            if whole: return true
-        false
-
-    me bind_kept_mut_param_v1(target: HirExpr, compound: bool, value: HirExpr) -> i64:
-        """`n = Node(kids: [n])`: the new value holds the parameter itself, so refilling the caller's record
-        from it would make a circle. While the right side is built, the name stands for a copy of the old
-        value. Answers the symbol whose place the caller binds again, or -1."""
-        val sid = match target.kind:
-            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
-            case _: -1
-        if sid < 0 or compound or not self.mut_param_syms.contains(sid) or not self.literal_holds_symbol_v1(value, sid):
-            return -1
-        val place = self.find_local(sid)
-        val record = self.struct_value_syms.get(place.id)
-        var kept = self.maybe_copy_struct_value(place, record, true)
-        if kept.is_none(): kept = self.maybe_copy_array_value(place, self.local_mir_type_of(place) ?? MirType.i64(), true)
-        if kept.is_none():
-            return -1
-        self.kept_mut_param_place = place.id
-        self.bind_local(sid, kept.unwrap())
-        sid
 
     me refill_list_v1(target: LocalId, source: LocalId):
         val flag = MirType(kind: MirTypeKind.I8)

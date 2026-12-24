@@ -49,4 +49,52 @@ fn shared_and_read_after_v1(body: HirBlock, parameter: i64, line: i64) -> [i64]:
         for child in hir_children_of(node): work.push(child)
     bound.filter(\id: read.contains(id))
 
-export MutParamKindV1, mut_param_kind_v1, plain_variable_v1, shared_and_read_after_v1
+fn scalar_variable_v1(symbol: i64, symbols: SymbolTable) -> bool:
+    if val type_ = symbols.get_symbol_type_raw(symbol):
+        return match type_.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
+            case _: false
+    false
+
+fn part_of_v1(e: HirExpr, parameter: i64) -> bool:
+    """`r.kids`, `r[0]`, `r[1..]`: read out of the parameter, so never the parameter itself."""
+    match e.kind:
+        case HirExprKind.Field(base, _, _) | HirExprKind.Index(base, _) | HirExprKind.TupleIndex(base, _):
+            plain_variable_v1(base) == parameter or part_of_v1(base, parameter)
+        case _: false
+
+fn holds_no_parameter_v1(e: HirExpr, parameter: i64, symbols: SymbolTable) -> bool:
+    """The value `e` surely has no part that is the parameter's list, dictionary or record. Another
+    variable or a call may hold it: two names can stand for one place."""
+    var parts: [HirExpr] = []
+    match e.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.UnitLit | HirExprKind.Unary(_, _): return true
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): return symbol.id != parameter and scalar_variable_v1(symbol.id, symbols)
+        case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): return part_of_v1(e, parameter)
+        case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements): parts = elements
+        case HirExprKind.DictLit(entries, _, _):
+            for entry in entries: parts.push(entry.1)
+        case HirExprKind.StructLit(_, fields):
+            for field in fields: parts.push(field.1)
+        case HirExprKind.Binary(_, left, right):
+            # `[r[0]] + r` has the elements of `r`, not `r`.
+            for side in [left, right]:
+                if plain_variable_v1(side) != parameter: parts.push(side)
+        case HirExprKind.MethodCall(receiver, method, _, _):
+            # A new list with elements of the old one.
+            return (method == "filter" or method == "slice") and (plain_variable_v1(receiver) == parameter or part_of_v1(receiver, parameter))
+        case HirExprKind.Call(callee, args, _):
+            var builds = false
+            match callee.kind:
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    if val called = symbols.get_symbol_raw(symbol.id):
+                        builds = called.kind == SymbolKind.Struct or called.kind == SymbolKind.Class or called.kind == SymbolKind.EnumVariant
+                case _: ()
+            if not builds: return false
+            for arg in args: parts.push(arg.value)
+        case _: return false
+    for part in parts:
+        if not holds_no_parameter_v1(part, parameter, symbols): return false
+    true
+
+export MutParamKindV1, mut_param_kind_v1, plain_variable_v1, shared_and_read_after_v1, holds_no_parameter_v1

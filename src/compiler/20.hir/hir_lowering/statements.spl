@@ -20,7 +20,7 @@ use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, HirUnaryOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
-use compiler.hir.hir_lowering.mut_param_replace_v1.{MutParamKindV1, plain_variable_v1, shared_and_read_after_v1}
+use compiler.hir.hir_lowering.mut_param_replace_v1.{MutParamKindV1, plain_variable_v1, shared_and_read_after_v1, holds_no_parameter_v1}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
@@ -2154,6 +2154,7 @@ impl HirLowering:
         if receiver_copy_write_is_bare_self_assign(lhs, self.immutable_receiver_symbol_id):
             self.warning(receiver_copy_write_self_assign_warning(), span)
         self.warn_replaced_mut_parameter_v1(lhs, span)
+        if hir_op.is_none(): self.refuse_self_holding_replacement_v1(lhs, rhs, span)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
@@ -2168,6 +2169,84 @@ impl HirLowering:
                 var name = ""
                 if val declared = self.symbols.get_symbol_raw(place): name = declared.name
                 self.warning("[W-MUT-PARAM-REPLACE] `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {span.line}, col {span.col})", span)
+
+    me refuse_self_holding_replacement_v1(lhs: HirExpr, rhs: HirExpr, span: Span):
+        """`n = Node(kids: [n])`: the new content goes into the caller's own record, which would then hold
+        itself. Also through a call or a local, so only a value that surely has no `n` in it passes."""
+        val place = plain_variable_v1(lhs)
+        if not self.mut_parameter_symbols.contains_key(place) or plain_variable_v1(rhs) == place: return
+        match self.mut_parameter_symbols[place]:
+            case MutParamKindV1.Lost: return
+            case _: ()
+        if holds_no_parameter_v1(rhs, place, self.symbols): return
+        if val declared = self.symbols.get_symbol_raw(place):
+            if val type_ = self.symbols.get_symbol_type_raw(place):
+                if self.type_may_hold_itself_v1(type_):
+                    self.error("[E-MUT-PARAM-SELF] `{declared.name} = ...` replaces a `mut` parameter, and the new value may hold `{declared.name}` itself: build it from the parts of `{declared.name}` (its fields or elements), or return it and assign it at the call (line {span.line}, col {span.col})", span)
+
+    fn type_may_hold_itself_v1(type_: HirType) -> bool:
+        """`struct Node: kids: [Node]`, and `[Node]` too. A type whose parts are not known here counts."""
+        val start = match type_.kind:
+            case HirTypeKind.Ref(inner, _): inner
+            case _: type_
+        val start_name = self.nominal_name_v1(start)
+        var work: [HirType] = []
+        var seen: Dict<text, bool> = {}
+        if val first = self.type_parts_v1(start): work = first
+        else: return true
+        var at = 0
+        while at < work.len():
+            val part = work[at]
+            at = at + 1
+            val name = self.nominal_name_v1(part)
+            if name != "":
+                if name == start_name: return true
+                if seen.contains_key(name): continue
+                seen[name] = true
+            elif hir_types_equal(part, start): return true
+            if val inner_parts = self.type_parts_v1(part):
+                for inner in inner_parts: work.push(inner)
+            else: return true
+        false
+
+    fn nominal_name_v1(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.Named(id, _):
+                if val declared = self.symbols.get_symbol_raw(id.id):
+                    return (declared.defining_module ?? "") + "." + declared.name
+                "?{id.id}"
+            case _: ""
+
+    fn type_parts_v1(type_: HirType) -> [HirType]?:
+        """The types a value of `type_` is built from; None when that is not known here."""
+        match type_.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): return Some([element])
+            case HirTypeKind.Optional(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _): return Some([inner])
+            case HirTypeKind.Dict(key, value): return Some([key, value])
+            case HirTypeKind.Result(ok, err): return Some([ok, err])
+            case HirTypeKind.Tuple(elements): return Some(elements)
+            case HirTypeKind.Union(members): return Some(members)
+            case HirTypeKind.Any | HirTypeKind.DynTrait(_): return None
+            case HirTypeKind.Named(id, args):
+                var parts: [HirType] = []
+                for arg in args: parts.push(arg)
+                if val declared = self.symbols.get_symbol_raw(id.id):
+                    if declared.kind == SymbolKind.Struct or declared.kind == SymbolKind.Class:
+                        val owner = self.nominal_name_v1(type_)
+                        if not self.struct_field_types_by_name.has(owner): return None
+                        val fields = self.struct_field_types_by_name[owner]
+                        for field in fields.keys(): parts.push(fields[field])
+                        return Some(parts)
+                    if declared.kind == SymbolKind.Enum:
+                        var known = false
+                        for key in self.declared_pattern_enum_slots.keys():
+                            if key.starts_with("{id.id}:"):
+                                known = true
+                                val slots = self.declared_pattern_enum_slots[key]
+                                for payload in slots.tuple_types + slots.field_types: parts.push(payload)
+                        return if known: Some(parts) else: None
+                None
+            case _: Some([])
 
     me warn_shared_replaced_dicts_v1(body: HirBlock):
         """`val old = r`, then `r = v`, then a read of `old`: compiled code shows it the new content."""

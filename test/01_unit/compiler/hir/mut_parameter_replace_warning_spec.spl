@@ -27,7 +27,42 @@ fn replace_warnings(source: text) -> i64:
         if warning.message.contains("W-MUT-PARAM-REPLACE"): count = count + 1
     count
 
+fn self_errors(source: text) -> i64:
+    """The refusals of a new value that may hold the parameter itself."""
+    val types = "struct Node:\n    n: i64\n    kids: [Node]\nstruct Link:\n    n: i64\n    next: Link?\nenum Tree:\n    Leaf\n    Pair(a: Twig)\nstruct Twig:\n    t: Tree\nstruct Flat:\n    n: i64\n    rows: [text]\n"
+    val help = "fn made(n: Node) -> Node: Node(n: 1, kids: [n])\nfn all(xs: [Node]) -> [Node]: [Node(n: 1, kids: xs)]\nfn flat(f: Flat) -> Flat: f\n"
+    val module = parse_full_frontend(types + help + source, "p.spl", "p", Logger(level: 0))
+    var lowering = HirLowering.with_filename("p.spl")
+    val _hir = lowering.lower_module(module)
+    var count = 0
+    for error in lowering.errors:
+        expect(error.message).to_contain("E-MUT-PARAM-SELF")
+        count = count + 1
+    count
+
 describe "replacing a mut parameter":
+    it "is refused where the new value may hold the parameter itself":
+        for body in ["n = Node(n: 1, kids: [n])", "n = made(n)", "val t = Node(n: 1, kids: [n])\n    n = t", "var ks: [Node] = []\n    ks.push(n)\n    n = Node(n: 1, kids: ks)", "n = if n.n > 0: Node(n: 1, kids: [n]) else: n"]:
+            step(body)
+            expect(self_errors("fn put(mut n: Node):\n    " + body + "\n")).to_equal(1)
+        expect(self_errors("fn put(mut l: Link):\n    l = Link(n: 1, next: Some(l))\n")).to_equal(1)
+        expect(self_errors("fn put(mut t: Twig):\n    t = Twig(t: Tree.Pair(a: t))\n")).to_equal(1)
+        expect(self_errors("fn put(mut r: [Node]):\n    r = [Node(n: 1, kids: r)]\n")).to_equal(1)
+        expect(self_errors("fn put(mut r: [Node]):\n    r = all(r)\n")).to_equal(1)
+        step("Another parameter can be the same place")
+        expect(self_errors("fn put(mut n: Node, m: Node):\n    n = Node(n: 1, kids: [m])\n")).to_equal(1)
+
+    it "is allowed where the new value cannot hold it":
+        for body in ["n = Node(n: 1, kids: [])", "n = Node(n: n.n + 1, kids: n.kids)", "n = n.kids[0]", "n = n", "n = Node(n: 1, kids: [Node(n: n.n, kids: n.kids)])"]:
+            step(body)
+            expect(self_errors("fn put(mut n: Node):\n    " + body + "\n")).to_equal(0)
+        for body in ["r = []", "r = r[1..]", "r = [r[1], r[0]]", "r = [r[0]] + r", "r = r.filter(\\x: x.n > 1)"]:
+            step(body)
+            expect(self_errors("fn put(mut r: [Node]):\n    " + body + "\n")).to_equal(0)
+        expect(self_errors("fn put(mut n: Node, k: i64):\n    n = Node(n: k, kids: [])\n")).to_equal(0)
+        step("A type that cannot contain itself")
+        expect(self_errors("fn put(mut f: Flat):\n    f = flat(f)\n")).to_equal(0)
+
     it "warns where the caller does not see it":
         for (type_name, value) in [("Box", "Box(n: 9)"), ("text", "\"9\""), ("i64", "9"), ("bool", "true"), ("i64?", "None"), ("Row?", "None"), ("f64", "1.5"), ("(i64, i64)", "(1, 2)")]:
             step("Assign a whole new " + type_name)
