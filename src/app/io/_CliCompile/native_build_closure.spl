@@ -32,8 +32,10 @@ use compiler.driver.driver_entry_closure_core.{
     driver_closure_import_specs_v1, driver_closure_importer_module_v1,
     driver_closure_original_sources_v2, driver_overlay_select_rows_v1,
     driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
-    driver_entry_scan_cache_release
+    driver_entry_scan_cache_release, driver_package_stdlib_prepare_v1
 }
+use compiler.driver.driver_build.package_stdlib_authority_v1.{package_stdlib_judges_v1,
+    package_stdlib_source_error_v1, package_stdlib_visibility_reads_v1}
 use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasOriginalV2,
     PreclosedAliasEdgeV2, preclosed_alias_import_v2, preclosed_alias_capture_originals_v2}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
@@ -484,6 +486,15 @@ pub fn native_build_preclosed_limit_error_v1(byte_counts: [i64]) -> text:
         total = total + size
     ""
 
+# Packaged stdlib: same policy and content checks as for project sources,
+# against the inventory the package ships instead of the project snapshot. They
+# run for unfrozen closures too: nothing later checks those. "" or the refusal.
+pub fn native_build_package_source_error_v1(path: text) -> text:
+    val source_error = package_stdlib_source_error_v1(path, (_nb_path_absolute_raw(path) ?? "") + "")
+    if source_error != "": return source_error
+    val observed = package_stdlib_visibility_reads_v1(path)
+    if observed.is_err(): observed.unwrap_err() else: ""
+
 pub fn _native_build_entry_closure(entry: text, source_dirs: [text], library_mode: text = "") -> [text]:
     _native_build_entry_closure_chunked_v1(entry, source_dirs, library_mode, 0)
 
@@ -530,6 +541,7 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
     if unit_scope_error != "":
         _cli_eprint(unit_scope_error)
         return NativeBuildClosureAliasWalkV2([], [], [])
+    driver_package_stdlib_prepare_v1()
     # The MC/DC probe owner is a hidden edge (no authored `use`). Walk it and
     # its imports against checkout src/lib (resolution only) and admit just
     # those files, so explicit --source roots need not cover src/lib.
@@ -659,7 +671,13 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
             return NativeBuildClosureAliasWalkV2([], [], [])
         total_source_bytes = total_source_bytes + source_bytes
         result.append(f)
-        if frozen_snapshot:
+        if package_stdlib_judges_v1(f) and
+                not (frozen_snapshot and f.starts_with(_nb_scv_snapshot_root_v1 + "/")):
+            val package_error = native_build_package_source_error_v1(f)
+            if package_error != "":
+                _cli_eprint("native-build: " + package_error)
+                return NativeBuildClosureAliasWalkV2([], [], [])
+        elif frozen_snapshot:
             # Validate policy inputs in the same frozen snapshot, but do not
             # traverse their imports. Only actual source imports add compile
             # dependencies; the worker parses ancestor policy records alone.
