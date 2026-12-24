@@ -1,7 +1,7 @@
 # Full-CLI qualification blocker: `rt_cli_*` and hosted runtime symbols have no core-C definition
 
 - **Date:** 2026-11-30
-- **Status:** fix-implemented-verification-pending — hosted core-C symbols (`rt_write_u32s_strided_to_raw`, `rt_cpu_arch_name`, `rt_font_load_array`, `rt_term_poll`, `rt_term_read_timeout`, plus `87edcfa20f3` mmap/`rt_cli_run_tests`) and narrow `cli_args` tool/parser migrations landed; P4 `--library-units-dynlib` hand-link & seed-only `sffi/cli.spl` (`32` `rt_cli_*`/`rt_compile_to_native*`) + `src/os` baremetal symbol triage pending.
+- **Status:** OPEN (24 December 2026: 34 of the 36 `rt_` functions of `sffi/cli.spl` have no C definition). Before that: hosted core-C symbols (`rt_write_u32s_strided_to_raw`, `rt_cpu_arch_name`, `rt_font_load_array`, `rt_term_poll`, `rt_term_read_timeout`, plus `87edcfa20f3` mmap/`rt_cli_run_tests`) and narrow `cli_args` tool/parser migrations landed; P4 `--library-units-dynlib` hand-link & seed-only `sffi/cli.spl` (`32` `rt_cli_*`/`rt_compile_to_native*`) + `src/os` baremetal symbol triage pending.
 - **Area:** full CLI (`src/app/cli/main.spl`) against the core-C runtime
 
 ## Measured (P4 hand link, frozen tree `be698e8279c`)

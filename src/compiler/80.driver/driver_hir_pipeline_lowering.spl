@@ -103,7 +103,7 @@ use compiler.driver.driver_hir_pipeline_passes.{
     run_any_escape_pass,
     run_enum_contract_pass, run_representation_manifest_pass,
     representation_invocation_context_index_v1, representation_bind_module_facts_v1,
-    publish_module_typecheck_receipt_v1, run_critical_alloc_closure_pass
+    publish_module_typecheck_receipt_v1, print_gate_warnings_v1, print_cached_gate_warnings_v1, run_critical_alloc_closure_pass
 }
 use compiler.driver.hir_semantic_consumer_v1.{collect_module_representation_receipt_v1}
 use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1}
@@ -425,6 +425,14 @@ fn driver_hir_requires_declared_return_type(ctx: CompileContext) -> bool:
 
 fn driver_hir_is_written_any_warning_v1(message: text) -> bool:
     message.contains("[W-ANY-COMPILE-001]")
+
+fn driver_hir_warning_is_printed_v1(message: text, bootstrap: bool) -> bool:
+    """Warnings written to the build log at once. A bootstrap build keeps none
+    in its context, so every lowering warning with a code is written there: a
+    census that counts a code in the log must not read a false 0. The
+    `[typecheck] ` lines of type inference have a printer of their own."""
+    driver_hir_is_written_any_warning_v1(message) or message.contains("[W-HIR-PRIVATE-IMPORT-001]") or
+        (bootstrap and message.contains("[W-") and not message.starts_with("[typecheck] "))
 
 fn driver_hir_ambient_bootstrap_enabled(ctx: CompileContext) -> bool:
     not driver_hir_explicit_semantic_policy(ctx) and
@@ -1138,6 +1146,7 @@ impl CompilerDriver:
             for message in representation_receipt.errors: errors.push(message)
             val tc_receipt = collect_streaming_module_typecheck_receipt_v1(
                 self.ctx, source.module_name, module, {})
+            print_gate_warnings_v1(source.module_name, tc_receipt.warnings)
             for message in tc_receipt.warnings: warnings.push(message)
             for message in tc_receipt.errors: errors.push(message)
         # One complete-body encode per registered module, shared by the parser
@@ -1298,7 +1307,7 @@ impl CompilerDriver:
         if abi_receipt.0 != "":
             driver_log_typed_hir_abi_result_v1(abi_receipt.0, abi_receipt.1, source.path, self.ctx.options.diagnostics_to_stderr)
         for message in warnings:
-            if driver_hir_is_written_any_warning_v1(message) or message.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+            if driver_hir_warning_is_printed_v1(message, driver_hir_ambient_bootstrap_enabled(self.ctx)):
                 eprint(message)
             if not driver_hir_ambient_bootstrap_enabled(self.ctx):
                 self.ctx.add_warning(message)
@@ -1956,8 +1965,9 @@ impl CompilerDriver:
                     source.module_name
                 if hir_bootstrap_mode_gate:
                     bootstrap_hir_modules_add_from_module(hir_module, hir_registry_name, is_requested_bootstrap_entry)
+                print_cached_gate_warnings_v1(source.module_name, hir_cache_last_warnings())
                 for hir_cached_warning in hir_cache_last_warnings():
-                    if driver_hir_is_written_any_warning_v1(hir_cached_warning) or hir_cached_warning.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+                    if driver_hir_warning_is_printed_v1(hir_cached_warning, driver_hir_ambient_bootstrap_enabled(self.ctx)):
                         eprint(hir_cached_warning)
                     if not hir_bootstrap_mode_gate:
                         self.ctx.add_warning(hir_cached_warning)
@@ -2052,7 +2062,7 @@ impl CompilerDriver:
                         module_error_index)
                     if module_error_recovered:
                         hir_module_warnings.push(module_error_message)
-                        if driver_hir_is_written_any_warning_v1(module_error_message) or module_error_message.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+                        if driver_hir_warning_is_printed_v1(module_error_message, driver_hir_ambient_bootstrap_enabled(self.ctx)):
                             eprint(module_error_message)
                         # The staged compiler's aggregate warning mutation can
                         # corrupt the adjacent error-count scalar. Warnings remain
@@ -2137,6 +2147,7 @@ impl CompilerDriver:
             else:
                 HirTypecheckReceiptV1(messages: [], warnings: [], errors: [])
             publish_module_typecheck_receipt_v1(self.ctx, tc_receipt)
+            print_gate_warnings_v1(source.module_name, tc_receipt.warnings)
             if tc_receipt.errors.len() > 0:
                 if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
                     hir_shard_guard_block("typecheck diagnostic receipt publication failed")
@@ -2782,8 +2793,9 @@ impl CompilerDriver:
                     bootstrap_hir_modules_add_from_module(hir_cached.unwrap(), hir_registry_name, is_bootstrap_entry)
                 # Replay warnings normally; mandatory written-Any warnings
                 # remain visible during bootstrap as well.
+                print_cached_gate_warnings_v1(name, hir_cache_last_warnings())
                 for hir_cached_warning in hir_cache_last_warnings():
-                    if driver_hir_is_written_any_warning_v1(hir_cached_warning) or hir_cached_warning.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+                    if driver_hir_warning_is_printed_v1(hir_cached_warning, driver_hir_ambient_bootstrap_enabled(self.ctx)):
                         eprint(hir_cached_warning)
                     if not hir_bootstrap_mode_gate:
                         self.ctx.add_warning(hir_cached_warning)
@@ -2939,7 +2951,7 @@ impl CompilerDriver:
                     eprint("[bootstrap-hir-module-error] source_idx={source_idx} error_idx={module_error_idx} len={module_error_message.len()} recovered={module_error_recovered} text={module_error_message}")
                 if module_error_recovered:
                     hir_module_warnings.push(module_error_message)
-                    if driver_hir_is_written_any_warning_v1(module_error_message) or module_error_message.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+                    if driver_hir_warning_is_printed_v1(module_error_message, driver_hir_ambient_bootstrap_enabled(self.ctx)):
                         eprint(module_error_message)
                     # Avoid warning aggregate mutation on the old staged ABI;
                     # bounded debug output above keeps diagnostics visible.
