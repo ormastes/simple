@@ -77,12 +77,15 @@ fn hir_type_accepts_absence(type_: HirType) -> bool:
 
 fn value_symbols(value: HirExpr) -> [i64]:
     """The variables whose value `value` hands on, through branches and blocks."""
-    var found: [i64] = []
+    handed_on(value).map(\v: presence_subject_symbol(v)).filter(\id: id >= 0)
+
+fn handed_on(value: HirExpr) -> [HirExpr]:
+    """The expressions that can be the value of `value`: the ends of its branches and blocks."""
+    var found: [HirExpr] = []
     var work: [HirExpr] = [value]
     while work.len() > 0:
         val expr: HirExpr = work.pop().unwrap()
         match expr.kind:
-            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): found.push(symbol.id)
             case HirExprKind.Block(block):
                 if block.has: work.push(block.value)
             case HirExprKind.If(_, then_, else_):
@@ -97,7 +100,7 @@ fn value_symbols(value: HirExpr) -> [i64]:
             case HirExprKind.MatchCase(_, arms):
                 for arm in arms:
                     if arm.body.has: work.push(arm.body.value)
-            case _: ()
+            case _: found.push(expr)
     found
 
 fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, field_names: Dict<text, [text]>, field_types: Dict<text, [HirType]>, payload_types: Dict<text, [HirType]>) -> [HirExpr]:
@@ -170,29 +173,30 @@ fn place_type(place: HirExpr, symbols: SymbolTable) -> HirType:
 
 fn absent_parts(value: HirExpr, slot: HirType) -> [HirExpr]:
     """The parts of `value` that a slot of this type lets be absent: `p` in
-    `[p, 1]` for a `[T?]`, all of it for a `T?`."""
+    `[p, 1]` for a `[T?]`, all of it for a `T?`. Each arm of a branch goes to the same slot."""
     var found: [HirExpr] = if hir_type_accepts_absence(slot): [value] else: []
     val inner = match slot.kind:
         case HirTypeKind.Optional(present): present
         case _: slot
-    match value.kind:
-        case HirExprKind.ArrayLit(elements, _):
-            match inner.kind:
-                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                    for part in elements: found = found + absent_parts(part, element)
-                case _: ()
-        case HirExprKind.DictLit(entries, _, _):
-            match inner.kind:
-                case HirTypeKind.Dict(_, entry):
-                    for part in entries: found = found + absent_parts(part.1, entry)
-                case _: ()
-        case HirExprKind.TupleLit(elements):
-            match inner.kind:
-                case HirTypeKind.Tuple(slots):
-                    for part in elements.enumerate():
-                        if part.0 < slots.len(): found = found + absent_parts(part.1, slots[part.0])
-                case _: ()
-        case _: ()
+    for end in handed_on(value):
+        match end.kind:
+            case HirExprKind.ArrayLit(elements, _):
+                match inner.kind:
+                    case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                        for part in elements: found = found + absent_parts(part, element)
+                    case _: ()
+            case HirExprKind.DictLit(entries, _, _):
+                match inner.kind:
+                    case HirTypeKind.Dict(_, entry):
+                        for part in entries: found = found + absent_parts(part.1, entry)
+                    case _: ()
+            case HirExprKind.TupleLit(elements):
+                match inner.kind:
+                    case HirTypeKind.Tuple(slots):
+                        for part in elements.enumerate():
+                            if part.0 < slots.len(): found = found + absent_parts(part.1, slots[part.0])
+                    case _: ()
+            case _: ()
     found
 
 fn field_name_at(names: [text], index: i64) -> text:
