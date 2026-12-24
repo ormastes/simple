@@ -13,7 +13,7 @@
 #   - test_executor_composite.spl: composite/baremetal/remote/QEMU platform execution
 #   - test_runner_execute.spl (this file): core execution modes (interpreter, SMF, native, safe)
 
-use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES, mode_to_str}
 use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
 use app.test_runner.nogc_sync_mut.test_runner_config.{interpreter_run_diverts_to_native, interpreter_mcdc_not_instrumented_notice}
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_request_error, native_test_compile_threads, native_test_compile_args, native_test_compile_args_with_threads, native_test_invocation_receipt, native_test_source_roots_identity}
@@ -1131,6 +1131,12 @@ fn verdict_degrade_token_field(diagnostic: text) -> text:
     "~" + flat[flat.len() - _DEGRADE_TOKEN_MAX:flat.len()]
 
 
+# `--mode=native|smf|compile`: an interpreter run must not stand in for it.
+fn compiled_mode_requested(options: TestOptions) -> bool:
+    match options.mode:
+        case TestExecutionMode.Native | TestExecutionMode.Smf | TestExecutionMode.Compile: true
+        case _: false
+
 fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult:
     val selected_binary = _test_child_binary(options)
     if selected_binary.is_err():
@@ -1175,6 +1181,11 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
     val mcdc_enabled = configured_mcdc_mode == "on" or
         configured_mcdc_mode == "dynamic"
     if mcdc_enabled and not options.coverage and not explicit_aot and mcdc_compiler_lacks_probes(binary):
+        if compiled_mode_requested(options):
+            return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+                duration_ms: 0, setup_ms: 0,
+                error: "--mode={mode_to_str(options.mode)} did not run: the Rust bootstrap seed emits no MC/DC probes. Name a self-hosted compiler in SIMPLE_BINARY, or run the spec without --mode",
+                timed_out: false, cached: false)
         return run_test_file_mcdc_interpreter_fallback(file_path, options, start, "mcdc-unavailable",
             MCDC_UNAVAILABLE_REASON, MCDC_UNAVAILABLE_DEGRADE_TOKEN)
 
@@ -1419,7 +1430,8 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
         # thing the operator asked for.
         val wrapper_active = cleanup_path != ""
         val uncompilable_construct = compile_output.contains("cannot compile to standalone SMF")
-        if mcdc_enabled and not options.coverage:
+        # The same holds for a mode the operator named while MC/DC is on.
+        if mcdc_enabled and not options.coverage and not compiled_mode_requested(options):
             cleanup_native_generated_files(smf_path, source_path, wrapped_path, cleanup_path, file_path, options.keep_artifacts, if explicit_aot: smf_path + ".cache" else: "", native_quarantine_path)
             val diagnostic = compile_output_diagnostic_line_v1(compile_output)
             val reason = if uncompilable_construct:
