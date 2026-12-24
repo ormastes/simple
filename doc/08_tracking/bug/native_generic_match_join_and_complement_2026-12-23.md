@@ -1,6 +1,6 @@
 # `match` joins, `~` and `**` on a bare `T` in a generic body
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED (2026-12-24): right with an admitted Stage 2, LLVM and Cranelift; see the row.
 **Date:** 2026-12-23
 
 Three operators on a value of a bare type parameter were wrong in native code and right on the interpreters.
