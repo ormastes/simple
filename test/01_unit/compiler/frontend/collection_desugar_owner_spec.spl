@@ -47,14 +47,47 @@ describe "a sum on a list that only this function holds":
         expect(body(["var d: Dict<text, [i64]> = \{\}", "val k = \"k\"", "d[k] = [1]", "d[k] = d[k] + [2]"])).to_equal(1)
 
 describe "a list from outside that a loop extends":
-    it "is copied once, then every round is a push":
+    it "is copied by the first sum that runs, then every sum is a push":
         expect(body(["for i in 0..n:", "    other = other + [i]"])).to_equal(1)
         expect(body(["while other.len() < n: other += [1]"])).to_equal(1)
         expect(body(["var b = make()", "for i in 0..n: b = b + [i]"])).to_equal(1)
+        expect(body(["var h = Holder(items: [1])", "var b = h.items", "for i in 0..n:", "    if i > 2: b = b + [i]"])).to_equal(1)
+    it "is a push for every sum of the loop, with break, continue and an inner loop":
+        expect(body(["for i in 0..n:", "    if i == 1: continue", "    other = other + [i]", "    if i > 5: break", "    other += [n]"])).to_equal(2)
+        expect(body(["for i in 0..n:", "    for k in 0..i:", "        other = other + [k]", "    other = other + [i]"])).to_equal(2)
+        expect(body(["'outer: for i in 0..n:", "    for k in 0..i:", "        if k > 3: break 'outer", "        other = other + [k]"])).to_equal(1)
+    it "is a push after the list was handed on before the loop":
+        expect(body(["keep(other)", "for i in 0..n:", "    other = other + [i]"])).to_equal(1)
+        expect(body(["var b = [1]", "val h = Holder(items: b)", "for i in 0..n: b = b + [i]"])).to_equal(1)
+        expect(body(["for x in keep_all(other):", "    other = other + [x]"])).to_equal(1)
+    it "is a push in the outermost loop that does not hand it on":
+        expect(body(["for i in 0..n:", "    for k in 0..n:", "        other = other + [k]", "    keep(other)"])).to_equal(1)
+        expect(body(["for x in other:", "    while other.len() < n:", "        other = other + [x]"])).to_equal(1)
+        expect(body(["for i in 0..n:", "    var b = make()", "    for k in 0..n: b = b + [k]", "for i in 0..n:", "    var b = make()", "    for k in 0..n: b = b + [k]"])).to_equal(2)
     it "stays a sum when the loop also hands it on":
         expect(body(["for i in 0..n:", "    other = other + [i]", "    keep(other)"])).to_equal(0)
-        expect(body(["keep(other)", "for i in 0..n:", "    other = other + [i]"])).to_equal(0)
         expect(body(["var b = make()", "for i in 0..n:", "    b = b + [i]", "    keep(b)"])).to_equal(0)
+        expect(body(["while keep(other) < n: other = other + [1]"])).to_equal(0)
+        expect(body(["for i in 0..n:", "    other = other + [keep(other)]"])).to_equal(0)
+    it "stays a sum when the loop gives the name another list":
+        expect(body(["var b = make()", "for i in 0..n:", "    b = other", "    b = b + [i]"])).to_equal(0)
+        expect(body(["for i in 0..n:", "    var b = make()", "    b = b + [i]"])).to_equal(0)
+        expect(body(["for i in 0..n:", "    other = other + [i]", "    if i == 2: other = make()", "    other += [n]"])).to_equal(0)
+    it "stays a sum when a closure in the loop names the list, called or not":
+        expect(body(["for i in 0..n:", "    other = other + [i]", "    val g = \\k: other.len() + k"])).to_equal(0)
+    it "stays a sum when a closure or a defer anywhere names the list":
+        expect(body(["val g = \\k: other", "for i in 0..n: other = other + [i]"])).to_equal(0)
+        expect(body(["defer: keep(other)", "for i in 0..n: other = other + [i]"])).to_equal(0)
+    it "is a push for a list of the module only in a loop that calls nothing":
+        expect(pushes("var LOG: [i64] = []\n\nfn f(n: i64):\n    for i in 0..n:\n        LOG = LOG + [i]\n")).to_equal(1)
+        expect(pushes("var LOG: [i64] = []\n\nfn seen(i: i64) -> i64: i\n\nfn f(n: i64):\n    for i in 0..n:\n        LOG = LOG + [i]\n        seen(i)\n")).to_equal(0)
+        expect(pushes("var LOG: [i64] = []\n\nfn f(n: i64):\n    if n > 1:\n        var LOG = [1]\n        LOG = LOG + [n]\n")).to_equal(0)
+        expect(pushes("var LOG: [i64] = []\n\nfn seen(i: i64) -> [i64]: [i]\n\nfn f(n: i64):\n    for i in seen(n): LOG = LOG + [i]\n")).to_equal(0)
+    it "stays a sum when the function can stop in the middle of the loop":
+        expect(pushes("fn g(p: [i64]):\n    for i in 0..9:\n        p = p + [i]\n        yield i\n")).to_equal(0)
+    it "stays a sum outside a loop, and the walk of the list itself":
+        expect(body(["for i in 0..n: other = other + [i]", "other = other + [1]"])).to_equal(1)
+        expect(body(["for x in other: other = other + [x]"])).to_equal(0)
 
 describe "a sum on a list that somebody else may hold":
     it "stays a sum for a parameter without mut":
@@ -105,6 +138,5 @@ describe "a sum on a list that somebody else may hold":
     it "stays a sum for a name of the module":
         expect(pushes("var LOG: [i64] = []\n\nfn f(v: i64):\n    LOG = LOG + [v]\n")).to_equal(0)
     it "stays a sum when the name is declared twice":
-        expect(body(["for i in 0..n:", "    var b = [i]", "    for k in 0..n: b = b + [k]", "for i in 0..n:", "    var b = [i]", "    for k in 0..n: b = b + [k]"])).to_equal(0)
-        expect(body(["for i in 0..n:", "    var other = make()", "    for k in 0..n: other = other + [k]"])).to_equal(0)
+        expect(body(["var b = [1]", "b = b + [2]", "if n > 1:", "    var b = [3]", "    b = b + [4]"])).to_equal(0)
         expect(body(["var b = [1]", "if n > 1:", "    var b = other", "    b = b + [2]"])).to_equal(0)

@@ -8,21 +8,31 @@
 # round comes after it. What the walk does not reach stays a sum: that is
 # always right, only slower.
 #
-# A list that comes from outside would then be copied in every round of a loop.
-# So where only its origin is in the way, it is copied once: a parameter at the
-# start of the function, a local at its declaration. After that it is a list of
-# this function, and the loop extends it in place.
+# A list that somebody else holds would then be copied in every round of a loop.
+# But the result of a sum is a new list, and in a loop that never hands the list
+# on it stays with this name. So in the outermost such loop the first sum that
+# runs copies, and every later one extends in place:
 #
-# A name of the module is never `Own`: any function may hold or change it.
+#     var shared = true               # before the loop, so new for every entry
+#     for ..:
+#         if shared:                  # before each sum on x in the loop
+#             x = x + []
+#             shared = false
+#         x.push(v)                   # was x = x + [v]
+#
+# A loop in which no sum runs copies nothing.
+#
+# A name of the module is never `Own`: any function may hold or change it. A
+# loop extends such a list in place only when it calls nothing.
 # Bug: native_sum_rewrite_changes_other_holder_2026-12-24
 
 use compiler.core.ast.{
     STMT_ASSIGN, STMT_COMPOUND_ASSIGN, STMT_VAL_DECL, STMT_VAR_DECL,
     STMT_LAZY_VAL_DECL, STMT_DEFER, STMT_ERRDEFER, STMT_EXPR, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
-    STMT_BIND, STMT_LABELED_LOOP, DECL_FN,
-    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name,
-    stmt_get_span, stmt_set_expr, stmt_assign_stmt,
-    arm_get_binding, decl_count, decl_get_tag, decl_get_body, decl_set_body, decl_get_span,
+    STMT_BIND, STMT_LABELED_LOOP, DECL_FN, DECL_VAL, DECL_VAR, DECL_LAZY_VAL,
+    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name, stmt_get_span,
+    elif_new, stmt_assign_stmt, stmt_if_stmt, stmt_put_before, stmt_var_decl,
+    arm_get_binding, decl_count, decl_get_tag, decl_get_name, decl_get_body,
     decl_get_param_names, decl_get_param_muts, decl_get_param_types
 }
 use compiler.core.ast_traversal.{
@@ -34,14 +44,19 @@ use compiler.core.tokens.{TOK_PLUS}
 use compiler.core.types.{TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, is_array_generic_tag}
 use compiler.frontend.core._AstExpr.nodes.{
     expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_right, expr_owner_str, expr_owner_tag,
-    EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL, EXPR_COMPOUND_ASSIGN,
+    EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_AWAIT, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL, EXPR_COMPOUND_ASSIGN,
     EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_IDENT, EXPR_IF, EXPR_INDEX, EXPR_LAMBDA,
-    EXPR_LIST_COMP, EXPR_MATCH, EXPR_METHOD_CALL, EXPR_WHILE,
-    expr_array_lit, expr_binary, expr_ident
+    EXPR_LIST_COMP, EXPR_MATCH, EXPR_METHOD_CALL, EXPR_WHILE, EXPR_YIELD,
+    expr_array_lit, expr_binary, expr_bool_lit, expr_ident
 }
 
 # Methods that keep neither the list nor a view of it.
 val SUM_READING_METHODS: [text] = ["len", "is_empty", "contains", "index_of", "push", "append", "join"]
+
+# Recorded like a name that is handed on: a call, and a place where the function
+# can stop and go on later. No name of a program has these forms.
+val SUM_ANY_CALL: text = "()"
+val SUM_ANY_STOP: text = "await"
 
 # Who holds the list behind a name at one place of a function.
 enum ListOwner:
@@ -56,24 +71,38 @@ class SumOwnerScan:
     bound: i64                   # open expressions whose value something receives
     leaving: bool                # inside the value of a `return`: nothing after it adds to a list
     origin: Dict<text, ListOwner>  # name -> who holds the list right after its declaration
-    declared_by: Dict<text, i64>   # name -> its `var` statement, when it starts from an unknown value
-    received: Dict<text, bool>     # list parameters without `mut`
+    module_names: Dict<text, bool> # names declared by the module itself
+    is_list: Dict<text, bool>    # name -> its declaration shows that it is a list
     listed: Dict<text, bool>     # name -> its declaration shows a list, or nothing scalar
     depth: Dict<text, i64>       # name -> loops open at its declaration
     held_from: Dict<text, i64>   # name -> first position somebody else may hold it
+    take_names: [text]           # every use that hands a name on, and every declaration
+    calls: i64                   # calls walked so far
+    take_pos: [i64]              # its position; 0 for a closure or a `defer`, which counts everywhere
+    loop_from: [i64]             # every loop: the position before it
+    loop_to: [i64]               # the position of its end
+    loop_parent: [i64]           # the loop around it, or -1
+    loop_stmt: [i64]             # its statement, or -1 for a loop that is a value
+    loop_open: i64               # the innermost open loop, or -1
+    loop_flags: Dict<text, text> # loop and name -> the flag that the loop already has
     sum_nodes: [i64]
     sum_names: [text]
     sum_pos: [i64]
-    sum_repeats: [bool]          # the sum stands in a loop that its name was not declared in
+    sum_loop: [i64]              # the innermost loop around it, or -1
+    sum_stmt: [i64]              # the statement that is the sum, or -1
     in_place: Dict<i64, bool>    # sums that may extend in place
     as_sum: Dict<i64, bool>      # `+=` that must become `x = x + ..`
 
     static fn empty() -> SumOwnerScan:
-        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, leaving: false, origin: {}, declared_by: {}, received: {}, listed: {}, depth: {}, held_from: {},
-            sum_nodes: [], sum_names: [], sum_pos: [], sum_repeats: [], in_place: {}, as_sum: {})
+        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, leaving: false, origin: {}, module_names: {}, is_list: {}, listed: {}, depth: {}, held_from: {},
+            take_names: [], take_pos: [], calls: 0, loop_from: [], loop_to: [], loop_parent: [], loop_stmt: [], loop_open: -1, loop_flags: {},
+            sum_nodes: [], sum_names: [], sum_pos: [], sum_loop: [], sum_stmt: [], in_place: {}, as_sum: {})
 
     me module():
         val total = decl_count()
+        for d in 0..total:
+            val tag = decl_get_tag(d)
+            if tag == DECL_VAR or tag == DECL_VAL or tag == DECL_LAZY_VAL: self.module_names[decl_get_name(d)] = true
         for d in 0..total:
             if decl_get_tag(d) == DECL_FN: self.function(d)
 
@@ -84,31 +113,38 @@ class SumOwnerScan:
         self.bound = 0
         self.leaving = false
         self.origin = {}
-        self.declared_by = {}
-        self.received = {}
+        self.is_list = {}
         self.listed = {}
         self.depth = {}
         self.held_from = {}
+        self.take_names = []
+        self.take_pos = []
+        self.loop_from = []
+        self.loop_to = []
+        self.loop_parent = []
+        self.loop_stmt = []
+        self.loop_open = -1
+        self.loop_flags = {}
         self.sum_nodes = []
         self.sum_names = []
         self.sum_pos = []
-        self.sum_repeats = []
+        self.sum_loop = []
+        self.sum_stmt = []
         val names = decl_get_param_names(d)
         val muts = decl_get_param_muts(d)
         val types = decl_get_param_types(d)
         for i in 0..names.len():
             val type_tag = if i < types.len(): types[i] else: -1
             val origin = if i < muts.len() and muts[i] != 0: ListOwner.Own else: ListOwner.Shared
-            self.declare(names[i], origin, sum_type_is_list(type_tag))
-            if muts.len() <= i or muts[i] == 0: self.received[names[i]] = sum_type_is_list(type_tag)
+            self.declare(names[i], origin, sum_type_is_list(type_tag), sum_type_is_list(type_tag))
         self.statements(decl_get_body(d))
-        for i in 0..self.sum_nodes.len():
-            if self.sum_repeats[i]: self.copy_once(d, self.sum_names[i], self.sum_nodes[i], self.sum_pos[i])
         for i in 0..self.sum_nodes.len():
             val name = self.sum_names[i]
             match self.owner(name, self.sum_pos[i]):
                 case ListOwner.Own: self.in_place[self.sum_nodes[i]] = true
-                case _: if self.listed.contains(name) and self.listed[name]: self.as_sum[self.sum_nodes[i]] = true
+                case _:
+                    if self.copy_first(i): self.in_place[self.sum_nodes[i]] = true
+                    elif self.listed.contains(name) and self.listed[name]: self.as_sum[self.sum_nodes[i]] = true
 
     fn owner(name: text, at: i64) -> ListOwner:
         """Who holds the list behind `name` at the place `at` of the function walked last."""
@@ -119,44 +155,68 @@ class SumOwnerScan:
     fn taken_before(name: text, at: i64) -> bool:
         self.held_from.contains(name) and self.held_from[name] < at
 
-    me copy_once(function: i64, name: text, node: i64, at: i64):
-        """Give the function a list of its own where only the origin of `name` is in the way."""
-        if self.taken_before(name, at): return
-        match self.owner(name, at):
-            case ListOwner.Shared:
-                if not self.received.contains(name) or not self.received[name]: return
-                val span = decl_get_span(function)
-                val copy = expr_binary(TOK_PLUS, expr_ident(name, span), expr_array_lit([], span), span)
-                var statements = [stmt_assign_stmt(expr_ident(name, span), copy, span)]
-                for s in decl_get_body(function): statements.push(s)
-                decl_set_body(function, statements)
-                self.origin[name] = ListOwner.Own
-            case ListOwner.Unknown:
-                # Without types only `+ [..]` shows that the value is a list.
-                if not self.declared_by.contains(name) or not sum_adds_literal(node): return
-                val s = self.declared_by[name]
-                val span = stmt_get_span(s)
-                stmt_set_expr(s, expr_binary(TOK_PLUS, stmt_get_expr(s), expr_array_lit([], span), span))
-                self.origin[name] = ListOwner.Own
-            case _: ()
+    me copy_first(i: i64) -> bool:
+        """Let the first sum on this name that runs in its loop copy the list, so that all of them extend in place."""
+        val name = self.sum_names[i]
+        val s = self.sum_stmt[i]
+        # Without types only a declaration or `+ [..]` shows that the value is a list.
+        val shown = self.is_list.contains(name) and self.is_list[name]
+        val node = self.sum_nodes[i]
+        if s < 0 or not (sum_adds_one(node) or (expr_owner_tag(node) == EXPR_COMPOUND_ASSIGN and (shown or sum_adds_literal(node)))): return false
+        val of_module = self.module_names.contains(name) or not self.origin.contains(name)
+        var target = -1
+        var l = self.sum_loop[i]
+        while l >= 0:
+            if self.taken_in(l, name) or self.taken_in(l, SUM_ANY_STOP): break
+            if of_module and self.taken_in(l, SUM_ANY_CALL): break
+            if self.loop_stmt[l] >= 0: target = l
+            l = self.loop_parent[l]
+        if target < 0: return false
+        val span = stmt_get_span(s)
+        val key = "{target} {name}"
+        if not self.loop_flags.contains(key):
+            val fresh = "__sum_shared_{self.loop_stmt[target]}_{self.loop_flags.len()}"
+            stmt_put_before(self.loop_stmt[target], stmt_var_decl(fresh, 0, expr_bool_lit(1, span), span))
+            self.loop_flags[key] = fresh
+        val flag = self.loop_flags[key]
+        val copy = expr_binary(TOK_PLUS, expr_ident(name, span), expr_array_lit([], span), span)
+        val first = [stmt_assign_stmt(expr_ident(name, span), copy, span),
+            stmt_assign_stmt(expr_ident(flag, span), expr_bool_lit(0, span), span)]
+        val shared = expr_ident(flag, span)
+        stmt_put_before(s, stmt_if_stmt(shared, first, elif_new(shared, first, []), span))
+        true
 
-    me declare(name: text, origin: ListOwner, listed: bool):
-        # One name declared twice is one entry here: then nothing is known.
+    fn taken_in(l: i64, name: text) -> bool:
+        """Whether something in loop `l`, or a closure anywhere, may hand the list behind `name` on."""
+        for i in 0..self.take_names.len():
+            if self.take_names[i] == name:
+                val at = self.take_pos[i]
+                if at == 0 or (at > self.loop_from[l] and at <= self.loop_to[l]): return true
+        false
+
+    me take(name: text):
+        self.pos = self.pos + 1
+        self.take_names.push(name)
+        self.take_pos.push(if self.lambdas > 0: 0 else: self.pos)
+
+    me declare(name: text, origin: ListOwner, listed: bool, is_list: bool):
+        # One name declared twice, or by the module as well, is one entry here: then nothing is known.
+        self.take(name)
         val again = self.origin.contains(name)
-        self.origin[name] = if again: ListOwner.Shared else: origin
-        if again: self.received[name] = false
+        self.origin[name] = if again or self.module_names.contains(name): ListOwner.Shared else: origin
+        self.is_list[name] = is_list and not again
         self.listed[name] = listed or (again and self.listed[name])
         self.depth[name] = self.loops.len()
 
     me declare_names(name: text):
         if name == "": return
-        for part in name.replace("(", "").replace(")", "").split(","): self.declare(part.trim(), ListOwner.Shared, true)
+        for part in name.replace("(", "").replace(")", "").split(","): self.declare(part.trim(), ListOwner.Shared, true, false)
 
     me hold(name: text):
         if not self.leaving: self.hold_from_here(name)
 
     me hold_from_here(name: text):
-        self.pos = self.pos + 1
+        self.take(name)
         val open = if self.depth.contains(name): self.depth[name] else: 0
         val from_ = if self.loops.len() > open: self.loops[open] else: self.pos
         if not self.held_from.contains(name) or from_ < self.held_from[name]: self.held_from[name] = from_
@@ -169,13 +229,23 @@ class SumOwnerScan:
         self.sum_nodes.push(node)
         self.sum_names.push(name)
         self.sum_pos.push(self.pos)
-        self.sum_repeats.push(self.depth.contains(name) and self.loops.len() > self.depth[name])
+        self.sum_loop.push(self.loop_open)
+        self.sum_stmt.push(-1)
 
     me statements(ids: [i64]):
         for id in ids: self.statement(id)
 
     me statement(s: i64):
         if s < 0: return
+        val before = self.sum_nodes.len()
+        self.walk_statement(s)
+        val last = self.sum_nodes.len() - 1
+        if last < before: return
+        val tag = stmt_get_tag(s)
+        val value = if tag == STMT_EXPR: [stmt_get_expr(s)] else: stmt_get_body(s)
+        if (tag == STMT_EXPR or tag == STMT_ASSIGN) and value.len() > 0 and value[0] == self.sum_nodes[last]: self.sum_stmt[last] = s
+
+    me walk_statement(s: i64):
         val tag = stmt_get_tag(s)
         val e = stmt_get_expr(s)
         if tag == STMT_VAL_DECL or tag == STMT_VAR_DECL or tag == STMT_LAZY_VAL_DECL or tag == STMT_BIND:
@@ -185,8 +255,7 @@ class SumOwnerScan:
                 self.declare_names(name)
             else:
                 val origin = if sum_is_new_list(e): ListOwner.Own else: ListOwner.Unknown
-                self.declare(name, origin, sum_may_be_list(e))
-                if e >= 0 and origin == ListOwner.Unknown and not self.declared_by.contains(name): self.declared_by[name] = s
+                self.declare(name, origin, sum_may_be_list(e), sum_is_new_list(e))
         elif tag == STMT_ASSIGN or tag == STMT_COMPOUND_ASSIGN:
             val values = stmt_get_body(s)
             if values.len() > 0: self.assign(e, values[0], values[0])
@@ -202,12 +271,12 @@ class SumOwnerScan:
         elif tag == STMT_EXPR:
             self.result(e)
         elif tag == STMT_FOR or tag == STMT_STATIC_FOR:
-            self.walk_over(e, stmt_get_name(s), stmt_get_body(s))
+            self.walk_over(e, stmt_get_name(s), stmt_get_body(s), if tag == STMT_FOR: s else: -1)
         elif tag == STMT_WHILE or tag == STMT_LABELED_LOOP:
-            self.open_loop()
+            self.open_loop(s)
             self.expression(e)
             self.statements(flat_stmt_child_stmts(s))
-            self.loops.pop()
+            self.close_loop()
         else:
             for child in flat_stmt_child_exprs(s): self.expression(child)
             self.statements(flat_stmt_child_stmts(s))
@@ -232,21 +301,35 @@ class SumOwnerScan:
         elif tag != EXPR_IDENT:
             self.expression(e)
 
-    me open_loop():
+    me open_loop(s: i64):
+        val from_ = self.pos
         self.pos = self.pos + 1
         self.loops.push(self.pos)
+        self.loop_from.push(from_)
+        self.loop_to.push(-1)
+        self.loop_parent.push(self.loop_open)
+        self.loop_stmt.push(s)
+        self.loop_open = self.loop_from.len() - 1
 
-    me walk_over(iterable: i64, name: text, body: [i64]):
+    me close_loop():
+        self.loops.pop()
+        self.loop_to[self.loop_open] = self.pos
+        self.loop_open = self.loop_parent[self.loop_open]
+
+    me walk_over(iterable: i64, name: text, body: [i64], s: i64):
         """`for y in x`: the loop reads x to its end, so a sum on x inside it must not reach it."""
         val over = if iterable >= 0 and expr_owner_tag(iterable) == EXPR_IDENT: expr_owner_str(iterable) else: ""
+        val calls_before = self.calls
         if over == "" or self.lambdas > 0: self.expression(iterable)
         val before = self.sum_nodes.len()
-        self.open_loop()
+        self.open_loop(s)
+        # What is walked over is made before the first sum, but a generator runs on in every round.
+        if self.calls > calls_before: self.take(SUM_ANY_CALL)
         self.declare_names(name)
         self.statements(body)
         for i in before..self.sum_nodes.len():
             if over != "" and self.sum_names[i] == over: self.hold(over)
-        self.loops.pop()
+        self.close_loop()
 
     me arms(ids: [i64]):
         for arm in ids:
@@ -277,6 +360,10 @@ class SumOwnerScan:
     me expression(e: i64):
         if e < 0: return
         val tag = expr_owner_tag(e)
+        if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
+            self.calls = self.calls + 1
+            self.take(SUM_ANY_CALL)
+        elif tag == EXPR_AWAIT or tag == EXPR_YIELD: self.take(SUM_ANY_STOP)
         if tag == EXPR_IDENT:
             self.hold(expr_owner_str(e))
         elif tag == EXPR_ASSIGN:
@@ -294,17 +381,17 @@ class SumOwnerScan:
             for arg in expr_owner_args(e): self.expression(arg)
         elif tag == EXPR_FOR:
             self.bound = self.bound + 1
-            self.walk_over(expr_owner_left(e), expr_owner_str(e), flat_expr_child_stmts(e))
+            self.walk_over(expr_owner_left(e), expr_owner_str(e), flat_expr_child_stmts(e), -1)
             self.bound = self.bound - 1
         else:
             if tag == EXPR_LAMBDA: self.lambdas = self.lambdas + 1
-            if tag == EXPR_WHILE: self.open_loop()
+            if tag == EXPR_WHILE: self.open_loop(-1)
             self.bound = self.bound + 1
             for child in flat_expr_child_exprs(e): self.expression(child)
             self.statements(flat_expr_child_stmts(e))
             self.arms(flat_expr_child_arms(e))
             self.bound = self.bound - 1
-            if tag == EXPR_WHILE: self.loops.pop()
+            if tag == EXPR_WHILE: self.close_loop()
             if tag == EXPR_LAMBDA: self.lambdas = self.lambdas - 1
 
 fn sum_adds_to(name: text, value: i64) -> bool:
@@ -318,6 +405,13 @@ fn sum_adds_literal(node: i64) -> bool:
     var right = expr_owner_right(node)
     if right >= 0 and expr_owner_tag(node) == EXPR_ASSIGN: right = expr_owner_right(right)
     right >= 0 and expr_owner_tag(right) == EXPR_ARRAY_LIT
+
+fn sum_adds_one(node: i64) -> bool:
+    """`name + [v]` or `name += [v]`, the only sums that become a push"""
+    if not sum_adds_literal(node): return false
+    val right = expr_owner_right(node)
+    val literal = if expr_owner_tag(node) == EXPR_ASSIGN: expr_owner_right(right) else: right
+    expr_owner_args(literal).len() == 1
 
 fn sum_is_new_list(e: i64) -> bool:
     e >= 0 and (expr_owner_tag(e) == EXPR_ARRAY_LIT or expr_owner_tag(e) == EXPR_LIST_COMP)
