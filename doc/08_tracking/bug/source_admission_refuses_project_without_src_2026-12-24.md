@@ -36,10 +36,12 @@ The list of source families is not the cause; other paths are supported as extra
 - An empty cold listing is accepted only when none of the scanned directories exists. If one exists, it is still refused.
 
 Limit: only the named files are frozen, not files they import from other directories.
+A command that names no usable file in such a project is still refused, now with `snapshot-inventory-empty`.
 
 ## Evidence (2026-12-24, seed built from this branch, Windows)
 
 - `scv_auto_admit_spec.spl`: 3 of 4 pass without the inventory change (the new case fails with the CI message), 4 of 4 with it.
+  The new case also covers a repeated cold init and a `src` directory added later.
 - `full_cli_native_source_admission_spec.spl`: 10 of 10.
 - `compiler_entrypoint_admit_v1` inside a simple-restaurant checkout at 3496a0194: `["src"]` is refused, the new
   selection `["tests/standalone_workflow_check.spl"]` is admitted.
