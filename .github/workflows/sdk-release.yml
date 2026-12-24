@@ -46,7 +46,7 @@ on:
         type: string
         default: ""
       publish:
-        description: "Promote qualified SDK assets & manifest to immutable GitHub release (requires release-approval)"
+        description: "Promote qualified SDK assets & manifest to immutable GitHub release (no approval step: this publishes)"
         type: boolean
         default: false
       advance_index:
@@ -958,6 +958,7 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
         run: |
           set -euo pipefail
           in_dir="build/sdk/in/$PLATFORM"
@@ -967,7 +968,9 @@ jobs:
           prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$inv" | head -n 1)
           out_dir="build/sdk/qualify/$PLATFORM"
           mkdir -p "$out_dir"
-          sh scripts/release/qualify-sdk-install.shs \
+          # Owner-approved versions may ship without simple_smf_run.
+          smf_waiver=$(sh scripts/release/qualify-sdk-install.shs --smf-run-waiver "$SDK_VERSION")
+          sh scripts/release/qualify-sdk-install.shs $smf_waiver \
             --archive "$spk" \
             --sha256-file "${spk}.sha256" \
             --platform "$PLATFORM" \
@@ -1434,6 +1437,7 @@ jobs:
           RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           CHANNEL: ${{ needs.select.outputs.channel }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
           ADVANCE_INDEX: ${{ inputs.advance_index == true }}
         run: |
           set -euo pipefail
@@ -1512,10 +1516,16 @@ jobs:
 
           prerelease_flag=""
           [ "$CHANNEL" = "rc" ] && prerelease_flag="--prerelease"
+          notes="Qualified Simple Developer SDK from $SOURCE_REVISION. Manifest: simple-downloads-v1.sdn."
+          if [ -n "$(sh scripts/release/qualify-sdk-install.shs --smf-run-waiver "$SDK_VERSION")" ]; then
+            notes="$notes
+
+          **Known limit:** precompiled module files (\`.smf\`) do not work in this release. \`simple smf-run\` is not included and stops with \"optional command 'smf-run' is not installed\". Use \`simple run\` or \`simple native-build\`. For this release, the check for running modules was replaced by a check that \`smf-run\` is refused cleanly."
+          fi
           # shellcheck disable=SC2086
           gh release create "$RELEASE_TAG" $prerelease_flag --target "$SOURCE_REVISION" \
             --title "$RELEASE_TAG (Simple Developer SDK)" \
-            --notes "Qualified Simple Developer SDK from $SOURCE_REVISION. Manifest: simple-downloads-v1.sdn." \
+            --notes "$notes" \
             build/sdk/stage/*
 
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
