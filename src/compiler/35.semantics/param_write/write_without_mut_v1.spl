@@ -124,6 +124,8 @@ class ParamWriteCensusV1:
         if site.form == "field": return if self.is_record(t): "field" else: ""
         if site.form == "compound":
             return if holds or self.is_record(t): "compound" else: ""
+        # `p += v` extends the caller's list natively; on a scalar it assigns.
+        if site.form == "extend": return if holds: "compound" else: ""
         if site.form != "call": return ""
         if t.tag == "list" and (site.method == "push" or site.method == "append"):
             return if site.used: "push_result" else: "push"
@@ -270,6 +272,7 @@ class PwWalk:
         """After `p = ..` at the outermost level `p` is the callee's own value."""
         match s.kind:
             case HirStmtKind.Assign(target, op, value):
+                if op.?: return
                 val to = self.path(target)
                 if to.symbol >= 0 and to.steps.len() == 0:
                     match value.kind:
@@ -282,7 +285,7 @@ class PwWalk:
                 match e.kind:
                     case HirExprKind.MethodCall(receiver, name, _, _):
                         val to = self.path(receiver)
-                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(s, receiver) != "": self.live.remove(to.symbol)
+                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(s, receiver) == "=": self.live.remove(to.symbol)
                     case _: ()
             case _: ()
 
@@ -303,6 +306,7 @@ class PwWalk:
             val last = to.steps[to.steps.len() - 1]
             val form = if sum == "+=": "compound" elif last == "[]": "element" else: "field"
             self.site(PwPath(symbol: to.symbol, steps: to.steps.slice(0, to.steps.len() - 1)), form, at)
+        elif sum == "+=": self.site(to, "extend", at)
         if sum == "": self.site(to, "call", at, method: "push", used: assigned)
         self.expression(receiver, at, true)
         self.arguments(args, "", 1, at)
@@ -351,7 +355,7 @@ class PwWalk:
                 match target.kind:
                     case HirExprKind.Index(base, _): self.site(self.path(base), if op.?: "compound" else: "element", at)
                     case HirExprKind.Field(base, _, _): self.site(self.path(base), if op.?: "compound" else: "field", at)
-                    case _: ()
+                    case _: if op.?: self.site(self.path(target), "extend", at)
                 self.expression(target, at, true)
                 self.expression(value, at, true)
             case HirStmtKind.Block(b): self.block(b, false)

@@ -84,7 +84,7 @@ the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 Printed after HIR, not by the MIR verifier, but under the same limit. One line per
 form, parameter, function, called function and place:
 `src/a.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `xs` of `f` is changed without `mut`: ... (line 12, col 5)`.
-Forms: `element`, `field`, `compound`, `push`, `push_result`, `method`, `me_call`,
+Forms: `element`, `field`, `compound` (also `p += v` on a list or dictionary itself), `push`, `push_result`, `method`, `me_call`,
 `pass_mut` (handed to a `mut` parameter) and `pass_on` (handed to a parameter without
 `mut` that the called function writes). It fails no build. The rule is in
 `doc/05_design/compiler/memory/when_a_list_or_record_is_copied.md`.
