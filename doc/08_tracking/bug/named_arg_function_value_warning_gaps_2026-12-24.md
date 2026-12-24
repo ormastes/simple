@@ -1,0 +1,9 @@
+# W-NAMED-ARG-FUNCTION-VALUE misses a module-level lambda and a function held in a field
+
+**Status:** OPEN (P1)
+
+Decision 35: argument names in a call of a function value are refused, with the counted warning W-NAMED-ARG-FUNCTION-VALUE first (27baa31e2cb). Two callees get no warning and stay bound by position, silently: (1) a module-level val gf = \a, b: ... called as gf(b: 1, a: 2); the warning looks at locals and parameters only; (2) a function held in a field, h.f(b: 1, a: 2). Both must be covered before the warning becomes the refusal, or the refusal leaves them as silent swaps. An element of a list called with names is in the same class.
+
+## Evidence
+
+2026-12-24: review 129 of 27baa31e2cb (review129.md). Main row: lambda_call_ignores_argument_names_2026-12-24.
