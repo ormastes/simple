@@ -889,6 +889,10 @@ impl HirLowering:
             case HirTypeKind.Float(bits): return (if bits == 32: 3 else: 1)
             case HirTypeKind.Int(_, _): return 4
             case _: ()
+        # A computed float that has no type of its own yet (`f * 1.5`, `-f`).
+        val computed = self.float_join_computed_class_v1(block.value, span, 0)
+        if computed == 1 or computed == 3:
+            return computed
         # An integer value that has no type of its own yet (`-n`, `n + 1`):
         # the float slot conversion gives exactly such a value a cast.
         match block.value.kind:
@@ -939,6 +943,49 @@ impl HirLowering:
         if narrow > 0 and ints == 0 and floats == 0:
             return 3
         0
+
+    # Class of a number expression by its operands, as float_join_arm_class_v1
+    # numbers them: `-f` is what `f` is; `l op r` over numbers is an f64 when
+    # one side is an f64, or a plain float literal beside an integer; an f32
+    # when it is f32 with f32 or with a plain literal (decision 13). 0 when a
+    # side is not known to be a number, and for f32 with a computed integer.
+    fn float_join_computed_class_v1(value: HirExpr, span: Span, depth: i64) -> i64:
+        if depth > 8:
+            return 0
+        match value.kind:
+            case HirExprKind.Unary(unary_op, operand):
+                match unary_op:
+                    case HirUnaryOp.Neg: return self.float_join_computed_class_v1(operand, span, depth + 1)
+                    case _: return 0
+            case HirExprKind.Binary(binary_op, left, right):
+                match binary_op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: ()
+                    case _: return 0
+                val left_class = self.float_join_computed_class_v1(left, span, depth + 1)
+                val right_class = self.float_join_computed_class_v1(right, span, depth + 1)
+                if left_class == 0 or right_class == 0:
+                    return 0
+                if left_class == 1 or right_class == 1:
+                    return 1
+                if left_class == 3 or right_class == 3:
+                    return (if left_class == 4 or right_class == 4: 0 else: 3)
+                if left_class == 2 or right_class == 2:
+                    return (if left_class == 2 and right_class == 2: 2 else: 1)
+                return 4
+            case _: ()
+        val literal_class = self.plain_number_literal_class_v1(value.kind)
+        if literal_class == 1:
+            return 2
+        if literal_class > 1:
+            return 5
+        var declared = HirType(kind: HirTypeKind.Error, span: span)
+        if value.has_type_:
+            declared = value.type_
+        val value_type: HirType = self.binding_block_value_type(value.kind, declared, span)
+        match value_type.kind:
+            case HirTypeKind.Float(bits): (if bits == 32: 3 else: 1)
+            case HirTypeKind.Int(_, _): 4
+            case _: 0
 
     # Decision 26 (a), (d): the value of an `if` or `match` has the join of
     # its arm types, never the type of the first arm. An integer arm beside
