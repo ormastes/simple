@@ -43,12 +43,13 @@ pub fn pipe_build_search_pattern(query: text, kind: text) -> text:
     val eq = pipe_escape_ere_literal(query)
     val vis = "(pub(\\([a-z]+\\))? )?"
     if kind == "fn" or kind == "function":
-        return "^ *" + vis + "(me fn |me |((extern|static) )?(async )?fn )" + eq
+        return "^ *" + vis + "((me |var )fn |me |((extern|static) )?(async )?fn )" + eq
     if kind == "class" or kind == "struct" or kind == "enum" or kind == "trait":
         return "^ *" + vis + kind + " " + eq
     if kind == "import" or kind == "use":
         # A statement only: a comment is no import, and a trailing one does not count.
-        return "^ *(export )?" + vis + "(use|import) [^#]*" + eq
+        return "^ *((export )?" + vis + "(use|import) [^#]*" + eq +
+            "|from [^ #]*" + eq + "[^ #]* import |from [^ #]+ import [^#]*" + eq + ")"
     if kind == "type":
         return "^ *" + vis + "(type|alias|class|struct|enum) " + eq
     query
@@ -84,6 +85,7 @@ pub fn pipe_search_source_text(source: text, query: text, kind: text) -> text:
     if total > 0 and lines[total - 1] == "":
         total = total - 1
     val max_lines = _pipe_search_max_lines()
+    val pattern = pipe_build_search_pattern(query, kind)
     var out_parts: [text] = []
     var matches: i64 = 0
     var idx: i64 = 0
@@ -91,7 +93,7 @@ pub fn pipe_search_source_text(source: text, query: text, kind: text) -> text:
         var line = lines[idx]
         if line.ends_with("\r"):
             line = line.substring(0, line.byte_len() - 1)
-        if _pipe_line_matches(line, query, kind):
+        if pipe_line_matches(line, query, pattern):
             out_parts.push(str(idx + 1) + ":" + line + "\n")
             matches = matches + 1
         idx = idx + 1
@@ -149,6 +151,7 @@ pub fn pipe_search_dir(search_dir: text, query: text, kind: text) -> text:
     while root.byte_len() > 1 and root.ends_with("/"):
         root = root.substring(0, root.byte_len() - 1)
     val max_lines = _pipe_search_max_lines()
+    val pattern = pipe_build_search_pattern(query, kind)
     var dirs: [text] = [root]
     var dir_idx: i64 = 0
     var out_parts: [text] = []
@@ -175,7 +178,7 @@ pub fn pipe_search_dir(search_dir: text, query: text, kind: text) -> text:
                         var line = lines[li]
                         if line.ends_with("\r"):
                             line = line.substring(0, line.byte_len() - 1)
-                        if _pipe_line_matches(line, query, kind):
+                        if pipe_line_matches(line, query, pattern):
                             out_parts.push(full + ":" + str(li + 1) + ":" + line + "\n")
                             total_matches = total_matches + 1
                         li = li + 1
@@ -190,23 +193,19 @@ fn _pipe_skip_dir_name(name: text) -> bool:
 
 # reason: internal leaf line matcher shared across MCP pipe search and codebase index
 @allow(primitive_api)
-pub fn pipe_line_matches(line: text, query: text, kind: text) -> bool:
-    _pipe_line_matches(line, query, kind)
+pub fn pipe_line_matches(line: text, query: text, pattern: text) -> bool:
+    # `pattern` is pipe_build_search_pattern(query, kind), built once per search.
+    if pattern == query and not _pipe_has_ere_meta(query):
+        return line.contains(query)
+    # A kind's pattern holds the query as literal text. Most lines end here.
+    if pattern != query and not line.contains(query):
+        return false
+    _pipe_ere_matches(line, pattern)
 
 # reason: internal leaf ERE metacharacter check shared across MCP pipe search and codebase index
 @allow(primitive_api)
 pub fn pipe_has_ere_meta(value: text) -> bool:
     _pipe_has_ere_meta(value)
-
-fn _pipe_line_matches(line: text, query: text, kind: text) -> bool:
-    # A kind's pattern holds the query as literal text. Most lines end here,
-    # before the query is escaped into a pattern.
-    if kind != "" and not line.contains(query) and pipe_build_search_pattern("", kind) != "":
-        return false
-    val pattern = pipe_build_search_pattern(query, kind)
-    if pattern == query and not _pipe_has_ere_meta(query):
-        return line.contains(query)
-    _pipe_ere_matches(line, pattern)
 
 fn _pipe_has_ere_meta(value: text) -> bool:
     for ch in value:
