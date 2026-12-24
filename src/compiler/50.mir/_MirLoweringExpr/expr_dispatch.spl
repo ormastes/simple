@@ -3759,6 +3759,12 @@ impl MirLowering:
             match init.kind:
                 case HirExprKind.ArrayLit(elements, _): 
                     self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                    if val shown = self.local_mir_type_of(local):
+                        match shown.kind:
+                            case MirTypeKind.Array(element, _):
+                                # `[u64]` promises raw words to every store and read; these are tagged.
+                                if element.kind == MirTypeKind.U64: self.read_as_list_of_any_v1(local)
+                            case _: ()
                 case _: ()
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
@@ -3792,28 +3798,27 @@ impl MirLowering:
         if val list_type = self.find_local_hir_type(container.id):
             match list_type.kind:
                 case HirTypeKind.Array(current, _):
-                    val first = current.kind == HirTypeKind.Any
-                    if first and known:
-                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
-                        return
-                    if known and hir_types_equal(current, stored):
-                        return
-                    # The tuples or floats of the literal stay readable, the new element does not.
-                    if self.inferred_array_elem_state[container.id] == 3:
-                        match current.kind:
-                            case HirTypeKind.Float(_): return
-                            case _: ()
-                        if self.list_element_needs_type_v1(current):
+                    val started_empty = self.inferred_array_elem_state[container.id] == 4
+                    if current.kind == HirTypeKind.Any:
+                        if known and started_empty:
+                            self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
                             return
-                    if not first:
-                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
-                        self.runtime_elem_value_type.remove(container.id)
-                        # Every element is a tagged word: the handle is the same, the read is not.
-                        var builder = self.builder
-                        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
-                        self.builder = builder
-                    self.inferred_array_elem_state[container.id] = 2
+                    elif known and hir_types_equal(current, stored):
+                        return
+                    # The tuples of the literal stay readable, the new element does not.
+                    if not started_empty and self.list_element_needs_type_v1(current):
+                        return
+                    self.read_as_list_of_any_v1(container)
                 case _: ()
+
+    me read_as_list_of_any_v1(container: LocalId):
+        """Every element is a tagged word: the handle is the same, the read is not."""
+        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
+        self.runtime_elem_value_type.remove(container.id)
+        var builder = self.builder
+        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
+        self.builder = builder
+        self.inferred_array_elem_state[container.id] = 2
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
