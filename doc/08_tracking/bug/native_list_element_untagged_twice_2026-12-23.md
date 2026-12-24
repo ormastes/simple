@@ -1,6 +1,6 @@
 # Native: an element of a `list` parameter is untagged twice
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** OPEN (P1), again since 2026-12-24: an element in a typed tuple, in a nested tuple or in a tuple passed to a generic function is still eight times too large on release ca5a4ad4bfa (`test/fixtures/repro/vpclean_r2d/list_element_in_tuple.spl`). Measure again when `native_optional_list_print_eightfold_2026-12-24` is repaired: the factor is the same, a link was not checked.
 **Date:** 2026-12-23
 
 ```
