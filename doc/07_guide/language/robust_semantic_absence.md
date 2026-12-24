@@ -225,6 +225,11 @@ and `or` in the same condition. No guard, so all of these still warn: `o != nil`
 the guard. Use `if val` there. `SIMPLE_OPTION_CENSUS=1` (with a new `SIMPLE_CACHE_SCOPE`) also counts behind an error that ends the check of a
 function; it is slower. State and count: `doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md`.
 
+A function that gives back another type than it declares gets the warning `W-RETURN-TYPE`: an early `return`, the last
+value, a last `return`, and a `?` whose operand fails with another error type. `?` does not convert the error; match it
+and return an error of your own type (`case Err(_): return Err("ConfigSyntax")`). An integer for a float result is fine.
+For two different plain types (integer, float, bool, text) it becomes an error.
+
 ## A dictionary key is never absent
 
 An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type

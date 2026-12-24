@@ -1,6 +1,6 @@
 # HIR phase RSS grows ~6 MiB per module at scale (compiler_cli_build exit 88)
 
-- **Status:** fix-implemented-verification-pending — bodies part fixed in `51d4f0bf563` (MIR shard interface-only HIR default on, `hir_rss_slope_budget.shs --selftest` 17/17 PASS); remaining symbol-table slope tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`; full `compiler_cli_build` phase-log slope run pending.
+- **Status:** open since 2026-12-24 (two full builds are over the budget, see the log lines of the row) — bodies part fixed in `51d4f0bf563` (MIR shard interface-only HIR default on, `hir_rss_slope_budget.shs --selftest` 17/17 PASS); remaining symbol-table slope tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`; full `compiler_cli_build` phase-log slope run pending.
 - **Found:** 2026-11-19, phase 2 bootstrap at `2cf8e62e41f`
 - **Severity:** P1. Blocks phase 2 admission (`stage2-compiler-tests` row `compiler_cli_build`)
 - **Budget check (failing spec):** `test/05_perf/compiler/hir/hir_rss_slope_budget.shs`

@@ -30,6 +30,9 @@
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
 #       [--candidate-ref <PR_MERGE_SHA>] [--tier local] [--range <B..H>]
 #       [--jobs 8] [--budget 240] [--repo <ROOT>]
+#   sh scripts/check/run-trusted-base-gate.shs --overlay-baselines <TREE> --base <BASE_SHA>
+#       (release-base-revalidate.shs: TREE is its own checkout of a candidate
+#       with the BASE gate programs already in place; runs no gate)
 #   sh scripts/check/run-trusted-base-gate.shs --selftest
 # Capability: trusted-pr-candidate-ref-v1
 
@@ -43,6 +46,7 @@ RANGE=""
 JOBS=8
 BUDGET=240
 REPO_ROOT=""
+OVERLAY_TREE=""
 SELFTEST=0
 
 die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
@@ -108,6 +112,34 @@ overlay_shrink_only_baselines() {
             echo "run-trusted-base-gate: $so_path: $so_removed BASE row(s) the candidate removed are dropped (shrink-only)"
         fi
     done
+}
+
+# overlay_candidate_baselines REPO BASE TROOT WORK
+# TROOT holds the BASE gate programs; its index is the candidate. Bring in the
+# only baseline rows of a candidate that count: its private-import baseline and
+# the removals from the SHRINK_ONLY_BASELINES. release-base-revalidate.shs runs
+# this same function (--overlay-baselines), so both passes judge alike.
+overlay_candidate_baselines() {
+    # Take only this named input from the candidate index as regular blob data.
+    # The BASE scanner still validates its declarations and removal-only policy.
+    cb_repo=$1 cb_base=$2 cb_troot=$3 cb_work=$4
+    baseline=scripts/check/private_import_baseline.txt
+    baseline_entry=$(git -C "$cb_troot" ls-files --stage -- "$baseline")
+    if [ -n "$baseline_entry" ]; then
+        # shellcheck disable=SC2086
+        set -- $baseline_entry
+        [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$baseline" ] ||
+            die "candidate private-import baseline has no unique stage-0 entry"
+        case "$1" in 100644|100755) ;; *) die "candidate private-import baseline is not a regular file" ;; esac
+        [ ! -L "$cb_troot/$baseline" ] || die "BASE private-import baseline is a symlink"
+        git -C "$cb_troot" cat-file blob "$2" > "$cb_troot/$baseline" || die "cannot read candidate $baseline"
+    elif [ -e "$cb_troot/$baseline" ] || [ -L "$cb_troot/$baseline" ]; then
+        die "candidate private-import baseline is missing"
+    fi
+    # Ratchet baselines a PR may only shrink: see SHRINK_ONLY_BASELINES above.
+    mkdir "$cb_work" || die "cannot create $cb_work"
+    # shellcheck disable=SC2086
+    overlay_shrink_only_baselines "$cb_repo" "$cb_base" "$cb_troot" "$cb_work" $SHRINK_ONLY_BASELINES
 }
 
 # export_neutral_git_environment REPO
@@ -673,6 +705,9 @@ while [ "$#" -gt 0 ]; do
         --jobs) JOBS="$2"; shift 2 ;;
         --budget) BUDGET="$2"; shift 2 ;;
         --repo) REPO_ROOT="$2"; shift 2 ;;
+        --overlay-baselines)
+            [ -n "${2:-}" ] || die "--overlay-baselines requires a directory"
+            OVERLAY_TREE="$2"; shift 2 ;;
         *)
             echo "run-trusted-base-gate: ERROR — unknown argument: $1" >&2
             exit 2
@@ -682,6 +717,14 @@ done
 
 if [ "$SELFTEST" -eq 1 ]; then
     if run_selftest; then exit 0; else exit 1; fi
+fi
+
+if [ -n "$OVERLAY_TREE" ]; then
+    git -C "$OVERLAY_TREE" cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || die "--overlay-baselines needs --base <commit>"
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    overlay_candidate_baselines "$OVERLAY_TREE" "$BASE_SHA" "$OVERLAY_TREE" "$scratch/shrink-only"
+    exit 0
 fi
 
 if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
@@ -902,25 +945,8 @@ done
 rm -rf -- "$TRUSTED_ROOT/scripts/check" "$TRUSTED_ROOT/config/check"
 extract_base_gate_programs "$TRUSTED_ROOT" "$BASE_SHA" "$scratch/base-programs"
 
-# Take only this named input from the candidate index as regular blob data.
-# The BASE scanner still validates its declarations and removal-only policy.
-baseline=scripts/check/private_import_baseline.txt
-baseline_entry=$(git -C "$TRUSTED_ROOT" ls-files --stage -- "$baseline")
-if [ -n "$baseline_entry" ]; then
-    set -- $baseline_entry
-    [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$baseline" ] ||
-        die "candidate private-import baseline has no unique stage-0 entry"
-    case "$1" in 100644|100755) ;; *) die "candidate private-import baseline is not a regular file" ;; esac
-    [ ! -L "$TRUSTED_ROOT/$baseline" ] || die "BASE private-import baseline is a symlink"
-    git -C "$TRUSTED_ROOT" cat-file blob "$2" > "$TRUSTED_ROOT/$baseline"
-elif [ -e "$TRUSTED_ROOT/$baseline" ] || [ -L "$TRUSTED_ROOT/$baseline" ]; then
-    die "candidate private-import baseline is missing"
-fi
-
-# Ratchet baselines a PR may only shrink: see SHRINK_ONLY_BASELINES above.
-mkdir "$scratch/shrink-only"
-# shellcheck disable=SC2086
-overlay_shrink_only_baselines "$REPO_ROOT" "$BASE_SHA" "$TRUSTED_ROOT" "$scratch/shrink-only" $SHRINK_ONLY_BASELINES
+# Ratchet baselines: the candidate's rows, judged by the BASE checkers.
+overlay_candidate_baselines "$REPO_ROOT" "$BASE_SHA" "$TRUSTED_ROOT" "$scratch/shrink-only"
 
 # Only the manifest and its one empty or canonical-anchor seal cross the trust boundary. Everything
 # interpreting them (including permission, seal policy, tools and gate list)

@@ -4,12 +4,18 @@
 # is never deleted, and no failure leaves a part of the new content
 # there. Only under a new name a part can stay, when the connection is lost or
 # the program is killed before it can delete it.
+#
+# Works in steps like the client: begin_*() and then poll() until Done or an
+# error. The functions without begin_ are the same, waited for.
 
 use std.common.ftp.listing.{FtpEntryKind}
 use std.common.ftp.wire_text.{ftp_display_text}
-use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client.{FtpClient, ftp_wait}
+use std.nogc_async_mut.ftp.client_channel.{FtpTurn, ftp_is_done}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+
+val _NAME_ATTEMPTS: i64 = 4
 
 enum FtpUploadKind:
     New                                       # the name was free: stored there at once
@@ -24,217 +30,473 @@ enum FtpKnown:
     Size(bytes: i64)
     Unknown
 
-fn _known(client: FtpClient, path: text) -> Result<FtpKnown, FsError>:
-    match client.size(path):
-        case Ok(size): return Ok(FtpKnown.Size(size))
-        case Err(error):
-            if not client.is_connected():
-                return Err(error)
-    if client.said_absent():
-        return Ok(FtpKnown.Absent)
-    if not client.has_feature("MLST"):
-        return Ok(FtpKnown.Unknown)
-    match client.stat(path):
-        case Ok(entry):
-            match entry.kind:
-                case FtpEntryKind.Dir:
-                    client.control.detail = "{ftp_display_text(path)} is a directory"
-                    Err(FsError.InvalidArg)
-                case FtpEntryKind.File:
-                    if entry.size < 0:
-                        return Ok(FtpKnown.Unknown)
-                    Ok(FtpKnown.Size(entry.size))
-                case _: Ok(FtpKnown.Unknown)
-        case Err(error):
-            if not client.is_connected():
-                return Err(error)
-            if client.said_absent():
-                return Ok(FtpKnown.Absent)
-            Ok(FtpKnown.Unknown)
+# Why the server is asked about a name.
+enum FtpQuestion:
+    Target                                    # what is there before the upload
+    Temporary                                 # is the temporary name free
+    Stored                                    # did it take every byte
+    Left                                      # what a failed append leaves
 
-# A free name next to `path`. A server that tells what is free gets a name that
-# suits every file system; for any other the name has 64 random bits, because
-# it is stored over and deleted without a look at what is there.
-fn _temporary_name(client: FtpClient, path: text) -> Result<text, FsError>:
-    val folder = path.substring(0, path.last_index_of("/") + 1)
-    for attempt in 0..4:
-        val digits = random_hex(3) ?? ""
-        val many = random_hex(8) ?? ""
-        if digits == "" or many == "":
-            client.control.detail = "no random numbers for a temporary name"
-            return Err(FsError.IoError(code: 5))
-        val name = "{folder}ft{digits}.tmp"
-        match _known(client, name):
-            case Err(error): return Err(error)
-            case Ok(known):
-                match known:
-                    case FtpKnown.Size(_): continue
-                    case FtpKnown.Absent: return Ok(name)
-                    case FtpKnown.Unknown: return Ok("{folder}ft{many}.tmp")
-    client.control.detail = "no free temporary name"
-    Err(FsError.AlreadyExists)
+enum FtpUploadStage:
+    Rest                                      # nothing to do, or open between two parts
+    AskSize
+    AskFacts
+    Open
+    Send
+    Confirm                                   # the final reply of the server
+    Rename
+    Abort
+    Delete
 
 pub class FtpUpload:
-    """One upload in progress: write() any number of times, then finish(), or
-    abandon() at any point. After a failed write() call either of the two."""
+    """One upload: begin_open() or begin_append(), begin_write() any number of
+    times, then begin_finish(), or begin_abandon() at any point. After a failed
+    write either of the last two."""
     _client: FtpClient
     _path: text
     _stored: text                             # where the bytes go
     _kind: FtpUploadKind
+    _stage: FtpUploadStage
+    _question: FtpQuestion
+    _attempt: i64                              # temporary names tried
+    _many: text                                # random digits for a server that does not tell what is free
+    _why: text                                 # the reason, while cleaning up overwrites the client's
+    _truncate: bool
     _before: i64                              # size of the file before; -1 unknown
     _offset: i64
     _sent: i64
-    _broken: bool                             # a write() failed; then _error says how
+    _is_open: bool                             # the server has taken the upload command
+    _broken: bool                             # a write failed; then _error says how
+    _stopping: bool
+    _given_up: bool                            # abandoned by the caller, which is no failure
     _error: FsError
 
-    static fn open(client: FtpClient, path: text, offset: i64, truncate: bool) -> Result<FtpUpload, FsError>:
+    static fn new(client: FtpClient) -> FtpUpload:
+        FtpUpload(
+            _client: client, _path: "", _stored: "", _kind: FtpUploadKind.New, _stage: FtpUploadStage.Rest,
+            _question: FtpQuestion.Target, _attempt: 0, _many: "", _why: "", _truncate: true, _before: 0, _offset: 0, _sent: 0,
+            _is_open: false, _broken: false, _stopping: false, _given_up: false, _error: FsError.Interrupted
+        )
+
+    fn is_running() -> bool:
+        match self._stage:
+            case FtpUploadStage.Rest: false
+            case _: true
+
+    fn is_open() -> bool:
+        """The server took the upload, and it is neither finished nor cleaned up."""
+        self._is_open
+
+    fn unfinished() -> text:
+        """What may stay when the connection is closed now; "" for nothing."""
+        if not self._is_open:
+            return if self.is_running() and self._client.is_undecided(): self._maybe_begun() else: ""
+        match self._kind:
+            case FtpUploadKind.Append: self._stays(-1)
+            case FtpUploadKind.Patch: self._stays(-1)
+            case _: self._leftover()
+
+    # ------------------------------------------------------------ beginning
+
+    me begin_open(path: text, offset: i64, truncate: bool) -> Result<(), FsError>:
         """Start at `offset`; `truncate` means that nothing of an old file
         stays behind the new bytes. FTP replaces a file, appends to it or
         overwrites from inside it on; anything else is Unsupported."""
         if offset < 0:
             return Err(FsError.InvalidArg)
-        val full = client.resolve(path)
-        match _known(client, full):
-            case Err(error): Err(error)
-            case Ok(known):
-                match known:
-                    case FtpKnown.Absent:
-                        if offset > 0:
-                            return Err(FsError.NotFound)
-                        FtpUpload._start(client, full, full, FtpUploadKind.New, 0, 0)
-                    case FtpKnown.Unknown:
-                        if offset > 0 or not truncate:
-                            client.control.detail = "server does not tell the size of the file"
-                            return Err(FsError.Unsupported)
-                        FtpUpload._replace(client, full, -1)
-                    case FtpKnown.Size(size):
-                        if offset > size:
-                            return Err(FsError.InvalidArg)
-                        if offset == 0 and truncate:
-                            return FtpUpload._replace(client, full, size)
-                        if offset == size:
-                            return FtpUpload._start(client, full, full, FtpUploadKind.Append, size, size)
-                        if truncate or offset == 0:
-                            return Err(FsError.Unsupported)
-                        FtpUpload._start(client, full, full, FtpUploadKind.Patch, size, offset)
+        self._path = self._client.resolve(path)
+        self._offset = offset
+        self._truncate = truncate
+        self._ask(FtpQuestion.Target, self._path)
 
-    static fn append(client: FtpClient, path: text) -> Result<FtpUpload, FsError>:
+    me begin_append(path: text) -> Result<(), FsError>:
         """Add to the end, wherever that is; creates a missing file."""
-        val full = client.resolve(path)
-        match _known(client, full):
-            case Err(error): Err(error)
-            case Ok(known):
-                val size = match known:
-                    case FtpKnown.Size(bytes): bytes
-                    case FtpKnown.Absent: 0
-                    case FtpKnown.Unknown: -1
-                FtpUpload._start(client, full, full, FtpUploadKind.Append, size, size)
+        self._path = self._client.resolve(path)
+        self._offset = -1
+        self._ask(FtpQuestion.Target, self._path)
 
-    static fn _replace(client: FtpClient, full: text, size: i64) -> Result<FtpUpload, FsError>:
-        match _temporary_name(client, full):
-            case Err(error): Err(error)
-            case Ok(name): FtpUpload._start(client, full, name, FtpUploadKind.Replace, size, 0)
+    me _ask(question: FtpQuestion, path: text) -> Result<(), FsError>:
+        self._question = question
+        self._stored = path
+        self._go(self._client.begin_size(path), FtpUploadStage.AskSize)
 
-    static fn _start(client: FtpClient, path: text, stored: text, kind: FtpUploadKind, before: i64, offset: i64) -> Result<FtpUpload, FsError>:
-        val opened = match kind:
-            case FtpUploadKind.Append: client.append_open(stored)
-            case _: client.store_open(stored, offset)
-        # Refused before the first byte: nothing to clean up, nothing to delete.
-        match opened:
-            case Err(error): Err(error)
-            case Ok(_):
-                Ok(FtpUpload(
-                    _client: client, _path: path, _stored: stored, _kind: kind, _before: before, _offset: offset, _sent: 0,
-                    _broken: false, _error: FsError.Interrupted
-                ))
+    # The client has begun something for `stage`, or could not.
+    me _go(begun: Result<(), FsError>, stage: FtpUploadStage) -> Result<(), FsError>:
+        if begun.is_err():
+            self._stage = FtpUploadStage.Rest
+            return begun
+        self._stage = stage
+        if self._stopping:
+            self._client.control.hurry(true)
+        begun
 
-    me write(data: [u8]) -> Result<(), FsError>:
-        match self._client.store_write(data):
-            case Ok(_):
-                self._sent = self._sent + data.len()
-                Ok(())
-            case Err(error):
+    # The old content is known: how to store the new one.
+    me _target_known(known: FtpKnown) -> Result<(), FsError>:
+        val size = match known:
+            case FtpKnown.Size(bytes): bytes
+            case FtpKnown.Absent: 0
+            case FtpKnown.Unknown: -1
+        self._before = size
+        if self._offset < 0:
+            self._offset = size
+            return self._store(FtpUploadKind.Append)
+        match known:
+            case FtpKnown.Absent:
+                if self._offset > 0: Err(FsError.NotFound) else: self._store(FtpUploadKind.New)
+            case FtpKnown.Unknown:
+                if self._offset > 0 or not self._truncate:
+                    self._client.control.detail = "server does not tell the size of the file"
+                    return Err(FsError.Unsupported)
+                self._try_name()
+            case FtpKnown.Size(_):
+                if self._offset > size:
+                    return Err(FsError.InvalidArg)
+                if self._offset == 0 and self._truncate:
+                    return self._try_name()
+                if self._offset == size:
+                    return self._store(FtpUploadKind.Append)
+                if self._truncate or self._offset == 0: Err(FsError.Unsupported) else: self._store(FtpUploadKind.Patch)
+
+    # A free name next to the target. A server that tells what is free gets a
+    # name that suits every file system; for any other the name has 64 random
+    # bits, because it is stored over and deleted without a look at what is there.
+    me _try_name() -> Result<(), FsError>:
+        if self._attempt >= _NAME_ATTEMPTS:
+            self._client.control.detail = "no free temporary name"
+            return Err(FsError.AlreadyExists)
+        self._attempt = self._attempt + 1
+        val digits = random_hex(3) ?? ""
+        self._many = random_hex(8) ?? ""
+        if digits == "" or self._many == "":
+            self._client.control.detail = "no random numbers for a temporary name"
+            return Err(FsError.IoError(code: 5))
+        self._ask(FtpQuestion.Temporary, self._folder() + "ft{digits}.tmp")
+
+    fn _folder() -> text:
+        self._path.substring(0, self._path.last_index_of("/") + 1)
+
+    me _name_known(known: FtpKnown) -> Result<(), FsError>:
+        match known:
+            case FtpKnown.Size(_): return self._try_name()
+            case FtpKnown.Absent: pass
+            case FtpKnown.Unknown: self._stored = self._folder() + "ft{self._many}.tmp"
+        self._store(FtpUploadKind.Replace)
+
+    me _store(kind: FtpUploadKind) -> Result<(), FsError>:
+        self._kind = kind
+        val begun = match kind:
+            case FtpUploadKind.Append: self._client.begin_append(self._stored)
+            case FtpUploadKind.Patch: self._client.begin_store(self._stored, self._offset)
+            case _: self._client.begin_store(self._stored, 0)
+        self._go(begun, FtpUploadStage.Open)
+
+    # ------------------------------------------------------------ one operation
+
+    me poll(data: [u8]) -> Result<FtpTurn, FsError>:
+        """One piece of the running operation. `data` is what begin_write()
+        was called for, the same array each time; empty for the others."""
+        if not self.is_running():
+            return Ok(FtpTurn.Done)
+        val turn = match self._stage:
+            case FtpUploadStage.Send: self._send(data)
+            case _: self._client.poll()
+        match turn:
+            case Err(error): self._after(false, error)
+            case Ok(done):
+                if ftp_is_done(done): self._after(true, FsError.Interrupted) else: turn
+
+    me stop():
+        """Give the upload up from whatever it is doing: from now on only the
+        clean-up is sent. poll() goes on until that is over and then gives
+        FsError.Interrupted; last_error() tells what stays, and when the new
+        file was already under its name."""
+        if not self.is_running() or self._stopping:
+            return
+        self._stopping = true
+        self._client.control.detail = "cancelled"
+        match self._stage:
+            case FtpUploadStage.Send: pass    # _send() sees it
+            case FtpUploadStage.Open: self._client.stop()
+            case FtpUploadStage.Rename: self._client.stop_rename(self._stored)
+            case FtpUploadStage.AskSize: self._stop_asking()
+            case FtpUploadStage.AskFacts: self._stop_asking()
+            case _: self._client.control.hurry(true)
+
+    me _stop_asking():
+        if self._is_cleaning(): self._client.control.hurry(true) else: self._client.stop()
+
+    # A question about what a failed append leaves is part of the clean-up.
+    fn _is_cleaning() -> bool:
+        match self._question:
+            case FtpQuestion.Left: true
+            case _: false
+
+    me _send(data: [u8]) -> Result<FtpTurn, FsError>:
+        if self._stopping:
+            return Err(FsError.Interrupted)
+        val turn = self._client.store_piece(data)?
+        if ftp_is_done(turn):
+            self._sent = self._sent + data.len()
+        Ok(turn)
+
+    # The client is through with what _stage asked for.
+    me _after(good: bool, error: FsError) -> Result<FtpTurn, FsError>:
+        val stage = self._stage
+        self._stage = FtpUploadStage.Rest
+        match stage:
+            case FtpUploadStage.AskSize: self._after_size(good, error)
+            case FtpUploadStage.AskFacts: self._after_facts(good, error)
+            case FtpUploadStage.Open:
+                self._is_open = good or self._client.is_storing()
+                if good:
+                    return Ok(FtpTurn.Done)
+                if self._is_open:
+                    return self._clean(error)
+                if self._client.is_undecided():
+                    self._client.control.detail = "{self._client.last_error()}; {self._maybe_begun()}"
+                self._over(error)
+            case FtpUploadStage.Send:
+                if good:
+                    return Ok(FtpTurn.Done)
                 self._broken = true
                 self._error = error
-                Err(error)
+                if self._stopping: self._clean(error) else: Err(error)
+            case FtpUploadStage.Confirm:
+                if not good:
+                    return self._clean(error)
+                if self._stopping:
+                    return self._clean(FsError.Interrupted)
+                self._next(self._ask(FtpQuestion.Stored, self._stored))
+            case FtpUploadStage.Rename:
+                if good:
+                    self._is_open = false
+                    return self._end(Ok(FtpTurn.Done))
+                if self._client.was_too_late():
+                    self._is_open = false
+                    return self._over(error)
+                if self._client.is_connected() and not self._stopping:
+                    val why = self._client.last_error()
+                    self._client.control.detail = "server refuses to rename onto the old file, which is unchanged: {why}"
+                self._clean(error)
+            case FtpUploadStage.Abort:
+                # The caller hears of a connection that this has cost.
+                if not good and self._given_up:
+                    self._given_up = false
+                    self._error = error
+                self._remove()
+            case FtpUploadStage.Delete:
+                self._cleaned(if good or self._client.said_absent(): "" else: self._leftover())
+            case FtpUploadStage.Rest: Ok(FtpTurn.Done)
 
-    me finish() -> Result<(), FsError>:
-        """End the upload. Ok when the server confirmed it, has as many bytes
-        as were sent (if it tells sizes) and has them under the final name."""
+    # Goes on when `begun` is fine; before the upload is open there is nothing
+    # to clean up, and nothing that may be deleted.
+    me _next(begun: Result<(), FsError>) -> Result<FtpTurn, FsError>:
+        match begun:
+            case Ok(_): Ok(FtpTurn.Working)
+            case Err(error): if self._is_open: self._clean(error) else: self._over(error)
+
+    me _after_size(good: bool, error: FsError) -> Result<FtpTurn, FsError>:
+        if self._stopping and not self._is_cleaning():
+            return self._next(Err(FsError.Interrupted))
+        if good:
+            return self._answer(FtpKnown.Size(self._client.found().size))
+        if not self._client.is_connected():
+            return self._unanswered(error)
+        if self._client.said_absent():
+            return self._answer(FtpKnown.Absent)
+        if not self._client.has_feature("MLST"):
+            return self._answer(FtpKnown.Unknown)
+        match self._go(self._client.begin_stat(self._stored), FtpUploadStage.AskFacts):
+            case Ok(_): Ok(FtpTurn.Working)
+            case Err(why): self._unanswered(why)
+
+    me _after_facts(good: bool, error: FsError) -> Result<FtpTurn, FsError>:
+        if not good:
+            if not self._client.is_connected():
+                return self._unanswered(error)
+            return self._answer(if self._client.said_absent(): FtpKnown.Absent else: FtpKnown.Unknown)
+        val entry = self._client.found()
+        match entry.kind:
+            case FtpEntryKind.Dir:
+                self._client.control.detail = "{ftp_display_text(self._stored)} is a directory"
+                self._unanswered(FsError.InvalidArg)
+            case FtpEntryKind.File: self._answer(if entry.size < 0: FtpKnown.Unknown else: FtpKnown.Size(entry.size))
+            case _: self._answer(FtpKnown.Unknown)
+
+    me _unanswered(error: FsError) -> Result<FtpTurn, FsError>:
+        match self._question:
+            case FtpQuestion.Left: self._cleaned(self._stays(-1))
+            case _: self._next(Err(error))
+
+    me _answer(known: FtpKnown) -> Result<FtpTurn, FsError>:
+        match self._question:
+            case FtpQuestion.Left:
+                val bytes = match known:
+                    case FtpKnown.Size(size): size
+                    case _: -1
+                val is_as_before = self._sent == 0 and not self._broken and bytes == self._before
+                return self._cleaned(if is_as_before: "" else: self._stays(bytes))
+            case _: pass
+        if self._stopping:
+            return self._next(Err(FsError.Interrupted))
+        match self._question:
+            case FtpQuestion.Target: self._next(self._target_known(known))
+            case FtpQuestion.Temporary: self._next(self._name_known(known))
+            case _: self._stored_known(known)
+
+    # ------------------------------------------------------------ writing and the end
+
+    me begin_write() -> Result<(), FsError>:
+        """Then poll() with the bytes."""
+        if not self._is_open or self._broken:
+            return Err(FsError.StaleHandle)
+        self._client.store_resume()
+        self._stage = FtpUploadStage.Send
+        Ok(())
+
+    me begin_finish() -> Result<(), FsError>:
+        """End the upload. Done when the server confirmed it, has as many
+        bytes as were sent (if it tells sizes) and has them under the final
+        name. An error leaves nothing of it that can be removed."""
+        if not self._is_open:
+            return Err(FsError.StaleHandle)
         if self._broken:
-            self.abandon()
-            return Err(self._error)
-        match self._complete():
-            case Ok(_): Ok(())
-            case Err(error):
-                self._clean_up()
-                Err(error)
+            self._begin_clean()
+            return Ok(())
+        self._go(self._client.begin_store_finish(), FtpUploadStage.Confirm)
 
-    me _complete() -> Result<(), FsError>:
-        self._client.store_finish()?
-        val known = _known(self._client, self._stored)?
+    me _stored_known(known: FtpKnown) -> Result<FtpTurn, FsError>:
         val has = match known:
             case FtpKnown.Size(bytes): bytes
             case FtpKnown.Absent:
                 self._client.control.detail = "server confirmed the upload but has no such file"
-                return Err(FsError.Corrupt)
+                return self._clean(FsError.Corrupt)
             case FtpKnown.Unknown: -1
+        val end = self._offset + self._sent
         val wanted = match self._kind:
             case FtpUploadKind.Append: if self._before < 0: has else: self._before + self._sent
-            case FtpUploadKind.Patch: if self._before > self._offset + self._sent: self._before else: self._offset + self._sent
+            case FtpUploadKind.Patch: if self._before > end: self._before else: end
             case _: self._sent
         if has >= 0 and has != wanted:
             self._client.control.detail = "server has {has} bytes instead of {wanted}"
-            return Err(FsError.Corrupt)
+            return self._clean(FsError.Corrupt)
         match self._kind:
-            case FtpUploadKind.Replace:
-                match self._client.rename_path(self._stored, self._path):
-                    case Ok(_): Ok(())
-                    case Err(error):
-                        if self._client.is_connected():
-                            val why = self._client.last_error()
-                            self._client.control.detail = "server refuses to rename onto the old file, which is unchanged: {why}"
-                        Err(error)
-            case _: Ok(())
+            case FtpUploadKind.Replace: self._next(self._go(self._client.begin_rename_path(self._stored, self._path), FtpUploadStage.Rename))
+            case _:
+                self._is_open = false
+                self._end(Ok(FtpTurn.Done))
 
-    me abandon() -> Result<(), FsError>:
+    me begin_abandon() -> Result<(), FsError>:
         """Give the upload up. An error when something of it stays."""
+        if not self._is_open:
+            return Err(FsError.StaleHandle)
+        self._given_up = true
         if self._client.is_storing():
             self._client.control.detail = "upload given up"
-            val stopped = self._client.store_abort()
-            if stopped.is_err():
-                self._clean_up()
-                return stopped
-        if self._clean_up(): Ok(()) else: Err(FsError.Unsupported)
+        self._begin_clean()
+        Ok(())
 
-    # True when nothing of the upload stays; else the reason names what does.
-    me _clean_up() -> bool:
+    # ------------------------------------------------------------ cleaning up
+
+    me _clean(error: FsError) -> Result<FtpTurn, FsError>:
+        self._error = error
+        self._begin_clean()
+        Ok(FtpTurn.Working)
+
+    # Leads to _cleaned() through poll().
+    me _begin_clean():
+        self._stage = FtpUploadStage.Abort
+        if self._client.is_storing() and self._go(self._client.begin_store_abort(), FtpUploadStage.Abort).is_err():
+            self._stage = FtpUploadStage.Abort    # nothing runs in the client: poll() goes on at once
+
+    # The server takes no more bytes: remove what this upload created. FTP
+    # cannot take back bytes of a file that was there before.
+    me _remove() -> Result<FtpTurn, FsError>:
         val why = self._client.last_error()
-        val left = match self._kind:
-            case FtpUploadKind.New: self._delete_stored()
-            case FtpUploadKind.Replace: self._delete_stored()
-            case _: self._what_stays()
-        self._client.control.detail = if left == "": why elif why == "": left else: "{why}; {left}"
-        left == ""
+        match self._kind:
+            case FtpUploadKind.Append:
+                self._why = why
+                return if self._sent == 0 and not self._broken: self._cleaned("") else: self._look_what_stays()
+            case FtpUploadKind.Patch:
+                self._why = why
+                return self._look_what_stays()  # the command alone may have cut the file off
+            case _: pass
+        self._why = why
+        if not self._client.is_connected() or self._go(self._client.begin_delete_file(self._stored), FtpUploadStage.Delete).is_err():
+            return self._cleaned(self._leftover())
+        Ok(FtpTurn.Working)
 
-    # Only for a name that this upload created.
-    me _delete_stored() -> text:
-        if self._client.is_connected():
-            if self._client.delete_file(self._stored).is_ok() or self._client.said_absent():
-                return ""
+    me _look_what_stays() -> Result<FtpTurn, FsError>:
+        if not self._client.is_connected() or self._ask(FtpQuestion.Left, self._stored).is_err():
+            return self._cleaned(self._stays(-1))
+        Ok(FtpTurn.Working)
+
+    fn _leftover() -> text:
         "an unfinished {ftp_display_text(self._stored)} may remain on the server"
 
-    # FTP cannot take back bytes of a file that was there before.
-    me _what_stays() -> text:
-        if self._sent == 0 and not self._broken:
-            return ""
+    # The server did not answer the command that starts the upload.
+    fn _maybe_begun() -> text:
+        match self._kind:
+            case FtpUploadKind.Append: "{ftp_display_text(self._path)} may have been changed"
+            case FtpUploadKind.Patch: "{ftp_display_text(self._path)} may have been changed"
+            case _: self._leftover()
+
+    fn _stays(bytes: i64) -> text:
         val name = ftp_display_text(self._path)
-        if self._client.is_connected():
-            match _known(self._client, self._stored):
-                case Ok(known):
-                    match known:
-                        case FtpKnown.Size(bytes):
-                            return "the part already sent stays in {name}, which has {bytes} bytes now and had {self._before}"
-                        case _: pass
-                case Err(_): pass
-        "the part already sent stays in {name}"
+        if bytes < 0:
+            return "the part already sent stays in {name}"
+        "the part already sent stays in {name}, which has {bytes} bytes now and had {self._before}"
+
+    # `left` says what of the upload stays, "" when nothing does.
+    me _cleaned(left: text) -> Result<FtpTurn, FsError>:
+        val why = self._why
+        self._client.control.detail = if left == "": why elif why == "": left else: "{why}; {left}"
+        self._is_open = false
+        if not self._given_up:
+            return self._over(self._error)
+        if left == "": self._end(Ok(FtpTurn.Done)) else: self._over(FsError.Unsupported)
+
+    me _over(error: FsError) -> Result<FtpTurn, FsError>:
+        self._end(Err(if self._stopping: FsError.Interrupted else: error))
+
+    me _end(turn: Result<FtpTurn, FsError>) -> Result<FtpTurn, FsError>:
+        self._stage = FtpUploadStage.Rest
+        if self._stopping:
+            self._stopping = false
+            self._client.control.hurry(false)
+        turn
+
+    # ------------------------------------------------------------ waited for
+
+    me _wait(data: [u8]) -> Result<(), FsError>:
+        val stop_asked = self._client.cancelled
+        ftp_wait(\: self._poll_unless(data, stop_asked))
+
+    me _poll_unless(data: [u8], stop_asked: fn() -> bool) -> Result<FtpTurn, FsError>:
+        if stop_asked():
+            self.stop()
+        self.poll(data)
+
+    static fn open(client: FtpClient, path: text, offset: i64, truncate: bool) -> Result<FtpUpload, FsError>:
+        val upload = FtpUpload.new(client)
+        upload.begin_open(path, offset, truncate)?
+        upload._wait([])?
+        Ok(upload)
+
+    static fn append(client: FtpClient, path: text) -> Result<FtpUpload, FsError>:
+        val upload = FtpUpload.new(client)
+        upload.begin_append(path)?
+        upload._wait([])?
+        Ok(upload)
+
+    me write(data: [u8]) -> Result<(), FsError>:
+        self.begin_write()?
+        self._wait(data)
+
+    me finish() -> Result<(), FsError>:
+        self.begin_finish()?
+        self._wait([])
+
+    me abandon() -> Result<(), FsError>:
+        self.begin_abandon()?
+        self._wait([])

@@ -9,6 +9,9 @@ use compiler.common.source_root_resolution.{SourceRootResolutionV1,
     source_root_numbered_candidate_v1, source_root_numbered_match_v1,
     SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use compiler.common.cache.visibility_manifest_read_v1.{visibility_manifest_path_valid_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_prepare_v1, package_stdlib_request_pinned_v1, package_stdlib_request_release_v1,
+    package_stdlib_root_v1, package_stdlib_epoch_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
@@ -187,6 +190,9 @@ var _g_last_resolver_cwd: text = ""
 # Root (with "/") of the installed package that ships the stdlib, or "" inside a
 # checkout. Set once per scan: the env getter retains ~31 KiB per call.
 var _g_installed_library_prefix: text = ""
+# True from a cache release until the prefix is computed again.
+var _g_installed_library_prefix_released: bool = false
+var _g_last_package_stdlib_epoch: i64 = 0
 # Set once sha256_text has run outside any scratch scope in this process.
 var _g_scratch_sha256_warm: bool = false
 # Scalar diagnostics only; no source or scratch object escapes the worker.
@@ -312,11 +318,34 @@ fn _driver_installed_library_prefix_v1(snapshot: text) -> text:
     # directory or in its SCV snapshot always wins over the packaged one.
     if _driver_has_stdlib_v1("") or (snapshot != "" and _driver_has_stdlib_v1(snapshot + "/")):
         return ""
+    # A worker uses the package its closure request names, never its own choice.
+    # Until that request is opened there is no package: nothing is loaded for
+    # an environment choice then, so its files would go unverified.
+    if package_stdlib_request_pinned_v1() or _driver_package_stdlib_requested_v1():
+        val pinned = package_stdlib_root_v1()
+        return if pinned == "": "" else: pinned + "/"
     val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
     val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
     if installed == "" or not _driver_has_stdlib_v1(installed + "/"):
         return ""
     installed.replace("\\", "/") + "/"
+
+# With a published request the package is the request's, not a local choice.
+fn _driver_package_stdlib_requested_v1() -> bool:
+    (sosix_env_get_nullable("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != ""
+
+pub fn driver_package_stdlib_choose_v1() -> text:
+    """Root of the package a native build would use, "" for none. Loads nothing."""
+    if not _driver_package_stdlib_requested_v1():
+        package_stdlib_request_release_v1()
+    val prefix = _driver_installed_library_prefix_v1(
+        sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+    if prefix == "": "" else: prefix.substring(0, prefix.byte_len() - 1)
+
+pub fn driver_package_stdlib_prepare_v1():
+    """Choose and load the packaged stdlib for a native build. Call outside scratch scopes."""
+    if not _driver_package_stdlib_requested_v1():
+        package_stdlib_prepare_v1(driver_package_stdlib_choose_v1())
 
 # reason: yes/no source-origin predicate over existing driver paths
 @allow(primitive_api)
@@ -330,6 +359,15 @@ pub fn driver_installed_library_used_v1(source_paths: [text], snapshot: text) ->
             return true
     false
 
+# The closure walk releases the resolver caches inside a transient scope, where
+# nothing recomputes the prefix. The admitted package root is process-lived: use
+# it while the caches are released, never over a synced "" (project stdlib).
+fn _driver_packaged_prefix_v1() -> text:
+    if not _g_installed_library_prefix_released:
+        return _g_installed_library_prefix
+    val root = package_stdlib_root_v1()
+    if root == "": "" else: root + "/"
+
 fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # The SOSIX getter widens the key and the value to byte arrays to admit
     # them as UTF-8, and the no-GC runtime keeps both: ~31 KiB per call with a
@@ -338,7 +376,7 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # keep only a changed root. A caller's own scope is kept.
     val scratch = _driver_resolver_scratch_begin_v1()
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
-    if snap == _g_last_scv_snapshot_root:
+    if snap == _g_last_scv_snapshot_root and package_stdlib_epoch_v1() == _g_last_package_stdlib_epoch:
         if scratch:
             _driver_resolver_scratch_pause_v1()
             _driver_resolver_scratch_finish_v1()
@@ -346,7 +384,9 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     _driver_resolver_scratch_end_text_v1(scratch, snap)
     driver_entry_resolver_cache_release_v1()
     _g_last_scv_snapshot_root = snap
+    _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
     _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+    _g_installed_library_prefix_released = false
     snap
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_entry_sync_resolver_cwd_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -354,11 +394,13 @@ pub fn driver_entry_sync_resolver_cwd_v1():
     """Sync working-directory and SCV-snapshot epoch once per scan/closure entrypoint."""
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
     val cur_cwd = ((unsafe(capabilities: [ffi]): rt_path_absolute(".")) ?? "") + ""
-    if snap != _g_last_scv_snapshot_root or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
+    if snap != _g_last_scv_snapshot_root or package_stdlib_epoch_v1() != _g_last_package_stdlib_epoch or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
         driver_entry_resolver_cache_release_v1()
         _g_last_scv_snapshot_root = snap
         _g_last_resolver_cwd = cur_cwd
+        _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
         _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+        _g_installed_library_prefix_released = false
 
 pub fn driver_entry_scan_cache_release():
     """Release build-local scan payloads while retaining diagnostic counters."""
@@ -372,6 +414,7 @@ pub fn driver_entry_scan_cache_release():
     _g_last_scv_snapshot_root = ""
     _g_last_resolver_cwd = ""
     _g_installed_library_prefix = ""
+    _g_installed_library_prefix_released = true
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -1695,9 +1738,10 @@ fn _driver_entry_import_checkout_prefix(entry_dir: text) -> text:
     # Keep ordinary checkout resolution unchanged outside the path boundary.
     # This is a bounded environment/path check, with no directory walk.
     val snapshot = _driver_canonical_source_path(sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
-    if _g_installed_library_prefix != "" and
-        _driver_canonical_source_path(entry_dir).starts_with(_g_installed_library_prefix + "src/"):
-        return _g_installed_library_prefix
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and
+        _driver_canonical_source_path(entry_dir).starts_with(packaged_prefix + "src/"):
+        return packaged_prefix
     if snapshot == "":
         return ""
     val importer = _driver_canonical_source_path(entry_dir)
@@ -2058,8 +2102,9 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
     val own_library = _driver_resolve_library_import_v1(module_path, library_root)
     if own_library != "":
         return own_library
-    if _g_installed_library_prefix != "" and library_root != _g_installed_library_prefix + "src/lib/":
-        val packaged = _driver_resolve_library_import_v1(module_path, _g_installed_library_prefix + "src/lib/")
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and library_root != packaged_prefix + "src/lib/":
+        val packaged = _driver_resolve_library_import_v1(module_path, packaged_prefix + "src/lib/")
         if packaged != "":
             return packaged
 
