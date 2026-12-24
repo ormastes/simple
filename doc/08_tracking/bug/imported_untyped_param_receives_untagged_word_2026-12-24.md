@@ -1,6 +1,6 @@
 # An unannotated or `any` parameter of an imported function receives an untagged word
 
-- Status: verification_pending (2026-12-24): fix landed in #20345; waits for the program in the report on the official Stage 2
+- Status: CLOSED (fixed) 2026-12-24: the program below is right on macOS arm64 with the admitted Stage 2 `26ae7c85553b` (source `afe3fab680b`), and 348 of 348 further uses match the interpreter
 - Severity: P1 (wrong values, no message)
 - Found: 2026-12-23, macOS arm64, release/1.0.0 `2f27e95dcbb`. Not platform specific.
 
