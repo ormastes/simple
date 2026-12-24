@@ -1,6 +1,6 @@
 # class_field_array_dict_bracket_reads_native_unsafe_2026-11-06
 
-**Status:** CLOSED (P2) — its native spec passes with a self-built Phase 3 compiler (source 1e7b1aa9402), 2026-12-24.
+**Status:** CLOSED (P2) — its native spec passes with a self-built Phase 3 compiler (source 55ee3c4b00e), 2026-12-24.
 
 **Priority:** P2 · **Status:** fix-implemented-verification-pending ·
 **Ratchet:** retired 2026-12-23; the check is `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_native_spec.spl`
