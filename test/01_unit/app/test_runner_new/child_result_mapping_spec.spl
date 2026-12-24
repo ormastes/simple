@@ -108,6 +108,42 @@ describe "make_result_from_output self-hosted per-example markers":
         val r = map_out(SELF_HOSTED_GREEN + "Passed: 0\nFailed: 0\n", "", 0)
         expect(r.passed).to_equal(0)
 
+# `simple run` ends a spec with a `SPEC FILE VERDICT:` line and, under the test
+# runner, prints no `Results:` line. The verdict must not hide the ok rows.
+# Bug: doc/08_tracking/bug/test_runner_refuses_green_verdict_only_child_2026-12-24.md
+val VERDICT_OK_ROW: text = "sdk clean prefix\n    it passes basic assertion ... ok\n"
+val VERDICT_GREEN: text = VERDICT_OK_ROW + "SPEC FILE VERDICT: /x/a_spec.spl outcome=OK declared>=1 executed=1 passed=1 failed=0 in_development=0 blocked=0 dropped=0\n"
+val VERDICT_RED: text = SELF_HOSTED_RED + "SPEC FILE VERDICT: /x/a_spec.spl outcome=ERROR declared>=2 executed=2 passed=1 failed=1 in_development=0 blocked=0 dropped=0\n"
+
+describe "make_result_from_output verdict without a Results line":
+    it "passes a green verdict with its ok row":
+        val r = map_out(VERDICT_GREEN, "", 0)
+        expect(r.passed).to_equal(1)
+        expect(r.failed).to_equal(0)
+        expect(r.error).to_equal("")
+    it "reads both counts from a red verdict":
+        val r = map_out(VERDICT_RED, "", 1)
+        expect(r.passed).to_equal(1)
+        expect(r.failed).to_equal(1)
+    it "fails a green verdict when the child exited non-zero":
+        expect(map_out(VERDICT_GREEN, "", 1).failed).to_equal(1)
+    it "fails a green verdict followed by a runtime error":
+        expect(map_out(VERDICT_GREEN + "Runtime error: boom\n", "", 0).failed).to_equal(1)
+    it "refuses a green verdict without any example row":
+        expect(map_out(VERDICT_GREEN.replace("it passes", "passes"), "", 0).error).to_contain("refusing synthetic pass")
+    it "refuses a verdict that dropped examples":
+        expect(map_out(VERDICT_GREEN.replace("dropped=0", "dropped=1"), "", 0).failed).to_equal(1)
+    it "refuses a verdict whose counts do not add up":
+        expect(map_out(VERDICT_GREEN.replace("executed=1", "executed=2"), "", 0).failed).to_equal(1)
+    it "still fails a FAILED row under a green verdict":
+        expect(map_out(SELF_HOSTED_RED + VERDICT_GREEN, "", 0).failed).to_equal(1)
+    it "uses the last verdict, which is the child's own":
+        val r = map_out("SPEC FILE VERDICT: /y/b_spec.spl outcome=ERROR declared>=1 executed=1 passed=0 failed=1 in_development=0 blocked=0 dropped=0\n" + VERDICT_GREEN, "", 0)
+        expect(r.passed).to_equal(1)
+        expect(r.failed).to_equal(0)
+    it "does not let a green verdict override a malformed Results line":
+        expect(map_out(VERDICT_GREEN + "Results: 9 total, 1 passed, 0 failed\n", "", 0).failed).to_equal(1)
+
 describe "make_result_from_output unverified and truncated":
     it "marks a trailing TIMEOUT marker as timed out":
         val r = map_out("", "\nTIMEOUT\n", -1)
