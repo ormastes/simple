@@ -1403,6 +1403,45 @@ impl MirLowering:
                 case _: false
         scalar_slot
 
+    fn scalar_option_handle_type_v1(local: LocalId) -> HirType?:
+        """The `T?` of a local that holds the option object of a plain scalar."""
+        if self.presence_word_bit(local.id) >= 0:
+            return None
+        if val held = self.find_local_hir_type(local.id):
+            if hir_type_is_scalar_option_v1(Some(held)):
+                return Some(held)
+        None
+
+    me scalar_option_word_v1(local: LocalId, is_key: bool) -> LocalId:
+        """A scalar `T?` as the word of a place without a type (an untyped
+        parameter, the key of a dict): nil, or the tagged payload. The option
+        object holds the bare payload, which such a place reads as a tagged
+        word: a present 3 was nil there. An absent key stays the option
+        object, which no key equals; the nil word is also the number 3."""
+        if self.scalar_option_handle_type_v1(local).is_none():
+            return local
+        val absent = self.scalar_optional_is_none_v1(local)
+        var b = self.builder
+        val some_block = b.new_block(Some("option_word_some"))
+        val none_block = b.new_block(Some("option_word_none"))
+        val merge_block = b.new_block(Some("option_word_merge"))
+        val word = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(absent), none_block, some_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        val payload = self.box_runtime_value(self.option_scalar_payload_of(local))
+        b = self.builder
+        b.emit_copy(word, payload)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(none_block)
+        val none_word = if is_key: local else: b.emit_const_int(3)
+        b.emit_copy(word, none_word)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.mark_runtime_value_local(word.id)
+        word
+
     me option_scalar_payload_of(local: LocalId) -> LocalId:
         """Payload-typed USE of a scalar Optional local (`i64?`, `bool?`,
         `f64?`, `char?`): return a local holding the unwrapped payload; any
@@ -10684,6 +10723,7 @@ impl MirLowering:
                 case _: ()
         if binder == "": return
         var bound: HirType? = None
+        var options = 0
         var index = 0
         while index < args.len() and index < call_param_types.len():
             val call_arg: HirCallArg = args[index]
@@ -10718,6 +10758,10 @@ impl MirLowering:
                                 actual = literal_target
                         case _: ()
                     found = self.erased_scalar_hir_type_v1(actual)
+                    # `same(x)` with `x: i64?` hands back the option it was given.
+                    if val option_type = self.scalar_option_handle_type_v1(arg_local):
+                        options = options + 1
+                        found = Some(option_type)
                     # `val yes = a == b`: a bool that carries no HIR type.
                     if found == None and self.local_is_bool(arg_local):
                         found = Some(HirType(kind: HirTypeKind.Bool, span: call_arg.value.span))
@@ -10729,6 +10773,11 @@ impl MirLowering:
                     bound = Some(scalar)
             index = index + 1
         if val scalar_type = bound:
+            if options > 0:
+                self.option_value_locals[result.id] = true
+                self.mark_runtime_value_local(result.id)
+                self.remember_local_hir_type(result.id, scalar_type, 2, 0)
+                return
             self.erased_scalar_result_types[result.id] = scalar_type
             # `sum(200u8, 100u8)`: the erased body added without a width.
             # Wrap the word here, where the call binds `T` to a narrow
@@ -13557,6 +13606,8 @@ impl MirLowering:
                         if direct_runtime_value_abi == 0 and int_list_contains(direct_identity_tagged_text_indices, current_arg_index) and self.local_is_str(arg_local):
                             ()
                         else:
+                            if declared_param_type.kind == HirTypeKind.Any:
+                                arg_local = self.scalar_option_word_v1(arg_local, false)
                             arg_local = self.box_runtime_generic_argument_v1(arg_local)
                     case HirTypeKind.Optional(opt_inner):
                         if self.hir_type_is_bare_type_param(opt_inner):
