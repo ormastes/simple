@@ -1,0 +1,52 @@
+# `r = v` on a `mut` parameter (decision 44). Compiled code changes the caller's
+# list, dictionary or struct; for any other type the caller does not see it.
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirStmtKind}
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+
+enum MutParamKindV1:
+    Lost
+    Arrives
+    # It arrives, but `val old = r` is not yet a value of its own (decision 43).
+    SharedDict
+
+fn mut_param_kind_v1(type_: HirType, symbols: SymbolTable) -> MutParamKindV1:
+    match type_.kind:
+        case HirTypeKind.Ref(inner, _): mut_param_kind_v1(inner, symbols)
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): MutParamKindV1.Arrives
+        case HirTypeKind.Dict(_, _): MutParamKindV1.SharedDict
+        case HirTypeKind.Named(name, _):
+            if val declared = symbols.get_symbol_raw(name.id):
+                if declared.kind == SymbolKind.Struct: return MutParamKindV1.Arrives
+            MutParamKindV1.Lost
+        case _: MutParamKindV1.Lost
+
+fn plain_variable_v1(e: HirExpr) -> i64:
+    match e.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+        case _: -1
+
+fn shared_and_read_after_v1(body: HirBlock, parameter: i64, line: i64) -> [i64]:
+    """The variables that `body` binds to `parameter` up to `line` and reads below it."""
+    var bound: [i64] = []
+    var read: [i64] = []
+    var work = hir_children_of_block(body)
+    var at = 0
+    while at < work.len():
+        val node = work[at]
+        at = at + 1
+        match node:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(symbol, _, init):
+                        if plain_variable_v1(init) == parameter and init.span.line <= line: bound.push(symbol.id)
+                    case _: ()
+            case HirNode.Expr(e):
+                val variable = plain_variable_v1(e)
+                if variable >= 0 and e.span.line > line: read.push(variable)
+            case _: ()
+        for child in hir_children_of(node): work.push(child)
+    bound.filter(\id: read.contains(id))
+
+export MutParamKindV1, mut_param_kind_v1, plain_variable_v1, shared_and_read_after_v1

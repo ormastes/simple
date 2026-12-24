@@ -20,6 +20,7 @@ use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, HirUnaryOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
+use compiler.hir.hir_lowering.mut_param_replace_v1.{MutParamKindV1, plain_variable_v1, shared_and_read_after_v1}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
@@ -177,17 +178,6 @@ fn hir_type_is_known_v1(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Infer(_, _): false
         case _: true
-
-fn plain_place_symbol_v1(e: HirExpr) -> i64:
-    match e.kind:
-        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
-        case _: -1
-
-fn grows_place_v1(e: HirExpr, place: i64) -> bool:
-    match e.kind:
-        case HirExprKind.MethodCall(receiver, method, _, _):
-            (method == "push" or method == "append") and plain_place_symbol_v1(receiver) == place
-        case _: false
 
 impl HirLowering:
     # Check the unprojected source: Some(Result) is optional, while a Result
@@ -2163,19 +2153,31 @@ impl HirLowering:
             return HirStmtKind.Expr(rhs)
         if receiver_copy_write_is_bare_self_assign(lhs, self.immutable_receiver_symbol_id):
             self.warning(receiver_copy_write_self_assign_warning(), span)
-        self.warn_replaced_mut_parameter_v1(lhs, hir_op.is_some(), rhs, span)
+        self.warn_replaced_mut_parameter_v1(lhs, span)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
 
-    me warn_replaced_mut_parameter_v1(lhs: HirExpr, compound: bool, rhs: HirExpr, span: Span):
-        val place = plain_place_symbol_v1(lhs)
-        if self.mut_parameter_symbols.contains_key(place):
-            # `r += [v]`, `r = r.push(v)`: the caller's list itself grows.
-            if self.mut_parameter_symbols[place] and (compound or grows_place_v1(rhs, place)): return
-            var name = ""
-            if val declared = self.symbols.get_symbol_raw(place): name = declared.name
-            self.warning("[W-MUT-PARAM-REPLACE] `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {span.line}, col {span.col})", span)
+    me warn_replaced_mut_parameter_v1(lhs: HirExpr, span: Span):
+        val place = plain_variable_v1(lhs)
+        if not self.mut_parameter_symbols.contains_key(place): return
+        match self.mut_parameter_symbols[place]:
+            case MutParamKindV1.Arrives: ()
+            case MutParamKindV1.SharedDict: self.replaced_dict_params.push((place, span))
+            case MutParamKindV1.Lost:
+                var name = ""
+                if val declared = self.symbols.get_symbol_raw(place): name = declared.name
+                self.warning("[W-MUT-PARAM-REPLACE] `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {span.line}, col {span.col})", span)
+
+    me warn_shared_replaced_dicts_v1(body: HirBlock):
+        """`val old = r`, then `r = v`, then a read of `old`: compiled code shows it the new content."""
+        val replaced = self.replaced_dict_params
+        self.replaced_dict_params = []
+        for (place, span) in replaced:
+            for shared in shared_and_read_after_v1(body, place, span.line):
+                if val old = self.symbols.get_symbol_raw(shared):
+                    if val new_ = self.symbols.get_symbol_raw(place):
+                        self.warning("[W-MUT-PARAM-REPLACE] `{old.name}` shares `{new_.name}` and shows the new content after `{new_.name} = ...` in compiled code: copy it first (line {span.line}, col {span.col})", span)
 
     # True only for the parser's encoded `val/var (a, b) = ...` statement
     # shape. Keep the marker test identical to lower_hir_stmt_multi: the flat

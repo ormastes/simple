@@ -1,9 +1,9 @@
 """
 # `r = v` on a `mut` parameter is a counted warning
 
-A `mut` parameter is the caller's place, but compiled code writes the new value
-only to the parameter: the caller keeps the old one, without a word. Until the
-replacement arrives (decision 44), each such place is a warning that says so.
+A `mut` parameter is the caller's place. Compiled code replaces a list, a
+dictionary or a struct there; for any other type the caller keeps the old value,
+and each such place is a warning that says so (decision 44).
 
 Bug: native_mut_parameter_replacement_lost_2026-12-24
 """
@@ -28,10 +28,24 @@ fn replace_warnings(source: text) -> i64:
     count
 
 describe "replacing a mut parameter":
-    it "warns for every type of parameter":
-        for (type_name, value) in [("Row", "Row(n: 9)"), ("Box", "Box(n: 9)"), ("[i64]", "[9]"), ("Dict<text, i64>", "{{}}"), ("text", "\"9\""), ("i64", "9"), ("bool", "true"), ("i64?", "None"), ("f64", "1.5")]:
+    it "warns where the caller does not see it":
+        for (type_name, value) in [("Box", "Box(n: 9)"), ("text", "\"9\""), ("i64", "9"), ("bool", "true"), ("i64?", "None"), ("Row?", "None"), ("f64", "1.5"), ("(i64, i64)", "(1, 2)")]:
             step("Assign a whole new " + type_name)
             expect(replace_warnings("fn put(mut r: " + type_name + "):\n    r = " + value + "\n")).to_equal(1)
+
+    it "is silent where it arrives":
+        for (type_name, value) in [("Row", "Row(n: 9)"), ("[i64]", "[9]"), ("Dict<text, i64>", "{{}}")]:
+            step("Assign a whole new " + type_name)
+            expect(replace_warnings("fn put(mut r: " + type_name + "):\n    r = " + value + "\n")).to_equal(0)
+        expect(replace_warnings("fn put(r: mut [i64]):\n    r = [9]\n")).to_equal(0)
+
+    it "names the older name of a dictionary that is read after the replacement":
+        val head = "fn put(mut r: Dict<text, i64>) -> i64:\n"
+        expect(replace_warnings(head + "    val old = r\n    r = {{}}\n    old.len()\n")).to_equal(1)
+        expect(replace_warnings(head + "    val old = r\n    val n = old.len()\n    r = {{}}\n    n\n")).to_equal(0)
+        expect(replace_warnings(head + "    r = {{}}\n    val now = r\n    now.len()\n")).to_equal(0)
+        step("A list is copied where it is bound")
+        expect(replace_warnings("fn put(mut r: [i64]) -> i64:\n    val old = r\n    r = [9]\n    old.len()\n")).to_equal(0)
 
     it "warns at each place, also in a branch, for `r += 1` and in a method":
         expect(replace_warnings("fn put(mut r: i64, c: bool) -> i64:\n    if c: r = 2\n    r += 1\n    r\n")).to_equal(2)
@@ -49,7 +63,6 @@ describe "replacing a mut parameter":
         expect(replace_warnings("fn change(mut r: Row):\n    r.n = 9\n")).to_equal(0)
         expect(replace_warnings("fn change(mut r: [i64]):\n    r[0] = 9\n    r.push(9)\n")).to_equal(0)
         expect(replace_warnings("fn change(mut r: [i64]):\n    r += [9]\n    r = r.push(9)\n    r = r.append(9)\n")).to_equal(0)
-        expect(replace_warnings("fn change(mut r: [i64], other: [i64]):\n    r = other.push(9)\n")).to_equal(1)
         step("`r: mut i64` passes an address")
         expect(replace_warnings("fn put(r: mut i64):\n    r = 9\n")).to_equal(0)
         step("A local, also one that hides the parameter")
