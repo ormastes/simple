@@ -31,10 +31,10 @@ sha_of() {
 
 # failing_paths <log>: one path per failing SPEC FILE VERDICT line, sorted unique.
 failing_paths() {
-    sed -n 's/^.*SPEC FILE VERDICT: \([^ ]*\) .*$/\1 &/p' "$1" |
+    tr '\\' '/' < "$1" | sed -n 's/^.*SPEC FILE VERDICT: \([^ ]*\) .*$/\1 &/p' |
     while read -r path rest; do
         case " $rest" in
-            *" failed="[1-9]*|*" dropped="[1-9]*|*" timeout="[1-9]*|*" inconclusive="[1-9]*) echo "$path" ;;
+            *" outcome=ERROR"*|*" failed="[1-9]*|*" dropped="[1-9]*|*" timeout="[1-9]*|*" inconclusive="[1-9]*) echo "$path" ;;
         esac
     done | sort -u
 }
@@ -58,6 +58,7 @@ build_receipt() {
     while read -r cpath cclass extra; do
         [ -n "$cpath" ] || continue
         case "$cpath" in \#*) continue ;; esac
+        cpath=$(printf '%s' "$cpath" | tr '\\' '/')
         case "$cclass" in
             real_bug|stale_spec|host_blocked|seed) ;;
             *) echo "ERROR: $cpath: unknown class '$cclass'" >&2; bad=1 ;;
@@ -89,20 +90,23 @@ selftest() {
     d=$(mktemp -d) || exit 1
     printf 'bin' > "$d/simple.exe"
     cat > "$d/log" <<'EOF'
-SPEC FILE VERDICT: test/a_spec.spl declared>=1 executed=3 passed=3 failed=0 dropped=0 timeout=0
-SPEC FILE VERDICT: test/b_spec.spl declared>=1 executed=2 passed=1 failed=1 dropped=0 timeout=0
-SPEC FILE VERDICT: test/c_spec.spl declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=1 reason=outer-bound-timeout
+SPEC FILE VERDICT: test/a_spec.spl outcome=OK declared>=3 executed=3 passed=3 failed=0 in_development=0 blocked=0 dropped=0
+SPEC FILE VERDICT: test\b_spec.spl outcome=FAIL declared>=2 executed=2 passed=1 failed=1 in_development=0 blocked=0 dropped=0
+SPEC FILE VERDICT: test/c_spec.spl declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=1 reason=outer-bound-timeout budget_ms=900000
+SPEC FILE VERDICT: test/d_spec.spl outcome=BLOCKED declared>=1 executed=0 passed=0 failed=0 in_development=0 blocked=1 dropped=0
+SPEC FILE VERDICT: test/e_spec.spl outcome=ERROR declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0
 EOF
-    printf 'test/b_spec.spl real_bug\ntest/c_spec.spl host_blocked\n' > "$d/cls"
+    printf 'test/b_spec.spl real_bug\ntest/c_spec.spl host_blocked\ntest\\e_spec.spl stale_spec\n' > "$d/cls"
     fails=0
     build_receipt "$d/log" "$d/cls" "$d/simple.exe" "$d/r1" || fails=$((fails + 1))
     grep -qx 'unclassified_failures: 0' "$d/r1" 2>/dev/null || { echo "selftest 1: all classified must give 0" >&2; fails=$((fails + 1)); }
     grep -qx 'shared_scheduler_failed: 0' "$d/r1" 2>/dev/null || { echo "selftest 1: no scheduler marker must give 0" >&2; fails=$((fails + 1)); }
+    grep -qx 'failing_spec_files: 3' "$d/r1" 2>/dev/null || { echo "selftest 1: b, c, e must fail; a and BLOCKED d must not" >&2; fails=$((fails + 1)); }
     printf 'test/b_spec.spl real_bug\n' > "$d/cls2"
     echo 'error: SHARED-SCHEDULER-FAILED: worker gone' >> "$d/log"
     echo 'error: OWNED-COMPLETION-MISSING: no marker' >> "$d/log"
     build_receipt "$d/log" "$d/cls2" "$d/simple.exe" "$d/r2" || fails=$((fails + 1))
-    grep -qx 'unclassified_failures: 1' "$d/r2" 2>/dev/null || { echo "selftest 2: one unclassified failure expected" >&2; fails=$((fails + 1)); }
+    grep -qx 'unclassified_failures: 2' "$d/r2" 2>/dev/null || { echo "selftest 2: two unclassified failures (c, e) expected" >&2; fails=$((fails + 1)); }
     grep -qx 'shared_scheduler_failed: 1' "$d/r2" 2>/dev/null || { echo "selftest 2: scheduler marker not counted" >&2; fails=$((fails + 1)); }
     grep -qx 'owned_completion_missing: 1' "$d/r2" 2>/dev/null || { echo "selftest 2: completion marker not counted" >&2; fails=$((fails + 1)); }
     printf 'test/a_spec.spl real_bug\n' > "$d/cls3"
