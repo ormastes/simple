@@ -1,5 +1,7 @@
 # Simple runtime: `rt_free` on a text leaves its registry entry, the scope end frees it again
 
+**Status:** OPEN (P2)
+
 Only programs linked with `--runtime-bundle=simple-core` (and the planned Stage 4
 program) use this runtime. The C runtime had the same fault
 (`rt_free_keeps_registry_entry_of_text_c_2026-12-24`).
