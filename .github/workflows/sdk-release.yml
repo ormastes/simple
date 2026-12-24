@@ -112,6 +112,7 @@ jobs:
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/next-immutable-rc-tag.shs --selftest
           sh scripts/release/check-sdk-release-downloads.shs --selftest
+          sh scripts/release/stage-sdk-debs.shs --selftest
 
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
@@ -1392,13 +1393,14 @@ jobs:
 
   promote:
     name: Promote Immutable SDK Release & Verify Read-Back
-    needs: [select, assemble, install-and-qualify, build-manifest, windows-installers]
+    needs: [select, assemble, install-and-qualify, build-manifest, ubuntu-installers, windows-installers]
     if: >-
       ${{ !cancelled() && inputs.publish == true &&
           needs.select.result == 'success' &&
           needs.assemble.result == 'success' &&
           needs.install-and-qualify.result == 'success' &&
           needs.build-manifest.result == 'success' &&
+          (needs.ubuntu-installers.result == 'success' || needs.ubuntu-installers.result == 'skipped') &&
           (needs.windows-installers.result == 'success' || needs.windows-installers.result == 'skipped') }}
     environment: release-approval
     runs-on: ubuntu-24.04
@@ -1418,6 +1420,12 @@ jobs:
         with:
           pattern: sdk-spk-*
           path: build/sdk/archives
+      - name: Download Ubuntu .deb installer candidates
+        if: needs.ubuntu-installers.result == 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: ubuntu-sdk-and-spm-deb-candidates
+          path: build/sdk/ubuntu-installers
       - name: Download Windows MSI installer candidates
         if: needs.windows-installers.result == 'success'
         uses: actions/download-artifact@v7
@@ -1472,10 +1480,13 @@ jobs:
           ' "$manifest")
           [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
           qualified_msis=""
+          qualified_debs=""
           for asset in $qualified_assets; do
             found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
             [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
             cp "$found" "${found}.sha256" build/sdk/stage/
+            debs=$(sh scripts/release/stage-sdk-debs.shs "$asset" build/sdk/ubuntu-installers build/sdk/stage)
+            qualified_debs="$qualified_debs $debs"
             case "$asset" in
               simple-sdk-*-windows-x86_64-msvc.spk)
                 msi_plat="windows-x86_64-msvc"
@@ -1521,7 +1532,7 @@ jobs:
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
           mkdir -p build/sdk/readback
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
-          for asset in $qualified_assets $qualified_msis; do
+          for asset in $qualified_assets $qualified_msis $qualified_debs; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
           cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {

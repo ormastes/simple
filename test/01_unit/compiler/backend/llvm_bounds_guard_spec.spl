@@ -6,7 +6,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir.*
 
-fn bounds_guard_ir(debug: bool, result_used: bool) -> text:
+fn bounds_guard_ir(debug: bool, result_used: bool, name: text = "bounds_check", target: CodegenTarget = CodegenTarget.X86_64) -> text:
     val slot = LocalId(id: 0)
     val result: LocalId? = if result_used: Some(slot) else: nil
     val args = [mir_operand_const_int(1), mir_operand_const_int(4)]
@@ -15,7 +15,7 @@ fn bounds_guard_ir(debug: bool, result_used: bool) -> text:
         signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
         locals: [MirLocal(id: slot, name: Some("result"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
         blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
-            instructions: [MirInst(kind: MirInstKind.Intrinsic(result, "bounds_check", args), span: nil)],
+            instructions: [MirInst(kind: MirInstKind.Intrinsic(result, name, args), span: nil)],
             terminator: MirTerminator.Ret(Some(if result_used: mir_operand_copy(slot) else: mir_operand_const_int(0))))],
         entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
         is_generic_template: false, specialization_of: nil, type_bindings: {},
@@ -24,7 +24,7 @@ fn bounds_guard_ir(debug: bool, result_used: bool) -> text:
     var functions: Dict<SymbolId, MirFunction> = {}
     functions[function.symbol] = function
     val module = MirModule(name: "bounds", functions: functions, statics: {}, constants: {}, types: {})
-    var translator = MirToLlvm.create("bounds", CodegenTarget.X86_64, nil)
+    var translator = MirToLlvm.create("bounds", target, nil)
     if debug:
         translator.enable_debug_info()
     translator.translate_module(module)
@@ -42,3 +42,18 @@ describe "LLVM array bounds guards":
         step("Keep provider return values and debugger-visible calls")
         expect(bounds_guard_ir(false, true)).to_contain("call i64 @__simple_intrinsic_bounds_check(i64 1, i64 4)")
         expect(bounds_guard_ir(true, false)).to_contain("call void @__simple_intrinsic_bounds_check(i64 1, i64 4)")
+
+    it "looks at -len..-1 only in the branch that leaves the fast path":
+        step("An index_check has the two comparisons of a bounds_check before its first branch")
+        val ir = bounds_guard_ir(false, false, "index_check")
+        expect(ir).to_contain("call void @simple.index.guard(i64 1, i64 4)")
+        val guard = ir.split("define private void @simple.index.guard(")[1].split("outside:")
+        expect(guard[0]).to_contain("br i1 %valid, label %done, label %outside")
+        expect(guard[0].split("icmp").len()).to_equal(3)
+        expect(guard[0]).to_not_contain(" add ")
+        expect(guard[1]).to_contain("br i1 %named, label %done, label %failed")
+
+    it "checks 0 for -len..-1 where the helper is absent":
+        val ir = bounds_guard_ir(true, false, "index_check")
+        expect(ir).to_contain("select i1 ")
+        expect(ir).to_contain(", i64 4)  ; intrinsic: index_check")
