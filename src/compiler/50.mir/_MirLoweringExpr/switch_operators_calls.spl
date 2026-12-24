@@ -3626,6 +3626,36 @@ impl MirLowering:
         elif print_enum_owner >= 0:
             print_enum_text = self.render_enum_interp_text(arg_local, print_enum_owner, self.local_interp_enum_instance_v1(arg_local))
             print_arg = mir_operand_copy(print_enum_text)
+        elif arg_is_any and rt_name != "rt_panic":
+            # A bare `print x` of a nil Any prints an empty line, as in the
+            # interpreter, while rt_value_to_string renders nil as `nil` for
+            # interpolation (native_nil_element_prints_empty_2026-12-23). The
+            # nil word reaches rt_interp_cstr, which gives NULL; rt_print and
+            # rt_println print nothing for NULL, and rt_string_free ignores it.
+            val any_is_nil = self.emit_rt_value_tag_pred_cond("rt_value_is_nil", arg_local)
+            val any_text_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_to_string"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_any_nil = self.builder
+            val any_nil_block = b_any_nil.new_block(Some("print_any_nil"))
+            val any_text_block = b_any_nil.new_block(Some("print_any_text"))
+            val any_merge_block = b_any_nil.new_block(Some("print_any_merge"))
+            val any_shown = b_any_nil.new_temp(MirType.i64())
+            b_any_nil.terminate_if(mir_operand_copy(any_is_nil), any_nil_block, any_text_block)
+            b_any_nil.switch_to_block(any_nil_block)
+            b_any_nil.emit_copy(any_shown, arg_local)
+            b_any_nil.terminate_goto(any_merge_block)
+            b_any_nil.switch_to_block(any_text_block)
+            if val any_text = b_any_nil.emit_call(any_text_fn, [mir_operand_copy(arg_local)], MirType.i64()):
+                b_any_nil.emit_copy(any_shown, any_text)
+            b_any_nil.terminate_goto(any_merge_block)
+            b_any_nil.switch_to_block(any_merge_block)
+            self.builder = b_any_nil
+            print_arg = mir_operand_copy(any_shown)
+            self.mark_tagged_text_local(any_shown.id)
+            self.fresh_text_temps[any_shown.id] = true
+            print_opt_text = any_shown
         elif arg_is_any:
             val any_str_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_value_to_string"),

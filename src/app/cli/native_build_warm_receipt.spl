@@ -31,6 +31,9 @@ use compiler.driver.scv.compile_source_inventory.{
     compile_source_inventory_snapshot_cache_root_v1,
     compile_source_inventory_read_pointer_content_v1
 }
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_root_v1, package_stdlib_visibility_reads_v1, PACKAGE_STDLIB_INVENTORY_NAME_V1}
+use compiler.driver.driver_entry_closure_core.{driver_package_stdlib_choose_v1, driver_package_stdlib_prepare_v1}
 use app.cli.native_build_collection_profile_digest.{native_build_warm_collection_profile_digest}
 use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
 use app.startup.launch_metadata.{launch_metadata_for_native_build,
@@ -600,6 +603,15 @@ fn _warm_frontend_identity(
         "args=" + _warm_canonical_args(args),
         "collection_planner=" + collection_planner_fingerprint(collection_planner_options(args))
     ]
+    # Only a project without its own stdlib builds from an installed package.
+    # Hash the inventory, do not load it: a hit without package sources never
+    # needs its rows (measured 55 ms against 360 ms and 23 MB).
+    _warm_package_root_v1 = driver_package_stdlib_choose_v1()
+    val package_inventory = _warm_package_root_v1 + "/" + PACKAGE_STDLIB_INVENTORY_NAME_V1
+    val package_digest = if _warm_package_root_v1 == "" or not file_exists(package_inventory): "" else: _warm_file_sha256_fast_v1(package_inventory)
+    if _warm_valid_digest(package_digest):
+        # The root too: the policy check of a hit covers this root only.
+        rows.push("package_stdlib=" + package_digest + " " + _warm_package_root_v1)
     val native_lto = env_get("SIMPLE_NATIVE_BUILD_LTO") ?? ""
     if native_lto != "" and native_lto != "off":
         rows.push("native_lto=" + native_lto)
@@ -673,6 +685,8 @@ var _warm_snapshot_reader_memo_v1: WarmGenerationSnapshotReaderV1 = _warm_empty_
 var _warm_snapshot_reader_memo_size_v1: i64 = -1
 var _warm_snapshot_reader_memo_mtime_v1: i64 = -1
 var _warm_runtime_identity_memo_key_v1: text = ""
+# Package the current build's key was made for, "" for none.
+var _warm_package_root_v1: text = ""
 var _warm_runtime_identity_memo_val_v1: text = ""
 var _warm_rt_walk_memo_key_v1: text = ""
 var _warm_rt_walk_memo_val_v1: text = ""
@@ -1734,6 +1748,26 @@ pub fn native_build_warm_candidate_publish(paths: [text]) -> bool:
     val (ok, _counters) = native_build_warm_candidate_publish_with_snapshot_v1(paths, witnessed)
     ok
 
+# A key made before a closure request was opened names no package. If the build
+# then used one, its receipt would be looked up without the policy check.
+fn _warm_package_keyed_v1() -> bool:
+    package_stdlib_root_v1() == "" or package_stdlib_root_v1() == _warm_package_root_v1
+
+# Package `__init__.spl` policies are inputs without a receipt row unless they
+# are compiled too. The key binds the package root and inventory, so checking the disk
+# against that inventory covers edited, removed and added policy files.
+fn _warm_package_policies_valid_v1(source_rows: [text]) -> bool:
+    if _warm_package_root_v1 == "": return true
+    var loaded = false
+    for row in source_rows:
+        val path = row.substring(0, row.last_index_of("\t"))
+        if not path.starts_with(_warm_package_root_v1 + "/src/"): continue
+        if not loaded:
+            driver_package_stdlib_prepare_v1()
+            loaded = true
+        if package_stdlib_visibility_reads_v1(path).is_err(): return false
+    true
+
 fn _warm_receipt_hit_with_witness(
     path: text, key: text, artifact_path: text, scv_binding: text,
     witnessed: Dict<text, text>, counters: NativeBuildWarmReadCountersV1
@@ -1777,7 +1811,7 @@ fn _warm_receipt_hit_with_witness(
     val input_rows = lines.slice(6 + source_count, lines.len())
     val (sources_ok, counters_after_sources) = _warm_rows_valid_with_witness(
         source_rows, witnessed, true, next_counters)
-    if not sources_ok:
+    if not sources_ok or not _warm_package_policies_valid_v1(source_rows):
         return (0, "", counters_after_sources)
     val (inputs_ok, counters_after_inputs) = _warm_rows_valid_with_witness(
         input_rows, {}, false, counters_after_sources)
@@ -2174,6 +2208,7 @@ pub fn native_build_warm_receipt_finish_with_counters_v1(
         state.args, finish_reader, counters)
     counters = counters_after_rt
     val finish_admitted = worker_ok and output_ok and profile_unchanged and
+        _warm_package_keyed_v1() and
         _warm_index_binding() == state.index_binding and
         file_exists(state.candidate_path) and state.runtime_source_identity != "" and
         runtime_identity_now == state.runtime_source_identity and
@@ -2198,8 +2233,11 @@ pub fn native_build_warm_receipt_finish_with_counters_v1(
                 if count > 0 and count == rows.len() and rows_valid:
                     val inputs_start_ms = native_build_coordinator_span_start_v1()
                     val object_paths = _warm_object_inputs(state.args, rows)
-                    val (runtime_paths, runtime_ok) =
+                    val (link_paths, runtime_ok) =
                         _warm_runtime_and_link_inputs(state.args)
+                    # Build record: the inventory row's digest is the package identity.
+                    val package_inventory = _warm_package_root_v1 + "/" + PACKAGE_STDLIB_INVENTORY_NAME_V1
+                    val runtime_paths = if _warm_package_root_v1 == "" or not file_exists(package_inventory): link_paths else: link_paths + [package_inventory]
                     val (input_rows, input_disk_hashes) = if runtime_ok: _warm_rows_for_paths_with_settled_v1(object_paths, runtime_paths) else: ([], 0)
                     counters.disk_input_hashes = counters.disk_input_hashes + input_disk_hashes + 1
                     val fast_output_digest = file_hash_sha256_or_empty(state.output_path)

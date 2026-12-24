@@ -124,6 +124,14 @@ Operator facts, all measured on the board:
 - x86-64 programs may not use addresses below 0x40000000
   (`x86_user_range_allowed`, `src/os/kernel/types/memory_types.spl`); the disk
   builder's placeholder ELFs load there.
-- Each launch re-reads the file onto a heap that never frees. The desktop loop
-  (`run_baremetal`) only polls: a launched program gets a pid and a window
-  entry but no CPU time yet.
+- Each launch re-reads the file onto a heap that never frees.
+- The desktop loop (`run_baremetal`) gives one launched program a turn per poll
+  tick (`program_provider_turn` -> `desktop_run_program` -> `rt_x86_slice_run`).
+  A turn ends when the program yields or ends; one that never makes a system
+  call keeps the processor. The boot test (`desktop_slices.shs`) is in
+  ormastes/simple-os.
+- Nothing in the loop's path for a plain pointer move may build text, rows, a
+  taskbar model or a struct copy: all of it stays in the heap.
+  `runtime_taskbar_revision` mixes the fields directly, so a new field of
+  `runtime_taskbar_model` must be added there too (this copy has a clock in the
+  tray, simple-os has not).
