@@ -1,6 +1,6 @@
 # A replayed `defer` reads a shadowing local of the inner block
 
-**Status:** OPEN (P2, silent wrong value)
+**Status:** OPEN (P1, silent wrong value: a wipe or a close can hit the wrong object)
 
 ## Program
 
