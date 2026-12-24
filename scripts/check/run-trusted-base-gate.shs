@@ -260,7 +260,7 @@ run_selftest() (
     # command reach a real repository.
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
-        TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
+        GIT_ATTR_SOURCE TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
     export GIT_ATTR_NOSYSTEM=1
     g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
@@ -546,13 +546,118 @@ run_selftest() (
     prog_case programs-file-changed stop "echo 'exit 0' >> scripts/check/ok.shs" || fails=$((fails + 1))
     prog_case programs-file-added stop "echo x > config/check/extra.sdn" || fails=$((fails + 1))
     prog_case programs-bytes stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
-    for wt in "$st"/bt-* "$st"/pt-*; do [ -d "$wt" ] && git -C "$b" worktree remove --force "$wt" 2>/dev/null; done
+    # Each check behind the comparison stops the run on its own, with its own
+    # message: an empty selection, a file that cannot be hashed, a short hash
+    # list (git is replaced by a wrapper whose hash-object prints nothing).
+    # check_case NAME MESSAGE SCRIPT
+    check_case() {
+        ( eval "$3" ) > "$st/clog-$1" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -eq 0 ] || ! grep -Fq -- "$2" "$st/clog-$1"; then
+            echo "selftest: FAIL $1: rc=$c_rc, expected a stop with '$2' ($(tail -n 1 "$st/clog-$1"))"
+            return 1
+        fi
+        echo "selftest: ok $1 (stop)"
+    }
+    t="$st/ct"
+    real_git=$(command -v git) && mkdir "$st/shim" &&
+        printf '#!/bin/sh\nfor a do [ "$a" != hash-object ] || exit 0; done\nexec "%s" "$@"\n' "$real_git" > "$st/shim/git" &&
+        chmod +x "$st/shim/git" &&
+        git -C "$b" worktree add -q --no-checkout --detach "$t" "$bbase" && git -C "$t" read-tree "$bbase" &&
+        ( materialize_index_blobs "$t" "$t" "$st/cw" all ) > "$st/clog" 2>&1 ||
+        { rm -rf "$st"; echo "selftest: ERROR — check fixture tree"; return 2; }
+    check_case bytes-10 'index has no regular file to materialise' \
+        "materialize_index_blobs '$t' '$st/c10' '$st/cw10' regular 'absent/*'" || fails=$((fails + 1))
+    rm -f -- "$t/src/ok.txt"
+    check_case bytes-11 'materialised file missing or unreadable' "files_equal_blobs '$t' '$t' '$st/cw'" ||
+        fails=$((fails + 1))
+    printf 'fine\n' > "$t/src/ok.txt"
+    check_case bytes-12 'materialised file count differs from the index' \
+        "PATH='$st/shim':\$PATH; files_equal_blobs '$t' '$t' '$st/cw'" || fails=$((fails + 1))
+    for wt in "$st"/bt-* "$st"/pt-* "$st/ct"; do [ -d "$wt" ] && git -C "$b" worktree remove --force "$wt" 2>/dev/null; done
+
+    # The launcher itself, run on a fixture repository. BASE's tier runner is
+    # a stand-in that writes files from the commit with a plain checkout-index
+    # and reads the trusted tree; every file of both must equal its blob.
+    self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+    e="$st/erepo"
+    ge() { git -C "$e" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    eput() {
+        put_oid=$(printf "$2" | ge hash-object -w --no-filters --stdin) &&
+            ge update-index --add --cacheinfo "100644,$put_oid,$1"
+    }
+    protected=config/check/bootstrap_protected_scripts
+    mkdir -p "$e/config/check" "$e/scripts" "$st/e-tmp"
+    cat > "$st/e-runner" <<'RUNNER'
+#!/bin/sh
+set -eu
+r=$RUN_GATE_TIER_ROOT
+w=$(mktemp -d "${TMPDIR:-/tmp}/fixture-runner.XXXXXX")
+GIT_INDEX_FILE="$w/index"
+export GIT_INDEX_FILE
+git -C "$r" read-tree HEAD
+mkdir "$w/tree"
+git -C "$r" ls-files -- src > "$w/paths"
+git -C "$r" checkout-index --prefix="$w/tree/" --stdin < "$w/paths"
+n=0
+while IFS= read -r p; do
+    git -C "$r" cat-file blob "HEAD:$p" > "$w/blob"
+    cmp -s "$w/blob" "$w/tree/$p" || { echo "fixture-runner: written $p differs from its blob"; exit 1; }
+    cmp -s "$w/blob" "$r/$p" || { echo "fixture-runner: trusted $p differs from its blob"; exit 1; }
+    n=$((n + 1))
+done < "$w/paths"
+rm -rf -- "$w"
+[ "$n" -eq 6 ] || { echo "fixture-runner: $n of 6 file(s) checked"; exit 1; }
+echo "fixture-runner: ok"
+RUNNER
+    printf 'bootstrap_protected_scripts |path, banner_kind, sha256, syntax_shell|\n    scripts/p.sh, sh, %064d, sh\n' 0 \
+        > "$e/$protected.sdn"
+    : > "$e/$protected.xxh3_0000000000000000.csm"
+    printf '#!/bin/sh\n' > "$e/scripts/p.sh"
+    init_selftest_repo "$e" && ge config --local core.hooksPath /dev/null &&
+        ge config --local filter.selftest.smudge 'tr A-Z a-z' && ge config --local filter.selftest.clean cat &&
+        put_oid=$(ge hash-object -w --no-filters -- "$st/e-runner") &&
+        ge update-index --add --cacheinfo "100644,$put_oid,scripts/check/run-gate-tier.shs" &&
+        put_oid=$(ge hash-object -w --no-filters -- "$e/$protected.sdn") &&
+        ge update-index --add --cacheinfo "100644,$put_oid,$protected.sdn" &&
+        eput "$protected.xxh3_0000000000000000.csm" '' && eput scripts/p.sh '#!/bin/sh\n' &&
+        eput config/check/must_check_gates.sdn 'x\n' && ge commit -q -m base &&
+        ebase=$(ge rev-parse HEAD) &&
+        eput .gitattributes '*.t1 text eol=crlf\n*.t2 working-tree-encoding=UTF-16\n*.t3 ident\n*.t4 filter=selftest\n' &&
+        eput src/a.t1 'BAD\n' && eput src/a.t2 'BAD\n' && eput src/a.t3 'BAD $Id$\n' && eput src/a.t4 'BAD\n' &&
+        eput src/sub/.gitattributes '*.t5 text eol=crlf\n' && eput src/sub/a.t5 'BAD\n' &&
+        ge commit -q -m candidate && ehead=$(ge rev-parse HEAD) ||
+        { rm -rf "$st"; echo "selftest: ERROR — launcher fixture repository"; return 2; }
+    # launcher_case NAME EXPECT [HOST_RULE] — EXPECT ok: exit 0 and the
+    # stand-in ran clean; stop: the launcher refused before starting it.
+    launcher_case() {
+        [ -z "${3:-}" ] || { mkdir -p "$e/.git/info" && printf '%s\n' "$3" > "$e/.git/info/attributes"; }
+        ( TMPDIR="$st/e-tmp" sh "$self" --base "$ebase" --ref "$ehead" --repo "$e" ) > "$st/elog-$1" 2>&1
+        c_rc=$?
+        rm -f -- "$e/.git/info/attributes"
+        c_ran=0
+        ! grep -q '^fixture-runner: ' "$st/elog-$1" || c_ran=1
+        if [ "$c_rc" -eq 0 ] && grep -qx 'fixture-runner: ok' "$st/elog-$1"; then
+            c_got=ok
+        elif [ "$c_rc" -ne 0 ] && [ "$c_ran" -eq 0 ]; then
+            c_got=stop
+        else
+            c_got="rc=$c_rc"
+        fi
+        if [ "$c_got" != "$2" ]; then
+            echo "selftest: FAIL $1: got $c_got, expected $2 ($(tail -n 1 "$st/elog-$1"))"
+            return 1
+        fi
+        echo "selftest: ok $1 ($c_got)"
+    }
+    launcher_case launcher-run ok || fails=$((fails + 1))
+    launcher_case launcher-run-host-rule stop '*.t1 text eol=crlf' || fails=$((fails + 1))
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 34 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 39 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 34 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 39 fixture(s) checked"
 )
 
 while [ "$#" -gt 0 ]; do
