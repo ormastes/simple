@@ -286,7 +286,8 @@ static DWORD WINAPI abnormal_exit_watch(LPVOID port) {
     LPOVERLAPPED data;
     while (GetQueuedCompletionStatus((HANDLE)port, &message, &key, &data, INFINITE)) {
         /* Not every fatal status is on the kernel's "abnormal" list (e.g. the
-         * fastfail 0xC0000409 arrives as a plain exit), so inspect both. */
+         * fastfail 0xC0000409 arrives as a plain exit), so inspect both. An
+         * ordinary exit(-1) is 0xFFFFFFFF, not an exception notification. */
         int abnormal = message == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS;
         if (!abnormal && message != JOB_OBJECT_MSG_EXIT_PROCESS) continue;
         DWORD code = 0;
@@ -295,7 +296,8 @@ static DWORD WINAPI abnormal_exit_watch(LPVOID port) {
             if (!GetExitCodeProcess(h, &code)) code = 0;
             CloseHandle(h);
         }
-        if (code >= 0x80000000) InterlockedExchange(&abnormal_status, (LONG)code);
+        if (code >= 0x80000000 && (abnormal || code != 0xFFFFFFFF))
+            InterlockedExchange(&abnormal_status, (LONG)code);
         else if (abnormal) InterlockedExchange(&abnormal_status, (LONG)0xC0000000); /* unreadable */
     }
     return 0;
