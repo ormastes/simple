@@ -1,10 +1,13 @@
-"""simple_search of the shipped MCP server: which lines each kind finds.
+"""simple_search and simple_pipe of the shipped MCP server: which lines each kind finds.
 
-A declaration counts with and without `pub`. kind=use and kind=import find import
-statements only, not a comment that has the word "uses".
+A declaration counts with and without `pub`, a function also as `static fn`, `extern fn`,
+`async fn`, `var fn` and `me`. kind=use and kind=import find import statements only, not a comment
+that has the word "uses". simple_search runs grep; simple_pipe runs rg or, without rg, the
+line matcher. All take the pattern from pipe_build_search_pattern, so the tables are equal.
 """
 use std.spec.*
 use app.mcp.main_lazy_query_tools.{handle_simple_search}
+use app.mcp.pipe_search_helpers.{pipe_search_file}
 
 val DECLS = "test/fixtures/repro/mcp_simple_search/declarations.spl"
 
@@ -20,24 +23,40 @@ fn found_lines(answer: text) -> text:
     numbers.join(" ")
 
 # One text per row: "kind query: line numbers".
-fn table(rows: [(text, text)]) -> [text]:
+fn table(tool: text, rows: [(text, text)]) -> [text]:
     var out: [text] = []
-    for row in rows: out.push("{row.0} {row.1}: {found_lines(search(row.0, row.1))}")
+    for row in rows:
+        val found = if tool == "simple_pipe":
+            pipe_search_file(DECLS, row.1, row.0).replace("\n", "\\n")
+        else:
+            search(row.0, row.1)
+        out.push("{row.0} {row.1}: {found_lines(found)}")
     out
 
+val DECL_ROWS = [("struct", "Target"), ("class", "Target"), ("enum", "Target"), ("trait", "Target"),
+    ("type", "Target"), ("fn", "target_"), ("function", "target_pub"), ("fn", "target_me")]
+val DECL_LINES = [
+    "struct Target: 7 9",
+    "class Target: 11 13",
+    "enum Target: 15 17",
+    "trait Target: 19 21",
+    "type Target: 7 9 11 13 15 17 23 24",
+    "fn target_: 25 26 27 28 29 30 33 34 35 36 37 48",
+    "function target_pub: 26 30 34 36",
+    "fn target_me: 35 37"]
+val IMPORT_ROWS = [("use", "Target"), ("import", "Target"), ("use", "direct Target")]
+val IMPORT_LINES = ["use Target: 2 3 4 5 41 42", "import Target: 2 3 4 5 41 42", "use direct Target: "]
+
 describe "simple_search with a kind":
-    it "finds a declaration with and without pub":
-        expect(table([("struct", "Target"), ("class", "Target"), ("enum", "Target"), ("trait", "Target"),
-            ("fn", "target_"), ("type", "Target")])).to_equal([
-            "struct Target: 7 9",
-            "class Target: 11 13",
-            "enum Target: 15 17",
-            "trait Target: 19 21",
-            "fn target_: 25 26",
-            "type Target: 7 9 11 13 15 17 23 24"])
+    it "finds a declaration in every form":
+        expect(table("simple_search", DECL_ROWS)).to_equal(DECL_LINES)
 
     it "finds import statements and no comment with the word uses":
-        expect(table([("use", "Target"), ("import", "Target"), ("use", "direct Target")])).to_equal([
-            "use Target: 2 3 4 5",
-            "import Target: 2 3 4 5",
-            "use direct Target: "])
+        expect(table("simple_search", IMPORT_ROWS)).to_equal(IMPORT_LINES)
+
+describe "simple_pipe with a kind":
+    it "finds a declaration in every form":
+        expect(table("simple_pipe", DECL_ROWS)).to_equal(DECL_LINES)
+
+    it "finds import statements and no comment with the word uses":
+        expect(table("simple_pipe", IMPORT_ROWS)).to_equal(IMPORT_LINES)

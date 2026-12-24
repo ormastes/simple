@@ -16,6 +16,7 @@ drive it directly without opening a real socket (mirrors
 """
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.net.http_core.{body_decision}
 use std.http_server.response.{serialize_response}
 use std.http_server.types.{HttpResponseData}
 use std.common.web.html_escape.{html_escape}
@@ -41,6 +42,7 @@ use std.io_runtime.{env_get, time_now_unix_micros}
 
 val PUBLIC_ROOT = "src/app/portal/public"
 val COMMITS_PAGE_SIZE: i64 = 30
+val MAX_REQUEST_BODY: i32 = 16384
 val SESSION_COOKIE_NAME = "portal_session"
 
 fn default_repo_root() -> text:
@@ -135,7 +137,7 @@ impl PortalServer:
                 val parsed = _parse_request_line(request_line)
                 val method = parsed.0
                 val raw_path = parsed.1
-                var content_length = 0
+                var fields: [(text, text)] = []
                 var headers_raw = ""
                 loop:
                     match stream.read_line_bounded(8192):
@@ -143,15 +145,20 @@ impl PortalServer:
                             if header_line.trim() == "":
                                 break
                             headers_raw = headers_raw + header_line + "\n"
-                            if header_line.lower().starts_with("content-length:"):
-                                val parts = header_line.split(":")
-                                if parts.length() >= 2:
-                                    content_length = (parts[1].trim().to_int() ?? 0)
+                            val colon = header_line.index_of(":")
+                            if colon > 0:
+                                fields.push((header_line.slice(0, colon), header_line.slice(colon + 1, header_line.byte_len()).trim()))
                         Err(_):
                             break
+                val framing = body_decision(fields, MAX_REQUEST_BODY, false)
+                if framing.0 != "":
+                    val status = framing.0.slice(0, 3).to_int() ?? 400
+                    val _ = stream.write_text(_finalize(_error_response(status, _status_reason(status), "The request body was refused.")))
+                    val _ = stream.close()
+                    return
                 var body = ""
-                if content_length > 0 and content_length <= 16384:
-                    match stream.read_bytes(content_length):
+                if framing.1 > 0:
+                    match stream.read_bytes(framing.1):
                         Ok(data):
                             body = data
                         Err(_):
@@ -593,7 +600,9 @@ fn _status_reason(status: i64) -> text:
     if status == 400: return "Bad Request"
     if status == 404: return "Not Found"
     if status == 405: return "Method Not Allowed"
+    if status == 413: return "Content Too Large"
     if status == 500: return "Internal Server Error"
+    if status == 501: return "Not Implemented"
     "Error"
 
 fn _finalize(resp: HttpResponseData) -> text:

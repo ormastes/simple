@@ -117,6 +117,10 @@ class HirLowering:
     # from a revision/frozen handle is E_FROZEN_ALIAS.
     immutable_view_symbols: Dict<i64, text> = {}
     immutable_view_inner_types: Dict<i64, text> = {}
+    # `mut` parameters whose replacement (`r = v`) the caller does not see in
+    # compiled code (decision 44): W-MUT-PARAM-REPLACE. True for a list, which
+    # `r += [v]` extends in place.
+    mut_parameter_symbols: Dict<i64, bool> = {}
     mutable_method_symbols: Dict<i64, bool> = {}
     mutable_method_keys: Dict<text, bool> = {}
     # Free (module-level, non-static) `me` functions, local and imported: their
@@ -1205,10 +1209,11 @@ fn hirlowering_for_module_with_diagnostics(filename: text, module_surfaces: Modu
 # @allow(primitive_api) bare bool slot predicate shared by HIR lowering files
 pub fn hir_float_array_slot_v1(declared: HirType) -> bool:
     """A slot declared as f32 / f64 or as an array of them (also nested, a
-    slice, a tuple part, a dictionary value, or an optional of one)."""
+    slice, a tuple part, a dictionary value, or an optional or result of one)."""
     match declared.kind:
         case HirTypeKind.Float(_): true
         case HirTypeKind.Optional(inner): hir_float_array_slot_v1(inner)
+        case HirTypeKind.Result(ok_slot, err_slot): hir_float_array_slot_v1(ok_slot) or hir_float_array_slot_v1(err_slot)
         case HirTypeKind.Dict(_, dict_value): hir_float_array_slot_v1(dict_value)
         case HirTypeKind.Tuple(parts):
             for part in parts:
@@ -1267,17 +1272,15 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
         case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared, lowering)
         case HirTypeKind.Optional(inner):
             # `Some([3])` / `Some(3)`: the payload is the value that enters.
-            match value.kind:
-                case HirExprKind.Call(callee, call_args, type_args):
-                    val wraps = match callee.kind:
-                        case HirExprKind.NamedVar(_, callee_name): callee_name == "Some"
-                        case _: false
-                    if wraps and call_args.len() == 1:
-                        val payload: HirCallArg = call_args[0]
-                        val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, inner, lowering), span: payload.span)
-                        return HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                case _: ()
+            if val entered = hir_float_wrapped_payload_v1(value, "Some", inner, lowering):
+                return entered
             hir_float_slot_literal_v1(value, inner, lowering)
+        case HirTypeKind.Result(ok_slot, err_slot):
+            if val entered_ok = hir_float_wrapped_payload_v1(value, "Ok", ok_slot, lowering):
+                return entered_ok
+            if val entered_err = hir_float_wrapped_payload_v1(value, "Err", err_slot, lowering):
+                return entered_err
+            value
         case HirTypeKind.Tuple(parts):
             match value.kind:
                 case HirExprKind.TupleLit(items):
@@ -1315,6 +1318,20 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
                 case _: value
         case _: value
 
+fn hir_float_wrapped_payload_v1(value: HirExpr, wrapper: text, slot: HirType, lowering: HirLowering?) -> HirExpr?:
+    """`Some(3)`, `Ok(3)`, `Err(3)`: the payload enters `slot`. None for any other value."""
+    match value.kind:
+        case HirExprKind.Call(callee, call_args, type_args):
+            val wraps = match callee.kind:
+                case HirExprKind.NamedVar(_, callee_name): callee_name == wrapper
+                case _: false
+            if wraps and call_args.len() == 1:
+                val payload: HirCallArg = call_args[0]
+                val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, slot, lowering), span: payload.span)
+                return Some(HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span))
+        case _: ()
+    None
+
 fn hir_int_valued_v1(item: HirExpr, owner: HirLowering) -> bool:
     """`item` is known to be an integer: typed so, or `-x`, `x + y` and the
     like over integers. An untyped binding (unknown) is not."""
@@ -1329,7 +1346,7 @@ fn hir_int_valued_v1(item: HirExpr, owner: HirLowering) -> bool:
                 case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: hir_int_valued_v1(left, owner) and hir_int_valued_v1(right, owner)
                 case _: false
         case _:
-            val source = if item.has_type_: item.type_ else: owner.binding_kind_type(item.kind, item.span)
+            val source = if item.has_type_: item.type_ else: owner.binding_number_type_v1(item.kind, owner.binding_kind_type(item.kind, item.span), item.span)
             match source.kind:
                 case HirTypeKind.Int(_, _): true
                 case _: false
