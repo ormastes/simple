@@ -16538,6 +16538,8 @@ SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_passed = 0;
 SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int rt_bdd_current_failed = 0;
 SPL_BSS_SECTION("spl_bdd") static int64_t rt_bdd_skipped = 0;
+/* Set by a harness that resets or formats the results: it owns the exit code. */
+SPL_BSS_SECTION("spl_bdd") static int rt_bdd_harness_owns_exit = 0;
 
 static void rt_bdd_print_text(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -16679,12 +16681,14 @@ void rt_bdd_expect_truthy(int64_t value) {
 }
 
 int64_t rt_bdd_format_results(void) {
+    rt_bdd_harness_owns_exit = 1;
     rt_bdd_describe_end();
     (void)rt_bdd_skipped;
     return atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
 
 void rt_bdd_clear_state(void) {
+    rt_bdd_harness_owns_exit = 1;
     atomic_store_explicit(&rt_bdd_passed, 0, memory_order_seq_cst);
     atomic_store_explicit(&rt_bdd_failed, 0, memory_order_seq_cst);
     rt_bdd_current_failed = 0;
@@ -27967,6 +27971,9 @@ SPL_TEXT_SECTION("spl_runtime_shutdown")
 void __simple_runtime_shutdown(void) {
     fflush(stdout);
     fflush(stderr);
+    /* A compiled spec has no harness that turns a failed example into an exit
+     * code: main returns the value of __simple_main. exit() runs atexit work. */
+    if (!rt_bdd_harness_owns_exit && rt_bdd_failed_total() > 0) exit(1);
 }
 
 /* ================================================================
