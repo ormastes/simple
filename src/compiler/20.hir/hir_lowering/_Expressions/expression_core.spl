@@ -452,6 +452,7 @@ impl HirLowering:
         pure_err01_untyped_local_of_optional_call_not_rejected_2026-11-13).
         An `if val`/`while val` binder (bind_optional_payload) binds the
         payload and is never marked."""
+        self.if_val_scope = if bind_optional_payload: self.symbols.current_scope.id else: -1
         if has_annotation or bind_optional_payload or sym_type.is_some():
             return
         match init.kind:
@@ -1395,7 +1396,23 @@ impl HirLowering:
                 case _: ()
         -1
 
-    me lower_hir_if_chain_arms(arms: [IfArm]) -> [HirIfArm]:
+    me take_if_val_scope_v1() -> bool:
+        """True for the `if` of an `if val x = e`: the parser writes it as the
+        block `val x = e; if x != nil: .. else: ..`."""
+        val bound = self.if_val_scope >= 0 and self.if_val_scope == self.symbols.current_scope.id
+        self.if_val_scope = -1
+        bound
+
+    me leave_if_val_scope_v1():
+        """After the first arm `x` is not bound: an `elif` or `else` sees the
+        names around the block. The caller puts the scope back."""
+        match self.symbols.scopes[self.symbols.current_scope.id].parent:
+            case Some(outer): self.symbols.current_scope = outer
+            case None: ()
+
+    me lower_hir_if_chain_arms(arms: [IfArm], binds: bool) -> [HirIfArm]:
+        """With `binds` the arms after the first one, and what the caller lowers
+        next, are outside the scope of the `if val` name."""
         # Iterate through a typed parameter so native lowering reads the
         # runtime array elements rather than indexing the enum binder.
         var hir_arms: [HirIfArm] = []
@@ -1408,6 +1425,7 @@ impl HirLowering:
                 then_: self.lower_hir_block(arm.then_),
                 span: arm.span
             ))
+            if binds and hir_arms.len() == 1: self.leave_if_val_scope_v1()
         hir_arms
 
     me lower_hir_expr(e: Expr) -> HirExpr:
@@ -1876,12 +1894,16 @@ impl HirLowering:
                     if cfg_when_chain_is_marker(if_arms_t):
                         val marker_else: Block? = else_
                         return self.lower_cfg_when_chain(if_arms_t, marker_else, e.span)
-                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t)
+                    val block_scope = self.symbols.current_scope
+                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t, self.take_if_val_scope_v1())
                     # ANY-transport: else_ is Block? (composite option); rebind
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return self.literal_arms_expr_v1(HirExprKind.IfChain(hir_arms, self.lower_hir_block(else_block_src)), e.span)
+                        val chain_else = self.lower_hir_block(else_block_src)
+                        self.symbols.current_scope = block_scope
+                        return self.literal_arms_expr_v1(HirExprKind.IfChain(hir_arms, chain_else), e.span)
+                    self.symbols.current_scope = block_scope
                     return HirExpr(kind: HirExprKind.IfChain(hir_arms, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
                 case _:
                     pass
@@ -1893,12 +1915,17 @@ impl HirLowering:
                     if cfg_when_chain_is_marker([single_arm]):
                         val single_else: Block? = else_
                         return self.lower_cfg_when_chain([single_arm], single_else, e.span)
+                    val binds = self.take_if_val_scope_v1()
                     val hir_cond = self.lower_hir_expr(cond)
                     self.check_char_condition(hir_cond)
                     val hir_then = self.lower_hir_block(then_)
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return self.literal_arms_expr_v1(HirExprKind.If(hir_cond, hir_then, self.lower_hir_block(else_block_src)), e.span)
+                        val block_scope = self.symbols.current_scope
+                        if binds: self.leave_if_val_scope_v1()
+                        val hir_else = self.lower_hir_block(else_block_src)
+                        self.symbols.current_scope = block_scope
+                        return self.literal_arms_expr_v1(HirExprKind.If(hir_cond, hir_then, hir_else), e.span)
                     return HirExpr(
                         kind: HirExprKind.If(hir_cond, hir_then, None),
                         has_type_: false,
