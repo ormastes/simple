@@ -253,6 +253,22 @@ class PumpCore:
         self.due_floor = next
         self.due_known = true
 
+    # Activity counts from the end of the work the server did for it: a password
+    # check, a sync or another client's callback is never a client's idle time.
+    # So whatever was active since `since_ms`, the start of the round, gets the
+    # clock at the end of the round. This moves idle times only; the login time,
+    # a session's own deadline and the closing grace stay as they were set.
+    # `renewed`: the event scope ended within the round, so the list of touched
+    # slots has only the last part of it and every slot is looked at.
+    me worked(since_ms: i64, now_ms: i64, renewed: bool):
+        val n = if renewed: self.conns.len() else: self.touched.len()
+        var k = 0
+        while k < n:
+            val i = if renewed: k else: self.touched[k]
+            if self.conns[i].active and self.conns[i].activity_ms >= since_ms:
+                self.conns[i].activity_ms = now_ms
+            k = k + 1
+
     # After the shell has kept the touched slots.
     me clear_touched():
         self._fold_touched()
@@ -482,34 +498,39 @@ class PumpCore:
         if self.conns[i].idle_ms > 0: self.conns[i].idle_ms else: self.limits.idle_timeout_ms
 
     me tick(now_ms: i64):
+        self.tick_round(now_ms, now_ms)
+
+    # What is due at `due_ms`, the start of the round, is ended or called with
+    # the clock `now_ms`, which no callback of the round has seen later.
+    me tick_round(due_ms: i64, now_ms: i64):
         self._fold_touched()
         # Nothing is due before the floor. This holds because every method
         # that changes a time takes its slot from slot_of or _touch.
-        if self.due_known and (self.due_floor == 0 or now_ms < self.due_floor):
+        if self.due_known and (self.due_floor == 0 or due_ms < self.due_floor):
             return
-        self._tick_all(now_ms)
+        self._tick_all(due_ms, now_ms)
         self._rescan_due()
 
     # How often all connections were looked at (tests and the cost of a tick).
     fn full_looks() -> i64:
         self.looks
 
-    me _tick_all(now_ms: i64):
+    me _tick_all(due_ms: i64, now_ms: i64):
         self.looks = self.looks + 1
         for conn_id in self._ids():
             val i = self.find(conn_id)
             if i < 0:
                 continue
             val due = self._due_ms(i)
-            if due == 0 or now_ms < due:
+            if due == 0 or due_ms < due:
                 continue
             # Only a connection that is due is touched.
             self._touch(i)
             if self.conns[i].closing:
                 self.finish(conn_id, self.conns[i].reason_text(), now_ms)
-            elif not self.conns[i].established and now_ms >= self.conns[i].opened_ms + self.limits.preauth_deadline_ms + self.conns[i].login_extra_ms:
+            elif not self.conns[i].established and due_ms >= self.conns[i].opened_ms + self.limits.preauth_deadline_ms + self.conns[i].login_extra_ms:
                 self._expire(conn_id, SvcDeadline.Login, "preauth_deadline", now_ms)
-            elif self.conns[i].established and self.conns[i].children == 0 and now_ms >= self.conns[i].activity_ms + self._idle_ms(i):
+            elif self.conns[i].established and self.conns[i].children == 0 and due_ms >= self.conns[i].activity_ms + self._idle_ms(i):
                 self._expire(conn_id, SvcDeadline.Idle, "idle_timeout", now_ms)
             else:
                 # A wake leaves the session's own deadline in place.
