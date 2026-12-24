@@ -30,11 +30,11 @@
 
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
-typedef long ssize_t;
+typedef int64_t ssize_t;
 #endif
 #ifndef _OFF_T_DEFINED
 #define _OFF_T_DEFINED
-typedef long off_t;
+typedef int64_t off_t;
 #endif
 
 #ifndef ENOMEM
@@ -57,6 +57,9 @@ typedef long off_t;
 #endif
 #ifndef O_CREAT
 #define O_CREAT 0x0040
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000  /* must match include/fcntl.h */
 #endif
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0x20000   /* must match include/fcntl.h */
@@ -103,18 +106,27 @@ static int set_errno(int64_t r) {
     return -1;
 }
 
-/* Memory allocation: see simpleos_dlmalloc.c */
+/* Memory allocation: see simpleos_malloc.c */
 
 /* ====================================================================
  * 4. mmap / munmap
  * ==================================================================== */
 
-#ifndef MAP_FAILED
-#define MAP_FAILED ((void *)-1)
-#endif
+#include "include/sys/mman.h"
 
+/* Kernel call 10 gives private, zeroed memory at an address of its own choice.
+ * Refuse everything else: a file map of zeros or a shared map that nobody shares
+ * looks like success and loses data. Callers get an error; LLVM then
+ * reads or writes the file. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    (void)flags; (void)fd; (void)offset;
+    int refused = 0;
+    if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : EOPNOTSUPP;
+    else if (!(flags & (MAP_PRIVATE | MAP_SHARED)) || offset != 0) refused = EINVAL;
+    else if (flags & (MAP_SHARED | MAP_FIXED)) refused = EOPNOTSUPP;
+    if (refused) {
+        errno = refused;
+        return MAP_FAILED;
+    }
     int64_t r = simpleos_syscall(10, (int64_t)(uintptr_t)addr, (int64_t)length,
                                   (int64_t)prot, 0, 0);
     if (r < 0) {
@@ -319,6 +331,7 @@ ssize_t read(int fd, void *buf, size_t count) {
 }
 
 int open(const char *path, int flags, ...) {
+    if (flags & O_DIRECTORY) return set_errno(-ENOTSUP);
     size_t pathlen = strlen(path);
     int64_t r = simpleos_syscall(30, (int64_t)(uintptr_t)path, (int64_t)pathlen,
                                   (int64_t)(flags & ~O_NOFOLLOW), 0, 0);
@@ -582,8 +595,12 @@ int puts(const char *s) {
 }
 
 int fputs(const char *s, FILE *stream) {
-    size_t len = strlen(s);
-    write(stream->fd, s, len);
+    size_t len = strlen(s), done = 0;
+    while (done < len) { /* one write() moves at most 1 MiB */
+        ssize_t n = write(stream->fd, s + done, len - done);
+        if (n <= 0) { stream->error = 1; return -1; /* EOF */ }
+        done += (size_t)n;
+    }
     return (int)len;
 }
 
