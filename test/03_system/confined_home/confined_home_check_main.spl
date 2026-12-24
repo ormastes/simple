@@ -10,7 +10,8 @@ use std.nogc_sync_mut.fs.confined_home.{
     CONFINED_WRITE, CONFINED_READ_WRITE, CONFINED_CREATE, CONFINED_EXCLUSIVE, CONFINED_TRUNCATE,
     confined_home_open, confined_close, confined_stat, confined_open_file, confined_read_at, confined_write_at,
     confined_open_file_mode, confined_truncate, confined_sync, confined_list_open, confined_list_next, confined_list_close,
-    confined_mkdir, confined_mkdir_mode, confined_remove, confined_rename, confined_rename_new, confined_chmod, confined_chmod_file, confined_read_link
+    confined_mkdir, confined_mkdir_mode, confined_remove, confined_rename, confined_rename_new, confined_chmod, confined_chmod_file,
+    confined_times, confined_times_file, confined_read_link
 }
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io_runtime.{file_read}
@@ -57,6 +58,12 @@ fn get(home: i64, path: text) -> text:
 fn mode_of(home: i64, path: text) -> i64:
     match confined_stat(home, path):
         case Ok(entry): entry.mode
+        case Err(_): -1
+
+@unsafe(reason: "no-follow metadata", capabilities: [ffi, raw_ptr])
+fn changed_of(home: i64, path: text) -> i64:
+    match confined_stat(home, path):
+        case Ok(entry): entry.mtime_us / 1000000
         case Err(_): -1
 
 @unsafe(reason: "reads one directory", capabilities: [ffi, raw_ptr])
@@ -124,6 +131,11 @@ fn items(base: text, home: i64, tally: Tally):
     tally.item(confined_chmod(home, "/d", 448).is_ok() and mode_of(home, "/d") == 448, "directory mode")
     tally.item(confined_mkdir_mode(home, "/closed", 448).is_ok() and mode_of(home, "/closed") == 448, "directory mode at creation")
     tally.item(confined_mkdir_mode(home, "/sticky", 1023).is_err() and confined_stat(home, "/sticky").is_err() and confined_remove(home, "/closed", true).is_ok(), "sticky directory refused")
+    # Times: 1000000007 is after 2^29, 4000000000 after 2^31.
+    tally.item(confined_times(home, "/new", 1000000001, 1000000007).is_ok() and changed_of(home, "/new") == 1000000007, "time of a file")
+    tally.item(confined_times(home, "/d", 5, 4000000000).is_ok() and changed_of(home, "/d") == 4000000000, "time of a directory")
+    tally.item(confined_times(home, "/way", 5, 5).is_err() and confined_times(home, "/way/secret.txt", 5, 5).is_err() and confined_times(home, "/pipe", 5, 5).is_err(), "times through a link or of a pipe refused")
+    tally.item(confined_times(home, "/new", 5, -1).is_err() and confined_times_file(-1, 5, 5).is_err() and changed_of(home, "/new") == 1000000007, "a time before 1970 and a closed file refused")
     tally.item(confined_chmod(home, "/new", 2541).is_err() and mode_of(home, "/new") == 384, "set-user-id refused")
     tally.item(confined_chmod(home, "/way", 511).is_err() and confined_chmod(home, "/pipe", 511).is_err(), "mode of a link or a pipe refused")
     tally.item(confined_chmod(home, "/way/secret.txt", 511).is_err(), "mode through a link refused")

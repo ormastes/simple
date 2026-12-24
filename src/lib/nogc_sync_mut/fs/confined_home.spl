@@ -26,7 +26,7 @@ use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{readlinkat}
 use std.nogc_sync_mut.sffi.bounded_bytes.{FOREIGN_BYTES_LIMIT, foreign_bytes_allocate, foreign_bytes_copy_in, foreign_bytes_copy_out, foreign_bytes_release}
 use std.nogc_sync_mut.sffi.fs.{file_pread_fd, file_pwrite_fd}
 use std.nogc_sync_mut.io.retained_directory_empty_v1.{fdopendir, readdir, closedir}
-use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_write_u32}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_write_u32, volatile_write_u64}
 @end
 
 pub enum ConfinedKind:
@@ -77,6 +77,7 @@ val LINK_TEXT_MAX: i64 = 4096
 extern fn renameat2(source_parent: i32, source: i64, target_parent: i32, target: i64, flags: u32) -> i32
 @unsafe(reason: "sets the length of one held file", capabilities: [ffi])
 extern fn ftruncate(fd: i32, length: i64) -> i32
+extern fn futimens(fd: i32, times: i64) -> i32
 
 @unsafe(reason: "reads errno right after a failed libc call", capabilities: [ffi, raw_ptr])
 fn _last_error() -> FsError:
@@ -412,6 +413,13 @@ pub fn confined_chmod_file(fd: i64, mode: i64) -> Result<(), FsError>:
 # is proven on the descriptor whose mode changes.
 @unsafe(reason: "changes the mode of one no-follow descriptor", capabilities: [ffi, raw_ptr])
 pub fn confined_chmod(home: i64, path: text, mode: i64) -> Result<(), FsError>:
+    val fd = _open_entry(home, path)?
+    val done = confined_chmod_file(fd, mode)
+    confined_close(fd)
+    done
+
+@unsafe(reason: "opens one no-follow file or directory and proves its type on the descriptor", capabilities: [ffi, raw_ptr])
+fn _open_entry(home: i64, path: text) -> Result<i64, FsError>:
     val dir = confined_parent(home, path)?
     val opened = _open_at(dir, confined_leaf(path), anchored_linux_file_flags_v1())
     confined_close(dir)
@@ -419,7 +427,36 @@ pub fn confined_chmod(home: i64, path: text, mode: i64) -> Result<(), FsError>:
     val admitted = match confined_stat_at(fd, ""):
         case Ok(entry): _has_mode(entry.kind)
         case Err(_): false
-    val done = if admitted: confined_chmod_file(fd, mode) else: Err(FsError.Permission)
+    if admitted:
+        return Ok(fd)
+    confined_close(fd)
+    Err(FsError.Permission)
+
+# Times of the last access and the last change, in seconds since 1970.
+@unsafe(reason: "sets the times of one held file from an owned record", capabilities: [ffi, raw_ptr])
+pub fn confined_times_file(fd: i64, accessed: i64, changed: i64) -> Result<(), FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if accessed < 0 or changed < 0:
+        return Err(FsError.InvalidArg)
+    # Two times of 16 bytes: seconds and nanoseconds, each in 8 bytes.
+    val memory = malloc(32u64)
+    if memory == 0:
+        return Err(FsError.NoSpace)
+    volatile_write_u64(memory, accessed)
+    volatile_write_u64(memory + 8, 0)
+    volatile_write_u64(memory + 16, changed)
+    volatile_write_u64(memory + 24, 0)
+    val failed = futimens(fd as i32, memory) != 0
+    val error = _last_error()
+    free(memory)
+    if failed: Err(error) else: Ok(())
+
+# The same for a name, as confined_chmod.
+@unsafe(reason: "sets the times of one no-follow descriptor", capabilities: [ffi, raw_ptr])
+pub fn confined_times(home: i64, path: text, accessed: i64, changed: i64) -> Result<(), FsError>:
+    val fd = _open_entry(home, path)?
+    val done = confined_times_file(fd, accessed, changed)
     confined_close(fd)
     done
 
@@ -461,7 +498,7 @@ export confined_home_open, confined_close, confined_parent, confined_stat, confi
 export confined_open_file, confined_open_file_mode, confined_create_at, confined_unlink_at, confined_rename_at
 export confined_list_open, confined_list_next, confined_list_close
 export confined_remove, confined_mkdir, confined_mkdir_mode, confined_rename, confined_rename_new
-export confined_read_at, confined_write_at, confined_truncate, confined_sync, confined_chmod, confined_chmod_file, confined_read_link
+export confined_read_at, confined_write_at, confined_truncate, confined_sync, confined_chmod, confined_chmod_file, confined_times, confined_times_file, confined_read_link
 export CONFINED_WRITE, CONFINED_READ_WRITE, CONFINED_CREATE, CONFINED_EXCLUSIVE, CONFINED_TRUNCATE, CONFINED_APPEND
 @end
 
