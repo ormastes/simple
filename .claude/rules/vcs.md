@@ -427,6 +427,12 @@ script does not know, or a listed id that is not exactly one `tree` row of
 the local tier, refuses, so a new mode on the release line refuses moved-base PRs until
 the script learns it.
 
+**Shrunk baselines on a moved base (2026-12-25).** A PR that removes fixed
+rows from a ratchet baseline passes here as in the first pass: the live tip's
+`run-trusted-base-gate.shs --overlay-baselines` brings in the merge's
+private-import baseline and its removals from `SHRINK_ONLY_BASELINES`. A row
+the PR adds excuses nothing.
+
 **A listed row that is already red on the new base is not blamed on the PR.**
 When such a row plainly FAILs on the merge, it alone is run again on a
 checkout of the live tip. If it plainly FAILs there too (exit 1, a `FAIL` verdict as its last
