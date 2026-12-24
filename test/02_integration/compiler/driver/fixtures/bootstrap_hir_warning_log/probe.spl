@@ -1,0 +1,51 @@
+# Lowers one module as a bootstrap build does: in a shard worker with a cold
+# HIR cache, and in a shard worker that takes it from the cache. Run by ../../bootstrap_hir_warning_log_spec.spl, which reads the log.
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.io_runtime.{dir_create_all, env_get, env_set, file_write}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_hir_pipeline_lowering.*
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+fn main():
+    env_set("SIMPLE_BOOTSTRAP", "1")
+    env_set("SIMPLE_NATIVE_ARENA_DECLS", "1")
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+    env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "spec-bootstrap-hir-warning-v1")
+    val tmp = env_get("TMPDIR") ?? ""
+    val parent = if tmp == "": "/tmp" else: tmp
+    val root = secure_temp_dir(parent, "hir-warning-log-").unwrap()
+    env_set("SIMPLE_HIR_CACHE_DIR", root + "/hir")
+    val main_src = "use lib.a.\{pick\}\nuse lib.b.\{pick\}\nuse lib.bare.\{absent, gone\}\nuse lib.c.*\nuse lib.d.*\n\nfn main() -> i64:\n    pick() + both() + gone()\n"
+    val texts = ["pub fn pick() -> i64:\n    1\n", "pub fn pick() -> i64:\n    2\n", "pub fn other() -> i64:\n    1\n",
+        "pub fn both() -> i64:\n    1\npub fn gone() -> i64:\n    1\n", "pub fn both() -> i64:\n    2\n", main_src]
+    val names = ["lib.a", "lib.b", "lib.bare", "lib.c", "lib.d", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
+    var source = SourceFile(path: "", content: "", module_name: "")
+    dir_create_all(root + "/src/lib")
+    dir_create_all(root + "/src/app")
+    for i in 0..names.len():
+        val path = root + "/src/" + names[i].replace(".", "/") + ".spl"
+        file_write(path, texts[i])
+        source = SourceFile(path: path, content: texts[i], module_name: names[i])
+        val parsed = parse_full_frontend(texts[i], path, names[i], Logger(level: 0))
+        builder.add_parsed_canonical(parsed, source, i, path).unwrap()
+    val surfaces = builder.finish().unwrap()
+    val key = hir_cache_key(source.path, sha256_text(main_src), false)
+    for step in ["cold worker", "cached worker"]:
+        eprint("STEP " + step)
+        var driver = CompilerDriver.create(CompileOptions.default())
+        var lowering = hirlowering_for_module(source.path, surfaces)
+        val receipt = driver.lower_streaming_hir_shard_receipt_transaction_v1(lowering, source, false, key, nil, -1)
+        val errors = driver.ctx.errors.join(" / ")
+        eprint("STATUS {receipt.status} errors=[{errors}]")
+    dir_remove_all(root)

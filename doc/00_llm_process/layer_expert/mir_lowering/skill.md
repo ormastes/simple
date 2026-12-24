@@ -2257,8 +2257,20 @@ emitted entry is `__simple_main`.
   `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
   to find `element`. Decoding the word as `T` gave 56 for 7.
 - Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
-  comprehensions use it. `first`, `last`, `get` and `pop` do not yet
-  (`native_optional_element_other_reads_tagged_2026-12-23`).
+  comprehensions use it, and `first`, `last`, `get`, `pop` and `remove`.
+- Never compare slots by word. `contains`, `index_of`, `==` and `!=` go through
+  `optional_array_scan_v1`: same presence, and absent or same payload. Storing
+  bare words instead does not help: `d.values()` and generic code write handles.
+  The runtime still compares by word for a `[T?]` inside a list, struct or enum
+  (`native_optional_list_copy_unequal_inside_containers_2026-12-23`).
+- 3 is also the nil word. A needle not known to be optional is boxed as a plain value, never
+  sent through `ensure_option_handle`; `x.?` of a number asks `rt_is_some`, not `rt_is_present`.
+- A kept `x.?` (`kept_exists_int_locals`) as a condition is bit AND payload != 0, in a `bool` parameter the bit.
+  A bare `T?` condition still asks only for presence. A copy of a presence word needs its own bit;
+  `bind_local` drops the bit of a `var`. A `u64?` handle holds a boxed payload (`rt_value_as_u64` to read).
+- A kept integer `x.?` is `T?` with a presence bit. The binder of `if val v = x.?` is the number:
+  HIR gives its unknown type `Infer(0, 1)`, and the Let drops the `T?` (`binds_exists_payload_v1`).
+  Every reader of a Let type must take level 1 as "no annotation" like level 0: both use variable 0.
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.

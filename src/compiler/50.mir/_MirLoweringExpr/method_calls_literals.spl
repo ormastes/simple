@@ -4956,6 +4956,7 @@ impl MirLowering:
                 val result = b_len.emit_call(func_operand, [mir_operand_copy(receiver_local)], MirType.i64())
                 self.builder = b_len
                 if val result_local = result:
+                    self.maybe_free_len_receiver_v1(receiver, receiver_local)
                     if method == "is_empty":
                         var b_empty = self.builder
                         val empty = b_empty.emit_binop(MirBinOp.Eq, mir_operand_copy(result_local), mir_operand_const_int(0), MirType.bool())
@@ -7334,6 +7335,8 @@ impl MirLowering:
                         self.builder = b_remove
                         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, unresolved_receiver_local)
                         if val removed_local = remove_result:
+                            if val optional_element = self.scalar_optional_element_type(unresolved_receiver_local):
+                                return self.optional_slot_value_v1(removed_local, optional_element)
                             # The word is tagged for every storage. Decode it
                             # here: a tagged word that leaves as the element
                             # read as eight times the integer, and as a raw
@@ -7648,6 +7651,13 @@ impl MirLowering:
                             return is_found
                     if val selected_arr = self.lower_collection_array_literal_membership(receiver, args[0].value, unresolved_receiver_local, poly_arg_local):
                         return selected_arr
+                    if val optional_element = self.scalar_optional_element_type(unresolved_receiver_local):
+                        val found_index = self.optional_array_scan_v1(unresolved_receiver_local, poly_arg_local, optional_element, false)
+                        var b_found = self.builder
+                        val no_index = b_found.emit_const_int(0)
+                        val found = b_found.emit_binop(MirBinOp.Ge, mir_operand_copy(found_index), mir_operand_copy(no_index), MirType.bool())
+                        self.builder = b_found
+                        return found
                     val poly_arg_boxed = self.box_runtime_value(poly_arg_local)
                     val poly_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(poly_symbol),
@@ -9927,7 +9937,9 @@ impl MirLowering:
         # in `Optional(...)` and remember it on the result local below --
         # mirrors why `Option.map` above only calls `ensure_option_handle`
         # when `map_value_type != nil` at all.
-        val option_type = HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
+        # A `[T?]` slot is the optional itself.
+        val elem_is_scalar_optional = self.is_scalar_optional_type(elem_hir_type)
+        val option_type = if elem_is_scalar_optional: elem_hir_type else: HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
         val name_prefix = if access_index != None: "get" else: if want_last: "last" else: "first"
 
         var b_len = self.builder
@@ -9969,7 +9981,7 @@ impl MirLowering:
         # An element of `[T]` keeps its tagged word, as `d[i]` does: its type
         # is not known in the one erased body, and the caller decodes it.
         val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type) or elem_hir_type.kind == HirTypeKind.Any
-        val elem_decoded = if elem_is_type_param: elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_decoded = if elem_is_type_param: elem_tagged elif elem_is_scalar_optional: self.optional_slot_value_v1(elem_tagged, elem_hir_type) else: self.decode_runtime_value(elem_tagged, elem_type)
         if elem_is_type_param:
             self.mark_runtime_value_local(elem_decoded.id)
             self.remember_local_hir_type(elem_decoded.id, elem_hir_type, 0, 0)
