@@ -1,10 +1,11 @@
 # A private name that two or more modules give to a file through `use m.*` binds by load
 # order, or is refused. These files name the module they mean:
 # doc/08_tracking/bug/db/selfhost_folder_neighbour_private_helper_bound_without_import_2026-12-24.sdn
-# This spec only reads the `use` lines of the source files. It compiles nothing and does not
-# show which function a call reaches.
+# This spec only reads source text: the `use` line, and that the module declares or re-exports the
+# name. A compiler takes a missing name from another module without a message. The spec compiles
+# nothing and does not show which function a call reaches.
 use std.spec.*
-use std.io_runtime.{read_file_text}
+use std.io_runtime.{read_file_text, file_exists, dir_list_or_empty}
 
 val HIR_DIR = "src/compiler/20.hir/hir_lowering"
 val IO_DIR = "std.nogc_sync_mut.io.linux_fresh_workload_abi_v2"
@@ -12,7 +13,6 @@ val IO_DIR = "std.nogc_sync_mut.io.linux_fresh_workload_abi_v2"
 # file | module | name
 fn named_imports() -> [text]:
     [
-        "src/app/editor/editor_ctrl_core2.spl|std.io_runtime|rt_file_read_text",
         "src/app/editor/editor_ctrl_debug.spl|std.io_runtime|rt_file_read_text",
         "src/app/editor/editor_ctrl_lsp.spl|std.io_runtime|rt_file_read_text",
         "{HIR_DIR}/_Items/module_import_registration.spl|std.io_runtime|rt_env_get",
@@ -22,6 +22,7 @@ fn named_imports() -> [text]:
         "src/compiler/50.mir/_MirLowering/module_lowering.spl|compiler.common.value_access|rt_enum_discriminant",
         "src/lib/nogc_sync_mut/io/linux_fresh_workload_subject_v2.spl|{IO_DIR}|linux_workload_integer_v2",
         "src/lib/nogc_async_mut/container/shared/configuration_query_v1.spl|std.nogc_async_mut.container.shared.configuration_json_v1|configuration_text_v1",
+        "src/app/cli/main.spl|app.cli._CliMain.args_and_os_commands|arg_is_cli_entry_script",
         "src/app/cli/main.spl|app.cli._CliMain.args_and_os_commands|get_cli_args",
         "src/app/cli/main.spl|app.cli._CliMain.args_and_os_commands|get_version",
         "src/app/cli/main.spl|app.cli._CliMain.startup_policy|str_eq",
@@ -38,8 +39,8 @@ fn unreached_imports() -> [text]:
         "src/app/cli/native_build_main.spl|app.cli.native_build_warm_receipt|_warm_empty_telemetry",
     ]
 
-# Each name stands in editor_ctrl_core and its old copy editor_ctrl_core2, or in
-# editor_ctrl_lsp and its old copy editor_ctrl_lsp2. The controller loads the first file of each pair.
+# Names of editor_ctrl_core and editor_ctrl_lsp that other controller files call. Each one had
+# a second definition in two old copies of these files, and no use line. The copies are deleted.
 fn editor_imports() -> [text]:
     [
         "src/app/editor/editor_ctrl_core.spl|app.editor.editor_ctrl_lsp|ctrl_apply_lsp_inlay_hints_result",
@@ -49,13 +50,6 @@ fn editor_imports() -> [text]:
         "src/app/editor/editor_ctrl_core.spl|app.editor.editor_ctrl_lsp|ctrl_request_active_lsp",
         "src/app/editor/editor_ctrl_core.spl|app.editor.editor_ctrl_lsp|ctrl_start_markdown_lsp_for_active",
         "src/app/editor/editor_ctrl_core.spl|app.editor.editor_ctrl_lsp|ctrl_start_simple_lsp_for_active",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_apply_lsp_inlay_hints_result",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_cancel_pending_inlay_hint_refresh",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_notify_lsp_file_changed",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_poll_lsp_diagnostics",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_request_active_lsp",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_start_markdown_lsp_for_active",
-        "src/app/editor/editor_ctrl_core2.spl|app.editor.editor_ctrl_lsp|ctrl_start_simple_lsp_for_active",
         "src/app/editor/editor_ctrl_diagnostics.spl|app.editor.editor_ctrl_core|ctrl_apply_workspace_edit_extra_paths",
         "src/app/editor/editor_ctrl_diagnostics.spl|app.editor.editor_ctrl_core|ctrl_execute_lsp_code_action_command",
         "src/app/editor/editor_ctrl_diagnostics.spl|app.editor.editor_ctrl_core|ctrl_focus_lsp_target_path",
@@ -66,7 +60,6 @@ fn editor_imports() -> [text]:
         "src/app/editor/editor_ctrl_lsp.spl|app.editor.editor_ctrl_core|ctrl_focus_lsp_target_path",
         "src/app/editor/editor_ctrl_lsp.spl|app.editor.editor_ctrl_core|ctrl_request_call_hierarchy_direction",
         "src/app/editor/editor_ctrl_lsp.spl|app.editor.editor_ctrl_core|ctrl_request_code_lens_resolve",
-        "src/app/editor/editor_ctrl_lsp2.spl|app.editor.editor_ctrl_core|ctrl_apply_workspace_edit_result",
         "src/app/editor/editor_ctrl_wiki.spl|app.editor.editor_ctrl_core|ctrl_focus_lsp_target_doc",
         "src/app/editor/editor_ctrl_wiki.spl|app.editor.editor_ctrl_core|ctrl_focus_lsp_target_path",
         "src/app/editor/editor_ctrl_wiki.spl|app.editor.editor_ctrl_core|ctrl_notify_active_lsp_changed",
@@ -82,6 +75,45 @@ fn imports_name(source: text, module: text, name: text) -> bool:
             for item in names.split(","):
                 if item.trim() == name: return true
     false
+
+# The file of a module. It knows src/app, src/compiler with its numbered layers, and src/lib
+# without a search through the families; "" for anything else.
+fn module_file(module: text) -> text:
+    var parts = module.split(".")
+    var path = "src/lib"
+    if parts[0] == "app" or parts[0] == "compiler": path = "src"
+    if parts[0] == "std": parts = parts[1:]
+    for part in parts:
+        val entries = dir_list_or_empty(path)
+        var next = part
+        for entry in entries:
+            val cells = entry.split(".")
+            if cells.len() == 2 and cells[1] == part and cells[0].to_int() != nil: next = entry
+        path = path + "/" + next
+        # 60.mir_opt/mir_opt: the layer holds a folder of its own name.
+        if next != part and dir_list_or_empty(path + "/" + part).len() > 0: path = path + "/" + part
+    if file_exists(path + ".spl"): return path + ".spl"
+    if file_exists(path + "/__init__.spl"): return path + "/__init__.spl"
+    ""
+
+# True when the text declares the function, or names it in an `export .. from m` line.
+# It does not look into m.
+fn provides(source: text, name: text) -> bool:
+    for line in source.split("\n"):
+        val head = line.replace("pub ", "").replace("extern ", "")
+        if head.starts_with("fn {name}(") or head.starts_with("fn {name}<"): return true
+        if line.starts_with("export ") and line.contains(" from "):
+            for item in line.replace("export ", "").split(" from ")[0].split(","):
+                if item.trim() == name: return true
+    false
+
+fn undeclared_rows(rows: [text]) -> [text]:
+    var bad: [text] = []
+    for row in rows:
+        val cells = row.split("|")
+        val file = module_file(cells[1])
+        if file == "" or not provides(read_file_text(file), cells[2]): bad.push(row)
+    bad
 
 fn missing_rows(rows: [text]) -> [text]:
     var missing: [text] = []
@@ -99,6 +131,15 @@ describe "a private name with two definers in reach":
 
     it "is imported by name in the editor controller files":
         expect(missing_rows(editor_imports())).to_equal([])
+
+    it "is declared or re-exported by the module of its use line":
+        expect(undeclared_rows(named_imports())).to_equal([])
+        expect(undeclared_rows(unreached_imports())).to_equal([])
+        expect(undeclared_rows(editor_imports())).to_equal([])
+
+    it "reports a name that the module does not have":
+        val rows = ["f|std.io_runtime|rt_env_get", "f|std.io_runtime|env_get", "f|std.no_such_module|env_get"]
+        expect(undeclared_rows(rows)).to_equal([rows[0], rows[2]])
 
     it "does not take a glob or another module for a named import":
         expect(imports_name("use a.b.*\nuse a.c.\{x\}", "a.b", "x")).to_equal(false)
