@@ -1,6 +1,6 @@
 # A narrow sum through a generic function is not wrapped
 
-**Status:** VERIFICATION PENDING (P2)
+**Status:** CLOSED (2026-12-24): right with an admitted Stage 2, LLVM and Cranelift; see the row.
 **Date:** 2026-12-23
 
 `fn sum<T>(a: T, b: T) -> T: a + b`. `sum(200u8, 100u8)` is 44 by the narrow rule, since `T` is `u8`. Both seed lanes give 44. The self-hosted lanes:

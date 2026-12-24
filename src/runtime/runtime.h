@@ -433,6 +433,8 @@ void*    rt_struct_alloc_typed(int64_t size, int64_t type_id);
 int8_t   rt_struct_check_type(int64_t value, int64_t expected_type_id);
 int64_t  rt_struct_type_id(int64_t value);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
+/* NULL for a size other than 0 means refused (cached or counted text, foreign
+ * thread): the old block stays valid, so `p = rt_realloc(p, n)` loses it. */
 void*    rt_realloc(void* ptr, int64_t size);
 void     rt_free(void* ptr);
 int32_t  rt_provider_query_v1_call(int64_t fn_ptr, int64_t request_ptr, int64_t result_ptr);

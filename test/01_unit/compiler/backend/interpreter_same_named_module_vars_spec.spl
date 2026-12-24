@@ -175,3 +175,81 @@ describe "module variables of the same name in the self-hosted interpreter":
     it "keeps a script's own top-level variables":
         step("A file without fn main, with a library variable of the same name")
         expect(run_modules([source("main", "use vlib.\{lib_bump, lib_base\}\nvar _base: i64 = 10\nfn own() -> i64: _base\nlib_bump()\n_base = _base + lib_base()\nown()\n"), source("vlib", LIB)])).to_equal("911")
+
+val ALIASED = "var shown: i64 = 70\nvar xs: [i64] = [7]\nfn lib_shown() -> i64: shown\nfn lib_xs() -> i64: xs.len() * 10 + xs[0]\n"
+
+fn aliased(own: text, body: text) -> text:
+    run_modules([source("main", "use vlib.\{shown as seen, xs as ys, lib_shown, lib_xs\}\n" + own + "fn main() -> i64:\n    " + body + "\n"), source("vlib", ALIASED)])
+
+describe "an imported variable under an alias in the self-hosted interpreter":
+    """The alias names the variable of the imported module, for writes and
+    elements too, whatever else carries the declared name."""
+    it "writes the imported variable, not the module's own":
+        step("Assign through the alias beside an own shown")
+        expect(aliased("var shown: i64 = 5\n", "seen = 8\n    shown * 100 + lib_shown()")).to_equal("508")
+        expect(aliased("var shown: i64 = 5\n", "seen += 1\n    shown * 100 + lib_shown()")).to_equal("571")
+
+    it "reads, writes and pushes elements of the imported list":
+        step("Use ys beside an own xs")
+        val own = "var xs: [i64] = [3, 3]\n"
+        expect(aliased(own, "ys[0] * 10 + ys.len()")).to_equal("71")
+        expect(aliased(own, "ys[0] = 9\n    xs[0] * 100 + lib_xs()")).to_equal("319")
+        expect(aliased(own, "ys.push(1)\n    xs.len() * 100 + lib_xs()")).to_equal("227")
+
+    it "keeps lists of two modules apart that have only aliases":
+        step("Import xs of two modules as a and b, without an own xs")
+        val uses = "use one.\{xs as a, one_xs\}\nuse two.\{xs as b, two_xs\}\n"
+        val one = "var xs: [i64] = [1]\nfn one_xs() -> i64: xs.len() * 10 + xs[0]\n"
+        val two = "var xs: [i64] = [2]\nfn two_xs() -> i64: xs.len() * 10 + xs[0]\n"
+        expect(run_modules([source("main", uses + "fn main() -> i64:\n    a.push(5)\n    b[0] = 4\n    one_xs() * 100 + two_xs()\n"), source("one", one), source("two", two)])).to_equal("2114")
+
+    it "is not a parameter or a local of the declared name":
+        step("Name a parameter and a local shown, with no variable shared")
+        expect(aliased("fn f(shown: i64) -> i64: seen * 10 + shown\n", "f(5)")).to_equal("705")
+        expect(aliased("", "val shown = 4\n    seen = 6\n    shown * 100 + lib_shown()")).to_equal("406")
+
+    it "gives way to a local of the alias name":
+        step("Declare a local seen beside the alias")
+        expect(aliased("", "var seen = 1\n    seen = 2\n    seen * 100 + lib_shown()")).to_equal("270")
+
+    it "is the imported variable where a function imports it":
+        step("Import inside a function, under the own name and an alias")
+        val own = "var shown: i64 = 5\nvar xs: [i64] = [3, 3]\nfn own_shown() -> i64: shown\n"
+        val plain = "fn f() -> i64:\n    use vlib.\{shown, lib_shown\}\n    shown = 8\n    shown * 100 + lib_shown() + own_shown() * 10000\n"
+        val alias = "fn f() -> i64:\n    use vlib.\{xs as ys, lib_xs\}\n    ys.push(1)\n    ys[0] = 2\n    xs.len() * 1000 + ys.len() * 100 + lib_xs()\n"
+        expect(run_modules([source("main", own + plain + "fn main() -> i64: f()\n"), source("vlib", ALIASED)])).to_equal("50808")
+        expect(run_modules([source("main", own + alias + "fn main() -> i64: f()\n"), source("vlib", ALIASED)])).to_equal("2222")
+
+    it "keeps one alias name in two functions apart":
+        step("Name variables of two modules s, each in its own function")
+        val body = "fn f() -> i64:\n    use vlib.\{shown as s\}\n    s += 1\n    s\nfn g() -> i64:\n    use two.\{shown as s\}\n    s += 1\n    s\nfn main() -> i64: f() * 100 + g()\n"
+        expect(run_modules([source("main", body), source("vlib", ALIASED), source("two", "var shown: i64 = 28\n")])).to_equal("7129")
+
+val REEXPORTED = "var shown: i64 = 70\nfn lib_shown() -> i64: shown\nfn who() -> i64: 1\nstruct Conf:\n    size: i64 = 3\n"
+
+fn reexported(facade: text, uses: text, body: text) -> text:
+    run_modules([source("main", "use vlib.\{lib_shown\}\nuse mid.\{" + uses + "\}\nfn main() -> i64:\n    " + body + "\n"), source("mid", facade), source("vlib", REEXPORTED)])
+
+describe "a re-exported alias beside an own declaration of the original name":
+    """`export use vlib.{shown as seen}` offers the shown of vlib. The module
+    that exports it can have its own shown."""
+    it "names the variable of the exported module in every spelling":
+        step("Write seen, then read the shown of vlib and of mid")
+        val own = "var shown: i64 = 400\nfn mid_shown() -> i64: shown\n"
+        val body = "seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()"
+        for spelled in ["export use vlib.\{shown as seen\}\n", "export use vlib.shown as seen\n", "export shown as seen from vlib\n"]:
+            expect(reexported(spelled + own, "seen, mid_shown", body)).to_equal("71071400")
+
+    it "names the variable of the exported module through a glob import":
+        step("Import mid with use mid.*")
+        val own = "export use vlib.\{shown as seen\}\nvar shown: i64 = 400\nfn mid_shown() -> i64: shown\n"
+        expect(run_modules([source("main", "use vlib.\{lib_shown\}\nuse mid.*\nfn main() -> i64:\n    seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()\n"), source("mid", own), source("vlib", REEXPORTED)])).to_equal("71071400")
+
+    it "names the function and the struct of the exported module":
+        step("Call a re-exported who and build a re-exported Conf")
+        val own = "fn who() -> i64: 2\nfn mid_who() -> i64: who()\nstruct Conf:\n    size: i64 = 9\nfn mid_conf() -> i64: Conf().size\n"
+        expect(reexported("export use vlib.\{who as seen, Conf as Seen\}\n" + own, "seen, Seen, mid_who, mid_conf", "seen() * 1000 + mid_who() * 100 + Seen().size * 10 + mid_conf()")).to_equal("1239")
+
+    it "still offers the own declaration under an alias":
+        step("Export the own shown as seen, without another module")
+        expect(reexported("var shown: i64 = 400\nfn mid_shown() -> i64: shown\nexport shown as seen\nexport mid_shown\n", "seen, mid_shown", "seen = 71\n    seen * 1000000 + lib_shown() * 1000 + mid_shown()")).to_equal("71070071")
