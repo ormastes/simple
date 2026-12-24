@@ -1,0 +1,80 @@
+"""
+# W-PARAM-WRITE-NO-MUT: a write through a parameter without `mut`
+
+Decision 43: a list or record parameter is the callee's own value, only `mut`
+writes back. Both compilers list the places that write without it. Form,
+parameter, function, called function and place are compared with the seed's.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn found(names: [text]) -> [text]:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var driver = compiler_driver_create(opts)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for name in names:
+        val path = "test/fixtures/compiler/param_write/{name}.spl"
+        val full = "test.fixtures.compiler.param_write.{name}"
+        val source = file_read_text(path)
+        modules[full] = parse_full_frontend(source, path, full, Logger(level: 0))
+        sources.push(SourceFile(path: path, content: source, module_name: full))
+    driver.ctx.sources = sources
+    driver.ctx.modules = modules
+    val (ctx, ok) = driver.lower_and_check_impl()
+    if not ok: print "errors: " + ctx.errors.join(" | ")
+    ctx.warnings.filter(\w: w.contains("[W-PARAM-WRITE-NO-MUT]"))
+
+fn short(line: text) -> text:
+    """`form parameter function [called] line:col` of one warning."""
+    val form = line.split("] (")[1].split(")")[0]
+    val names = line.split("`")
+    val through = if line.contains("` through `"): " > " + names[7] else: ""
+    val at = line.split("(line ")[1].replace(", col ", ":").replace(")", "")
+    "{form} {names[1]} {names[3]}{through} {at}"
+
+val ALL = found(["helper", "main"])
+val MAIN = ALL.filter(\l: l.contains("/main.spl:")).map(\l: short(l))
+
+fn of(prefix: text) -> text:
+    MAIN.filter(\l: l.split(" ")[2].starts_with(prefix)).join("; ")
+
+describe "a write through a parameter without mut":
+    it "names a store to an element":
+        expect(of("element")).to_equal("element p element_list 5:5; element p element_dict 8:5; element p element_deep 11:5")
+    it "names a store to a field":
+        expect(of("field")).to_equal("field p field_plain 14:5; field p field_deep 17:5")
+    it "names a compound assignment":
+        expect(of("compound")).to_equal("compound p compound_element 20:5; compound p compound_field 23:5")
+    it "names a push, with and without its result used":
+        expect(of("push")).to_equal("push p push_plain 25:26; push p push_deep 28:5; push_result p push_result_let 31:5; push_result p push_result_return 35:5; push_result p push_result_back 38:5")
+    it "names the other changing methods":
+        expect(of("method")).to_equal("method p method_list 42:5; method p method_list 43:5; method p method_value 46:5; method p method_dict 50:5; method p method_optional 53:5")
+    it "names a me method of a struct":
+        expect(of("me_")).to_equal("me_call p me_plain 56:5; me_call p me_deep 59:5")
+    it "names a value handed on to a function that writes it":
+        expect(of("pass_mut")).to_equal("pass_mut p pass_mut_far > far_mut 62:5")
+        expect(of("pass_on")).to_equal("pass_on p pass_on_far > far_push 65:5; pass_on p pass_on_twice > far_hand 68:5; pass_on p pass_on_named > pass_field 71:5")
+        expect(of("pass_field")).to_equal("element b pass_field 74:5")
+    it "places a condition at its if, elif or while":
+        expect(of("place_if")).to_equal("push_result p place_if 77:5; push_result p place_if 79:5; push_result p place_if 81:5; push p place_if 82:9")
+    it "names the type of a method":
+        expect(of("Box")).to_equal("push p Box.grow 89:9")
+    it "is silent for own values, class objects, mut, circles and unknown callees":
+        expect(of("no_")).to_equal("")
+    it "speaks after an assignment in a branch and for an object put into a list":
+        expect(of("branch")).to_equal("push p branch_assign 138:5")
+        expect(of("object")).to_equal("element p object_into_list 141:5")
+    it "tells a sum with a list of one element from a push":
+        expect(of("sum")).to_equal("compound p sum_places 151:5; field p sum_places 152:5; element q sum_places 153:5; field p sum_places 154:5; push_result p sum_places 154:5")
+    it "prints file, code and advice":
+        expect(ALL.filter(\l: l.contains("`push_plain`"))[0]).to_equal("test/fixtures/compiler/param_write/main.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `p` of `push_plain` is changed without `mut`: by the rule the caller does not see this write, today that depends on the lane; write `mut p` if the caller should see it, else change a copy (line 25, col 26)")
+    it "sorts the called module in as well":
+        expect(ALL.filter(\l: l.contains("/helper.spl:")).map(\l: short(l)).join("; ")).to_equal("push o far_push 21:5; pass_on o far_hand > far_push 24:5")

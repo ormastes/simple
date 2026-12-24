@@ -1,0 +1,445 @@
+# W-PARAM-WRITE-NO-MUT: a write through a parameter without `mut`.
+#
+# Decision 43 (doc/05_design/compiler/memory/when_a_list_or_record_is_copied.md):
+# a list or record parameter is the callee's own value; only `mut` writes back.
+# The seed gives the same lines: form, parameter, function, called function and
+# place are compared, so a change here needs one there.
+#
+# `add` keeps small facts of one module (no HIR), `lines` joins them. The join
+# has to wait for the last module: `pass_on` reports a value handed to a
+# function that writes it, and that function can stand in any module.
+#
+# ponytail: a field of a type parameter's type (`Box<T>.item`) is not known and
+# not reported; substitute the arguments of the named type if the count needs it.
+
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of_expr}
+
+val PW_LIST_METHODS = ["push", "append", "prepend", "insert", "push_all", "extend", "set", "fill", "swap",
+    "write_span", "fill_span", "pop", "remove", "remove_at", "drain", "splice", "truncate", "resize",
+    "retain", "dedup", "clear", "sort", "sort_by", "reverse"]
+val PW_DICT_METHODS = ["set", "insert", "remove", "delete", "merge", "extend", "clear"]
+
+# tag: list, dict, tuple, scalar, named or "" for a type that is not known.
+struct PwType:
+    tag: text
+    name: text
+    inner: [PwType]
+
+struct PwFunction:
+    label: text
+    params: [text]
+    mutable: [bool]
+
+# One place that may write. `form` is final for a store; "call" asks the type
+# of the path for its method, "pass" asks the called function.
+struct PwSite:
+    file: text
+    function: text
+    param: i64
+    root: PwType
+    steps: [text]
+    form: text
+    method: text
+    used: bool
+    callee: text
+    arg: i64
+    arg_name: text
+    line: i64
+    col: i64
+
+struct PwPath:
+    symbol: i64
+    steps: [text]
+
+struct PwPlace:
+    line: i64
+    col: i64
+
+class ParamWriteCensusV1:
+    functions: Dict<text, PwFunction>
+    fields: Dict<text, PwType>
+    records: Dict<text, bool>
+    sites: [PwSite]
+
+    static fn empty() -> ParamWriteCensusV1:
+        ParamWriteCensusV1(functions: {}, fields: {}, records: {}, sites: [])
+
+    me add(module: HirModule, source: text):
+        """Take the facts of one module whose functions have their bodies."""
+        for id in module.structs.keys():
+            self.add_fields(module, pw_symbol_key(module, id), module.structs[id].fields, true)
+        for id in module.classes.keys():
+            self.add_fields(module, pw_symbol_key(module, id), module.classes[id].fields, false)
+        for id in module.functions.keys():
+            val f = module.functions[id]
+            val key = pw_symbol_key(module, id)
+            self.functions[key] = PwFunction(label: pw_label(key, f), params: f.params.map(\p: p.name),
+                mutable: f.params.map(\p: p.is_mutable or (f.is_mutable and p.name == "self")))
+            if not f.is_extern:
+                var walk = PwWalk(module: module, function: key, live: {}, types: {}, sites: [], source: source, lines: [])
+                var index = 0
+                for p in f.params:
+                    val root = pw_type(module, p.type_)
+                    if not p.is_mutable and p.name != "self" and root.tag != "scalar" and root.tag != "":
+                        walk.live[p.symbol.id] = index
+                        walk.types[p.symbol.id] = root
+                    index = index + 1
+                if walk.live.len() > 0:
+                    walk.body(f)
+                    for site in walk.sites: self.sites.push(site)
+
+    me add_fields(module: HirModule, key: text, fields: [HirField], record: bool):
+        self.records[key] = record
+        for field in fields: self.fields["{key}.{field.name}"] = pw_type(module, field.type_)
+
+    fn type_at(site: PwSite) -> PwType:
+        """Type of the path; not known when a class object stands on the way."""
+        var t = site.root
+        for step in site.steps:
+            if step == "[]":
+                if t.tag != "list" and t.tag != "dict": return pw_unknown()
+                t = t.inner[0]
+            elif step.starts_with("#"):
+                val at = step.substring(1).to_int() ?? -1
+                if t.tag != "tuple" or at < 0 or at >= t.inner.len(): return pw_unknown()
+                t = t.inner[at]
+            else:
+                if not self.is_record(t): return pw_unknown()
+                t = self.fields[t.name + step] ?? pw_unknown()
+        t
+
+    fn is_record(t: PwType) -> bool:
+        t.tag == "named" and (self.records[t.name] ?? false)
+
+    fn direct_form(site: PwSite) -> text:
+        """Form of a site that needs no other function, else ""."""
+        val t = self.type_at(site)
+        val holds = t.tag == "list" or t.tag == "dict"
+        if site.form == "element": return if holds: "element" else: ""
+        if site.form == "field": return if self.is_record(t): "field" else: ""
+        if site.form == "compound":
+            return if holds or self.is_record(t): "compound" else: ""
+        if site.form != "call": return ""
+        if t.tag == "list" and (site.method == "push" or site.method == "append"):
+            return if site.used: "push_result" else: "push"
+        if t.tag == "list" and PW_LIST_METHODS.contains(site.method): return "method"
+        if t.tag == "dict" and PW_DICT_METHODS.contains(site.method): return "method"
+        ""
+
+    fn me_call(site: PwSite) -> bool:
+        val t = self.type_at(site)
+        if site.form != "call" or not self.is_record(t): return false
+        if val f = self.functions["{t.name}::{site.method}"]:
+            return f.mutable.len() > 0 and f.mutable[0]
+        false
+
+    fn passed_param(site: PwSite) -> i64:
+        """Index of the called function's parameter that takes the path, or -1."""
+        if site.form != "pass": return -1
+        val t = self.type_at(site)
+        if t.tag == "" or t.tag == "scalar": return -1
+        if t.tag == "named" and not self.is_record(t): return -1
+        if val f = self.functions[site.callee]:
+            if site.arg_name != "": return f.params.index_of(site.arg_name) ?? -1
+            return if site.arg < f.params.len(): site.arg else: -1
+        -1
+
+    fn lines() -> [text]:
+        var writes: Dict<text, bool> = {}
+        var rows: Dict<text, text> = {}
+        var open: [PwSite] = []
+        for site in self.sites:
+            val form = if self.me_call(site): "me_call" else: self.direct_form(site)
+            if form != "":
+                writes["{site.function}#{site.param}"] = true
+                self.put_row(rows, site, form, "")
+                continue
+            val to = self.passed_param(site)
+            if to < 0: continue
+            val callee: PwFunction = self.functions[site.callee]
+            if callee.mutable[to]:
+                writes["{site.function}#{site.param}"] = true
+                self.put_row(rows, site, "pass_mut", callee.label)
+            else:
+                open.push(site)
+        var grown = true
+        while grown:
+            grown = false
+            var rest: [PwSite] = []
+            for site in open:
+                if writes["{site.callee}#{self.passed_param(site)}"] ?? false:
+                    writes["{site.function}#{site.param}"] = true
+                    self.put_row(rows, site, "pass_on", self.functions[site.callee].label)
+                    grown = true
+                else:
+                    rest.push(site)
+            open = rest
+        var keys = rows.keys()
+        keys.sort()
+        keys.map(\k: rows[k])
+
+    fn put_row(mut rows: Dict<text, text>, site: PwSite, form: text, through: text):
+        val f: PwFunction = self.functions[site.function]
+        val name = f.params[site.param]
+        val by = if through == "": "" else: " through `{through}`"
+        val at = "{100000000 + site.line}:{100000 + site.col}"
+        rows["{site.file}|{at}|{form}|{name}|{f.label}|{through}"] = "{site.file}: [W-PARAM-WRITE-NO-MUT] ({form}) parameter `{name}` of `{f.label}` is changed without `mut`{by}: by the rule the caller does not see this write, today that depends on the lane; write `mut {name}` if the caller should see it, else change a copy (line {site.line}, col {site.col})"
+
+fn pw_unknown() -> PwType: PwType(tag: "", name: "", inner: [])
+
+fn pw_type(module: HirModule, t: HirType) -> PwType:
+    match t.kind:
+        case HirTypeKind.Int(_, _): PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Float(_): PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Bool: PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Char: PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Str: PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Unit: PwType(tag: "scalar", name: "", inner: [])
+        case HirTypeKind.Array(e, _): PwType(tag: "list", name: "", inner: [pw_type(module, e)])
+        case HirTypeKind.Slice(e): PwType(tag: "list", name: "", inner: [pw_type(module, e)])
+        case HirTypeKind.Dict(_, v): PwType(tag: "dict", name: "", inner: [pw_type(module, v)])
+        case HirTypeKind.Tuple(es): PwType(tag: "tuple", name: "", inner: es.map(\e: pw_type(module, e)))
+        # `p!` and a value proven present are the same place as `p`.
+        case HirTypeKind.Optional(i): pw_type(module, i)
+        case HirTypeKind.Named(s, _): PwType(tag: "named", name: pw_symbol_key(module, s), inner: [])
+        case _: pw_unknown()
+
+fn pw_symbol_key(module: HirModule, id: SymbolId) -> text:
+    """The same text in the declaring and in every importing module."""
+    if val s = module.symbols.get_symbol(Some(id)):
+        if s.name.contains("::"): return s.name
+        val owner = if s.declaration_owner_v1 != "": s.declaration_owner_v1 else: module.name
+        return "{owner}.{s.name}"
+    ""
+
+fn pw_label(key: text, f: HirFunction) -> text:
+    if not key.contains("::"): return f.name
+    val parts = key.split("::")
+    "{parts[0].split(\".\").last() ?? \"\"}.{f.name}"
+
+fn pw_operator(line: text) -> text:
+    """The assignment operator of a statement, "" when a call comes first."""
+    var depth = 0
+    var before = ""
+    for c in line:
+        if c == "[" or c == "(":
+            if c == "(" and depth == 0: return ""
+            depth = depth + 1
+        elif c == "]" or c == ")": depth = depth - 1
+        elif c == "=" and depth == 0: return if before == "+": "+=" else: "="
+        before = c
+    ""
+
+fn pw_start(e: HirExpr) -> PwPlace:
+    """The first character of an expression, not that of its operator."""
+    match e.kind:
+        case HirExprKind.Binary(_, left, _): pw_start(left)
+        case HirExprKind.NullCoalesce(left, _): pw_start(left)
+        case HirExprKind.MethodCall(receiver, _, _, _): pw_start(receiver)
+        case HirExprKind.Call(callee, _, _): pw_start(callee)
+        case HirExprKind.Field(base, _, _): pw_start(base)
+        case HirExprKind.Index(base, _): pw_start(base)
+        case HirExprKind.Unwrap(base): pw_start(base)
+        case _: PwPlace(line: e.span.line, col: e.span.col)
+
+class PwWalk:
+    module: HirModule
+    function: text
+    live: Dict<i64, i64>
+    types: Dict<i64, PwType>
+    sites: [PwSite]
+    source: text
+    lines: [text]
+
+    me body(f: HirFunction):
+        val used = match f.return_type.kind:
+            case HirTypeKind.Unit: false
+            case HirTypeKind.Infer(_, _): false
+            case _: true
+        for s in f.body.stmts:
+            self.statement(s)
+            self.forget_assigned(s)
+        if f.body.has: self.expression(f.body.value, pw_start(f.body.value), used)
+
+    me forget_assigned(s: HirStmt):
+        """After `p = ..` at the outermost level `p` is the callee's own value."""
+        match s.kind:
+            case HirStmtKind.Assign(target, op, value):
+                val to = self.path(target)
+                if to.symbol >= 0 and to.steps.len() == 0:
+                    match value.kind:
+                        case HirExprKind.MethodCall(receiver, name, _, _):
+                            val from = self.path(receiver)
+                            if (name == "push" or name == "append") and from.symbol == to.symbol and from.steps.len() == 0: return
+                        case _: ()
+                    self.live.remove(to.symbol)
+            case HirStmtKind.Expr(e):
+                match e.kind:
+                    case HirExprKind.MethodCall(receiver, name, _, _):
+                        val to = self.path(receiver)
+                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(s, receiver) != "": self.live.remove(to.symbol)
+                    case _: ()
+            case _: ()
+
+    me sum_operator(s: HirStmt, receiver: HirExpr) -> text:
+        """collection_desugar.spl makes `x.push(v)` of `x += [v]`, `x = x + [v]`
+        and `x = x.push(v)`. "+=" or "=" for the first two, "" for a push."""
+        if pw_start(receiver).col != s.span.col: return ""
+        if self.lines.len() == 0: self.lines = self.source.split("\n")
+        if s.span.line < 1 or s.span.line > self.lines.len(): return ""
+        pw_operator(self.lines[s.span.line - 1].substring(s.span.col - 1))
+
+    me pushed(s: HirStmt, receiver: HirExpr, args: [HirCallArg], at: PwPlace):
+        """A statement `x.push(v)`, by what the source says."""
+        val to = self.path(receiver)
+        val sum = self.sum_operator(s, receiver)
+        val assigned = sum == "" and pw_start(receiver).col != s.span.col
+        if (sum != "" or assigned) and to.steps.len() > 0:
+            val last = to.steps[to.steps.len() - 1]
+            val form = if sum == "+=": "compound" elif last == "[]": "element" else: "field"
+            self.site(PwPath(symbol: to.symbol, steps: to.steps.slice(0, to.steps.len() - 1)), form, at)
+        if sum == "": self.site(to, "call", at, method: "push", used: assigned)
+        self.expression(receiver, at, true)
+        self.arguments(args, "", 1, at)
+
+    fn path(e: HirExpr) -> PwPath:
+        """The live parameter an expression is a place of, symbol -1 for none."""
+        match e.kind:
+            case HirExprKind.Var(s): PwPath(symbol: if self.live.contains_key(s.id): s.id else: -1, steps: [])
+            case HirExprKind.NamedVar(s, _): PwPath(symbol: if self.live.contains_key(s.id): s.id else: -1, steps: [])
+            case HirExprKind.Field(base, name, _): self.step(base, "." + name)
+            case HirExprKind.Index(base, index):
+                match index.kind:
+                    case HirExprKind.Range(_, _, _, _): PwPath(symbol: -1, steps: [])
+                    case _: self.step(base, "[]")
+            case HirExprKind.TupleIndex(base, index): self.step(base, "#{index}")
+            case HirExprKind.Unwrap(base): self.path(base)
+            case _: PwPath(symbol: -1, steps: [])
+
+    fn step(base: HirExpr, name: text) -> PwPath:
+        val from = self.path(base)
+        PwPath(symbol: from.symbol, steps: from.steps + [name])
+
+    me site(to: PwPath, form: text, at: PwPlace, method: text = "", used: bool = false, callee: text = "", arg: i64 = -1, arg_name: text = ""):
+        if to.symbol < 0: return
+        self.sites.push(PwSite(file: self.module.path, function: self.function, param: self.live[to.symbol],
+            root: self.types[to.symbol], steps: to.steps, form: form, method: method, used: used,
+            callee: callee, arg: arg, arg_name: arg_name, line: at.line, col: at.col))
+
+    me block(b: HirBlock, used: bool):
+        for s in b.stmts: self.statement(s)
+        if b.has: self.expression(b.value, pw_start(b.value), used)
+
+    me statement(s: HirStmt):
+        val at = PwPlace(line: s.span.line, col: s.span.col)
+        match s.kind:
+            case HirStmtKind.Expr(e):
+                match e.kind:
+                    case HirExprKind.MethodCall(receiver, name, args, _):
+                        if name == "push" and self.path(receiver).symbol >= 0:
+                            self.pushed(s, receiver, args, at)
+                            return
+                    case _: ()
+                self.expression(e, at, false)
+            case HirStmtKind.Let(_, _, init): self.expression(init, at, true)
+            case HirStmtKind.Assign(target, op, value):
+                match target.kind:
+                    case HirExprKind.Index(base, _): self.site(self.path(base), if op.?: "compound" else: "element", at)
+                    case HirExprKind.Field(base, _, _): self.site(self.path(base), if op.?: "compound" else: "field", at)
+                    case _: ()
+                self.expression(target, at, true)
+                self.expression(value, at, true)
+            case HirStmtKind.Block(b): self.block(b, false)
+            case _: ()
+
+    me expression(e: HirExpr, at: PwPlace, used: bool):
+        match e.kind:
+            # A lambda has warnings of its own for what it captures.
+            case HirExprKind.Lambda(_, _, _): ()
+            case HirExprKind.If(cond, then_, else_):
+                self.expression(cond, at, true)
+                self.block(then_, used)
+                if val b = else_: self.block(b, used)
+            case HirExprKind.IfChain(arms, else_):
+                var first = true
+                for arm in arms:
+                    self.expression(arm.cond, if first: at else: PwPlace(line: arm.span.line, col: arm.span.col), true)
+                    self.block(arm.then_, used)
+                    first = false
+                if val b = else_: self.block(b, used)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                self.expression(scrutinee, at, true)
+                for arm in arms:
+                    if arm.has_guard: self.expression(arm.guard, pw_start(arm.guard), true)
+                    self.block(arm.body, used)
+            case HirExprKind.While(cond, body, _):
+                self.expression(cond, at, true)
+                self.block(body, false)
+            case HirExprKind.For(_, iter, body, _):
+                self.expression(iter, at, true)
+                self.block(body, false)
+            case HirExprKind.Loop(body, _): self.block(body, false)
+            case HirExprKind.Block(b): self.block(b, used)
+            case HirExprKind.UnsafeBlock(b): self.block(b, used)
+            case HirExprKind.MethodCall(receiver, name, args, resolution):
+                self.method_call(receiver, name, args, resolution, at, used)
+            case HirExprKind.StaticCall(type_, name, args, _):
+                self.arguments(args, "{pw_type(self.module, type_).name}::{name}", 0, at)
+            case HirExprKind.Call(callee, args, _):
+                self.expression(callee, at, true)
+                self.arguments(args, self.callee_key(callee), 0, at)
+            case _:
+                for child in hir_children_of_expr(e):
+                    match child:
+                        case HirNode.Expr(c): self.expression(c, at, true)
+                        case HirNode.Stmt(s): self.statement(s)
+                        case _: ()
+
+    me method_call(receiver: HirExpr, name: text, args: [HirCallArg], resolution: MethodResolution, at: PwPlace, used: bool):
+        self.expression(receiver, at, true)
+        val to = self.path(receiver)
+        var key = ""
+        var shift = 1
+        match resolution:
+            case MethodResolution.InstanceMethod(_, id): key = pw_symbol_key(self.module, id)
+            case MethodResolution.TraitMethod(_, _): ()
+            case MethodResolution.StaticMethod(_, id):
+                key = pw_symbol_key(self.module, id)
+                shift = 0
+            case MethodResolution.FreeFunction(id):
+                key = pw_symbol_key(self.module, id)
+                self.site(to, "pass", at, callee: key, arg: 0)
+            case _:
+                val type_key = self.callee_key(receiver)
+                if type_key != "" and to.symbol < 0:
+                    key = "{type_key}::{name}"
+                    shift = 0
+                elif receiver.has_type_:
+                    key = "{pw_type(self.module, receiver.type_).name}::{name}"
+        self.site(to, "call", at, method: name, used: used)
+        self.arguments(args, key, shift, at)
+
+    me arguments(args: [HirCallArg], callee: text, shift: i64, at: PwPlace):
+        var index = shift
+        for a in args:
+            self.expression(a.value, at, true)
+            if callee != "":
+                self.site(self.path(a.value), "pass", at, callee: callee, arg: index, arg_name: if a.has_name: a.name else: "")
+            index = index + 1
+
+    fn callee_key(callee: HirExpr) -> text:
+        """Key of the function or type an expression names, "" for a value."""
+        match callee.kind:
+            case HirExprKind.Var(s): self.declared_key(s)
+            case HirExprKind.NamedVar(s, _): self.declared_key(s)
+            case _: ""
+
+    fn declared_key(id: SymbolId) -> text:
+        if val s = self.module.symbols.get_symbol(Some(id)):
+            match s.kind:
+                case SymbolKind.Parameter: return ""
+                case SymbolKind.Variable: return ""
+                case _: return pw_symbol_key(self.module, id)
+        ""
