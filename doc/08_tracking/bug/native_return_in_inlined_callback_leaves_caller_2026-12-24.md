@@ -27,6 +27,28 @@ was run.
 they call a lifted function, or refuse the program when that function would lose a
 float, bool, text or record type (`hof_callback_in_place_v1`, `am_has_return`).
 
+## Second entry: a direct call
+
+`val h = \j: ..` called as `h(i)` was written in place too (`try_inline_lambda_call`), also with a
+written type on the variable. A `return` and a `?` in it both left the function around it. A lambda
+that is passed to a function, stored in a field or returned from a function was right.
+
+```simple
+fn f(i: i64) -> i64:
+    val h = \j:
+        if j % 2 == 1: return 7
+        j
+    val a = h(i)
+    mark(2)
+    val b = h(i + 1)
+    mark(3)
+    a + b          # marks for i = 0..3: expected 23 23 23 23, native 2 0 2 0
+```
+
+After the repair of `?` and `defer` (question_mark_err_return_skips_defer_pure_simple_2026-12-24)
+the wrong exit also left without the defers of the function around it. No function in `src` has
+both a `defer` and a lambda.
+
 ## Repair (2026-12-24)
 
 `lower_inline_lambda_body_with_locals` gives a lambda with a `return` or `?` to
