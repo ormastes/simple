@@ -20,7 +20,7 @@ val GREEN = "use std.spec\ndescribe \"g\":\n    it \"green\":\n        expect(1 
 val UNDEFINED = "use std.spec\ndescribe \"u\":\n    it \"calls an undefined function\":\n        expect(compiled_mode_undefined_fn_zz(3)).to_equal(3)\n"
 val NO_BINARY = "error: SIMPLE_BINARY is unset; set it to the compiler under test"
 
-fn run_case(name: text, body: text, extra: [text]) -> (text, i64):
+fn run_case(name: text, body: text, extra: [text], settings: [text] = [], compiler: text = "") -> (text, i64):
     val binary = env_get("SIMPLE_BINARY") ?? ""
     if binary == "":
         return (NO_BINARY, 127)
@@ -29,8 +29,17 @@ fn run_case(name: text, body: text, extra: [text]) -> (text, i64):
     val path = dir + "/" + name + "_spec.spl"
     file_write(path, body)
     val clean = ["-u", "SIMPLE_MCDC_MODE", "-u", "SIMPLE_MCDC_MODE_ERROR", "-u", "SIMPLE_MCDC_MANIFEST_ABSENT", "-u", "SIMPLE_COVERAGE_FALLBACK"]
-    val (out, err, code) = process_run_bounded("env", clean + ["SIMPLE_BINARY=" + binary, binary, "test", path, "--no-db", "--no-cache"] + extra, 600000, 8388608)
+    val (out, err, code) = process_run_bounded("env", clean + settings + ["SIMPLE_BINARY=" + (if compiler != "": compiler else: binary), binary, "test", path, "--no-db", "--no-cache"] + extra, 600000, 8388608)
     (out + err, code)
+
+fn stub_compiler(compile_status: text) -> text:
+    """A compiler whose `compile` ends with this status and writes nothing;
+    everything else goes to the compiler under test."""
+    val binary = env_get("SIMPLE_BINARY") ?? ""
+    val path = "build/compiled_mode/stub_" + compile_status + ".sh"
+    file_write(path, "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"Simple v1.0.0\" ;;\n  compile|native-build) echo \"error: stub compiler\"; exit " + compile_status + " ;;\n  *) exec " + binary + " \"$@\" ;;\nesac\n")
+    process_run_bounded("chmod", ["+x", path], 10000, 65536)
+    path
 
 fn ran_on_interpreter(output: text) -> bool:
     output.contains("[mcdc-unavailable]") or output.contains("[mcdc-fallback]")
@@ -71,3 +80,13 @@ describe "a requested compiled mode":
         val (output, code) = run_case("green_safe", GREEN, ["--mode=native", "--safe-mode"])
         expect(output).to_contain("--mode=native and --safe-mode cannot be combined")
         expect(code == 0).to_equal(false)
+
+    it "names the interpreter in the verdict when the caller opts in to it":
+        step("Use a compiler that cannot compile, and one that emits no manifest")
+        for (opt_in, extra, status) in [("SIMPLE_COVERAGE_FALLBACK=interpreter", ["--coverage"], "1"), ("SIMPLE_MCDC_MANIFEST_ABSENT=degrade", [], "0")]:
+            val stub = stub_compiler(status)
+            val (asked, _) = run_case("opt_in_native", GREEN, ["--mode=native"] + extra, [opt_in], stub)
+            expect(asked).to_contain("outcome=OK")
+            expect(asked).to_contain(" degraded=interpreter-stood-in:")
+            val (plain, _) = run_case("opt_in_plain", GREEN, extra, [opt_in], stub)
+            expect(plain.contains("interpreter-stood-in:")).to_equal(false)
