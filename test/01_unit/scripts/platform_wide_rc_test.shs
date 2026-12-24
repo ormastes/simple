@@ -321,13 +321,23 @@ host_prep = next(s for s in host_steps if s.get('name') == 'Prepare host compile
 assert "grep -Fxq 'quiescent=1'" in host_prep['run'], 'cache cleanup must require a quiescent process tree'
 assert "steps.host_cache_prep.outputs.quiescent == 'true'" in host_save['if'], 'cache save must require quiescence'
 cross_steps = rc['jobs']['cross-build']['steps']
-reuse_skip = "matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))"
+reuse_skip = "matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false || needs.host-compiler.outputs.cold_start == 'true'))"
 for nm in ('Install bootstrap Rust toolchain', 'Build compiler backfill archive (aarch64-unknown-linux-gnu)'):
     st = next(s for s in cross_steps if s.get('name') == nm)
     assert st.get('if') == reuse_skip, f'{nm} must be skipped when --reuse-bin makes Stage 4 a no-op'
 cross_run = next(s for s in cross_steps if str(s.get('name', '')).startswith('Cross-compile simple binary'))
 assert cross_run['env']['BACKFILL_ARCHIVE_BUILT'] == "${{ steps.backfill_archive.outcome == 'success' }}", 'cross step must know whether the archive was built'
 assert 'if [ "$BACKFILL_ARCHIVE_BUILT" = "true" ]; then' in cross_run['run'], '--runtime-path must only be passed when the archive was built'
+host_upload = next(s for s in host_steps if s.get('name') == 'Upload host compiler artifact')
+host_binary = host_upload['with']['path'].split()[0].rsplit('/', 1)[1]
+p3_steps = rc['jobs']['linux-phase3-build']['steps']
+p3_download = next(s for s in p3_steps if s.get('name') == 'Download host compiler (linux-aarch64)')
+p3_producer = next(s for s in p3_steps if s.get('id') == 'producer')
+p3_host = p3_download['with']['path'] + '/' + host_binary
+assert p3_download['with']['name'] == host_upload['with']['name'], 'Phase 3 must download the host compiler artifact'
+assert f'[ -s {p3_host} ]' in p3_producer['run'] and f'rc_bin=$PWD/{p3_host}"' in p3_producer['run'], (
+    f'Phase 3 linux-aarch64 must use the uploaded host compiler at {p3_host}, not fall back to an old RC'
+)
 assert 'simpleos-build' in rc['jobs'], 'platform-wide-rc missing simpleos-build'
 assert rc['jobs']['simpleos-build'].get('continue-on-error') is True, 'simpleos-build must be experimental (continue-on-error: true)'
 assert 'continue-on-error' in rc['jobs']['cross-build'], 'cross-build missing experimental continue-on-error'
@@ -404,13 +414,16 @@ grep -Eq '_msvc_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-0\}'
 grep -Eq '_posix_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-1\}' "$ROOT/scripts/release/cross-compile-platform-tools.shs" || fail "cross-compile-platform-tools.shs must keep POSIX SIMPLE_HIR_SHARDING default 1"
 grep -Eq '_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-1\}' "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "cross-compile-platform-rc.shs must forward SIMPLE_HIR_SHARDING with default 1"
 # Every backfill cargo step pins its triple's linker: aarch64 in host-compiler and
-# cross-build (2), x86_64 in linux-x86_64-build (1). Count, not presence, so a
-# step that drops its pin (or a new unpinned step) fails.
+# cross-build (2), x86_64 in linux-x86_64-build (1). linux-phase3-build has one
+# step for both triples (--target "$triple") and pins both. Count, not presence,
+# so a step that drops its pin (or a new unpinned step) fails.
+_p3_steps=$(grep -cF -- '--target "$triple" -p simple-compiler-backfill' "$ROOT/.github/workflows/platform-wide-rc.yml" || true)
+[ "$_p3_steps" = 1 ] || fail "platform-wide-rc.yml must have one Phase 3 backfill step (found $_p3_steps)"
 for _tp in AARCH64:aarch64:2 X86_64:x86_64:1; do
   _t=${_tp%%:*}; _want=${_tp##*:}; _tl=${_tp#*:}; _tl=${_tl%:*}
   _pins=$(grep -cF "CARGO_TARGET_${_t}_UNKNOWN_LINUX_GNU_LINKER: clang" "$ROOT/.github/workflows/platform-wide-rc.yml" || true)
   _steps=$(grep -cF -- "--target ${_tl}-unknown-linux-gnu -p simple-compiler-backfill" "$ROOT/.github/workflows/platform-wide-rc.yml" || true)
-  [ "$_pins" = "$_want" ] && [ "$_steps" = "$_want" ] || fail "platform-wide-rc.yml ${_t} backfill builds must each link with clang, never gcc (pins=$_pins steps=$_steps want=$_want)"
+  [ "$_pins" = "$((_want + _p3_steps))" ] && [ "$_steps" = "$_want" ] || fail "platform-wide-rc.yml ${_t} backfill builds must each link with clang, never gcc (pins=$_pins steps=$_steps want=$_want p3=$_p3_steps)"
 done
 
 echo "PASS — platform_wide_rc_test (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64 + tools/MCP + release.yml tier contracts)"
