@@ -1,0 +1,67 @@
+"""
+## Purpose and audience
+Live acceptance for bug hir_worker_12gb_rss_and_silent_kb_override_2026-12-13,
+criterion win_post_rc75_native_per_pid_commit_log. On a Windows Stage 4
+native-build, an explicit `SIMPLE_HIR_SHARD_WORKER_KB` below the measured
+worker peak must be reported, not silently outranked, and the live and
+persisted peak must name the Windows per-process commit source.
+## Operator workflow
+Set `SIMPLE_HIR_LIVE_PEAK_BINARY` to the Stage 4 MSVC `simple.exe` and run
+`bin/release/x86_64-pc-windows-msvc/simple.exe test <this file>` from the repo
+root. `SIMPLE_HIR_LIVE_PEAK_ENTRY` overrides the entry (default
+`src/app/mcp/main.spl`, whose closure has enough HIR shards to sample).
+## Compatibility and limitations
+With the binary variable unset the live case is pending, never passed. The
+build uses a private cache scope so no recorded peak prices the first worker:
+the 64 MiB override is honoured until the live peak outranks it.
+## Verification guidance and troubleshooting
+The failure text carries the whole build output. `source=host-delta` or
+`source=per-pid` instead of `source=per-pid-commit` means the Windows
+PeakPagefileUsage probe returned 0 (see check-windows-process-peak-commit.shs).
+"""
+# @tag: system, windows, native_build, hir_shard, acceptance
+# @timeout_secs 1800
+use std.io_runtime.{process_run, env_get, env_set, file_exists, dir_create_all, getpid}
+use std.spec.*
+
+val OUT_DIR = "build/hir_live_peak_acceptance"
+val OVERRIDE_KIB = "65536"
+
+fn candidate_or_gate() -> text:
+    val candidate = env_get("SIMPLE_HIR_LIVE_PEAK_BINARY")
+    if candidate == "":
+        pending("BLOCKED: SIMPLE_HIR_LIVE_PEAK_BINARY is unset (requires a Windows Stage 4 simple.exe)")
+        return ""
+    if not file_exists(candidate):
+        fail("INVALID: candidate binary does not exist: " + candidate)
+        return ""
+    candidate
+
+fn entry_path() -> text:
+    val entry = env_get("SIMPLE_HIR_LIVE_PEAK_ENTRY")
+    if entry == "": "src/app/mcp/main.spl" else: entry
+
+describe "Windows HIR shard override warning and per-pid-commit peak source":
+    it "reports the outranked override and the per-pid-commit live source":
+        val candidate = candidate_or_gate()
+        if candidate == "":
+            return
+        step("Build with a 64 MiB HIR worker override in a private cache scope")
+        dir_create_all(OUT_DIR)
+        env_set("SIMPLE_HIR_SHARD_WORKER_KB", OVERRIDE_KIB)
+        env_set("SIMPLE_CACHE_SCOPE", "hir-live-peak-" + getpid().to_text())
+        val (out, err, code) = process_run(candidate, [
+            "native-build", "--source", "src/compiler", "--source", "src/app", "--source", "src/lib",
+            "--entry-closure", "--entry", entry_path(), "--threads", "4",
+            "-o", OUT_DIR + "/live_peak.exe"
+        ])
+        env_set("SIMPLE_HIR_SHARD_WORKER_KB", "")
+        val all = out + "\n" + err
+        if code != 0:
+            fail("native-build exited " + code.to_text() + ": " + all)
+        expect(code).to_equal(0)
+        step("Check the admission provenance, the warning and the peak source")
+        expect(all.contains("[hir-shard] admission SIMPLE_HIR_SHARD_WORKER_KB=" + OVERRIDE_KIB)).to_equal(true)
+        expect(all.contains("WARNING: SIMPLE_HIR_SHARD_WORKER_KB=" + OVERRIDE_KIB + " ignored")).to_equal(true)
+        expect(all.contains("source=per-pid-commit")).to_equal(true)
+        expect(all.contains("[hir-shard] measured worker peak commit=")).to_equal(true)
