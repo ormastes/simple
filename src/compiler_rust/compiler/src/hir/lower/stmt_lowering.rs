@@ -7667,6 +7667,36 @@ mod optional_bool_binding_tests {
         assert_eq!(call.ty, TypeId::STRING, "custom Measure.len return signature is preserved");
     }
 
+    // Bug: seed_if_val_dict_contains_key_bool_mistyped_2026-12-24 (shard
+    // doc/08_tracking/bug/db/). A Dict bound by `if val` from a call returning
+    // `Dict<K, V>?` must be typed as the Dict, so `contains_key` is a BOOL
+    // dict membership test (rt_contains -> raw bool), not an untyped
+    // `Option.contains_key` whose result printed as nil / a raw word.
+    #[test]
+    fn if_val_binds_dict_from_optional_call_and_contains_key_is_bool() {
+        let source = "fn some_dict() -> Dict<text, i64>?:\n    nil\n\nfn inspect() -> bool:\n    if val od = some_dict():\n        return od.contains_key(\"b\")\n    false\n";
+        let ast = Parser::new(source).parse().expect("optional dict call fixture parses");
+        let module = lower(&ast).expect("optional dict call fixture lowers");
+        let function = module.functions.iter().find(|function| function.name == "inspect")
+            .expect("inspect function exists");
+        let binding = function.locals.iter().find(|local| local.name == "od")
+            .expect("if-val binding exists");
+        assert!(
+            matches!(module.types.get(binding.ty), Some(crate::hir::types::HirType::Dict { .. })),
+            "if-val over Dict? call binds the Dict payload, got {:?}",
+            module.types.get(binding.ty)
+        );
+        let then_block = function.body.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::If { then_block, .. } => Some(then_block),
+            _ => None,
+        }).expect("optional payload must remain nested under its presence guard");
+        let call = then_block.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::Return(Some(expr)) => Some(expr),
+            _ => None,
+        }).expect("guard body returns contains_key");
+        assert_eq!(call.ty, TypeId::BOOL, "Dict.contains_key on the bound payload is a bool");
+    }
+
     #[test]
     fn if_val_binds_nil_optional_array_only_inside_guard() {
         let source = "fn inspect() -> i64:\n    val values: [i64]? = nil\n    if val items = values:\n        return items.len()\n    17\n";
