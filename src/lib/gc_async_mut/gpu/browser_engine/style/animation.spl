@@ -3,7 +3,10 @@
 #![allow(unnamed_duplicate_typed_args)]
 
 use std.common.color.types.{from_rgba, Color as CssRgbaColor}
-use std.common.animation.timing.{TimingFunction, evaluate_timing, cubic_bezier_at}
+use std.common.animation.timing.{TimingFunction, evaluate_timing, cubic_bezier_at, parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{
+    TransformPart, interpolate_transform_parts, transform_parts_text
+}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 
 val MAX_ACTIVE_STYLE_ANIMATIONS: i32 = 1024
@@ -30,6 +33,16 @@ class BrowserCssAnimationInstance:
     iteration_count: f64
     # `animation-name`, reported as AnimationEvent.animationName.
     name: text = ""
+    # element.animate() animation. It is listed after the target's CSS animation
+    # (at most one per element: target keys are tree paths, unique per
+    # element), and carries here what CSS animations read from the style.
+    script: bool = false
+    direction: text = "normal"
+    fill_mode: text = "none"
+    # Playback rate: local time = (now - start_time_ms) * rate.
+    rate: f64 = 1.0
+    # Document time at which it ends; -1 when it does not end on its own.
+    due_ms: i64 = -1
 
 # Active duration in ms (delay excluded); -1 when the animation is infinite.
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
@@ -44,6 +57,8 @@ pub fn browser_css_animation_total_ms(inst: BrowserCssAnimationInstance) -> i64:
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
 # @allow(primitive_api)
 pub fn browser_css_animation_end_mono_ms(inst: BrowserCssAnimationInstance, epoch_ms: i64) -> i64:
+    if inst.script:
+        return if inst.due_ms >= 0: epoch_ms + inst.due_ms else: -1
     if inst.paused or inst.duration_ms <= 0:
         return -1
     val total_ms = browser_css_animation_total_ms(inst)
@@ -74,7 +89,21 @@ pub class CssAnimEventTrack:
     target_key: text
     name: text
     phase: i64
-    active_ms: i64
+    # Timing as of the last sample; the cancel elapsedTime is derived from it.
+    start_mono_ms: i64
+    delay_ms: i64
+    total_ms: i64
+    paused: bool
+    paused_elapsed_ms: i64
+
+    fn active_ms_at(now_ms: i64) -> i64:
+        val local_ms = if self.paused: self.paused_elapsed_ms else: now_ms - self.start_mono_ms
+        var active = local_ms - self.delay_ms
+        if active < 0:
+            active = 0
+        if self.total_ms >= 0 and active > self.total_ms:
+            active = self.total_ms
+        active
 
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
 # @allow(primitive_api)
@@ -85,43 +114,50 @@ pub class CssAnimEventStep:
 fn _css_anim_event(target_key: text, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
     CssFxEvent(target_key: target_key, node_id: -1, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
 
+fn _css_anim_track_matches(tr: CssAnimEventTrack, inst: BrowserCssAnimationInstance) -> bool:
+    tr.target_key == inst.target_key and tr.name == inst.name
+
 # Sample every instance once at `now_ms` and report animationstart /
 # animationiteration / animationcancel (CSS Animations 2, "event dispatch").
 # At most one iteration event per instance per sample; no iteration event when
-# the sample also reaches the end. Allocation is bounded by instance count.
+# the sample also reaches the end. Steady state (tracks aligned with instances,
+# no phase or timing change) allocates nothing but the output lists.
+# `cancel_ms` is the clock at the restyle that removed an animation.
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
 # @allow(primitive_api)
 pub fn browser_css_animation_event_step(
     instances: [BrowserCssAnimationInstance], tracks: [CssAnimEventTrack],
-    epoch_ms: i64, now_ms: i64
+    epoch_ms: i64, now_ms: i64, cancel_ms: i64
 ) -> CssAnimEventStep:
     if instances.len() == 0 and tracks.len() == 0:
         return CssAnimEventStep(events: [], tracks: [])
     var events: [CssFxEvent] = []
     var next_tracks: [CssAnimEventTrack] = []
-    var seen: Dict<text, bool> = {}
+    var aligned = true
     var prev_by_key: Dict<text, i64> = {}
-    var ti: i64 = 0
-    while ti < tracks.len():
-        prev_by_key[tracks[ti].key] = ti
-        ti = ti + 1
     for inst in instances:
-        if inst.name == "" or inst.duration_ms <= 0:
+        if inst.script or inst.name == "" or inst.duration_ms <= 0:
             continue
-        val key = inst.target_key + "\u001f" + inst.name
-        if seen.contains_key(key):
-            continue
-        seen[key] = true
+        val j = next_tracks.len()
+        var prev_index: i64 = -1
+        if aligned and j < tracks.len() and _css_anim_track_matches(tracks[j], inst):
+            prev_index = j
+        else:
+            if aligned:
+                aligned = false
+                var ti: i64 = 0
+                while ti < tracks.len():
+                    prev_by_key[tracks[ti].key] = ti
+                    ti = ti + 1
+            prev_index = prev_by_key.get(inst.target_key + "\u001f" + inst.name) ?? -1
         var phase: i64 = -1
-        val prev_index = prev_by_key.get(key) ?? -1
         if prev_index >= 0:
             phase = tracks[prev_index].phase
-        val local_ms = if inst.paused: inst.paused_elapsed_ms else: now_ms - (epoch_ms + inst.start_time_ms)
+        val start_mono = epoch_ms + inst.start_time_ms
+        val local_ms = if inst.paused: inst.paused_elapsed_ms else: now_ms - start_mono
         val active = local_ms - inst.delay_ms
         val total_ms = browser_css_animation_total_ms(inst)
-        var active_ms: i64 = if active > 0: active else: 0
-        if total_ms >= 0 and active_ms > total_ms:
-            active_ms = total_ms
+        val old_phase = phase
         if active >= 0 and phase != -2:
             val start_elapsed = if inst.delay_ms < 0: 0 - inst.delay_ms else: 0
             if total_ms >= 0 and active >= total_ms:
@@ -137,13 +173,27 @@ pub fn browser_css_animation_event_step(
                 elif iter > phase:
                     events.push(_css_anim_event(inst.target_key, "animationiteration", inst.name, iter * inst.duration_ms))
                     phase = iter
+        if prev_index >= 0:
+            val prev = tracks[prev_index]
+            if (phase == old_phase and prev.start_mono_ms == start_mono and
+                prev.delay_ms == inst.delay_ms and prev.total_ms == total_ms and
+                prev.paused == inst.paused and prev.paused_elapsed_ms == inst.paused_elapsed_ms):
+                next_tracks.push(prev)
+                continue
         next_tracks.push(CssAnimEventTrack(
-            key: key, target_key: inst.target_key, name: inst.name,
-            phase: phase, active_ms: active_ms
+            key: inst.target_key + "\u001f" + inst.name,
+            target_key: inst.target_key, name: inst.name, phase: phase,
+            start_mono_ms: start_mono, delay_ms: inst.delay_ms,
+            total_ms: total_ms, paused: inst.paused,
+            paused_elapsed_ms: inst.paused_elapsed_ms
         ))
-    for tr in tracks:
-        if not seen.contains_key(tr.key) and tr.phase >= 0:
-            events.push(_css_anim_event(tr.target_key, "animationcancel", tr.name, tr.active_ms))
+    if not (aligned and next_tracks.len() == tracks.len()):
+        var live: Dict<text, bool> = {}
+        for tr in next_tracks:
+            live[tr.key] = true
+        for tr in tracks:
+            if tr.phase >= 0 and not live.contains_key(tr.key):
+                events.push(_css_anim_event(tr.target_key, "animationcancel", tr.name, tr.active_ms_at(cancel_ms)))
     CssAnimEventStep(events: events, tracks: next_tracks)
 
 # ---------------------------------------------------------------------------
@@ -160,6 +210,7 @@ enum CSSValue:
     Url(v: text)
     Function(name: text, args: [CSSValue])
     List(values: [CSSValue])
+    Transform(parts: [TransformPart])
     Var(name: text, fallback: CSSValue?)
     Inherit
     Initial
@@ -186,6 +237,11 @@ enum AnimationState:
 # ---------------------------------------------------------------------------
 # Fill mode — what styles apply before/after animation.
 # ---------------------------------------------------------------------------
+
+# Whether a keyframe's own animation-timing-function shapes its segment.
+enum KeyframeEasing:
+    Ignored
+    PerKeyframe
 
 enum FillMode:
     None
@@ -493,6 +549,20 @@ fn interpolate(from: CSSValue, to: CSSValue, progress: f64) -> CSSValue:
                         CSSValue.Percentage(v: fv)
                     else:
                         to
+        CSSValue.Transform(from_parts):
+            match to:
+                CSSValue.Transform(to_parts):
+                    if val Some(parts) = interpolate_transform_parts(from_parts, to_parts, progress):
+                        CSSValue.Transform(parts: parts)
+                    elif progress < 0.5:
+                        from
+                    else:
+                        to
+                _:
+                    if progress < 0.5:
+                        from
+                    else:
+                        to
         _:
             if progress < 0.5:
                 from
@@ -542,7 +612,9 @@ pub fn apply_direction(progress: f64, direction: PlayDirection, iteration: i64) 
 
 # Interpolate between keyframes at a given progress [0.0, 1.0].
 # Finds the two surrounding keyframes and interpolates their properties.
-pub fn sample_keyframes(node_id: i64, keyframes: [Keyframe], progress: f64) -> [StyleUpdate]:
+# `keyframe_easing` applies a keyframe's own animation-timing-function to the
+# segment it starts; only script animations ask for it.
+pub fn sample_keyframes(node_id: i64, keyframes: [Keyframe], progress: f64, keyframe_easing: KeyframeEasing = KeyframeEasing.Ignored) -> [StyleUpdate]:
     var updates: [StyleUpdate] = []
 
     if keyframes.len() == 0:
@@ -594,6 +666,12 @@ pub fn sample_keyframes(node_id: i64, keyframes: [Keyframe], progress: f64) -> [
     var local_t = 0.0
     if range > 0.0:
         local_t = (progress - from_offset) / range
+    if keyframe_easing == KeyframeEasing.PerKeyframe:
+        if val Some(decl) = _keyframe_timing_decl(from_props):
+            local_t = evaluate_timing(
+                parse_timing_function(animation_css_value_text(decl.value)) ?? TimingFunction.Linear,
+                local_t, false
+            )
 
     for from_decl in from_props:
         for to_decl in to_props:
@@ -605,18 +683,28 @@ pub fn sample_keyframes(node_id: i64, keyframes: [Keyframe], progress: f64) -> [
 
     updates
 
+fn _keyframe_timing_decl(props: [CSSDeclaration]) -> CSSDeclaration?:
+    for decl in props:
+        if decl.property == "animation-timing-function":
+            return Some(decl)
+    None
+
 pub fn sample_keyframes_with_underlying(
     node_id: i64, keyframes: [Keyframe], progress: f64,
-    underlying: [CSSDeclaration]
+    underlying: [CSSDeclaration], keyframe_easing: KeyframeEasing = KeyframeEasing.Ignored
 ) -> [StyleUpdate]:
-    var updates = sample_keyframes(node_id, keyframes, progress)
+    var updates = sample_keyframes(node_id, keyframes, progress, keyframe_easing)
     for base in underlying:
         var property_frames: [Keyframe] = []
         for keyframe in keyframes:
             for declaration in keyframe.properties:
                 if declaration.property == base.property:
+                    var frame_props = [declaration]
+                    if keyframe_easing == KeyframeEasing.PerKeyframe:
+                        if val Some(timing_decl) = _keyframe_timing_decl(keyframe.properties):
+                            frame_props.push(timing_decl)
                     property_frames.push(Keyframe.create(
-                        keyframe.offset, [declaration]
+                        keyframe.offset, frame_props
                     ))
         if property_frames.len() > 0:
             var frames: [Keyframe] = []
@@ -626,7 +714,7 @@ pub fn sample_keyframes_with_underlying(
                 frames.push(keyframe)
             if property_frames[property_frames.len() - 1].offset < 1.0:
                 frames.push(Keyframe.create(1.0, [base]))
-            val sampled = sample_keyframes(node_id, frames, progress)
+            val sampled = sample_keyframes(node_id, frames, progress, keyframe_easing)
             if sampled.len() > 0:
                 var replaced = false
                 var update_index = 0
@@ -662,6 +750,7 @@ pub fn animation_css_value_text(value: CSSValue) -> text:
         CSSValue.Url(v): "url(\"{v}\")"
         CSSValue.Function(name, _): name
         CSSValue.List(_): ""
+        CSSValue.Transform(parts): transform_parts_text(parts)
         CSSValue.Var(name, _): "var({name})"
         CSSValue.Inherit: "inherit"
         CSSValue.Initial: "initial"
