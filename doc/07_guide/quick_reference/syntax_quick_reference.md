@@ -1030,6 +1030,8 @@ val query = user_input.presence_trimmed ?? "default search"
 For a Result, use `if val value = result.ok.?:` or match `Ok` / `Err`
 explicitly. A bare `if val value = result:` or `while val value = result:`
 is an error; it does not select the Ok payload or bind the whole Result.
+`result ?? d` drops the error value; write `result.ok ?? d`
+(`[W-RESULT-COALESCE]`, a warning now, later an error).
 
 ```text
 # Result.ok returns Option, Result.err returns Option
