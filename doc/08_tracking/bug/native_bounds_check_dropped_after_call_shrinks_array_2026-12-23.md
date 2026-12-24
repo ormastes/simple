@@ -1,6 +1,6 @@
 # Native: a read past the end of an array that a function made shorter gives 0
 
-**Status:** VERIFICATION PENDING (P1; repaired in source, closes when a Phase 3 binary built from it stops)
+**Status:** VERIFICATION PENDING (P1; repaired in source, closes when an admitted Stage 2 that contains e4279b4317f stops, LLVM and Cranelift; see the row)
 **Date:** 2026-12-23
 
 ```
