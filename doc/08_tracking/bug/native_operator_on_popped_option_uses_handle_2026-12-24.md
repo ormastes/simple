@@ -1,6 +1,6 @@
 # An operator on the untested result of `pop()` uses the option, not its value
 
-**Status:** OPEN (P1, silent wrong value in native code)
+**Status:** VERIFICATION PENDING (P1, silent wrong value in native code; repaired in source, no Phase 3 binary measured)
 **Date:** 2026-12-24
 
 ```
@@ -18,3 +18,6 @@ print popped([1, 2])      # expected 7
 
 Decision 21: a binding that was not tested is a plain `T` place, so the value is taken out of the option, and an absent one stops.
 `d.pop()! + 5` and `(d.pop() ?? 0) + 5` are right.
+
+Repaired by the native part of decision 21: in a place of type `T` the accessor stops on an empty array ("pop on empty array") and gives the element; an
+element of a `list` or `[T]` stays the tagged word that `d[i]` gives. Spec: `test/01_unit/compiler/mir/array_accessor_absent_native_spec.spl`.

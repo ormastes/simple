@@ -16,7 +16,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -77,6 +77,18 @@ fn interp_single_char_code_point(s: text) -> i64?:
         return Some(cp)
     None
 
+fn interp_open_present(v: Value, span: Span) -> Result<Value, BackendError>:
+    """`v!`."""
+    match v:
+        case Value.Result(ok, _):
+            if val o = ok:
+                return Ok(o)
+            Err(BackendError.runtime_error("unwrap of Err", Some(span)))
+        case _:
+            if interp_absent(v):
+                return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+            Ok(interp_present_inner(v))
+
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
     match v:
@@ -133,12 +145,10 @@ fn interp_read_option(found: Value) -> Value:
 fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
     """interp_read_option for `pop`, `first` and `last`, which have marked the
     accessor (env.mark_array_accessor) for a place of type T. The array was
-    not empty, so such a place must not stop with "last on empty array" on a
-    stored nil or None: the mark becomes "nil" for a stored nil (the place
-    gets the nil, interp_open_accessor) and is dropped for a stored None (the
-    place gets that None)."""
+    not empty, so a stored nil or None drops the mark: the read is None, and
+    a plain place must not stop on it with "last on empty array"."""
     match found:
-        case Value.Nil: ctx.env.mark_array_accessor("nil")
+        case Value.Nil: ctx.env.take_array_accessor()
         case Value.Option(found_inner):
             if found_inner.is_none(): ctx.env.take_array_accessor()
         case _: ()
@@ -163,8 +173,7 @@ fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
     """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`
     or `a.last()` on an array."""
     if not interp_is_accessor_call(e): return false
-    val marked = ctx.env.take_array_accessor()
-    marked != "" and marked != "nil"
+    ctx.env.take_array_accessor() != ""
 
 fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
     if interp_absent(v):
@@ -203,10 +212,7 @@ fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value,
     """The element for a direct array accessor call in a place of type T
     (decision 21); any other value as it is."""
     if not interp_is_option(v) or not interp_is_accessor_call(e): return Ok(v)
-    val marked = ctx.env.take_array_accessor()
-    # A stored nil of a `[T?]` array (interp_read_accessor), not an empty array.
-    if marked == "nil": return Ok(Value.Nil)
-    if marked != "": interp_open_element(e, v) else: Ok(v)
+    if ctx.env.take_array_accessor() != "": interp_open_element(e, v) else: Ok(v)
 
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
@@ -389,16 +395,7 @@ impl InterpreterBackendImpl:
         Ok(payload)
 
     fn eval_unwrap(base: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val v = self.eval_expr(base, ctx)?
-        match v:
-            case Value.Result(ok, err):
-                if val o = ok:
-                    return Ok(o)
-                return Err(BackendError.runtime_error("unwrap of Err", Some(span)))
-            case _:
-                if interp_absent(v):
-                    return Err(BackendError.runtime_error("unwrap of None", Some(span)))
-                Ok(interp_present_inner(v))
+        interp_open_present(self.eval_expr(base, ctx)?, span)
 
     fn eval_try(inner: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         """`expr?`: an Err/None returns from the enclosing function."""
@@ -797,7 +794,7 @@ impl InterpreterBackendImpl:
         val tm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, receiver, args, ctx) else: interp_no_plan()
         for arg in args:
             val arg_t: HirCallArg = arg
-            if interp_copyout_is_index(arg_t.value) and self.copyout_computed_index(arg_t.value):
+            if interp_copyout_pin_candidate(arg_t.value) and self.copyout_computed_index(arg_t.value):
                 val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
                 arg_values.push(captured.value)
                 tm_pargs = self.copyout_replace_arg(tm_pargs, args, tm_i, captured.place)

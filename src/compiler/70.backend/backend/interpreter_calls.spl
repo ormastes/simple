@@ -43,6 +43,7 @@ use compiler.backend.interpreter_aop_weave.*
 use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_present_inner}
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+use compiler.backend.interpreter_places.{interp_opened_base}
 use compiler.backend.interpreter_place_args.{
     interp_plain_var_arg, interp_pure_place_arg, interp_xfer_simple_arg, interp_pure_or_lit_arg,
     interp_extract_place_chain_v1, interp_format_place_chain_key_v1, interp_step_struct_field_v1,
@@ -522,15 +523,8 @@ fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
     match e.kind:
         case HirExprKind.Index(_, _): true
         case HirExprKind.Field(_, _, _): true
-        case _: false
-
-fn interp_copyout_is_index(e: HirExpr) -> bool:
-    """Gate for copyout_computed_index at every call argument. Discriminant
-    only, so the seed keeps this a read-only leaf (no entry copy of `e`);
-    copyout_computed_index binds the Index payload and deep-copies its
-    HirExpr argument on entry, which every argument paid before."""
-    match e.kind:
-        case HirExprKind.Index(_, _): true
+        case HirExprKind.Unwrap(_): true
+        case HirExprKind.MethodCall(_, _, _, MethodResolution.Unresolved): true
         case _: false
 
 # ---- Does a callee write a parameter? (transfer only into writers) ----
@@ -1095,7 +1089,11 @@ fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
                 if not interp_copyout_index_is_plain(ix):
                     impure = true
                 cur = ib
-            case _: return false
+            case _:
+                if val opened = interp_opened_base(cur):
+                    cur = opened
+                else:
+                    return false
     false
 
 fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
@@ -3732,8 +3730,6 @@ impl InterpreterBackendImpl:
                 case HirTypeKind.TypeParam(_, _): true
                 case _: interp_is_plain_slot(fn_.return_type, ctx)
             if is_direct and opens:
-                # A stored nil of a `[T?]` array, not an empty one (interp_read_accessor).
-                if accessor == "nil": return Ok(Value.Nil)
                 if interp_absent(result):
                     return Err(BackendError.runtime_error("{accessor} on empty array", Some(fn_.span)))
                 return Ok(interp_present_inner(result))
