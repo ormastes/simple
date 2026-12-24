@@ -21,7 +21,7 @@ use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.block_types.{span_new}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.frontend.desugar.suspension_analysis.{SuspensionPoint, SuspensionAnalysis}
+use compiler.frontend.desugar.suspension_analysis.{SuspensionPoint, SuspensionAnalysis, has_await_expressions}
 use compiler.frontend.desugar.state_enum.{StateEnum, StateVariant}
 use compiler.common.diagnostics.span.{Span}
 
@@ -129,6 +129,11 @@ fn generate_poll_function(
         doc_comment: doc
     )
 
+# Statements are placed around an await by their order in the body. A position
+# does not serve: an await carries none, and statements can share a line.
+fn statement_awaits(stmt: Stmt) -> bool:
+    has_await_expressions(Block(stmts: [stmt], span: stmt.span))
+
 fn generate_state0_arm(
     func_body: Block,
     analysis: SuspensionAnalysis,
@@ -161,8 +166,8 @@ fn generate_state0_arm(
         # Find statements before the first suspension point and include them
         var pre_await_stmts: [Stmt] = []
         for stmt in func_body.stmts:
-            if stmt.span.start < first_sp.span.start:
-                pre_await_stmts = pre_await_stmts.push(stmt)
+            if statement_awaits(stmt): break
+            pre_await_stmts = pre_await_stmts.push(stmt)
         body_stmts = body_stmts + pre_await_stmts
 
         val future_binding = Stmt(
@@ -324,8 +329,8 @@ fn generate_ready_arm(
         # Extract statements from func_body that come after the last suspension point
         var post_await_stmts: [Stmt] = []
         for stmt in func_body.stmts:
-            if stmt.span.start > sp.span.start:
-                post_await_stmts = post_await_stmts.push(stmt)
+            if statement_awaits(stmt): post_await_stmts = []
+            else: post_await_stmts = post_await_stmts.push(stmt)
         body_stmts = body_stmts + post_await_stmts
 
         # Determine final return value: use the last expression from post-await

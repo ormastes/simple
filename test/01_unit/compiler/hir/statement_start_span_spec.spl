@@ -1,0 +1,65 @@
+"""
+# A HIR statement starts at its first character
+
+A warning names the place of the statement that it is about. An `elif` arm has
+its own place, since it is no statement.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn inner(e: HirExpr) -> [text]:
+    match e.kind:
+        case IfChain(arms, tail):
+            var out: [text] = []
+            for a in arms: out = out + ["arm {a.span.line}:{a.span.col}"] + places(a.then_)
+            if val b = tail: out = out + places(b)
+            out
+        case MatchCase(_, arms):
+            var out: [text] = []
+            for a in arms: out = out + places(a.body)
+            out
+        case While(_, b, _): places(b)
+        case For(_, _, b, _): places(b)
+        case _: []
+
+# "line:col" of every statement in source order; the value of a block too.
+fn places(b: HirBlock) -> [text]:
+    var out: [text] = []
+    for s in b.stmts:
+        out.push("{s.span.line}:{s.span.col}")
+        match s.kind:
+            case Expr(e): out = out + inner(e)
+            case _: ()
+    if b.has: out = out + ["{b.value.span.line}:{b.value.span.col}"] + inner(b.value)
+    out
+
+fn shown(body: text) -> text:
+    val module = parse_full_frontend("fn f(p: [i64], k: i64) -> i64:\n" + body, "s.spl", "s.spl", Logger(level: 0))
+    var lowering = HirLowering.with_filename("s.spl")
+    val hir = lowering.lower_module(module)
+    for f in hir.functions.values():
+        if f.name == "f": return places(f.body).join(" ")
+    "no function"
+
+describe "the place of a HIR statement":
+    it "is the start of a call, a store and a compound store":
+        expect(shown("    p.push(1)\n    p[0] = 2\n    p[0] += 3\n    return 0\n")).to_equal("2:5 3:5 4:5 5:5")
+
+    it "is the keyword of a declaration, a return and a loop":
+        expect(shown("    val x = k\n    var y =\n        k\n    while y > 3:\n        y = y - 1\n    for i in 0..k:\n        p.push(i)\n    return x\n")).to_equal("2:5 3:5 5:5 6:9 7:5 8:9 9:5")
+
+    it "is the keyword of an if and of each elif":
+        expect(shown("    if k > 1:\n        return 1\n    elif k > 0:\n        return 2\n    else:\n        return 3\n    return 4\n")).to_equal("2:5 arm 2:5 3:9 arm 4:5 5:9 7:9 8:5")
+
+    it "is behind the colon in a body on one line and behind a semicolon":
+        expect(shown("    if k == 1: p.push(1)\n    p.push(2); p[0] = 3\n    return 0\n")).to_equal("2:5 arm 2:5 2:16 3:5 3:16 4:5")
+
+    it "is behind the colon in a match arm":
+        expect(shown("    match k:\n        case 1: p.push(7)\n        case _: p[0] = 8\n    return 0\n")).to_equal("2:5 3:17 4:17 5:5")
+
+    it "is the start of the statement for a variable named match":
+        expect(shown("    var match = [1]\n    match[0] = 2\n    match[0] += 3\n    return 0\n")).to_equal("2:5 3:5 4:5 5:5")
