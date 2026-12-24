@@ -1,0 +1,57 @@
+use std.spec.*
+use compiler.types.associated_types_defs.{HirType, TraitRef, AssocTypeDef, TraitDefEx, Obligation}
+use compiler.types.associated_types_solvers.{ImplBlockEx, ImplValidator}
+
+# A loop over a Dict with one name gives the key or the (key, value) pair,
+# depending on the engine, so these modules must ask for the keys
+# (for_over_dict_with_one_name_differs_between_engines_2026-12-23).
+
+fn collection_trait() -> TraitDefEx:
+    var trait_def = TraitDefEx.new("Collection")
+    trait_def.add_assoc_type(AssocTypeDef.new("Item"))
+    trait_def.add_assoc_type(AssocTypeDef.new("Index"))
+    trait_def
+
+fn range_impl() -> ImplBlockEx:
+    var block = ImplBlockEx.new(TraitRef.new("Collection"), HirType.Named(name: "Range"))
+    block.add_assoc_type_impl("Item", HirType.Int)
+    block
+
+fn range_obligation() -> Obligation:
+    Obligation.new(HirType.Named(name: "Range"), TraitRef.new("Collection"))
+
+describe "associated type names":
+    it "are stored under their own name":
+        expect(collection_trait().has_assoc_type("Item")).to_equal(true)
+        expect(range_impl().has_assoc_type_impl("Item")).to_equal(true)
+        expect(range_impl().get_assoc_type_impl("Item").to_string()).to_equal("i32")
+
+    it "match an obligation without constraints":
+        expect(range_impl().matches_obligation(range_obligation())).to_equal(true)
+
+    it "match an obligation whose constraint names the same type":
+        var obligation = range_obligation()
+        obligation.add_assoc_constraint("Item", HirType.Int)
+        expect(range_impl().matches_obligation(obligation)).to_equal(true)
+
+    it "refuse an obligation whose constraint names another type":
+        var obligation = range_obligation()
+        obligation.add_assoc_constraint("Item", HirType.Str)
+        expect(range_impl().matches_obligation(obligation)).to_equal(false)
+
+    it "are printed in an obligation":
+        var obligation = range_obligation()
+        obligation.add_assoc_constraint("Item", HirType.Int)
+        expect(obligation.to_string()).to_equal("Range: Collection<Item=i32>")
+
+    it "name exactly the missing implementations":
+        val missing = ImplValidator.new(collection_trait()).find_missing_assoc_types(range_impl())
+        expect(missing.len()).to_equal(1)
+        expect(missing[0]).to_equal("Index")
+
+    it "make an impl complete only when all are implemented":
+        val validator = ImplValidator.new(collection_trait())
+        var block = range_impl()
+        expect(validator.validate_completeness(block)).to_equal(false)
+        block.add_assoc_type_impl("Index", HirType.Int)
+        expect(validator.validate_completeness(block)).to_equal(true)
