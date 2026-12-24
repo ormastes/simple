@@ -16,6 +16,7 @@ program is compiled by this tree, linked and run.
 use std.spec.{describe, it, expect}
 use std.io_runtime.{host_os}
 use test.helpers.array_element_program.{ae_run}
+use test.helpers.native_program_run.{native_program_output}
 use test.helpers.native_modules_run.{native_modules_output}
 
 describe "a lambda without written types, as a value":
@@ -125,6 +126,8 @@ describe "a lambda outside a function body":
         expect(ae_run("val TT: (fn(text) -> text, i64) = (\\s: s + \"t\", 5)\nfn main() -> i64:\n    val f: fn(text) -> text = TT.0\n    print f(\"x\")\n    print \"\{TT.1\}\"\n    0\n", "mlam_tup_text")).to_equal("xt\n5\n")
         expect(ae_run("val O: (fn(text) -> text)? = Some(\\s: s + \"o\")\nfn main() -> i64:\n    if val f = O:\n        print f(\"x\")\n    0\n", "mlam_opt_text")).to_equal("xo\n")
         expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nvar UP: fn(text) -> text = \\s: s + \"v\"\nfn main() -> i64:\n    print at(UP)\n    0\n", "mlam_var_text")).to_equal("xv\n")
+        expect(ae_run("fn af(f: fn(f64) -> f64) -> f64: f(1.5)\nvar H: fn(f64) -> f64 = \\x: x * 2.0\nfn main() -> i64:\n    print \"\{af(H)\}\"\n    0\n", "mlam_var_f64")).to_equal("3.0\n")
+        expect(ae_run("var FS: [fn(text) -> text] = [\\s: s + \"a\", \\s: s + \"b\"]\nfn main() -> i64:\n    val f = FS[1]\n    print f(\"x\")\n    0\n", "mlam_var_list")).to_equal("xb\n")
         expect(ae_run("fn none_of(f: fn(i64) -> i64) -> i64: 0\nval Q: i64 = none_of(CALLS) + 1\nval CALLS: fn(i64) -> i64 = \\n: if n == 0: 0 else: Q\nfn main() -> i64:\n    print \"\{Q\}\"\n    0\n", "mlam_fixture")).to_equal("1\n")
 
     it "takes the type of the parameter or the field that it is the default of":
@@ -154,3 +157,32 @@ describe "a lambda outside a function body":
             return
         expect(native_modules_output(["pkg.lib", "pkg.app"], ["fn at(f: fn(text) -> text) -> text: f(\"x\")\nval UP = \\s: s + \"!\"\npub fn go() -> text: at(UP)\n", "use pkg.lib.\{go\}\nfn main() -> i64:\n    print go()\n    0\n"], "mlam_imp_owner_use")).to_equal("x!\n")
         expect(native_modules_output(["pkg.lib", "pkg.app"], ["pub val FS: [fn(i64) -> i64] = [\\n: n + 1, \\n: n * 2]\n", "use pkg.lib.\{FS\}\nfn main() -> i64:\n    val f = FS[1]\n    print \"\{f(4)\}\"\n    0\n"], "mlam_imp_list")).to_equal("8\n")
+
+    it "is refused where its use names no type and its words are no integers":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn ag<T>(f: fn(T) -> T, v: T) -> T: f(v)\nval UP = \\s: s + \"!\"\nfn main():\n    print ag(UP, \"x\")\n", "mlam_generic")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("fn ag<T>(f: fn(T) -> T, v: T) -> T: f(v)\nval UP = \\s: s + \"!\"\nval R: text = ag(UP, \"x\")\nfn main():\n    print R\n", "mlam_genvalue")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("fn ag<T>(f: fn(T) -> T, v: T) -> T: f(v)\nval UP = \\s: s + 1\nfn main() -> i64:\n    print \"\{ag(UP, 4)\}\"\n    0\n", "mlam_genint")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("val UP = \\s: s + \"!\"\nfn main():\n    val t = (UP, 1)\n    print t[0](\"x\")\n", "mlam_bodytuple")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("val UP = \\s: s\nfn main():\n    val t = (UP, 1)\n    print t[0](\"x\")\n", "mlam_bodysame")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nvar UP = \\s: s + \"v\"\nfn main():\n    print at(UP)\n", "mlam_vartext")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+        expect(ae_run("val INC = \\n: n + 1\nfn main():\n    val t = (INC, 1)\n    print \"\{t[0](4)\}\"\n", "mlam_bodyint")).to_equal("5\n")
+
+    it "in the body of a module lambda is typed by its use or refused":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn ap(f: fn(i64) -> i64) -> i64: f(4)\nval F: fn(i64) -> i64 = \\n:\n    val g = \\m: m * 10\n    g(n) + 1\nfn main() -> i64:\n    print \"\{ap(F)\}\"\n    0\n", "mlam_nest_icall")).to_equal("41\n")
+        expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nval F: fn(text) -> text = \\q:\n    val g = \\s: s + \"!\"\n    g(q) + \"?\"\nfn main() -> i64:\n    print at(F)\n    0\n", "mlam_nest_tcall")).to_equal("x!?\n")
+        expect(ae_run("fn ap(f: fn(i64) -> i64) -> i64: f(4)\nfn a2(f: fn(i64) -> i64) -> i64: f(2)\nval F: fn(i64) -> i64 = \\n:\n    val g = \\m: m * 10\n    a2(g) + n\nfn main() -> i64:\n    print \"\{ap(F)\}\"\n    0\n", "mlam_nest_ipass")).to_equal("24\n")
+        expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nfn a2(f: fn(text) -> text) -> text: f(\"z\")\nval F: fn(text) -> text = \\q:\n    val g = \\s: s + \"!\"\n    a2(g) + q\nfn main() -> i64:\n    print at(F)\n    0\n", "mlam_nest_tpass")).to_equal("z!x\n")
+        expect(ae_run("fn ap(f: fn(i64) -> i64) -> i64: f(4)\nval F: fn(i64) -> i64 = \\n:\n    val g = \\m: m * 10\n    val t = (g, 1)\n    t[0](n)\nfn main() -> i64:\n    print \"\{ap(F)\}\"\n    0\n", "mlam_nest_ituple")).to_equal("40\n")
+        expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nval F: fn(text) -> text = \\q:\n    val g = \\s: s + \"!\"\n    val t = (g, 1)\n    t[0](q)\nfn main() -> i64:\n    print at(F)\n    0\n", "mlam_nest_ttuple")).to_contain("the function type of the lambda in `g` is not known where it is used")
+        expect(ae_run("fn at(f: fn(text) -> text) -> text: f(\"x\")\nval F: fn(text) -> text = \\q:\n    val t = (\\s: s, 1)\n    t[0](q)\nfn main() -> i64:\n    print at(F)\n    0\n", "mlam_nest_tsame")).to_contain("the function type of this lambda is not known here")
+
+    it "in a script variable that is assigned again reaches a function or is refused":
+        if host_os() != "linux":
+            return
+        expect(native_program_output("fn ap(f: fn(i64) -> i64) -> i64: f(4)\nvar H = \\n: n + 1\nfn go() -> i64: ap(H)\nprint \"\{go()\}\"\nH = \\n: n * 5\nprint \"\{go()\}\"\n", "mlam_script_int")).to_contain("`H` starts with a lambda and more than one function is used in its place")
+        expect(native_program_output("fn ap(f: fn(i64) -> i64) -> i64: f(4)\nvar H: fn(i64) -> i64 = \\n: n + 1\nfn go() -> i64: ap(H)\nprint \"\{go()\}\"\nH = \\n: n * 5\nprint \"\{go()\}\"\n", "mlam_script_tint")).to_equal("5\n20\n")
+        expect(native_program_output("fn at(f: fn(text) -> text) -> text: f(\"x\")\nvar UP: fn(text) -> text = \\s: s + \"a\"\nfn go() -> text: at(UP)\nprint go()\nUP = \\s: s + \"b\"\nprint go()\n", "mlam_script_text")).to_equal("xa\nxb\n")

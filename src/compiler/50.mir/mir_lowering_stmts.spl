@@ -4634,17 +4634,72 @@ impl MirLowering:
         self.outside_function_body = caller
         lowered
 
+    fn module_value_type_v1(symbol_id: i64, span: Span) -> HirType:
+        """The type of a module value, for the lambdas in its initializer; Error
+        where none is known."""
+        if val symbol = self.symbols.get_symbol_raw(symbol_id):
+            if val known = symbol.type_:
+                return known
+        HirType(kind: HirTypeKind.Error, span: span)
+
     fn untyped_use_lambda_v1(symbol_id: i64) -> HirExpr?:
         """The lambda that a local `val g = \\x: ..` or a module `val` of this
         module names. Each typed use of it lifts it again with that type."""
         if self.lambda_bindings.has(symbol_id):
             return Some(self.lambda_bindings[symbol_id])
-        if not self.global_const_exprs.has(symbol_id) or self.symbol_is_reassignable(symbol_id):
+        if self.module_var_ids.has(symbol_id): None else: self.module_lambda_v1(symbol_id)
+
+    fn module_lambda_v1(symbol_id: i64) -> HirExpr?:
+        """The lambda that a `val` or `var` of this module starts with."""
+        if not self.global_const_exprs.has(symbol_id):
             return None
         val value: HirExpr = self.global_const_exprs[symbol_id]
         match value.kind:
             case HirExprKind.Lambda(_, _, _): Some(value)
             case _: None
+
+    me lambda_words_are_no_integers_v1(lam: HirExpr, unknown: bool) -> bool:
+        """The body gives text or a float, so the i64 ABI of an untyped lambda
+        would read its words wrong; `unknown` where the body does not say."""
+        match lam.kind:
+            case HirExprKind.Lambda(_, body, _):
+                if val given = self.infer_lambda_body_return_hir_type_v1(body):
+                    return match given.kind:
+                        case HirTypeKind.Str | HirTypeKind.Float(_): true
+                        case _: false
+            case _: ()
+        unknown
+
+    me lambda_type_is_missing_v1(lam: HirExpr) -> bool:
+        """Whether an untyped lambda is an error where it stands. Outside a body
+        only one that cannot have the i64 ABI is; a module `val` is judged at
+        its uses, which can give it a type."""
+        if not self.outside_function_body:
+            return true
+        # Inside the body of a module lambda only a proven integer passes.
+        if not self.lambda_words_are_no_integers_v1(lam, self.lambda_scope_body.len() > 0):
+            return false
+        for symbol_id in self.global_const_exprs.keys():
+            val value: HirExpr = self.global_const_exprs[symbol_id]
+            if value.span.start == lam.span.start and value.span.end == lam.span.end and self.untyped_use_lambda_v1(symbol_id) != None:
+                return false
+        true
+
+    me refuse_open_module_lambda_v1(value: HirExpr, declared: HirType):
+        """An untyped module lambda for `f: fn(T) -> T`: nothing gives it the
+        type that stands for `T`, and its words would be read wrong."""
+        val symbol_id = match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+            case _: -1
+        if symbol_id < 0 or not self.hir_type_mentions_type_param(declared, self.symbols):
+            return
+        if val lam = self.module_lambda_v1(symbol_id):
+            if self.resolve_lambda_binding_hir_type_v1(lam, self.lambda_variable_type_v1(symbol_id, None)) == None:
+                self.refuse_untyped_module_lambda_v1(symbol_id, value.span)
+
+    me refuse_untyped_module_lambda_v1(symbol_id: i64, span: Span):
+        val name = self.symbols.symbol_display_name(SymbolId(id: symbol_id), "")
+        self.error_fatal("the function type of the module lambda `{name}` is not known where it is used: write the type, for example `val {name}: fn(text) -> text`", Some(span))
 
     me bound_untyped_lambda_symbol_v1(value: HirExpr, declared: HirType) -> i64:
         """The symbol of `g` after `val g = \\x: x + v`, when `g` fills a function
@@ -4813,9 +4868,13 @@ impl MirLowering:
             if self.bound_untyped_lambda_symbol_v1(value, value.type_) >= 0:
                 return Some(self.lower_bound_lambda_for_slot_v1(symbol_id, value.type_))
         if not self.lambda_bindings.has(symbol_id):
+            if not self.outside_function_body:
+                if val lam = self.module_lambda_v1(symbol_id):
+                    if self.resolve_lambda_binding_hir_type_v1(lam, self.lambda_variable_type_v1(symbol_id, None)) == None and self.lambda_words_are_no_integers_v1(lam, true):
+                        self.refuse_untyped_module_lambda_v1(symbol_id, value.span)
             return None
         val known: HirType? = self.resolve_lambda_binding_hir_type_v1(self.lambda_bindings[symbol_id], self.lambda_variable_type_v1(symbol_id, None))
-        if known == None and not self.outside_function_body:
+        if known == None and (not self.outside_function_body or self.lambda_words_are_no_integers_v1(self.lambda_bindings[symbol_id], true)):
             val name = self.symbols.symbol_display_name(SymbolId(id: symbol_id), "")
             self.error_fatal("the function type of the lambda in `{name}` is not known where it is used as a value: write the type, for example `val {name}: fn(text) -> text`", Some(value.span))
         None
