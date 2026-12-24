@@ -39,11 +39,23 @@ in SMF", so the limit was known but not recorded.
 Any program compiled to SMF fails when a module it reaches has such a `match`.
 User code cannot avoid it when the `match` is in the standard library.
 
-## Fix direction
+## Fix
 
-Do not emit jump tables for objects that will be packaged as SMF (LLVM function
-attribute `"no-jump-tables"="true"`, or `-fno-jump-tables` on the clang path).
-That covers every module; rewriting single functions as `if`/`elif` does not.
+Every function compiled for an SMF part carries the LLVM attribute
+`"no-jump-tables"="true"` (`llvm_ir_builder_set_no_jump_tables`, set around
+`compile_module_for_smf_part_scoped_v1`). Native objects are unchanged.
+
+An earlier version of this record suggested `-fno-jump-tables` for the clang
+path. That does nothing here: it is a C frontend option and the input is IR.
+Measured with clang 18.1.8, `-x ir`, x86_64 ELF, `-fPIC`, on a dense switch that
+calls (jump table) and one that returns pointers (lookup table):
+
+| option | relocated `.rodata` left at `-O2` |
+|---|---|
+| none | jump table, `.Lreltable` |
+| `-fno-jump-tables` | jump table, `.Lreltable` |
+| `-mllvm -min-jump-table-entries=1000000000` | `.Lreltable` |
+| `"no-jump-tables"="true"` attribute | none |
 
 ## Done when
 
