@@ -1715,6 +1715,39 @@ pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec
     Some(Some(out))
 }
 
+/// Bytes of a `[u8]`, or `None` when `data` is not an array of byte values.
+///
+/// In a mixed link the C runtime owns the arrays: `checked_byte_array_bytes`
+/// does not know them, and C's `rt_array_get` returns a packed byte raw where
+/// Rust's returns a tagged int. So the owner is asked for the layout and packed
+/// bytes are copied, never read through `rt_array_get`.
+pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
+    if let Some(decided) = checked_byte_array_bytes(data) {
+        return decided;
+    }
+    let len = usize::try_from(rt_array_len(data)).ok()?;
+    // The C twin returns `int`, so only the low 32 bits are defined.
+    if rt_array_is_byte_packed(data) as i32 != 0 {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let bytes = rt_array_data_ptr(data) as *const u8;
+        if bytes.is_null() {
+            return None;
+        }
+        return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let value = rt_array_get(data, i as i64);
+        if !value.is_int() {
+            return None;
+        }
+        out.push(u8::try_from(value.as_int()).ok()?);
+    }
+    Some(out)
+}
+
 /// Write bytes into either native representation of Simple `[u8]`.
 pub(crate) fn byte_array_write(value: RuntimeValue, bytes: &[u8]) -> bool {
     let Some(array) = get_typed_ptr_mut::<RuntimeArray>(value, HeapObjectType::Array) else {
@@ -2288,6 +2321,7 @@ pub extern "C" fn rt_typed_words_u32_unchecked(array: RuntimeValue, index: i64) 
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_data_ptr(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).data as i64 }
@@ -2329,6 +2363,7 @@ pub extern "C" fn rt_array_set_len_known_text(header_ptr: i64, len: i64) -> bool
 /// Twin of `rt_array_is_byte_packed` in `src/runtime/runtime_native.c`:
 /// 1 when the array stores packed bytes, else 0 (also for non-arrays).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_is_byte_packed(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).is_byte_packed() as i64 }
