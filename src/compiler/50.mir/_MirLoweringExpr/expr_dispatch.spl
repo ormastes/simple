@@ -104,6 +104,20 @@ fn _sffi_hir_expr_payload_req(tuple: i64, index: i64) -> HirExpr:
 
 # Unset and explicitly-empty environment values are both disabled through the
 # canonical nullable owner.
+# Whether `()` is a legitimate value of the type, so `return ()` may return it.
+fn hir_type_can_hold_unit_v1(declared: HirType) -> bool:
+    match declared.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): true
+        case HirTypeKind.Tuple(items): items.len() == 0
+        case HirTypeKind.Optional(inner): hir_type_can_hold_unit_v1(inner)
+        case _: false
+
+fn hir_expr_is_unit_value_v1(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.UnitLit: true
+        case HirExprKind.TupleLit(items): items.len() == 0
+        case _: false
+
 fn hir_expr_is_scalar_literal(expression: HirExpr) -> bool:
     """A numeric/bool literal, or a negated numeric literal (`-5`, `-1.5`):
     its lowered scalar MIR word proves its type."""
@@ -7346,6 +7360,25 @@ impl MirLowering:
         # else it is the explicit twin of the implicit-tail E-SFFI-016
         # (function_lowering.spl). `main` keeps its backend-owned i64 exit.
         # bug=cranelift_bare_return_in_valued_fn_verifier_2026-11-18
+        # `return ()` in a value-returning function is the unit twin of a bare
+        # `return`: its tuple pointer would leave as the declared value.
+        if val unit_candidate = return_value:
+            if hir_expr_is_unit_value_v1(unit_candidate):
+                val unit_builder = self.builder
+                match unit_builder.current_function:
+                    case Some(unit_fn):
+                        if unit_fn.name == "main":
+                            return_value = None
+                        else:
+                            val unit_declared: HirType? = self.resolved_call_hir_return_type(unit_fn.symbol)
+                            if val unit_type = unit_declared:
+                                if not hir_type_can_hold_unit_v1(unit_type):
+                                    self.error_fatal(
+                                        "E-SFFI-016: `return ()` in non-unit function '" + unit_fn.name + "'; return a value of the declared type",
+                                        Some(unit_fn.span)
+                                    )
+                    case None:
+                        ()
         var bare_return = true
         if val present_rv = value:
             bare_return = false
