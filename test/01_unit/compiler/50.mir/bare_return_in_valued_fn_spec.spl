@@ -81,3 +81,41 @@ describe "bare return in a value-returning function":
         expect(shapes.contains("mir: ")).to_equal(false)
         expect(shapes.contains("ret-void")).to_equal(true)
         expect(shapes.contains("ret-value")).to_equal(false)
+
+    # `return ()` is a bare return with the unit value written out. HIR infers
+    # i64 from the other return or the tail, so MIR must refuse the unit here.
+    it "`return ()` beside `return 5` is refused, not returned as an i64":
+        val src = "fn pick(n: i64):\n    if n <= 0:\n        return ()\n    return 5\n\nfn main() -> i64:\n    pick(1)\n    0\n"
+        expect(ret_shapes_of(src, "pick")).to_contain("E-SFFI-016")
+
+    it "`return ()` beside a value tail is refused":
+        val src = "fn pick(n: i64):\n    if n <= 0:\n        return ()\n    n + 1\n\nfn main() -> i64:\n    pick(1)\n    0\n"
+        expect(ret_shapes_of(src, "pick")).to_contain("E-SFFI-016")
+
+    it "`return ()` in an untyped function without a value is a bare Ret":
+        val src = "fn side(flag: bool):\n    if flag: return ()\n    print \"x\"\n\nfn main() -> i64:\n    side(true)\n    0\n"
+        val shapes = ret_shapes_of(src, "side")
+        expect(shapes.contains("mir: ")).to_equal(false)
+        expect(shapes.contains("ret-void")).to_equal(true)
+        expect(shapes.contains("ret-value")).to_equal(false)
+
+    it "`return ()` in an Any function keeps its value, in an `i64?` function it is refused":
+        val any_src = "fn boxed(n: i64) -> Any:\n    if n == 0: return ()\n    n\n\nfn main() -> i64:\n    boxed(0)\n    0\n"
+        expect(ret_shapes_of(any_src, "boxed")).to_contain("ret-")
+        expect(ret_shapes_of(any_src, "boxed").contains("E-SFFI-016")).to_equal(false)
+        val opt_src = "fn maybe(n: i64) -> i64?:\n    if n == 0: return ()\n    n\n\nfn main() -> i64:\n    maybe(0)\n    0\n"
+        expect(ret_shapes_of(opt_src, "maybe")).to_contain("E-SFFI-016: `return ()`")
+
+    it "`return ()` in a main that declares i64 leaves the exit code to the backend":
+        val src = "fn main() -> i64:\n    if 1 == 2: return ()\n    0\n"
+        val shapes = ret_shapes_of(src, "main")
+        expect(shapes.contains("mir: ")).to_equal(false)
+        expect(shapes.contains("ret-void")).to_equal(true)
+
+    it "`return ()` keeps its value where the declared type names unit by an alias or a union":
+        val alias_src = "type Done = ()\n\nfn finish(n: i64) -> Done:\n    if n == 0: return ()\n    print \"x\"\n\nfn main() -> i64:\n    finish(0)\n    0\n"
+        expect(ret_shapes_of(alias_src, "finish")).to_contain("ret-")
+        expect(ret_shapes_of(alias_src, "finish").contains("E-SFFI-016")).to_equal(false)
+        val union_src = "fn either(n: i64) -> i64 | ():\n    if n == 0: return ()\n    n\n\nfn main() -> i64:\n    either(0)\n    0\n"
+        expect(ret_shapes_of(union_src, "either")).to_contain("ret-")
+        expect(ret_shapes_of(union_src, "either").contains("E-SFFI-016")).to_equal(false)
