@@ -31,16 +31,17 @@ var AE_RUNTIME_OBJECTS: [text] = []
 # numeric_box_kind and core_values_float_bits_v1 of core_values.spl, over the C runtime's boxes.
 val AE_BOX_QUERIES = "#include <string.h>\nlong long rt_string_eq(long long, long long);\nsigned char rt_value_is_float(long long);\ndouble rt_value_as_float(long long);\nlong long numeric_box_kind(long long v) \{ if ((v & 7) != 1 || rt_string_eq(v, v)) return 0; return rt_value_is_float(v) ? 0x464C5431 : 0x494E5431; \}\nlong long core_values_float_bits_v1(long long v, long long fallback) \{ double d; long long bits; if (!rt_value_is_float(v)) return fallback; d = rt_value_as_float(v); memcpy(&bits, &d, 8); return bits; \}\n"
 
-pub fn ae_native_ir(source: text) -> text:
+pub fn ae_native_ir(source: text, frees: bool = false) -> text:
     """LLVM text of `source`, lowered for the runtime bundle that native-build
-    links: without it lowering refuses `d[0] + 1` on a `list`."""
+    links: without it lowering refuses `d[0] + 1` on a `list`.
+    `frees` turns on the release of returned arrays, as the driver does for a build."""
     val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
     env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
-    val ir = ae_lower(source)
+    val ir = ae_lower(source, frees)
     env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
     ir
 
-fn ae_lower(source: text) -> text:
+fn ae_lower(source: text, frees: bool) -> text:
     val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
     if parser_has_errors():
         return "parse: " + parser_get_errors().join("; ")
@@ -50,6 +51,7 @@ fn ae_lower(source: text) -> text:
         return "hir: " + error.message
     # A named target, as in the driver: an unknown one gets no division trap.
     var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = frees
     # The driver registers defaults and declared types in this pass.
     mir_lowering.prescan_module_struct_names({"ae": hir}, "ae")
     val mir = mir_lowering.lower_module(hir)

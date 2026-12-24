@@ -12,7 +12,7 @@ Row: `native_declared_list_local_takes_first_element_kind_2026-12-24`.
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{host_os, file_read}
-use test.helpers.array_element_program.{AE_DIR, ae_run}
+use test.helpers.array_element_program.{AE_DIR, ae_link_run, ae_native_ir, ae_run}
 
 fn ld_place(place: text, literal: text) -> text:
     ae_run("fn main():\n    val d: list = " + literal + "\n    val a: " + place + " = d[0]\n    print \"went on\"\n", "list_declared_place")
@@ -30,6 +30,16 @@ describe "A declared list, native":
         it "takes any kind after a literal or an array of u64, u8, f64, f32 or bool":
             step("Push, store, insert, assignment, fields, parameters and typed variables")
             expect(ae_run(file_read(AE_DIR + "list_declared_u64.spl"), "list_declared_u64")).to_equal(file_read(AE_DIR + "list_declared_u64.txt"))
+        it "keeps no second array when the result of a function becomes a list field":
+            for (element, copies, frees) in [("i64", 0, 0), ("u64", 1, 1)]:
+                step("A [{element}] result: {copies} copy, {frees} free")
+                val made = "struct H:\n    d: list\nfn mk() -> [" + element + "]:\n    var xs: [" + element + "] = []\n    xs.push(5" + element + ")\n    xs\n"
+                val ir = ae_native_ir(made + "fn main():\n    var h = H(d: [1])\n    h.d = mk()\n    h.d.push(\"x\")\n    print \"\{h.d[0]\} \{h.d[1]\}\"\n", true)
+                val body = ir.split("define ").filter(\part: part.contains("rt_array_push") and part.contains(".mk("))[0]
+                # The literal `[1]` makes one array.
+                expect(body.split("@rt_array_new(").len() - 2).to_equal(copies)
+                expect(body.split("@rt_array_free(").len() - 1).to_equal(frees)
+                expect(ae_link_run(ir, "list_fresh_" + element)).to_equal("5 x\n")
         for literal in ["[1, \"x\"]", "[nil, true]", "[\"x\", true]"]:
             it "stops at a bool place for the first element of {literal}":
                 step("The place needs a bool and the element is none")
