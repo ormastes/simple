@@ -22,7 +22,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_option}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_is_mutating_builtin, interp_place_root_runs_code, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
@@ -1527,22 +1527,12 @@ impl InterpreterBackendImpl:
         ctx.env.take_lent_array()
         res
 
-    fn eval_pinned_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool) -> Result<Value, BackendError>:
-        """`box().items.push(v)`: box() runs once, then the method works on a
-        chain that starts at the value it gave."""
-        self.eval_builtin_method(self.pin_place_root(receiver, ctx)?, method_name, args, ctx, span, bracket_slice)
-
     fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
         # A call-computed receiver index runs once; write-backs (um_pin, the
         # mutating builtins) reuse its value.
         var receiver: HirExpr = receiver_in
         if interp_copyout_pin_candidate(receiver_in):
-            if interp_is_mutating_builtin(method_name) and interp_place_root_runs_code(receiver_in):
-                ctx.env.push_scope()
-                val pinned_res = self.eval_pinned_builtin_method(receiver_in, method_name, args, ctx, span, bracket_slice)
-                ctx.env.pop_scope()
-                return pinned_res
             receiver = self.copyout_prepin_expr(receiver_in, ctx)?
         # `name.push(v)` on a plain array variable keeps value semantics without
         # copying per push (eval_named_array_push).
@@ -2511,6 +2501,10 @@ impl InterpreterBackendImpl:
                 if val nb = self.copyout_pin_place(fb, ctx):
                     return Some(interp_hir_expr_with_kind(e, HirExprKind.Field(nb, fname, fres)))
                 None
+            case HirExprKind.Unwrap(ub):
+                if val nu = self.copyout_pin_place(ub, ctx):
+                    return Some(interp_hir_expr_with_kind(e, HirExprKind.Unwrap(nu)))
+                None
             case _: None
 
     fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
@@ -2543,6 +2537,9 @@ impl InterpreterBackendImpl:
                 val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
                 val fout: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Field(nfb, fname, fres))
                 Ok(fout)
+            case HirExprKind.Unwrap(ub):
+                val opened: HirExpr = self.copyout_prepin_place(ub, ctx)?
+                Ok(interp_hir_expr_with_kind(e, HirExprKind.Unwrap(opened)))
             case _: Ok(e)
 
     fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
@@ -2604,6 +2601,8 @@ impl InterpreterBackendImpl:
                     return if vn == "self" or vn == "me": 2 else: 1
                 case HirExprKind.Field(fb, _, _):
                     cur = fb
+                case HirExprKind.Unwrap(ub):
+                    cur = ub
                 case HirExprKind.Index(ib, ix):
                     if not self.copyout_stable_index(ix, ctx):
                         return 0
@@ -2694,7 +2693,7 @@ impl InterpreterBackendImpl:
         match target.kind:
             case HirExprKind.NamedVar(_s, n): name = n
             case HirExprKind.Var(s): name = resolve_sym_name(s, ctx)
-            case HirExprKind.Index(_, _):
+            case HirExprKind.Index(_, _) | HirExprKind.Unwrap(_):
                 return self.store_place(target, value, ctx, span)
             case _: ()
         if name == "":

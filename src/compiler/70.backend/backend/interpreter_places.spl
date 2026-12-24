@@ -4,11 +4,11 @@
 # Stage3/Stage4 surface bounds.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_types.{HirType, MethodResolution, HirTypeKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
@@ -61,15 +61,16 @@ fn interp_place_root_runs_code(place: HirExpr) -> bool:
             case HirExprKind.Index(ib, _):
                 cur = ib
                 chain = true
+            case HirExprKind.Unwrap(ub):
+                cur = ub
+                chain = true
             case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.Unary(_, _): return false
             case _: return chain
     false
 
-fn interp_is_mutating_builtin(method: text) -> bool:
-    """The array and dict methods that store the changed value back."""
-    match method:
-        case "push" | "append" | "pop" | "insert" | "remove" | "extend" | "concat": true
-        case "clear" | "reverse" | "sort" | "set" | "write_span" | "fill_span": true
+fn interp_is_builtin_collection(resolution: MethodResolution) -> bool:
+    match resolution:
+        case MethodResolution.BuiltinCollection(_): true
         case _: false
 
 fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
@@ -948,15 +949,35 @@ impl InterpreterBackendImpl:
             case HirExprKind.Index(ib, ix):
                 val index_base: HirExpr = self.pin_place_root(ib, ctx)?
                 Ok(interp_hir_expr_with_kind(place, HirExprKind.Index(index_base, ix)))
+            case HirExprKind.Unwrap(ub):
+                val opened: HirExpr = self.pin_place_root(ub, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.Unwrap(opened)))
             case _:
                 val root = self.eval_expr(place, ctx)?
                 val name = if interp_receiver_is_temporary(place.kind): INTERP_TEMP_ROOT else: INTERP_HELD_ROOT
                 ctx.env.define(name, root)
                 Ok(interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), name)))
 
+    fn eval_pinned_method_call(call: HirExpr, receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, ctx: EvalContext) -> Result<Value, BackendError>:
+        """`held().r.bump()`: held() runs once and the method works on a place
+        that starts at the value it gave, so a change to `r` is stored there."""
+        val pinned: HirExpr = self.pin_place_root(receiver, ctx)?
+        self.eval_expr(interp_hir_expr_with_kind(call, HirExprKind.MethodCall(pinned, method, args, resolution)), ctx)
+
     fn assign_pinned_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         val pinned = self.copyout_prepin_expr(self.pin_place_root(place, ctx)?, ctx)?
         self.assign_compound_place(pinned, op, value, ctx, span)
+
+    fn store_opened_place(opt_place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        """Store through `o!`: `o` keeps its form, Some(..) or the bare value."""
+        val held = self.eval_expr(opt_place, ctx)?
+        match held:
+            case Value.Result(_, _):
+                Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
+            case Value.Option(_):
+                self.store_place(opt_place, backend_value_option_v1(Some(value)), ctx, span)
+            case _:
+                self.store_place(opt_place, value, ctx, span)
 
     fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Write `value` to an assignable place: a variable, or a field of a
@@ -1000,6 +1021,8 @@ impl InterpreterBackendImpl:
                 name = pname
             case HirExprKind.Var(psym2):
                 name = resolve_sym_name(psym2, ctx)
+            case HirExprKind.Unwrap(opt_place):
+                return self.store_opened_place(opt_place, value, ctx, span)
             case _:
                 name = ""
         if name == "":
