@@ -1,0 +1,54 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @req REQ-SSPEC-UNIT
+"""
+# The payload word of an optional and of an erased result
+
+A typed place decodes the word it takes. The JIT read the tagged result of a
+generic method as a plain number (24 for 3), a present false as true, and the
+raw bits of `Some(3.5)` in an `A?` as a tagged word.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+val FIXTURES = "test/fixtures/compiler/seed_group2/optional_payload"
+
+fn output(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+describe "the payload of an optional or erased value":
+    it "gives the result of a generic method to a typed place":
+        val expected = "1 4 5 4 false 0.1\n2 hi 2 6 8 2\n3 101 1 8\n4 false 7\n5 ok\n6 18446744073709551615 200 1.5\n7 3 4611686018427387904\n8 3"
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "generic_method")).to_equal(expected)
+
+    it "hands an optional float to a type parameter":
+        val expected = "1 3.5 0.1 9.5\n2 true true false\n3 0.1 9.5 false\n4 3.5 0.1 1.5\n5 3.5 9.5\n6 3.5 7 true\n7 3.5\n7b 3.5 1.5 0.1\n8 2.5\n9 Option::Some(3.5) 0.1 nil\n10 3.5 4.5 4.5"
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "erased_float")).to_equal(expected)
+
+    it "keeps a present false and the default of an absent bool":
+        val expected = "1 false true true false true false\n2 false false true\n3 false false true\n4 false false\n5 ok\n6 ok\n7 false false true\n8 false false true\n9 false false\n10 false false\n11 true false\n12 false false false false\n13 false false false\n14 ok\n15 1.5 7.0 2.5\n16 false false false false\n17 false true false false"
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "bool_payload")).to_equal(expected)
+
+    it "hands on the opened value behind a presence guard":
+        val some = "some 4 4 4 9 4 4 4 4\nflat 4 4 4 9 4 4 4 4\nnone 0 0 0 0 0 0 1 0"
+        val big = "18446744073709551615"
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "guarded")).to_equal("{some}\nf64 2.0 2.0 0.0\nu64 {big} {big} 0")
+
+    it "opens a guarded value stored in a plain variable or element":
+        # The interpreter keeps the option there, seed_interp_guarded_optional_store_2026-12-24.
+        expect(output("jit", "guarded_store")).to_equal("4 4 1\n9 9 0")
+
+    it "keeps no memory per tested float accessor":
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "accessor_growth")).to_equal("1000 1000000 true true")
+
+    it "gives a plain value for the default of a Result with an optional payload":
+        for mode in ["interpreter", "jit"]:
+            expect(output(mode, "result_default")).to_equal("5 5 7 7 7\na d 0.5 7.0 false true\ntrue 8 3")

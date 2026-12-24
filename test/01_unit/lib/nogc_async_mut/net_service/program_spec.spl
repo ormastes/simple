@@ -1,0 +1,159 @@
+"""
+## Purpose and audience
+Purpose: Prove what every server program shares: the private audit log, the refusal of root and the orderly stop.
+Audience: authors of server programs on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleState}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, getpid}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_open}
+use std.nogc_async_mut.net_service.config.{svc_config_parse}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.cli.cli_parser.{cli_spec, cli_spec_option, parsed_option}
+use std.nogc_async_mut.net_service.program.{
+    svc_exit_code, svc_folders_refused, svc_help_asked, svc_ids_are_root, svc_options, svc_program_lifecycle, svc_program_run, svc_start_refused
+}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcSession}
+use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
+use std.nogc_sync_mut.io.file_ops.{package_chmod}
+use std.nogc_sync_mut.io_runtime.{process_run}
+
+val DIR: text = "/tmp/net_service_program_{getpid()}"
+
+fn fresh():
+    dir_remove_all(DIR)
+    dir_create_all(DIR)
+
+fn quiet_session(slot: i64) -> SvcSession:
+    SvcSession(on_open: \_peer, _now_ms: [], on_bytes: \_data, _now_ms: [], on_sent: \_bytes, _queued, _now_ms: [],
+        on_deadline: \_why, _now_ms: [], on_child: \_event, _now_ms: [], on_close: \_reason, _now_ms: (),
+        pending_frame_bytes: \: 0)
+
+fn quiet_pump() -> ServicePump:
+    svc_audit_open("{DIR}/audit.log", false).unwrap()
+    val limits = svc_limits_default()
+    ServicePump.new("quiet", limits, svc_program_lifecycle("quiet", limits), \slot: quiet_session(slot))
+
+fn why(result: Result<(), text>) -> text:
+    match result:
+        case Ok(_): ""
+        case Err(reason): reason
+
+describe "the audit log of a service":
+    it "is for the owner only from its creation on":
+        fresh()
+        expect(svc_audit_open("{DIR}/a.log", true).is_ok()).to_equal(true)
+        expect(file_mode_bits("{DIR}/a.log") & 0o777).to_equal(0o600)
+        dir_remove_all(DIR)
+
+    it "becomes private when it was created otherwise before":
+        fresh()
+        svc_audit_open("{DIR}/a.log", true).unwrap()
+        svc_audit(SvcAuditEvent(service: "s", peer_addr: "", principal: "", action: "open", target: "", outcome: "ok", reason: ""), 1).unwrap()
+        package_chmod("{DIR}/a.log", 0o644)
+        expect(svc_audit_open("{DIR}/a.log", true).is_ok()).to_equal(true)
+        expect(file_mode_bits("{DIR}/a.log") & 0o777).to_equal(0o600)
+        dir_remove_all(DIR)
+
+describe "a server program":
+    # That root is refused shows only ftpd_exit.shs, in a user namespace.
+    it "is not refused for an ordinary user without a stop file":
+        expect(why(svc_start_refused(21, ""))).to_equal("")
+        expect(why(svc_start_refused(21, "{DIR}/none/stop"))).to_equal("")
+
+    it "is root by its real or by its effective user":
+        expect(svc_ids_are_root(0u32, 0u32)).to_equal(true)
+        expect(svc_ids_are_root(0u32, 1000u32)).to_equal(true)
+        expect(svc_ids_are_root(1000u32, 0u32)).to_equal(true)
+        expect(svc_ids_are_root(1000u32, 1000u32)).to_equal(false)
+
+    it "does not start when its stop file is already there":
+        fresh()
+        file_write("{DIR}/stop", "")
+        expect(why(svc_start_refused(21, "{DIR}/stop"))).to_contain("{DIR}/stop is already there")
+        dir_remove_all(DIR)
+
+    it "refuses a link as the folder of its state or its audit log":
+        fresh()
+        dir_create_all("{DIR}/real")
+        process_run("ln", ["-s", "{DIR}/real", "{DIR}/link"])
+        expect(folders("{DIR}/real", "{DIR}/real/audit.log")).to_equal("")
+        expect(folders("{DIR}/link", "{DIR}/real/audit.log")).to_equal("{DIR}/link is a link; give the folder itself")
+        expect(folders("{DIR}/link/", "{DIR}/real/audit.log")).to_contain("is a link")
+        expect(folders("{DIR}/real", "{DIR}/link/audit.log")).to_contain("{DIR}/link is a link")
+        dir_remove_all(DIR)
+
+    it "takes the options of its command and refuses every other argument":
+        expect(chosen(["s", "serve"])).to_equal("/etc/s")
+        expect(chosen(["s", "serve", "--config", "a"])).to_equal("a")
+        expect(chosen(["s", "serve", "--confg", "a"])).to_equal("refused: unknown option: --confg")
+        expect(chosen(["s", "serve", "--config"])).to_equal("refused: option --config requires a value")
+        expect(chosen(["s", "serve", "a"])).to_equal("refused: unknown argument a")
+
+    it "knows when only its help is asked for":
+        expect(svc_help_asked(["s", "--help"])).to_equal(true)
+        expect(svc_help_asked(["s", "serve", "--config", "a", "-h"])).to_equal(true)
+        expect(svc_help_asked(["s", "serve", "--config", "--helper"])).to_equal(false)
+        expect(svc_help_asked(["s"])).to_equal(false)
+
+    it "ends with 0 only when nothing failed":
+        expect(svc_exit_code("s", Ok(()))).to_equal(0)
+        expect(svc_exit_code("s", Err("no"))).to_equal(1)
+
+    it "takes its quota from the limits":
+        var limits = svc_limits_default()
+        limits.max_connections = 7
+        val lifecycle = svc_program_lifecycle("quiet", limits)
+        expect(lifecycle.quota.max_connections).to_equal(7)
+        expect(lifecycle.quota.drain_timeout_ms).to_equal(30000)
+
+    it "does not serve when it is not ready":
+        fresh()
+        val pump = quiet_pump()
+        expect(why(svc_program_run(pump, ["127.0.0.1:0"], "", \_now_ms: Err("no throttle")))).to_equal("no throttle")
+        dir_remove_all(DIR)
+
+    it "names an address it cannot listen on":
+        fresh()
+        val pump = quiet_pump()
+        expect(why(svc_program_run(pump, ["192.0.2.1:1"], "", \_now_ms: Ok(())))).to_contain("192.0.2.1:1")
+        dir_remove_all(DIR)
+
+    it "stops in order when the stop file appears":
+        fresh()
+        val pump = quiet_pump()
+        expect(why(svc_program_run(pump, ["127.0.0.1:0"], "{DIR}/stop", \_now_ms: appears("{DIR}/stop")))).to_equal("")
+        expect(pump.lifecycle.state == ServerLifecycleState.Closed).to_equal(true)
+        dir_remove_all(DIR)
+
+    # Last: from here on this process no longer ends by these signals. Without
+    # the shared loop the signal ends the spec, or the loop never returns.
+    it "stops in order on SIGTERM and on SIGINT":
+        for number in ["-TERM", "-INT"]:
+            fresh()
+            val pump = quiet_pump()
+            val stopped = svc_program_run(pump, ["127.0.0.1:0"], "", \_now_ms: signal_self(number))
+            expect(why(stopped)).to_equal("")
+            expect(pump.lifecycle.state == ServerLifecycleState.Closed).to_equal(true)
+        dir_remove_all(DIR)
+
+fn appears(path: text) -> Result<(), text>:
+    file_write(path, "")
+    Ok(())
+
+fn folders(state: text, audit: text) -> text:
+    val source = "listen: [\"127.0.0.1:0\"]\nstate_dir: \"{state}\"\naudit:\n  path: \"{audit}\"\n"
+    why(svc_folders_refused(svc_config_parse(source, []).unwrap()))
+
+fn chosen(args: [text]) -> text:
+    match svc_options(cli_spec_option(cli_spec(), "config", "", "", "/etc/s", []), args):
+        case Ok(given): parsed_option(given, "config")
+        case Err(reason): "refused: " + reason
+
+fn signal_self(number: text) -> Result<(), text>:
+    process_run("kill", [number, "{getpid()}"])
+    Ok(())

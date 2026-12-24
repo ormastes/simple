@@ -4,9 +4,8 @@
 
 use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify}
 use std.nogc_async_mut.security.types.{AuditEntry, AuditConfig, SecurityEvent, SecuritySeverity}
-use std.nogc_sync_mut.io.file_ops.{file_fsync, directory_fsync}
-use std.nogc_sync_mut.path.{dirname}
-use std.io_runtime.{file_append_text, file_exists}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_restrict_v1}
+use std.io_runtime.{file_exists}
 
 val AUDIT_FIELD_MAX_BYTES: i64 = 256
 val AUDIT_HEX: text = "0123456789ABCDEF"
@@ -23,19 +22,20 @@ pub struct SvcAuditEvent:
 var _svc_audit_path: text = ""
 
 # Opens the chain. An existing chain must verify: appending to a damaged file
-# would restart its sequence and hide the damage.
+# would restart its sequence and hide the damage. The log names accounts and
+# addresses: it is for the owner only, also when it was created otherwise before.
 pub fn svc_audit_open(path: text, fsync_each: bool) -> Result<(), text>:
     if path.trim() == "":
         return Err("audit path is empty")
     if file_exists(path):
         if audit_chain_verify(path) < 0:
             return Err("audit chain is damaged: {path}")
+        if not secret_file_restrict_v1(path):
+            return Err("cannot make {path} private")
     else:
-        if not file_append_text(path, ""):
-            return Err("audit file cannot be created: {path}")
-        # A new name is durable only once its directory is synced.
-        if fsync_each and not (file_fsync(path) and directory_fsync(dirname(path))):
-            return Err("audit file cannot be synced: {path}")
+        match secret_file_create_v1(path, []):
+            case Ok(_): pass_do_nothing
+            case Err(why): return Err("audit file cannot be created: {why}")
     audit_chain_init(path, fsync_each)?
     _svc_audit_path = path
     Ok(())
