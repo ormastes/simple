@@ -2,6 +2,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.types.units.unit_ops.{unit_op_is_unit}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1}
 use compiler.frontend.core.unit_constraint.{unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
 use std.common.text.{parse_i64}
 # Explicit payload owners survive import-surface projection.
@@ -46,7 +47,7 @@ use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 # - Method calls (instance, trait, static, free function / UFCS)
 # - Array, tuple, set, and constant expression lowering
 # - Field access
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, type_tag_name, TYPE_I64, TYPE_F64, TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_name, type_tag_name, TYPE_I64, TYPE_F64, TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32}
 
 use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -2881,7 +2882,7 @@ impl MirLowering:
             # parameter name such as `T`), and a newtype over a primitive is
             # an integer word.
             if record_name != "" and self.struct_field_order.contains(record_name) and
-                    custom_primitive_underlying_type_tag_by_name(record_name) < 0:
+                    not custom_primitive_layout_v1(record_name, self.struct_field_order[record_name]):
                 return true
         if val record_hir_type = self.find_local_hir_type(local.id):
             match record_hir_type.kind:
@@ -2891,7 +2892,7 @@ impl MirLowering:
                     # their I64/F64/Bool word).
                     if self.bitfield_map.contains(record_owner.id):
                         return false
-                    if custom_primitive_underlying_type_tag_by_symbol(record_owner.id) >= 0:
+                    if custom_primitive_tag_of_bound_symbol_v1(self.symbols, record_owner.id) >= 0:
                         return false
                     val record_kind = enum_payload_nominal_kind(record_owner, self.symbols)
                     return record_kind == 1 or record_kind == 2
@@ -2925,7 +2926,7 @@ impl MirLowering:
                     case _: ()
         if name == "" or not self.struct_field_order.contains(name):
             return ""
-        if self.class_type_names.contains(name) or custom_primitive_underlying_type_tag_by_name(name) >= 0:
+        if self.class_type_names.contains(name) or custom_primitive_layout_v1(name, self.struct_field_order[name]):
             return ""
         name
 
@@ -2950,7 +2951,7 @@ impl MirLowering:
                             val name = self.mir_struct_symbol_name(owner)
                             if name == "" or not self.struct_field_order.contains(name):
                                 return ""
-                            if self.class_type_names.contains(name) or custom_primitive_underlying_type_tag_by_name(name) >= 0:
+                            if self.class_type_names.contains(name) or custom_primitive_key_of_symbol_v1(self.symbols, owner.id, name):
                                 return ""
                             return name
                         case _: ()
@@ -2988,9 +2989,11 @@ impl MirLowering:
         """True when struct `name` is keyed by value natively: exactly one
         field, a 64-bit integer (`SymbolId`). The key word is that field,
         boxed like any i64 key; every key-out path rebuilds the struct."""
-        if self.class_type_names.contains(name) or custom_primitive_underlying_type_tag_by_name(name) >= 0:
+        if self.class_type_names.contains(name):
             return false
         if not self.struct_field_order.contains(name) or self.struct_field_order[name].len() != 1:
+            return false
+        if custom_primitive_layout_v1(name, self.struct_field_order[name]):
             return false
         if not self.struct_field_hir_type.contains(name):
             return false
@@ -8978,7 +8981,9 @@ impl MirLowering:
         val unit_name = self.symbols.symbol_name_scalar_raw(sym.id)
         if unit_name == "":
             return false
-        unit_op_is_unit(unit_name) or custom_primitive_underlying_type_tag_by_name(unit_name) >= 0
+        if custom_primitive_underlying_type_tag_by_name(unit_name) < 0:
+            return unit_op_is_unit(unit_name)
+        custom_primitive_tag_of_symbol_v1(self.symbols, sym.id) >= 0
 
     me local_is_declared_unit(local: LocalId) -> bool:
         """True when `local` carries a declared `unit` HIR type (SPL-UNIT-002 scope)."""
