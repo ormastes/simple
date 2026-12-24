@@ -20,6 +20,14 @@ Manifest format (paths are relative to the manifest's directory):
 
     responses |url, status, content_type, file, sha256|
         https://replay.test/, 200, text/html, index.html, <64 lowercase hex>
+
+A v2 manifest is the same table with the body stored as a span of a larger file,
+which is how one WARC archive holds a whole captured page:
+
+    schema: "simple.browser-replay-manifest/v2"
+
+    responses |url, status, content_type, file, offset, length, sha256|
+        https://replay.test/, 200, text/html, site.warc, 912, 216, <64 lowercase hex>
 """
 
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, FetchResponse}
@@ -28,17 +36,24 @@ use std.gc_async_mut.gpu.browser_engine.shared.error.{BrowserError, network_erro
 use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_bytes, browser_file_read_text}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.binary_inspect.{bytes_to_hex}
+use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
 
 pub val BROWSER_REPLAY_MANIFEST_SCHEMA_V1: text = "simple.browser-replay-manifest/v1"
+pub val BROWSER_REPLAY_MANIFEST_SCHEMA_V2: text = "simple.browser-replay-manifest/v2"
 val _REPLAY_TABLE_HEADER: text = "responses |url, status, content_type, file, sha256|"
+val _REPLAY_TABLE_HEADER_V2: text = "responses |url, status, content_type, file, offset, length, sha256|"
+# `length` of a v1 row: the body is the whole file.
+val _REPLAY_WHOLE_FILE: i64 = -1
 
-# reason: `status` is an HTTP status code, the same bare i64 as FetchResponse.status
+# reason: `status` is an HTTP status code, the same bare i64 as FetchResponse.status; offset and length are byte positions
 @allow(primitive_api)
 pub class ReplayEntry:
     url: text
     status: i64
     content_type: text
     file_path: text
+    offset: i64
+    length: i64
     sha256: text
 
 fn _replay_is_hex64_lower(value: text) -> bool:
@@ -63,6 +78,15 @@ fn _replay_manifest_dir(path: text) -> text:
 fn _replay_failed(reason: text) -> ReplayManifest:
     ReplayManifest(entries: [], load_error: reason)
 
+fn _replay_read_body(entry: ReplayEntry) -> [u8]?:
+    if entry.length == _REPLAY_WHOLE_FILE:
+        return browser_file_read_bytes(entry.file_path)
+    match external_file_read_bytes_at(entry.file_path, entry.offset, entry.length):
+        Ok(span):
+            Some(span)
+        Err(_):
+            None
+
 pub class ReplayManifest:
     entries: [ReplayEntry]
     load_error: text
@@ -80,7 +104,7 @@ pub class ReplayManifest:
             ))
         for entry in self.entries:
             if entry.url == url:
-                val read = browser_file_read_bytes(entry.file_path)
+                val read = _replay_read_body(entry)
                 if read.is_none():
                     return Err(network_error(
                         "replay body unreadable: {url} -> {entry.file_path}"
@@ -103,6 +127,7 @@ pub fn replay_manifest_parse(content: text, base_dir: text) -> ReplayManifest:
     var entries: [ReplayEntry] = []
     var schema_seen = false
     var in_table = false
+    var spans = false
     for raw_line in content.split("\n"):
         val line = raw_line.replace("\r", "")
         val trimmed = line.trim()
@@ -111,25 +136,34 @@ pub fn replay_manifest_parse(content: text, base_dir: text) -> ReplayManifest:
         if trimmed == "schema: \"{BROWSER_REPLAY_MANIFEST_SCHEMA_V1}\"":
             schema_seen = true
             continue
-        if trimmed == _REPLAY_TABLE_HEADER:
+        if trimmed == "schema: \"{BROWSER_REPLAY_MANIFEST_SCHEMA_V2}\"":
+            schema_seen = true
+            spans = true
+            continue
+        if trimmed == (if spans: _REPLAY_TABLE_HEADER_V2 else: _REPLAY_TABLE_HEADER):
             in_table = true
             continue
         if not in_table or not schema_seen:
             return _replay_failed("unexpected line: {trimmed}")
         val fields = trimmed.split(", ")
-        if fields.len() != 5:
-            return _replay_failed("row needs 5 fields: {trimmed}")
+        val columns = if spans: 7 else: 5
+        if fields.len() != columns:
+            return _replay_failed("row needs {columns} fields: {trimmed}")
         val parsed_url = Url.parse(fields[0].trim())
         if parsed_url.is_none():
             return _replay_failed("invalid url: {fields[0]}")
         val url = parsed_url.unwrap().to_text()
         val status = fields[1].trim().to_int() ?? 0
         val file_name = fields[3].trim()
-        val digest = fields[4].trim()
+        val digest = fields[columns - 1].trim()
+        val offset = if spans: fields[4].trim().to_int() ?? -1 else: 0
+        val length = if spans: fields[5].trim().to_int() ?? -1 else: _REPLAY_WHOLE_FILE
         if status < 100 or status > 599:
             return _replay_failed("invalid status for {url}")
         if file_name == "" or file_name.contains(".."):
             return _replay_failed("invalid file for {url}")
+        if spans and (offset < 0 or length < 0):
+            return _replay_failed("invalid body span for {url}")
         if not _replay_is_hex64_lower(digest):
             return _replay_failed("invalid sha256 for {url}")
         for existing in entries:
@@ -140,6 +174,8 @@ pub fn replay_manifest_parse(content: text, base_dir: text) -> ReplayManifest:
             status: status,
             content_type: fields[2].trim(),
             file_path: base_dir + file_name,
+            offset: offset,
+            length: length,
             sha256: digest
         ))
     if not schema_seen:

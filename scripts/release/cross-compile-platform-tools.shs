@@ -27,7 +27,8 @@
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
 #                   (simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
-#                    simple_build_runner, simple_interpreter, spm, serial_mcp, sj,
+#                    simple_build_runner, simple_interpreter, spm, simple_lint,
+#                    simple_doc_coverage, serial_mcp, sj,
 #                    cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli + ide_libs; excludes
 #                    moved split-repo apps such as llm_caret, browser, ide,
 #                    devhub, dev_server, which remain available via explicit
@@ -49,7 +50,7 @@ IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_k
 CARET_SUITE_TOOLS="caret_suite,cs"
 CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -396,6 +397,21 @@ resolve_tool() {
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
       fi
       ;;
+    simple_lint)
+      # `simple lint|fmt|fix` run this executable from the compiler's directory.
+      TOOL_ENTRY="src/app/cli/lint_entry.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    simple_doc_coverage)
+      # optional_tool_dispatch_v1.spl's entry for `simple doc-coverage`.
+      TOOL_ENTRY="src/app/stats/doc_coverage_dynamic.spl"
+      TOOL_KIND="cli"
+      ;;
     simple_browser)
       # Backend-only by default: text/json render needs no window; the winit
       # GUI library is dlopen'd only for --open.
@@ -723,6 +739,13 @@ run_selftest() {
   for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$CARET_SUITE_FULL_TOOLS,simple_dev_server,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t" || { echo "SELFTEST FAIL: rejected tool $_t" >&2; exit 1; }
   done
+  # The slim compiler runs lint/fmt/fix and doc-coverage as sibling executables,
+  # so they are SDK tools of the default catalog.
+  for _pair in simple_lint:src/app/cli/lint_entry.spl simple_doc_coverage:src/app/stats/doc_coverage_dynamic.spl; do
+    case ",$ALL_TOOLS," in *",${_pair%%:*},"*) ;; *) echo "SELFTEST FAIL: ${_pair%%:*} missing from ALL_TOOLS" >&2; exit 1 ;; esac
+    resolve_tool "${_pair%%:*}" && [ "$TOOL_ENTRY" = "${_pair#*:}" ] && [ "$TOOL_KIND" = cli ] || {
+      echo "SELFTEST FAIL: ${_pair%%:*} must build ${_pair#*:} (got ${TOOL_ENTRY:-none})" >&2; exit 1; }
+  done
   if resolve_tool "nonexistent_tool_xyz" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: accepted unknown tool" >&2
     exit 1
@@ -965,7 +988,7 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 17 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 19 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
