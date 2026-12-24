@@ -25,3 +25,14 @@ Every kernel with the repair ends with `spl_start() returned` and `x86_32 boot c
 `llvm_nested_array_literal_keeps_wide_elements_2026-12-23`: `narrow_field_push.spl`, linked runs. A push, an insert and an index store
 into a field `xs: [i32]` keep the wide value on release sources (`c4b42024e6e`, llvm) and on S2C (llvm, cranelift):
 `push [1, 4294967297]`, `insert [4294967297, 1]`, `store [4294967297]`, `bytes [1, 44]`.
+
+`native_primitive_to_i64_ufcs_collision_2026-07-24`, now P1: `imported_enum_method/main.spl`, linked runs, right is `5 6 8`:
+
+| Compiler | Printed |
+|---|---|
+| release sources `317739d6e09`, lowered by the seed, llvm | `187650244154017 6 187650244156177` |
+| S2C, llvm | `187651152368289 6 187651152370449` |
+| S2C, cranelift | `187651055927969 6 187651055930129` |
+| S2A, llvm | `187650898616993 6 187650898619153` |
+
+The cause and the list of method names in the row come from lane C1.
