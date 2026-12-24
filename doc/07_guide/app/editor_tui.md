@@ -179,6 +179,9 @@ family for embedded apps/tests over an explicit `EditSession`. Required
 arguments come first, in the order of the tool's `params`.
 `editor.wiki_create_note` and `editor.wiki_daily_note_create` refuse a path that
 already has a file.
+Tools that write a note refuse a path with an empty, `.` or `..` part; absolute
+paths are allowed, and existing symlinks are followed. The editor command
+`daily-note-create` opens a daily note that already exists.
 
 Do not advertise unwired commands such as `editor.edit`, `editor.search`, or
 `editor.diagnostics` from the MCP server until they have stateful dispatch,

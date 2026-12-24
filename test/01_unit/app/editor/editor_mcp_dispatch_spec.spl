@@ -93,3 +93,48 @@ describe "editor MCP dispatch":
         expect(editor_mcp_dispatch(EditSession.new(), "editor.wiki_set_property", [path, "status", "a\n---\nb"]).ok).to_equal(false)
         expect(editor_mcp_dispatch(EditSession.new(), "editor.wiki_template_insert", [ROOT + "/none.md", path, "t", "d"]).ok).to_equal(false)
         expect(read_file_text(path)).to_equal("text")
+
+    it "refuses a storage folder that leaves the note's folder after cleaning":
+        val box = ROOT + "/box"
+        expect(dir_create_all(box)).to_equal(true)
+        val note = box + "/note.md"
+        val source = ROOT + "/pic.txt"
+        expect(file_write(source, "pic")).to_equal(true)
+        expect(file_write(note, "text")).to_equal(true)
+        var wrong: [text] = []
+        for folder in [" ../up", "../up ", "x/.. ", "x/..\t", "\t../up", "x/.. /../up", "x/../../up", "..\\up", "x/\t../../up", "./ ../up", "x//up", "x/./up", ".", "up\rx"]:
+            if editor_mcp_dispatch(EditSession.new(), "editor.wiki_attachment_insert", [note, source, "", folder]).ok: wrong.push(folder)
+        expect(wrong).to_equal([])
+        expect(file_exists(ROOT + "/up/pic.txt")).to_equal(false)
+        expect(read_file_text(note)).to_equal("text")
+        expect(editor_mcp_dispatch(EditSession.new(), "editor.wiki_attachment_insert", [note, source, "", "./files/"]).ok).to_equal(true)
+        expect(read_file_text(box + "/files/pic.txt")).to_equal("pic")
+
+    it "refuses a note path with .. in every tool that writes a note":
+        val box = ROOT + "/box"
+        expect(dir_create_all(box + "/a")).to_equal(true)
+        expect(file_write(ROOT + "/template.md", "words")).to_equal(true)
+        var wrong: [text] = []
+        for path in [box + "/../out.md", box + "/a/../../out.md", box + "/.. /out.md", box + "/..\\out.md", box + "//out.md", box + "/\tout.md"]:
+            val calls = [["editor.wiki_create_note", path, "t"], ["editor.wiki_set_property", path, "k", "v"], ["editor.wiki_attachment_insert", path, ROOT + "/template.md"], ["editor.wiki_template_insert", ROOT + "/template.md", path, "t", "d"]]
+            for call in calls:
+                if editor_mcp_dispatch(EditSession.new(), call[0], call.slice(1, call.len())).ok: wrong.push(call[0] + " " + path)
+                file_delete(ROOT + "/out.md")
+        expect(wrong).to_equal([])
+
+    it "refuses a date or folder that leads a daily note out of its folder":
+        val box = ROOT + "/box"
+        expect(dir_create_all(box + "/a")).to_equal(true)
+        file_delete(ROOT + "/out.md")
+        var wrong: [text] = []
+        for args in [["../out", box], ["a/../../out", box], ["..\\out", box], ["out", box + "/.."], ["out", box + "/.. "], ["out", box, "", "../\{\{date\}\}"], ["out", box, "", "", "/../../out.md"]]:
+            if editor_mcp_dispatch(EditSession.new(), "editor.wiki_daily_note_create", args).ok: wrong.push(args.join("|"))
+            if file_delete(ROOT + "/out.md"): wrong.push("written: " + args.join("|"))
+        expect(wrong).to_equal([])
+
+    it "refuses a bare carriage return in a property":
+        val path = ROOT + "/cr.md"
+        expect(file_write(path, "text")).to_equal(true)
+        expect(editor_mcp_dispatch(EditSession.new(), "editor.wiki_set_property", [path, "status", "a\rb"]).ok).to_equal(false)
+        expect(editor_mcp_dispatch(EditSession.new(), "editor.wiki_set_property", [path, "sta\rtus", "a"]).ok).to_equal(false)
+        expect(read_file_text(path)).to_equal("text")

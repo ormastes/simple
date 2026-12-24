@@ -160,7 +160,10 @@ fn editor_mcp_wiki_note_tool(session: EditSession, tool_name: text, args: [text]
     val first = args[0]
     if tool_name == "editor.wiki_set_property":
         val value = editor_mcp_arg(args, 2)
-        if args[1].contains("\n") or value.contains("\n"):
+        if not editor_path_has_plain_parts(first):
+            return editor_mcp_refuse_path(first)
+        val line = args[1] + value
+        if line.contains("\n") or line.contains("\r"):
             return editor_mcp_refuse("a property key or value is one line")
         if not editor_mcp_set_markdown_property(first, args[1], value):
             return editor_mcp_refuse("failed to set property")
@@ -170,19 +173,19 @@ fn editor_mcp_wiki_note_tool(session: EditSession, tool_name: text, args: [text]
         val title = if given != "" then given else: md_wiki_title_from_path(first)
         return editor_mcp_create_note(session, first, "# " + title + "\n\n")
     if tool_name == "editor.wiki_attachment_insert":
-        val storage_dir = editor_mcp_arg(args, 3)
-        for part in storage_dir.split("/"):
-            if part == "..":
-                return editor_mcp_refuse("storage_dir must stay below the note's folder")
-        val stored = editor_mcp_insert_attachment(first, args[1], editor_mcp_arg(args, 2), storage_dir)
+        if not editor_path_has_plain_parts(first):
+            return editor_mcp_refuse_path(first)
+        val stored = editor_mcp_insert_attachment(first, args[1], editor_mcp_arg(args, 2), editor_mcp_arg(args, 3))
         if stored == "":
-            return editor_mcp_refuse("failed to insert attachment")
+            return editor_mcp_refuse("failed to insert attachment; storage_dir must name a folder below the note's folder")
         return editor_mcp_ok("inserted attachment " + stored + " into " + first)
     if tool_name == "editor.wiki_template_preview":
         return editor_mcp_ok(editor_mcp_render_template(first, args[1], args[2], args, 3))
     if tool_name == "editor.wiki_template_list":
         return editor_mcp_ok(editor_mcp_template_list(first))
     if tool_name == "editor.wiki_template_insert":
+        if not editor_path_has_plain_parts(args[1]):
+            return editor_mcp_refuse_path(args[1])
         if not file_exists(first):
             return editor_mcp_refuse("no template file " + first)
         val rendered = editor_mcp_render_template(read_file_text(first), args[2], args[3], args, 4)
@@ -200,8 +203,13 @@ fn editor_mcp_wiki_note_tool(session: EditSession, tool_name: text, args: [text]
         return editor_mcp_ok(path + "\n" + content)
     editor_mcp_create_note(session, path, content)
 
+fn editor_mcp_refuse_path(path: text) -> McpToolResult:
+    editor_mcp_refuse("path has an empty, . or .. part or a control character: " + path)
+
 # A new note never replaces a file that is already there.
 fn editor_mcp_create_note(session: EditSession, path: text, content: text) -> McpToolResult:
+    if not editor_path_has_plain_parts(path):
+        return editor_mcp_refuse_path(path)
     if file_exists(path):
         return editor_mcp_refuse("note exists: " + path)
     if not file_atomic_write_existing_parent(path, content):
@@ -289,12 +297,12 @@ fn editor_mcp_attachment_storage_path(target_path: text, attachment_path: text, 
     val clean_dir = editor_clean_relative_dir(storage_dir)
     if clean_dir == "":
         return ""
+    val name = editor_path_basename(attachment_path)
+    if not editor_path_has_plain_parts(clean_dir + "/" + name):
+        return ""
     val note_dir = editor_dirname(target_path)
     val dest_dir = if note_dir == "" then clean_dir else: note_dir + "/" + clean_dir
     if not rt_dir_create_all(dest_dir):
-        return ""
-    val name = editor_path_basename(attachment_path)
-    if name == "":
         return ""
     val unique_name = editor_mcp_unique_attachment_name(dest_dir, name)
     val dest_path = dest_dir + "/" + unique_name
