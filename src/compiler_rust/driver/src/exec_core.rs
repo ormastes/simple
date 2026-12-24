@@ -2400,9 +2400,10 @@ fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -
 /// file), and return the exit code
 /// (1 when any example failed).
 fn finish_jit_spec_entry(path: &Path) -> i32 {
-    let results = simple_runtime::value::rt_bdd_snapshot_results();
-    let total: usize = results.iter().map(|(t, _)| *t).sum();
-    let failed: usize = results.iter().map(|(_, f)| *f).sum();
+    // The process totals, which no describe block resets (as the C runtime
+    // counts): they also hold an example outside every describe block.
+    let total = simple_runtime::value::rt_bdd_executed_total().max(0) as usize;
+    let failed = simple_runtime::value::rt_bdd_failed_total().max(0) as usize;
     let passed = total.saturating_sub(failed);
     // Feed the shared result table: it drives the `SPEC FILE VERDICT` drop
     // check and writes the `simple-bdd-v1` evidence the test harness reads.

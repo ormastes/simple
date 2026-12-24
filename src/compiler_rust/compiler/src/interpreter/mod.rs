@@ -175,6 +175,7 @@ pub(crate) use bitfield_runtime::{instantiate_bitfield, register_bitfield, updat
 // Helper functions (method dispatch, array/dict ops, pattern binding, slicing)
 #[path = "../interpreter_helpers/mod.rs"]
 mod interpreter_helpers;
+pub(crate) use interpreter_helpers::patterns::ARRAY_MUTATING_METHODS;
 pub(crate) use interpreter_helpers::{
     bind_pattern, bind_pattern_value, comprehension_for_each, control_to_value, create_range_object,
     create_range_object_opt, create_range_object_step, eval_arg, eval_arg_int, eval_arg_usize, eval_array_all,

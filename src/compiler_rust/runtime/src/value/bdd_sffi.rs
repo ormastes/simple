@@ -68,8 +68,10 @@ fn push_bdd_failure(msg: String) {
 thread_local! {
     /// Current indentation level for nested describe blocks
     static BDD_INDENT: RefCell<usize> = const { RefCell::new(0) };
-    /// (passed, failed) counts for current describe block
+    /// (passed, failed) of the current describe block, nested blocks included
     static BDD_COUNTS: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
+    /// The pairs of the enclosing describe blocks, saved while a nested one runs
+    static BDD_OUTER_COUNTS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// Whether the current it-block's expect has failed
     static BDD_EXPECT_FAILED: RefCell<bool> = const { RefCell::new(false) };
     /// Whether we are inside an it-block
@@ -121,7 +123,8 @@ pub extern "C" fn rt_bdd_describe_start(name_ptr: i64, name_len: i64) {
 
     BDD_DESCRIBE_STACK.with(|cell| cell.borrow_mut().push(name));
     BDD_INDENT.with(|cell| *cell.borrow_mut() += 1);
-    BDD_COUNTS.with(|cell| *cell.borrow_mut() = (0, 0));
+    let outer = BDD_COUNTS.with(|cell| cell.replace((0, 0)));
+    BDD_OUTER_COUNTS.with(|cell| cell.borrow_mut().push(outer));
     BDD_BEFORE_EACH.with(|cell| cell.borrow_mut().push(vec![]));
     BDD_AFTER_EACH.with(|cell| cell.borrow_mut().push(vec![]));
 }
@@ -148,8 +151,17 @@ pub extern "C" fn rt_bdd_describe_end() {
         }
     });
 
-    // Save results for this describe block
-    BDD_RESULTS.with(|cell| cell.borrow_mut().push((total, failed)));
+    // A nested block hands its counts to the enclosing block, which a nested
+    // start had set to (0, 0) for good: a failure before the nested block was
+    // lost and the nested examples were counted once per level. BDD_RESULTS
+    // gets one row per top-level block, so its sum counts each example once.
+    let outer = BDD_OUTER_COUNTS.with(|cell| cell.borrow_mut().pop());
+    let top_level = BDD_OUTER_COUNTS.with(|cell| cell.borrow().is_empty());
+    if top_level {
+        BDD_RESULTS.with(|cell| cell.borrow_mut().push((total, failed)));
+    }
+    let (outer_passed, outer_failed) = outer.unwrap_or((0, 0));
+    BDD_COUNTS.with(|cell| *cell.borrow_mut() = (outer_passed + passed, outer_failed + failed));
 
     BDD_DESCRIBE_STACK.with(|cell| cell.borrow_mut().pop());
     BDD_BEFORE_EACH.with(|cell| cell.borrow_mut().pop());
@@ -322,7 +334,7 @@ pub extern "C" fn rt_bdd_format_results() -> i64 {
 
 /// Snapshot the per-describe-block accumulated results without clearing.
 /// Returns a Vec of `(total_examples, failed_examples)` — one entry per
-/// completed describe block.
+/// completed top-level describe block, nested blocks included in it.
 ///
 /// Used by the test runner (compile / SMF / native modes) to recover
 /// authoritative pass/fail counts directly from the in-process BDD state.
@@ -372,6 +384,9 @@ pub fn rt_bdd_skipped_count() -> usize {
 pub extern "C" fn rt_bdd_clear_state() {
     BDD_INDENT.with(|cell| *cell.borrow_mut() = 0);
     BDD_COUNTS.with(|cell| *cell.borrow_mut() = (0, 0));
+    BDD_OUTER_COUNTS.with(|cell| cell.borrow_mut().clear());
+    BDD_TOTAL_PASSED.store(0, Ordering::SeqCst);
+    BDD_TOTAL_FAILED.store(0, Ordering::SeqCst);
     BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = false);
     BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = false);
     BDD_FAILURE_MSG.with(|cell| cell.borrow_mut().clear());
@@ -413,7 +428,8 @@ pub extern "C" fn rt_bdd_describe_start_rv(name_rv: i64) {
 
     BDD_DESCRIBE_STACK.with(|cell| cell.borrow_mut().push(name));
     BDD_INDENT.with(|cell| *cell.borrow_mut() += 1);
-    BDD_COUNTS.with(|cell| *cell.borrow_mut() = (0, 0));
+    let outer = BDD_COUNTS.with(|cell| cell.replace((0, 0)));
+    BDD_OUTER_COUNTS.with(|cell| cell.borrow_mut().push(outer));
     BDD_BEFORE_EACH.with(|cell| cell.borrow_mut().push(vec![]));
     BDD_AFTER_EACH.with(|cell| cell.borrow_mut().push(vec![]));
 }
@@ -577,6 +593,39 @@ mod tests {
             assert_eq!(cell.borrow().len(), 1);
             assert_eq!(cell.borrow()[0], (0, 0));
         });
+    }
+
+    fn group(name: &str) {
+        rt_bdd_describe_start(name.as_ptr() as i64, name.len() as i64);
+    }
+
+    fn example(passed: i64) {
+        rt_bdd_it_start("e".as_ptr() as i64, 1);
+        rt_bdd_it_end(passed);
+    }
+
+    /// A failure before a nested block, an example after it, two levels of
+    /// nesting and a second top-level block: each example is counted once.
+    #[test]
+    fn nested_blocks_keep_the_counts_of_the_enclosing_block() {
+        rt_bdd_clear_state();
+        group("outer");
+        example(0);
+        group("inner");
+        example(1);
+        group("innermost");
+        example(0);
+        rt_bdd_describe_end();
+        assert_eq!(BDD_COUNTS.with(|cell| *cell.borrow()), (1, 1), "inner after innermost");
+        example(1);
+        rt_bdd_describe_end();
+        assert_eq!(BDD_COUNTS.with(|cell| *cell.borrow()), (2, 2), "outer after inner");
+        example(1);
+        rt_bdd_describe_end();
+        group("second");
+        example(1);
+        rt_bdd_describe_end();
+        assert_eq!(rt_bdd_snapshot_results(), vec![(5, 2), (1, 0)]);
     }
 
     #[test]
