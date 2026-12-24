@@ -50,6 +50,8 @@ does not cover this shape (the spec stays 2 of 4 on `a0dbd270c15` without the fi
 
 ## Still open
 
+Tracked since 2026-12-24 as `mir_null_coalesce_parenthesised_default_refused_2026-12-24`:
+
 `a ?? (b ?? c)` with optional records is rejected with the same message, also in
 one file: the lookup has no answer for a nested `??`. Write `a ?? b ?? c`.
 

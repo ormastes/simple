@@ -136,12 +136,36 @@ fn keep_passed(s: text) -> i64:
         n = n + consume(ch)
     n
 
-fn keep_captured(s: text) -> i64:
+fn captured_in_place(s: text) -> i64:
     var n = 0
     for ch in s:
         val f = \k: ch.len() + k
         n = n + f(1)
     n
+
+fn keep_closure_in_array(s: text) -> i64:
+    var fs: [fn(i64) -> i64] = []
+    for ch in s:
+        val f = \k: ch.len() + k
+        fs.push(f)
+    fs.len()
+
+fn keep_closure_in_variable(s: text) -> i64:
+    var g = \k: k
+    for ch in s:
+        g = \k: ch.len() + k
+    g(1)
+
+fn hold(f: fn(i64) -> i64):
+    G_F = f
+
+var G_F: fn(i64) -> i64 = \k: k
+
+fn keep_closure_in_global(s: text) -> i64:
+    for ch in s:
+        val f = \k: ch.len() + k
+        hold(f)
+    0
 
 fn keep_outliving(s: text) -> text:
     var last = ""
@@ -508,13 +532,14 @@ describe "local text ownership":
     it "uses the fresh byte slice ABI for a local value that is only measured":
         val function = function_named(text_loop_mir(), "measure_byte_slice").unwrap()
         val calls = native_text_calls(function)
-        expect(calls).to_equal(["rt_string_slice_fresh", "rt_string_unscoped", "rt_string_char_count", "rt_string_release_fresh"])
+        # rt_interp_cstr in front and the last three calls normalize the parameter.
+        expect(calls).to_equal(["rt_interp_cstr", "rt_string_slice_fresh", "rt_string_unscoped", "rt_string_char_count", "rt_string_release_fresh", "rt_string_data", "rt_string_len", "rt_string_new"])
 
     it "keeps the original slice ABI for escaping results and without the opt-in":
         val returned = function_named(text_loop_mir(), "return_byte_slice").unwrap()
         val unoptimized = function_named(text_loop_off(), "measure_byte_slice").unwrap()
-        expect(native_text_calls(returned)).to_equal(["rt_slice_text_bytes"])
-        expect(native_text_calls(unoptimized)).to_equal(["rt_slice_text_bytes", "rt_string_char_count"])
+        expect(native_text_calls(returned)).to_equal(["rt_interp_cstr", "rt_slice_text_bytes", "rt_string_data", "rt_string_len", "rt_string_new"])
+        expect(native_text_calls(unoptimized)).to_equal(["rt_interp_cstr", "rt_slice_text_bytes", "rt_string_char_count", "rt_string_data", "rt_string_len", "rt_string_new"])
 
     it "releases a once-evaluated numeric needle after both count reads":
         val mir = text_loop_mir()
@@ -752,9 +777,13 @@ describe "text loop character that may still be held is kept":
         for name in ["keep_pushed", "keep_field", "keep_returned"]:
             expect(element_frees(name)).to_equal([0, 0, 1])
 
-    it "keeps a character passed to a user function or captured":
-        for name in ["keep_passed", "keep_captured"]:
+    it "keeps a character passed to a user function or captured by a closure that outlives the iteration":
+        for name in ["keep_passed", "keep_closure_in_array", "keep_closure_in_variable", "keep_closure_in_global"]:
             expect(element_frees(name)).to_equal([0, 0, 1])
+
+    it "frees a character captured by a closure that is called in place":
+        # `f(1)` is expanded where it stands; no closure object holds the character.
+        expect(element_frees("captured_in_place")).to_equal([1, 0, 1])
 
     it "keeps a character held by a variable that outlives the iteration":
         expect(element_frees("keep_outliving")).to_equal([0, 0, 1])
