@@ -246,6 +246,16 @@ val COUNT = NAMES.len()      # runs second
 val NAMES = ["a", "b"]       # runs first
 ```
 
+A top-level statement runs after every value above it. A value below the
+statement runs before it only if a waiting value above it needs that value:
+
+```simple:skip
+val COUNT = NAMES.len()      # runs second
+start()                      # runs third
+val STATE = status()         # runs last: sees what `start` did
+val NAMES = ["a", "b"]       # runs first
+```
+
 Values that need each other are a compile error. A need in one branch of an `if`,
 or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
 

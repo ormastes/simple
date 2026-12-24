@@ -145,12 +145,32 @@ fn named_symbols(start: [HirNode], in_lambdas: bool) -> [i64]:
             pending.push(child)
     out
 
+fn needed_before_statement(left: [i64], statements: [bool], direct: [[i64]], called: [[i64]]) -> Dict<i64, bool>:
+    """What the bindings before the first statement of `left` need, directly or
+    through other bindings."""
+    var pending: [i64] = []
+    for position in left:
+        if statements[position]: break
+        pending.push(position)
+    var found: Dict<i64, bool> = {}
+    var at = 0
+    while at < pending.len():
+        val position = pending[at]
+        at = at + 1
+        for needs in [direct[position], called[position]]:
+            for need in needs:
+                if not found.has(need):
+                    found[need] = true
+                    pending.push(need)
+    found
+
 # reason: symbol numbers, as in the HIR tables
 @allow(primitive_api)
 pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) -> [i64]:
     """The order in which `items` run, as indices. A binding waits for the
     bindings that it names or that a function of the module it calls names, and
-    a statement for every binding before it, as in the interpreter."""
+    a statement for every binding before it. A binding passes a waiting statement
+    only if one that waits before the statement needs it."""
     var out: [i64] = []
     var index_of: Dict<i64, i64> = {}
     var left: [i64] = []
@@ -203,23 +223,27 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
     var done: [bool] = []
     for position in left:
         done.push(false)
-    # 0: as above. Without progress, for one item: 1: a binding that is ready may
-    # pass a waiting statement; 2: calls no longer count (functions that read
-    # each other's values); 3: nor what only a lambda names; 4: the first one
-    # left.
+    # 0: nothing passes a waiting statement. Without progress, for one item: 1: a
+    # binding that is ready and needed before the statement passes it; 2: calls
+    # no longer count (functions that read each other's values); 3: nor what only
+    # a lambda names; 4: the first one left.
     var relax = 0
     while left.len() > 0:
         val tried = relax
         var still: [i64] = []
         var statement_waits = false
+        val needed: Dict<i64, bool> = if relax == 0: {} else: needed_before_statement(left, statements, direct, called)
         for position in left:
+            if tried > 0 and relax == 0:
+                still.push(position)
+                continue
             var ready = true
             if relax == 4: ready = true
             elif statements[position]:
                 ready = still.len() == 0
                 if not ready: statement_waits = true
             else:
-                if statement_waits and relax == 0: ready = false
+                if statement_waits and not needed.has(position): ready = false
                 val named = if ready and relax == 3: named_symbols([HirNode.Expr(items[position].value)], false) else: []
                 for need in direct[position]:
                     if not done[need] and (relax < 3 or named.contains(items[need].symbol.id)): ready = false
