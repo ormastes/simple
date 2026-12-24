@@ -13634,12 +13634,22 @@ RuntimeValue rt_tuple_len(RuntimeValue tuple)
     return (RuntimeValue)(int64_t)a->len;
 }
 
+static RuntimeValue _array_item(RuntimeArray *a, uint32_t i)
+{
+    return a->hdr.gc_flags & BYTE_PACKED ? ENCODE_INT(_rt_bytes_get(a, i)) : runtime_array_items(a)[i];
+}
+
+static void _array_put(RuntimeArray *a, uint32_t i, RuntimeValue v)
+{
+    if (a->hdr.gc_flags & BYTE_PACKED) _rt_bytes_set(a, i, _rv_byte(v));
+    else runtime_array_items(a)[i] = v;
+}
+
 /* rt_array_slice(arr, start, end) — return sub-array */
 RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue end)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     RuntimeValue *items = runtime_array_items(a);
     int64_t s = DECODE_INT(start);
     int64_t e = DECODE_INT(end);
@@ -13832,18 +13842,16 @@ RuntimeValue rt_array_max(RuntimeValue arr)
 /* rt_array_remove(arr, idx) — remove at index, shift down */
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    RuntimeValue *items = runtime_array_items(a);
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     int64_t i = DECODE_INT(idx);
     if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
-    RuntimeValue removed = items[i];
+    RuntimeValue removed = _array_item(a, (uint32_t)i);
     for (uint32_t j = (uint32_t)i; j + 1 < a->len; j++) {
-        items[j] = items[j + 1];
+        _array_put(a, j, _array_item(a, j + 1));
     }
     a->len--;
-    items[a->len] = NIL_VALUE;
+    if (!(a->hdr.gc_flags & BYTE_PACKED)) runtime_array_items(a)[a->len] = NIL_VALUE;
     return removed;
 }
 
@@ -13860,17 +13868,16 @@ S1(rt_array_reverse)
 RuntimeValue rt_array_sort(RuntimeValue arr)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len < 2) return arr;
-    RuntimeValue *items = runtime_array_items(a);
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || a->len < 2) return arr;
     for (uint32_t i = 1; i < a->len; i++) {
-        RuntimeValue key = items[i];
+        RuntimeValue key = _array_item(a, i);
         uint32_t j = i;
-        while (j > 0 && (int64_t)items[j - 1] > (int64_t)key) {
-            items[j] = items[j - 1];
+        while (j > 0 && (int64_t)_array_item(a, j - 1) > (int64_t)key) {
+            _array_put(a, j, _array_item(a, j - 1));
             j--;
         }
-        items[j] = key;
+        _array_put(a, j, key);
     }
     return arr;
 }
@@ -13888,41 +13895,46 @@ S2(rt_array_some)
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
     if (!IS_HEAP(arr)) return rt_string_from_cstr("");
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0)
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || a->len == 0)
         return rt_string_from_cstr("");
-    RuntimeValue *items = runtime_array_items(a);
-    RuntimeValue result = rt_value_to_string(items[0]);
+    RuntimeValue result = rt_value_to_string(_array_item(a, 0));
     for (uint32_t i = 1; i < a->len; i++) {
         if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(items[i]));
+        result = rt_string_concat(result, rt_value_to_string(_array_item(a, i)));
     }
     return result;
 }
 
-/* rt_array_concat(arr_a, arr_b) */
+/* rt_array_concat(arr_a, arr_b): the result is packed only when both inputs are. */
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
 {
-    RuntimeArray *a = IS_HEAP(arr_a) ? (RuntimeArray *)DECODE_PTR(arr_a) : (RuntimeArray *)0;
-    RuntimeArray *b = IS_HEAP(arr_b) ? (RuntimeArray *)DECODE_PTR(arr_b) : (RuntimeArray *)0;
-    uint32_t la = (a && a->hdr.type == HEAP_ARRAY) ? a->len : 0;
-    uint32_t lb = (b && b->hdr.type == HEAP_ARRAY) ? b->len : 0;
-    RuntimeValue *a_items = (a && a->hdr.type == HEAP_ARRAY) ? runtime_array_items(a) : NULL;
-    RuntimeValue *b_items = (b && b->hdr.type == HEAP_ARRAY) ? runtime_array_items(b) : NULL;
+    RuntimeArray *a = runtime_array_from_abi(arr_a);
+    RuntimeArray *b = runtime_array_from_abi(arr_b);
+    uint32_t la = a ? (uint32_t)a->len : 0;
+    uint32_t lb = b ? (uint32_t)b->len : 0;
+    if (a && b && (a->hdr.gc_flags & b->hdr.gc_flags & BYTE_PACKED)) {
+        RuntimeValue packed = _rt_bytes_new(NULL, la + lb);
+        RuntimeArray *r = runtime_array_from_abi(packed);
+        if (!r) return packed;
+        for (uint32_t i = 0; i < la; i++) _rt_bytes_set(r, i, _rt_bytes_get(a, i));
+        for (uint32_t i = 0; i < lb; i++) _rt_bytes_set(r, la + i, _rt_bytes_get(b, i));
+        return packed;
+    }
     RuntimeValue result = rt_array_new(ENCODE_INT(la + lb > 0 ? la + lb : 1));
-    for (uint32_t i = 0; i < la; i++) result = rt_array_push_handle(result, a_items[i]);
-    for (uint32_t i = 0; i < lb; i++) result = rt_array_push_handle(result, b_items[i]);
+    for (uint32_t i = 0; i < la; i++) result = rt_array_push_handle(result, _array_item(a, i));
+    for (uint32_t i = 0; i < lb; i++) result = rt_array_push_handle(result, _array_item(b, i));
     return result;
 }
 
 /* rt_array_clear(arr) */
 RuntimeValue rt_array_clear(RuntimeValue arr)
 {
-    if (!IS_HEAP(arr)) return arr;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return arr;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return arr;
     RuntimeValue *items = runtime_array_items(a);
-    for (uint32_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
+    if (!(a->hdr.gc_flags & BYTE_PACKED))
+        for (uint32_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
     a->len = 0;
     return arr;
 }
@@ -13933,10 +13945,10 @@ S2(rt_array_fill)
 /* rt_array_clone(arr) — shallow copy */
 RuntimeValue rt_array_clone(RuntimeValue arr)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     RuntimeValue *items = runtime_array_items(a);
+    if (a->hdr.gc_flags & BYTE_PACKED) return _rt_bytes_new((const uint8_t *)items, (uint32_t)a->len);
     RuntimeValue result = rt_array_new(ENCODE_INT(a->cap));
     for (uint32_t i = 0; i < a->len; i++) {
         result = rt_array_push_handle(result, items[i]);
