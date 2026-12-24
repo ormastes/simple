@@ -1,7 +1,7 @@
 # `native-build` skips a missing default source root, then fails on it
 
 - **Date:** 2026-12-23
-- **Status:** VERIFICATION PENDING
+- **Status:** CLOSED (fixed, 2026-12-24)
 - **Severity:** P2
 - **Component:** `src/app/io/_CliCompile/native_build_snapshot_roots.spl`, `src/app/io/_CliCompile/native_build_closure.spl`
 - **Found in:** CI of ormastes/simple-browser, run 51134314474, and PR 23 there
@@ -59,7 +59,7 @@ workflows, as simple-os does; then shorten `OPTIONAL_DEFAULT_ROOTS` in
 `native_build_snapshot_roots.spl` to `src/os` and `src/plugins`. The list was
 read from the workflows on 2026-12-23; check it again before that step.
 
-## Resolution (2026-12-23, source fix pending rebuilt Stage 2 verification)
+## Resolution (2026-12-23)
 
 1. Added `native_build_snapshot_filter_present_default_roots_v1(root, roots, emit_warning)`
    in `src/app/io/_CliCompile/native_build_snapshot_roots.spl` (with
@@ -77,6 +77,6 @@ read from the workflows on 2026-12-23; check it again before that step.
    `compiler_source_authority_uncovered_root_v1`).
    Verified on `linux_aarch64` (`native_build_missing_default_roots_spec.spl` 5/5,
    `closure_default_root_identity_spec.spl` 3/3,
-   `native_build_positional_snapshot_spec.spl` 9/9). Status is
-   `VERIFICATION PENDING` until rebuilt Stage 2 `simple native-build` is
-   verified on a checkout lacking `src/plugins`.
+   `native_build_positional_snapshot_spec.spl` 9/9).
+4. Verified on 2026-12-24 with an admitted Stage 2 in a repository without
+   `src/plugins`: `doc/08_tracking/evidence/vpclean_r2c4_2026-12-24.md`.
