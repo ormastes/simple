@@ -1,0 +1,84 @@
+#!/bin/sh
+# Write STDLIB_INVENTORY, the complete module list of a package's src/lib.
+#
+#   sh scripts/release/write-stdlib-inventory.shs <package-root>
+#   sh scripts/release/write-stdlib-inventory.shs --selftest
+#
+# native-build reads it in projects that have no stdlib of their own
+# (package_stdlib_authority_v1.spl). A module that is missing here cannot be
+# compiled in, so a partial list is refused. Run it after the last change to
+# src/lib of the package.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+fail_refuse() {
+  echo "write-stdlib-inventory: REFUSED: $*" >&2
+  exit 1
+}
+
+write_stdlib_inventory() {
+  _si_root=$1
+  [ ! -e "$_si_root/src/__init__.spl" ] || fail_refuse "src/__init__.spl is not covered by STDLIB_INVENTORY"
+  (
+    cd "$_si_root" || exit 1
+    echo 'simple-stdlib-inventory/1'
+    {
+      # Groups of 100 stay below the Windows command line limit. A path with
+      # a space would be split; the row count below then refuses the package.
+      set -f; set --
+      for _si_f in $(find src/lib -type f \( -name '*.spl' -o -name simple.sdn \)); do
+        set -- "$@" "$_si_f"
+        [ "$#" -lt 100 ] || { host_sha256_batch "$@"; set --; }
+      done
+      [ "$#" -eq 0 ] || host_sha256_batch "$@"
+      echo '=sizes'
+      find src/lib -type f \( -name '*.spl' -o -name simple.sdn \) -exec wc -c {} +
+    } | awk '
+      $0 == "=sizes" { sizes = 1; next }
+      !sizes { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); sha[path] = $1; next }
+      { path = $0; sub(/^ *[0-9]+ /, "", path); if (path in sha) print path "|sha256_" sha[path] "|" $1 }
+    ' | LC_ALL=C sort
+  ) > "$_si_root/STDLIB_INVENTORY"
+  _si_files=$(find "$_si_root/src/lib" -type f \( -name '*.spl' -o -name simple.sdn \) | wc -l | tr -d ' ')
+  _si_rows=$(grep -Ec '^src/lib/[^|]+\|sha256_[0-9a-f]{64}\|[0-9]+$' "$_si_root/STDLIB_INVENTORY" || :)
+  [ "$_si_files" -ge 1 ] && [ "$_si_rows" -eq "$_si_files" ] || \
+    fail_refuse "STDLIB_INVENTORY lists $_si_rows of $_si_files stdlib modules"
+}
+
+run_selftest() {
+  _st=$(mktemp -d "${TMPDIR:-/tmp}/stdlib-inventory.XXXXXX")
+  trap 'rm -rf "${_st:?}"' EXIT
+  mkdir -p "$_st/pkg/src/lib/core"
+  printf 'pub fn hello() -> text:\n    "ok"\n' > "$_st/pkg/src/lib/core/hello.spl"
+  printf 'name: core\n' > "$_st/pkg/src/lib/core/simple.sdn"
+  printf 'not a module\n' > "$_st/pkg/src/lib/core/README.md"
+  sh "$0" "$_st/pkg"
+  {
+    echo 'simple-stdlib-inventory/1'
+    for _f in src/lib/core/hello.spl src/lib/core/simple.sdn; do
+      echo "$_f|sha256_$(host_sha256_file "$_st/pkg/$_f")|$(wc -c < "$_st/pkg/$_f" | tr -d ' ')"
+    done
+  } > "$_st/want"
+  cmp -s "$_st/want" "$_st/pkg/STDLIB_INVENTORY" || {
+    echo "SELFTEST FAIL: inventory does not list exactly the two modules" >&2; exit 1; }
+  # Each of these must be refused, for its own reason.
+  mkdir -p "$_st/empty/src/lib"
+  cp -R "$_st/pkg" "$_st/space"; cp "$_st/pkg/src/lib/core/hello.spl" "$_st/space/src/lib/core/a b.spl"
+  cp -R "$_st/pkg" "$_st/init"; : > "$_st/init/src/__init__.spl"
+  for _case in "empty:0 of 0" "space:of 3 stdlib modules" "init:__init__.spl is not covered"; do
+    if _out=$(sh "$0" "$_st/${_case%%:*}" 2>&1); then
+      echo "SELFTEST FAIL: ${_case%%:*} package accepted" >&2; exit 1
+    fi
+    case "$_out" in *"${_case#*:}"*) ;; *) echo "SELFTEST FAIL: ${_case%%:*}: $_out" >&2; exit 1 ;; esac
+  done
+  echo "PASS — write-stdlib-inventory selftest (exact list; empty, partial and uncovered packages refused)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  ''|-*) echo "usage: write-stdlib-inventory.shs <package-root> | --selftest" >&2; exit 2 ;;
+  *) [ -d "$1/src/lib" ] || fail_refuse "$1 has no src/lib"; write_stdlib_inventory "$1" ;;
+esac

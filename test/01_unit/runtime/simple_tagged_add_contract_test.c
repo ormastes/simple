@@ -171,8 +171,9 @@ int main(int argc, char** argv) {
     if (!text_equal(rt_value_to_string(text_uint), "18446744073709551615")) return 41;
     if (!text_equal(rt_to_string(rt_value_bool(1)), "true") ||
         !text_equal(rt_value_to_string(rt_value_bool(0)), "false")) return 42;
-    if (!text_equal(rt_to_string(rt_value_nil()), "") ||
-        !text_equal(rt_value_to_string(rt_value_nil()), "")) return 43;
+    /* nil renders `nil`, as in the interpreter (native_nil_element_prints_empty_2026-12-23). */
+    if (!text_equal(rt_to_string(rt_value_nil()), "nil") ||
+        !text_equal(rt_value_to_string(rt_value_nil()), "nil")) return 43;
     int64_t text_owned = rt_string_new((const uint8_t*)"ok", 2);
     if (rt_to_string(text_owned) != text_owned || rt_value_to_string(text_owned) != text_owned) return 44;
     /* Unknown heap-tag candidates must reach the existing empty fallback
