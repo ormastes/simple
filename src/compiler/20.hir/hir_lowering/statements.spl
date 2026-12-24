@@ -890,7 +890,8 @@ impl HirLowering:
 
     # Class of an arm for the float join: 0 none of these, 1 an f64, 2 a
     # plain float literal, 3 an f32, 4 an integer value, 5 a plain integer
-    # literal (also negated).
+    # literal (also negated), 6 a float whose width is not decided here
+    # (an integer times an f32).
     fn float_join_arm_class_v1(block: HirBlock, span: Span) -> i64:
         if not block.has:
             return 0
@@ -909,8 +910,11 @@ impl HirLowering:
             case _: ()
         # A computed float that has no type of its own yet (`f * 1.5`, `-f`).
         val computed = self.float_join_computed_class_v1(block.value, span, 0)
-        if computed == 1 or computed == 3:
+        if computed == 1 or computed == 3 or computed == 6:
             return computed
+        # `1.0 / 4.0`: plain float literals only, an f64.
+        if computed == 2:
+            return 1
         # An integer value that has no type of its own yet (`-n`, `n + 1`):
         # the float slot conversion gives exactly such a value a cast.
         match block.value.kind:
@@ -943,6 +947,7 @@ impl HirLowering:
         var ints = 0
         var floats = 0
         var narrow = 0
+        var undecided = 0
         for inner_block in inner:
             if not self.binding_block_diverges(inner_block) and not float_join_panic_arm_v1(inner_block):
                 val inner_class = self.float_join_arm_class_v1(inner_block, span)
@@ -952,8 +957,12 @@ impl HirLowering:
                     floats = floats + 1
                 elif inner_class == 3:
                     narrow = narrow + 1
+                elif inner_class == 6:
+                    undecided = undecided + 1
                 else:
                     return 0
+        if undecided > 0:
+            return (if ints == 0 and floats == 0 and narrow == 0: 6 else: 0)
         if ints > 0 and floats == 0 and narrow == 0:
             return 4
         if floats > 0 and ints == 0 and narrow == 0:
@@ -965,10 +974,11 @@ impl HirLowering:
     # Class of a number expression by its operands, as float_join_arm_class_v1
     # numbers them: `-f` is what `f` is; `l op r` over numbers is an f64 when
     # one side is an f64, or a plain float literal beside an integer; an f32
-    # when it is f32 with f32 or with a plain literal (decision 13). 0 when a
-    # side is not known to be a number, and for f32 with a computed integer.
+    # when it is f32 with f32 or with a plain literal (decision 13); 6, a
+    # float of a width not decided here, for f32 with a computed integer.
+    # 0 when a side is not known to be a number.
     fn float_join_computed_class_v1(value: HirExpr, span: Span, depth: i64) -> i64:
-        if depth > 8:
+        if depth > 64:
             return 0
         match value.kind:
             case HirExprKind.Unary(unary_op, operand):
@@ -992,8 +1002,10 @@ impl HirLowering:
                     return 0
                 if left_class == 1 or right_class == 1:
                     return 1
+                if left_class == 6 or right_class == 6:
+                    return 6
                 if left_class == 3 or right_class == 3:
-                    return (if left_class == 4 or right_class == 4: 0 else: 3)
+                    return (if left_class == 4 or right_class == 4: 6 else: 3)
                 if left_class == 2 or right_class == 2:
                     return (if left_class == 2 and right_class == 2: 2 else: 1)
                 return 4
@@ -1027,6 +1039,8 @@ impl HirLowering:
         var f32_arms = 0
         var int_arms = 0
         var int_literals = 0
+        var undecided_arms = 0
+        var value_arms = 0
         for block in blocks:
             if self.binding_block_diverges(block) or float_join_panic_arm_v1(block):
                 classes.push(-1)
@@ -1035,7 +1049,10 @@ impl HirLowering:
                 classes.push(arm_class)
                 if arm_class == 0:
                     return []
-                if arm_class == 1:
+                value_arms = value_arms + 1
+                if arm_class == 6:
+                    undecided_arms = undecided_arms + 1
+                elif arm_class == 1:
                     f64_arms = f64_arms + 1
                 elif arm_class == 2:
                     float_literals = float_literals + 1
@@ -1046,7 +1063,10 @@ impl HirLowering:
                 else:
                     int_literals = int_literals + 1
         var wanted = false
-        if f32_arms > 0:
+        if undecided_arms > 0:
+            # Beside any other number the value is an f64; alone it stays.
+            wanted = undecided_arms < value_arms
+        elif f32_arms > 0:
             wanted = f64_arms > 0 or int_arms > 0
         else:
             wanted = (f64_arms + float_literals) > 0 and (int_arms + int_literals) > 0
@@ -1061,7 +1081,7 @@ impl HirLowering:
             var arm = block
             if arm_class == 5:
                 arm.value = hir_float_element_literal_v1(block.value, f64_type, Some(self))
-            elif arm_class == 3 or arm_class == 4:
+            elif arm_class == 3 or arm_class == 4 or arm_class == 6:
                 arm.value = HirExpr(kind: HirExprKind.Cast(block.value, f64_type), has_type_: true, type_: f64_type, span: block.value.span)
             joined.push(arm)
         joined
