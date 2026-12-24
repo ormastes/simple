@@ -92,6 +92,20 @@ describe "module variables of the same name in the self-hosted interpreter":
         env.leave_module()
         expect(env.owns_array("_xs", -1)).to_equal(true)
 
+    it "drops the in-place mark when a reference reads or writes the list":
+        step("Read and write through the table key, as a reference to the variable does")
+        val env = Environment.new()
+        env.shared_globals["_xs"] = true
+        env.has_shared_globals = true
+        env.module_keys["one"] = GlobalKeys(by_name: {"_xs": "one\u001f_xs"})
+        env.enter_module("one")
+        env.mark_owned_array("_xs", -1)
+        val _seen = env.read_at_scope(-2, env.global_key("_xs"))
+        expect(env.owns_array("_xs", -1)).to_equal(false)
+        env.mark_owned_array("_xs", -1)
+        env.write_at_scope(-2, env.global_key("_xs"), Value.Int(1))
+        expect(env.owns_array("_xs", -1)).to_equal(false)
+
     it "evaluates defaults in the module that wrote them":
         step("Take a parameter default and a field default of the imported module")
         expect(show("lib_default()")).to_equal("33")
@@ -142,6 +156,16 @@ describe "module variables of the same name in the self-hosted interpreter":
     it "keeps an own variable beside an alias of the imported one":
         step("Declare shown and import another shown as seen")
         expect(run_modules([source("main", "use vlib.\{shown as seen\}\nval shown: i64 = 5\nfn main() -> i64: seen * 100 + shown\n"), source("vlib", LIB)])).to_equal("7005")
+
+    it "binds a plain import before another module's alias of that name":
+        step("Import xs and n plainly from one module and under aliases from another, in both orders")
+        val one = "var xs: [i64] = [1]\nvar n: i64 = 1\nfn one_sum() -> i64: xs.len() * 10 + n\n"
+        val two = "var xs: [i64] = [2]\nvar n: i64 = 2\nfn two_sum() -> i64: xs.len() * 10 + n\n"
+        val plain = "use one.\{xs, n, one_sum\}\n"
+        val alias = "use two.\{xs as b, n as m, two_sum\}\n"
+        val body = "fn main() -> i64:\n    xs.push(5)\n    n = 7\n    one_sum() * 100 + two_sum()\n"
+        expect(run_modules([source("main", plain + alias + body), source("one", one), source("two", two)])).to_equal("2712")
+        expect(run_modules([source("main", alias + plain + body), source("one", one), source("two", two)])).to_equal("2712")
 
     it "keeps a script's own top-level variables":
         step("A file without fn main, with a library variable of the same name")
