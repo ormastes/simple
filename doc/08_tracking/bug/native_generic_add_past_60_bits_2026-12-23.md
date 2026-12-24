@@ -1,6 +1,6 @@
 # `a + b` in a generic body is wrong outside ±2^60
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** OPEN (P1). Hosted generic bodies are repaired; four freestanding runtimes lack `rt_tagged_add` (24 Dec 2026)
 **Date:** 2026-12-23
 
 `fn sum<T>(a: T, b: T) -> T: a + b` in native code: `sum(2^60, 2^60)` gave 49577162760622 and `sum(2^60 - 1, 1)` gave -2^60.
