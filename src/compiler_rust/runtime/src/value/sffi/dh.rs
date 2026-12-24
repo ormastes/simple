@@ -11,6 +11,7 @@
 //! rt_dh_curve25519_free(handle)                  // no-op after shared_secret; safe to call
 //! ```
 
+use crate::value::collections::runtime_byte_array_to_vec;
 use crate::value::RuntimeValue;
 use ring::agreement::{self, EphemeralPrivateKey, PublicKey, UnparsedPublicKey, X25519};
 use std::collections::HashMap;
@@ -117,26 +118,6 @@ pub extern "C" fn rt_dh_curve25519_free(handle: i64) {
 // ---------------------------------------------------------------------------
 // Internal helpers (mirrors ws_mask.rs pattern)
 // ---------------------------------------------------------------------------
-
-fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
-    let len = crate::value::collections::rt_array_len(data);
-    if len < 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let v = crate::value::collections::rt_array_get(data, i);
-        if !v.is_int() {
-            return None;
-        }
-        let byte = v.as_int();
-        if !(0..=255).contains(&byte) {
-            return None;
-        }
-        out.push(byte as u8);
-    }
-    Some(out)
-}
 
 fn vec_to_runtime_byte_array(bytes: &[u8]) -> RuntimeValue {
     let array = crate::value::collections::rt_array_new(bytes.len() as u64);
