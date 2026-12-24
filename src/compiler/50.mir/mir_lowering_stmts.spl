@@ -1945,6 +1945,7 @@ impl MirLowering:
                                 true
                             case _:
                                 false
+                        self.share_lambda_binding_v1(symbol_value_id, let_init, let_type)
                         if is_lambda_bind:
                             # A function that calls itself has no finite inline
                             # expansion: every call goes through its value.
@@ -2630,7 +2631,10 @@ impl MirLowering:
                                         self.builtin_remember_numeric_init(let_init, local)
                                         self.remember_untyped_let_nominal_init(let_init, local)
                                 self.stamp_declared_container_flags_v1(local.id, effective_type)
-                                self.builtin_remember_array_literal_init(let_init, local)
+                                if not self.local_is_untyped_list_v1(init_local.id):
+                                    self.builtin_remember_array_literal_init(let_init, local)
+                                if let_type_present:
+                                    self.note_declared_list_literal_v1(local, let_init, let_type_value)
                                 # Bug (array-of-structs field misread), CONFLICT-FLAG
                                 # (mir_lowering_stmts.spl is fenced, touched per the
                                 # fence rule's "CONFLICT-FLAG if must touch"
@@ -3034,9 +3038,16 @@ impl MirLowering:
                             self.maybe_register_struct_return_let_v1(symbol_id, reg_init_expr, init_local, self.find_local(symbol_id))
 
                     case Assign(target, op, value):
-                        val stored = self.int_assigned_value_v1(target, value)
+                        val declared_list = self.declared_list_target_v1(target)
+                        val stored = self.declared_list_assigned_v1(target, self.int_assigned_value_v1(target, value))
                         val value_local: LocalId = self.lower_assigned_value_v1(target, op.?, stored)
                         self.lower_assign(target, op, value_local, stored.kind)
+                        if val list_local = declared_list:
+                            if val stored_type = self.local_mir_type_of(value_local):
+                                var b_list = self.builder
+                                b_list.set_local_type(list_local, stored_type)
+                                self.builder = b_list
+                            self.note_declared_list_literal_v1(list_local, stored, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span))
 
                     case Block(block):
                         val stmt_blk_val = self.lower_block(block)
@@ -3640,6 +3651,9 @@ impl MirLowering:
                                 self.remember_local_hir_type(current_local.id, value_hir, 0, 0)
                         else:
                             current_local = self.decode_runtime_value(current_local, current_type)
+                    elif self.field_is_declared_any_v1(base, receiver, field_index):
+                        self.mark_runtime_value_local(current_local.id)
+                        self.remember_local_hir_type(current_local.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
                     rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
@@ -3658,6 +3672,8 @@ impl MirLowering:
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
                                         assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
+                                case HirTypeKind.Any:
+                                    assigned_field_value = self.tag_any_field_value_v1(assigned_field_value)
                                 case HirTypeKind.Named(_, _):
                                     if not op.?:
                                         assigned_field_value = self.option_record_receiver_payload_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value)
@@ -4422,6 +4438,58 @@ impl MirLowering:
                 self.builder = b_push
         Some(arr_local)
 
+    me bound_untyped_lambda_symbol_v1(value: HirExpr, declared: HirType) -> i64:
+        """The symbol of `g` after `val g = \\x: x + v`, when `g` fills a function
+        slot that names every type and the lambda itself does not; else -1."""
+        var symbol_id = -1
+        match value.kind:
+            case HirExprKind.Var(symbol): symbol_id = symbol.id
+            case HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
+            case _: ()
+        if symbol_id < 0 or not self.lambda_bindings.has(symbol_id):
+            return -1
+        if not lambda_abi_type_resolved(declared) or self.hir_type_mentions_type_param(declared, self.symbols):
+            return -1
+        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(self.lambda_bindings[symbol_id], None)
+        if lambda_type == None: symbol_id else: -1
+
+    me share_lambda_binding_v1(symbol_id: i64, init: HirExpr, declared: HirType?):
+        """`val h = g`: a second name for the lambda in `g`, with its captured values.
+        Not for a `var`: another function may stand in it by now. Not when a
+        declaration names every type: that value is called directly."""
+        match init.kind:
+            case HirExprKind.Var(source) | HirExprKind.NamedVar(source, _):
+                if not self.lambda_bindings.has(source.id) or self.symbol_is_reassignable(source.id) or self.symbol_is_reassignable(symbol_id):
+                    return
+                val bound = self.lambda_bindings[source.id]
+                var source_type: HirType? = None
+                if val info = self.symbols.get_symbol_raw(source.id): source_type = info.type_
+                val by_name: HirType? = self.resolve_lambda_binding_hir_type_v1(bound, declared)
+                val by_source: HirType? = self.resolve_lambda_binding_hir_type_v1(bound, source_type)
+                if by_name == None and by_source == None:
+                    self.lambda_bindings[symbol_id] = self.lambda_bindings[source.id]
+                    if self.lambda_capture_snapshot.has(source.id):
+                        self.lambda_capture_snapshot[symbol_id] = self.lambda_capture_snapshot[source.id]
+            case _: ()
+
+    me lower_bound_lambda_for_slot_v1(symbol_id: i64, declared: HirType) -> LocalId:
+        """Lift a bound lambda again, with the types of the slot. It sees the
+        values that it captured where it was bound, not the current ones.
+        Bug: native_returned_closure_param_untyped_2026-12-24"""
+        val saved_ids = self.local_symbol_ids
+        val saved_values = self.local_symbol_values
+        val saved_index_slots = self.local_symbol_index_slots
+        if self.lambda_capture_snapshot.has(symbol_id):
+            match self.lambda_bindings[symbol_id].kind:
+                case HirExprKind.Lambda(params, body, _):
+                    self.bind_lambda_snapshot_v1(params, body, self.lambda_capture_snapshot[symbol_id])
+                case _: ()
+        val lifted = self.lower_expr_for_slot(self.lambda_bindings[symbol_id], declared)
+        self.local_symbol_ids = saved_ids
+        self.local_symbol_values = saved_values
+        self.local_symbol_index_slots = saved_index_slots
+        lifted
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
@@ -4474,6 +4542,9 @@ impl MirLowering:
                         case _:
                             if val adapted_local = self.adapt_erased_typeparam_callable_local_v1(value, declared):
                                 return adapted_local
+                            val bound_symbol = self.bound_untyped_lambda_symbol_v1(value, declared)
+                            if bound_symbol >= 0:
+                                return self.lower_bound_lambda_for_slot_v1(bound_symbol, declared)
                 case _: ()
         # `.?` flowing into a DECLARED `bool` slot (annotated binding, call
         # argument, parameter default, return) is the PRESENCE predicate, not
@@ -4673,15 +4744,22 @@ impl MirLowering:
                     val is_bitfield = bitfield_sym >= 0 and self.bitfield_map.contains(bitfield_sym)
                     if not is_bitfield:
                         val field_idx = self.resolve_field_index(base, base_local, field_name, resolved)
+                        # A field declared `any` holds a tagged word; the slot is raw.
+                        val any_field = self.field_is_declared_any_v1(base, base_local, field_idx)
+                        var b_get = self.builder
+                        var init_local = b_get.emit_get_field(mir_operand_copy(base_local), field_idx, if any_field: MirType.i64() else: inner_mir_type)
+                        self.builder = b_get
+                        if any_field:
+                            self.mark_runtime_value_local(init_local.id)
+                            init_local = self.decode_runtime_value(init_local, inner_mir_type)
                         var b_field = self.builder
-                        val init_local = b_field.emit_get_field(mir_operand_copy(base_local), field_idx, inner_mir_type)
                         b_field.emit_store(mir_operand_copy(slot), mir_operand_copy(init_local))
                         self.builder = b_field
                         has_wb = true
                         wb = MirMutRefArgWriteback(
                             slot: slot,
                             inner_mir_type: inner_mir_type,
-                            place_kind: 2,
+                            place_kind: if any_field: 7 else: 2,
                             symbol_id: -1,
                             base_local: base_local,
                             index_local: LocalId(id: -1),
@@ -4834,9 +4912,10 @@ impl MirLowering:
             self.builder = b_load
             if wb.place_kind == 1:
                 self.lower_assign_var(wb.symbol_id, None, updated, wb.target_span, HirExprKind.UnitLit)
-            elif wb.place_kind == 2:
+            elif wb.place_kind == 2 or wb.place_kind == 7:
+                val field_word = if wb.place_kind == 7: self.tag_any_field_value_v1(updated) else: updated
                 var b_field = self.builder
-                b_field.emit_set_field(mir_operand_copy(wb.base_local), wb.field_idx, mir_operand_copy(updated))
+                b_field.emit_set_field(mir_operand_copy(wb.base_local), wb.field_idx, mir_operand_copy(field_word))
                 self.builder = b_field
             elif wb.place_kind == 3:
                 self.note_container_elem_type(wb.base_local, updated)
@@ -5096,16 +5175,6 @@ impl MirLowering:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                     has_any_or_tp = true
                 case _: ()
-        if has_any_or_tp:
-            for arg in args:
-                if arg.has_name:
-                    self.error_fatal("named argument to Any-bearing method requires declared parameter binding", Some(arg.span))
-                    var b_err = self.builder
-                    val dummy = b_err.emit_const_int(0)
-                    self.builder = b_err
-                    for _a in args:
-                        operands = operands.push(mir_operand_copy(dummy))
-                    return MirMethodCallOperands(operands: operands, writebacks: [])
         var plan = MirNamedCallPlanV1(explicit_slots: [], explicit_arity: args.len(), source_kind: 0, matched_key: "", default_params: [])
         match self._resolve_callable_named_call_plan_v1(callee_symbol, param_offset, args):
             case Ok(resolved_plan):
@@ -5119,6 +5188,16 @@ impl MirLowering:
                     operands = operands.push(mir_operand_copy(dummy))
                 return MirMethodCallOperands(operands: operands, writebacks: [])
         val use_source_order = plan.source_kind == 0
+        if has_any_or_tp and use_source_order:
+            for arg in args:
+                if arg.has_name:
+                    self.error_fatal("named argument to Any-bearing method requires declared parameter binding", Some(arg.span))
+                    var b_err = self.builder
+                    val dummy = b_err.emit_const_int(0)
+                    self.builder = b_err
+                    for _a in args:
+                        operands = operands.push(mir_operand_copy(dummy))
+                    return MirMethodCallOperands(operands: operands, writebacks: [])
         var supplied_by_slot: Dict<i64, MirOperand> = {}
         var supplied_in_source_order: [MirOperand] = []
         var explicit_index = 0

@@ -1,0 +1,134 @@
+#![allow(primitive_api)] # the pump clock in milliseconds, a port number, user ids and exit codes
+# What every server program does around its pump: read its options, refuse root,
+# listen, serve until it is told to stop, drain, end with an exit code. The
+# program itself has its commands, its configuration and its protocol.
+
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1, server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{dir_exists, file_exists}
+use std.nogc_async_mut.cli.cli_parser.{CliSpec, ParsedArgs, parse_cli_args}
+use std.nogc_async_mut.net_service.config.{SvcConfig}
+use std.nogc_async_mut.net_service.limits.{SvcLimits}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending, signal_handler_install}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use std.nogc_sync_mut.path.{basename, dirname}
+@when(os="linux"):
+use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{getuid, geteuid}
+@end
+
+# After 1 a supervisor may start the program again; 2 and 3 need a person.
+pub val SVC_EXIT_FAILED: i64 = 1
+pub val SVC_EXIT_USAGE: i64 = 2
+pub val SVC_EXIT_CONFIG: i64 = 3
+
+val DRAIN_MS: i64 = 30000
+val STOP_SIGNALS: [i64] = [2, 15]     # SIGINT, SIGTERM
+
+# Set between two batches of the pump, never inside one.
+var _svc_stop_signal_seen: bool = false
+
+fn _on_stop_signal():
+    _svc_stop_signal_seen = true
+
+fn _stop_requested(stop_file: text) -> bool:
+    signal_dispatch_pending()
+    _svc_stop_signal_seen or (stop_file != "" and file_exists(stop_file))
+
+pub fn svc_say_error(service: text, message: text):
+    stderr_write("{service}: {message}\n")
+    stderr_flush()
+
+pub fn svc_failed(service: text, why: text, exit_code: i64) -> i64:
+    svc_say_error(service, why)
+    exit_code
+
+pub fn svc_exit_code(service: text, result: Result<(), text>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(why): svc_failed(service, why, SVC_EXIT_FAILED)
+
+pub fn svc_help_asked(args: [text]) -> bool:
+    """Ask it first: a program that ignores --help would serve."""
+    args.contains("--help") or args.contains("-h")
+
+pub fn svc_options(spec: CliSpec, args: [text]) -> Result<ParsedArgs, text>:
+    """The options after the command, args[1]. Err for everything `spec` does not have."""
+    val given = parse_cli_args(spec, args[2:args.len()])
+    if given.errors.len() > 0:
+        return Err(given.errors[0])
+    if given.positional_values.len() > 0:
+        return Err("unknown argument {given.positional_values[0]}")
+    Ok(given)
+
+pub fn svc_ids_are_root(real: u32, effective: u32) -> bool:
+    # Who has root as the real id only can take it back.
+    real == 0u32 or effective == 0u32
+
+fn _root_refused(usual_port: i64) -> Result<(), text>:
+    @when(os="linux"):
+    val real = unsafe(capabilities: [ffi]): getuid()
+    val effective = unsafe(capabilities: [ffi]): geteuid()
+    if svc_ids_are_root(real, effective):
+        return Err("refused to run as root: start it as another user; port {usual_port} needs the capability cap_net_bind_service or a port redirect")
+    return Ok(())
+    @else:
+    return Err("this host cannot tell whether the server runs as root")
+    @end
+
+pub fn svc_start_refused(usual_port: i64, stop_file: text) -> Result<(), text>:
+    """Why this process must not serve. Ask it before any file is read: root
+    would read, and the audit log create, files that the later user cannot."""
+    _root_refused(usual_port)?
+    if stop_file != "" and file_exists(stop_file):
+        return Err("the stop file {stop_file} is already there: remove it, then start again")
+    Ok(())
+
+pub fn svc_folders_refused(config: SvcConfig) -> Result<(), text>:
+    """Err when the folder of the state or of the audit log is a link. New files
+    in it could not be synced, so the first start would fail and the next not."""
+    for folder in [config.state_dir, dirname(config.audit_path)]:
+        # Without a slash at the end, which would follow the link.
+        val named = "{dirname(folder)}/{basename(folder)}"
+        if dir_exists(named) and not dir_is_real_no_follow(named):
+            return Err("{folder} is a link; give the folder itself")
+    Ok(())
+
+pub fn svc_program_lifecycle(service: text, limits: SvcLimits) -> ServerLifecycleV1:
+    var quota = server_lifecycle_default_quota()
+    quota.max_connections = limits.max_connections
+    quota.drain_timeout_ms = DRAIN_MS
+    server_lifecycle_v1_new(service, quota)
+
+# `ready` gets the pump clock. It runs after every address is bound and before
+# the first connection is taken: a second server on the same directory has failed
+# by then and does not touch the files of the first.
+pub fn svc_program_run(pump: ServicePump, listen: [text], stop_file: text, ready: fn(i64) -> Result<(), text>) -> Result<(), text>:
+    """Serve until SIGTERM, SIGINT or the stop file ("" for none), then drain."""
+    val service = pump.core.service_id
+    _svc_stop_signal_seen = false
+    for number in STOP_SIGNALS:
+        if not signal_handler_install(number, _on_stop_signal):
+            return Err("cannot catch signal {number}, so the server could not stop in order")
+    var listeners: [i64] = []
+    for addr in listen:
+        val listener_id = pump.listen(addr, 0)?
+        listeners.push(listener_id)
+    ready(pump.now_ms())?
+    for listener_id in listeners:
+        print "{service} listening on {pump.listener_addr(listener_id)}"
+    # An Err means that an audit entry was lost or memory is no longer
+    # reclaimed: finish what runs, then report it for the supervisor.
+    var failure = ""
+    while failure == "" and not _stop_requested(stop_file):
+        match pump.run_once(64, 200):
+            case Ok(_): pass_do_nothing
+            case Err(why): failure = why
+    pump.run_until_drained()?
+    print "{service} stopped"
+    if failure != "":
+        return Err(failure)
+    Ok(())
+
+export SVC_EXIT_FAILED, SVC_EXIT_USAGE, SVC_EXIT_CONFIG, svc_say_error, svc_failed, svc_exit_code
+export svc_help_asked, svc_options, svc_ids_are_root, svc_start_refused, svc_folders_refused, svc_program_lifecycle, svc_program_run
