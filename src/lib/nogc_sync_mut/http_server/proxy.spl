@@ -1,6 +1,7 @@
 # codex-impl
 # Worker-level reverse proxy helpers for the lightweight sync HTTP server.
 
+use std.common.net.http_core.{decimal_length}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpMethod, HttpStatus, http_method_to_text}
 use std.nogc_sync_mut.http_server.router.{path_is_safe}
@@ -243,18 +244,6 @@ fn reverse_proxy_header_value(line: text) -> text:
         return ""
     line.slice(colon + 1, line.byte_len()).trim()
 
-fn reverse_proxy_content_length_from_header(line: text) -> i64:
-    if reverse_proxy_header_name(line).to_lower() != "content-length":
-        return -1
-    val parsed = reverse_proxy_header_value(line).parse_int() ?? -1
-    if parsed >= 0:
-        return parsed
-    -1
-
-fn reverse_proxy_declared_response_too_large(line: text, route: ReverseProxyRoute) -> bool:
-    val declared_length = reverse_proxy_content_length_from_header(line)
-    declared_length > route.max_response_bytes
-
 fn reverse_proxy_response_header_valid(line: text) -> bool:
     reverse_proxy_header_name(line) != ""
 
@@ -284,6 +273,7 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
                     pass_dn
 
     var header_count: i64 = 0
+    var content_length: i64 = -1
     loop:
         match upstream.read_line():
             Err(_):
@@ -298,8 +288,11 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
                 val name = reverse_proxy_header_name(trimmed)
                 if not reverse_proxy_response_header_valid(trimmed):
                     return HttpStatus.BadGateway
-                if reverse_proxy_declared_response_too_large(trimmed, route):
-                    return HttpStatus.BadGateway
+                if name.to_lower() == "content-length":
+                    val declared = decimal_length(reverse_proxy_header_value(trimmed))
+                    if declared < 0 or declared > route.max_response_bytes or (content_length >= 0 and declared != content_length):
+                        return HttpStatus.BadGateway
+                    content_length = declared
                 if name != "" and not reverse_proxy_drop_response_header(name):
                     match client.write_text("{trimmed}\r\n"):
                         Err(_):
