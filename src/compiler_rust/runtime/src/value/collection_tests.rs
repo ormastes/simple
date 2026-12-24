@@ -5268,8 +5268,7 @@ mod packed_f64_tests {
     #[test]
     fn extend_by_an_element_of_another_type_traps() {
         let exe = std::env::current_exe().expect("test binary");
-        let not_an_integer =
-            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
+        let not_an_integer = "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
         for (op, line) in [
             ("bytes_from_text", Some(not_an_integer)),
             ("words_from_text", Some(not_an_integer)),
