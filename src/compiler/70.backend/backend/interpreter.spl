@@ -537,6 +537,7 @@ impl InterpreterBackendImpl:
         # statement can change; any other stays an error. The main module
         # comes last, evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
+        ctx.env.note_shared_globals(module, imported)
         var pending: [HirModule] = []
         var pending_left: [[HirConst]] = []
         for step_ in hir_module_initializations_in_order(module, imported):
@@ -564,7 +565,10 @@ impl InterpreterBackendImpl:
                 # Evaluate in the module's own scope: its initializers name
                 # its structs and functions.
                 val ectx = if pm3.name == module.name: ctx else: self.module_context(pm3, ctx)
-                val still: [HirConst] = self.run_module_initializers(left, ectx, ctx, next.len() > 0, bind_early and not progress)?
+                ctx.env.enter_module(pm3.name)
+                val ran = self.run_module_initializers(left, ectx, ctx, next.len() > 0, bind_early and not progress)
+                ctx.env.leave_module()
+                val still: [HirConst] = ran?
                 if still.len() < left.len():
                     progress = true
                 if still.len() > 0:
@@ -590,7 +594,10 @@ impl InterpreterBackendImpl:
                     val sc: HirConst = sleft[ci]
                     if initializer_is_statement(sc.name):
                         break
-                    match self.run_module_initializer(sc, sctx, ctx):
+                    ctx.env.enter_module(stuck.name)
+                    val again = self.run_module_initializer(sc, sctx, ctx)
+                    ctx.env.leave_module()
+                    match again:
                         case Ok(_): ()
                         case Err(e):
                             val labelled = BackendError(

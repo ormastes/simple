@@ -784,14 +784,15 @@ impl Lowerer {
                     .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
                     .map(|(_, ty)| *ty)
                     .filter(|ty| self.is_optional_source_type(*ty));
-                let value = match optional_slot {
+                let mut value = match optional_slot {
                     Some(slot) => self.narrowed_value_for_slot(value, slot, ctx),
                     None => value,
                 };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
+                    value = self.narrowed_value_for_slot(value, *field_ty, ctx);
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
-                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot)?;
+                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot, ctx)?;
                     self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
                     self.reject_array_element_mismatch(*field_ty, &value, &slot)?;
                     self.reject_closure_early_return_mismatch(*field_ty, &value, &slot, ctx)?;
