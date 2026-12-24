@@ -27,9 +27,6 @@ pass-through.
 - `simple -c` and `ffi-gen` return the status. Before, any completed run counted as 0.
 - An extern without a binding still raises (owner decision 2026-12-04).
 
-Known limit: the interpreter discards all errors of AOP advice, so an exit called inside an advice body does not end the
-program.
-
 ## Evidence
 
 Rust seed runs the specs; the programs run in the Simple interpreter.
