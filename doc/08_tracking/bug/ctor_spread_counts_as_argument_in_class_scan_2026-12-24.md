@@ -11,7 +11,7 @@ class each record field holds. It kept a `..base` spread in its list of position
 | `Eng(3, ..e, Metal(..))` | nothing | `Metal` |
 | `Eng(3, Metal(..), ..e)` | `Metal` | right |
 
-Repair: an argument for which `struct_construct_spread_base` answers takes no field.
+Repair: a `..base` argument takes no field (`constructor_argument_fields_v1`).
 
 ## Effect
 
