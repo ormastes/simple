@@ -19,6 +19,7 @@ use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
 use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved, lambda_scalar_source_signature_v1}
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
 use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
 use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -9329,14 +9330,27 @@ impl MirLowering:
                 var fi = 0
                 while fi < free_syms.len():
                     val fsid = free_syms[fi]
-                    val live_local = self.lambda_binding_local(fsid)
+                    var live_local = self.lambda_binding_local(fsid)
                     if live_local.id >= 0:
+                        # `r.s = x` on a `var` record after this must not show here.
+                        if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
+                            if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
+                                live_local = own_record
                         val ty = self.lookup_local_type(live_local)
                         var b = self.builder
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
                         self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        # The copy of a record is a record: `r.s` finds its field.
+                        if self.struct_value_syms.contains(live_local.id):
+                            self.struct_value_syms[frozen.id] = self.struct_value_syms[live_local.id]
+                        if self.bitfield_value_syms.contains(live_local.id):
+                            self.bitfield_value_syms[frozen.id] = self.bitfield_value_syms[live_local.id]
+                        if self.generic_instance_field_types.has(live_local.id):
+                            self.generic_instance_field_types[frozen.id] = self.generic_instance_field_types[live_local.id]
+                        if self.generic_instance_field_struct_names.has(live_local.id):
+                            self.generic_instance_field_struct_names[frozen.id] = self.generic_instance_field_struct_names[live_local.id]
                         # The frozen word needs its presence bit: a present 3
                         # is the nil word.
                         val live_bit = self.presence_scalar_word_bit(live_local)
@@ -9441,6 +9455,12 @@ impl MirLowering:
         # its type and compiled snap.has() as an unrelated class's `has`.
         if snap.len() > 0:
             self.bind_lambda_snapshot_v1(params, body, snap)
+        if lambda_body_leaves_v1(body):
+            val called = self.call_leaving_lambda_v1(params, body, arg_locals)
+            self.local_symbol_ids = saved_ids
+            self.local_symbol_values = saved_values
+            self.local_symbol_index_slots = saved_index_slots
+            return called
         var copy_pids: [i64] = []
         var copy_locals: [LocalId] = []
         var copy_layouts: [text] = []
@@ -11752,7 +11772,8 @@ impl MirLowering:
                 val free_syms = self.collect_free_var_syms(body, param_syms, [])
                 # A nested function that calls itself has no inline form to
                 # fall back on, so its f64 captures are boxed too.
-                val boxes_f64 = runtime_any_abi or self_symbol_id >= 0
+                # Nor has one that leaves through `return` or `?`.
+                val boxes_f64 = runtime_any_abi or self_symbol_id >= 0 or lambda_body_leaves_v1(body)
                 var capture_syms: [i64] = []
                 var ci = 0
                 while ci < free_syms.len():
@@ -11843,6 +11864,7 @@ impl MirLowering:
                 val layout_symbol_mark = self.symbols.next_symbol_id
                 var lw = MirLowering.new_for_target(self.symbols, self.target_context)
                 lw.mir_tag_probe_active_function = gen_name
+                lw.lambda_scope_body = [HirBlock(stmts: [], has: true, value: body, span: lam.span)]
                 # A lambda nested in this lift is lowered by `lw`, whose
                 # free_returned_structs stays false: carry the RC opt-in.
                 lw.native_rc_lifts = self.free_returned_structs or self.native_rc_lifts
@@ -12491,6 +12513,10 @@ impl MirLowering:
                     # A presence-bit int word is captured as the Option handle
                     # its bit describes: the lifted body has no bit to read.
                     var capture_value = self.presence_optional_value_handle(self.lambda_binding_local(capture_syms[set_i]))
+                    # A `var` record: `r.s = x` after this must not show in the closure.
+                    if self.symbol_is_reassignable(capture_syms[set_i]) and self.struct_value_syms.contains(capture_value.id):
+                        if val own_record = self.maybe_copy_struct_value(capture_value, Some(self.struct_value_syms[capture_value.id]), true):
+                            capture_value = own_record
                     if boxes_f64 and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:
                         capture_value = self.box_runtime_value(capture_value)
                     var set_b = self.builder

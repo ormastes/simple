@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A lambda takes its function type from its place, or from its calls
+
+Bug untyped_lambda_lifted_with_i64_signature_native_2026-12-24: a lambda whose
+parameter types are not written was compiled as if it took and gave an i64, so
+a text came back as a number and an f64 as garbage. The type comes from the
+place (field, element, payload, result, generic argument) or, for a place in a
+tuple and for the arms of an `if` or `match`, from the calls in the same
+function. If neither says it, or two disagree, the program is refused. Each
+program is compiled by this tree, linked and run.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+describe "a lambda without written types, as a value":
+    it "takes the type of the field it is assigned to":
+        if host_os() != "linux":
+            return
+        expect(ae_run("class K:\n    cb: fn(text) -> text\nfn main():\n    val k = K(cb: \\s: s + \"a\")\n    k.cb = \\s: s + \"b\"\n    print k.cb(\"x\")\n", "ulam_fieldlit")).to_equal("xb\n")
+        expect(ae_run("class K:\n    cb: fn(text) -> text\nfn main():\n    val k = K(cb: \\s: s + \"a\")\n    val g = \\s: s + \"b\"\n    k.cb = g\n    print k.cb(\"x\")\n", "ulam_fieldvar")).to_equal("xb\n")
+        expect(ae_run("struct K:\n    cb: fn(f64) -> f64\nfn main():\n    var k = K(cb: \\x: x)\n    k.cb = \\x: x * 2.0\n    print \"\{k.cb(1.5)\}\"\n", "ulam_fieldf64")).to_equal("3.0\n")
+        expect(ae_run("class K:\n    cb: fn(text) -> text\nimpl K:\n    me set():\n        self.cb = \\s: s + \"b\"\nfn main():\n    val k = K(cb: \\s: s + \"a\")\n    k.set()\n    print k.cb(\"x\")\n", "ulam_fieldself")).to_equal("xb\n")
+
+    it "takes the type of a list, a dict value and a written tuple":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn main():\n    val fs: [fn(text) -> text] = [\\s: s + \"a\", \\s: s + \"b\"]\n    print fs[1](\"x\")\n", "ulam_listtyped")).to_equal("xb\n")
+        expect(ae_run("fn main():\n    val g = \\s: s + \"a\"\n    val fs: [fn(text) -> text] = [g]\n    print fs[0](\"x\")\n", "ulam_listvar")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    var fs: [fn(text) -> text] = []\n    fs.push(\\s: s + \"a\")\n    print fs[0](\"x\")\n", "ulam_push")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    var fs: [fn(text) -> text] = [\\s: s]\n    fs[0] = \\s: s + \"b\"\n    print fs[0](\"x\")\n", "ulam_arrset")).to_equal("xb\n")
+        expect(ae_run("fn main():\n    var d: Dict<text, fn(text) -> text> = \{\}\n    d[\"k\"] = \\s: s + \"a\"\n    val f = d[\"k\"]\n    print f(\"x\")\n", "ulam_dicttyped")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val t: (fn(text) -> text, i64) = (\\s: s + \"a\", 1)\n    print t[0](\"x\")\n", "ulam_tuptyped")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> (fn(text) -> text, i64):\n    (\\s: s + \"a\", 1)\nfn main():\n    print mk()[0](\"x\")\n", "ulam_tupret")).to_equal("xa\n")
+
+    it "takes the type of an optional or Result it is returned in":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn mk(c: bool) -> (fn(text) -> text)?:\n    if c: return \\s: s + \"a\"\n    None\nfn main():\n    if val f = mk(true): print f(\"x\")\n", "ulam_optret")).to_equal("xa\n")
+        expect(ae_run("fn mk(c: bool) -> (fn(text) -> text)?:\n    if c: return \\s: s + \"a\"\n    None\nfn main():\n    print \"\{mk(false).is_none()\} \{mk(true).is_some()\}\"\n", "ulam_optnone")).to_equal("true true\n")
+        expect(ae_run("fn mk(c: bool) -> (fn(text) -> text)?:\n    if c: \\s: s + \"a\" else: None\nfn main():\n    if val f = mk(true): print f(\"x\")\n", "ulam_opttail")).to_equal("xa\n")
+        expect(ae_run("fn mk(c: bool) -> (fn(text) -> text)?:\n    if c: return Some(\\s: s + \"a\")\n    None\nfn main():\n    if val f = mk(true): print f(\"x\")\n", "ulam_optsome")).to_equal("xa\n")
+        expect(ae_run("fn mk(c: bool) -> (fn(text) -> text)?:\n    val g = \\s: s + \"a\"\n    if c: return g\n    None\nfn main():\n    if val f = mk(true): print f(\"x\")\n", "ulam_optval")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> Result<fn(text) -> text, text>:\n    Ok(\\s: s + \"a\")\nfn main():\n    match mk():\n        case Ok(f): print f(\"x\")\n        case Err(e): print e\n", "ulam_okret")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> (fn(text) -> text)?:\n    val g = \\s: s + \"a\"\n    g\nfn main():\n    if val f = mk(): print f(\"x\")\n", "ulam_s_plain")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> (fn(text) -> text)?:\n    val g = \\s: s + \"a\"\n    Some(g)\nfn main():\n    if val f = mk(): print f(\"x\")\n", "ulam_s_tailvar")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> (fn(text) -> text)?:\n    val g = \\s: s + \"a\"\n    return Some(g)\nfn main():\n    if val f = mk(): print f(\"x\")\n", "ulam_s_retvar")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val g = \\s: s + \"a\"\n    val o: (fn(text) -> text)? = Some(g)\n    if val f = o: print f(\"x\")\n", "ulam_s_typed")).to_equal("xa\n")
+
+    it "gets a type parameter from the other arguments":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    print ap(\\s: s + \"b\", \"x\")\n", "ulam_genlit")).to_equal("xb\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val g = \\s: s + \"b\"\n    print ap(g, \"x\")\n", "ulam_genval")).to_equal("xb\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val g = \\x: x * 2.0\n    print \"\{ap(g, 1.5)\}\"\n", "ulam_genf64")).to_equal("3.0\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    print \"\{ap(\\x: x * 2.0, 1.5)\}\"\n", "ulam_genf64lit")).to_equal("3.0\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val g = \\x: x * 2\n    print \"\{ap(g, 4)\}\"\n", "ulam_genint")).to_equal("8\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val n = \"n\"\n    val g = \\s: s + n\n    print ap(g, \"x\")\n", "ulam_gencap")).to_equal("xn\n")
+        expect(ae_run("fn mp<T, U>(xs: [T], f: fn(T) -> U) -> [U]:\n    var out: [U] = []\n    for x in xs: out.push(f(x))\n    out\nfn main():\n    val g = \\s: s + \"b\"\n    val r = mp([\"x\", \"y\"], g)\n    print r[1]\n", "ulam_genlist")).to_equal("yb\n")
+        expect(ae_run("fn mp<T, U>(xs: [T], f: fn(T) -> U) -> [U]:\n    var out: [U] = []\n    for x in xs: out.push(f(x))\n    out\nfn main():\n    val g = \\x: x * 2.0\n    val r = mp([1.5], g)\n    print \"\{r[0]\}\"\n", "ulam_genlistf")).to_equal("3.0\n")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val g = \\s: s + \"b\"\n    print g(\"q\")\n    print ap(g, \"x\")\n", "ulam_gendirect")).to_equal("qb\nxb\n")
+
+    it "in a tuple takes the types of its calls":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn main():\n    val t = (\\s: s + \"a\", 1)\n    print t[0](\"x\")\n", "ulam_tuptext")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val t = (\\x: x * 2.0, 1)\n    print \"\{t[0](1.5)\}\"\n", "ulam_tupf64")).to_equal("3.0\n")
+        expect(ae_run("fn main():\n    val t = (\\x: x * 2, 1)\n    print \"\{t[0](4)\}\"\n", "ulam_tupint")).to_equal("8\n")
+        expect(ae_run("fn main():\n    val t = (\\s: s + \"a\", \\x: x * 2.0)\n    print t[0](\"x\")\n    print \"\{t[1](1.5)\}\"\n", "ulam_tuptwo")).to_equal("xa\n3.0\n")
+        expect(ae_run("fn main():\n    val g = \\s: s + \"a\"\n    val t = (g, 1)\n    print t[0](\"x\")\n", "ulam_tupvar")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val (f, n) = (\\s: s + \"a\", 1)\n    print f(\"x\")\n", "ulam_tupdestr")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val t = (\\x: x * 2, 1)\n    val f = t[0]\n    print \"\{f(4)\}\"\n", "ulam_tuplet")).to_equal("8\n")
+        expect(ae_run("fn call_u(f: fn(text) -> text): print f(\"u\")\nfn main():\n    val t = (\\s: s + \"a\", 1)\n    call_u(t[0])\n", "ulam_tuppass")).to_equal("ua\n")
+        expect(ae_run("fn main():\n    val t = (\\: \"q\", 1)\n    print t[0]()\n", "ulam_noparam")).to_equal("q\n")
+
+    it "out of an if or a match takes the type of its use":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn main():\n    val c = 3\n    val g: fn(text) -> text = if c > 2: \\s: s + \"a\" else: \\s: s\n    print g(\"x\")\n", "ulam_ifexpr")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val c = 4\n    var hs: [fn(text) -> text] = []\n    val b = if c > 3: \\s: s + \"a\" else: \\s: s\n    hs.push(b)\n    print hs[0](\"x\")\n", "ulam_joinpush")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val c = 4\n    val b = if c > 3: \\x: x * 2.0 else: \\x: x\n    print \"\{b(1.5)\}\"\n", "ulam_joincall")).to_equal("3.0\n")
+        expect(ae_run("fn call_u(f: fn(text) -> text): print f(\"u\")\nfn main():\n    val c = 4\n    val b = match c:\n        case 1: \\s: s\n        case _: \\s: s + \"m\"\n    call_u(b)\n", "ulam_joinmatch")).to_equal("um\n")
+        expect(ae_run("fn main():\n    val c = 4\n    var hs: [fn(i64) -> i64] = []\n    hs.push(if c > 0: (\\x: x + c) else: (\\x: x - c))\n    print \"\{hs[0](1)\}\"\n", "ulam_pushif")).to_equal("5\n")
+
+    it "out of an if or in a tuple takes the type of a result, a field or a variable":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn mk(c: i64) -> fn(i64) -> i64:\n    val g = if c > 0: (\\x: x + c) else: (\\x: x - c)\n    g\nfn main():\n    print \"\{mk(2)(4)\}\"\n", "ulam_joinret")).to_equal("6\n")
+        expect(ae_run("fn mk(c: i64) -> fn(text) -> text:\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    g\nfn main():\n    print mk(2)(\"x\")\n", "ulam_joinrettext")).to_equal("xa\n")
+        expect(ae_run("class K:\n    cb: fn(i64) -> i64\nfn main():\n    val c = 2\n    val g = if c > 0: (\\x: x + 1) else: (\\x: x - 1)\n    val k = K(cb: g)\n    print \"\{k.cb(4)\}\"\n", "ulam_joinfield")).to_equal("5\n")
+        expect(ae_run("fn main():\n    val c = 2\n    val g = if c > 0: (\\x: x + 1) else: (\\x: x - 1)\n    val h: fn(i64) -> i64 = g\n    print \"\{h(4)\}\"\n", "ulam_joinlet")).to_equal("5\n")
+        expect(ae_run("fn mk(c: i64) -> (fn(text) -> text)?:\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    Some(g)\nfn main():\n    if val f = mk(2): print f(\"x\")\n", "ulam_joinopt")).to_equal("xa\n")
+        expect(ae_run("class K:\n    cb: fn(text) -> text\nfn main():\n    val c = 2\n    val k = K(cb: \\s: s)\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    k.cb = g\n    print k.cb(\"x\")\n", "ulam_joinset")).to_equal("xa\n")
+        expect(ae_run("fn main():\n    val c = 2\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    val fs: [fn(text) -> text] = [g]\n    print fs[0](\"x\")\n", "ulam_joinlist")).to_equal("xa\n")
+        expect(ae_run("fn mk() -> (fn(i64) -> i64, i64):\n    val t = (\\x: x * 2, 1)\n    t\nfn main():\n    print \"\{mk()[0](4)\}\"\n", "ulam_tupretvar")).to_equal("8\n")
+        expect(ae_run("fn u(t: (fn(text) -> text, i64)) -> text: t[0](\"x\")\nfn main():\n    val t = (\\s: s + \"a\", 1)\n    print u(t)\n", "ulam_tuppassall")).to_equal("xa\n")
+
+    it "is refused where no type is known or two disagree":
+        if host_os() != "linux":
+            return
+        expect(ae_run("fn main():\n    val t = (\\s: s, 1)\n    print \"\{t[1]\}\"\n", "ulam_tupnone")).to_contain("the lambda in `t[0]` needs a function type, but the type of parameter 1 is not known")
+        expect(ae_run("fn main():\n    val t = (\\s: s, 1)\n    print t[0](\"x\")\n    print \"\{t[0](4)\}\"\n", "ulam_tupconf")).to_contain("the lambda in `t[0]` needs a function type, but parameter 1 is `text` in one place and `int` in another")
+        expect(ae_run("fn main():\n    val g = \\s: s + \"a\"\n    val fs = [g]\n    print fs[0](\"x\")\n", "ulam_listopen")).to_contain("write the type, for example `val g: fn(text) -> text`")
+        expect(ae_run("fn ap<T>(f: fn(T) -> T, v: T) -> T: f(v)\nfn main():\n    val g = \\x: x\n    print ap(g, \"x\")\n    print \"\{ap(g, 4)\}\"\n", "ulam_gentwo")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+        expect(ae_run("class K:\n    cb: fn(text) -> text\nfn main():\n    val c = 2\n    val g = if c > 0: (\\s: s) else: (\\s: s)\n    val k = K(cb: g)\n    val h: fn(i64) -> i64 = g\n    print \"\{h(1)\}\"\n", "ulam_jointwo")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
