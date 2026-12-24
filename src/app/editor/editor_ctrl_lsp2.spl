@@ -4,6 +4,7 @@
 
 use app.editor.editor_controller_types.*
 use app.editor.editor_controller.*
+use app.editor.editor_ctrl_core.{ctrl_apply_workspace_edit_result}
 use std.editor.buffer.buffer.*
 use std.editor.common.types.*
 use std.editor.services.diagnostics.*
@@ -29,21 +30,6 @@ fn ctrl_request_active_definition(ctrl: EditorController) -> LspResponse:
 
 fn ctrl_request_active_code_action(ctrl: EditorController) -> LspResponse:
     ctrl_request_active_lsp(ctrl, "code-action")
-
-fn ctrl_notify_lsp_file_changed(ctrl: EditorController, path: text, change_type: i64) -> EditorAction:
-    ctrl.vault_search_index = md_vault_search_index_apply_file_change(ctrl.vault_search_index, path, rt_file_read_text(path) ?? "", change_type)
-    var notified = false
-    if ctrl.md_lsp_state.running:
-        ctrl.md_lsp_state = md_lsp_notify_watched_file(ctrl.md_lsp_state, path, change_type)
-        notified = true
-    if ctrl.simple_lsp_state.running:
-        ctrl.simple_lsp_state = simple_lsp_notify_watched_file(ctrl.simple_lsp_state, path, change_type)
-        notified = true
-    if notified:
-        ctrl.status_msg = "lsp file change notified"
-    else:
-        ctrl.status_msg = "no active language server"
-    EditorAction(redraw: false, quit: false, status_msg: ctrl.status_msg)
 
 fn ctrl_notify_lsp_workspace_folder(ctrl: EditorController, path: text, name: text, added: bool) -> EditorAction:
     var notified = false
@@ -81,9 +67,6 @@ fn ctrl_request_active_rename(ctrl: EditorController, new_name: text) -> LspResp
         return simple_result.1
     LspResponse(id: 0, ok: false, result_json: "", error_text: "no active language server")
 
-fn ctrl_request_active_lsp(ctrl: EditorController, kind: text) -> LspResponse:
-    ctrl_request_active_lsp_with_payload(ctrl, kind, "")
-
 fn ctrl_request_active_lsp_with_payload(ctrl: EditorController, kind: text, payload: text) -> LspResponse:
     val doc = ctrl.session.active_document()
     val buffer = ctrl.session.active_buffer()
@@ -103,41 +86,6 @@ fn ctrl_request_active_lsp_with_payload(ctrl: EditorController, kind: text, payl
         ctrl.simple_lsp_state = simple_result.0
         return simple_result.1
     LspResponse(id: 0, ok: false, result_json: "", error_text: "no active language server")
-
-fn ctrl_cancel_pending_inlay_hint_refresh(ctrl: EditorController):
-    ctrl.pending_inlay_hint_refresh = false
-    ctrl.inlay_hint_refresh_elapsed_ms = 0
-
-fn ctrl_start_markdown_lsp_for_active(ctrl: EditorController, path: text, content: text):
-    if not md_lsp_is_markdown_file(path):
-        return
-    ctrl.md_lsp_state = md_lsp_ensure_open(ctrl.md_lsp_state, path, content)
-
-fn ctrl_start_simple_lsp_for_active(ctrl: EditorController, path: text, content: text):
-    if not simple_lsp_is_simple_file(path):
-        return
-    ctrl.simple_lsp_state = simple_lsp_ensure_open(ctrl.simple_lsp_state, path, content)
-
-fn ctrl_poll_lsp_diagnostics(ctrl: EditorController):
-    var changed = false
-    if ctrl.md_lsp_state.running:
-        val md_result = md_lsp_poll_all_notifications(ctrl.md_lsp_state)
-        ctrl.md_lsp_state = md_result.0
-        val md_notifications: [LspNotification] = md_result.1
-        for n in md_notifications:
-            if n.method == "textDocument/publishDiagnostics":
-                ctrl.diagnostic_store = diagnostics_store_with_publish(ctrl.diagnostic_store, n.params_json)
-                changed = true
-    if ctrl.simple_lsp_state.running:
-        val simple_result = simple_lsp_poll_all_notifications(ctrl.simple_lsp_state)
-        ctrl.simple_lsp_state = simple_result.0
-        val simple_notifications: [LspNotification] = simple_result.1
-        for sn in simple_notifications:
-            if sn.method == "textDocument/publishDiagnostics":
-                ctrl.diagnostic_store = diagnostics_store_with_publish(ctrl.diagnostic_store, sn.params_json)
-                changed = true
-    if changed:
-        ctrl_refresh_diagnostics_panel_view(ctrl)
 
 fn ctrl_poll_lsp_results(ctrl: EditorController) -> EditorAction:
     val updated = ctrl_refresh_lsp_results(ctrl)
@@ -312,26 +260,6 @@ fn ctrl_apply_lsp_semantic_tokens_result(ctrl: EditorController, result_json: te
             col = delta_start
         buffer.add_semantic_token(line, col, length, token_type)
         i = i + 5
-    ctrl.session.update_active_buffer(buffer)
-
-fn ctrl_apply_lsp_inlay_hints_result(ctrl: EditorController, result_json: text):
-    val buffer = ctrl.session.active_buffer()
-    if buffer == nil:
-        return
-    buffer.clear_inlay_hints()
-    var cursor = 0
-    while cursor < result_json.len():
-        val slice = result_json.slice(cursor, result_json.byte_len())
-        val relative = _editor_find_text(slice, "\"position\"")
-        if relative < 0:
-            ctrl.session.update_active_buffer(buffer)
-            return
-        val hint_json = result_json.slice(cursor + relative, result_json.byte_len())
-        val line = _editor_json_number_field(hint_json, "\"line\"")
-        val col = _editor_json_number_field(hint_json, "\"character\"")
-        val label = _editor_json_string_field(hint_json, "\"label\"")
-        buffer.add_inlay_hint(line, col, label)
-        cursor = cursor + relative + 10
     ctrl.session.update_active_buffer(buffer)
 
 fn ctrl_apply_lsp_code_lens_panel(ctrl: EditorController):
