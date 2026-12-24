@@ -1,0 +1,75 @@
+# W-CLASS-EQ-IDENTITY: a count of the places that compare class instances.
+#
+# The interpreter compares class instances by identity; native code compares
+# them by content (bug native_class_in_tuple_or_array_compared_by_content_
+# 2026-12-24). Before either lane changes, every `==`, `!=`, `contains` and
+# `index_of` whose operand is a class, a `C?`, or a tuple or array holding
+# one is reported once. Nothing else changes.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.items.*
+
+val CE_HEAD = "class C:\n    n: i64\nstruct S:\n    n: i64\nfn yes(v: bool) -> i64:\n    if v: return 1\n    0\n"
+
+fn ce_warnings(body: text) -> i64:
+    """How often a default lowering of `CE_HEAD` and `body` reports W-CLASS-EQ-IDENTITY."""
+    val ast = parse_full_frontend(CE_HEAD + body, "ce.spl", "ce", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ce.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var count = 0
+    for message in hir_lowering.diagnostic_messages:
+        if message.contains("[W-CLASS-EQ-IDENTITY]"):
+            count = count + 1
+    count
+
+fn ce_own(body: text) -> i64:
+    """The reported sites whose class declares its own `eq` or `equals`."""
+    val ast = parse_full_frontend(CE_HEAD + body, "ce.spl", "ce", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ce.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var count = 0
+    for message in hir_lowering.diagnostic_messages:
+        if message.contains("[W-CLASS-EQ-IDENTITY]") and not message.contains("(own equality: none)"):
+            count = count + 1
+    count
+
+describe "W-CLASS-EQ-IDENTITY":
+    it "reports == and != of two class instances":
+        expect(ce_warnings("fn f(a: C, b: C) -> i64:\n    yes(a == b)\n")).to_equal(1)
+        expect(ce_warnings("fn f(a: C, b: C) -> i64:\n    yes(a != b)\n")).to_equal(1)
+        expect(ce_warnings("fn f() -> i64:\n    val a = C(n: 1)\n    val b = C(n: 1)\n    yes(a == b) + yes(a != b)\n")).to_equal(2)
+
+    it "reports an optional, a tuple and an array that hold a class":
+        expect(ce_warnings("fn f(a: C?, b: C?) -> i64:\n    yes(a == b)\n")).to_equal(1)
+        expect(ce_warnings("fn f(a: (C, i64), b: (C, i64)) -> i64:\n    yes(a == b)\n")).to_equal(1)
+        expect(ce_warnings("fn f(a: [C], b: [C]) -> i64:\n    yes(a == b)\n")).to_equal(1)
+        expect(ce_warnings("fn f(a: [(C, i64)?], b: [(C, i64)?]) -> i64:\n    yes(a != b)\n")).to_equal(1)
+
+    it "reports contains and index_of on an array that holds a class":
+        expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    yes(xs.contains(c))\n")).to_equal(1)
+        expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    xs.index_of(c) ?? -1\n")).to_equal(1)
+        expect(ce_warnings("fn f(xs: [(C, i64)], c: C) -> i64:\n    yes(xs.contains((c, 1)))\n")).to_equal(1)
+
+    it "reports `in` and marks a class with its own eq or equals":
+        expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    yes(c in xs)\n")).to_equal(1)
+        val own = "class D:\n    n: i64\n    fn eq(other: D) -> bool:\n        self.n == other.n\nclass E:\n    n: i64\n    fn equals(other: E) -> bool:\n        self.n == other.n\n"
+        expect(ce_own(own + "fn f(a: D, b: D, x: E, y: E, p: C, q: C) -> i64:\n    yes(a == b) + yes(x != y) + yes(p == q)\n")).to_equal(2)
+        expect(ce_warnings(own + "fn f(a: D, b: D, x: E, y: E, p: C, q: C) -> i64:\n    yes(a == b) + yes(x != y) + yes(p == q)\n")).to_equal(3)
+
+    it "reports a field, self, a call result, an element, a loop variable and a binder":
+        val box = "class B:\n    c: C\n    fn same(other: B) -> bool:\n        self.c == other.c\n    fn me_too(other: B) -> bool:\n        self == other\nfn mk() -> C:\n    C(n: 1)\n"
+        expect(ce_warnings(box)).to_equal(2)
+        expect(ce_warnings(box + "fn f(a: B, b: B) -> i64:\n    yes(a.c == b.c)\n")).to_equal(3)
+        expect(ce_warnings("fn mk() -> C:\n    C(n: 1)\nfn f(c: C) -> i64:\n    yes(mk() == mk())\n")).to_equal(1)
+        expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    yes(xs[0] == xs[1])\n")).to_equal(1)
+        expect(ce_warnings("fn f(xs: [C], ys: [C]) -> i64:\n    var n = 0\n    for x in xs:\n        for y in ys:\n            n = n + yes(x == y)\n    n\n")).to_equal(1)
+        expect(ce_warnings("fn f(o: C?, p: C?) -> i64:\n    if val x = o:\n        if val y = p:\n            return yes(x == y)\n    0\n")).to_equal(1)
+
+    it "leaves structs, numbers, text and a presence test alone":
+        expect(ce_warnings("fn f(a: S, b: S) -> i64:\n    yes(a == b)\n")).to_equal(0)
+        expect(ce_warnings("fn f(a: i64, b: i64, s: text, xs: [text], ys: [S], z: S) -> i64:\n    yes(a == b) + yes(s != \"x\") + yes(xs.contains(s)) + yes(ys.contains(z))\n")).to_equal(0)
+        expect(ce_warnings("fn f(a: C?) -> i64:\n    yes(a == None) + yes(a != None)\n")).to_equal(0)
