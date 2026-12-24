@@ -1,0 +1,263 @@
+"""
+## Purpose and audience
+Purpose: Prove that the time the server itself needs is never counted as a client's idle time, and that hard limits hold all the same.
+Audience: authors of server programs on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, getpid}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.program.{svc_program_lifecycle}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcSession}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+
+val DIR: text = "/tmp/net_service_pump_clock_{getpid()}"
+val IDLE_MS: i64 = 600000
+val SHORT_MS: i64 = 300000
+val GRACE_MS: i64 = 1000000
+
+# The pump with real sockets; only its clock is moved, by `later`. The limits are
+# minutes, so the real time a case needs does not matter.
+var _pumps: [ServicePump] = []
+var _log: [text] = []
+# What another client sends while a callback runs.
+var _meanwhile: [TcpStream] = []
+# The round of every callback, and the clock when the last one was done.
+var _round: i64 = 0
+var _rounds: [i64] = []
+var _done_ms: i64 = 0
+
+fn later(ms: i64):
+    var pump = _pumps[0]
+    pump.start_wall_ms = pump.start_wall_ms + ms
+
+# C: a password check that takes longer than the idle time, then logged in.
+# A: logged in at once. T: a second of work. S: a shorter idle time of its own.
+# D: minutes of work; says how old its clock was then. O: a deadline of its own.
+# L: like C, but without an answer: a finished send would count as activity.
+# N: a deadline at the present time, after a second of work.
+fn on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+    val code = data[0].to_i64()
+    _log.push("byte {code}")
+    _rounds.push(_round)
+    val actions = worked_on(code, now_ms)
+    _done_ms = _pumps[0].now_ms()
+    actions
+
+fn worked_on(code: i64, now_ms: i64) -> [SvcAction]:
+    if code == 79: return [SvcAction.SetDeadline(now_ms + SHORT_MS)]
+    if code == 78:
+        later(1000)
+        return [SvcAction.SetDeadline(_pumps[0].now_ms())]
+    if code == 67:
+        for client in _meanwhile:
+            client.write([66u8]).unwrap()
+        later(IDLE_MS + 100000)
+        return [SvcAction.Authenticated("alice"), SvcAction.Send([33u8])]
+    if code == 76:
+        later(IDLE_MS + 100000)
+        return [SvcAction.Authenticated("alice")]
+    if code == 65: return [SvcAction.Authenticated("alice")]
+    if code == 83: return [SvcAction.Authenticated("alice"), SvcAction.IdleTimeout(SHORT_MS)]
+    if code == 84: later(1000)
+    if code == 68:
+        later(500000)
+        _log.push("clock {_pumps[0].now_ms() - now_ms}")
+    []
+
+fn on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
+    match why:
+        case SvcDeadline.Own:
+            _rounds.push(_round)
+            _log.push(if now_ms < _done_ms: "deadline, the clock ran back" else: "deadline")
+        case _: pass_do_nothing
+    []
+
+fn new_session(slot: i64) -> SvcSession:
+    SvcSession(on_open: \_peer, _now_ms: [], on_bytes: \data, now_ms: on_bytes(data, now_ms),
+        on_sent: \_bytes, _queued, _now_ms: [], on_deadline: \why, now_ms: on_deadline(why, now_ms), on_child: \_event, _now_ms: [],
+        on_close: \reason, _now_ms: _log.push("close {reason}"), pending_frame_bytes: \: 0)
+
+fn begin() -> text:
+    dir_remove_all(DIR)
+    dir_create_all(DIR)
+    svc_audit_open("{DIR}/audit.log", false).unwrap()
+    var limits = svc_limits_default()
+    limits.idle_timeout_ms = IDLE_MS
+    limits.preauth_deadline_ms = GRACE_MS
+    val pump = ServicePump.new("clock", limits, svc_program_lifecycle("clock", limits), \slot: new_session(slot))
+    _pumps = [pump]
+    _log = []
+    _meanwhile = []
+    _rounds = []
+    pump.listener_addr(pump.listen("127.0.0.1:0", 0).unwrap())
+
+fn round():
+    var pump = _pumps[0]
+    _round = _round + 1
+    pump.run_once(64, 20).unwrap()
+
+# Two clients whose byte `code` waits when the next round starts.
+fn two_clients(addr: text, code: u8) -> [TcpStream]:
+    val first = TcpStream.connect(addr).unwrap()
+    val second = TcpStream.connect(addr).unwrap()
+    for _turn in 0..5:
+        round()
+    first.write([code]).unwrap()
+    second.write([code]).unwrap()
+    [first, second]
+
+# The last two callbacks ran in one round; without that a case proves nothing.
+fn in_one_round() -> bool:
+    val n = _rounds.len()
+    n >= 2 and _rounds[n - 1] == _rounds[n - 2]
+
+# A client that has sent `code` and was served.
+fn client(addr: text, code: u8) -> TcpStream:
+    val stream = TcpStream.connect(addr).unwrap()
+    stream.write([code]).unwrap()
+    for _turn in 0..5:
+        round()
+    stream
+
+fn open_now() -> i64:
+    _pumps[0].active_connections()
+
+fn finish():
+    var pump = _pumps[0]
+    pump.run_until_drained().unwrap()
+    dir_remove_all(DIR)
+
+describe "the idle time of a client":
+    it "does not contain the server's own password check":
+        val addr = begin()
+        val slow = client(addr, 67u8)
+        expect(_log).to_equal(["byte 67"])
+        expect(open_now()).to_equal(1)
+        finish()
+
+    it "does not run out while its command waits behind another client's check":
+        val addr = begin()
+        val waiting = client(addr, 65u8)
+        _meanwhile = [waiting]
+        val slow = client(addr, 67u8)
+        expect(_log).to_equal(["byte 65", "byte 67", "byte 66"])
+        expect(open_now()).to_equal(2)
+        finish()
+
+    it "does not run out while its bytes wait behind the check, with a short time of its own":
+        val addr = begin()
+        val upload = client(addr, 83u8)
+        _meanwhile = [upload]
+        val slow = client(addr, 67u8)
+        expect(_log).to_equal(["byte 83", "byte 67", "byte 66"])
+        expect(open_now()).to_equal(2)
+        finish()
+
+    it "does not run out when the server stands still with its bytes unread":
+        val addr = begin()
+        val upload = client(addr, 83u8)
+        upload.write([66u8]).unwrap()
+        later(SHORT_MS + 100000)
+        round()
+        round()
+        expect(_log).to_equal(["byte 83", "byte 66"])
+        expect(open_now()).to_equal(1)
+        finish()
+
+    it "does not contain the work for a client behind it, also when the event scope was renewed in between":
+        val addr = begin()
+        # Native code ends the scope after a password check; here, where memory
+        # is never reclaimed, a poisoned meter does it after every result.
+        var pump = _pumps[0]
+        pump.reclaim.functional = true
+        pump.reclaim.poisoned = true
+        pump.health_reported = true
+        val clients = two_clients(addr, 76u8)
+        round()
+        expect(_log).to_equal(["byte 76", "byte 76"])
+        expect(in_one_round()).to_equal(true)
+        round()
+        round()
+        expect(_log).to_equal(["byte 76", "byte 76"])
+        expect(open_now()).to_equal(2)
+        finish()
+
+    it "ends a client that is really idle, at most one round late":
+        val addr = begin()
+        val idle = client(addr, 65u8)
+        later(IDLE_MS - 100000)
+        round()
+        expect(open_now()).to_equal(1)
+        later(100001)
+        round()
+        round()
+        expect(_log).to_equal(["byte 65", "close idle_timeout"])
+        expect(open_now()).to_equal(0)
+        finish()
+
+    it "ends an idle client also when the server was busy with another one":
+        val addr = begin()
+        val idle = client(addr, 65u8)
+        val slow = client(addr, 67u8)
+        expect(_log).to_equal(["byte 65", "byte 67", "close idle_timeout"])
+        expect(open_now()).to_equal(1)
+        finish()
+
+describe "a hard limit":
+    it "ends a client that sends a byte in every round at its login time":
+        val addr = begin()
+        val start = _pumps[0].now_ms()
+        val busy = TcpStream.connect(addr).unwrap()
+        for _turn in 0..5:
+            round()
+        later(GRACE_MS - 10000)
+        var rounds = 0
+        while open_now() == 1 and rounds < 40:
+            busy.write([84u8])
+            round()
+            rounds = rounds + 1
+        expect(_log.contains("close preauth_deadline")).to_equal(true)
+        expect(_pumps[0].now_ms() - start >= GRACE_MS).to_equal(true)
+        # Ten seconds were left and each round takes one: the limit, the round
+        # that notices it, and one for a round without the byte.
+        expect(rounds <= 12).to_equal(true)
+        finish()
+
+describe "the clock a callback gets":
+    it "is read after the callback before it in the same round":
+        val addr = begin()
+        val clients = two_clients(addr, 68u8)
+        round()
+        expect(in_one_round()).to_equal(true)
+        # 500 s pass in each callback, none before it.
+        val clocks = _log.filter(\line: line.starts_with("clock "))
+        expect(clocks.len()).to_equal(2)
+        for line in clocks:
+            expect(line.replace("clock ", "").to_i64() < 900000).to_equal(true)
+        finish()
+
+    it "never runs back, also for a deadline after other work in the same round":
+        val addr = begin()
+        val busy = client(addr, 79u8)
+        later(SHORT_MS)
+        busy.write([84u8]).unwrap()
+        round()
+        expect(_log).to_equal(["byte 79", "byte 84", "deadline"])
+        expect(in_one_round()).to_equal(true)
+        finish()
+
+    it "brings a deadline at the present time in the next round, not in the same one":
+        val addr = begin()
+        val soon = client(addr, 65u8)
+        soon.write([78u8]).unwrap()
+        round()
+        expect(_log).to_equal(["byte 65", "byte 78"])
+        round()
+        expect(_log).to_equal(["byte 65", "byte 78", "deadline"])
+        expect(in_one_round()).to_equal(false)
+        finish()
