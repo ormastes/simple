@@ -4623,6 +4623,29 @@ impl MirLowering:
                 self.builder = b_push
         Some(arr_local)
 
+    me lower_outside_body_v1(value: HirExpr, declared: HirType) -> LocalId:
+        """The value of a module binding or of a parameter default. A lambda in
+        it takes its type from `declared`; without one it keeps the i64 ABI of
+        an untyped lambda, which is right for integers."""
+        val caller = self.outside_function_body
+        self.outside_function_body = true
+        val typed: HirExpr = if self.slot_holds_function_v1(declared): self.int_slot_value_v1(value, declared) else: value
+        val lowered = self.lower_expr(typed)
+        self.outside_function_body = caller
+        lowered
+
+    fn untyped_use_lambda_v1(symbol_id: i64) -> HirExpr?:
+        """The lambda that a local `val g = \\x: ..` or a module `val` of this
+        module names. Each typed use of it lifts it again with that type."""
+        if self.lambda_bindings.has(symbol_id):
+            return Some(self.lambda_bindings[symbol_id])
+        if not self.global_const_exprs.has(symbol_id) or self.symbol_is_reassignable(symbol_id):
+            return None
+        val value: HirExpr = self.global_const_exprs[symbol_id]
+        match value.kind:
+            case HirExprKind.Lambda(_, _, _): Some(value)
+            case _: None
+
     me bound_untyped_lambda_symbol_v1(value: HirExpr, declared: HirType) -> i64:
         """The symbol of `g` after `val g = \\x: x + v`, when `g` fills a function
         slot that names every type and the lambda itself does not; else -1."""
@@ -4631,11 +4654,14 @@ impl MirLowering:
             case HirExprKind.Var(symbol): symbol_id = symbol.id
             case HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
             case _: ()
-        if symbol_id < 0 or not self.lambda_bindings.has(symbol_id):
+        if symbol_id < 0:
+            return -1
+        val bound: HirExpr? = self.untyped_use_lambda_v1(symbol_id)
+        if bound == None:
             return -1
         if not lambda_abi_type_resolved(declared) or self.hir_type_mentions_type_param(declared, self.symbols):
             return -1
-        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(self.lambda_bindings[symbol_id], None)
+        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(bound.unwrap(), None)
         if lambda_type == None: symbol_id else: -1
 
     fn lambda_variable_type_v1(symbol_id: i64, declared: HirType?) -> HirType?:
@@ -4783,13 +4809,13 @@ impl MirLowering:
     me untyped_lambda_read_v1(value: HirExpr, symbol_id: i64) -> LocalId?:
         """`g` as a value after `val g = \\x: ..`: lifted with the function type
         of its place. Without one its words would be read as i64: refused."""
-        if not self.lambda_bindings.has(symbol_id):
-            return None
         if value.has_type_:
             if self.bound_untyped_lambda_symbol_v1(value, value.type_) >= 0:
                 return Some(self.lower_bound_lambda_for_slot_v1(symbol_id, value.type_))
+        if not self.lambda_bindings.has(symbol_id):
+            return None
         val known: HirType? = self.resolve_lambda_binding_hir_type_v1(self.lambda_bindings[symbol_id], self.lambda_variable_type_v1(symbol_id, None))
-        if known == None:
+        if known == None and not self.outside_function_body:
             val name = self.symbols.symbol_display_name(SymbolId(id: symbol_id), "")
             self.error_fatal("the function type of the lambda in `{name}` is not known where it is used as a value: write the type, for example `val {name}: fn(text) -> text`", Some(value.span))
         None
@@ -4806,7 +4832,10 @@ impl MirLowering:
                 case HirExprKind.Lambda(params, body, _):
                     self.bind_lambda_snapshot_v1(params, body, self.lambda_capture_snapshot[symbol_id])
                 case _: ()
-        val lifted = self.lower_expr_for_slot(self.lambda_bindings[symbol_id], declared)
+        val caller_outside_body = self.outside_function_body
+        if not self.lambda_bindings.has(symbol_id): self.outside_function_body = true
+        val lifted = self.lower_expr_for_slot(self.untyped_use_lambda_v1(symbol_id).unwrap(), declared)
+        self.outside_function_body = caller_outside_body
         self.local_symbol_ids = saved_ids
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
