@@ -1662,10 +1662,20 @@ impl MirLowering:
             self.inferred_array_elem_state[finished.id] = 2
         Some(finished)
 
-    me list_of_typed_array_v1(value: LocalId, declared: HirType?) -> LocalId?:
+    me emit_array_buffer_free_v1(array: LocalId):
+        val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        var b = self.builder
+        _ = b.emit_call(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_type), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(array)], MirType.unit())
+        self.builder = b
+
+    me list_of_typed_array_v1(source: HirExprKind, value: LocalId, declared: HirType?) -> LocalId?:
         """`var g: list = a` with a typed array `a`: a copy that holds tagged words.
         The storage of a `[u8]`, `[u64]` or `[f64]` is packed and takes no other kind.
-        A literal is tagged already. ponytail: a `val` and a parameter keep the packed
+        A literal is tagged already. The result of a function that is known to return a fresh
+        array has no other holder: its handle becomes the list, or packed storage is freed
+        after the copy. ponytail: a `val` and a parameter keep the packed
         storage, they are only read; copy them too if one is ever pushed to in place."""
         if val slot = declared:
             if self.hir_is_untyped_list_v1(slot) and not self.array_lit_owned.contains(value.id):
@@ -1674,7 +1684,22 @@ impl MirLowering:
                         case HirTypeKind.Array(element, _):
                             match element.kind:
                                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
-                                    return self.maybe_copy_array_value(value, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)), true, true)
+                                    val word_array = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+                                    val fresh = self.rsf_prim_array_call_link_v1(source) != ""
+                                    val packed = element.kind == HirTypeKind.Int(8, false) or element.kind == HirTypeKind.Int(64, false) or element.kind == HirTypeKind.Float(64)
+                                    if fresh and not packed:
+                                        var b_same = self.builder
+                                        val same = b_same.new_temp(word_array)
+                                        b_same.emit_copy(same, value)
+                                        self.builder = b_same
+                                        self.runtime_array_locals[same.id] = true
+                                        self.mark_runtime_value_local(same.id)
+                                        self.read_as_list_of_any_v1(same)
+                                        return Some(same)
+                                    val copied = self.maybe_copy_array_value(value, word_array, true, true)
+                                    if fresh and copied.is_some():
+                                        self.emit_array_buffer_free_v1(value)
+                                    return copied
                                 case _: ()
                         case _: ()
         None
@@ -2542,7 +2567,7 @@ impl MirLowering:
                             # path: the handle moves instead of being copied.
                             self.last_array_value_copy_local = -1
                             val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
-                            val listed = if self.symbol_is_reassignable(symbol_value_id): self.list_of_typed_array_v1(init_local, let_type) else: None
+                            val listed = if self.symbol_is_reassignable(symbol_value_id): self.list_of_typed_array_v1(let_init.kind, init_local, let_type) else: None
                             val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init)))
                             if val array_copy_local = array_copy:
                                 self.last_array_value_copy_local = array_copy_local.id
@@ -3085,7 +3110,7 @@ impl MirLowering:
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val typed_lambda = if op.?: None else: self.lower_assigned_lambda_v1(target, stored)
                         val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_expr(stored)
-                        val value_local: LocalId = self.list_of_typed_array_v1(lowered_value, list_slot) ?? lowered_value
+                        val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, lowered_value, list_slot) ?? lowered_value
                         self.lower_assign(target, op, value_local, stored.kind)
                         if val list_local = declared_list:
                             if self.find_local_hir_type(value_local.id).is_none():
@@ -3733,7 +3758,7 @@ impl MirLowering:
                                 case _:
                                     if not op.?:
                                         assigned_field_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value, declared_field_type)
-                                        assigned_field_value = self.list_of_typed_array_v1(assigned_field_value, Some(declared_field_type)) ?? assigned_field_value
+                                        assigned_field_value = self.list_of_typed_array_v1(value_kind, assigned_field_value, Some(declared_field_type)) ?? assigned_field_value
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)

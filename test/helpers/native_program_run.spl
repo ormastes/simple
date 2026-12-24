@@ -40,13 +40,29 @@ pub fn native_program_output(source: text, name: text) -> text:
         return "llvm: " + llvm.codegen_errors[0]
     native_ir_output([ir], name)
 
+fn module_init_names(irs: [text]) -> [text]:
+    """The functions that store the first values of module variables. The entry
+    of a real program calls them before `main`."""
+    var names: [text] = []
+    for ir in irs:
+        for line in ir.split("\n"):
+            if line.starts_with("define void @__module_init_"):
+                names.push(line.substring("define void @".len(), line.index_of("(") ?? line.len()))
+    names
+
 pub fn native_ir_output(irs: [text], name: text) -> text:
     """What the linked LLVM modules `irs` print, or the first error with its step."""
     val root = cwd_process()
     val dir = root + "/build/test/native_program_run/" + name
     if not dir_create_all(dir):
         return "cannot create " + dir
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    var init_declarations = ""
+    var init_calls = ""
+    for init in module_init_names(irs):
+        val at = init_calls.split(";").len()
+        init_declarations = init_declarations + "void init{at}(void) __asm__(\"{init}\");\n"
+        init_calls = init_calls + "init{at}(); "
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\n" + init_declarations + "long long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nint main(void) \{ " + init_calls + "return (int)__simple_main(); \}\n"
     if not file_write(dir + "/shim.c", shim):
         return "cannot write to " + dir
     var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
