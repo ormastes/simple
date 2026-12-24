@@ -4,7 +4,7 @@
 # connection: statement dispatch, transactions, and durability. Rows and
 # constraints live in table_store, expressions in expression, SELECT in
 # select_plan, and the file formats in disk_format.
-use std.io_runtime.{file_delete, file_append_text, file_size_signed, file_read_text_at_nullable}
+use std.io_runtime.{file_delete, file_append_text, file_read_bytes_at, file_rename, file_size_signed, file_read_text_at_nullable}
 use std.nogc_sync_mut.sosix.fs_v1.{file_sync, dir_sync}
 use std.nogc_sync_mut.io.file_ops.{
     file_exists, file_read, file_read_bytes, file_atomic_write, file_lock, file_unlock
@@ -22,7 +22,8 @@ use nogc_sync_mut.db.dbfs_engine.fts.search.{FtsEngine}
 use nogc_sync_mut.db.db_query.{query_fts_match}
 use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{
     PureSearchAlgorithm, PureSearchResult, build_search_cache_key,
-    _find_idx, _same_text_list, _row_search_text, _text_tokens, _search_score, _push_ranked_result
+    _find_idx, _same_text_list, _row_search_text, _text_tokens, _search_score, _push_ranked_result,
+    _row_out, _rows_out, _results_out
 }
 use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
@@ -55,6 +56,36 @@ fn _file_bytes(path: text) -> i64:
     val size = file_size_signed(path)
     if size < 0: 0 else: size
 
+# One read of text is limited to 16 MiB; an image and its log are not.
+val _TEXT_PART_BYTES: i64 = 8388608
+
+# The first `size` bytes of a file as text, or None when they cannot be read or
+# are no text. Never "" for what is there: a caller would take it for content.
+fn _file_text(path: text, size: i64) -> text?:
+    if size > 0 and size <= _TEXT_PART_BYTES:
+        val whole = file_read(path)
+        if whole.byte_len() == size:
+            return Some(whole)
+    _file_text_from(path, 0, size)
+
+fn _file_text_from(path: text, from: i64, count: i64) -> text?:
+    val size = from + count
+    var parts: [text] = []
+    var at = from
+    while at < size:
+        var length = if size - at > _TEXT_PART_BYTES: _TEXT_PART_BYTES else: size - at
+        var part = file_read_text_at_nullable(path, at, length)
+        # A part may end inside a character, which has at most 4 bytes.
+        for _shorter in 0..3:
+            if part.is_none() and at + length < size:
+                length = length - 1
+                part = file_read_text_at_nullable(path, at, length)
+        if part.is_none() or part.unwrap().byte_len() != length:
+            return None
+        parts.push(part.unwrap())
+        at = at + length
+    Some(parts.join(""))
+
 fn _parent_dir(path: text) -> text:
     var cut = path.byte_len() - 1
     while cut >= 0 and path.byte_at(cut) != 47 and path.byte_at(cut) != 92:
@@ -64,6 +95,10 @@ fn _parent_dir(path: text) -> text:
 # Bytes of a framed image that lie within its ASCII header for any length.
 val _IMAGE_HEADER_BYTES: i64 = 84
 
+# The same for the text of a framed image, without reading it back.
+fn _identity_of(image: text) -> text:
+    image.byte_len().to_text() + "|" + image.slice(0, _IMAGE_HEADER_BYTES)
+
 # What identifies the image at `path` without reading its rows: its size and
 # header, which holds the payload checksum. Unframed v1 images have neither.
 fn _image_identity(path: text) -> text:
@@ -72,10 +107,195 @@ fn _image_identity(path: text) -> text:
     if val Some(header) = file_read_text_at_nullable(path, 0, _IMAGE_HEADER_BYTES):
         if header.starts_with("simple-pure-db-v3\n") or header.starts_with("simple-pure-db-v2\n"):
             return _file_bytes(path).to_text() + "|" + header
-    file_read(path)
+    _file_text(path, _file_bytes(path)) ?? "unreadable"
 
 fn _refused(sql: text, message: text) -> DbError:
     DbError.QueryFailed(sql: sql, message: message)
+
+fn _lock_files(path: text, identity: text, wal_bytes: i64, action: text) -> Result<i64, DbError>:
+    val lock = file_lock(path + ".commit.lock", 10)
+    if lock < 0:
+        return Err(DbError.ConnectionFailed(path: path, message: "failed to acquire pure database commit lock"))
+    val exists = file_exists(path)
+    if _image_identity(path) != identity or (exists and _file_bytes(path + ".wal") != wal_bytes):
+        file_unlock(lock)
+        return Err(_refused(action, "stale database handle: durable database changed since it was loaded; reopen it"))
+    Ok(lock)
+
+class _PureLogAppend:
+    written: bool
+    # What the log must hold for the next write; 0 when it was removed.
+    bytes: i64
+
+val _WAL_UNREADABLE: i64 = -2
+val _WAL_ZEROED: i64 = -3
+# Disks write in sectors of this size, or of a multiple of it.
+val _SECTOR: i64 = 512
+
+# Where the last line of the log begins when a crash left it half written, -1
+# when it is whole or only cut short, -2 when it cannot be read, -3 when it is damaged by zeros
+# that no crash leaves. After a power loss a file can have its full length while
+# a block of it was never written and reads as zeros. Nothing here writes a zero
+# byte, so a damaged last line with such a hole was most likely never on the
+# disk, and nobody was told that its change is made. A disk that lost a sector
+# later looks the same, so whoever drops the line says so (_wal_dropped). The hole
+# begins with the line or a sector and ends with a sector or the file, and no
+# other line stood behind it; other zeros are damage to a confirmed line. Not
+# seen: a hole over the end of the line before that also begins in or before its
+# "TX|<length>|". Both lines are then dropped, and that is said as well. Refused
+# although nobody was told of its change: a frame whose sync failed, with its VOID
+# line, when a hole then covers the end of the frame.
+fn _wal_torn_at(wal_path: text) -> i64:
+    val size = _file_bytes(wal_path)
+    # Only as much of the end as holds the last line.
+    var window: i64 = 65536
+    while size > 0:
+        val from = if size > window: size - window else: 0
+        val bytes = file_read_bytes_at(wal_path, from, size - from) ?? []
+        val last: i64 = bytes.len() - 1
+        if last != size - from - 1:
+            return _WAL_UNREADABLE
+        var zero = bytes[last] == 0
+        var hole = false
+        # Behind the zeros that `start` is in, -1 outside of any.
+        var behind = if zero: last + 1 else: -1
+        var start = last
+        while start > 0 and bytes[start - 1] != 10:
+            start = start - 1
+            if bytes[start] == 0:
+                zero = true
+                if behind < 0: behind = start + 1
+            elif behind >= 0:
+                hole = hole or _is_hole(from + start + 1, from + behind, size)
+                behind = -1
+        if start == 0 and from > 0:
+            window = window * 4
+            continue
+        if not zero:
+            return -1
+        # An earlier version wrote a zero byte of a row as it is.
+        if bytes[last] == 10:
+            if val Some(line) = _file_text_from(wal_path, from + start, last - start):
+                if _wal_frame_ops(line).is_some():
+                    return -1
+        val head = (_file_text_from(wal_path, from + start, if last - start < 24: last - start else: 24) ?? "").split("|")
+        if head.len() >= 3 and head[0] == "TX":
+            if val Some(length) = _pdb_v2_decimal_length(head[1]):
+                # TX|<length>|<64 digits>|<payload> and the end of the line.
+                val whole = head[1].byte_len() + length + 70
+                # Zeros over the end of a line hide that another one follows.
+                if last + 1 - start > whole:
+                    return _WAL_ZEROED
+                # Cut short, whatever it holds; the caller sees that by its end.
+                if bytes[last] != 10 and last + 1 - start < whole:
+                    return -1
+        # One hole excuses every other zero of the line: it was not on the disk
+        # as a whole, and what else is wrong with it does not matter.
+        # Zeros from the beginning of the line may begin inside a sector.
+        if hole or (behind >= 0 and _is_hole(0, from + behind, size)):
+            return from + start
+        return _WAL_ZEROED
+    -1
+
+# The bytes from `begin` to before `behind` can be what a disk did not write.
+fn _is_hole(begin: i64, behind: i64, size: i64) -> bool:
+    begin % _SECTOR == 0 and (behind == size or behind % _SECTOR == 0)
+
+# What an operator is told about the last line, dropped from byte `from` on.
+fn _wal_dropped(wal_path: text, line: i64, from: i64, size: i64, zeros: bool) -> text:
+    val what = if zeros: "has zeros where the disk was not written" else: "was cut short"
+    "pure database: dropped line {line} of {wal_path}, {size - from} bytes from byte {from} on, which {what}." +
+        " A crash or power failure leaves this of a change that nobody was told is made." +
+        " When there was none, the disk lost a confirmed change: put the files back from a backup"
+
+# The number of the last line of a log, whole or not.
+fn _wal_last_line(wal_path: text) -> i64:
+    val bytes = file_read_bytes(wal_path)
+    var line: i64 = 1
+    for at in 0..bytes.len() - 1:
+        if bytes[at] == 10: line = line + 1
+    line
+
+# The first line of a log that is no text at all, counted from 1.
+fn _wal_line_without_text(wal_path: text) -> i64:
+    val bytes = file_read_bytes(wal_path)
+    var line: i64 = 1
+    var start: i64 = 0
+    for at in 0..bytes.len():
+        if bytes[at] == 10:
+            if at > start and (_file_text_from(wal_path, start, at - start) ?? "") == "":
+                return line
+            line = line + 1
+            start = at + 1
+    line
+
+fn _wal_unreadable(wal_path: text) -> text:
+    "the log {wal_path} cannot be read; its transactions were confirmed and are not dropped"
+
+# Why the log is refused for a line (counted from 1), and what can be done.
+fn _wal_refused(wal_path: text, line: i64) -> text:
+    "corrupt pure database WAL: line {line} of {wal_path} is damaged; refusing to drop its transactions, which were confirmed." +
+        " Put the database and its .wal file back from a backup. Without one, copy both files aside and remove line {line} and all lines after it: those changes are then lost"
+
+# The image that the log names, or "".
+fn _wal_image_named(wal_path: text) -> text:
+    # Its header is shorter than that.
+    val start = file_read_bytes_at(wal_path, 0, 160) ?? []
+    for at in 0..start.len():
+        if start[at] == 10:
+            return _wal_image(file_read_text_at_nullable(wal_path, 0, at) ?? "")
+    ""
+
+# Keeps a log under another name when it names another image than `image_sha`:
+# its transactions are in the current image when a crash cut off a
+# checkpoint, but not when an image was put back or exchanged, and nothing here
+# can tell. False when it could not be kept; then it stands where it was.
+fn _wal_put_aside(path: text, image_sha: text) -> bool:
+    val wal_path = path + ".wal"
+    val named = _wal_image_named(wal_path)
+    if named == "" or named == image_sha:
+        return true
+    val kept = wal_path + ".of-" + named.slice(0, 16)
+    var free = kept
+    var number: i64 = 2
+    while file_exists(free):
+        free = "{kept}-{number}"
+        number = number + 1
+    if not file_rename(wal_path, free):
+        eprint("pure database: {wal_path} belongs to another image than {path} and could not be renamed; nothing is written")
+        return false
+    eprint("pure database: {wal_path} belongs to another image than {path} and is kept as {free}. After a checkpoint that a crash cut off the image has its changes, and the file can be deleted. When the image was put back from a backup or exchanged, the changes in that file are missing from it")
+    true
+
+# Adds one durable line to the log, which holds `bytes` now; `in_use` when they
+# belong to the current image. Call with the commit lock held.
+fn _wal_append(path: text, image_sha: text, bytes: i64, in_use: bool, frame: text) -> _PureLogAppend:
+    val wal_path = path + ".wal"
+    var written = false
+    if in_use:
+        written = file_append_text(wal_path, frame) and file_sync(wal_path)
+    elif bytes == 0:
+        written = file_append_text(wal_path, _wal_header(image_sha) + frame) and
+            file_sync(wal_path) and dir_sync(_parent_dir(wal_path))
+    else:
+        # A log left over from before the current image.
+        written = _wal_put_aside(path, image_sha) and file_atomic_write(wal_path, _wal_header(image_sha) + frame) and dir_sync(_parent_dir(wal_path))
+    if written:
+        return _PureLogAppend(written: true, bytes: _file_bytes(wal_path))
+    # Take a refused transaction back that reopening would find. One cut
+    # short needs nothing: it is dropped on open.
+    if not in_use:
+        # Not the log of another image that could not be put aside.
+        if bytes == 0 or _wal_image_named(wal_path) == image_sha: file_delete(wal_path)
+        return _PureLogAppend(written: false, bytes: _file_bytes(wal_path))
+    if _file_bytes(wal_path) == bytes + frame.byte_len():
+        # Its result may tell of the sync that fails; the size tells
+        # what was appended.
+        file_append_text(wal_path, _WAL_VOID + "\n")
+        val voided = bytes + (frame + _WAL_VOID).byte_len() + 1
+        if _file_bytes(wal_path) == voided:
+            return _PureLogAppend(written: false, bytes: voided)
+    _PureLogAppend(written: false, bytes: bytes)
 
 class PureDatabase:
     _path: text
@@ -94,9 +314,13 @@ class PureDatabase:
     # with the files, under the lock, before publishing.
     _image_identity: text
     _image_sha256: text
+    # The image this handle put there last, durable or not; "" for none.
+    _written_identity: text
     _wal_bytes: i64
     _wal_in_use: bool
     _wal_old_header: bool
+    # What was said about a last line of the log that was dropped, else "".
+    _dropped: text
     _observed: _PureSelectRun?
 
     static fn memory() -> Result<PureDatabase, DbError>:
@@ -104,7 +328,7 @@ class PureDatabase:
             _path: "", is_open: true, _store: _store_new(), _prepared: {},
             _last_changes: 0, _auto_checkpoint: true, _needs_image: false,
             _in_transaction: false, _txn_mark: 0, _txn_needs_image: false,
-            _image_identity: "", _image_sha256: "", _wal_bytes: 0, _wal_in_use: false, _wal_old_header: false,
+            _image_identity: "", _image_sha256: "", _written_identity: "", _wal_bytes: 0, _wal_in_use: false, _wal_old_header: false, _dropped: "",
             _observed: None
         ))
 
@@ -189,14 +413,7 @@ class PureDatabase:
     # Lock out other handles and check that the files are still the ones this
     # handle's rows came from. Returns the lock to release.
     me _lock_current(action: text) -> Result<i64, DbError>:
-        val lock = file_lock(self._path + ".commit.lock", 10)
-        if lock < 0:
-            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to acquire pure database commit lock"))
-        val exists = file_exists(self._path)
-        if _image_identity(self._path) != self._image_identity or (exists and _file_bytes(self._path + ".wal") != self._wal_bytes):
-            file_unlock(lock)
-            return Err(_refused(action, "stale database handle: durable database changed since it was loaded; reopen it"))
-        Ok(lock)
+        _lock_files(self._path, self._image_identity, self._wal_bytes, action)
 
     me _persist() -> Result<(), DbError>:
         # Whatever a schema statement accepted must load again.
@@ -209,16 +426,23 @@ class PureDatabase:
         # Publication is a single rename: a concurrent reader sees the old
         # image or the new one. The log goes only once the rename is durable;
         # a crash before that leaves a log the new image marks as stale.
-        val published = file_atomic_write(self._path, image) and dir_sync(_parent_dir(self._path))
+        val before = self._image_sha256
+        val renamed = file_atomic_write(self._path, image)
+        if renamed:
+            # Of what was written, not of what a second read may give.
+            self._image_sha256 = sha256_text(image)
+            self._written_identity = _identity_of(image)
+        val published = renamed and dir_sync(_parent_dir(self._path))
         if published:
-            if file_exists(self._path + ".wal"):
+            if file_exists(self._path + ".wal") and (self._wal_in_use or _wal_put_aside(self._path, before)):
                 file_delete(self._path + ".wal")
-            self._image_identity = _image_identity(self._path)
+            self._image_identity = self._written_identity
+            self._wal_bytes = _file_bytes(self._path + ".wal")
         file_unlock(lock)
+        # When only the directory could not be synced, this handle stays with
+        # the identity of the image before and is refused as stale.
         if not published:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
-        self._image_sha256 = sha256_text(image)
-        self._wal_bytes = 0
         self._wal_in_use = false
         self._wal_old_header = false
         self._settle()
@@ -231,7 +455,7 @@ class PureDatabase:
         if not self._wal_old_header:
             return
         val wal_path = self._path + ".wal"
-        var lines = file_read(wal_path).split("\n")
+        var lines = (_file_text(wal_path, _file_bytes(wal_path)) ?? "").split("\n")
         if lines.len() < 2:
             return
         lines[0] = _wal_header(self._image_sha256).trim()
@@ -243,34 +467,12 @@ class PureDatabase:
     me _append_to_wal() -> Result<(), DbError>:
         val frame = _wal_frame(self._store, 0)
         val lock = self._lock_current("COMMIT")?
-        val wal_path = self._path + ".wal"
         self._renew_wal_header()
-        var written = false
-        if self._wal_in_use:
-            written = file_append_text(wal_path, frame) and file_sync(wal_path)
-        elif self._wal_bytes == 0:
-            written = file_append_text(wal_path, _wal_header(self._image_sha256) + frame) and
-                file_sync(wal_path) and dir_sync(_parent_dir(wal_path))
-        else:
-            # A log left over from before the current image.
-            written = file_atomic_write(wal_path, _wal_header(self._image_sha256) + frame) and dir_sync(_parent_dir(wal_path))
-        if not written:
-            # Take a refused transaction back that reopening would find. One cut
-            # short needs nothing: it is dropped on open.
-            if not self._wal_in_use:
-                file_delete(wal_path)
-                self._wal_bytes = 0
-            elif _file_bytes(wal_path) == self._wal_bytes + frame.byte_len():
-                # Its result may tell of the sync that fails; the size tells
-                # what was appended.
-                file_append_text(wal_path, _WAL_VOID + "\n")
-                val voided = self._wal_bytes + (frame + _WAL_VOID).byte_len() + 1
-                if _file_bytes(wal_path) == voided: self._wal_bytes = voided
-        val size = _file_bytes(wal_path)
+        val outcome = _wal_append(self._path, self._image_sha256, self._wal_bytes, self._wal_in_use, frame)
         file_unlock(lock)
-        if not written:
+        self._wal_bytes = outcome.bytes
+        if not outcome.written:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to append pure database WAL transaction"))
-        self._wal_bytes = size
         self._wal_in_use = true
         self._settle()
         Ok(())
@@ -284,10 +486,10 @@ class PureDatabase:
         loaded
 
     me _load_files() -> Result<(), DbError>:
-        val content = file_read(self._path)
+        val content = _file_text(self._path, _file_bytes(self._path)) ?? ""
         if content == "":
             return Err(DbError.ConnectionFailed(path: self._path, message: "empty or unreadable pure database image"))
-        match _image_load(self._store, content):
+        match _image_load(self._store, content, true):
             Ok(_): pass
             Err(problem): return Err(DbError.ConnectionFailed(path: self._path, message: problem))
         self._image_identity = _image_identity(self._path)
@@ -299,51 +501,79 @@ class PureDatabase:
         self._store.last_rowid = 0
         Ok(())
 
-    # Returns "" or why the log cannot be trusted. Only a last frame cut short
-    # by a crash is dropped: it was never acknowledged. Any other damage hits
+    # Returns "" or why the log cannot be trusted. Only a last frame that a crash
+    # cut short or left with unwritten blocks is dropped: it was never
+    # acknowledged. Any other damage hits
     # acknowledged transactions and must not pass for a shorter history.
     me _replay_wal() -> text:
         val wal_path = self._path + ".wal"
         self._wal_bytes = _file_bytes(wal_path)
         if self._wal_bytes == 0:
             return ""
-        var content = file_read(wal_path)
-        if content == "":
+        val torn = _wal_torn_at(wal_path)
+        if torn == _WAL_UNREADABLE:
+            return _wal_unreadable(wal_path)
+        var content = ""
+        if torn >= 0:
+            self._needs_image = true
+            if torn > 0:
+                content = _file_text(wal_path, torn) ?? ""
+                if content == "":
+                    return _wal_refused(wal_path, _wal_line_without_text(wal_path))
+        else:
+            content = _file_text(wal_path, self._wal_bytes) ?? ""
+        if torn < 0 and content == "":
             # Not valid text as a whole: the tail may stop inside a character.
             val bytes = file_read_bytes(wal_path)
+            if bytes.len() != self._wal_bytes:
+                return _wal_unreadable(wal_path)
             var end = bytes.len()
             while end > 0 and bytes[end - 1] != 10: end = end - 1
+            # Only the end of the last line is damaged, not missing.
+            if end + 1 < bytes.len() and _wal_frame_ops(_file_text_from(wal_path, end, bytes.len() - end - 1) ?? "").is_some():
+                return _wal_refused(wal_path, _wal_line_without_text(wal_path))
             if end > 0:
-                content = file_read_text_at_nullable(wal_path, 0, end) ?? ""
+                content = _file_text(wal_path, end) ?? ""
                 if content == "":
-                    return "corrupt pure database WAL"
+                    return _wal_refused(wal_path, _wal_line_without_text(wal_path))
             self._needs_image = true
         val lines = content.split("\n")
         val complete = lines.len() - 1
-        if complete == 0:
+        val tail = lines[complete]
+        # Where that what is dropped begins.
+        val dropped = content.byte_len() - tail.byte_len()
+        if complete == 0 and torn != _WAL_ZEROED:
             # Not even the header was finished, so no transaction was.
             self._needs_image = true
+            self._dropped = _wal_dropped(wal_path, 1, 0, self._wal_bytes, torn >= 0)
+            eprint(self._dropped)
             return ""
         val header = _wal_header_state(lines[0], self._image_sha256)
         if header == _WAL_DAMAGED:
-            return "corrupt pure database WAL header; refusing to drop its transactions"
+            return _wal_refused(wal_path, 1)
         if header == _WAL_UNMATCHED:
             val doubt = _old_log_doubt(self._store, lines)
             if doubt != "":
                 return "WAL of an earlier version does not belong to this image, and " + doubt +
                     ". Either a checkpoint was interrupted and the image already has its transactions, or the WAL header is damaged and they are missing." +
                     " Copy both files aside, open the image without the .wal file, and keep it only if its latest transactions are present"
+        if header == _WAL_STALE:
+            eprint("pure database: {wal_path} belongs to another image than {self._path} and is not read")
         if header == _WAL_STALE or header == _WAL_UNMATCHED:
             self._needs_image = false
             return ""
         self._wal_in_use = true
         self._wal_old_header = lines[0].split("|").len() == 2
-        val tail = lines[complete]
+        if torn == _WAL_ZEROED:
+            return _wal_refused(wal_path, _wal_last_line(wal_path))
         if tail != "":
             # Longer than a whole frame, so not cut short: its end is damaged.
-            if _wal_frame_ops(tail.slice(0, tail.len() - 1)).is_some():
-                return "corrupt pure database WAL frame {complete}; refusing to drop its transactions"
+            if _wal_frame_ops(tail.slice(0, tail.byte_len() - 1)).is_some():
+                return _wal_refused(wal_path, complete + 1)
             self._needs_image = true
+        if dropped < self._wal_bytes:
+            self._dropped = _wal_dropped(wal_path, complete + 1, dropped, self._wal_bytes, torn >= 0)
+            eprint(self._dropped)
         for i in 1..complete:
             if val Some(ops) = _wal_frame_ops(lines[i]):
                 # The line after a refused transaction takes it back.
@@ -355,7 +585,7 @@ class PureDatabase:
                             return problem
                 if self._store.undo.len() > 1024: self._store.undo = []
             elif lines[i] != _WAL_VOID or i == 1 or lines[i - 1] == _WAL_VOID:
-                return "corrupt pure database WAL frame {i}; refusing to drop its transactions"
+                return _wal_refused(wal_path, i + 1)
         ""
 
     # ── Transactions ─────────────────────────────────────────────────────
@@ -702,7 +932,7 @@ class PureDatabase:
                 run.columns = table.cached_columns
                 run.column_types = table.cached_types
                 self._observed = Some(run)
-                return Ok(table.cached_rows)
+                return Ok(_rows_out(table.cached_rows))
         val rows = _run_select(self._store, sel, params, run)?
         self._observed = Some(run)
         if params.len() == 0 and at >= 0:
@@ -712,7 +942,7 @@ class PureDatabase:
             table.cached_rows = rows
             table.cached_columns = run.columns
             table.cached_types = run.column_types
-        Ok(rows)
+        Ok(_rows_out(rows))
 
     # Type of each `$n` as the columns it meets declare it; None if nothing does.
     me parameter_types(sql: text) -> [PureColumnTypeV1?]:
@@ -724,11 +954,17 @@ class PureDatabase:
 
     # Output column names of the last successful query, also when it had no rows.
     fn last_columns() -> [text]:
-        if val Some(run) = self._observed: run.columns else: []
+        if val Some(run) = self._observed:
+            var names = run.columns
+            return names
+        []
 
     # Their declared types; None for a computed column.
     fn last_column_types() -> [PureColumnTypeV1?]:
-        if val Some(run) = self._observed: run.column_types else: []
+        if val Some(run) = self._observed:
+            var types = run.column_types
+            return types
+        []
 
     # Rows, how they were found, whether from the result cache, and how many
     # base rows were examined (-1 for joins, which have several inputs).
@@ -812,16 +1048,18 @@ class PureDatabase:
         val positions = self._positions_where(found, ci, _PX_EQ, key_val)
         if positions.len() == 0:
             return Ok(nil)
-        Ok(Some(DbRow(columns: found.cols, values: found.rows[positions[0]])))
+        var names = found.cols
+        Ok(Some(_row_out(names, found.rows[positions[0]])))
 
     me get_batch(table: text, key_col: text, key_vals: [DbValue]) -> Result<[DbRow?], DbError>:
         val found = self._open_table(table, "GET_BATCH")?
         val ci = self._column_of(found, key_col, "GET_BATCH")?
         var out: [DbRow?] = []
+        var names = found.cols
         for key in key_vals:
             val positions = self._positions_where(found, ci, _PX_EQ, key)
             if positions.len() == 0: out.push(nil)
-            else: out.push(Some(DbRow(columns: found.cols, values: found.rows[positions[0]])))
+            else: out.push(Some(_row_out(names, found.rows[positions[0]])))
         Ok(out)
 
     me put(table: text, values: [DbValue]) -> Result<i64, DbError>:
@@ -870,8 +1108,9 @@ class PureDatabase:
     me scan_all(table: text) -> Result<[DbRow], DbError>:
         val found = self._open_table(table, "SCAN")?
         var rows: [DbRow] = []
+        var names = found.cols
         for pos in 0..found.rows.len():
-            if found.live[pos]: rows.push(DbRow(columns: found.cols, values: found.rows[pos]))
+            if found.live[pos]: rows.push(_row_out(names, found.rows[pos]))
         Ok(rows)
 
     # Rows with low <= col < high.
@@ -881,7 +1120,8 @@ class PureDatabase:
         val slot = _px_slot(ci, found.affinity[ci])
         val conditions = [_px_compare(_PX_GE, slot, _px_const(low)), _px_compare(_PX_LT, slot, _px_const(high))]
         var rows: [DbRow] = []
-        for pos in _matching_positions(found, conditions): rows.push(DbRow(columns: found.cols, values: found.rows[pos]))
+        var names = found.cols
+        for pos in _matching_positions(found, conditions): rows.push(_row_out(names, found.rows[pos]))
         Ok(rows)
 
     # ── Introspection ────────────────────────────────────────────────────
@@ -936,7 +1176,8 @@ class PureDatabase:
         table.fts_rows = rows
         table.fts_valid = true
         if not _same_text_list(table.fts_columns, columns):
-            table.fts_columns = columns
+            var own = columns
+            table.fts_columns = own
             if self._path != "": self._needs_image = true
 
     me search(table: text, columns: [text], query: text, algorithm: PureSearchAlgorithm, limit: i64) -> Result<[PureSearchResult], DbError>:
@@ -948,7 +1189,7 @@ class PureDatabase:
         val key = build_search_cache_key(self._path, table, columns, query, algorithm, limit,
             self._store.version, self._store.version, 0)
         if found.search_key == key:
-            return Ok(found.search_result)
+            return Ok(_results_out(found.search_result))
         var results: [PureSearchResult] = []
         if algorithm == PureSearchAlgorithm.Bm25:
             self._ensure_fts_index(found, columns)
@@ -983,7 +1224,7 @@ class PureDatabase:
                 di = di + 1
         found.search_key = key
         found.search_result = results
-        Ok(results)
+        Ok(_results_out(results))
 
     me bm25_search(table: text, columns: [text], query: text, limit: i64) -> Result<[PureSearchResult], DbError>:
         self.search(table, columns, query, PureSearchAlgorithm.Bm25, limit)

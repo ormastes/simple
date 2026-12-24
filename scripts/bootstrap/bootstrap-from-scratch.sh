@@ -4367,13 +4367,13 @@ if [ "${full_bootstrap}" -eq 1 ]; then
   #   - RUSTFLAGS, the macOS CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
   #     passthrough, and CARGO_ENCODED_RUSTFLAGS: ambient rustflags that can
   #     reach Cargo (directly, or via run_rust_authority_env's macOS branch).
-  #   - SDKROOT/INCLUDE/LIB: header/library search paths a build script's
+  #   - SDKROOT/MACOSX_DEPLOYMENT_TARGET/INCLUDE/LIB: header/library search paths a build script's
   #     compiled objects depend on.
   #   - a sha256 of src/compiler_rust/.cargo/config.toml's contents (registry
   #     replacement, vendor directory, any [build] settings it carries).
   rust_authority_cxx=${CXX:-}
   if [ "${os}" = windows ]; then rust_authority_cxx=; fi
-  rust_authority_toolchain_extra="cc=${cc_abs};mingw_linker=${mingw_linker:-};mingw_cc=${mingw_cc:-};mingw_ar=${mingw_ar:-};mingw_cflags=${mingw_cflags:-};mingw_rustflags=${mingw_rustflags:-};mingw_encoded_rustflags=${mingw_encoded_rustflags:-};abi_cflags=${simple_abi_cflags:-};cxx=${rust_authority_cxx};ar_env=${AR:-};ld_env=${LD:-};llvm_config_env=${LLVM_CONFIG:-};llvm_sys_231_prefix=${rust_llvm_prefix:-};llvm_link_kind=${rust_llvm_link_kind:-};rustflags=${RUSTFLAGS:-};darwin_rustflags=${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-};encoded_rustflags=${CARGO_ENCODED_RUSTFLAGS:-};sdkroot=${SDKROOT:-${rust_llvm_sdkroot:-}};include=${windows_include:-};lib=${windows_lib:-};cargo_config_sha256=${rust_authority_cargo_config_sha256}"
+  rust_authority_toolchain_extra="cc=${cc_abs};macos_deployment_target=${MACOSX_DEPLOYMENT_TARGET:-};mingw_linker=${mingw_linker:-};mingw_cc=${mingw_cc:-};mingw_ar=${mingw_ar:-};mingw_cflags=${mingw_cflags:-};mingw_rustflags=${mingw_rustflags:-};mingw_encoded_rustflags=${mingw_encoded_rustflags:-};abi_cflags=${simple_abi_cflags:-};cxx=${rust_authority_cxx};ar_env=${AR:-};ld_env=${LD:-};llvm_config_env=${LLVM_CONFIG:-};llvm_sys_231_prefix=${rust_llvm_prefix:-};llvm_link_kind=${rust_llvm_link_kind:-};rustflags=${RUSTFLAGS:-};darwin_rustflags=${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-};encoded_rustflags=${CARGO_ENCODED_RUSTFLAGS:-};sdkroot=${SDKROOT:-${rust_llvm_sdkroot:-}};include=${windows_include:-};lib=${windows_lib:-};cargo_config_sha256=${rust_authority_cargo_config_sha256}"
   rust_authority_config_key=$(
     bootstrap_authority_rust_build_config_key \
       "${rust_authority_rustc_version}" "${rust_authority_cargo_version}" \
@@ -4509,6 +4509,10 @@ run_rust_authority_env() {
     set -- "RUSTFLAGS=$RUSTFLAGS" "$@"
   fi
   if [ "${os}" = macos ]; then
+    # Without this the C objects in the runtime archives target the SDK version.
+    if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+      set -- "MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET}" "$@"
+    fi
     bootstrap_stage3_rust_macos_helper_validate \
       "${rust_toolchain_authority}" "${rust_authority_dylib}" || return 1
     for rust_env_arg in "$@"; do

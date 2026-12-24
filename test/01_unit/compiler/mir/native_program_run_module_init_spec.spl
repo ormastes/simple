@@ -1,0 +1,29 @@
+# @cover test/helpers/native_program_run.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Module variables in natively run test programs
+
+The entry of a real program calls the module initializers before `main`. The
+test helper did not, so a module variable was a zero word and a correct program
+crashed.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val HOLDER = "struct Reg:\n    n: i64\n\nvar kept: Reg? = None\n\npub fn reg_next() -> i64:\n    match kept:\n        case Some(r):\n            kept = Some(Reg(n: r.n + 1))\n            return r.n + 1\n        case None:\n            kept = Some(Reg(n: 7))\n            return 7\n"
+
+describe "Module variables in natively run test programs":
+    if host_os() != "linux":
+        skip("runs the initializers", "the link line uses Linux linker flags")
+    else:
+        it "gives a module variable its first value before main":
+            step("Run a program that matches on an optional module variable")
+            expect(native_program_output(HOLDER + "\nfn main() -> i64:\n    print \"\{reg_next()\} \{reg_next()\}\"\n    0\n", "module_init_one")).to_equal("7 8\n")
+        it "runs the initializers of every module":
+            step("Run a program whose module variable is in an imported module")
+            val app = "use pkg.holder.\{reg_next\}\n\nvar words: Dict<text, i64> = \{\"a\": 5\}\n\nfn main() -> i64:\n    print \"\{reg_next()\} \{reg_next()\} \{words[\"a\"]\}\"\n    0\n"
+            expect(native_modules_output(["pkg.holder", "pkg.app"], [HOLDER, app], "module_init_two")).to_equal("7 8 5\n")
