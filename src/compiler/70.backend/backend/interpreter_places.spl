@@ -15,6 +15,7 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_type_keeps_option}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
@@ -368,6 +369,7 @@ impl InterpreterBackendImpl:
         val raw_key_v = self.eval_expr(idx_key_e, ctx)?
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
+            case Value.Option(_): interp_open_accessor(idx_key_e, raw_key_v, ctx)?
             case _: raw_key_v
         self.read_index_value(idx_base_v, idx_key_v, span, ctx)
 
@@ -577,7 +579,10 @@ impl InterpreterBackendImpl:
                 match self.validate_contextual_integer_slot(dfield.default, dfield.type_, ctx):
                     case Err(e): return Some(Err(e))
                     case Ok(_): ()
-                match self.eval_expr(dfield.default, ctx):
+                ctx.env.enter_module(ctx.module.name)
+                val default_value = self.eval_expr(dfield.default, ctx)
+                ctx.env.leave_module()
+                match default_value:
                     case Ok(dv): fields[dfield.name] = interp_narrow_init(dfield.default, dv, dfield.type_)
                     case Err(e): return Some(Err(e))
         # `ctx` is the declaring module's here, for an imported type too.
@@ -680,6 +685,7 @@ impl InterpreterBackendImpl:
     fn eval_ref_expr(operand: HirExpr, mutable: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         var var_name: text = ""
         var scope_idx: i64 = -1
+        var ref_name = ""
         val op_kind: HirExprKind = operand.kind
         match op_kind:
             case HirExprKind.NamedVar(_sym, n):
@@ -690,10 +696,12 @@ impl InterpreterBackendImpl:
                 ()
         if var_name != "":
             val binding: ResolvedBinding = ctx.env.resolve_binding(var_name)
+            ref_name = var_name
             if binding.scope_index >= 0:
                 scope_idx = binding.scope_index
             elif binding.value.is_some():
                 scope_idx = -2
+                ref_name = ctx.env.global_key(var_name)
         val cur = self.eval_expr(operand, ctx)?
         match cur:
             case Value.Ref(target, existing_mut):
@@ -707,7 +715,7 @@ impl InterpreterBackendImpl:
                         ()
             case _:
                 ()
-        val rid = ctx.env.refs.alloc(cur, mutable, scope_idx, var_name)
+        val rid = ctx.env.refs.alloc(cur, mutable, scope_idx, ref_name)
         Ok(Value.Ref(Value.Int(rid), mutable))
 
     fn assign_compound_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
@@ -1091,6 +1099,25 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn assign_slot_is_plain(target: HirExpr, ctx: EvalContext) -> bool:
+        """Whether `target` holds a T: its declared type, else the value it holds."""
+        if val slot_type = self.resolve_assign_slot_type(target, ctx):
+            return not interp_type_keeps_option(slot_type)
+        match target.kind:
+            case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_):
+                match self.eval_expr(target, ctx):
+                    case Ok(held): not interp_is_option(held) and not interp_absent(held)
+                    case Err(_): false
+            # Evaluating `a[f()]` again would call f twice.
+            case HirExprKind.Index(base, _):
+                if val base_type = self.resolve_assign_slot_type(base, ctx):
+                    match base_type.kind:
+                        case HirTypeKind.Dict(_, slot): not interp_type_keeps_option(slot)
+                        case _: true
+                else:
+                    not (target.has_type_ and interp_type_keeps_option(target.type_))
+            case _: true
+
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         var stored_slot: HirType? = None
         val may_be_narrow = target.has_type_ and match target.type_.kind:
@@ -1120,6 +1147,8 @@ impl InterpreterBackendImpl:
                     if self.check_narrow_slot(value, slot_type, ctx)?:
                         stored_slot = Some(slot_type)
         var new_value = self.eval_expr(value, ctx)?
+        if interp_is_option(new_value) and interp_is_array_accessor(value, ctx) and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
+            new_value = interp_open_element(value, new_value)?
         if val stored_type = stored_slot:
             new_value = interp_narrow_init(value, new_value, stored_type)
         elif not op.?:

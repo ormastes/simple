@@ -3,6 +3,7 @@ use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_F
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
+use compiler.common.value_access.{rt_enum_discriminant}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -346,6 +347,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir.mir_lowering_stmts.*
 use compiler.mir.mir_lowering_ml.*
 
@@ -378,6 +380,19 @@ fn mir_exact_extern_pointee_v1(type_: HirType) -> bool:
         case HirTypeKind.Unit: true
         case HirTypeKind.Ptr(inner, _): mir_exact_extern_pointee_v1(inner)
         case _: false
+
+# The LLVM backend gives these two externs an inline bitcast body, but only for
+# a recorded fixed signature. Other f64 externs keep `declared_params`: it also
+# carries the int-literal coercion marks that Cranelift refuses imports by.
+fn mir_float_bits_extern_v1(declaration: HirFunction) -> bool:
+    if declaration.params.len() != 1:
+        return false
+    val parameter: HirParam = declaration.params[0]
+    if declaration.name == "spl_f64_to_bits":
+        return parameter.type_.kind == HirTypeKind.Float(64) and declaration.return_type.kind == HirTypeKind.Int(64, true)
+    if declaration.name == "spl_bits_to_f64":
+        return parameter.type_.kind == HirTypeKind.Int(64, true) and declaration.return_type.kind == HirTypeKind.Float(64)
+    false
 
 # Local diagnostic decisions only; cleanup/abort return values are not counted.
 # Bits1/2/4/8/16/32/64/128/256: normal begin/pause/module/owner/MIRregistry/
@@ -457,7 +472,8 @@ impl MirLowering:
             return Some(typed)
         # Module-static array concatenation (`val ALL = A + B`): a settled HIR
         # array type is admissible storage evidence, never a scalar guess.
-        if val settled_type = expr.type_:
+        if expr.has_type_:
+            val settled_type = expr.type_
             match settled_type.kind:
                 case HirTypeKind.Array(_, _): return Some(self.lower_type(settled_type))
                 case _: ()
@@ -909,6 +925,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         trait_impl_owner_seen: {},
         trait_impl_methods: {},
         trait_impl_closure_complete: false,
+        mark_field_access: false,
         devirtualized_calls: 0,
         trait_impl_provider_modules: [],
         enum_payload_struct_names: {},
@@ -922,6 +939,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         runtime_array_locals: {},
         runtime_dict_locals: {},
         collection_literal_operands: {},
+        fresh_tuple_keys: [],
         collection_literal_ordinals: {},
         runtime_elem_value_type: {},
         inferred_array_elem_state: {},
@@ -933,6 +951,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         erased_scalar_result_types: {},
         exists_collection_locals: {},
         exists_scalar_word_locals: {},
+        kept_exists_int_locals: {},
         presence_word_locals: {},
         option_none_locals: {},
         empty_array_lit_locals: {},
@@ -3172,9 +3191,11 @@ impl MirLowering:
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
             self.collection_literal_operands = {}
+            self.fresh_tuple_keys = []
             self.collection_literal_ordinals = {}
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
+        self.module_me_methods = {}
         if not self.ambient_bootstrap_enabled():
             self.field_map = {}
             self.bitfield_map = {}
@@ -3346,12 +3367,13 @@ impl MirLowering:
         # adapted text signatures must retain their existing lowering.
         if not declaration.is_extern or declaration.is_method or declaration.is_async or declaration.type_params.len() != 0 or declaration.is_generic_template:
             return
-        if not mir_exact_extern_type_v1(declaration.return_type, true):
+        val float_bits = mir_float_bits_extern_v1(declaration)
+        if not float_bits and not mir_exact_extern_type_v1(declaration.return_type, true):
             return
         var parameters: [MirType] = []
         for raw_parameter in declaration.params:
             val parameter: HirParam = raw_parameter
-            if parameter.has_default or not mir_exact_extern_type_v1(parameter.type_, false):
+            if parameter.has_default or (not float_bits and not mir_exact_extern_type_v1(parameter.type_, false)):
                 return
             parameters.push(self.lower_type(parameter.type_))
         if declaration.symbol.id < 0:
@@ -3414,6 +3436,7 @@ impl MirLowering:
             eprint("[enum-reg] lower-module-start module={module.name} functions={module.functions.len()} enums={module.enums.len()}")
         self.external_layout_traces = []
         self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
         self.collection_literal_ordinals = {}
         # Refresh before any expression can reach lower_expr_impl. This is a
         # per-module lowering session, not a process-lifetime trace cache.
@@ -3527,6 +3550,8 @@ impl MirLowering:
             val declaration: HirFunction = raw_declaration
             self.module_fn_declared_returns[declaration.symbol.id] = declaration.return_type
             self.module_fn_params[declaration.symbol.id] = declaration.params
+            if declaration.is_mutable and not declaration.is_static:
+                self.module_me_methods[declaration.symbol.id] = true
             if declaration.type_params.len() > 0:
                 val decl_call_name = mir_provider_callable_identity(self.current_module_id, declaration.name)
                 mir_register_fn_type_param_names_v1(self.current_module_id, declaration.name, decl_call_name, declaration.type_params)
@@ -4830,7 +4855,7 @@ impl MirLowering:
         # A typed trait val (`val t: Tag = Alpha(..)`) converts here
         # exactly as an in-function typed let does (lower_let_stmt); a
         # no-op for every non-trait declared type.
-        val value = self.coerce_native_trait_assignment(self.lower_expr(const_.value), const_.value.kind, const_.type_, const_.value.span)
+        val value = self.coerce_native_trait_assignment(self.lower_expr(self.list_slot_value_v1(const_.value, const_.type_)), const_.value.kind, const_.type_, const_.value.span)
         var value_type = self.lookup_local_type(value)
         # A dict initializer's SSA local is an i64 handle, but its MIR type
         # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
@@ -4840,6 +4865,13 @@ impl MirLowering:
         match const_.value.kind:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
+        # The size of the literal is only the first size of the array: any
+        # function of the module may shorten it, through a `val` name as well,
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
+        match value_type.kind:
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call
         # was just emitted above. Unit has no storage -- LLVM would emit

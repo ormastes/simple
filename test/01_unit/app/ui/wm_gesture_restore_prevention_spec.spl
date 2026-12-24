@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/app/ui.web/wm_gesture_route.spl
+# Prevention for wm_gesture_ignores_maximized_and_has_no_restore_rect_2026-12-23:
+# whole snap, drag and snap-again rounds, for zones that wm_gesture_route_spec
+# does not use.
+use std.spec
+use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.wm_gesture_route.{WmGestureEvent, WmGestureLane, wm_gesture_handle_event}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.window_scene.{SharedWmRect}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+# win1 (surface surf1) at 100,100 400x300 on a 1200x800 desktop.
+fn _bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    var session = new_session(_tree("main"))
+    val _one = session.open_surface("surf1", _tree("one"))
+    val _x = session.set_surface_widget_prop("surf1", "one_root", "x", "100")
+    val _y = session.set_surface_widget_prop("surf1", "one_root", "y", "100")
+    val _w = session.set_surface_widget_prop("surf1", "one_root", "width", "400")
+    val _h = session.set_surface_widget_prop("surf1", "one_root", "height", "300")
+    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", UI_SURFACE_KIND_SIMPLE_WEB)
+    WmBridge.new(session)
+
+fn _event(kind: text, window_id: text, direction: text, zone: text, x: i32, y: i32) -> WmGestureEvent:
+    WmGestureEvent(kind: kind, gesture: 7, window_id: window_id, source: "", direction: direction, zone: zone, x: x, y: y, buttons: 1, window: SharedWmRect(x: 100, y: 100, width: 400, height: 300), desktop_w: 1200, desktop_h: 800)
+
+fn _geometry(bridge: WmBridge) -> text:
+    val tree = bridge.session.get_surface("surf1")
+    val g = tree.root_node().get_props(["x", "y", "width", "height"])
+    "{g[0]},{g[1]} {g[2]}x{g[3]}"
+
+fn _surface_props(bridge: WmBridge, keys: [text]) -> [text]:
+    match bridge.session.get_surface("surf1"):
+        case Some(tree): tree.root_node().get_props(keys)
+        case None: []
+
+fn _window_at(event: WmGestureEvent, rect: SharedWmRect) -> WmGestureEvent:
+    var moved = event
+    moved.window = rect
+    moved
+
+fn _drag_away(bridge: WmBridge, mut lane: WmGestureLane, from: SharedWmRect):
+    val grab_x = from.x + 20
+    val grab_y = from.y + 5
+    val _b = wm_gesture_handle_event(bridge, lane, _window_at(_event("drag_begin", "win1", "", "", grab_x, grab_y), from))
+    val _m = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", grab_x + 60, grab_y + 90))
+    val _u = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", grab_x + 60, grab_y + 90))
+
+fn _rect_of(bridge: WmBridge) -> SharedWmRect:
+    val p = _surface_props(bridge, ["x", "y", "width", "height"])
+    SharedWmRect(x: p[0].to_i32(), y: p[1].to_i32(), width: p[2].to_i32(), height: p[3].to_i32())
+
+describe "a window that was snapped or maximized":
+    it "gets its own size back after every snap, not only the first":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        for zone in ["right", "left"]:
+            val before = _rect_of(bridge)
+            val snapped = wm_gesture_handle_event(bridge, lane, _window_at(_event("snap_apply", "win1", "", zone, 0, 0), before))
+            expect(snapped.committed).to_equal(true)
+            expect(_surface_props(bridge, ["restore_width", "restore_height"])).to_equal(["400", "300"])
+            _drag_away(bridge, lane, _rect_of(bridge))
+            expect(_surface_props(bridge, ["width", "height", "restore_width", "restore_height"])).to_equal(["400", "300", "", ""])
+
+    it "is no longer maximized after a drag":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _p = bridge.session.set_surface_widget_prop("surf1", "one_root", "maximized", "true")
+        _drag_away(bridge, lane, _rect_of(bridge))
+        expect(_surface_props(bridge, ["maximized"])[0] == "true").to_equal(false)

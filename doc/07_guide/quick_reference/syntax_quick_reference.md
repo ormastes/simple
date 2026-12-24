@@ -1030,6 +1030,8 @@ val query = user_input.presence_trimmed ?? "default search"
 For a Result, use `if val value = result.ok.?:` or match `Ok` / `Err`
 explicitly. A bare `if val value = result:` or `while val value = result:`
 is an error; it does not select the Ok payload or bind the whole Result.
+`result ?? d` drops the error value; write `result.ok ?? d`
+(`[W-RESULT-COALESCE]`, a warning now, later an error).
 
 ```text
 # Result.ok returns Option, Result.err returns Option
@@ -1258,6 +1260,17 @@ _.items.any(_ > 3)                   # outer: \__p0: __p0.items.any(INNER)
                                      # inner: \__p0: __p0 > 3
 ```
 
+A bare `_` or `_1` argument belongs to the call around it, and without one to
+the `val` or `var`; an expression with a placeholder is a callback at its own
+argument. Parameter types never decide. `apply(_1, 4)` passes no callback:
+write `apply(\x: x, 4)`.
+
+```text
+show(dbl(_1), 5)                     # show(\__p0: dbl(__p0), 5)
+show(dbl(_1 + 1), 5)                 # show(dbl(\__p0: __p0 + 1), 5)
+val f = _1 * 2                       # val f = \__p0: __p0 * 2
+```
+
 ### Method Reference
 
 ```text
@@ -1288,6 +1301,8 @@ val inc = partial1(add, 1)           # partial1(f, a) → \b: f(a, b)
 `x` is a plain `i64`/`text`/`bool`/`f64`/`char` is `error[SPL-PAT-001]`
 ("pattern `Some(_)` expects Option<T>, found i64"). Bind the value directly
 (`val j = x`) or drop the pattern; use `T?` + `if val j = x:` when absence is real.
+The same holds for `if val x = e` and `while val x = e` on a plain value
+(`warning[SPL-PAT-001]`, later an error).
 `text.index_of` returns `i64` (`-1` on miss), not an Option.
 
 ### Basic Match

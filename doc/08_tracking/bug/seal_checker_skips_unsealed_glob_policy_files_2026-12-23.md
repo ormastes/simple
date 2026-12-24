@@ -1,6 +1,6 @@
 # The seal checker passed a merge that deleted 3226 seals
 
-**Status:** verification_pending
+**Status:** closed (2026-12-24, evidence in doc/08_tracking/evidence/vpclean_r2b_2026-12-24.md)
 
 ## What happened
 

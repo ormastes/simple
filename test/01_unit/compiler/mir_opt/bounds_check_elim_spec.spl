@@ -275,6 +275,47 @@ fn bce_remaining_after_single_instruction(kind: MirInstKind) -> i64:
     var pass_obj = create_bounds_check_elim_pass()
     pass_obj.eliminate_in_block(block).instructions.len()
 
+fn bce_build_check_pair(first: text, second: text, cross_block: bool) -> MirFunction:
+    """Two checks of one index against one length, then a checked byte read there."""
+    val i64_ty = MirType.i64()
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 504), "bce_check_pair",
+        MirSignature(params: [u8_arr_ty, i64_ty], return_type: i64_ty, is_variadic: false, params_known: true), Span.empty())
+    var b_arr = LocalId(id: -1)
+    var idx = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): b_arr = local.id
+            case LocalKind.Arg(1): idx = local.id
+            case _: pass_do_nothing
+    val len_fn = bce_rt_callee("rt_array_len", [u8_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val no_dest: LocalId? = None
+    for name in [first, second]:
+        if name == "": continue
+        val len_l = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+        b.emit(MirInst(kind: MirInstKind.Intrinsic(no_dest, name, [mir_operand_copy(idx), mir_operand_copy(len_l)]), span: None))
+        if cross_block and name == first:
+            val next = b.new_block(Some("next"))
+            b.terminate_goto(next)
+            b.switch_to_block(next)
+    val u8_get = bce_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val read = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    b.terminate_return(Some(mir_operand_copy(read)))
+    b.end_function()
+
+fn bce_checks_left(func: MirFunction) -> text:
+    """The checks that the pass keeps, and the form of the byte read."""
+    var pass_obj = create_bounds_check_elim_pass()
+    val opt = pass_obj.run_on_function(func)
+    var out = ""
+    for block in opt.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Intrinsic(_, name, _): out = out + name + " "
+                case _: ()
+    out + (if bce_count_runtime_calls_in_func(opt, "rt_typed_bytes_u8_unchecked") > 0: "unchecked" else: "checked")
+
 describe "BoundsCheckElimination real MIR pass":
     it "removes only a discarded two-operand intrinsic or runtime bounds check":
         step("Use constant in-range operands so eligibility alone decides retention")
@@ -414,7 +455,24 @@ fn bce_build_sized_array_func(call_name: text) -> MirFunction:
     val literal = b.new_local(Some("a"), one_ty, LocalKind.Temp)
     val shared = b.new_local(Some("b"), one_ty, LocalKind.Var)
     b.emit_copy(shared, literal)
-    if call_name != "":
+    if call_name == "user call":
+        b.emit_call_value(bce_rt_callee("shrink", [one_ty], i64_ty, MirCallOrigin.Source), [mir_operand_copy(shared)], i64_ty)
+    elif call_name == "user call of another array":
+        val other = b.new_local(Some("c"), one_ty, LocalKind.Var)
+        b.emit_call_value(bce_rt_callee("shrink", [one_ty], i64_ty, MirCallOrigin.Source), [mir_operand_copy(other)], i64_ty)
+    elif call_name == "field":
+        val holder = b.new_local(Some("h"), i64_ty, LocalKind.Var)
+        b.emit(MirInst(kind: MirInstKind.SetField(mir_operand_copy(holder), 0, mir_operand_copy(shared)), span: None))
+    elif call_name == "copy from an array of one element":
+        b.emit_copy(shared, b.new_local(Some("d"), one_ty, LocalKind.Temp))
+    elif call_name == "copy from an array of two elements":
+        b.emit_copy(shared, b.new_local(Some("d"), MirType(kind: MirTypeKind.Array(i64_ty, 2)), LocalKind.Temp))
+    elif call_name == "copy from an array of unknown size":
+        b.emit_copy(shared, b.new_local(Some("d"), MirType(kind: MirTypeKind.Array(i64_ty, 0)), LocalKind.Temp))
+    elif call_name == "row of an array":
+        val rows = b.new_local(Some("rows"), i64_ty, LocalKind.Var)
+        b.emit_call_value(bce_rt_callee("rt_array_push", [i64_ty, one_ty], i64_ty, MirCallOrigin.Runtime), [mir_operand_copy(rows), mir_operand_copy(shared)], i64_ty)
+    elif call_name != "":
         val call_fn = bce_rt_callee(call_name, [one_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
         b.emit_call_value(call_fn, [mir_operand_copy(shared), mir_operand_const_int(0)], i64_ty)
     val len_l = b.emit_call_value(bce_rt_callee("rt_array_len", [one_ty], i64_ty, MirCallOrigin.Runtime), [mir_operand_copy(literal)], i64_ty)
@@ -629,8 +687,10 @@ describe "BoundsCheckElimination TODO 759 checked-byte contract":
         expect(bce_count_runtime_calls_in_func(opt_ver, "rt_bytes_u8_set")).to_equal(2)
 
     it "takes the size of a literal for a proof only while no call can make the array shorter":
-        step("One check of index 0 on an array of one element, before it a runtime call on a copy")
-        for (name, left) in [("", 0), ("rt_array_push", 0), ("rt_array_get", 0), ("rt_array_remove", 1), ("rt_array_pop", 1)]:
+        step("One check of index 0 on an array of one element, before it a call or a store of a copy")
+        for (name, left) in [("", 0), ("rt_array_push", 0), ("rt_array_get", 0), ("rt_array_remove", 1), ("rt_array_pop", 1),
+                ("user call of another array", 0), ("user call", 1), ("field", 1), ("row of an array", 1),
+                ("copy from an array of one element", 0), ("copy from an array of two elements", 1), ("copy from an array of unknown size", 1)]:
             var pass_sized = create_bounds_check_elim_pass()
             expect(bce_count_checks_in_func(pass_sized.run_on_function(bce_build_sized_array_func(name)))).to_equal(left)
 
@@ -648,3 +708,11 @@ describe "BoundsCheckElimination TODO 759 checked-byte contract":
         expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_typed_bytes_u8_unchecked")).to_equal(0)
         expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_bytes_u8_at")).to_equal(1)
         expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_bytes_u8_set")).to_equal(1)
+
+    it "lets an index_check, which admits -len..-1, prove no plain check and no unchecked read":
+        step("Pairs of checks of one index, in one block and across two blocks")
+        for cross_block in [false, true]:
+            expect(bce_checks_left(bce_build_check_pair("index_check", "", cross_block))).to_equal("index_check checked")
+            expect(bce_checks_left(bce_build_check_pair("index_check", "index_check", cross_block))).to_equal("index_check checked")
+            expect(bce_checks_left(bce_build_check_pair("index_check", "bounds_check", cross_block))).to_equal("index_check bounds_check unchecked")
+            expect(bce_checks_left(bce_build_check_pair("bounds_check", "index_check", cross_block))).to_equal("bounds_check unchecked")

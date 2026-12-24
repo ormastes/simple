@@ -3,31 +3,31 @@
 # FtpFiles is the seam: function values over one object per connection slot, so
 # another system can supply its own (SimpleOS: lane L7) and specs a fake.
 #
-# The Linux implementation holds a descriptor of the home directory and
-# reaches everything from it with the *at calls, one component at a time and
-# never through a symbolic link. A path is resolved and used in one step, so
-# there is no moment between a check and its use in which a component could be
-# replaced. Consequence: a link inside the home is refused as well, even when
-# it points inside the home; the link itself can be renamed and deleted.
+# The Linux implementation reaches everything through
+# std.nogc_sync_mut.fs.confined_home: never through a symbolic link, and with no
+# moment between a check and its use. A link inside the home is refused as well;
+# the link itself can be renamed and deleted. This file adds what is FTP's own:
+# hidden unfinished uploads and the form of listings.
 
 use std.common.ftp.listing.{FtpListEntry, FtpEntryKind}
 use std.common.ftp.path.{ftp_entry_name_admitted}
-use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.file_bytes.{file_read_borrowed_bytes}
 use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write_all}
 use std.nogc_sync_mut.sffi.fs.{io_file_seek}
 @when(os="linux"):
-use std.nogc_sync_mut.io.linux_protected_storage_abi_v1.{
-    free, openat, close, fsync, fchmod, geteuid, mkdirat, renameat, unlinkat, __errno_location,
-    AnchoredLinuxMetadataV1, anchored_linux_directory_flags_v1, anchored_linux_file_flags_v1,
-    anchored_linux_name_v1, anchored_linux_metadata_v1
+use std.nogc_sync_mut.fs.confined_home.{
+    ConfinedEntry, ConfinedKind, ConfinedListing, confined_is_file, confined_leaf,
+    confined_home_open, confined_close, confined_parent, confined_stat, confined_stat_at,
+    CONFINED_WRITE, CONFINED_CREATE, CONFINED_EXCLUSIVE, CONFINED_APPEND,
+    confined_open_file, confined_create_at, confined_unlink_at, confined_rename_at,
+    confined_list_open, confined_list_next, confined_list_close,
+    confined_remove, confined_mkdir, confined_rename
 }
-use std.nogc_sync_mut.io.linux_agent_bootstrap_environment_v1.{linux_agent_bootstrap_umask_take_v1, linux_agent_bootstrap_umask_restore_v1}
+use std.nogc_sync_mut.io.linux_protected_storage_abi_v1.{free, fsync, fchmod, anchored_linux_file_flags_v1}
 use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{fstatfs, malloc}
-use std.nogc_sync_mut.io.retained_directory_empty_v1.{fdopendir, readdir, closedir}
-use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_read_u64, volatile_write_u16, volatile_write_u32}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u16, volatile_read_u64, volatile_write_u16, volatile_write_u32}
 @end
 
 # Paths are absolute inside the home ("/" is the home) and normalized. One
@@ -62,19 +62,9 @@ pub fn ftp_name_reserved(name: text) -> bool:
     """Names of unfinished uploads: hidden from listings, refused in commands."""
     name.starts_with(STAGE_PREFIX) and name.ends_with(STAGE_SUFFIX)
 
-pub fn ftp_path_leaf(path: text) -> text:
-    val slash = path.last_index_of("/")
-    if slash < 0: path else: path.slice(slash + 1, path.byte_len())
-
 @when(os="linux"):
-val AT_FDCWD: i32 = -100
-val AT_REMOVEDIR: i32 = 512
-val MODE_KIND: i64 = 61440
-val CREATE_EXCLUSIVE: i32 = 193                             # O_WRONLY|O_CREAT|O_EXCL
-val APPEND: i32 = 1025                                      # O_WRONLY|O_APPEND
 val FILE_MODE: i64 = 420                                    # 0644, reduced by the umask
 val PRIVATE_MODE: i64 = 384                                 # 0600
-val DIR_MODE: u32 = 493u32                                  # 0755, reduced by the umask
 val POLL_GONE: i64 = 8248                                   # POLLRDHUP|POLLHUP|POLLERR|POLLNVAL
 
 @unsafe(reason: "asks once, without waiting, for the state of one held socket", capabilities: [ffi, raw_ptr])
@@ -93,80 +83,13 @@ fn _peer_left(fd: i64) -> bool:
     free(memory)
     gone
 
-@unsafe(reason: "reads errno right after a failed libc call", capabilities: [ffi, raw_ptr])
-fn _last_error() -> FsError:
-    val code = volatile_read_u32(__errno_location())
-    if code == 2: return FsError.NotFound
-    if code == 17: return FsError.AlreadyExists
-    if code == 39: return FsError.Busy                      # directory not empty
-    if code == 28 or code == 122: return FsError.NoSpace
-    if code == 20 or code == 40: return FsError.PathTraversal   # a link, or a file used as a directory
-    if code == 1 or code == 13 or code == 21 or code == 30: return FsError.Permission
-    FsError.IoError(code: 5)
-
-# openat of one name below a held directory.
-@unsafe(reason: "opens one no-follow child of a held directory; the name is owned for the call", capabilities: [ffi, raw_ptr])
-fn _open_at(dir: i64, name: text, flags: i32) -> Result<i64, FsError>:
-    _create_at(dir, name, flags, FILE_MODE)
-
-@unsafe(reason: "opens one no-follow child of a held directory; the name is owned for the call", capabilities: [ffi, raw_ptr])
-fn _create_at(dir: i64, name: text, flags: i32, mode: i64) -> Result<i64, FsError>:
-    val memory = anchored_linux_name_v1(name)
-    if memory == 0:
-        return Err(FsError.InvalidArg)
-    val fd = openat(dir as i32, memory, flags, mode as u32)
-    if fd < 0:
-        val error = _last_error()
-        free(memory)
-        return Err(error)
-    free(memory)
-    Ok(fd as i64)
-
-@unsafe(reason: "closes one descriptor this module opened", capabilities: [ffi])
-fn _close_fd(fd: i64):
-    if fd >= 0:
-        close(fd as i32)
-
-# Descriptor of the directory made of the first `depth` components. The caller
-# closes it.
-@unsafe(reason: "walks held descriptors; each one is closed exactly once", capabilities: [ffi, raw_ptr])
-fn _walk(root: i64, parts: [text], depth: i64) -> Result<i64, FsError>:
-    var dir = _open_at(root, ".", anchored_linux_directory_flags_v1())?
-    var i = 0
-    while i < depth:
-        val next = _open_at(dir, parts[i], anchored_linux_directory_flags_v1())
-        _close_fd(dir)
-        dir = next?
-        i = i + 1
-    Ok(dir)
-
-fn _parts(path: text) -> [text]:
-    var out: [text] = []
-    for part in path.split("/"):
-        if part != "":
-            out.push(part)
-    out
-
-fn _entry(name: text, meta: AnchoredLinuxMetadataV1) -> FtpListEntry:
-    val mode = meta.mode as i64
-    val kind = match mode & MODE_KIND:
-        case 32768: FtpEntryKind.File
-        case 16384: FtpEntryKind.Dir
-        case 40960: FtpEntryKind.Link
-        case _: FtpEntryKind.Other
-    # revision = inode, size, ctime (16 bytes), mtime (seconds, little endian)
-    var seconds = 0
-    var i = 39
-    while i >= 32:
-        seconds = seconds * 256 + (meta.revision[i] as i64)
-        i = i - 1
-    FtpListEntry(name: name, kind: kind, size: meta.size, mtime_us: seconds * 1000000, mode: mode & 0o777)
-
-@unsafe(reason: "no-follow metadata of one child, or of the descriptor itself for an empty name", capabilities: [ffi, raw_ptr])
-fn _stat_at(dir: i64, name: text) -> Result<FtpListEntry, FsError>:
-    match anchored_linux_metadata_v1(dir, name, name == ""):
-        case Ok(meta): Ok(_entry(name, meta))
-        case Err(why): Err(if why == "anchored-io-absent": FsError.NotFound else: FsError.Permission)
+fn _listed(entry: ConfinedEntry) -> FtpListEntry:
+    val kind = match entry.kind:
+        case ConfinedKind.File: FtpEntryKind.File
+        case ConfinedKind.Dir: FtpEntryKind.Dir
+        case ConfinedKind.Link: FtpEntryKind.Link
+        case ConfinedKind.Other: FtpEntryKind.Other
+    FtpListEntry(name: entry.name, kind: kind, size: entry.size, mtime_us: entry.mtime_us, mode: entry.mode)
 
 class LinuxFiles:
     slot: i64
@@ -179,63 +102,24 @@ class LinuxFiles:
     staged: bool
     unsynced: i64
 
-    # The home is configured by the administrator, so links above it are
-    # followed; the home itself must be a real directory.
     @unsafe(reason: "opens the configured home", capabilities: [ffi, raw_ptr])
     me open_home(home: text) -> Result<(), FsError>:
         self.close_home()
-        if not home.starts_with("/"):
-            return Err(FsError.InvalidArg)
-        # 0 on a processor whose flag values are not known: without them a link
-        # would be followed.
-        if anchored_linux_directory_flags_v1() == 0 or anchored_linux_file_flags_v1() == 0:
-            return Err(FsError.Unsupported)
-        val fd = _open_at(AT_FDCWD as i64, home, anchored_linux_directory_flags_v1())?
+        val fd = confined_home_open(home)?
         self.root = fd
         Ok(())
 
-    @unsafe(reason: "opens the directory that holds the last component", capabilities: [ffi, raw_ptr])
-    fn parent(path: text) -> Result<i64, FsError>:
-        if self.root < 0:
-            return Err(FsError.StaleHandle)
-        val parts = _parts(path)
-        if parts.len() == 0:
-            return Err(FsError.Permission)
-        _walk(self.root, parts, parts.len() - 1)
-
     @unsafe(reason: "no-follow metadata through held descriptors", capabilities: [ffi, raw_ptr])
     fn stat(path: text) -> Result<FtpListEntry, FsError>:
-        if self.root < 0:
-            return Err(FsError.StaleHandle)
-        val name = ftp_path_leaf(path)
-        if name == "":
-            return _stat_at(self.root, "")
-        val dir = self.parent(path)?
-        val found = _stat_at(dir, name)
-        _close_fd(dir)
-        found
-
-    # A regular file below the home, or an error; a pipe or device is refused.
-    @unsafe(reason: "opens one no-follow file and proves its type on the descriptor", capabilities: [ffi, raw_ptr])
-    fn open_regular(path: text, extra_flags: i32) -> Result<i64, FsError>:
-        val dir = self.parent(path)?
-        val opened = _open_at(dir, ftp_path_leaf(path), anchored_linux_file_flags_v1() | extra_flags)
-        _close_fd(dir)
-        val fd = opened?
-        val size = match _stat_at(fd, ""):
-            case Ok(entry): if _is_file(entry.kind): entry.size else: -1
-            case Err(_): -1
-        if size < 0:
-            _close_fd(fd)
-            return Err(FsError.Permission)
-        Ok(fd)
+        val found = confined_stat(self.root, path)?
+        Ok(_listed(found))
 
     @unsafe(reason: "opens a file for reading", capabilities: [ffi, raw_ptr])
     me open_read(path: text, offset: i64) -> Result<i64, FsError>:
         self.abandon()
-        val fd = self.open_regular(path, 0)?
+        val fd = confined_open_file(self.root, path, 0)?
         self.file = fd
-        val entry = _stat_at(fd, "")?
+        val entry = confined_stat_at(fd, "")?
         if offset < 0 or offset > entry.size or io_file_seek(fd, offset, 0) != offset:
             self.abandon()
             return Err(FsError.InvalidArg)
@@ -253,8 +137,8 @@ class LinuxFiles:
     # One that cannot be read counts as private.
     @unsafe(reason: "no-follow metadata through a held descriptor", capabilities: [ffi, raw_ptr])
     fn replaced_mode(path: text) -> i64:
-        match _stat_at(self.dir, ftp_path_leaf(path)):
-            case Ok(found): if _is_file(found.kind): found.mode else: -1
+        match confined_stat_at(self.dir, confined_leaf(path)):
+            case Ok(found): if confined_is_file(found): found.mode else: -1
             case Err(FsError.NotFound): -1
             case Err(_): PRIVATE_MODE
 
@@ -264,17 +148,17 @@ class LinuxFiles:
     me open_write(path: text, append: bool) -> Result<i64, FsError>:
         self.abandon()
         if append:
-            val fd = self.open_regular(path, APPEND)?
+            val fd = confined_open_file(self.root, path, CONFINED_WRITE | CONFINED_APPEND)?
             self.file = fd
-            val entry = _stat_at(fd, "")?
+            val entry = confined_stat_at(fd, "")?
             return Ok(entry.size)
-        val dir = self.parent(path)?
+        val dir = confined_parent(self.root, path)?
         self.dir = dir
         self.serial = self.serial + 1
         # Never readable for more users than the file it replaces, also while
         # it is unfinished.
         val before = self.replaced_mode(path)
-        match _create_at(dir, self.stage_name(), CREATE_EXCLUSIVE | anchored_linux_file_flags_v1(), if before < 0: FILE_MODE else: before):
+        match confined_create_at(dir, self.stage_name(), CONFINED_WRITE | CONFINED_CREATE | CONFINED_EXCLUSIVE | anchored_linux_file_flags_v1(), if before < 0: FILE_MODE else: before):
             case Ok(fd):
                 self.file = fd
                 self.staged = true
@@ -306,7 +190,7 @@ class LinuxFiles:
             self.abandon()
             return Err(FsError.IoError(code: 5))
         if self.staged:
-            val renamed = _rename_at(self.dir, self.stage_name(), self.dir, ftp_path_leaf(path))
+            val renamed = confined_rename_at(self.dir, self.stage_name(), self.dir, confined_leaf(path), true)
             if renamed.is_err():
                 self.abandon()
                 return renamed
@@ -318,82 +202,47 @@ class LinuxFiles:
     @unsafe(reason: "opens a directory stream that owns its descriptor", capabilities: [ffi, raw_ptr])
     me list_open(path: text) -> Result<(), FsError>:
         self.abandon()
-        if self.root < 0:
-            return Err(FsError.StaleHandle)
-        val parts = _parts(path)
-        val dir = _walk(self.root, parts, parts.len())?
-        self.dir = dir
-        val copy = _open_at(dir, ".", anchored_linux_directory_flags_v1())?
-        val stream = fdopendir(copy as i32)
-        if stream == 0:
-            _close_fd(copy)
-            return Err(FsError.IoError(code: 5))
-        self.stream = stream
+        val listing = confined_list_open(self.root, path)?
+        self.dir = listing.dir
+        self.stream = listing.stream
         Ok(())
 
     # Skips names a client could not use: not UTF-8, or with a control byte.
     @unsafe(reason: "reads entries of the open directory stream", capabilities: [ffi, raw_ptr])
     me list_next(max: i64) -> Result<[FtpListEntry], FsError>:
         var out: [FtpListEntry] = []
-        while self.stream != 0 and out.len() < max:
-            volatile_write_u32(__errno_location(), 0)
-            val entry = readdir(self.stream)
-            if entry == 0:
-                if volatile_read_u32(__errno_location()) != 0:
-                    return Err(FsError.IoError(code: 5))
+        val listing = ConfinedListing(dir: self.dir, stream: self.stream)
+        while out.len() < max:
+            val batch = confined_list_next(listing, max - out.len())?
+            if batch.len() == 0:
                 return Ok(out)
-            val name = _entry_name(entry)
-            if ftp_entry_name_admitted(name):
-                match _stat_at(self.dir, name):
-                    case Ok(found):
-                        if not ftp_name_reserved(name):
-                            out.push(found)
-                        elif found.mtime_us + STAGE_ORPHAN_US < current_time_ms() * 1000:
-                            _unlink_at(self.dir, name, 0)
-                    case Err(_): pass_do_nothing                # vanished meanwhile
+            for found in batch:
+                if not ftp_entry_name_admitted(found.name):
+                    continue
+                if not ftp_name_reserved(found.name):
+                    out.push(_listed(found))
+                elif found.mtime_us + STAGE_ORPHAN_US < current_time_ms() * 1000:
+                    confined_unlink_at(self.dir, found.name, false)
         Ok(out)
 
     @unsafe(reason: "removes one name below a held directory", capabilities: [ffi, raw_ptr])
-    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
-        val dir = self.parent(path)?
-        val done = _unlink_at(dir, ftp_path_leaf(path), if is_dir: AT_REMOVEDIR else: 0)
-        _close_fd(dir)
-        done
+    fn remove(path: text, is_dir: bool) -> Result<(), FsError>:
+        confined_remove(self.root, path, is_dir)
 
     @unsafe(reason: "creates one directory below a held directory", capabilities: [ffi, raw_ptr])
-    me mkdir(path: text) -> Result<(), FsError>:
-        val dir = self.parent(path)?
-        val memory = anchored_linux_name_v1(ftp_path_leaf(path))
-        if memory == 0:
-            _close_fd(dir)
-            return Err(FsError.InvalidArg)
-        val failed = mkdirat(dir as i32, memory, DIR_MODE) != 0
-        val error = _last_error()
-        free(memory)
-        _close_fd(dir)
-        if failed: Err(error) else: Ok(())
+    fn mkdir(path: text) -> Result<(), FsError>:
+        confined_mkdir(self.root, path)
 
     @unsafe(reason: "renames between two held directories", capabilities: [ffi, raw_ptr])
-    me rename(from: text, to: text) -> Result<(), FsError>:
-        val source = self.parent(from)?
-        match self.parent(to):
-            case Ok(target):
-                val done = _rename_at(source, ftp_path_leaf(from), target, ftp_path_leaf(to))
-                _close_fd(source)
-                _close_fd(target)
-                done
-            case Err(error):
-                _close_fd(source)
-                Err(error)
+    fn rename(from: text, to: text) -> Result<(), FsError>:
+        confined_rename(self.root, from, to)
 
     @unsafe(reason: "releases the open transfer exactly once", capabilities: [ffi, raw_ptr])
     me abandon():
         if self.staged:
-            _unlink_at(self.dir, self.stage_name(), 0)
-        if self.stream != 0:
-            closedir(self.stream)
-        _close_fd(self.file)
-        _close_fd(self.dir)
+            confined_unlink_at(self.dir, self.stage_name(), false)
+        confined_close(self.file)
+        confined_list_close(ConfinedListing(dir: self.dir, stream: self.stream))
         self.staged = false
         self.stream = 0
         self.file = -1
@@ -413,47 +262,8 @@ class LinuxFiles:
     @unsafe(reason: "releases the home descriptor", capabilities: [ffi])
     me close_home():
         self.abandon()
-        _close_fd(self.root)
+        confined_close(self.root)
         self.root = -1
-
-fn _is_file(kind: FtpEntryKind) -> bool:
-    match kind:
-        case FtpEntryKind.File: true
-        case _: false
-
-@unsafe(reason: "reads one libc dirent: record length at 16, name at 19", capabilities: [raw_ptr])
-fn _entry_name(entry: i64) -> text:
-    val length = volatile_read_u16(entry + 16)
-    var name: [u8] = []
-    var at = 19
-    while at < length and volatile_read_u8(entry + at) != 0:
-        name.push(volatile_read_u8(entry + at) as u8)
-        at = at + 1
-    if utf8_bytes_valid(name): bytes_to_text(name) else: ""
-
-@unsafe(reason: "unlinks one name below a held directory", capabilities: [ffi, raw_ptr])
-fn _unlink_at(dir: i64, name: text, flags: i32) -> Result<(), FsError>:
-    val memory = anchored_linux_name_v1(name)
-    if memory == 0:
-        return Err(FsError.InvalidArg)
-    val failed = unlinkat(dir as i32, memory, flags) != 0
-    val error = _last_error()
-    free(memory)
-    if failed: Err(error) else: Ok(())
-
-@unsafe(reason: "renames one name between held directories", capabilities: [ffi, raw_ptr])
-fn _rename_at(from_dir: i64, from: text, to_dir: i64, to: text) -> Result<(), FsError>:
-    val source = anchored_linux_name_v1(from)
-    val target = anchored_linux_name_v1(to)
-    if source == 0 or target == 0:
-        free(source)
-        free(target)
-        return Err(FsError.InvalidArg)
-    val failed = renameat(from_dir as i32, source, to_dir as i32, target) != 0
-    val error = _last_error()
-    free(source)
-    free(target)
-    if failed: Err(error) else: Ok(())
 
 @unsafe(reason: "binds the descriptor-based file object of one slot", capabilities: [ffi, raw_ptr])
 fn _linux_files(slot: i64, run_id: i64) -> FtpFiles:
@@ -499,30 +309,6 @@ pub fn ftp_peer_left(fd: i64) -> bool:
     return false
     @end
 
-# @allow(primitive_api) reason: a plain answer.
-pub fn ftp_runs_as_root() -> bool:
-    @when(os="linux"):
-    unsafe(capabilities: [ffi]):
-        return geteuid() == 0u32
-    @else:
-    return false
-    @end
-
-# Files created until ftp_umask_restore() are for the owner only.
-# @allow(primitive_api) reason: the mask word of the system, handed back unchanged.
-pub fn ftp_umask_private() -> u32:
-    @when(os="linux"):
-    return linux_agent_bootstrap_umask_take_v1()
-    @else:
-    return 0u32
-    @end
-
-# @allow(primitive_api) reason: the mask word of the system, handed back unchanged.
-pub fn ftp_umask_restore(before: u32):
-    @when(os="linux"):
-    linux_agent_bootstrap_umask_restore_v1(before)
-    @end
-
 # A host without a confined implementation serves nothing: every login fails.
 @when(os="linux"):
 @else:
@@ -546,4 +332,4 @@ fn _no_files() -> FtpFiles:
     )
 @end
 
-export FtpFiles, ftp_host_files, ftp_peer_left, ftp_runs_as_root, ftp_umask_private, ftp_umask_restore, ftp_name_reserved, ftp_path_leaf
+export FtpFiles, ftp_host_files, ftp_peer_left, ftp_name_reserved

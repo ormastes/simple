@@ -1,6 +1,6 @@
 # A write from a colon block to an enclosing local differs by lane
 
-Status: VERIFICATION PENDING. Decided on 2026-12-23: such a write is refused
+Status: OPEN. A plain assignment warns; push, index and field writes do not, and their result still differs by lane (24 Dec 2026). Decided on 2026-12-23: such a write is refused
 like any closure write, first as a warning. The state goes into a class object.
 Pure-Simple warns since `4f5664b395b` (`W-CAPTURED-WRITE`), and the Rust seed
 warns since `18b1850bb79` (`src/compiler_rust/parser/src/capture_write_check.rs`).

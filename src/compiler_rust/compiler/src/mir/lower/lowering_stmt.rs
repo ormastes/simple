@@ -277,6 +277,15 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_stmt(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
+        if matches!(stmt, HirStmt::While { .. } | HirStmt::For { .. } | HirStmt::Loop { .. }) {
+            self.forget_stale_len_sources(stmt);
+        }
+        self.lower_marked_stmt(stmt, contract)?;
+        self.forget_stale_len_sources(stmt);
+        Ok(())
+    }
+
+    fn lower_marked_stmt(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
         match Self::bdd_example_marker(stmt) {
             Some(true) => {
                 self.lower_stmt_kind(stmt, contract)?;
@@ -297,6 +306,14 @@ impl<'a> MirLowerer<'a> {
                 ty: declared_ty,
                 value,
             } => {
+                if value.as_ref().is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_plain_scalar_join(v)) {
+                    self.plain_join_locals.insert(*local_index);
+                }
+                if let (Some(filled), Some(HirExprKind::MethodCall { method, args, .. })) =
+                    (self.accessor_option_locals.get_mut(local_index), value.as_ref().map(|v| &v.kind))
+                {
+                    *filled = args.is_empty() && matches!(method.as_str(), "first" | "last" | "pop");
+                }
                 let mut effective_declared_ty = *declared_ty;
                 self.with_func(|func, _| {
                     let param_count = func.params.len();
@@ -1246,8 +1263,12 @@ impl<'a> MirLowerer<'a> {
                     HirExprKind::Index { receiver, index } => {
                         // Key before container (Stage 2 order): a key that rebinds
                         // the container (`g[bump()] = 1`) stores into the new array.
-                        let index_reg = self.lower_expr(index)?;
+                        let mut index_reg = self.lower_expr(index)?;
                         let receiver_reg = self.lower_expr(receiver)?;
+                        let by_position = self.is_indexed_by_position(receiver.ty);
+                        if by_position {
+                            index_reg = self.position_of_index(index, index.ty, index_reg)?;
+                        }
 
                         let is_u8_array_set = matches!(
                             index.ty,
@@ -1397,6 +1418,16 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else {
+                            // A position is boxed as a plain tagged integer, also a
+                            // u64. `rt_value_u64` keeps a dict key exact, but it
+                            // makes a heap box, and runtimes that expect a tagged
+                            // position stored nothing.
+                            // Bug: seed_loses_struct_store_at_u64_index_2026-12-23
+                            if by_position && self.cannot_be_position(index.ty) {
+                                return Err(super::lowering_core::MirLowerError::Unsupported(
+                                    "the index of an array store must be an integer".to_string(),
+                                ));
+                            }
                             // Box index if it's a native type (int index for arrays)
                             let boxed_index = {
                                 let needs_int_boxing = matches!(
@@ -1411,7 +1442,7 @@ impl<'a> MirLowerer<'a> {
                                         | TypeId::U64
                                 );
                                 let needs_bool_boxing = index.ty == TypeId::BOOL;
-                                if index.ty == TypeId::U64 {
+                                if index.ty == TypeId::U64 && !by_position {
                                     self.box_u64_runtime_value(index_reg)?
                                 } else if needs_int_boxing {
                                     self.with_func(|func, current_block| {
@@ -2585,7 +2616,8 @@ impl<'a> MirLowerer<'a> {
             } => {
                 let bound_proof = self
                     .loop_len_bound_proof(condition)
-                    .filter(|proof| !Self::body_may_mutate_or_escape_array(body, proof.array_local_index));
+                    .filter(|proof| !Self::body_may_mutate_or_escape_array(body, proof.array_local_index))
+                    .filter(|proof| Self::index_keeps_its_bound(body, proof.index_local_index));
                 let append_bound_proof = self.loop_append_bound_proof(condition, body);
                 // Create blocks and set initial jump
                 let (cond_id, body_id, exit_id) = self.with_func(|func, current_block| {

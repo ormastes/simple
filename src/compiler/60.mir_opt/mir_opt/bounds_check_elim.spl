@@ -48,6 +48,7 @@ class BoundsCheckElimination:
 
 fn _bce_is_bounds_check_name(name: text) -> bool:
     (name == "bounds_check" or
+     name == "index_check" or
      name == "array_bounds_check" or
      name == "rt_bounds_check" or
      name == "__simple_bounds_check")
@@ -106,28 +107,61 @@ fn _bce_inst_may_mutate_collection_len(inst: MirInst) -> bool:
             false
 
 fn _bce_drop_resized_arrays(func: MirFunction, sizes: Dict<i64, i64>) -> Dict<i64, i64>:
-    """The type of an array literal names its first size. It is no proof for a
-    local whose array a runtime call can make shorter (`remove`, `pop`), nor
-    for a local that shares this array through a copy."""
+    """The type of an array literal names its first size. That is a proof only
+    while nothing can make the array shorter. A local keeps its size if each
+    use of it, and of every local that shares the array through a copy, is an
+    element read or write, a length read, a bounds check, or a push or insert
+    into it. Any other call may shorten it. So may a holder: an array that is
+    stored in a field, a global, an aggregate or another array. A variable that
+    gets an array of another or an unknown size has no size either."""
     var resized: Dict<i64, bool> = {}
     var copies: [(i64, i64)] = []
+    var assigned: [(i64, i64)] = []
+    # A store through an address inside an aggregate gives the array a holder.
+    var inner_addresses: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.GetElementPtr(dest, _, _): inner_addresses[dest.id] = true
+                case _: pass_do_nothing
     for block in func.blocks:
         for inst in block.instructions:
             match inst.kind:
                 case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
-                    copies.push((dest.id, src.id))
+                    assigned.push((dest.id, src.id))
+                case MirInstKind.Cast(dest, source, _) | MirInstKind.Bitcast(dest, source, _):
+                    copies.push((dest.id, _bce_operand_local_id(source)))
                 case MirInstKind.Load(dest, slot):
-                    copies.push((dest.id, _bce_operand_local_id(slot)))
+                    assigned.push((dest.id, _bce_operand_local_id(slot)))
                 case MirInstKind.Store(slot, value):
-                    copies.push((_bce_operand_local_id(slot), _bce_operand_local_id(value)))
+                    val slot_id = _bce_operand_local_id(slot)
+                    if inner_addresses.has(slot_id):
+                        resized[_bce_operand_local_id(value)] = true
+                    else:
+                        assigned.push((slot_id, _bce_operand_local_id(value)))
+                case MirInstKind.GetElementPtr(_, _, _) | MirInstKind.GetField(_, _, _): pass_do_nothing
+                # A verification witness: no run-time effect.
+                case MirInstKind.ResultMatchSemantic(_, _, _, _, _, _, _): pass_do_nothing
                 case MirInstKind.Call(_, callee, args):
                     val name = _bce_runtime_call_name(callee)
-                    # A push or insert only adds elements: the first size stays a lower limit.
-                    val only_grows = name.starts_with("rt_array_push") or name == "rt_array_insert"
-                    if name.starts_with("rt_") and not only_grows and not _bce_is_length_preserving_runtime_name(name):
-                        for arg in args:
-                            resized[_bce_operand_local_id(arg)] = true
-                case _: pass_do_nothing
+                    # Only the receiver, args[0], is known to keep its length:
+                    # an array that is pushed or set as an element gets a holder.
+                    val keeps_receiver = name.starts_with("rt_array_push") or name == "rt_array_insert" or _bce_is_length_preserving_runtime_name(name)
+                    if not _bce_is_bounds_check_name(name):
+                        for k in 0..args.len():
+                            if k > 0 or not keeps_receiver:
+                                resized[_bce_operand_local_id(args[k])] = true
+                case _:
+                    if not _bce_extract_bounds_check_args(inst).?:
+                        val access = perf_instruction_access(inst)
+                        if not access.covered:
+                            return {}
+                        for used in access.uses:
+                            resized[used.id] = true
+    for (dest, source) in assigned:
+        if sizes.has(dest) and (not sizes.has(source) or sizes[dest] != sizes[source]):
+            resized[dest] = true
+        copies.push((dest, source))
     var changed = true
     while changed:
         changed = false
@@ -185,6 +219,13 @@ fn _bce_extract_bounds_check_args(inst: MirInst) -> [MirOperand]?:
             None
         case _:
             None
+
+fn _bce_passes_from_end(inst: MirInst) -> bool:
+    """`index_check` also lets -len..-1 pass, so it proves less than the other
+    checks: neither a plain check nor an unchecked read may rely on it."""
+    match inst.kind:
+        case MirInstKind.Intrinsic(_, name, _): name == "index_check"
+        case _: false
 
 fn _bce_len_call_symbol(inst: MirInst) -> text:
     match inst.kind:
@@ -323,8 +364,8 @@ fn _bce_with_locals_and_blocks(func: MirFunction, new_locals: [MirLocal], new_bl
 fn _bce_block_collect_post_canon_proofs(
     block: MirBlock,
     address_taken: Dict<i64, bool>
-) -> [(i64, i64)]:
-    # Returns (idx_id, arr_id) pairs established by a canonical bounds_check
+) -> [(i64, i64, bool)]:
+    # Returns (idx_id, arr_id, from_end) established by a canonical bounds_check
     # in `block` that survive to the end of `block` with version 0 and zero
     # intervening length mutations or local redefinitions.
     var versions: Dict<i64, i64> = {}
@@ -334,7 +375,7 @@ fn _bce_block_collect_post_canon_proofs(
     var len_of_arr_mem: Dict<i64, i64> = {}
     var len_is_canon: Dict<i64, bool> = {}
     var mem_version = 0
-    var active: [(i64, i64, i64)] = []
+    var active: [(i64, i64, i64, bool)] = []
 
     for inst in block.instructions:
         if val args = _bce_extract_bounds_check_args(inst):
@@ -349,7 +390,7 @@ fn _bce_block_collect_post_canon_proofs(
                     val arr_id = len_of_arr[len_lid]
                     if (arr_id >= 0 and (versions[arr_id] ?? 0) == 0 and
                         not address_taken.has(arr_id)):
-                        active.push((idx_id, arr_id, mem_version))
+                        active.push((idx_id, arr_id, mem_version, _bce_passes_from_end(inst)))
 
         var copy_src_arr = -1
         var copy_src_arrver = 0
@@ -403,7 +444,7 @@ fn _bce_block_collect_post_canon_proofs(
                     len_of_arr_mem[ldest_pre] = mem_version
                     len_is_canon[ldest_pre] = _bce_is_canonical_array_len_name(lsym_pre)
 
-    var surviving: [(i64, i64)] = []
+    var surviving: [(i64, i64, bool)] = []
     for entry in active:
         val idx_id = entry.0
         val arr_id = entry.1
@@ -411,7 +452,7 @@ fn _bce_block_collect_post_canon_proofs(
         if (cap_mem == mem_version and
             (versions[idx_id] ?? 0) == 0 and
             (versions[arr_id] ?? 0) == 0):
-            surviving.push((idx_id, arr_id))
+            surviving.push((idx_id, arr_id, entry.3))
     surviving
 
 fn _bce_path_between_blocks_clean(
@@ -730,8 +771,11 @@ impl BoundsCheckElimination:
                                 block_proof_seeds[target_block.id.id]
                             else:
                                 {}
-                            seeds[_bce_checked_byte_proof_key("l:{p_idx}@0", p_arr, 0, 0)] = true
-                            seeds["l:{p_idx}@0|arrlen:{p_arr}@0@m0"] = true
+                            if entry.2:
+                                seeds["end:l:{p_idx}@0|arrlen:{p_arr}@0@m0"] = true
+                            else:
+                                seeds[_bce_checked_byte_proof_key("l:{p_idx}@0", p_arr, 0, 0)] = true
+                                seeds["l:{p_idx}@0|arrlen:{p_arr}@0@m0"] = true
                             block_proof_seeds[target_block.id.id] = seeds
 
             # Compute next fresh local/block IDs for optional checked-fallback loop versioning.
@@ -1238,10 +1282,18 @@ impl BoundsCheckElimination:
                             if idx_c >= 0 and idx_c < fsize:
                                 proven_safe = true
 
+                # A plain check proves an index_check, not the other way round.
+                val from_end = _bce_passes_from_end(inst)
+                val in_range = proven_safe or not from_end
+                if from_end and not proven_safe and idx_key != "":
+                    proven_safe = (len_key != "" and seen_checks.has("end:{idx_key}|{len_key}")) or
+                        (arr_len_key != "" and seen_checks.has("end:{idx_key}|{arr_len_key}"))
+                val mark = if from_end: "end:" else: ""
+
                 # Record canonical byte-array bounds proof for dominated rt_bytes_u8_at/set
                 # whenever the bounds check targets canonical `rt_array_len(arr)` on a
                 # non-address-taken array with non-negative/guarded index.
-                if idx_key != "" and known_arr_id >= 0 and known_arr_canon and not address_taken.has(known_arr_id):
+                if in_range and idx_key != "" and known_arr_id >= 0 and known_arr_canon and not address_taken.has(known_arr_id):
                     val cb_key = _bce_checked_byte_proof_key(idx_key, known_arr_id, known_arr_ver, mem_version)
                     seen_checks[cb_key] = true
 
@@ -1250,9 +1302,9 @@ impl BoundsCheckElimination:
                     changed = true
                 else:
                     if idx_key != "" and len_key != "":
-                        seen_checks["{idx_key}|{len_key}"] = true
+                        seen_checks["{mark}{idx_key}|{len_key}"] = true
                     if idx_key != "" and arr_len_key != "":
-                        seen_checks["{idx_key}|{arr_len_key}"] = true
+                        seen_checks["{mark}{idx_key}|{arr_len_key}"] = true
                     new_instructions.push(inst)
             elif val byte_call = _bce_extract_checked_byte_call(inst):
                 val b_name = byte_call.0

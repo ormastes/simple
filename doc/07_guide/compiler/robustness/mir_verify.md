@@ -40,21 +40,57 @@ capped warnings and records a `mir_lowering_advisory` receipt; other routes drop
 them. `E-MIR-TYPE-Error` advisories are rate-limited to 3 per module + function
 plus one summary line.
 
-`W-RECORD-ALIAS` reports the first write through a binding that shares a record
-with the array or dictionary it was read from:
+`W-RECORD-ALIAS` reports two records that are one object in native code and two in
+the interpreter: a binding of an array or dictionary element, or of an optional
+record from any place.
 
 ```simple
 val p = xs[0]
-p.a = 9        # native code also changes xs[0]; the interpreter does not
+p.a = 9        # reported here: native code also changes xs[0]
+
+val q = xs[1]
+xs[1].a = 9
+print q.a      # reported here: native code prints 9
 ```
 
 A later release gives such a `p` its own copy. Write `xs[0].a = 9` if the element
-should change, or store `p` back (`xs[0] = p`). Not reported: a write inside a
-`me` method called on `p`, in a function that takes `p` as `mut`, or in a lambda,
-and records shared by assignment, by a store or by
-`first()` / `get()`. Lines beyond the first 10 of a build are only counted
-(`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all);
+should change, or store `p` back (`xs[0] = p`); read the element again if the new
+value is wanted. `W-RECORD-ALIAS-POSSIBLE` is the second form where the element may be
+another one (`xs[i - 1]` and `xs[i]`), or with a call in place of the write: a `me`
+method on the container or its owner, or a `mut` parameter, of the same module. It
+does not look at what the callee does. Both forms follow the order of the lines:
+a write and a read in different branches are reported, and so is a write to a field
+that is not read through `q`, or to `xs[i]` after `i` has changed.
+
+Not reported: a write inside a `me` method called on `p`, in a function that takes
+`p` as `mut`, or in a lambda; a read that stands before the write in a loop body;
+a possible write by a method or function of another module; a place with `!` inside it
+(`h.o!.items[0]`); a record bound by
+`if val`, by an assignment to an existing variable, by a function that returns an
+element, or by `first()` / `get()`.
+
+The build log gets, for each module and each of the two codes, the first 10 places
+(`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all) and one line with the full
+number, also with `SIMPLE_BOOTSTRAP=1`:
+`[typecheck-count] W-RECORD-ALIAS count=<n> module=<m>` and
+`[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=<n> module=<m>`. To count a build,
+use a new `SIMPLE_CACHE_SCOPE` (a module that is not lowered to MIR prints nothing,
+so no line is not a zero), add up unique lines (`sort -u`), and match the code with
+the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
+
+`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
+elements are of different kinds. A later release refuses them (decision 37):
+
+```simple
+val d = [1, "x", true]          # warning: mixes integer and text
+val d: list = [1, "x", true]    # fine
+```
+
+Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
+beside a value, an integer beside a float, integers of two widths, and two
+different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
+too. The same cap and level switch apply.
 
 ## Level switch
 

@@ -66,7 +66,12 @@ impl<'a> MirLowerer<'a> {
                 };
                 // `P(v: 3)` with `v: f64` stores a float constant.
                 let raw = self.float_slot_from_int_literal(*decl_ty, field, field_regs[i])?;
-                let boxed = self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?;
+                // `S<f64>(v: Some(3.5))`: the literal has no type of its own.
+                let boxed = if self.is_optional_any(*decl_ty) && self.is_f64_optional(field) {
+                    self.f64_option_some_as_tagged_float(raw, false, true, false)?.0
+                } else {
+                    self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?
+                };
                 // ...and the other direction: a TAGGED value (`any`, erased
                 // `T`, `T?`) stored into a RAW scalar field must be decoded,
                 // as a `val` binding, a return and a call argument already
@@ -470,6 +475,13 @@ impl<'a> MirLowerer<'a> {
             index_reg = self.unbox_scalar_for_raw_slot(TypeId::I64, TypeId::ANY, index_reg)?;
             index_ty = TypeId::I64;
         }
+        let by_position = self.is_indexed_by_position(recovered_receiver_ty.unwrap_or(receiver_ty));
+        // A loop bound has already proved that the index is below the length, on
+        // Cranelift by an unsigned compare (`loop_len_bound_proof`;
+        // `codegen/instr/core.rs`). LLVM compares signed (own bug row).
+        if by_position && !has_loop_len_bound {
+            index_reg = self.position_of_index(index, index_ty, index_reg)?;
+        }
         // Mirror `receiver_is_array` (and Dict #117): test the ANY-recovered
         // type, not the raw `receiver_ty`. When `[u8]`/`[u32]`/`[u64]` erases
         // to ANY across extern facades, the raw ty is ANY and these typed
@@ -778,7 +790,9 @@ impl<'a> MirLowerer<'a> {
                             | TypeId::U64
                     );
                 let needs_bool_boxing = index_ty == TypeId::BOOL;
-                if index_ty == TypeId::U64 {
+                // A position is a plain tagged integer, only a dict key needs
+                // the exact u64 box (see the store in `lowering_stmt.rs`).
+                if index_ty == TypeId::U64 && !by_position {
                     self.box_u64_runtime_value(index_reg)?
                 } else if needs_int_boxing {
                     self.with_func(|func, current_block| {

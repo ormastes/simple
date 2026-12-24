@@ -1,0 +1,178 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/block_and_asm_lowering.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+"""Decision 21, rules 2 and 3, on the self-hosted interpreter: `a.pop()`, `a.first()` and
+`a.last()` in a place of type T hold the element, on a full array too.
+
+Row: interp_array_accessor_binding_stays_option_2026-12-24
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+struct PlaceCase:
+    name: text
+    body: text
+    shown: text
+
+val HELPERS = "struct H:\n    x: i64\n    xs: [i64]\nfn yes(b: bool) -> text:\n    if b: \"1\" else: \"0\"\nfn ret(xs: [i64]) -> i64:\n    return xs.last()\nfn tail(xs: [i64]) -> i64: xs.last()\nfn cp(xs: [i64]) -> i64:\n    var ys = xs\n    val p = ys.pop()\n    p + 1\nfn take(v: i64) -> i64: v\nfn keep(v: i64?) -> i64: v ?? 1\nfn opt5(xs: [i64]) -> i64?: xs.last()\nfn tq(xs: [i64]) -> i64?:\n    val v = xs.last()?\n    Some(v + 1)\nclass R:\n    xs: [i64]\nimpl R:\n    me pop() -> i64?: self.xs.pop()\n    fn top() -> i64:\n        val p = self.xs.last()\n        p + 1\nclass Q:\n    n: i64\nimpl Q:\n    fn pop() -> i64?: Some(self.n)\nfn mk() -> [i64]: [5, 6]\nfn mk0() -> [i64]: []\nfn ro(xs: [i64]) -> i64?:\n    return xs.last()\nfn it(b: bool) -> i64:\n    val xs = [5, 6]\n    if b: xs.last() else: 0\ntype MaybeInt = i64?\nfn some5(b: bool) -> i64?: if b: Some(5) else: None\nfn some7(b: bool) -> i32?: if b: Some(7) else: None\nfn word(b: bool) -> text?: if b: Some(\"ab\") else: None\nfn back(o: i64?) -> i64:\n    return o\nfn back_tail(o: i64?) -> i64: o\nfn back_text(o: text?) -> text:\n    return o\nfn guarded(o: i64?) -> i64:\n    if o.is_some(): return o\n    0\nfn alias(o: i64?) -> MaybeInt:\n    return o\nfn same<T>(x: T) -> T: x\nfn top_of<T>(xs: [T]) -> T: xs.last()\nclass Boxed:\n    n: i64\nfn boxed(b: bool) -> Boxed?: if b: Some(Boxed(n: 4)) else: None\nfn unbox(b: bool) -> Boxed:\n    return boxed(b)\n"
+
+fn answer_of(c: PlaceCase) -> text:
+    val source = HELPERS + "fn main() -> text:\n" + c.body + "\n"
+    var lowering = HirLowering.with_filename("place.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "place.spl", "place", Logger(level: 0)))
+    if lowering.errors.len() > 0:
+        return c.name + ": hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): c.name + ": " + s
+        case Ok(_): c.name + ": no text"
+        case Err(e): c.name + ": error: " + e.message
+
+fn answers(cases: [PlaceCase]) -> [text]: cases.map(\c: answer_of(c))
+fn wanted(cases: [PlaceCase]) -> [text]: cases.map(\c: c.name + ": " + c.shown)
+
+val OPENED: [PlaceCase] = [
+    PlaceCase(name: "in a method", body: "    val r = R(xs: [5, 6])\n    \"\{r.top()\}\"", shown: "7"),
+    PlaceCase(name: "u8", body: "    val xs: [u8] = [5u8, 250u8]\n    val p = xs.last()\n    yes(p == 250u8) + yes(p > 5u8)", shown: "11"),
+    PlaceCase(name: "u64", body: "    val xs: [u64] = [5u64, 18446744073709551615]\n    val p = xs.last()\n    yes(p == 18446744073709551615)", shown: "1"),
+    PlaceCase(name: "== on a binding", body: "    val xs = [5, 6, 7]\n    val p = xs.last()\n    yes(p == 7)", shown: "1"),
+    PlaceCase(name: "> on a binding", body: "    val xs = [5, 6, 7]\n    val p = xs.last()\n    yes(p > 6)", shown: "1"),
+    PlaceCase(name: "+ and text", body: "    val xs = [5, 6, 7]\n    val p = xs.last()\n    \"\{p + 1\}\"", shown: "8"),
+    PlaceCase(name: "annotated", body: "    val xs = [5, 6, 7]\n    val p: i64 = xs.first()\n    \"\{p * 2\}\"", shown: "10"),
+    PlaceCase(name: "into a plain parameter", body: "    val xs = [5, 6]\n    val p = xs.last()\n    \"\{take(p) + 1\}\"", shown: "7"),
+    PlaceCase(name: "into an optional parameter", body: "    val xs = [5, 6]\n    val p = xs.last()\n    \"\{keep(p)\}\"", shown: "6"),
+    PlaceCase(name: "text +", body: "    val xs = [\"a\", \"b\"]\n    val p = xs.last()\n    p + \"c\"", shown: "bc"),
+    PlaceCase(name: "text methods", body: "    val xs = [\"ab\"]\n    val p = xs.last()\n    \"\{p.len()\} \" + p.upper()", shown: "2 AB"),
+    PlaceCase(name: "struct field", body: "    val xs = [H(x: 4, xs: [])]\n    val p = xs.last()\n    \"\{p.x + 1\}\"", shown: "5"),
+    PlaceCase(name: "array of arrays", body: "    val xs = [[1, 2], [3]]\n    val p = xs.first()\n    \"\{p.len()\} \{p[1]\}\"", shown: "2 2"),
+    PlaceCase(name: "array inside an array", body: "    val xs: [[i64]] = [[1, 2], [3]]\n    val p = xs.first()\n    val q = p.last()\n    \"\{q + 1\}\"", shown: "3"),
+    PlaceCase(name: "f64", body: "    val xs = [1.5, 2.5]\n    val p = xs.last()\n    \"\{p + 1.0\}\"", shown: "3.5"),
+    PlaceCase(name: "bool", body: "    val xs = [true, false]\n    val p = xs.first()\n    yes(p == true) + yes(not p)", shown: "10"),
+    PlaceCase(name: "match on a value", body: "    val xs = [5, 6]\n    val p = xs.last()\n    match p:\n        case 6: \"six\"\n        case _: \"no\"", shown: "six"),
+    PlaceCase(name: "inside a lambda", body: "    val xs: [i64] = [1, 2]\n    val f = \\k:\n        val p = xs.last()\n        p + k\n    \"\{f(1)\}\"", shown: "3"),
+    PlaceCase(name: "lambda parameter", body: "    val f = \\ys: ys.last() + 1\n    \"\{f([1, 2])\}\"", shown: "3"),
+    PlaceCase(name: "captured by a lambda", body: "    val xs = [5, 6]\n    val p = xs.last()\n    val f = \\k: p + k\n    \"\{f(1)\}\"", shown: "7"),
+    PlaceCase(name: "var written again", body: "    var xs: [i64] = [5, 6]\n    var p = xs.pop()\n    p = p + 1\n    p = xs.pop()\n    \"\{p + 1\}\"", shown: "6"),
+    PlaceCase(name: "in a loop", body: "    var xs: [i64] = [1, 2, 3]\n    var s = 0\n    while xs.len() > 0:\n        val p = xs.pop()\n        s = s * 10 + p\n    \"\{s\}\"", shown: "321"),
+    PlaceCase(name: "in a for body", body: "    var xs = [3, 4]\n    var s = 0\n    for i in 0..2:\n        val p = xs.pop()\n        if p > 3: s = s + p else: s = s + p * 10\n    \"\{s\}\"", shown: "34"),
+    PlaceCase(name: "stored in an element", body: "    var xs: [i64] = [1, 2]\n    val p = xs.pop()\n    xs[0] = p\n    val ys = [p, p]\n    \"\{xs[0] + 1\} \{ys[1] + 1\}\"", shown: "3 3"),
+    PlaceCase(name: "stored in a field", body: "    val xs: [i64] = [1, 2]\n    val p = xs.last()\n    val h = H(x: p, xs: [])\n    \"\{h.x + 1\}\"", shown: "3"),
+    PlaceCase(name: "receiver is a call", body: "    val p = mk().last()\n    \"\{p + 1\} \" + yes(p == 6)", shown: "7 1"),
+    PlaceCase(name: "receiver is a field", body: "    val h = H(x: 0, xs: [5, 6])\n    val p = h.xs.last()\n    \"\{p + 1\}\"", shown: "7"),
+    PlaceCase(name: "receiver is an element", body: "    val d: Dict<text, [i64]> = \{\"a\": [5, 6]\}\n    val p = d[\"a\"].last()\n    \"\{p + 1\}\"", shown: "7"),
+    PlaceCase(name: "receiver is a map", body: "    val xs = [1, 2].map(\\x: x * 2)\n    val p = xs.last()\n    \"\{p + 1\}\"", shown: "5")
+]
+
+val DIRECT: [PlaceCase] = [
+    PlaceCase(name: "two calls", body: "    var xs: [i64] = [5, 6]\n    \"\{xs.pop() + xs.pop()\} \" + yes([1].last() < [2].last())", shown: "11 1"),
+    PlaceCase(name: "+", body: "    val xs = [5, 6]\n    \"\{xs.last() + 1\}\"", shown: "7"),
+    PlaceCase(name: "==", body: "    val xs = [5, 6]\n    yes(xs.last() == 6)", shown: "1"),
+    PlaceCase(name: "inside an index", body: "    val xs = [5, 6]\n    val ys = [1, 2]\n    \"\{ys[xs.first() - 4]\}\"", shown: "2"),
+    PlaceCase(name: "as an index", body: "    val xs = [1, 0]\n    val ys = [7, 8]\n    \"\{ys[xs.first()]\}\"", shown: "8"),
+    PlaceCase(name: "unary minus", body: "    val xs = [5, 6]\n    \"\{-xs.last()\}\"", shown: "-6"),
+    PlaceCase(name: "cast of a u8", body: "    val xs: [u8] = [5u8]\n    \"\{(xs.last() as i64) + 1\}\"", shown: "6"),
+    PlaceCase(name: "+=", body: "    val xs = [5, 6]\n    var n = 1\n    n += xs.last()\n    \"\{n\}\"", shown: "7"),
+    PlaceCase(name: "to a var", body: "    var n = 0\n    var xs = [5, 6]\n    n = xs.pop()\n    \"\{n + 1\}\"", shown: "7"),
+    PlaceCase(name: "to a field", body: "    var h = H(x: 0, xs: [5, 6])\n    h.x = h.xs.last()\n    \"\{h.x + 1\}\"", shown: "7"),
+    PlaceCase(name: "to an element", body: "    val xs = [5, 6]\n    var ys = [1, 2]\n    ys[0] = xs.last()\n    \"\{ys[0] + 1\}\"", shown: "7")
+]
+
+val EMPTY: [PlaceCase] = [
+    PlaceCase(name: "binding", body: "    val xs: [i64] = []\n    val p = xs.last()\n    \"\{p + 1\}\"", shown: "error: panic: last on empty array"),
+    PlaceCase(name: "receiver is a call", body: "    val p = mk0().last()\n    \"\{p + 1\}\"", shown: "error: last on empty array"),
+    PlaceCase(name: "operand", body: "    val xs: [i64] = []\n    \"\{xs.last() + 1\}\"", shown: "error: last on empty array"),
+    PlaceCase(name: "assignment", body: "    val xs: [i64] = []\n    var n = 1\n    n = xs.last()\n    \"\{n\}\"", shown: "error: last on empty array")
+]
+
+val OPTION: [PlaceCase] = [
+    PlaceCase(name: "a class's own pop", body: "    val r = R(xs: [4])\n    val e = R(xs: [])\n    yes(e.pop().is_none()) + yes(r.pop() == Some(4))", shown: "11"),
+    PlaceCase(name: "a class's own pop, empty, beside a number", body: "    val r = R(xs: [4])\n    val e = R(xs: [])\n    yes(e.pop() == 4)", shown: "0"),
+    PlaceCase(name: "a class's own pop, empty, assigned", body: "    val r = R(xs: [4])\n    val e = R(xs: [])\n    var n = 1\n    n = e.pop()\n    yes(n == None)", shown: "1"),
+    PlaceCase(name: "a class's own pop, empty, bound", body: "    val r = R(xs: [4])\n    val e = R(xs: [])\n    val p = e.pop()\n    val q = p\n    yes(q == None)", shown: "1"),
+    PlaceCase(name: "to an element that is an option, empty", body: "    val xs: [i64] = []\n    var o: [i64?] = [1]\n    o[0] = xs.last()\n    val e = o[0]\n    yes(e.is_none())", shown: "1"),
+    PlaceCase(name: "to a dict value that is an option, empty", body: "    val xs: [i64] = []\n    var o: Dict<text, i64?> = \{\}\n    o[\"a\"] = xs.last()\n    val e = o[\"a\"]\n    yes(e.is_none())", shown: "1"),
+    PlaceCase(name: "is_some", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    yes(p.is_some()) + yes(p.is_none())", shown: "10"),
+    PlaceCase(name: "is_some, empty", body: "    var xs: [i64] = []\n    val p = xs.last()\n    yes(p.is_some()) + yes(p.is_none())", shown: "01"),
+    PlaceCase(name: "??", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    \"\{p ?? 9\}\"", shown: "6"),
+    PlaceCase(name: "??, empty", body: "    var xs: [i64] = []\n    val p = xs.last()\n    \"\{p ?? 9\}\"", shown: "9"),
+    PlaceCase(name: "== nil", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    yes(p == nil) + yes(p != nil) + yes(p == None)", shown: "010"),
+    PlaceCase(name: "unwrap", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    \"\{p.unwrap() + 1\} \{p.unwrap_or(4)\}\"", shown: "7 6"),
+    PlaceCase(name: "== Some", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    yes(p == Some(6)) + yes(p == Some(5))", shown: "10"),
+    PlaceCase(name: ".?", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    yes(p.?)", shown: "1"),
+    PlaceCase(name: "if val", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    if val v = p: \"in \{v + 1\}\" else: \"none\"", shown: "in 7"),
+    PlaceCase(name: "if val, empty", body: "    var xs: [i64] = []\n    val p = xs.last()\n    if val v = p: \"in \{v + 1\}\" else: \"none\"", shown: "none"),
+    PlaceCase(name: "match", body: "    var xs: [i64] = [5, 6]\n    val p = xs.last()\n    match p:\n        case Some(v): \"some \{v + 1\}\"\n        case None: \"none\"", shown: "some 7"),
+    PlaceCase(name: "match, empty", body: "    var xs: [i64] = []\n    val p = xs.last()\n    match p:\n        case Some(v): \"some \{v + 1\}\"\n        case None: \"none\"", shown: "none"),
+    PlaceCase(name: "while val", body: "    var xs: [i64] = [1, 2, 3]\n    var s = 0\n    while val v = xs.pop():\n        s = s * 10 + v\n    \"\{s\}\"", shown: "321"),
+    PlaceCase(name: "annotated option", body: "    val xs: [i64] = [5]\n    val p: i64? = xs.last()\n    match p:\n        case Some(v): \"some \{v\}\"\n        case None: \"none\"", shown: "some 5"),
+    PlaceCase(name: "assigned to an option", body: "    var xs: [i64] = [5, 6]\n    var p: i64? = None\n    p = xs.pop()\n    yes(p.is_some()) + \" \{p ?? 0\}\"", shown: "1 6"),
+    PlaceCase(name: "var that holds an option", body: "    var xs: [i64] = [5]\n    var p = xs.pop()\n    p = xs.pop()\n    yes(p.is_some())", shown: "0"),
+    PlaceCase(name: "return as an option", body: "    val f = ro([5])\n    yes(f.is_some()) + yes(ro([]).is_none())", shown: "11"),
+    PlaceCase(name: "element that is an option", body: "    val xs: [i64?] = [None, Some(5)]\n    val p: i64? = xs.last()\n    \"\{p ?? 0\}\"", shown: "5"),
+    PlaceCase(name: "a class's own pop", body: "    val q = Q(n: 4)\n    val p = q.pop()\n    yes(p.is_some())", shown: "1")
+]
+
+val DECLARED: [PlaceCase] = [
+    PlaceCase(name: "return of a pop", body: "    \"\{ret([5, 6]) + 1\}\"", shown: "7"),
+    PlaceCase(name: "tail last", body: "    \"\{tail([5, 6]) + 1\}\"", shown: "7"),
+    PlaceCase(name: "last in a branch", body: "    \"\{it(true) + 1\}\"", shown: "7"),
+    PlaceCase(name: "tail last, type parameter", body: "    \"\{top_of([5, 6]) + 1\}\"", shown: "7"),
+    PlaceCase(name: "return of a pop, empty", body: "    \"\{ret([])\}\"", shown: "error: last on empty array"),
+    PlaceCase(name: "annotated i64", body: "    val n: i64 = some5(true)\n    \"\{n + 1\}\"", shown: "6"),
+    PlaceCase(name: "annotated i32", body: "    val n: i32 = some7(true)\n    \"\{n + 1\}\"", shown: "8"),
+    PlaceCase(name: "annotated text", body: "    val t: text = word(true)\n    \"\{t.len()\}\" + t", shown: "2ab"),
+    PlaceCase(name: "annotated class", body: "    val b: Boxed = boxed(true)\n    \"\{b.n\}\"", shown: "4"),
+    PlaceCase(name: "annotated var", body: "    val o = some5(true)\n    var n: i64 = o\n    n = n + 1\n    \"\{n\}\"", shown: "6"),
+    PlaceCase(name: "returned", body: "    \"\{back(some5(true)) + 1\}\"", shown: "6"),
+    PlaceCase(name: "returned as the tail", body: "    \"\{back_tail(some5(true)) + 1\}\"", shown: "6"),
+    PlaceCase(name: "returned text", body: "    back_text(word(true)) + \"c\"", shown: "abc"),
+    PlaceCase(name: "returned after a test", body: "    \"\{guarded(some5(true)) + 1\}\"", shown: "6"),
+    PlaceCase(name: "returned class", body: "    \"\{unbox(true).n\}\"", shown: "4"),
+    PlaceCase(name: "annotated, absent", body: "    val n: i64 = some5(false)\n    \"\{n\}\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "annotated text, absent", body: "    val t: text = word(false)\n    t", shown: "error: unwrap called on None"),
+    PlaceCase(name: "returned, absent", body: "    \"\{back(some5(false))\}\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "returned class, absent", body: "    \"\{unbox(false).n\}\"", shown: "error: unwrap called on None")
+]
+
+val DECLARED_OPTION: [PlaceCase] = [
+    PlaceCase(name: "annotated option", body: "    val n: i64? = some5(true)\n    yes(n.is_some()) + yes(some5(false).is_none())", shown: "11"),
+    PlaceCase(name: "returned through an alias", body: "    yes(alias(some5(true)).is_some()) + yes(alias(None).is_none())", shown: "11"),
+    PlaceCase(name: "annotated alias", body: "    val n: MaybeInt = some5(false)\n    yes(n.is_none())", shown: "1"),
+    PlaceCase(name: "returned as a type parameter", body: "    yes(same(some5(true)).is_some()) + yes(same(some5(false)).is_none())", shown: "11")
+]
+
+val SIZED: [PlaceCase] = [
+    PlaceCase(name: "if val of a u64 get", body: "    val big: u64 = 18446744073709551615\n    val d: \{text: u64\} = \{\"b\": big\}\n    if val w = d.get(\"b\"):\n        return yes(w == big) + yes(w > 7u64) + \" \{w\}\"\n    \"no\"", shown: "11 18446744073709551615"),
+    PlaceCase(name: "if val of a u8 get", body: "    val d: \{text: u8\} = \{\"b\": 250u8\}\n    if val w = d.get(\"b\"):\n        return yes(w == 250u8) + \" \{w\}\"\n    \"no\"", shown: "1 250"),
+    PlaceCase(name: "if val of a u64 last", body: "    val xs: [u64] = [5u64, 18446744073709551615]\n    if val w = xs.last():\n        return yes(w > 7u64) + \" \{w\}\"\n    \"no\"", shown: "1 18446744073709551615"),
+    PlaceCase(name: "while val of a u64 pop", body: "    var xs: [u64] = [5u64, 18446744073709551615]\n    var out = \"\"\n    while val w = xs.pop():\n        out = out + \"\{w\} \"\n    out", shown: "18446744073709551615 5 "),
+    PlaceCase(name: "unannotated u64 last", body: "    val xs: [u64] = [5u64, 18446744073709551615]\n    val p = xs.last()\n    \"\{p\}\"", shown: "18446744073709551615"),
+    PlaceCase(name: "absent u64 get", body: "    val d: \{text: u64\} = \{\"b\": 1u64\}\n    if val w = d.get(\"z\"):\n        return \"\{w\}\"\n    \"none\"", shown: "none")
+]
+
+describe "array accessors in a place of type T (self-hosted interpreter)":
+    it "opens an untested or annotated binding":
+        expect(answers(OPENED)).to_equal(wanted(OPENED))
+    it "opens a direct call in an operand, an assignment and a return":
+        expect(answers(DIRECT)).to_equal(wanted(DIRECT))
+    it "stops on an empty array":
+        expect(answers(EMPTY)).to_equal(wanted(EMPTY))
+    it "keeps an option that is tested or asked for":
+        expect(answers(OPTION)).to_equal(wanted(OPTION))
+
+describe "an option at a place declared with a plain type (self-hosted interpreter)":
+    it "opens in an annotated binding and in a return, and stops on None":
+        expect(answers(DECLARED)).to_equal(wanted(DECLARED))
+    it "stays an option where the declared type can hold one":
+        expect(answers(DECLARED_OPTION)).to_equal(wanted(DECLARED_OPTION))
+
+    it "keeps the width of the element that a builtin read binds":
+        expect(answers(SIZED)).to_equal(wanted(SIZED))

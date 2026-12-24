@@ -1,0 +1,67 @@
+# @req REQ-SSPEC-COMPILER
+"""
+`x as bool` in the pure-Simple interpreter
+
+A number is true when it is not zero, a text when it is not empty; the
+interpreter gave the operand back (`7 as bool` was 7). A declared optional has
+no such meaning, `Some(false)` least of all, and is refused.
+
+Row: interp_cast_to_bool_keeps_the_number_2026-12-24
+"""
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_src(src: text) -> text:
+    """Text that `main` returns, or `refused:` / `error:` and the message."""
+    val file = "testdata/cast_to_bool_spec.spl"
+    val parsed = parse_full_frontend(src, file, "cast_to_bool_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.lowering_error_count() > 0:
+        return "refused:" + hir_lowering.lowering_error_message_at(0, file)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn shown(setup: text, cast: text) -> text:
+    run_src("fn flag(b: bool) -> text:\n    if b: \"T\" else: \"F\"\n\nfn main() -> text:\n" + setup + "    flag(" + cast + ") + \"{{(" + cast + ")}}\"\n")
+
+describe "x as bool in the pure-Simple interpreter":
+    it "tests a number against zero":
+        val xs = "    val xs: [i64] = [0, 7]\n"
+        expect(shown(xs, "xs[0] as bool")).to_equal("Ffalse")
+        expect(shown(xs, "xs[1] as bool")).to_equal("Ttrue")
+        val fs = "    val a: f64 = 0.0\n    val b: f64 = 0.5\n"
+        expect(shown(fs, "a as bool")).to_equal("Ffalse")
+        expect(shown(fs, "b as bool")).to_equal("Ttrue")
+
+    it "keeps a bool and tests a text for being empty":
+        val setup = "    val t = true\n    val f = false\n    val e = \"\"\n    val s = \"ab\"\n"
+        expect(shown(setup, "t as bool")).to_equal("Ttrue")
+        expect(shown(setup, "f as bool")).to_equal("Ffalse")
+        expect(shown(setup, "e as bool")).to_equal("Ffalse")
+        expect(shown(setup, "s as bool")).to_equal("Ttrue")
+
+    it "converts the element of a direct read and stops when it is absent":
+        val xs = "    var xs: [i64] = [0, 3, 7]\n"
+        expect(shown(xs, "xs.first() as bool")).to_equal("Ffalse")
+        expect(shown(xs, "xs.last() as bool")).to_equal("Ttrue")
+        expect(shown("    var xs: [i64] = []\n", "xs.pop() as bool")).to_start_with("error:")
+
+    it "refuses a value of another kind":
+        expect(shown("    val xs: [i64] = [1]\n", "xs as bool")).to_contain("cannot cast")
+
+    it "refuses a declared optional":
+        val src = "fn flag(p: i64?) -> bool:\n    p as bool\n\nfn main() -> text:\n    \"{{flag(0)}}\"\n"
+        expect(run_src(src)).to_contain("[E-OPT-CAST-001]")
+
+    it "is a bool where a function returns it":
+        expect(run_src("fn flag(n: i64) -> bool:\n    n as bool\n\nfn main() -> text:\n    \"{{flag(7)}} {{flag(0)}}\"\n")).to_equal("true false")

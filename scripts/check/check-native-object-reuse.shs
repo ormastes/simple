@@ -8,7 +8,8 @@
 # entries of the older trees, and two entries for one file mean none.
 # This builds three modules on each route, edits one of them twice, takes the
 # last edit back, and counts the object files each build wrote: one. Then it
-# builds the same sources with --debug, which must reuse nothing.
+# builds the same sources with -g, which must reuse nothing. (The Rust seed takes
+# --debug for itself and traces its own work.) REUSE_ROUTES=1 runs one route.
 #
 # Usage: sh scripts/check/check-native-object-reuse.shs [--selftest]
 #   SIMPLE_NATIVE_BUILD  the command, default "bin/simple native-build". The seed
@@ -36,7 +37,7 @@ measure() {
     mkdir -p "$src" build/native_cache
     printf 'use .a.{fa}\nuse .b.{fb}\n\nfn main():\n    print "{fa(2)} {fb(3)}"\n' > "$src/main.spl"
     checked=0; bad=""
-    for route in 0 1; do
+    for route in ${REUSE_ROUTES:-0 1}; do
         n=$(($$ * 10 + route * 3)); export SIMPLE_DIRECT_FAST_PATH=$route
         printf 'pub fn fa(x: i64) -> i64:\n    x + %s\n' "$n" > "$src/a.spl"
         printf 'pub fn fb(x: i64) -> i64:\n    x + %s\n' "$n" > "$src/b.spl"
@@ -46,11 +47,13 @@ measure() {
         echo "route $route: the first build wrote $first object(s)"
         for step in edit:1 edit-again:2 undo:1 flags:1; do
             m=$((n + ${step#*:})); flags=""; want=1
-            [ "$step" != flags:1 ] || { flags=--debug; want=$first; }
+            [ "$step" != flags:1 ] || { flags=-g; want="2 or more"; }
             printf 'pub fn fb(x: i64) -> i64:\n    x * %s\n' "$m" > "$src/b.spl"
             wrote=$(build "$route-${step%:*}" "$((n + 2)) $((m * 3))" "$flags") ||
                 { tail -5 "$out/$route-${step%:*}.log" >&2; echo "ERROR — nothing was checked (route $route: build ${step%:*} failed)"; return 2; }
             echo "route $route: ${step%:*} wrote $wrote, expected $want"
+            # main.spl never changes, so a cache of an earlier run may have it.
+            [ "$step" = flags:1 ] && { [ "$wrote" -ge 2 ] || bad="$bad route $route flags wrote $wrote"; continue; }
             # A cache that kept both versions needs no new object for the undo.
             [ "$wrote" -eq "$want" ] || [ "$step$wrote" = undo:10 ] || bad="$bad route $route ${step%:*} wrote $wrote"
         done
@@ -68,7 +71,7 @@ selftest() {
     cat > "$tmp/cc" <<'EOF'
 #!/bin/sh
 kind=$1; shift
-flag=; while [ $# -gt 0 ]; do case $1 in --source) s=$2 ;; -o) o=$2 ;; --debug) flag=d ;; esac; shift; done
+flag=; while [ $# -gt 0 ]; do case $1 in --source) s=$2 ;; -o) o=$2 ;; -g) flag=d ;; esac; shift; done
 [ "$kind" = deaf ] && flag=
 [ "$kind" = broken ] && exit 1
 echo >> builds; [ "$kind" = once ] && [ "$(wc -l < builds)" -eq 3 ] && kind=tree

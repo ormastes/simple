@@ -12,6 +12,8 @@ silent where nothing is shared, and it must never be an error.
 
 use std.spec
 use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
@@ -20,9 +22,11 @@ use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
-val TYPES = "struct P:\n    a: i64\n\nclass C:\n    a: i64\n\n"
+val TYPES = "struct P:\n    a: i64\n\nclass C:\n    a: i64\n\nstruct H:\n    rows: [P]\n    o: P?\n    f: P\n\nimpl H:\n    me bump():\n        self.rows[0].a = 9\n    me fill(mut xs: [P]):\n        xs[0].a = 9\n    fn size() -> i64:\n        self.rows.len()\n\nfn poke(mut xs: [P]):\n    xs[0].a = 9\n\nfn look(xs: [P]) -> i64:\n    xs.len()\n\n"
 
-fn warned_lines(body: text) -> text:
+val BEFORE = TYPES.split("\n").len()
+
+fn warned_lines(body: text, code: text = "W-RECORD-ALIAS") -> text:
     """Lines of `body` (from 1) that got the warning, plus the error count if any."""
     val ast = parse_full_frontend(TYPES + "fn main() -> i64:\n" + body + "    0\n", "m.spl", "m", Logger(level: 0))
     var hl = HirLowering.with_filename("m.spl")
@@ -31,9 +35,9 @@ fn warned_lines(body: text) -> text:
     val mir = ml.lower_module(hir)
     var out = ""
     for advisory in ml.mir_advisories:
-        if advisory.message.starts_with("W-RECORD-ALIAS: "):
+        if advisory.message.starts_with("{code}: "):
             if val span = advisory.span:
-                out = out + "{span.line - 7} "
+                out = out + "{span.line - BEFORE} "
     if ml.errors.len() > 0: "errors {ml.errors.len()}" else: out.trim()
 
 describe "W-RECORD-ALIAS":
@@ -57,3 +61,52 @@ describe "W-RECORD-ALIAS":
 
     it "is silent for a class, which is shared on purpose":
         expect(warned_lines("    var cs = [C(a: 1)]\n    val c = cs[0]\n    c.a = 2\n")).to_equal("")
+
+    it "warns at the read after a write to the element":
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    xs[0].a = 9\n    val n = p.a\n    val k = p.a\n")).to_equal("4")
+        expect(warned_lines("    var d: Dict<text, P> = \{\"k\": P(a: 1)\}\n    val p = d[\"k\"]\n    d[\"k\"].a += 1\n    val n = p.a\n")).to_equal("4")
+        expect(warned_lines("    var h = H(rows: [P(a: 1)], o: None, f: P(a: 1))\n    val p = h.rows[0]\n    h.rows[0].a = 9\n    val n = p.a\n")).to_equal("4")
+
+    it "is silent when the old value is not read again, or was not changed":
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    val n = p.a\n    xs[0].a = 9\n")).to_equal("")
+        expect(warned_lines("    var xs = [P(a: 1), P(a: 2)]\n    val p = xs[0]\n    xs[1].a = 9\n    val n = p.a\n")).to_equal("")
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    xs[0] = P(a: 9)\n    val n = p.a\n")).to_equal("")
+        expect(warned_lines("    var h = H(rows: [P(a: 1)], o: None, f: P(a: 1))\n    val p = h.f\n    h.f.a = 9\n    val n = p.a\n")).to_equal("")
+        expect(warned_lines("    var xs = [P(a: 1)]\n    var p = xs[0]\n    xs[0].a = 9\n    p = P(a: 1)\n    val n = p.a\n")).to_equal("")
+
+    it "warns for an optional record, in both directions":
+        expect(warned_lines("    var xs: [P?] = [Some(P(a: 1))]\n    var p = xs[0]!\n    p.a = 9\n")).to_equal("3")
+        expect(warned_lines("    var xs: [P?] = [Some(P(a: 1))]\n    val p = xs[0]\n    xs[0]!.a = 9\n    val n = p!.a\n")).to_equal("4")
+        expect(warned_lines("    var h = H(rows: [], o: Some(P(a: 1)), f: P(a: 1))\n    val p = h.o\n    h.o!.a = 9\n    val n = p!.a\n")).to_equal("4")
+        expect(warned_lines("    var d: P? = Some(P(a: 1))\n    var e = d\n    e!.a = 9\n")).to_equal("3")
+        expect(warned_lines("    var xs: [P?] = [Some(P(a: 1))]\n    var p = xs[0].unwrap()\n    p.a = 9\n")).to_equal("")
+
+    it "counts an element that may be another one apart":
+        val step = "    var xs = [P(a: 1), P(a: 2)]\n    for i in 1..2:\n        val p = xs[i - 1]\n        xs[i].a = 9\n        val n = p.a\n"
+        expect(warned_lines(step)).to_equal("")
+        expect(warned_lines(step, "W-RECORD-ALIAS-POSSIBLE")).to_equal("5")
+        expect(warned_lines("    var xs = [P(a: 1), P(a: 2)]\n    for i in 0..2:\n        val p = xs[i]\n        xs[i].a = 9\n        val n = p.a\n")).to_equal("5")
+
+    it "counts a call that may write apart":
+        val called = "    var h = H(rows: [P(a: 1)], o: None, f: P(a: 1))\n    val p = h.rows[0]\n    h.bump()\n    val n = p.a\n"
+        expect(warned_lines(called)).to_equal("")
+        expect(warned_lines(called, "W-RECORD-ALIAS-POSSIBLE")).to_equal("4")
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    poke(xs)\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("4")
+        expect(warned_lines("    var h = H(rows: [], o: None, f: P(a: 1))\n    var xs = [P(a: 1)]\n    val p = xs[0]\n    h.fill(xs)\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("5")
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    val k = look(xs)\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("")
+        expect(warned_lines("    var h = H(rows: [P(a: 1)], o: None, f: P(a: 1))\n    val p = h.rows[0]\n    val k = h.size()\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("")
+
+    it "is printed per module and code, ten places and then the full number":
+        val (_, err, code) = process_run_bounded("env", ["SIMPLE_EXECUTION_MODE=interpret", self_exe_path() ?? "", "run", "test/fixtures/compiler/record_alias/advisory_lines.spl"], 300000, 1048576)
+        expect(code).to_equal(0)
+        expect(err.split("[mir] app.first: ").len()).to_equal(21)
+        expect(err.split("[W-RECORD-ALIAS] ").len()).to_equal(12)
+        expect(err.split("[W-RECORD-ALIAS-POSSIBLE] ").len()).to_equal(12)
+        expect(err).to_contain("[mir] app.first: 8:5: [W-RECORD-ALIAS] this write through `p0`")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS count=12 module=app.first\n")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=11 module=app.first\n")
+        # Only what the second module added.
+        expect(err.split("[mir] app.second: ").len()).to_equal(3)
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS count=1 module=app.second\n")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=1 module=app.second\n")
+        expect(err.contains("not counted here")).to_equal(false)

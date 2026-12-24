@@ -1,0 +1,82 @@
+#!/bin/sh
+# Boots the C boot runtime of a 32-bit SimpleOS target in QEMU, once per stop: a
+# wrong index, a panic, an abort and a failed assertion must print their message
+# and halt. QEMU places the kernel: this is neither firmware nor board evidence.
+# usage: baremetal_32bit_panic_stop_test.shs x86_32|arm32
+set -eu
+arch=${1:?arch}
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../../../.." && pwd)
+boot=$root/examples/09_embedded/simple_os/arch
+case $arch in
+    x86_32) emulation=elf_i386 sources="crt0.s enter_user_first.s baremetal_stubs.c"
+        flags="--target=i686-unknown-none-elf -m32 -mno-sse -mno-mmx"
+        qemu="qemu-system-i386 -machine pc -m 256M" ;;
+    arm32) emulation=armelf sources="crt0.s baremetal_interrupt_control.S baremetal_stubs.c"
+        flags="--target=armv7a-unknown-none-eabihf -marm -mfpu=vfpv3-d16 -DSIMPLEOS_ARCH_ARM32=1"
+        qemu="qemu-system-arm -machine virt -cpu cortex-a15 -m 384M" ;;
+    *) echo "usage: $0 x86_32|arm32" >&2; exit 2 ;;
+esac
+cc=${CC:-clang}
+for tool in "$cc" ld.lld "${qemu%% *}"; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 2; }
+done
+work=$(mktemp -d)
+guest=
+trap '[ -z "$guest" ] || kill "$guest" 2>/dev/null || :; rm -rf "$work"' EXIT
+flags="$flags -std=gnu11 -O1 -ffreestanding -fno-builtin -fno-pic -ffunction-sections -fdata-sections -w"
+objects=
+for source in $sources; do
+    # shellcheck disable=SC2086
+    "$cc" $flags -I"$boot/common" -I"$boot/$arch/boot" -c "$boot/$arch/boot/$source" -o "$work/$source.o"
+    objects="$objects $work/$source.o"
+done
+# shellcheck disable=SC2086
+"$cc" $flags -c "$here/baremetal_32bit_panic_stop_test.c" -o "$work/probe.o"
+
+stops=0 bad=0
+while IFS= read -r want; do
+    stops=$((stops + 1))
+    # shellcheck disable=SC2086
+    ld.lld -m "$emulation" -static --gc-sections -T "$boot/$arch/linker.ld" \
+        "--defsym=probe_stop_id=$stops" $objects "$work/probe.o" -o "$work/kernel.elf"
+    : >"$work/serial"
+    # shellcheck disable=SC2086
+    timeout 60 $qemu -kernel "$work/kernel.elf" -nodefaults -display none -monitor none \
+        -no-reboot -serial "file:$work/serial" </dev/null >"$work/qemu.log" 2>&1 &
+    guest=$!
+    waited=0
+    while kill -0 "$guest" 2>/dev/null && [ "$waited" -lt 30 ]; do
+        if grep -aqF -e "$want" -e '[probe] went on' "$work/serial"; then
+            sleep 1  # a guest that does not halt goes on now
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+    guest=
+    got=$(tr -d '\r' <"$work/serial" | tail -n 1)
+    if [ "$got" != "$want" ]; then
+        bad=$((bad + 1))
+        echo "stop $stops: '$got', not '$want'" | cut -c1-200
+    fi
+done <<STOPS
+[PANIC] index 2 out of range, length 2
+[PANIC] index -3 out of range, length 2
+[PANIC] index 0x1:0x0 out of range, length 2
+[PANIC] no memory
+[ABORT] no disk
+[ASSERT] assertion failed
+[ASSERT] assertion failed
+[ASSERT] assertion failed
+[ASSERT_EQ] 3 != 4
+[ASSERT_NE] values are equal: 3
+[PANIC] $(printf %04096d 0) [text cut]
+STOPS
+if [ "$bad" != 0 ]; then
+    echo "FAIL $arch: $bad of $stops stops"
+    exit 1
+fi
+echo "PASS $arch: $stops stops in the guest"

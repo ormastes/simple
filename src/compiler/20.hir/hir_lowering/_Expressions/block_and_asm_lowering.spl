@@ -4,6 +4,7 @@ use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_env_get}
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
+use compiler.common.value_access.{rt_enum_discriminant}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.attributes.{raw_asm_rejected_directive, is_known_asm_clobber}
 use compiler.hir.hir_lowering.types.HirLowering
@@ -57,6 +58,11 @@ fn _ea_is_nil_or_none(e: Expr) -> bool:
         case ExprKind.NilLit: true
         case ExprKind.Ident(n): n == "None"
         case _: false
+
+fn _ea_is_option_literal(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.Call(callee, _): _ea_is_ident_named(callee, "Some")
+        case _: _ea_is_nil_or_none(e)
 
 fn _ea_is_ident_named(e: Expr, target: text) -> bool:
     match e.kind:
@@ -119,9 +125,9 @@ fn _ea_expr_tests(e: Expr, name: text) -> bool:
                 case BinOp.Eq | BinOp.NotEq: true
                 case _: false
             if is_cmp:
-                if _ea_is_nil_or_none(rhs) and _ea_is_ident_named(lhs, name):
+                if _ea_is_option_literal(rhs) and _ea_is_ident_named(lhs, name):
                     return true
-                if _ea_is_nil_or_none(lhs) and _ea_is_ident_named(rhs, name):
+                if _ea_is_option_literal(lhs) and _ea_is_ident_named(rhs, name):
                     return true
             _ea_expr_tests(lhs, name) or _ea_expr_tests(rhs, name)
         case ExprKind.Unary(_, inner) | ExprKind.Cast(inner, _):
@@ -231,7 +237,9 @@ fn _ea_stmts_test(stmts: [Stmt], start_idx: i64, name: text) -> bool:
     false
 
 impl HirLowering:
-    me _maybe_emit_empty_accessor_guard(s: Stmt, tail_stmts: [Stmt], start_idx: i64) -> Stmt?:
+    fn _accessor_binding(s: Stmt, tail_stmts: [Stmt], start_idx: i64) -> Expr?:
+        """The initializer `a.pop()`, `a.first()` or `a.last()` of a binding that is a
+        place of type T: annotated with a plain type, or never tested for presence."""
         var bind_name = ""
         var bind_ty: Type? = None
         var bind_init_opt: Expr? = None
@@ -250,19 +258,11 @@ impl HirLowering:
         val init = match bind_init_opt:
             case Some(e): e
             case None: return None
-        var recv_opt: Expr? = None
-        var method_name = ""
         match init.kind:
-            case ExprKind.MethodCall(recv, method, args):
-                if args.len() == 0 and (method == "pop" or method == "first" or method == "last"):
-                    recv_opt = Some(recv)
-                    method_name = method
+            case ExprKind.MethodCall(_, method, args):
+                if args.len() != 0 or (method != "pop" and method != "first" and method != "last"):
+                    return None
             case _: return None
-        val recv = match recv_opt:
-            case Some(r): r
-            case None: return None
-        if not _ea_is_plain_place(recv):
-            return None
         val has_explicit_ty = if val ty = bind_ty:
             match ty.kind:
                 case TypeKind.Infer: false
@@ -270,6 +270,41 @@ impl HirLowering:
         else:
             false
         if not has_explicit_ty and _ea_stmts_test(tail_stmts, start_idx, bind_name):
+            return None
+        Some(init)
+
+    me take_accessor_binding_opens(init: HirExpr) -> bool:
+        """Whether the binding being lowered holds the element and not the option."""
+        val opens = self.accessor_binding_opens
+        self.accessor_binding_opens = false
+        if not opens:
+            return false
+        match init.kind:
+            case HirExprKind.MethodCall(recv, _, _, _):
+                val recv_ty = if recv.has_type_: recv.type_ else: self.binding_kind_type(recv.kind, init.span)
+                # `val xs = [5, 6]` records no type (Error).
+                match recv_ty.kind:
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Error: true
+                    case _: false
+            case _: false
+
+    me _maybe_emit_empty_accessor_guard(s: Stmt, tail_stmts: [Stmt], start_idx: i64) -> Stmt?:
+        self.accessor_binding_opens = false
+        val init = match self._accessor_binding(s, tail_stmts, start_idx):
+            case Some(e): e
+            case None: return None
+        self.accessor_binding_opens = true
+        var recv_opt: Expr? = None
+        var method_name = ""
+        match init.kind:
+            case ExprKind.MethodCall(recv, method, _):
+                recv_opt = Some(recv)
+                method_name = method
+            case _: return None
+        val recv = match recv_opt:
+            case Some(r): r
+            case None: return None
+        if not _ea_is_plain_place(recv):
             return None
         val lowered_recv = self.lower_hir_expr(recv)
         val recv_ty = if lowered_recv.has_type_: lowered_recv.type_ else: self.binding_kind_type(lowered_recv.kind, s.span)
@@ -342,6 +377,7 @@ impl HirLowering:
         val expr_stmt_disc = rt_enum_discriminant(HirStmtKind.Expr(block_value_expr))
         val return_expr_disc = rt_enum_discriminant(HirExprKind.Return(None))
         val stmt_count = b.stmts.len()
+        val enclosing_opens = self.accessor_binding_opens
         var stmt_idx = 0
         while stmt_idx < stmt_count:
             # A single source statement may desugar into several HIR statements
@@ -493,6 +529,7 @@ impl HirLowering:
             stmt_idx = stmt_idx + 1
 
         self.symbols.pop_scope()
+        self.accessor_binding_opens = enclosing_opens
 
         # HirBlock desugars Option<value> into has + value. The `has` flag MUST
         # be set: MIR lower_block gates the tail value on `block.has`, so without
@@ -580,6 +617,7 @@ impl HirLowering:
         self.symbols.push_scope(ScopeKind.Block)
         var stmts: [HirStmt] = []
         val stmt_count = b.stmts.len()
+        val enclosing_opens = self.accessor_binding_opens
         var stmt_idx = 0
         while stmt_idx < stmt_count:
             # Unit block: EVERY statement's value is discarded, so a bare
@@ -607,6 +645,7 @@ impl HirLowering:
                 stmts = stmts.push(self.lower_hir_stmt(unit_stmt))
             stmt_idx = stmt_idx + 1
         self.symbols.pop_scope()
+        self.accessor_binding_opens = enclosing_opens
 
         HirBlock(stmts: stmts, has: false, value: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: b.span), span: b.span), span: b.span)
 
