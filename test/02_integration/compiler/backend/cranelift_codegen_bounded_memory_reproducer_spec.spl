@@ -1,0 +1,59 @@
+# cranelift_codegen_does_not_finish_8_modules_2026-12-23
+# stage2_cranelift_codegen_copies_function_per_call_2026-12-22
+# Set SIMPLE_CRANELIFT_COMPILER to a Stage 2 with the Cranelift backend. The compiler runs with an
+# address space limit of 8 GiB, because a compiler with the fault can take all memory.
+# @tag:linux
+use std.spec.*
+use std.io_runtime.{env_get_or}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val DIR = "build/cranelift_codegen_memory"
+
+# Compiles source to DIR/name and gives (exit code, peak memory of the compiler in KiB, or -1).
+# The peak is VmHWM of the compiler process itself, read while it runs. ru_maxrss of a child is no
+# use here: it starts at the size of this test process, which can be larger than the compiler.
+# env -i: with the coverage variables of the test runner the compiler adds ten modules to every
+# program, and a compiler with the fault then needs 7.6 GB for one line as well.
+fn compile_limited(compiler: text, source: text, name: text) -> (i64, i64):
+    val script = "ulimit -v 8388608 || exit 97; " +
+        "env -i PATH=\"$PATH\" HOME=\"$HOME\" SIMPLE_LIB=src \"$1\" compile --format=native --backend=cranelift \"$2\" -o \"$3\" >\"$3.log\" 2>&1 & p=$!; peak=-1; " +
+        "while h=$(sed -n 's/^VmHWM:[^0-9]*\\([0-9]*\\).*/\\1/p' /proc/$p/status 2>/dev/null) && [ -n \"$h\" ]; do peak=$h; sleep 0.1; done; " +
+        "wait $p; rc=$?; echo \"$peak\"; exit $rc"
+    val built = process_run_bounded("sh", ["-c", script, "sh", compiler, source, DIR + "/" + name], 1200000, 1048576)
+    val peak_kib = built.0.trim().to_int() ?? -1
+    print "{name}: rc={built.2} peak_kib={peak_kib}"
+    (built.2, peak_kib)
+
+fn output_of(name: text) -> text:
+    val run = process_run_bounded(DIR + "/" + name, [], 60000, 1048576)
+    if run.2 == 0: run.0.trim() else: "exit {run.2}"
+
+describe "Memory of Cranelift code generation":
+    it "is below 3 GiB for a small program with std imports, which then runs":
+        val compiler = env_get_or("SIMPLE_CRANELIFT_COMPILER", "")
+        if compiler == "":
+            skip("is below 3 GiB for a small program with std imports, which then runs", "SIMPLE_CRANELIFT_COMPILER must name a Stage 2")
+            return
+        expect(process_run_bounded("mkdir", ["-p", DIR], 10000, 4096).2).to_equal(0)
+        val built = compile_limited(compiler, "test/fixtures/repro/vpclean_l4/cranelift_codegen_memory.spl", "std_imports")
+        expect(built.0).to_equal(0)
+        expect(built.1 > 0).to_equal(true)
+        expect(built.1 < 3145728).to_equal(true)
+        expect(output_of("std_imports")).to_equal("lex ok")
+
+    it "is for a 256-element literal at most twice that of a one-line program":
+        val compiler = env_get_or("SIMPLE_CRANELIFT_COMPILER", "")
+        if compiler == "":
+            skip("is for a 256-element literal at most twice that of a one-line program", "SIMPLE_CRANELIFT_COMPILER must name a Stage 2")
+            return
+        val made = process_run_bounded("sh", ["-c", "mkdir -p \"$1\" && printf 'fn main():\\n    print \"one\"\\n' > \"$1/one_line.spl\"", "sh", DIR], 10000, 4096)
+        expect(made.2).to_equal(0)
+        val one = compile_limited(compiler, DIR + "/one_line.spl", "one_line")
+        expect(one.0).to_equal(0)
+        expect(one.1 > 0).to_equal(true)
+        expect(output_of("one_line")).to_equal("one")
+        val literal = compile_limited(compiler, "test/fixtures/repro/rel100_c21f_b/cranelift_array_literal_256.spl", "literal_256")
+        expect(literal.0).to_equal(0)
+        expect(literal.1 > 0).to_equal(true)
+        expect(literal.1 <= one.1 * 2).to_equal(true)
+        expect(output_of("literal_256")).to_equal("256")
