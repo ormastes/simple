@@ -7,3 +7,10 @@ class C: n: i64; c1 = C(n: 1); c2 = C(n: 1). Direct: (c1, 1) == (c2, 1) and [c1]
 ## Evidence
 
 2026-12-24: review 132 (review132.md), probes ~/.cache/c21f/values4-keep/rev132/a.spl cases 8 and 9, c.spl cases 2 and 9. Parent a785e6fc3a0 native: direct 1 1, generic 0 0. Tip 165193794e5 native: direct 1 1, generic 1 1. Interpreter on both: 1 0 for same / other instance. The coordinator landed 165193794e5 as it is: generic == agrees with direct ==, the fault is the direct comparison. Not run: Cranelift, self-hosted binary, optimised levels.
+
+## Wider than the title (2026-12-24)
+
+On release 1f67dfd6112 native code also gives true for a bare `c1 == c2` of two instances with equal content, false for
+`c1 != c2`, true for `C? == C?` and for `[c1].contains(c2)`, and 0 for `[c1, c2].index_of(c2)`. The interpreter is by
+identity in all ten cases of `~/.cache/c21f/values4-keep/clseq/a.spl`. Only a struct with a class field compares
+that field by address. Related: todo 1221 (no struct-only marker in the C runtime).
