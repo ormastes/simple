@@ -436,6 +436,8 @@ jobs:
 
       - name: Download typed-queue inputs
         if: matrix.lane == 'typed-queue' && needs.typed-queue-inputs.result == 'success'
+        # Staging then finds them missing and publishes a blocked receipt.
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: typed-queue-input-*-${{ github.run_id }}
@@ -569,8 +571,14 @@ jobs:
             sh "$prepare" stage "$RUNNER_TEMP/typed-queue-inputs" "$SIMPLE_TOOL_DIR/simple_build_runner" \
               "$cli_bin" "$RUNNER_TEMP/typed-queue" || block_focused_lane "typed queue inputs unavailable"
             . "$RUNNER_TEMP/typed-queue/inputs.env"
-            sh "$prepare" delegate true || block_focused_lane "delegated cgroup unavailable"
-            set -- sh "$prepare" delegate "$@"
+            cp "$RUNNER_TEMP"/typed-queue-inputs/*.env "build/whole-test-lanes/$LANE/" ||
+              block_focused_lane "typed queue input receipts unavailable"
+            # Without the record, the lane never started: zero executions.
+            ready="$RUNNER_TEMP/typed-queue/delegated"
+            lane_status=0
+            sh "$prepare" delegate "$ready" "$@" || lane_status=$?
+            [ -e "$ready" ] || block_focused_lane "delegated cgroup unavailable"
+            exit "$lane_status"
           fi
           "$@"
 

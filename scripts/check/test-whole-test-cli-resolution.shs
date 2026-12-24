@@ -285,6 +285,8 @@ case "$command" in
         echo 'export TYPED_QUEUE_WRITER=staged-writer' > "$4/inputs.env" ;;
     delegate)
         [ ! -e no-delegation ] || exit 2
+        : > "$1"
+        shift
         export TYPED_QUEUE_LINUX_DELEGATED_CGROUP=delegated
         exec "$@" ;;
     *) exit 3 ;;
@@ -309,7 +311,11 @@ check_hosted_lane() (
     cp actions-ok/runtime.tar.gz "$bundle/"
     cp hosted-lane-runner "$lane_root/scripts/check/run-whole-test-lanes.shs"
     cp hosted-queue-inputs "$lane_root/scripts/check/prepare-typed-queue-inputs.shs"
-    [ "$variant" = no-inputs ] || mkdir "$lane_root/typed-queue-inputs"
+    if [ "$variant" != no-inputs ]; then
+        mkdir "$lane_root/typed-queue-inputs"
+        echo receipt > "$lane_root/typed-queue-inputs/writer.env"
+    fi
+    [ "$variant" != lane-fails ] || printf '#!/bin/sh\nexit 7\n' > "$lane_root/scripts/check/run-whole-test-lanes.shs"
     [ "$variant" != no-delegation ] || : > "$lane_root/no-delegation"
     receipt="$bundle/resolution-receipt.sdn"
     case "$variant" in
@@ -336,14 +342,17 @@ check_hosted_lane() (
         extra-duplicate)
             cp actions-ok/resolution-receipt.sdn "$receipt"
             printf '  transport_version2: "fixture one"\n  transport_version2: "fixture two"\n' >> "$receipt" ;;
-        matching|no-inputs|no-delegation) cp actions-ok/resolution-receipt.sdn "$receipt" ;;
+        matching|no-inputs|no-delegation|lane-fails) cp actions-ok/resolution-receipt.sdn "$receipt" ;;
         *) exit 2 ;;
     esac
     cd "$lane_root"
     export RUNNER_TEMP="$lane_root"
     rc=0
     sh "$fixture/hosted-lane.sh" > hosted.log 2>&1 || rc=$?
-    if [ "$LANE" = unit ] || [ "$variant" = matching ] || [ "$variant" = extra ]; then
+    if [ "$variant" = lane-fails ]; then
+        # A lane that started keeps its own status, never a zero-execution receipt.
+        [ "$rc" -eq 7 ] && [ ! -e blocked-receipt ] || { cat hosted.log >&2; exit 1; }
+    elif [ "$LANE" = unit ] || [ "$variant" = matching ] || [ "$variant" = extra ]; then
         [ "$rc" -eq 0 ] && [ ! -e blocked-receipt ] && grep -Fxq -- '--version' invocations || {
             cat hosted.log >&2
             exit 1
@@ -388,4 +397,5 @@ check_hosted_lane duplicate typed-queue
 check_hosted_lane matching typed-queue
 check_hosted_lane no-inputs typed-queue
 check_hosted_lane no-delegation typed-queue
+check_hosted_lane lane-fails typed-queue
 check_hosted_lane stale unit

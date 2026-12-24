@@ -77,9 +77,14 @@ release qualification or negative-case credit.
 ### Hosted run
 
 Dispatch `whole-test-lanes.yml` with `lanes=typed-queue` and
-`typed_queue_memory_bytes`, the approved task limit. It has no default. The
-dispatch commit must contain this workflow. If the producer is not Phase 4 at
-that commit, the resolver rebuilds Phase 4 within its 45-minute job.
+`typed_queue_memory_bytes`, the approved task limit. It has no default and must
+fit in the runner's available memory, because tasks get no swap. The dispatch
+commit must contain this workflow.
+
+The run needs a qualified Linux producer, from a release candidate or the
+`actions_producer_*` inputs. As of 2026-12-24 there is none, so a dispatch stops
+at the resolver. Prefer a Phase 4 producer at the dispatch commit: otherwise the
+resolver rebuilds Phase 4, and nothing shows that fits its 45-minute limit.
 
 Separate jobs build the manifest writer and Linux worker with the admitted CLI,
 and build and freeze the hosted runtime from the same checkout. The lane checks
