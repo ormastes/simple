@@ -1,6 +1,6 @@
 # Rust seed: a declared narrow return type is not applied when the call is used directly
 
-**Status:** VERIFICATION PENDING (P2)
+**Status:** OPEN (P2). Still wrong on the seed of 25680dca932 (24 Dec 2026)
 **Date:** 2026-12-23
 
 ## What goes wrong
