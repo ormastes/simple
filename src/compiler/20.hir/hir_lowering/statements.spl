@@ -288,6 +288,11 @@ impl HirLowering:
                 match source.kind:
                     case HirExprKind.ExistsCheck(present_base): binding_kind = present_base.kind
                     case _: ()
+            # A sized integer read by `d.get(k)` or `a.last()` keeps its type:
+            # without it a u64 of 2^63 or more prints and compares as negative.
+            if bind_optional_payload or source.implicit_option_binding:
+                val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
+                if binding_int_is_sized(element): return element
             self.binding_kind_type(binding_kind, source.span)
         # Attribute and symbol lookup must share the same optional projection.
         # Unwrap exactly once so nested optionals retain their inner optional.
@@ -296,6 +301,70 @@ impl HirLowering:
                 case HirTypeKind.Optional(payload): return payload
                 case _: ()
         resolved
+
+    fn class_equality_owner_v1(ty: HirType, depth: i64) -> i64:
+        """Symbol id of the class when `ty` is a class, or an optional, tuple,
+        array or slice that holds one; -1 otherwise."""
+        if depth > 6:
+            return -1
+        match ty.kind:
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    if info.kind == SymbolKind.Class:
+                        return symbol.id
+                return -1
+            case HirTypeKind.Optional(inner): return self.class_equality_owner_v1(inner, depth + 1)
+            case HirTypeKind.Array(element, _): return self.class_equality_owner_v1(element, depth + 1)
+            case HirTypeKind.Slice(element): return self.class_equality_owner_v1(element, depth + 1)
+            case HirTypeKind.Tuple(elements):
+                for element in elements:
+                    val owner = self.class_equality_owner_v1(element, depth + 1)
+                    if owner >= 0:
+                        return owner
+                return -1
+            case _: return -1
+
+    me warn_class_equality_v1(what: text, operand: HirExpr, other: HirExpr, span: Span) -> bool:
+        """W-CLASS-EQ-IDENTITY (decision 38, step a): `==`, `!=`, `in`,
+        `contains` or `index_of` over class instances. The rule is identity;
+        native code compares by content today (bug native_class_in_tuple_or_
+        array_compared_by_content_2026-12-24). True when the site is one. Counted warning only: one line
+        per site with this code, no change of behaviour. A class that declares
+        `eq` or `equals` is marked `own equality`, to be counted apart. A test
+        against `None` or `nil` is a presence test and is not counted."""
+        match other.kind:
+            case HirExprKind.NilLit: return false
+            case HirExprKind.NamedVar(_, other_name):
+                if other_name == "None":
+                    return false
+            case _: ()
+        var owner = self.class_equality_owner_v1(self.binding_source_type(operand), 0)
+        if owner < 0:
+            # `val a = C(n: 1)` has no declared type yet; the Let lowering
+            # recorded the constructor's name for the binding.
+            match operand.kind:
+                case HirExprKind.Var(local) | HirExprKind.NamedVar(local, _):
+                    if self.local_struct_types.has(local.id):
+                        val constructed = self.symbols.lookup_or_invalid(self.local_struct_types[local.id])
+                        if constructed.is_valid():
+                            if val info = self.symbols.get_symbol_raw(constructed.id):
+                                if info.kind == SymbolKind.Class:
+                                    owner = constructed.id
+                case _: ()
+        if owner < 0:
+            return false
+        var own = "none"
+        if self.symbols.record_instance_method_scalar_raw(owner, "eq") >= 0:
+            own = "eq"
+        elif self.symbols.record_instance_method_scalar_raw(owner, "equals") >= 0:
+            own = "equals"
+        val msg = "[W-CLASS-EQ-IDENTITY] {what} compares class instances (own equality: {own}): identity is the rule, native code compares by content today (line {span.line}, col {span.col}, operands at {operand.span.col} and {other.span.col})"
+        # Some forms are lowered more than once; report each site once.
+        for seen in self.diagnostic_messages:
+            if seen.contains(msg):
+                return true
+        self.warning(msg, span)
+        true
 
     # The narrow integer type of `left op right`, Error when it has none.
     me narrow_int_result_type(op: HirBinOp, left: HirExpr, right: HirExpr) -> HirType:
@@ -463,6 +532,18 @@ impl HirLowering:
             return method_return
         unknown
 
+    # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
+    # `a.last()`, Error otherwise: these builtins carry no declared signature.
+    fn binding_optional_read_element(read_kind: HirExprKind, span: Span) -> HirType:
+        match read_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                if method == "get" or method == "first" or method == "last" or method == "pop":
+                    val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                    if val element = hir_binding_index_element(container):
+                        return element
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
+
     # `T` for `opt ?? ..` and `opt ?? opt2 ?? ..` over `T?` of one sized
     # integer `T`, Error otherwise. The fallback of the outermost `??` is the
     # caller's to check.
@@ -479,13 +560,11 @@ impl HirLowering:
                                 if hir_types_equal(inner_present, inner_payload): return inner_payload
                             case _: ()
                         return unknown
-                    # The builtin optional reads carry no declared signature.
-                    case HirExprKind.MethodCall(receiver, method, _, _):
-                        if method == "get" or method == "first" or method == "last" or method == "pop":
-                            val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
-                            if val element = hir_binding_index_element(container):
-                                return element
                     case _: ()
+                val read_element: HirType = self.binding_optional_read_element(left.kind, span)
+                match read_element.kind:
+                    case HirTypeKind.Error: ()
+                    case _: return read_element
                 val carrier: HirType = if left.has_type_: left.type_ else: self.binding_kind_type(left.kind, span)
                 match carrier.kind:
                     case HirTypeKind.Optional(present): return present

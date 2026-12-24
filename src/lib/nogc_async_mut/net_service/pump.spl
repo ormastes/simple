@@ -60,6 +60,10 @@ pub class ServicePump:
     driver: IoDriver
     reclaim: EventReclaim
     batch_began: bool
+    # Clock at the start of the round, see _run_scoped.
+    round_ms: i64
+    # The event scope was renewed within the round.
+    renewed: bool
     health_reported: bool
     listeners: [PumpListener]
     dial_op: [i64]
@@ -84,7 +88,7 @@ pub class ServicePump:
         ServicePump(core: PumpCore.new(service_id, limits, new_session), lifecycle: lifecycle,
             driver: IoDriver.new(),
             reclaim: EventReclaim.new(limits.max_connections * slot_bytes + PUMP_RETAINED_SLACK_BYTES),
-            batch_began: false, health_reported: false,
+            batch_began: false, round_ms: 0, renewed: false, health_reported: false,
             listeners: [],
             dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
             start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
@@ -151,6 +155,7 @@ pub class ServicePump:
         self._wait(timeout_ms)
         self.batch_began = event_begin(self.reclaim)
         val count = self._run_scoped(max_events)
+        self.core.worked(self.round_ms, self.now_ms(), self.renewed)
         self._end_scope()
         if self.error_note.len() > 0:
             val message = text_from_bytes_pure(self.error_note)
@@ -184,25 +189,31 @@ pub class ServicePump:
     # One event: deadlines, then whatever is ready now. Holds only numbers in
     # its locals, so the scope may be renewed between completions.
     me _run_scoped(max_events: i64) -> i64:
-        var now = self.now_ms()
+        # Every deadline of this round is held against this clock. It is read
+        # before the input is collected, so whatever a client sent by then is
+        # served first, and a limit that runs out while the round works is
+        # looked at in the next round, which starts at once.
+        # Limit: a round serves at most `max_events` results. After a standstill
+        # with more clients than that waiting, one that was idle nearly to its
+        # limit before may still be ended with its bytes unread.
+        self.round_ms = self.now_ms()
+        self.renewed = false
+        var now = self.round_ms
         if not self.drain_announced:
             self.drain_announced = true
             self.core.announce_drain(now)
         self._perform(now)
         val count = self.driver.poll_count(max_events, 0)
-        now = self.now_ms()
         var i = 0
         while i < count:
+            # Not the time of a check that ran just before.
+            now = self.now_ms()
             self._complete(i, now)
             self._perform(now)
             self._checkpoint()
             i = i + 1
-        # Events first, then the deadlines with a fresh clock: bytes that
-        # arrived in time are seen before the idle timer, and a long batch
-        # does not let a deadline pass unnoticed until the next wait.
-        now = self.now_ms()
-        self.core.tick(now)
-        self._perform(now)
+        self.core.tick_round(self.round_ms, self.now_ms())
+        self._perform(self.now_ms())
         # No result of this poll is left: forget the accepts of dropped listeners.
         i = 0
         while i < self.listeners.len():
@@ -261,10 +272,12 @@ pub class ServicePump:
                 return
             # First batch of this pump: prove the root, then start reclaiming.
             self._end_scope()
+            self.renewed = true
             self.batch_began = event_begin(self.reclaim)
             return
         if event_over_high_water(self.reclaim, PUMP_SCOPE_HIGH_WATER_BYTES):
             self._end_scope()
+            self.renewed = true
             self.batch_began = event_begin(self.reclaim)
 
     # Stops accepting; open connections continue.
