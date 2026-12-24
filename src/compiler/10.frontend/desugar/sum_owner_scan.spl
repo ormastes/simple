@@ -55,7 +55,8 @@ class SumOwnerScan:
     lambdas: i64                 # open lambdas
     bound: i64                   # open expressions whose value something receives
     origin: Dict<text, ListOwner>  # name -> who holds the list right after its declaration
-    declared_by: Dict<text, i64>   # name -> its `var` statement
+    declared_by: Dict<text, i64>   # name -> its `var` statement, when it starts from an unknown value
+    received: Dict<text, bool>     # list parameters without `mut`
     listed: Dict<text, bool>     # name -> its declaration shows a list, or nothing scalar
     depth: Dict<text, i64>       # name -> loops open at its declaration
     held_from: Dict<text, i64>   # name -> first position somebody else may hold it
@@ -67,7 +68,7 @@ class SumOwnerScan:
     as_sum: Dict<i64, bool>      # `+=` that must become `x = x + ..`
 
     static fn empty() -> SumOwnerScan:
-        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, origin: {}, declared_by: {}, listed: {}, depth: {}, held_from: {},
+        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, origin: {}, declared_by: {}, received: {}, listed: {}, depth: {}, held_from: {},
             sum_nodes: [], sum_names: [], sum_pos: [], sum_repeats: [], in_place: {}, as_sum: {})
 
     me module():
@@ -82,6 +83,7 @@ class SumOwnerScan:
         self.bound = 0
         self.origin = {}
         self.declared_by = {}
+        self.received = {}
         self.listed = {}
         self.depth = {}
         self.held_from = {}
@@ -96,6 +98,7 @@ class SumOwnerScan:
             val type_tag = if i < types.len(): types[i] else: -1
             val origin = if i < muts.len() and muts[i] != 0: ListOwner.Own else: ListOwner.Shared
             self.declare(names[i], origin, sum_type_is_list(type_tag))
+            if muts.len() <= i or muts[i] == 0: self.received[names[i]] = sum_type_is_list(type_tag)
         self.statements(decl_get_body(d))
         for i in 0..self.sum_nodes.len():
             if self.sum_repeats[i]: self.copy_once(d, self.sum_names[i], self.sum_nodes[i], self.sum_pos[i])
@@ -119,7 +122,7 @@ class SumOwnerScan:
         if self.taken_before(name, at): return
         match self.owner(name, at):
             case ListOwner.Shared:
-                if not self.origin.contains(name) or not self.listed[name] or self.declared_by.contains(name): return
+                if not self.received.contains(name) or not self.received[name]: return
                 val span = decl_get_span(function)
                 val copy = expr_binary(TOK_PLUS, expr_ident(name, span), expr_array_lit([], span), span)
                 var statements = [stmt_assign_stmt(expr_ident(name, span), copy, span)]
@@ -139,6 +142,7 @@ class SumOwnerScan:
         # One name declared twice is one entry here: then nothing is known.
         val again = self.origin.contains(name)
         self.origin[name] = if again: ListOwner.Shared else: origin
+        if again: self.received[name] = false
         self.listed[name] = listed or (again and self.listed[name])
         self.depth[name] = self.loops.len()
 
