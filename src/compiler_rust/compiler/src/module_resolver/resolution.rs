@@ -922,6 +922,24 @@ impl ModuleResolver {
                     }
                 }
 
+                // Strategy 7: from the same nested root, `compiler.*` and
+                // `app.*` live in the enclosing root's `src`. Searched after
+                // everything above, and only up to the repository boundary, so
+                // a nested checkout never binds to the outer one.
+                if segments[0] != "crate" && segments.len() > 1 {
+                    for root in self.project_root.ancestors() {
+                        let source_dir = root.join("src").join(&segments[0]);
+                        if p_is_dir(&source_dir) {
+                            if let Ok(resolved) = self.resolve_from_base(&source_dir, &segments[1..], path) {
+                                return Ok(resolved);
+                            }
+                        }
+                        if p_exists(&root.join(".git")) || p_is_dir(&root.join(".jj")) {
+                            break;
+                        }
+                    }
+                }
+
                 if anchored_stdlib && searched_stdlib_root {
                     let ctx = ErrorContext::new()
                         .with_code(codes::UNRESOLVED_IMPORT)

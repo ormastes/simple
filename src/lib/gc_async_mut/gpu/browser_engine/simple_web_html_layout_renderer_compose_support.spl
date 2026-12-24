@@ -756,9 +756,10 @@ fn _simple_web_animation_frame_index(
     var instances_by_target: Dict<text, i32> = {}
     var instance_index = 0
     while instance_index < instances.len():  # cpu-lane-loop-ok: builds the target-key to instance index dict; bound is the live animation instance count (capacity-capped)
-        instances_by_target[instances[instance_index].target_key] = (
-            instance_index
-        )
+        if not instances[instance_index].script:
+            instances_by_target[instances[instance_index].target_key] = (
+                instance_index
+            )
         instance_index = instance_index + 1
     _SimpleWebAnimationFrameIndex(
         target_keys: target_keys,
@@ -890,6 +891,11 @@ fn _simple_web_css_animation_instance_next_ms(
 ) -> i64:
     if instance.paused:
         return -1
+    if instance.script:
+        val script_next_ms = _css_animation_next_frame_ms(current_time_ms)
+        if instance.due_ms >= 0 and instance.due_ms < script_next_ms:
+            return if instance.due_ms > current_time_ms: instance.due_ms else: -1
+        return script_next_ms
     if instance.duration_ms <= 0:
         return -1
     val start_ms = _css_animation_add_ms_no_wrap(
@@ -1007,6 +1013,16 @@ fn _simple_web_layout_animation_schedule(
                 ):
                     next_change = candidate
         style_index = style_index + 1
+    for instance in animation_instances:  # cpu-lane-loop-ok: folds the script animations into the schedule; bound is the live animation instance count
+        if instance.script and not instance.paused:
+            if instance.due_ms < 0:
+                latest_end = -2
+            elif latest_end != -2 and instance.due_ms > latest_end:
+                latest_end = instance.due_ms
+            if current_time_ms >= 0:
+                val script_next = _simple_web_css_animation_instance_next_ms(instance, current_time_ms)
+                if script_next >= 0 and (next_change < 0 or script_next < next_change):
+                    next_change = script_next
     _SimpleWebAnimationSchedule(
         animation_end_ms: latest_end,
         animation_next_ms: next_change

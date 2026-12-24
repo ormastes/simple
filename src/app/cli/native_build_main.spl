@@ -1,3 +1,5 @@
+use compiler.driver.driver_build.package_stdlib_authority_v1.{package_stdlib_identity_v1,
+    package_stdlib_is_identity_v1, package_stdlib_path_v1, package_stdlib_scope_v1, package_stdlib_digest_v1}
 use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error, focused_native_build_arg_value}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.io.time_ops.{sleep_ms}
@@ -169,7 +171,7 @@ use compiler.driver.driver_build.go_to_end_trial_link_v1.{go_to_end_trial_from_i
     go_to_end_trial_inputs_from_ledger_v1, go_to_end_trial_link_options_v1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_outcome_v1,
     native_mir_shard_outcome_after_hir_errors_v1, native_mir_shard_hir_compile_errors_recorded_v1,
-    native_mir_shard_hir_compile_errors_path_v1, native_mir_shard_run_key_v1,
+    native_mir_shard_hir_compile_errors_path_v1, native_mir_shard_run_key_v1, native_mir_shard_run_key_package_v1,
     native_mir_shard_run_key_mismatch_v1, native_mir_shard_resume_adopt_v1, native_mir_shard_claim_cap_v1,
     native_mir_shard_run_key_selection_v1, native_mir_shard_resume_full_pass_line_v1,
     native_cache_scope_start_retention_due_v1, native_cache_scope_start_retention_v1,
@@ -262,6 +264,7 @@ use app.cli.native_build_warm_receipt.{
     native_build_warm_try_early_restore_v1, native_build_link_identity_v1
 }
 # The default field values of NativeBuildWarmReceiptState call these at each constructor call.
+# This import may go once a default value binds in the module that declares it.
 use app.cli.native_build_warm_receipt.{_warm_empty_counters, _warm_empty_telemetry}
 use compiler.driver.driver_build.direct_fast_path_v1.{
     DirectFastPathRequestV1, DirectFastPathPolicyV1,
@@ -2672,8 +2675,9 @@ fn run_mir_shards_resume_v1(args: [text], queue_dir: text, count: i64,
         return ("run", 0)
     val key = native_mir_shard_run_key_v1(compiler, environment.digest,
         cfg_guard_context_identity_v1(), native_build_cache_lane(), args, count, fork_workers,
-        native_mir_shard_run_key_selection_v1(env_get("SIMPLE_ICE_SKIP_MODULES") ?? "",
-            env_get("SIMPLE_NATIVE_GO_TO_END") ?? "", env_get("SIMPLE_MIR_SHARD_ONLY_PATHS") ?? ""))
+        native_mir_shard_run_key_package_v1(native_mir_shard_run_key_selection_v1(env_get("SIMPLE_ICE_SKIP_MODULES") ?? "",
+            env_get("SIMPLE_NATIVE_GO_TO_END") ?? "", env_get("SIMPLE_MIR_SHARD_ONLY_PATHS") ?? ""),
+            package_stdlib_digest_v1()))
     if not file_atomic_write("{queue_dir}/run-key", key):
         print "[mir-shard] resume: full pass; run key not recorded"
         return ("run", 0)
@@ -3358,6 +3362,10 @@ pub fn native_build_pool_refusal_message_v1(refusal: text, hir_disabled_by: text
 
 pub fn native_build_canonical_rel_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
     var rel = unit_action_normalize_path_v1(path)
+    # Packaged stdlib: the receipt identity, so action keys bind the package.
+    val package_identity = package_stdlib_identity_v1(rel)
+    if package_identity != "":
+        return package_identity
     val norm_snap = unit_action_normalize_path_v1(snapshot_root)
     if norm_snap != "" and rel.starts_with(norm_snap + "/"):
         return rel.substring(norm_snap.byte_len() + 1)
@@ -3368,6 +3376,8 @@ pub fn native_build_canonical_rel_path_v1(source_root: text, snapshot_root: text
 
 pub fn native_build_unit_id_from_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
     var rel = native_build_canonical_rel_path_v1(source_root, snapshot_root, path)
+    if package_stdlib_is_identity_v1(rel):
+        rel = rel.substring(rel.index_of("/") + 1)
     if rel.starts_with("src/lib/"):
         rel = "std." + rel.substring(8)
     elif rel.starts_with("src/app/"):
@@ -3596,8 +3606,14 @@ pub fn native_build_narrow_scope_for_closure_v1(
     val closure_identities = native_build_inventory_closure_identities_v1(selection)
     if closure_identities.len() == 0:
         return selected_scope_paths
-    unit_inventory_closure_resolve_paths_v1(
+    var resolved = unit_inventory_closure_resolve_paths_v1(
         selected_scope_paths, selected_source_digests, source_root, snapshot_root, closure_identities)
+    # The project inventory never lists the packaged stdlib; its admitted
+    # closure files are compiled units like any other.
+    for identity in closure_identities:
+        if package_stdlib_is_identity_v1(identity):
+            resolved = resolved.push(package_stdlib_path_v1(snapshot_root, identity))
+    resolved
 
 pub fn native_build_build_unit_inventory_and_dispatch_v1(
         args: [text],
@@ -3870,12 +3886,14 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     # the original argv.
     val source_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
     val authority = compiler_source_authority_open_published_v1(source_root)
-    val (raw_scope_paths, selected_source_digests,
-            selected_scope_digest, selected_inventory_digest) =
+    val (raw_scope_paths, project_source_digests,
+            project_scope_digest, selected_inventory_digest) =
         native_build_resolve_scope_paths_v1(args, source_root, authority)
     val snapshot_root = if authority.valid: authority.snapshot.snapshot_root else: ""
     val selected_scope_paths = native_build_narrow_scope_for_closure_v1(args, source_root, snapshot_root,
-        raw_scope_paths, selected_source_digests)
+        raw_scope_paths, project_source_digests)
+    val (selected_source_digests, selected_scope_digest) = package_stdlib_scope_v1(
+        selected_scope_paths, project_source_digests, project_scope_digest)
     _native_build_unified_scope_count_v1 = selected_scope_paths.len()
     var admit_args = args
     val pool_hir_kb = native_build_hir_worker_budget_kb_v1()
@@ -3954,8 +3972,10 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val unit_resume_scope = native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity())
     val unit_resume_object = native_build_object_producer_identity(false)
     val unit_resume_env = unit_resume_environment_from_env_v1()
+    # Records of another package version are not reused; its policies may differ.
+    val unit_resume_args = if package_stdlib_digest_v1() == "": args else: args + ["package-stdlib=" + package_stdlib_digest_v1()]
     val unit_resume_producer = unit_resume_producer_v1(
-        unit_resume_scope, args, unit_resume_object, unit_resume_env.0)
+        unit_resume_scope, unit_resume_args, unit_resume_object, unit_resume_env.0)
     val reuse_inventory_digest = if inc_dir == "": "" else: file_worker_inc_reuse_digest_v1(
         compiler_source_authority_reuse_digest_v1(source_root, authority, selected_inventory_digest),
         unit_resume_producer, native_build_unlisted_environment_v1())
