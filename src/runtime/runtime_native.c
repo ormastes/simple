@@ -17220,17 +17220,35 @@ static int64_t rt_string_index_checked(int64_t string, int64_t index) {
     return rt_core_nil();
 }
 
+/* Decode the position in `idx`: a tagged integer, or a boxed one, which is how
+ * compiled code passes a u64 when the receiver is untyped. 0 = no position. */
+static inline int rt_core_index_position(int64_t idx, int64_t* position) {
+    if ((idx & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        *position = idx >> 3;
+        return 1;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(idx);
+    if (u && u->value <= (uint64_t)INT64_MAX) {
+        *position = (int64_t)u->value;
+        return 1;
+    }
+    RtCoreWideInt* n = rt_core_as_heap_int(idx);
+    if (n) *position = n->value;
+    return n != NULL;
+}
+
 int64_t rt_index_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
+    int64_t position;
     if (a) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
+        if (!rt_core_index_position(idx, &position)) return rt_core_nil();
         /* RuntimeValue entry: packed slots must be tagged, never forwarded raw
          * (a raw byte 56 decoded as tagged 7 natively). */
-        return spl_core_array_value_at((SplArray*)a, idx >> 3);
+        return spl_core_array_value_at((SplArray*)a, position);
     }
     if (rt_core_as_string(collection)) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
-        return rt_string_index_checked(collection, idx >> 3);
+        if (!rt_core_index_position(idx, &position)) return rt_core_nil();
+        return rt_string_index_checked(collection, position);
     }
     RtCoreDict* d = rt_core_as_dict(collection);
     if (d) return rt_core_dict_lookup(d, idx);
@@ -17245,15 +17263,15 @@ int64_t rt_index_get(int64_t collection, int64_t idx) {
  * for rt_index_get, so the codegen boxing rules are shared. */
 int64_t rt_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
+    int64_t raw_idx;
     if (a) {
         if (a->flags & RT_CORE_ARRAY_FLAG_TUPLE) {
-            if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
-            int64_t raw_idx = idx >> 3;
+            if (!rt_core_index_position(idx, &raw_idx)) return rt_core_nil();
             if (raw_idx < 0 || raw_idx >= a->len) return rt_core_nil();
             return rt_tuple_get(collection, raw_idx);
         }
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_enum_new(1, 1, rt_core_nil());
-        return rt_array_at((SplArray*)a, idx >> 3);
+        if (!rt_core_index_position(idx, &raw_idx)) return rt_enum_new(1, 1, rt_core_nil());
+        return rt_array_at((SplArray*)a, raw_idx);
     }
     return rt_index_get(collection, idx);
 }
@@ -17261,8 +17279,8 @@ int64_t rt_get(int64_t collection, int64_t idx) {
 int8_t rt_index_set(int64_t collection, int64_t idx, int64_t val) {
     RtCoreArray* a = rt_core_as_array(collection);
     if (a) {
-        if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return 0;
-        int64_t raw_idx = idx >> 3;
+        int64_t raw_idx;
+        if (!rt_core_index_position(idx, &raw_idx)) return 0;
         if (raw_idx < 0) raw_idx += a->len;
         if (raw_idx < 0 || raw_idx >= a->len) return 0;
         spl_core_store_element(a, raw_idx, val);
