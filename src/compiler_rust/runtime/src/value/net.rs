@@ -4,6 +4,7 @@
 //! networking APIs. Sockets are managed via numeric handles stored in a
 //! global registry.
 
+use crate::value::collections::runtime_byte_array_to_vec;
 use lazy_static::lazy_static;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
