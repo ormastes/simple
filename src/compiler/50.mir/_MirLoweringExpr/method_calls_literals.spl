@@ -15,6 +15,7 @@ use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.native_trait_calls.*
 use compiler.mir._MirLoweringExpr.builtin_method_extras.*
 use compiler.mir._MirLoweringExpr.collection_literal_membership.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_types_alias_equal}
 # MIR Lowering - Expression Lowering
 #
@@ -8292,6 +8293,9 @@ impl MirLowering:
         var complete_element_hir = true
         var observed_element_hir = false
         var shaped_element = false
+        val undeclared = not element_context.? and not slot_element.?
+        var first_kind = ""
+        var other_kind = ""
         var mixes_kinds = false
         var first_word = ""
         # Bug (array-of-structs field misread): `pts[i].y` on
@@ -8310,7 +8314,9 @@ impl MirLowering:
         var elem_struct_name = ""
         var elem_index = -1
         var all_elements_owned = true
-        for elem in elements:
+        for element in elements:
+            # A literal inside a `list` is a `list` itself.
+            val elem = self.literal_in_list_slot_v1(element, slot_element)
             elem_index = elem_index + 1
             # A Lambda literal element (`[\x: x+1, \x: x*2]`) is a first-class
             # function VALUE -- `self.lower_expr` has no generic Lambda case and
@@ -8418,6 +8424,12 @@ impl MirLowering:
                         first_word = word
                     elif word != first_word:
                         mixes_kinds = true
+                    if undeclared:
+                        val kind = self.array_literal_kind_v1(current_hir, elem, word)
+                        if first_kind == "":
+                            first_kind = kind
+                        elif other_kind == "" and self.array_literal_kinds_mix_v1(first_kind, kind):
+                            other_kind = kind
                     match current_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             complete_element_hir = false
@@ -8486,6 +8498,15 @@ impl MirLowering:
                 # `var a: [i32] = [1]` is an `[i32]`: a later `a = a + [wide]` wraps.
                 # An empty literal carries only the parser's placeholder type.
                 inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+        if other_kind != "":
+            # Decision 37: an error in a later release; until then a `list`, as in the
+            # interpreter. Typed by the first element it gave addresses.
+            self.advisory("W-ARRAY-MIXED-LITERAL", "array literal mixes {first_kind} and {other_kind}; write `val d: list = ...` or make the elements one type (nil, and an integer beside a float, do not count as mixed). A later release refuses it", Some(elements[0].span))
+            if not shaped_element:
+                elem_type = MirType.i64()
+                inferred_element_hir = HirType(kind: HirTypeKind.Any, span: elements[0].span)
                 observed_element_hir = true
                 complete_element_hir = true
         val array_type = MirType(kind: MirTypeKind.Array(elem_type, elements.len()))
