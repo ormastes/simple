@@ -8740,7 +8740,9 @@ impl MirLowering:
 
     me lower_cast_or_convert(operand: HirExpr, target: HirType, span: Span, conversion_call: bool) -> LocalId:
         """Lower casts, extracting a runtime enum's resolved discriminant."""
-        var operand_local = self.lower_expr(operand)
+        # `idg(n) as f64` casts the scalar the call bound `T` to: read as a
+        # word of unknown kind, a u64 above the i64 range was negative.
+        var operand_local = self.decode_scalar_call_arm_v1(self.lower_expr(operand), [], None, true)
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
         # scalar cast of it drops the trait type and the next method call
@@ -8864,10 +8866,36 @@ impl MirLowering:
             val narrowed_int = b_int_narrow.emit_cast(mir_operand_copy(decoded_int), mir_target)
             self.builder = b_int_narrow
             return narrowed_int
+        if mir_target.kind == MirTypeKind.Bool and not operand_is_enum:
+            if val truth = self.cast_truth_v1(operand_local):
+                return truth
         var cast_builder = self.builder
         val result = cast_builder.emit_cast(mir_operand_copy(operand_local), mir_target)
         self.builder = cast_builder
         result
+
+    me cast_truth_v1(value: LocalId) -> LocalId?:
+        """`value as bool`: a number that is not 0, a text that is not empty.
+        A backend cast to one bit kept the lowest bit, so `2 as bool` was false.
+        None: a bool already, or a value with no such rule.
+        Bug: native_even_integer_cast_to_bool_is_false_2026-12-25"""
+        if self.local_is_str(value) or self.local_hir_type_is_str(value):
+            val length = self.builder.emit_call(self.text_extern_abi_helper_operand("rt_string_len"), [mir_operand_copy(self.ensure_tagged_str(value))], MirType.i64())
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(length ?? value), mir_operand_const_int(0), MirType.bool()))
+        if self.local_is_tagged_runtime_scalar(value):
+            val truthy_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_truthy"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            return self.builder.emit_call(truthy_fn, [mir_operand_copy(value)], MirType.bool())
+        val value_type = self.local_mir_type_of(value) ?? MirType.unit()
+        if value_type.kind == MirTypeKind.F64 or value_type.kind == MirTypeKind.F32:
+            val wide = self.builder.emit_cast(mir_operand_copy(value), MirType.f64())
+            val zero = self.builder.emit_const_float(0.0)
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(wide), mir_operand_copy(zero), MirType.bool()))
+        if self.mir_type_is_integer(value_type):
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(value), mir_operand_const_int(0), MirType.bool()))
+        None
 
     me lower_expr(expr: HirExpr) -> LocalId:
         """Lower HIR expression to MIR, return result local.
