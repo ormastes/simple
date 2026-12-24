@@ -592,7 +592,16 @@ pub(crate) fn evaluate_expr(
             // `x ?? d` takes `d` exactly when `x.?` is absent. A nil payload
             // (`Some(nil)` / `Ok(nil)`) is absence -- nil is only ever `T?`
             // absence -- so it falls back to the default instead of yielding nil.
-            match try_unwrap_option_or_result(&val) {
+            // The `T?` of an `Ok` is opened as well: `Result<T?, E> ?? d` is a `T`.
+            let mut payload = try_unwrap_option_or_result(&val);
+            if matches!(&val, Value::Enum { enum_name, .. } if enum_name == "Result") {
+                if let Some(Value::Enum { enum_name, .. }) = &payload {
+                    if enum_name == "Option" {
+                        payload = payload.as_ref().and_then(try_unwrap_option_or_result);
+                    }
+                }
+            }
+            match payload {
                 Some(unwrapped) if !matches!(unwrapped, Value::Nil) => Ok(unwrapped),
                 _ => evaluate_expr(default, env, functions, classes, enums, impl_methods),
             }

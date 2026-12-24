@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open optimization opportunity
+**Status:** verification_pending (2026-12-24): the slim CLI links libSystem only; the help sort and the unused bloom table are gone from the fast paths; waits for the 30-sample startup run on a P4 CLI built from this source (the full composition was not measured)
 **Observed:** 2026-09-03 on macOS arm64
 
 Exact `simple --version` and `simple --help` execute no compiler operation, but
