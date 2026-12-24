@@ -19,7 +19,7 @@ fn free_address() -> text:
             val _closed = listener.close()
             address
 
-fn connect(address: text) -> TcpStream:
+fn connect(address: text, pid: i64) -> TcpStream:
     """A connection to the server; waits until the server has started."""
     var tries = 0
     while tries < 300:
@@ -29,10 +29,11 @@ fn connect(address: text) -> TcpStream:
                 return client
             Err(_): sleep_ms(200)
         tries = tries + 1
+    val _killed = process_kill(pid)
     panic("the server did not start")
 
 fn send(client: TcpStream, part: text):
-    expect(client.write_all(part.bytes()).is_ok()).to_equal(true)
+    val _sent = client.write_all(part.bytes())
     sleep_ms(200)
 
 fn answer_of(client: TcpStream) -> text:
@@ -60,27 +61,32 @@ describe "the loop of std.web.http.server":
         val pid = process_spawn_async("env", ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpret", "HTTP_BODY_PORT=" + address.split(":")[1], simple, "run", "test/fixtures/lib/http_request_body/web_server.spl"])
         expect(pid > 0).to_equal(true)
         # In pieces: the head cut in a header name, then the body cut twice.
-        val first = connect(address)
+        val first = connect(address, pid)
         send(first, "POST / HTTP/1.1\r\nHo")
         send(first, "st: a\r\nContent-Length: 6\r\n\r\nab")
         # Longer than one read of the server.
-        val second = connect(address)
+        val second = connect(address, pid)
         send(second, "{HEAD}Content-Length: 20000\r\n\r\n" + "B".repeat(9000))
-        val third = connect(address)
+        val third = connect(address, pid)
         send(third, "{HEAD}Transfer-Encoding: chunked\r\n\r\n3\r\nab")
         # A client that leaves in the middle does not disturb the others.
-        val gone = connect(address)
+        val gone = connect(address, pid)
         send(gone, "{HEAD}Content-Length: 9\r\n\r\nab")
         val _left = gone.close_status()
         # A complete request is answered at once.
-        val whole = connect(address)
+        val whole = connect(address, pid)
         send(whole, "{HEAD}Content-Length: 1\r\n\r\nZ")
-        expect(answer_of(whole)).to_contain("bytes 1 sum 90 text 1")
+        val whole_answer = answer_of(whole)
         send(first, "cd")
         send(second, "B".repeat(11000))
         send(third, "c\r\n0\r\n\r\n")
         send(first, "ef")
-        expect(answer_of(second)).to_contain("bytes 20000 ")
-        expect(answer_of(third)).to_contain("bytes 3 ")
-        expect(answer_of(first)).to_contain("bytes 6 ")
+        val second_answer = answer_of(second)
+        val third_answer = answer_of(third)
+        val first_answer = answer_of(first)
+        # The server ends before the first expectation, so that none can leave it running.
         val _killed = process_kill(pid)
+        expect(whole_answer).to_contain("bytes 1 sum 90 text 1")
+        expect(second_answer).to_contain("bytes 20000 ")
+        expect(third_answer).to_contain("bytes 3 ")
+        expect(first_answer).to_contain("bytes 6 ")
