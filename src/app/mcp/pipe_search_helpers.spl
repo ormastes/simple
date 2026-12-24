@@ -9,7 +9,7 @@ fn _pipe_search_max_lines() -> i64:
     51
 
 # Escape ERE metacharacters in a literal symbol fragment so kind-filtered
-# patterns embed `value` literally inside `^ *fn ...` / `use.*...|import.*...`.
+# patterns embed `value` literally inside the patterns of `pipe_build_search_pattern`.
 pub fn pipe_escape_ere_literal(value: text) -> text:
     var parts: [text] = []
     for ch in value:
@@ -34,22 +34,23 @@ pub fn pipe_scope_search_dir(scope: text) -> text:
         return "src/app/"
     "src/"
 
+# The one pattern builder of simple_search (grep -E) and simple_pipe (rg, and
+# the line matcher below when rg is missing). A kind finds declarations with and
+# without `pub`; without a kind the query is the user's own pattern.
 pub fn pipe_build_search_pattern(query: text, kind: text) -> text:
     if kind == "":
         return query
     val eq = pipe_escape_ere_literal(query)
+    val vis = "(pub(\\([a-z]+\\))? )?"
     if kind == "fn" or kind == "function":
-        return "^ *fn " + eq
-    if kind == "class":
-        return "^ *class " + eq
-    if kind == "struct":
-        return "^ *struct " + eq
-    if kind == "enum":
-        return "^ *enum " + eq
+        return "^ *" + vis + "(me fn |me |((extern|static) )?(async )?fn )" + eq
+    if kind == "class" or kind == "struct" or kind == "enum" or kind == "trait":
+        return "^ *" + vis + kind + " " + eq
     if kind == "import" or kind == "use":
-        return "use.*" + eq + "|import.*" + eq
+        # A statement only: a comment is no import, and a trailing one does not count.
+        return "^ *(export )?" + vis + "(use|import) [^#]*" + eq
     if kind == "type":
-        return "^ *(type|alias|class|struct|enum) " + eq
+        return "^ *" + vis + "(type|alias|class|struct|enum) " + eq
     query
 
 # Build literal argv for `rg`, using the kind-escaped pattern for both
@@ -187,29 +188,6 @@ pub fn pipe_search_dir(search_dir: text, query: text, kind: text) -> text:
 fn _pipe_skip_dir_name(name: text) -> bool:
     name == ".git" or name == ".jj" or name == ".simple" or name == "build" or name == "target" or name == "node_modules"
 
-fn _pipe_skip_leading_spaces(line: text) -> text:
-    val n = line.byte_len()
-    var i: i64 = 0
-    while i < n and line.byte_at(i) == 32:
-        i = i + 1
-    if i == 0:
-        return line
-    line.substring(i)
-
-fn _pipe_has_keyword_then(line: text, kw: text, needle: text) -> bool:
-    val kw_len = kw.byte_len()
-    val line_len = line.byte_len()
-    if line_len < kw_len:
-        return false
-    var i: i64 = 0
-    while i + kw_len <= line_len:
-        if line.substring(i, i + kw_len) == kw:
-            if needle == "":
-                return true
-            return line.substring(i + kw_len).contains(needle)
-        i = i + 1
-    false
-
 # reason: internal leaf line matcher shared across MCP pipe search and codebase index
 @allow(primitive_api)
 pub fn pipe_line_matches(line: text, query: text, kind: text) -> bool:
@@ -221,26 +199,14 @@ pub fn pipe_has_ere_meta(value: text) -> bool:
     _pipe_has_ere_meta(value)
 
 fn _pipe_line_matches(line: text, query: text, kind: text) -> bool:
-    if kind == "fn" or kind == "function":
-        return _pipe_skip_leading_spaces(line).starts_with("fn " + query)
-    if kind == "class":
-        return _pipe_skip_leading_spaces(line).starts_with("class " + query)
-    if kind == "struct":
-        return _pipe_skip_leading_spaces(line).starts_with("struct " + query)
-    if kind == "enum":
-        return _pipe_skip_leading_spaces(line).starts_with("enum " + query)
-    if kind == "import" or kind == "use":
-        return _pipe_has_keyword_then(line, "use", query) or _pipe_has_keyword_then(line, "import", query)
-    if kind == "type":
-        val trimmed = _pipe_skip_leading_spaces(line)
-        return (trimmed.starts_with("type " + query) or
-            trimmed.starts_with("alias " + query) or
-            trimmed.starts_with("class " + query) or
-            trimmed.starts_with("struct " + query) or
-            trimmed.starts_with("enum " + query))
-    if not _pipe_has_ere_meta(query):
+    # A kind's pattern holds the query as literal text. Most lines end here,
+    # before the query is escaped into a pattern.
+    if kind != "" and not line.contains(query) and pipe_build_search_pattern("", kind) != "":
+        return false
+    val pattern = pipe_build_search_pattern(query, kind)
+    if pattern == query and not _pipe_has_ere_meta(query):
         return line.contains(query)
-    _pipe_ere_matches(line, query)
+    _pipe_ere_matches(line, pattern)
 
 fn _pipe_has_ere_meta(value: text) -> bool:
     for ch in value:
