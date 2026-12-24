@@ -246,17 +246,6 @@ static void serial_put_hex(uint64_t v)
 }
 
 
-/* Entry-closure probes can omit interrupt.spl. Keep a real fatal handler in
- * this C object so a C-only reference never becomes an undefined link symbol.
- * The pure-Simple export overrides this weak fallback in complete images. */
-__attribute__((weak, noreturn))
-void spl_x86_on_kernel_ud2_fault(uint64_t rip)
-{
-    serial_puts("\n[fault] FATAL: kernel #UD (ud2) trap at rip=");
-    serial_put_hex(rip);
-    serial_puts(" vector=6 (#UD)\n");
-    for (;;) __asm__ volatile("cli; hlt");
-}
 static void serial_put_dec(int64_t v)
 {
     if (v < 0) {
@@ -13645,12 +13634,22 @@ RuntimeValue rt_tuple_len(RuntimeValue tuple)
     return (RuntimeValue)(int64_t)a->len;
 }
 
+static RuntimeValue _array_item(RuntimeArray *a, uint32_t i)
+{
+    return a->hdr.gc_flags & BYTE_PACKED ? ENCODE_INT(_rt_bytes_get(a, i)) : runtime_array_items(a)[i];
+}
+
+static void _array_put(RuntimeArray *a, uint32_t i, RuntimeValue v)
+{
+    if (a->hdr.gc_flags & BYTE_PACKED) _rt_bytes_set(a, i, _rv_byte(v));
+    else runtime_array_items(a)[i] = v;
+}
+
 /* rt_array_slice(arr, start, end) — return sub-array */
 RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue end)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     RuntimeValue *items = runtime_array_items(a);
     int64_t s = DECODE_INT(start);
     int64_t e = DECODE_INT(end);
@@ -13843,18 +13842,16 @@ RuntimeValue rt_array_max(RuntimeValue arr)
 /* rt_array_remove(arr, idx) — remove at index, shift down */
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    RuntimeValue *items = runtime_array_items(a);
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     int64_t i = DECODE_INT(idx);
     if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
-    RuntimeValue removed = items[i];
+    RuntimeValue removed = _array_item(a, (uint32_t)i);
     for (uint32_t j = (uint32_t)i; j + 1 < a->len; j++) {
-        items[j] = items[j + 1];
+        _array_put(a, j, _array_item(a, j + 1));
     }
     a->len--;
-    items[a->len] = NIL_VALUE;
+    if (!(a->hdr.gc_flags & BYTE_PACKED)) runtime_array_items(a)[a->len] = NIL_VALUE;
     return removed;
 }
 
@@ -13871,17 +13868,16 @@ S1(rt_array_reverse)
 RuntimeValue rt_array_sort(RuntimeValue arr)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len < 2) return arr;
-    RuntimeValue *items = runtime_array_items(a);
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || a->len < 2) return arr;
     for (uint32_t i = 1; i < a->len; i++) {
-        RuntimeValue key = items[i];
+        RuntimeValue key = _array_item(a, i);
         uint32_t j = i;
-        while (j > 0 && (int64_t)items[j - 1] > (int64_t)key) {
-            items[j] = items[j - 1];
+        while (j > 0 && (int64_t)_array_item(a, j - 1) > (int64_t)key) {
+            _array_put(a, j, _array_item(a, j - 1));
             j--;
         }
-        items[j] = key;
+        _array_put(a, j, key);
     }
     return arr;
 }
@@ -13899,41 +13895,46 @@ S2(rt_array_some)
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
     if (!IS_HEAP(arr)) return rt_string_from_cstr("");
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0)
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || a->len == 0)
         return rt_string_from_cstr("");
-    RuntimeValue *items = runtime_array_items(a);
-    RuntimeValue result = rt_value_to_string(items[0]);
+    RuntimeValue result = rt_value_to_string(_array_item(a, 0));
     for (uint32_t i = 1; i < a->len; i++) {
         if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(items[i]));
+        result = rt_string_concat(result, rt_value_to_string(_array_item(a, i)));
     }
     return result;
 }
 
-/* rt_array_concat(arr_a, arr_b) */
+/* rt_array_concat(arr_a, arr_b): the result is packed only when both inputs are. */
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
 {
-    RuntimeArray *a = IS_HEAP(arr_a) ? (RuntimeArray *)DECODE_PTR(arr_a) : (RuntimeArray *)0;
-    RuntimeArray *b = IS_HEAP(arr_b) ? (RuntimeArray *)DECODE_PTR(arr_b) : (RuntimeArray *)0;
-    uint32_t la = (a && a->hdr.type == HEAP_ARRAY) ? a->len : 0;
-    uint32_t lb = (b && b->hdr.type == HEAP_ARRAY) ? b->len : 0;
-    RuntimeValue *a_items = (a && a->hdr.type == HEAP_ARRAY) ? runtime_array_items(a) : NULL;
-    RuntimeValue *b_items = (b && b->hdr.type == HEAP_ARRAY) ? runtime_array_items(b) : NULL;
+    RuntimeArray *a = runtime_array_from_abi(arr_a);
+    RuntimeArray *b = runtime_array_from_abi(arr_b);
+    uint32_t la = a ? (uint32_t)a->len : 0;
+    uint32_t lb = b ? (uint32_t)b->len : 0;
+    if (a && b && (a->hdr.gc_flags & b->hdr.gc_flags & BYTE_PACKED)) {
+        RuntimeValue packed = _rt_bytes_new(NULL, la + lb);
+        RuntimeArray *r = runtime_array_from_abi(packed);
+        if (!r) return packed;
+        for (uint32_t i = 0; i < la; i++) _rt_bytes_set(r, i, _rt_bytes_get(a, i));
+        for (uint32_t i = 0; i < lb; i++) _rt_bytes_set(r, la + i, _rt_bytes_get(b, i));
+        return packed;
+    }
     RuntimeValue result = rt_array_new(ENCODE_INT(la + lb > 0 ? la + lb : 1));
-    for (uint32_t i = 0; i < la; i++) result = rt_array_push_handle(result, a_items[i]);
-    for (uint32_t i = 0; i < lb; i++) result = rt_array_push_handle(result, b_items[i]);
+    for (uint32_t i = 0; i < la; i++) result = rt_array_push_handle(result, _array_item(a, i));
+    for (uint32_t i = 0; i < lb; i++) result = rt_array_push_handle(result, _array_item(b, i));
     return result;
 }
 
 /* rt_array_clear(arr) */
 RuntimeValue rt_array_clear(RuntimeValue arr)
 {
-    if (!IS_HEAP(arr)) return arr;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return arr;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return arr;
     RuntimeValue *items = runtime_array_items(a);
-    for (uint32_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
+    if (!(a->hdr.gc_flags & BYTE_PACKED))
+        for (uint32_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
     a->len = 0;
     return arr;
 }
@@ -13944,10 +13945,10 @@ S2(rt_array_fill)
 /* rt_array_clone(arr) — shallow copy */
 RuntimeValue rt_array_clone(RuntimeValue arr)
 {
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
     RuntimeValue *items = runtime_array_items(a);
+    if (a->hdr.gc_flags & BYTE_PACKED) return _rt_bytes_new((const uint8_t *)items, (uint32_t)a->len);
     RuntimeValue result = rt_array_new(ENCODE_INT(a->cap));
     for (uint32_t i = 0; i < a->len; i++) {
         result = rt_array_push_handle(result, items[i]);
@@ -15439,292 +15440,6 @@ RuntimeValue rt_install_idt(RuntimeValue entries_addr_rv)
     return NIL_VALUE;
 }
 
-/* rt_patch_live_idt — Wave 7C rich fault dumper.
- *
- * Reads the live IDTR via sidt to get the current IDT base address, then
- * patches gate entries for vectors 6 (#UD), 8 (#DF), 13 (#GP), 14 (#PF)
- * with the provided Simple handler function addresses.
- *
- * This bypasses all Simple struct/address-of limitations by operating
- * entirely in C on the live CPU IDT.
- *
- * Gate format (64-bit interrupt gate, 16 bytes):
- *   [0..1]  offset_low   (bits 0-15 of handler addr)
- *   [2..3]  selector     (kernel CS = 0x08)
- *   [4]     ist          (0 = default stack)
- *   [5]     type_attr    (0x8E = present, DPL=0, interrupt gate)
- *   [6..7]  offset_mid   (bits 16-31 of handler addr)
- *   [8..11] offset_high  (bits 32-63 of handler addr)
- *   [12..15] reserved    (zero)
- *
- * handler_addrs: array of 4 tagged-int Simple function addresses:
- *   [0]=vec6_ud, [1]=vec8_df, [2]=vec13_gp, [3]=vec14_pf
- */
-typedef struct __attribute__((packed)) {
-    uint16_t offset_low;
-    uint16_t selector;
-    uint8_t  ist;
-    uint8_t  type_attr;
-    uint16_t offset_mid;
-    uint32_t offset_high;
-    uint32_t reserved;
-} IdtGate64;
-
-static void _patch_idt_gate(IdtGate64 *idt, int vec, uint64_t handler_addr)
-{
-    idt[vec].offset_low  = (uint16_t)(handler_addr & 0xFFFF);
-    idt[vec].selector    = 0x08;   /* kernel CS */
-    idt[vec].ist         = 0;
-    idt[vec].type_attr   = 0x8E;   /* P=1, DPL=0, interrupt gate */
-    idt[vec].offset_mid  = (uint16_t)((handler_addr >> 16) & 0xFFFF);
-    idt[vec].offset_high = (uint32_t)((handler_addr >> 32) & 0xFFFFFFFF);
-    idt[vec].reserved    = 0;
-}
-
-RuntimeValue rt_patch_live_idt(RuntimeValue ud_rv, RuntimeValue df_rv,
-                                RuntimeValue gp_rv, RuntimeValue pf_rv)
-{
-    serial_puts("[fault] rt_patch_live_idt entered\r\n");
-    /* Read live IDTR */
-    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idtr;
-    __asm__ volatile("sidt %0" : "=m"(idtr));
-    serial_puts("[fault] sidt done\r\n");
-
-    IdtGate64 *idt = (IdtGate64 *)(uintptr_t)idtr.base;
-
-    /* Simple passes function addresses as raw machine-code pointers, NOT as
-     * tagged integers. Cast RuntimeValue directly to uint64_t. */
-    _patch_idt_gate(idt,  6, (uint64_t)ud_rv);
-    _patch_idt_gate(idt,  8, (uint64_t)df_rv);
-    _patch_idt_gate(idt, 13, (uint64_t)gp_rv);
-    _patch_idt_gate(idt, 14, (uint64_t)pf_rv);
-
-    serial_puts("[fault] IDT vectors 6/8/13/14 patched via rt_patch_live_idt\r\n");
-    return NIL_VALUE;
-}
-
-/* _serial_puthex64: print 64-bit value as 0x-prefixed hex, no heap. */
-static void _serial_puthex64(uint64_t v) {
-    static const char hex[] = "0123456789abcdef";
-    serial_puts("0x");
-    for (int i = 60; i >= 0; i -= 4)
-        serial_putchar(hex[(v >> i) & 0xF]);
-}
-
-/* -----------------------------------------------------------------------
- * Wave 7C Rich Fault Hook — patches crt0's _fault_handler in-memory.
- *
- * Strategy: overwrite the first 5 bytes of _fault_handler with a
- * `jmp rel32` that redirects to _rich_fault_entry (defined below).
- * _rich_fault_entry reads the interrupt frame from RSP, prints the rich
- * frame, then executes the same recovery as crt0 (RAX=3, advance RIP,
- * iretq). Falls back to terse output if called before init.
- *
- * All output uses direct port I/O (no heap, no malloc).
- * ----------------------------------------------------------------------- */
-
-/* _rich_fault_entry: naked ISR-style entry point.
- *
- * On CPU entry to _fault_handler the stack is one of:
- *   No errcode: [RIP, CS, RFLAGS, RSP, SS]        (CS = 0x08 at [rsp+8])
- *   Errcode:    [errcode, RIP, CS, RFLAGS, RSP, SS] (CS = 0x08 at [rsp+16])
- *
- * Detection (mirrors crt0): after saving N registers, the first frame slot
- * is at [rsp + N*8]. The SECOND slot is at [rsp + N*8 + 8]. If that second
- * slot == 0x08 (kernel CS), then the first slot IS the RIP (no errcode).
- * Otherwise the first slot is errcode and the second is RIP.
- *
- * After 9 pushes (72 bytes):
- *   [rsp+72]  = first frame slot  (RIP or errcode)
- *   [rsp+80]  = second frame slot (CS=0x08 if no errcode, else RIP)
- *
- * System V AMD64 calling convention: rdi, rsi, rdx, rcx, r8, r9
- * _rich_fault_print(rip, errcode, cs, rflags, cr2, cr3)
- *   => rdi=rip, rsi=errcode, rdx=cs, rcx=rflags, r8=cr2, r9=cr3
- */
-__attribute__((naked)) static void _rich_fault_entry(void)
-{
-    __asm__ volatile(
-        /* Save scratch registers */
-        "pushq %%rax\n\t"
-        "pushq %%rdx\n\t"
-        "pushq %%rcx\n\t"
-        "pushq %%rsi\n\t"
-        "pushq %%rdi\n\t"
-        "pushq %%r8\n\t"
-        "pushq %%r9\n\t"
-        "pushq %%r10\n\t"
-        "pushq %%r11\n\t"
-        /* 9 pushes = 72 bytes. [rsp+72] = first frame slot, [rsp+80] = second.
-         * If [rsp+80] == 0x08 (CS), there is NO error code. */
-        "cmpq $0x08, 80(%%rsp)\n\t"
-        "je 1f\n\t"
-        /* Error code present: [rsp+72]=errcode, [rsp+80]=RIP, [rsp+88]=CS, [rsp+96]=RFLAGS */
-        "movq 80(%%rsp), %%rdi\n\t"   /* arg0: RIP */
-        "movq 72(%%rsp), %%rsi\n\t"   /* arg1: errcode */
-        "movq 88(%%rsp), %%rdx\n\t"   /* arg2: CS */
-        "movq 96(%%rsp), %%rcx\n\t"   /* arg3: RFLAGS */
-        "jmp 2f\n\t"
-        "1:\n\t"
-        /* No error code: [rsp+72]=RIP, [rsp+80]=CS, [rsp+88]=RFLAGS */
-        "movq 72(%%rsp), %%rdi\n\t"   /* arg0: RIP */
-        "xorq %%rsi, %%rsi\n\t"       /* arg1: errcode = 0 */
-        "movq 80(%%rsp), %%rdx\n\t"   /* arg2: CS */
-        "movq 88(%%rsp), %%rcx\n\t"   /* arg3: RFLAGS */
-        "2:\n\t"
-        /* arg4: CR2 (page-fault address), arg5: CR3 (page table base) */
-        "movq %%cr2, %%r8\n\t"
-        "movq %%cr3, %%r9\n\t"
-        /* Call _rich_fault_print(rip, errcode, cs, rflags, cr2, cr3) */
-        "callq _rich_fault_print\n\t"
-        /* Restore scratch registers */
-        "popq %%r11\n\t"
-        "popq %%r10\n\t"
-        "popq %%r9\n\t"
-        "popq %%r8\n\t"
-        "popq %%rdi\n\t"
-        "popq %%rsi\n\t"
-        "popq %%rcx\n\t"
-        "popq %%rdx\n\t"
-        "popq %%rax\n\t"
-        /* Recovery (mirrors crt0 .fault_recover_silent):
-         * After pops, [rsp] = first frame slot, [rsp+8] = second.
-         * If [rsp+8] == 0x08 (CS), no error code was pushed. */
-        "cmpq $0x08, 8(%%rsp)\n\t"
-        "je 3f\n\t"
-        /* Error code present: advance RIP (at [rsp+8]), pop errcode, iretq */
-        "addq $2, 8(%%rsp)\n\t"
-        "movq $0x3, %%rax\n\t"
-        "addq $8, %%rsp\n\t"
-        "iretq\n\t"
-        "3:\n\t"
-        /* A kernel ud2 is an intentional trap. Diagnose and halt rather
-         * than turning it into a silent RIP+=2 recovery. */
-        "pushq %%rax\n\t"
-        "pushq %%rcx\n\t"
-        "movq 16(%%rsp), %%rax\n\t"
-        /* Do not let the diagnostic probe cross a page boundary while already
-         * handling an exception: an unmapped following page would recurse
-         * into #PF/#DF. The shared ISR has no vector number, so the boundary
-         * case is ambiguous; fail closed as a fatal ud2 candidate rather than
-         * ever advancing past an intentional cross-page ud2. */
-        "movq %%rax, %%rcx\n\t"
-        "andl $0xFFF, %%ecx\n\t"
-        "cmpl $0xFFF, %%ecx\n\t"
-        "jne 4f\n\t"
-        "movl $0x0B0F, %%ecx\n\t"
-        "jmp 5f\n\t"
-        "4:\n\t"
-        "movzwl (%%rax), %%ecx\n\t"
-        "5:\n\t"
-        "cmpl $0x0B0F, %%ecx\n\t"
-        "popq %%rcx\n\t"
-        "popq %%rax\n\t"
-        "je 6f\n\t"
-        /* Other no-error-code faults retain the legacy recovery. */
-        "addq $2, (%%rsp)\n\t"
-        "movq $0x3, %%rax\n\t"
-        "iretq\n\t"
-        "6:\n\t"
-        /* Interrupts can arrive with either stack residue. The hook is
-         * noreturn, so align the abandoned interrupt stack dynamically. */
-        "movq (%%rsp), %%rdi\n\t"
-        "andq $-16, %%rsp\n\t"
-        "callq spl_x86_on_kernel_ud2_fault\n\t"
-        "cli\n\t"
-        "7:\n\t"
-        "hlt\n\t"
-        "jmp 7b\n\t"
-        : : : "memory"
-    );
-}
-
-/* _rich_fault_print: C-level heap-free printer called from _rich_fault_entry */
-void _rich_fault_print(uint64_t rip, uint64_t errcode, uint64_t cs,
-                        uint64_t rflags, uint64_t cr2, uint64_t cr3)
-{
-    serial_puts("\r\n[fault] *** EXCEPTION FRAME ***\r\n");
-    serial_puts("[fault] rip=");     _serial_puthex64(rip);     serial_puts("\r\n");
-    serial_puts("[fault] errcode="); _serial_puthex64(errcode); serial_puts("\r\n");
-    serial_puts("[fault] cs=");      _serial_puthex64(cs);      serial_puts("\r\n");
-    serial_puts("[fault] rflags=");  _serial_puthex64(rflags);  serial_puts("\r\n");
-    serial_puts("[fault] cr2=");     _serial_puthex64(cr2);     serial_puts("\r\n");
-    serial_puts("[fault] cr3=");     _serial_puthex64(cr3);     serial_puts("\r\n");
-    serial_puts("[fault] *** END FRAME (recovering) ***\r\n");
-}
-
-/* rt_install_rich_fault_hook — Wave 7C: called from Simple arch_init.
- *
- * Strategy: read the IDTR via sidt, decode gate 0 to find the address of
- * crt0's _fault_handler, then overwrite its first 5 bytes with a jmp rel32
- * to _rich_fault_entry. All 256 IDT vectors point at _fault_handler so this
- * upgrades ALL fault output without needing _fault_handler to be exported
- * from crt0.s and without touching the IDT entries themselves.
- *
- * The IdtGate64 struct is already defined above (rt_patch_live_idt section).
- */
-RuntimeValue rt_install_rich_fault_hook(void)
-{
-    /* Read IDTR */
-    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idtr;
-    __asm__ volatile("sidt %0" : "=m"(idtr));
-
-    if (idtr.base == 0 || idtr.limit < 15) {
-        serial_puts("[fault] WARNING: IDTR invalid, skipping hook\r\n");
-        return NIL_VALUE;
-    }
-
-    /* Decode IDT gate 0 to find the handler address (= crt0's _fault_handler).
-     * IDT gate 64-bit format (16 bytes):
-     *   [1:0]   offset_low  (bits 15:0)
-     *   [3:2]   selector
-     *   [4]     ist
-     *   [5]     type_attr
-     *   [7:6]   offset_mid  (bits 31:16)
-     *   [11:8]  offset_high (bits 63:32)
-     *   [15:12] reserved
-     */
-    IdtGate64 *idt = (IdtGate64 *)(uintptr_t)idtr.base;
-    uint64_t handler_addr =
-        ((uint64_t)idt[0].offset_low)        |
-        ((uint64_t)idt[0].offset_mid  << 16) |
-        ((uint64_t)idt[0].offset_high << 32);
-
-    if (handler_addr == 0) {
-        serial_puts("[fault] WARNING: IDT gate 0 handler is NULL, skipping hook\r\n");
-        return NIL_VALUE;
-    }
-
-    serial_puts("[fault] _fault_handler addr=");
-    _serial_puthex64(handler_addr);
-    serial_puts("\r\n");
-
-    uint8_t *target = (uint8_t *)(uintptr_t)handler_addr;
-    uint8_t *hook   = (uint8_t *)(uintptr_t)_rich_fault_entry;
-
-    /* Write: E9 <rel32> (jmp rel32, 5 bytes) */
-    int64_t rel = (int64_t)(hook - target - 5);
-    target[0] = 0xE9;
-    target[1] = (uint8_t)( rel        & 0xFF);
-    target[2] = (uint8_t)((rel >>  8) & 0xFF);
-    target[3] = (uint8_t)((rel >> 16) & 0xFF);
-    target[4] = (uint8_t)((rel >> 24) & 0xFF);
-
-    serial_puts("[fault] _fault_handler patched -> _rich_fault_entry\r\n");
-    return NIL_VALUE;
-}
-
-/* rt_dump_fault_frame — legacy stub kept for API compatibility. */
-RuntimeValue rt_dump_fault_frame(RuntimeValue vec_rv, RuntimeValue rip_rv,
-                                  RuntimeValue rsp_rv, RuntimeValue rbp_rv,
-                                  RuntimeValue rax_rv, RuntimeValue cs_rv,
-                                  RuntimeValue rflags_rv)
-{
-    (void)vec_rv; (void)rsp_rv; (void)rbp_rv; (void)rax_rv;
-    _rich_fault_print((uint64_t)rip_rv, 0, (uint64_t)cs_rv,
-                      (uint64_t)rflags_rv, 0, 0);
-    return NIL_VALUE;
-}
 
 static struct { char username[64]; char password[64]; } _auth_db[16];
 static int _auth_db_count = 0;
@@ -16437,6 +16152,16 @@ static void _x86_exec_token_complete_result(int64_t rc) {
 extern void rt_x86_ring3_resume(int64_t rc);
 extern int64_t rt_x86_ring3_resume_valid(void);
 
+/* The user program is over, by exit or by a fault. Its result goes to whoever
+ * holds the exec token (which is free again), and the kernel call that started
+ * the program returns. Comes back only if nobody waits for the program. */
+static void rt_x86_ring3_exit(int64_t status)
+{
+    if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
+    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
+        rt_x86_ring3_resume(status);
+}
+
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
 
 /* ---------------------------------------------------------------------------
@@ -16778,9 +16503,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             serial_puts("[syscall] exit status=");
             serial_put_dec((int64_t)a0);
             serial_puts("\r\n");
-            _x86_exec_token_complete_result((int64_t)a0);
-            if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
-                rt_x86_ring3_resume((int64_t)a0);
+            rt_x86_ring3_exit((int64_t)a0);
             outb(0xF4, (uint8_t)((a0 << 1) | 1));
             __asm__ __volatile__("cli; hlt");
             *out = 0; return 1;
@@ -17228,6 +16951,11 @@ int64_t rt_x86_tss_init(void) {
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
+     * kernel code only. A program starts others by path (13) and gets its rights
+     * from its launcher. */
+    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
+        return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
@@ -17290,8 +17018,16 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
+        case 57:
+            /* Parent and child would share page tables that nothing counts: the
+             * first to end frees them for both. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59:
+            /* No way yet to enter the new program: exec would free the page
+             * tables in use and return into the old one. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
          * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
          * path those two are unreachable (the process is not a scheduler Task,
@@ -19476,4 +19212,40 @@ int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
     if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
     if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
     uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}
+
+/* ---- CPU exceptions ---- */
+
+/* Called by _fault_handler (crt0.s) for every vector. `frame` is the vector and
+ * the error code (0 where the CPU gives none), then what the CPU pushed: RIP, CS,
+ * RFLAGS, RSP, SS. A user program ends with status 139, as after SIGSEGV. A fault
+ * of the kernel, or one of a program nobody waits for, stops the kernel. */
+__attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
+{
+    static int again;
+    if (again++) for (;;) __asm__ volatile("cli; hlt");
+    uint64_t cr2;
+    __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
+    int user = (frame[3] & 3) == 3;
+    _serial_puts_impl(user ? "\r\n[fault] user program vector=" : "\r\n[PANIC] kernel fault vector=");
+    serial_put_dec((int64_t)frame[0]);
+    _serial_puts_impl(" rip="); serial_put_hex(frame[2]);
+    _serial_puts_impl(" error="); serial_put_hex(frame[1]);
+    _serial_puts_impl(" cr2="); serial_put_hex(cr2);
+    if (user) {
+        _serial_puts_impl(" status=139\r\n");
+        again = 0;
+        rt_x86_ring3_exit(139);
+        _serial_puts_impl("[PANIC] nobody waits for this user program");
+    }
+    else _serial_puts_impl(" callers:");
+    for (int i = 0; !user && i < 24 && rbp >= 0x1000 && !(rbp & 7) && ((const uint64_t *)rbp)[1]; i++) {
+        _serial_puts_impl(" ");
+        serial_put_hex(((const uint64_t *)rbp)[1]);
+        uint64_t next = ((const uint64_t *)rbp)[0];
+        if (next <= rbp) break;
+        rbp = next;
+    }
+    _serial_puts_impl("\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
