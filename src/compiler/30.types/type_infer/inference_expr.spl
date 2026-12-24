@@ -635,6 +635,29 @@ impl HmInferContext:
                 (kind == "struct" or kind == "class" or kind == "enum") and name != "Option" and name != "Result"
             case _: false
 
+    me result_coalesce_type(ok_type: HirType, default_type: HirType, at: Span) -> HirType:
+        """`result ?? d` takes d for an Err and for an Ok without a value, so it
+        opens the Result and an optional payload (decision 25). The form hides
+        the error value; a warning now, refused later."""
+        self.report_array_elem_message("[W-RESULT-COALESCE] `??` on a Result in function '{self.current_fn_name}' drops the error value; write `result.ok ?? d`, or match Ok/Err", at)
+        val ok_resolved = self.resolve(ok_type)
+        val payload = match ok_resolved.kind:
+            case Optional(inner): self.resolve(inner)
+            case _: ok_resolved
+        val default_ = self.resolve(default_type)
+        # An optional default keeps the value optional, as for `T? ?? T?`.
+        val default_value = match default_.kind:
+            case Optional(inner): inner
+            case _: default_
+        val result = match default_.kind:
+            case Optional(_): default_
+            case _: payload
+        match self.unify(payload, default_value):
+            case Ok(_): self.resolve(result)
+            case Err(e):
+                self.error(e)
+                payload
+
     me report_array_elem_message(message: text, at: Span):
         for prior in self.errors:
             match prior:
@@ -1863,6 +1886,9 @@ impl HmInferContext:
                                                 match self.unify(left_inner, resolved_right):
                                                     case Ok(_): Ok(self.resolve(left_inner))
                                                     case Err(_): Err(TypeInferError.Mismatch(expected: left_inner, found: resolved_right, span: span))
+                                    case HirTypeKind.Result(ok_type, _): Ok(self.result_coalesce_type(ok_type, right_ty, span))
+                                    case Named(sym, args) if args.len() == 2 and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result":
+                                        Ok(self.result_coalesce_type(args[0], right_ty, span))
                                     case _: Ok(resolved_left)
                             case Err(e): Err(e)
                     case Err(e): Err(e)
