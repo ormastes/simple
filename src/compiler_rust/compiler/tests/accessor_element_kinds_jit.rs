@@ -62,3 +62,22 @@ fn a_tested_binding_of_every_element_kind_agrees_with_the_interpreter() {
 fn if_val_and_coalesce_over_an_optional_dict_give_the_dict() {
     assert_eq!(jit("repro/boot_seed/if_val_over_optional_dict"), "dict 1\ncoalesce 1");
 }
+
+/// `unwrap_or` on a tested binding of a Result stays the default for an absent
+/// element; it is not `Result.unwrap_or`.
+#[test]
+fn unwrap_or_on_a_result_binding_is_the_default_for_an_absent_element() {
+    let path = "compiler/seed_group2/empty_accessor/result_default";
+    let expected = "5\nResult::Ok(7)\nResult::Ok(7)\nResult::Ok(1)\nResult::Ok(2)";
+    assert_eq!(interpreted(path), expected);
+    assert_eq!(jit(path), expected);
+}
+
+#[test]
+fn unwrap_or_with_a_default_of_another_type_is_refused() {
+    let ast = Parser::new(&source("compiler/seed_group2/empty_accessor/result_default_of_other_type"))
+        .parse()
+        .expect("parse");
+    let error = hir::lower(&ast).expect_err("refused").to_string();
+    assert!(error.contains("SPL-PAT-001"), "{error}");
+}

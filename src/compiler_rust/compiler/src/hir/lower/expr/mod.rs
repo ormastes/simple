@@ -369,12 +369,13 @@ impl Lowerer {
 
     /// The element type behind `ty` (`T` or `T?`) answers `method` itself:
     /// it declares the method, or it is a `Result` and the method is one of
-    /// `Result` (every Option reader but the two presence tests).
+    /// `Result` (every Option reader but the two presence tests and
+    /// `unwrap_or`, which stays the default for an absent element).
     fn element_answers(&self, ty: TypeId, method: &str) -> bool {
         let element = self.module.types.optional_inner(ty).unwrap_or(ty);
         let result_method = matches!(
             method,
-            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "and_then" | "or_else"
+            "unwrap" | "expect" | "unwrap_or_else" | "unwrap_or_default" | "and_then" | "or_else"
         );
         self.has_declared_user_method(element, method)
             || (result_method && matches!(self.module.types.get(element), Some(HirType::Enum { name, .. }) if name == "Result"))
