@@ -1,6 +1,6 @@
 # Native: `S(b: 1, v)` stops when `v = xs.get(0)` is absent and goes to an optional field
 
-**Status:** OPEN (P1) until the repair lands. On release since #20467.
+**Status:** VERIFICATION PENDING (P1), repaired in source; a Phase 3 compiler has to confirm it. On release since #20467.
 
 ```simple
 struct S:

@@ -1,6 +1,6 @@
 # The scan of constructors records one instance's class for a field of a bare type parameter
 
-**Status:** OPEN (P2) until the repair lands. Found in the review of #20484.
+**Status:** VERIFICATION PENDING (P2), repaired in source; a Phase 3 compiler has to confirm it. Found in the review of #20484.
 
 The scan before lowering (`prescan_expr_for_struct_types`, `src/compiler/50.mir/_MirLowering/module_lowering.spl`) recorded `Font`
 for `v: T` after `Box(v: Font(..))`, although every instance of `Box` shares the table. The literal lowering leaves the class of a

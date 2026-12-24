@@ -1,6 +1,6 @@
 # The scan of constructors counts a ..base spread as a positional argument
 
-**Status:** OPEN (P2) until the repair lands. Found in the review of #20484.
+**Status:** VERIFICATION PENDING (P2), repaired in source; a Phase 3 compiler has to confirm it. Found in the review of #20484.
 
 The scan before lowering (`prescan_expr_for_struct_types`, `src/compiler/50.mir/_MirLowering/module_lowering.spl`) records which
 class each record field holds. It kept a `..base` spread in its list of positional arguments; the literal lowering takes it out.
