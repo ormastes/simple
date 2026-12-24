@@ -2763,6 +2763,8 @@ pub fn build_cache_persist(cache: BuildCache, publish_receipt: bool = true) -> b
     persisted
 
 var _g_build_cache_tombstones: Dict<text, bool> = {}
+# cache path -> snapshot root of the tree this process builds
+var _g_build_cache_scv_roots: Dict<text, text> = {}
 var _g_build_cache_invalidated: Dict<text, bool> = {}
 
 fn _build_cache_mark_tombstone_v1(cache_path: text, source: text):
@@ -2817,6 +2819,14 @@ fn build_cache_persist_unscoped_v1(cache: BuildCache, publish_receipt: bool) -> 
                 merged_entries[disk_src] = on_disk.entries[disk_src]
                 if on_disk.fingerprints.contains_key(disk_src):
                     merged_fps[disk_src] = on_disk.fingerprints[disk_src]
+        # An entry of an older source tree was loaded, never made, by this
+        # process. Gone from disk means another worker moved it: leave it out.
+        if _g_build_cache_scv_roots.contains_key(cache.cache_path):
+            for mem_src in cache.entries.keys():
+                val tree_root = native_scv_snapshot_root_v1(mem_src)
+                if tree_root != "" and tree_root != _g_build_cache_scv_roots[cache.cache_path] and not on_disk.entries.contains_key(mem_src):
+                    merged_entries.remove(mem_src)
+                    merged_fps.remove(mem_src)
     val next_version = base_version + 1
     var lines: [text] = [
         "version: {next_version}",
@@ -2933,7 +2943,7 @@ pub fn build_cache_module_witness(cache: BuildCache, source: text) -> text:
 
 export native_module_cache_shadow_mismatch_v1, build_cache_module_witness
 
-pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]) -> i64:
+pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text], scope_root: text) -> i64:
     """Move every BuildCache entry recorded under a PRIOR SCV snapshot
     revision onto the current snapshot path of the same file (#5797), in ONE
     pass before the native reuse loop (so dependency entries are already
@@ -2944,14 +2954,20 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
     fold are kept, so build_cache_entry_is_valid still requires the current
     bytes to hash to the recorded content and the caller still requires a
     witness and capsule-receipt match. Dependency paths are rebased onto the
-    new root. A file with more than one prior-revision entry fails closed.
-    Returns the number of entries moved."""
+    new root. Returns the number of entries moved.
+    Only entries whose objects lie in `scope_root` count: another cache folder
+    holds the objects of other settings. The old key goes out of the manifest,
+    else the next build finds two entries for the file. Where a manifest still
+    has several, none is trusted and all go."""
     # Fast exit when every requested snapshot source is already present in
     # `cache.entries`, avoiding repeated O(entries) dictionary allocations
     # across staged native-codegen batches.
     var needs_rebind = false
     for source in sources:
-        if native_scv_snapshot_root_v1(source) != "" and not cache.entries.contains_key(source):
+        val source_root = native_scv_snapshot_root_v1(source)
+        if source_root != "":
+            _g_build_cache_scv_roots[cache.cache_path] = source_root
+        if source_root != "" and not cache.entries.contains_key(source):
             needs_rebind = true
             break
     if not needs_rebind:
@@ -2959,7 +2975,9 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
     # neutral key -> prior-revision keys (index once: O(entries + sources)).
     var by_neutral: {text: [text]} = {}
     for key in cache.entries.keys():
-        if native_scv_snapshot_root_v1(key) != "":
+        val outputs = cache.entries[key].outputs
+        if native_scv_snapshot_root_v1(key) != "" and outputs.len() > 0 and
+                outputs.all(\output: output.starts_with(scope_root + "/")):
             val neutral = native_object_source_key_v1(key)
             var bucket: [text] = []
             if by_neutral.contains_key(neutral):
@@ -2975,13 +2993,18 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
         if not by_neutral.contains_key(neutral):
             continue
         val bucket = by_neutral[neutral]
-        if bucket.len() != 1:
-            continue
         val found = bucket[0]
         val old_root = native_scv_snapshot_root_v1(found)
         if old_root == new_root or not cache.entries.contains_key(found):
             continue
         val entry = cache.entries[found]
+        for old_key in bucket:
+            cache.entries.remove(old_key)
+            cache.fingerprints.remove(old_key)
+            _build_cache_mark_tombstone_v1(cache.cache_path, old_key)
+            cache.pruned_tombstones[old_key] = true
+        if bucket.len() != 1:
+            continue
         var dependencies: [text] = []
         for dependency in entry.dependencies:
             dependencies.push(native_scv_snapshot_rebase_v1(dependency, old_root, new_root))
@@ -2989,8 +3012,6 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
             content_hash: entry.fingerprint.content_hash,
             modified_time: entry.fingerprint.modified_time,
             size: entry.fingerprint.size)
-        cache.entries.remove(found)
-        cache.fingerprints.remove(found)
         _build_cache_clear_tombstone_v1(cache.cache_path, source)
         if cache.pruned_tombstones.contains_key(source):
             cache.pruned_tombstones.remove(source)

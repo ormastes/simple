@@ -4,6 +4,7 @@ use compiler.common.driver_source_file.{SourceFile}
 #
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.mir.mir_verify.{mir_verify_module, mir_verify_finding_is_mandatory_v1}
+use compiler.driver.driver_hir_pipeline_passes.{print_gate_warnings_v1}
 use compiler.mir.mir_verify_levels.{mir_verify_levels_from_env, mir_verify_warning_cap}
 use compiler.driver.driver_pass_receipt.{PassReceipt, record_pass_receipt}
 use compiler.common.assurance.warning_phase.{warning_phase_enabled_for_value, warning_phase_env_var_name}
@@ -489,6 +490,23 @@ fn _append_mir_advisories(dest: [MirError], src: [MirError]) -> [MirError]:
         out.push(src[i])
         i = i + 1
     out
+
+# reason: module and place are printed text, like every line of a build log.
+@allow(primitive_api)
+pub fn print_mir_warning_advisories_v1(module: text, advisories: [MirError], start: i64):
+    """Print the `W-` advisories one module added since `start`, with the count
+    line of the type gate. `driver_collect_mir_advisories` only collects them in
+    `ctx.warnings`, which no build prints."""
+    var lines: [text] = []
+    for i in start..advisories.len():
+        val advisory: MirError = advisories[i]
+        val code = _mir_advisory_code(advisory.message)
+        if not code.starts_with("W-"): continue
+        var place = "0:0"
+        if val span = advisory.span: place = "{span.line}:{span.col}"
+        val said = advisory.message.substring(code.byte_len() + 1).trim()
+        lines.push("[mir] {module}: {place}: [{code}] {said}")
+    print_gate_warnings_v1(module, lines)
 
 fn driver_collect_mir_advisories(ctx: CompileContext, advisories: [MirError]):
     """Report MIR lowering advisories (`MirLowering.mir_advisories`:
@@ -1603,6 +1621,7 @@ impl CompilerDriver:
                 print "[mir-slow] dt_ms={entry_lower_ms} module=app.cli.bootstrap_main"
             driver_trace_module_mir_errors("app.cli.bootstrap_main", bootstrap_hir.path,
                 bootstrap_lowering.errors, 0)
+            print_mir_warning_advisories_v1("app.cli.bootstrap_main", bootstrap_lowering.mir_advisories, 0)
             bootstrap_mir.name = "app.cli.bootstrap_main"
             self.ctx.mir_modules["app.cli.bootstrap_main"] = bootstrap_mir
             self.ctx.set_bootstrap_entry_mir("app.cli.bootstrap_main", bootstrap_mir)
@@ -1656,6 +1675,7 @@ impl CompilerDriver:
             # (native_build_entry_struct_construction_buildfail_2026-07-20).
             # Guard: test/03_system/native/struct_construct_native.spl.
             var direct_lowering = mir_lowering_for_target(SymbolTable.new(), collection_target)
+            direct_lowering.mark_field_access = self.ctx.marks_field_access()
             direct_lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
             direct_lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
             direct_lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
@@ -2246,6 +2266,7 @@ impl CompilerDriver:
                         if val present_direct_hir = direct_hir:
                             direct_lowering.symbols = present_direct_hir.symbols
                         val module_errors_before = direct_lowering.errors.len()
+                        val module_advisories_before = direct_lowering.mir_advisories.len()
                         if not first_actual_module_logged:
                             log_build_progress("mir", "modules", 0,
                                 mir_source_indices.len(),
@@ -2288,6 +2309,7 @@ impl CompilerDriver:
                             print "[mir-slow] dt_ms={module_lower_ms} module={name_direct}"
                         driver_trace_module_mir_errors(name_direct, src_direct.path,
                             direct_lowering.errors, module_errors_before)
+                        print_mir_warning_advisories_v1(name_direct, direct_lowering.mir_advisories, module_advisories_before)
                         if scoped_entry.is_err():
                             # Fail closed: the scope has already been ended, so the
                             # arena (including the module we would have returned) is
@@ -2465,6 +2487,7 @@ impl CompilerDriver:
         # native_build_entry_struct_construction_buildfail_2026-07-20, so the
         # nil-fill landmine was still live on this fallback path).
         var lowering = mir_lowering_for_target(SymbolTable.new(), collection_target)
+        lowering.mark_field_access = self.ctx.marks_field_access()
         lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
         lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
         lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
@@ -2541,6 +2564,7 @@ impl CompilerDriver:
                         return false
                     continue
                 val module_errors_before = lowering.errors.len()
+                val module_advisories_before = lowering.mir_advisories.len()
                 # This loop lowers every module as an entry; only the
                 # program's own script runs its synthetic `main`.
                 lowering.script_main_never_runs = self.ctx.mir_feed_modules.len() > 1 and
@@ -2548,6 +2572,7 @@ impl CompilerDriver:
                 val scoped_fallback = lowering.lower_module_transient_scoped(hir_module, self.ctx.mir_feed_modules, true)
                 driver_trace_module_mir_errors(name, typed_hir_module.path,
                     lowering.errors, module_errors_before)
+                print_mir_warning_advisories_v1(name, lowering.mir_advisories, module_advisories_before)
                 if scoped_fallback.is_err():
                     # Arena already aborted: record and return, never continue.
                     log_phase("aot:lower_to_mir:transient_scope_failed module={name}")

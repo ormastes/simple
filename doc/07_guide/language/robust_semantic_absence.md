@@ -203,6 +203,24 @@ fn execute(cmd: Command<Ready>) -> Completion
 
 The representation must be backed by real all-path proof and private constructors. A later `Ready` method cannot simply call `.assume_init()` on unverified memory. If an asynchronous DMA engine can revoke the state, the proof must be invalidated or replaced with a runtime enum; retaining a stale static handle is an error.
 
+## A dictionary key is never absent
+
+An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type
+`K?` gives the warning `W-DICT-OPTIONAL-KEY` (an error later) at a read, a store, a method, `in` and a literal. Say
+what the absent case means instead:
+
+```simple
+if val k = key:            # do nothing for an absent key
+    d[k] = v
+val v = d[key ?? "none"]   # use a key of your own
+val w = d[key.unwrap()]    # it cannot be absent here; stops if it is
+```
+
+A guard is `.is_some()`, `.is_none()` or `.?`, not `!= nil`. `Dict<K?, V>` is refused as a type too: use an enum key, or
+keep the value for the absent case beside the dictionary. A struct key with an optional field is an ordinary value.
+Where the key type is not known at compile time the operation is to stop at run time; which lanes do so already is in
+`doc/08_tracking/bug/dict_absent_key_differs_per_lane_2026-12-24.md`.
+
 ## Migration checklist
 
 Before changing an existing public declaration:

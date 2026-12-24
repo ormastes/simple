@@ -1,6 +1,6 @@
 # Native code takes the type of the first arm of an `if` or `match` expression
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** OPEN (P1). Two shapes of literal arms beside a `u64` are still signed (24 Dec 2026)
 **Date:** 2026-12-23
 
 ## What goes wrong
