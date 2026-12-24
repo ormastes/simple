@@ -179,7 +179,7 @@ function startDaemon() {
       launchDaemonSpl = stagedDaemon;
     }
   }
-  daemonProc = spawn(RUNNER.bin, [launchDaemonSpl, "--mode=interpreter", "--memory-limit=2G"], {
+  daemonProc = spawn(RUNNER.bin, [launchDaemonSpl, "--mode=interpreter"], {
     cwd: RUNNER.overlayRoot,
     env,
     stdio: ["ignore", "pipe", "pipe"],
