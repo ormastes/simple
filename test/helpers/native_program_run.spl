@@ -21,6 +21,16 @@ use compiler.backend.llvm_capability.{find_clang_portable}
 
 pub fn native_program_output(source: text, name: text) -> text:
     """What the program prints, or the first error (not a warning) with the step that gave it."""
+    val failed = native_program_build(source, name)
+    if failed != "": failed else: native_program_run_case(name, 0)
+
+pub fn native_program_run_case(name: text, case_: i64) -> text:
+    """Run a built program; `extern fn native_program_case() -> i64` gives it the number."""
+    val (out, err, rc) = process_run_timeout(cwd_process() + "/build/test/native_program_run/" + name + "/main.exe", [case_.to_text()], 60000)
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+
+pub fn native_program_build(source: text, name: text) -> text:
+    """Build `source`; "" or the first error (not a warning) with the step that gave it."""
     val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
     if parser_has_errors():
         return "parse: " + parser_get_errors().join("; ")
@@ -38,15 +48,20 @@ pub fn native_program_output(source: text, name: text) -> text:
     val ir = llvm.translate_module(mir)
     if llvm.codegen_errors.len() > 0:
         return "llvm: " + llvm.codegen_errors[0]
-    native_ir_output([ir], name)
+    native_ir_build([ir], name)
 
 pub fn native_ir_output(irs: [text], name: text) -> text:
     """What the linked LLVM modules `irs` print, or the first error with its step."""
+    val failed = native_ir_build(irs, name)
+    if failed != "": failed else: native_program_run_case(name, 0)
+
+fn native_ir_build(irs: [text], name: text) -> text:
+    """Link the LLVM modules `irs`; "" or the first error with its step."""
     val root = cwd_process()
     val dir = root + "/build/test/native_program_run/" + name
     if not dir_create_all(dir):
         return "cannot create " + dir
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nstatic long long run_case;\nlong long native_program_case(void) \{ return run_case; \}\nint main(int argc, char **argv) \{ run_case = argc > 1 ? atoll(argv[1]) : 0; return (int)__simple_main(); \}\n"
     if not file_write(dir + "/shim.c", shim):
         return "cannot write to " + dir
     var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
@@ -63,7 +78,4 @@ pub fn native_ir_output(irs: [text], name: text) -> text:
     if clang == "":
         return "clang: not found"
     val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
-    if crc != 0:
-        return "clang: " + cerr
-    val (out, err, rc) = process_run_timeout(dir + "/main.exe", [], 60000)
-    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+    if crc != 0: "clang: " + cerr else: ""
