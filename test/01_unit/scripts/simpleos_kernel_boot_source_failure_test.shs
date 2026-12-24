@@ -1,11 +1,33 @@
 #!/bin/sh
 # Runs an x86-64 kernel build script with a stand-in compiler that reports a
 # boot source which did not compile, yet succeeds, as native-build does.
-# Usage: simpleos_kernel_boot_source_failure_test.shs <desktop|components> <broken|loader|clean>
+# Usage: simpleos_kernel_boot_source_failure_test.shs <desktop|components|piped> <broken|loader|clean>
+#        simpleos_kernel_boot_source_failure_test.shs callers all
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/boot-source.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+if [ "$1" = callers ]; then
+    # Every script that lets a kernel link with stubs builds it through the wrapper.
+    # check-simpleos-qemu-host-gpu-2d.shs is no such script: it forbids the stubs.
+    cd "$root"
+    seen=0 bad=0
+    for script in $(grep -rl 'SIMPLE_ALLOW_FREESTANDING_STUBS=1' scripts); do
+        [ "$script" != scripts/check/check-simpleos-qemu-host-gpu-2d.shs ] || continue
+        found=$(awk '/^ *#/ { next } /SIMPLE_ALLOW_FREESTANDING_STUBS=1/ { stubs = NR }
+            stubs && NR - stubs <= 8 && /" native-build/ {
+                print /simpleos-kernel-native-build\.shs "/ ? "good" : "bad"; stubs = 0 }' "$script")
+        case "$found" in
+            '') ;;
+            *bad*) echo "$script: kernel build without the wrapper"; bad=1 ;;
+            *) seen=$((seen + 1)) ;;
+        esac
+    done
+    echo "$seen scripts build a kernel through the wrapper"
+    [ "$bad" = 0 ] && [ "$seen" -ge 36 ]
+    exit
+fi
 
 case "$2" in
     broken) line='  ERROR: failed to compile /x/boot/rt_extras.c (exit=Some(1))' ;;
@@ -15,10 +37,30 @@ case "$2" in
 esac
 cat >"$work/simple" <<EOF
 #!/bin/sh
-echo '$line'
+echo 'plain output'
+echo '$line' >&2
 while [ \$# -gt 0 ]; do [ "\$1" = -o ] && echo kernel >"\$2"; shift; done
 EOF
 chmod +x "$work/simple"
+
+if [ "$1" = piped ]; then
+    # Most callers pipe the output, lose the status and look for the kernel.
+    out=$work/out.txt err=$work/err.txt kernel=$work/kernel.elf
+    sh "$root/scripts/lib/simpleos-kernel-native-build.shs" "$work/simple" native-build \
+        -o "$kernel" --log off 2>"$err" | cat >"$out"
+    cat "$out" "$err"
+    [ "$(cat "$out")" = 'plain output' ] || { echo "FAIL: standard output changed"; exit 1; }
+    if [ "$2" = broken ]; then
+        [ ! -e "$kernel" ] && grep -q 'did not compile: /x/boot/rt_extras.c' "$err"
+    else
+        [ -e "$kernel" ] && ! grep -q 'did not compile' "$err"
+    fi
+    # The status of the compiler itself gets through.
+    rc=0
+    sh "$root/scripts/lib/simpleos-kernel-native-build.shs" sh -c 'exit 7' || rc=$?
+    [ "$rc" -eq 7 ]
+    exit
+fi
 
 case "$1" in
     desktop) set -- build-simpleos-x86-64-desktop-engine2d-kernel.shs "$2" ;;

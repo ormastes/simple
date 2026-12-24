@@ -9,6 +9,8 @@
 
 SAME_TYPE(rt_print_str, void (*)(const char *, int64_t));
 SAME_TYPE(rt_println_str, void (*)(const char *, int64_t));
+SAME_TYPE(rt_panic, void (__attribute__((noreturn)) *)(const char *, int64_t));
+SAME_TYPE(__simple_intrinsic_bounds_check, int64_t (*)(int64_t, int64_t));
 
 #if defined(__i386__)
 /* Text and array handles that compiled code passes as a pointer. */
