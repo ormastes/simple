@@ -1,0 +1,192 @@
+"""
+# element.animate: page time, element lifetime and input checks
+
+What `element.animate()` does around the animation itself: which document time
+it starts at in timers and input handlers, when animations of removed elements
+are released, which values it rejects, and which pages load the API at all.
+The animation behaviour is in `web_animations_api_spec.spl`.
+
+@cover src/lib/gc_async_mut/web/browser_session.spl
+@cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _value_text(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Number(n): "{n}"
+        JsValue.Undefined: "undefined"
+        _: "[object]"
+
+# @step: Open the page, run each step: a script, "adv:N" (16 ms frames) "jump:N" (one advance) or "click:id" (host input).
+fn run_fx(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + step_src.slice(4, step_src.len()).to_int() ?? 0
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("jump:"):
+            now = now + step_src.slice(5, step_src.len()).to_int() ?? 0
+            session.advance_time(now)
+        elif step_src.starts_with("click:"):
+            val _ = session.dispatch_dom_event(step_src.slice(6, step_src.len()), "click", true, true)
+        elif step_src.starts_with("rendered:"):
+            last = "{session.render_html_document().contains(step_src.slice(9, step_src.len()))}"
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _value_text(v)
+                Err(e): return "Error: {e}"
+    last
+
+val _TWO = r"<div id='a' style='opacity:1'>x</div><div id='b' style='opacity:1'>y</div>"
+
+describe "Document time in page callbacks":
+    it "starts at the current time inside a timer after an idle gap":
+        step("Let one advance reach a 500 ms timer that starts an animation")
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var x = null; var seen = ''; setTimeout(function () { x = a.animate([{ opacity: 0 }, { opacity: 1 }], 100); seen = String(document.timeline.currentTime); }, 500); 'set'",
+            "jump:500", r"[seen, x.startTime, x.currentTime, x.playState].join(',')"
+        ])
+        expect(got).to_equal("500,500,0,running")
+
+    it "uses each timer's own due time when one advance runs several":
+        val got = run_fx(_TWO, [
+            r"var log = []; setTimeout(function () { log.push(document.timeline.currentTime); }, 200); setTimeout(function () { log.push(document.timeline.currentTime); }, 700); 'set'",
+            "jump:1000", r"log.join(',')"
+        ])
+        expect(got).to_equal("200,700")
+
+    it "starts at the current time inside a click handler":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var x = null; a.addEventListener('click', function () { x = a.animate([{ opacity: 0 }, { opacity: 1 }], 100); }); setTimeout(function () { a.click(); }, 300); 'set'",
+            "jump:300", "adv:16", r"[x.startTime, x.currentTime, x.playState].join(',')"
+        ])
+        expect(got).to_equal("300,16,running")
+
+    it "starts at the current time for real input":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var x = null; a.addEventListener('click', function () { x = a.animate([{ opacity: 0 }, { opacity: 1 }], 100); }); 'set'",
+            "jump:300", "click:a", "adv:16", r"[x.startTime, x.currentTime, x.playState].join(',')"
+        ])
+        expect(got).to_equal("300,16,running")
+
+val _KEEP30 = r"for (var i = 0; i < 30; i = i + 1) { els[i].animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); } 'anim'"
+
+describe "Animations of removed elements":
+    it "releases finished filling animations when their elements are removed":
+        val got = run_fx(_TWO, [
+            r"var els = []; for (var i = 0; i < 30; i = i + 1) { var d = document.createElement('div'); document.body.appendChild(d); els.push(d); } 'made'",
+            _KEEP30, "adv:48",
+            r"for (var i = 0; i < 30; i = i + 1) { els[i].remove(); } els = null; 'removed'",
+            "adv:16", r"String(__simple_waapi_all.length) + ',' + document.__simple_waapi_css.length"
+        ])
+        expect(got).to_equal("0,0")
+
+    it "releases them when innerHTML replaces the elements":
+        val got = run_fx(r"<div id='box'><p id='p'>x</p></div>", [
+            r"document.getElementById('p').animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); 'anim'",
+            "adv:32", r"document.getElementById('box').innerHTML = '<i>new</i>'; 'gone'",
+            "adv:16", r"String(__simple_waapi_all.length) + ',' + document.__simple_waapi_css.length"
+        ])
+        expect(got).to_equal("0,0")
+
+    it "applies a finished fill once a detached element is inserted":
+        step("Finish an animation on an element outside the document, then insert it")
+        val got = run_fx(_TWO, [
+            r"var a = document.createElement('div'); var x = a.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); 'anim'",
+            "adv:48", r"var n = __simple_waapi_all.length; document.body.appendChild(a); 'in'", "adv:16",
+            r"[n, x.playState, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("0,finished,0.5")
+
+    it "applies it when an ancestor is inserted":
+        val got = run_fx(_TWO, [
+            r"var box = document.createElement('div'); var p = document.createElement('p'); box.appendChild(p); p.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); 'anim'",
+            "adv:48", r"document.body.appendChild(box); 'in'", "adv:16", r"getComputedStyle(p).opacity"
+        ])
+        expect(got).to_equal("0.5")
+
+    it "keeps the fill of an element moved within one task":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('b'); a.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); 'anim'",
+            "adv:32", r"a.remove(); document.body.appendChild(a); 'moved'", "adv:16", r"getComputedStyle(document.getElementById('b')).opacity"
+        ])
+        expect(got).to_equal("0.5")
+
+    it "keeps an endless animation in step while the element is away":
+        val got = run_fx(_TWO, [
+            r"var a = document.createElement('div'); a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100, iterations: Infinity }); 'anim'",
+            "adv:112", r"var n = __simple_waapi_all.length; document.body.appendChild(a); 'in'", "adv:16",
+            r"n + ',' + getComputedStyle(a).opacity"
+        ])
+        expect(got).to_equal("0,0.28")
+
+    it "drops a replaced animation of a detached element":
+        val got = run_fx(_TWO, [
+            r"var a = document.createElement('div'); a.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); 'one'",
+            "adv:48", r"a.animate([{ opacity: 0 }, { opacity: 0.25 }], { duration: 16, fill: 'forwards' }); 'two'", "adv:48",
+            r"document.body.appendChild(a); 'in'", "adv:16", r"__simple_waapi_all.length + ',' + getComputedStyle(a).opacity"
+        ])
+        expect(got).to_equal("1,0.25")
+
+    it "can cancel and replay an animation while the element is away":
+        val got = run_fx(_TWO, [
+            r"var a = document.createElement('div'); var x = a.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 16, fill: 'forwards' }); var y = a.animate([{ width: '1px' }, { width: '10px' }], { duration: 16, fill: 'forwards' }); 'anim'",
+            "adv:48", r"x.cancel(); y.play(); 'changed'", "adv:48",
+            r"document.body.appendChild(a); 'in'", "adv:16", r"[__simple_waapi_all.length, x.playState, y.playState, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("1,idle,finished,1")
+
+describe "Numbers and text from the page":
+    it "holds the first keyframe for an infinite duration":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var x = a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: Infinity }); 'set'",
+            "adv:48", r"[x.playState, x.currentTime, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("running,48,0")
+
+    it "rejects non-finite and invalid timing values":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var f = [{ opacity: 0 }, { opacity: 1 }]; var log = []; function t(fn) { try { fn(); log.push('ok'); } catch (e) { log.push(e.name); } }",
+            r"t(function () { a.animate(f, { duration: NaN }); }); t(function () { a.animate(f, { duration: '100' }); }); t(function () { a.animate(f, { duration: 100, delay: Infinity }); }); t(function () { a.animate(f, { duration: 100, endDelay: NaN }); }); t(function () { a.animate(f, { duration: 100, direction: 'normal\u001f' }); }); t(function () { a.animate(f, { duration: 100, fill: 'x' }); }); t(function () { a.animate(f, { duration: 100, easing: 'bouncy' }); }); 'ran'",
+            r"var x = a.animate(f, { duration: 100, iterations: Infinity }); t(function () { x.playbackRate = Infinity; }); t(function () { x.updatePlaybackRate(NaN); }); t(function () { x.currentTime = Infinity; }); t(function () { x.startTime = NaN; }); log.join(',') + ',' + x.playState"
+        ])
+        expect(got).to_equal("TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,running")
+
+    it "accepts every valid easing form":
+        val got = run_fx(_TWO, [
+            r"var a = document.getElementById('a'); var bad = ''; ['linear', 'ease', 'ease-in-out', 'step-end', 'steps(3, end)', 'cubic-bezier(0.1, 0.7, 1, 0.1)', ' EASE-IN '].forEach(function (e) { try { a.animate([{ opacity: 0, easing: e }, { opacity: 1 }], { duration: 10, easing: e }); } catch (x) { bad = bad + e; } }); 'bad:' + bad"
+        ])
+        expect(got).to_equal("bad:")
+
+    it "keeps later animations working after a value that opens a comment or string":
+        for value in ["0 /*", "0 \"", "0 (", "0 \\\\"]:
+            val got = run_fx(_TWO, [
+                "var a = document.getElementById('a'); var b = document.getElementById('b'); a.animate({{ opacity: ['" + value + "', 1] }}, 100); b.animate([{{ opacity: 0 }}, {{ opacity: 1 }}], 100); 'set'",
+                "adv:48", r"getComputedStyle(b).opacity"
+            ])
+            expect(value + " " + got).to_equal(value + " 0.48")
+
+fn activated(script: text) -> text:
+    # The name is split so that the probe does not activate the API itself.
+    run_fx(_TWO, [script, "adv:16", r"typeof document['time' + 'line']"])
+
+describe "Activation":
+    it "stays off for a page function called animate":
+        expect(activated(r"function animate() { requestAnimationFrame(animate); } animate(); 'set'")).to_equal("undefined")
+        expect(activated(r"var c = '.animate-in .animated'; c")).to_equal("undefined")
+
+    it "turns on for every way to reach element.animate":
+        expect(activated(r"document.getElementById('a').animate({ opacity: 0 }, 1); 'set'")).to_equal("object")
+        expect(activated(r"var k = 'animate'; 'set'")).to_equal("object")
+        expect(activated(r"if (document.body.animate) { } 'set'")).to_equal("object")

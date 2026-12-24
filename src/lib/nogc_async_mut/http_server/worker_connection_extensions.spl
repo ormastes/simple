@@ -79,17 +79,8 @@ impl Worker:
                 else:
                     self.close_connection(fd)
             else:
-                val is_tls = self.tls_sessions.contains_key(fd)
-                if is_h2 or is_tls:
-                    val raw_bytes = self.driver.poll_recv_bytes(completion_index)
-                    self.handle_recv(fd, "", raw_bytes, now)
-                else:
-                    val data = self.driver.poll_data(completion_index)
-                    if data.starts_with("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"):
-                        val raw_bytes = self.driver.poll_recv_bytes(completion_index)
-                        self.handle_recv(fd, data, raw_bytes, now)
-                    else:
-                        self.handle_recv(fd, data, [], now)
+                # Never poll_data: it is "" when one byte is not UTF-8.
+                self.handle_recv(fd, self.driver.poll_recv_bytes(completion_index), now)
 
         elif typ == OP_SEND:
             # Check if there's a pending sendfile for this fd
@@ -141,7 +132,7 @@ impl Worker:
                     status.send("protocol:http-h1")
             self.handle_send_complete(fd, now)
 
-    pub(package) me handle_recv(fd: i64, data: text, raw_bytes: [u8], now: i64):
+    pub(package) me handle_recv(fd: i64, raw_bytes: [u8], now: i64):
         """Handle data received on a connection.
 
         When a TLS session exists for this fd, raw bytes are accumulated in the
@@ -272,7 +263,7 @@ impl Worker:
             if not self.connections.contains_key(fd):
                 return
             var c_tls = self.connections[fd]
-            val action_tls = c_tls.on_data_received(plaintext_all, now)
+            val action_tls = c_tls.on_bytes_received(tls_wire_to_bytes(plaintext_all), now)
             self.connections[fd] = c_tls
             match action_tls:
                 ConnectionAction.ContinueReading:
@@ -301,7 +292,7 @@ impl Worker:
             return
 
         var c = self.connections[fd]
-        val action = c.on_data_received(data, now)
+        val action = c.on_bytes_received(raw_bytes, now)
         self.connections[fd] = c
 
         match action:
