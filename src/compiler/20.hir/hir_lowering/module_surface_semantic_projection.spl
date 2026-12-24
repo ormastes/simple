@@ -4,7 +4,7 @@
 # scalar limbs.
 
 use compiler.frontend.parser_types.*
-use compiler.frontend.parser_types_expr.{parser_type_kind_named_name}
+use compiler.frontend.parser_types_expr.{ExprKind, parser_type_kind_named_name}
 use compiler.frontend.generated.ast_semantic_value.{ast_semantic_hash_seed, ast_semantic_hash_seed_bounded_v2, AST_SEMANTIC_MAX_NODES_V2, AST_SEMANTIC_MAX_DEPTH_V2, AST_SEMANTIC_MAX_BYTES_V2, ast_semantic_hash_finish, ast_semantic_encode_expr, ast_semantic_encode_stmt, ast_semantic_encode_type}
 use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
 use compiler.common.dependency.visibility.{Visibility}
@@ -373,6 +373,30 @@ fn _surface_contract(seed: ModuleSurfaceProjectionState, value: ContractBlock) -
     if digest.bounded_v2 and not digest.cacheable: return digest
     _surface_fold(digest, "contract-proof-uses", value.proof_uses)
 
+# @allow(primitive_api) yes/no predicate over one parsed declaration; the surface stores the answer as a flag
+pub fn module_surface_calls_unannotated_param_v1(function_: ParserFunction) -> bool:
+    """A one-statement body that calls its own unannotated parameter
+    (`fn apply(f, x): f(x)`). The declaring module gives `f` a function type
+    (`dynamic_callback_param_type`), not `any`, and an importer must not take
+    the parameters for `any`. A body the parser left out answers true."""
+    if not function_.params.any(\p: not p.has_type_ and not p.has_default):
+        return false
+    if function_.body.stmts.len() != 1:
+        return function_.body.stmts.len() == 0 and not function_.is_extern
+    match function_.body.stmts[0].kind:
+        case StmtKind.Expr(tail):
+            match tail.kind:
+                case ExprKind.Call(callee, _):
+                    match callee.kind:
+                        case ExprKind.Ident(name):
+                            for param in function_.params:
+                                if param.name == name and not param.has_type_ and not param.has_default:
+                                    return true
+                        case _: ()
+                case _: ()
+        case _: ()
+    false
+
 fn _surface_function(seed: ModuleSurfaceProjectionState, value: ParserFunction, include_body: bool) -> ModuleSurfaceProjectionState:
     var admitted = seed
     admitted = _surface_sequence_v2(admitted, value.type_params.len())
@@ -400,6 +424,9 @@ fn _surface_function(seed: ModuleSurfaceProjectionState, value: ParserFunction, 
     if digest.bounded_v2 and not digest.cacheable: return digest
     digest = _surface_contract(digest, value.contract)
     if digest.bounded_v2 and not digest.cacheable: return digest
+    # The one body fact an importer reads; folded only when set, so every
+    # other digest keeps its bytes.
+    if module_surface_calls_unannotated_param_v1(value): digest = _surface_fold(digest, "calls-unannotated-param", value.name)
     if include_body: digest = _surface_fold_block_v2(digest, "default-body", value.body)
     digest
 

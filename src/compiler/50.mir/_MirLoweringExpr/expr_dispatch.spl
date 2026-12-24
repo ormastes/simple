@@ -1829,6 +1829,68 @@ impl MirLowering:
             case _: ()
         None
 
+    me result_coalesce_ok_type_v1(operand: HirExpr, operand_local: LocalId, right: HirExpr) -> HirType?:
+        """The Ok type when `operand ?? right` reads a Result. An optional read
+        (`d[k]`, `rr.ok`) reports the type of its payload, which may be a Result
+        too; there the test is for absence, not for Err."""
+        match operand.kind:
+            case HirExprKind.Field(_, field_name, _):
+                if field_name == "ok" or field_name == "err":
+                    return None
+            case HirExprKind.Index(base, _):
+                if val base_type = self.enum_match_expr_type(base):
+                    match base_type.kind:
+                        case HirTypeKind.Dict(_, _): return None
+                        case _: ()
+            case _: ()
+        var ok_type = self.result_ok_hir_type(operand)
+        if ok_type == None:
+            # A method call often has its type only on the lowered local.
+            var lowered_type = self.find_local_hir_type(operand_local.id)
+            if lowered_type == None:
+                lowered_type = self.owner_row_method_return_type_v1(operand)
+            if val found_type = lowered_type:
+                match found_type.kind:
+                    case HirTypeKind.Result(found_ok, _): ok_type = Some(found_ok)
+                    case _: ()
+        if ok_type == None:
+            return None
+        if val right_type = self.enum_match_expr_type(right):
+            match right_type.kind:
+                case HirTypeKind.Result(_, _):
+                    if val found_ok = ok_type:
+                        match found_ok.kind:
+                            case HirTypeKind.Result(_, _): ()
+                            case _:
+                                match operand.kind:
+                                    # `xs.first() ?? r`: the element, not a Result to open.
+                                    case HirExprKind.MethodCall(_, _, _, _): ()
+                                    case _: self.error_fatal("the default of `??` on a Result is the plain value, not another Result; use match", Some(right.span))
+                                return None
+                case _: ()
+        ok_type
+
+    fn result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType) -> HirExpr:
+        """`operand.ok` with its type spelled out. `Result<T?, E>` gives `T?`:
+        an Ok without a value is as absent as an Err (decision 25)."""
+        val option_type = match ok_type.kind:
+            case HirTypeKind.Optional(_): ok_type
+            case _: HirType(kind: HirTypeKind.Optional(ok_type), span: operand.span)
+        HirExpr(kind: HirExprKind.Field(operand, "ok", None), has_type_: true, type_: option_type, span: operand.span)
+
+    me lower_result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType, operand_local: LocalId) -> LocalId:
+        val nil_type = HirType(kind: HirTypeKind.Unit, span: operand.span)
+        val nil_fallback = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: nil_type, span: operand.span)
+        val projected = self.lower_result_unwrap_core(operand, ok_type, Some(nil_fallback), false, operand_local, true)
+        match ok_type.kind:
+            case HirTypeKind.Optional(_):
+                # The word is the payload's own Option handle or nil: presence
+                # is that Option's, not the variant tag's.
+                self.presence_word_locals.remove(projected.id)
+                self.remember_local_hir_type(projected.id, ok_type, 0, 0)
+            case _: ()
+        projected
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -1878,14 +1940,13 @@ impl MirLowering:
         Nothing is lowered here; unresolved or non-nominal stays None."""
         if not right.has_type_:
             return None
-        val right_type = right.type_
-        if val present_type = right_type:
-            match present_type.kind:
-                case HirTypeKind.Named(owner, _):
-                    val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
-                    if nominal_kind == 1 or nominal_kind == 2 or nominal_kind == 3:
-                        return Some(present_type)
-                case _: ()
+        val present_type = right.type_
+        match present_type.kind:
+            case HirTypeKind.Named(owner, _):
+                val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
+                if nominal_kind == 1 or nominal_kind == 2 or nominal_kind == 3:
+                    return Some(present_type)
+            case _: ()
         None
 
     me nil_compare_operand_is_plain_scalar(e: HirExpr, local: LocalId) -> bool:
@@ -3615,7 +3676,8 @@ impl MirLowering:
                 match existing.kind:
                     case HirTypeKind.Array(existing_elem, _):
                         match existing_elem.kind:
-                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            # A `list` from elsewhere may hold any kind already.
                             case _: return
                     # An unannotated `var c = []` binding records no element and
                     # may record an unresolved container type; neither is evidence.
@@ -3642,6 +3704,9 @@ impl MirLowering:
                         elem_type = HirType(kind: HirTypeKind.Bool, span: Span.empty())
                         elem_kind_found = true
                     case _: ()
+        if state >= 3:
+            self.store_in_declared_list_v1(container, elem_type, elem_kind_found)
+            return
         var agrees = elem_kind_found
         if agrees and state == 1:
             agrees = false
@@ -3658,6 +3723,96 @@ impl MirLowering:
         self.inferred_array_elem_state[container.id] = 2
         if state == 1:
             self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Error, span: Span.empty()), None), span: Span.empty()), 0, 0)
+
+    fn hir_is_untyped_list_v1(t: HirType) -> bool:
+        """`list` or `[Any]`: every element is a tagged word of any kind."""
+        match t.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Any
+            case _: false
+
+    fn local_is_untyped_list_v1(local_id: i64) -> bool:
+        if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
+
+    fn literal_element_word_v1(local: LocalId) -> text:
+        """What a lowered element is, as far as its local tells."""
+        if self.local_is_str(local): return "text"
+        if self.local_is_runtime_array(local): return "array"
+        if val known = self.local_mir_type_of(local):
+            match known.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32: return "float"
+                case MirTypeKind.Bool: return "bool"
+                case _: ()
+        "word"
+
+    fn list_element_needs_type_v1(t: HirType) -> bool:
+        """A tagged word tells its kind, but not the parts of a tuple or an option:
+        a list that holds one is read by the type of its elements."""
+        match t.kind:
+            case HirTypeKind.Tuple(_) | HirTypeKind.Optional(_): true
+            case _: false
+
+    me note_declared_list_literal_v1(local: LocalId, init: HirExpr, declared: HirType):
+        """`var d: list = [1, 2]` has the type its elements show until a store of
+        another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
+        if self.hir_is_untyped_list_v1(declared):
+            match init.kind:
+                case HirExprKind.ArrayLit(elements, _): 
+                    self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                case _: ()
+
+    fn declared_list_target_v1(target: HirExpr) -> LocalId?:
+        """The local of a variable that was declared `list` with a literal."""
+        var symbol_id = -1
+        match target.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
+            case _: ()
+        if val local = self.find_local(symbol_id):
+            if self.inferred_array_elem_state.contains(local.id):
+                val state = self.inferred_array_elem_state[local.id]
+                if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
+                    return Some(local)
+        None
+
+    me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
+        """`d = ["a", true]` for a declared list `d`: the literal fills a list again."""
+        if val local = self.declared_list_target_v1(target):
+            self.runtime_elem_value_type.remove(local.id)
+            match value.kind:
+                case HirExprKind.ArrayLit(elements, None):
+                    return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+        value
+
+    me store_in_declared_list_v1(container: LocalId, stored: HirType, known: bool):
+        """A store into a declared list. An element of another kind makes it a
+        list of any kind from here on.
+        ponytail: from here on in the text, not in the loop before it; a scan of
+        the stores before the binding is lowered would cover that."""
+        if val list_type = self.find_local_hir_type(container.id):
+            match list_type.kind:
+                case HirTypeKind.Array(current, _):
+                    val first = current.kind == HirTypeKind.Any
+                    if first and known:
+                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
+                        return
+                    if known and hir_types_equal(current, stored):
+                        return
+                    # The tuples or floats of the literal stay readable, the new element does not.
+                    if self.inferred_array_elem_state[container.id] == 3:
+                        match current.kind:
+                            case HirTypeKind.Float(_): return
+                            case _: ()
+                        if self.list_element_needs_type_v1(current):
+                            return
+                    if not first:
+                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
+                        self.runtime_elem_value_type.remove(container.id)
+                        # Every element is a tagged word: the handle is the same, the read is not.
+                        var builder = self.builder
+                        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
+                        self.builder = builder
+                    self.inferred_array_elem_state[container.id] = 2
+                case _: ()
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
@@ -3680,8 +3835,11 @@ impl MirLowering:
     # literal). Reads consult runtime_elem_value_type so decode takes the
     # rt_value_as_float arm instead of shredding the heap-box ptr via `>>3`.
     me note_container_elem_type(container: LocalId, value_local: LocalId):
+        # A `list` holds elements of any kind: one store says nothing about the others.
+        # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
         self.infer_empty_array_elem_hir_type(container, value_local)
-        val vt = self.local_mir_type_of(value_local)
+        val holds_any = self.local_is_untyped_list_v1(container.id)
+        val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
         if val present_vt = vt:
@@ -3736,7 +3894,7 @@ impl MirLowering:
         # copied through, runtime_array_locals re-registered) instead of the
         # is_integer `>> 3`, which turned every `outer[i].len()` into a silent
         # 0 while the outer `.len()` stayed correct.
-        if self.local_is_runtime_array(value_local):
+        if not holds_any and self.local_is_runtime_array(value_local):
             var elem_array_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
             val optional_vt: MirType? = vt
             if optional_vt != None:
@@ -6312,6 +6470,26 @@ impl MirLowering:
                 return value
         self.box_runtime_value(value)
 
+    me tag_any_field_value_v1(value: LocalId) -> LocalId:
+        """The word a field declared `any` holds: a number, a bool or a text is
+        tagged, as a reader of the field expects; an object or a function goes
+        in as it is.
+        Bug: imported_untyped_param_receives_untagged_word_2026-12-24"""
+        if self.nil_locals.contains(value.id) or self.local_is_str(value):
+            return self.tag_param_field_value_v1(value)
+        if val value_type = self.local_mir_type_of(value):
+            if self.mir_type_is_scalar_numeric(Some(value_type)) or self.mir_type_is_bool_or_char_v1(value_type):
+                return self.tag_param_field_value_v1(value)
+        value
+
+    me field_is_declared_any_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> bool:
+        if val owner_name = self.resolve_base_struct_name(base, receiver):
+            if self.struct_field_hir_type.contains(owner_name):
+                val field_types: [HirType] = self.struct_field_hir_type[owner_name]
+                if field_index >= 0 and field_index < field_types.len():
+                    return field_types[field_index].kind == HirTypeKind.Any
+        false
+
     me field_holds_tagged_param_word_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> bool:
         """True for a field declared as a bare `T` on a generic struct (not a
         class-erased owner, whose `T` fields are raw words)."""
@@ -7614,8 +7792,10 @@ impl MirLowering:
                         case HirTypeKind.Str:
                             result_type = self.bootstrap_text_type()
                         case HirTypeKind.Any:
-                            val index_is_concrete = has_index_result_hir_type and index_result_hir_type.kind != HirTypeKind.Any
-                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none() and not index_is_concrete:
+                            # The expression's own type may name the kind that a
+                            # literal shows (`H(d: [7, 8]).d[1]`); the element is a
+                            # tagged word all the same.
+                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none():
                                 result_type = MirType.i64()
                                 erased_element_hir = Some(element_type)
                             else:
@@ -9562,9 +9742,7 @@ impl MirLowering:
                             params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
                         )))
                     ), call_origin: MirCallOrigin.Runtime)
-                    val nil_check_res = self.emit_resolved_direct_call(nil_check_func, [mir_operand_copy(nil_check_operand)], MirType.bool(), None, None)
-                    if val nil_check_local = nil_check_res:
-                        return nil_check_local
+                    return self.emit_resolved_direct_call(nil_check_func, [mir_operand_copy(nil_check_operand)], MirType.bool(), None, None)
                 # `v == nil` / `v != nil` / `nil == v` against a STATICALLY
                 # non-optional primitive scalar (i64/i32/u8/.../f64/bool/
                 # char): fold to a constant. The nil literal is materialized
@@ -10908,11 +11086,11 @@ impl MirLowering:
                                                 field_type = self.lower_type(declared_field_type_pre)
                                                 declared_field_resolved = true
                         if not declared_field_resolved and expr_value.has_type_:
-                            if val expr_type = expr_value.type_:
-                                match expr_type.kind:
-                                    case HirTypeKind.Unit | HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
-                                    case _:
-                                        field_type = self.lower_type(expr_type)
+                            val expr_type = expr_value.type_
+                            match expr_type.kind:
+                                case HirTypeKind.Unit | HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    field_type = self.lower_type(expr_type)
                     val projected_struct_name = self.resolve_base_struct_name(base, base_local)
                     if val psn = projected_struct_name:
                         if self.struct_field_repr_name.contains(psn):
@@ -11047,6 +11225,8 @@ impl MirLowering:
                                     match effective_field_hir.kind:
                                         case HirTypeKind.Optional(_):
                                             self.option_value_locals[field_result.id] = true
+                                            self.mark_runtime_value_local(field_result.id)
+                                        case HirTypeKind.Any:
                                             self.mark_runtime_value_local(field_result.id)
                                         case _:
                                             ()
@@ -11639,7 +11819,7 @@ impl MirLowering:
             case TupleLit(elements):
                 self.lower_tuple_lit(elements)
 
-            case NullCoalesce(left, right):
+            case NullCoalesce(coalesce_operand, right):
                 # `x ?? default` -- Some(v) yields v, nil yields default.
                 # Must branch on rt_is_some(x), NOT on truthiness of the
                 # decoded payload: `Some(0) ?? 3` must yield 0, not 3.
@@ -11654,7 +11834,20 @@ impl MirLowering:
                 # ("PHI nodes not grouped at top of basic block!"). Mirror the
                 # ExistsCheck (`.?`) fix just below, which sidesteps this the
                 # same way `lower_if` (mir_lowering_stmts.spl) does.
+                var left = coalesce_operand
                 var left_local = self.lower_optional_probe_operand(left)
+                if val result_ok = self.result_coalesce_ok_type_v1(coalesce_operand, left_local, right):
+                    var ok_needs_width = false
+                    match result_ok.kind:
+                        # `.ok` has no nil word beside a char, a narrow or an
+                        # unsigned integer: both sides meet in the declared width.
+                        case HirTypeKind.Int(ok_bits, ok_signed): ok_needs_width = ok_bits != 64 or not ok_signed
+                        case HirTypeKind.Char: ok_needs_width = true
+                        case _: ()
+                    if ok_needs_width:
+                        return self.lower_result_unwrap_core(coalesce_operand, result_ok, Some(right), false, left_local, true)
+                    left = self.result_coalesce_operand_v1(coalesce_operand, result_ok)
+                    left_local = self.lower_result_coalesce_operand_v1(coalesce_operand, result_ok, left_local)
                 # A STATICALLY non-optional primitive scalar on the left has
                 # no nil state: `v ?? d` is `v`. Branching on rt_is_some(v)
                 # here read the payload bits against the raw nil sentinel,
@@ -11671,12 +11864,12 @@ impl MirLowering:
                 # Match enum type recovery: only a present, resolved annotation
                 # may override the declared optional payload owner.
                 if expr_value.has_type_:
-                    if val expr_type = expr_value.type_:
-                        match expr_type.kind:
-                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
-                            case _:
-                                result_type = self.lower_type(expr_type)
-                                coalesce_missing_type = false
+                    val expr_type = expr_value.type_
+                    match expr_type.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                        case _:
+                            result_type = self.lower_type(expr_type)
+                            coalesce_missing_type = false
                 # A non-optional text-returning call can still appear on the
                 # left of ?? in compatibility code (env_get(...) ?? "").
                 # Flat HIR may omit the coalesce annotation; preserve the
@@ -11753,10 +11946,10 @@ impl MirLowering:
                 # T = a ?? b`) keeps the bare-record path and its owner check.
                 var coalesce_annotation_admits_optional = coalesce_missing_type
                 if not coalesce_missing_type:
-                    if val coalesce_annotation = expr_value.type_:
-                        match coalesce_annotation.kind:
-                            case HirTypeKind.Optional(_): coalesce_annotation_admits_optional = true
-                            case _: ()
+                    val coalesce_annotation = expr_value.type_
+                    match coalesce_annotation.kind:
+                        case HirTypeKind.Optional(_): coalesce_annotation_admits_optional = true
+                        case _: ()
                 var coalesce_optional_fallback: HirType? = None
                 if coalesce_annotation_admits_optional:
                     coalesce_optional_fallback = self.null_coalesce_optional_fallback_type(left, left_local, right)
@@ -11797,9 +11990,9 @@ impl MirLowering:
                         val nc_tp_name = self.erased_type_param_name_v1(nc_tp)
                         var expr_allows_erased_tp = coalesce_missing_type
                         if not coalesce_missing_type:
-                            if val expr_ann = expr_value.type_:
-                                if self.hir_type_is_bare_type_param(expr_ann):
-                                    expr_allows_erased_tp = true
+                            val expr_ann = expr_value.type_
+                            if self.hir_type_is_bare_type_param(expr_ann):
+                                expr_allows_erased_tp = true
                         var right_is_concrete_scalar_or_text_lit = false
                         match right.kind:
                             case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _):
@@ -11907,9 +12100,9 @@ impl MirLowering:
                                                     result_type = self.lower_type(nc_inner_type)
                                                     coalesce_record_type = Some(nc_inner_type)
                                                 elif expr_value.has_type_:
-                                                    if val annotated = expr_value.type_:
-                                                        if hir_types_equal(annotated, nc_inner_type):
-                                                            coalesce_record_type = Some(nc_inner_type)
+                                                    val annotated = expr_value.type_
+                                                    if hir_types_equal(annotated, nc_inner_type):
+                                                        coalesce_record_type = Some(nc_inner_type)
                                             case _: ()
                             case _: ()
                 if result_struct_name == "" and coalesce_optional_fallback == None:
@@ -12259,7 +12452,8 @@ impl MirLowering:
                 if self.nil_compare_operand_is_plain_scalar(base, base_local):
                     return base_local
                 var result_type = MirType.i64()
-                if val expr_type = expr_value.type_:
+                if expr_value.has_type_:
+                    val expr_type = expr_value.type_
                     result_type = self.lower_type(expr_type)
                     # `.?` yields payload-or-nil (sentinel 3), never the
                     # flat-option Tuple(Bool, I64) that lower_type(T?) gives.
@@ -12436,14 +12630,14 @@ impl MirLowering:
                     # so its binder is raw and must NOT be re-tagged.
                     var exists_expr_inner_is_concrete = false
                     if expr_value.has_type_:
-                        if val exists_expr_ty = expr_value.type_:
-                            match exists_expr_ty.kind:
-                                case HirTypeKind.Optional(expr_opt_inner):
-                                    if not self.hir_type_is_bare_type_param(expr_opt_inner):
-                                        match expr_opt_inner.kind:
-                                            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
-                                            case _: exists_expr_inner_is_concrete = true
-                                case _: ()
+                        val exists_expr_ty = expr_value.type_
+                        match exists_expr_ty.kind:
+                            case HirTypeKind.Optional(expr_opt_inner):
+                                if not self.hir_type_is_bare_type_param(expr_opt_inner):
+                                    match expr_opt_inner.kind:
+                                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                        case _: exists_expr_inner_is_concrete = true
+                            case _: ()
                     if not exists_expr_inner_is_concrete:
                         match base.kind:
                             case HirExprKind.Call(base_callee, _, base_type_args):
@@ -12966,11 +13160,11 @@ impl MirLowering:
                                         field_type = self.lower_type(declared_field_type3)
                                         declared_field_resolved = true
                     if not declared_field_resolved and expr_value.has_type_:
-                        if val expr_type = expr_value.type_:
-                            match expr_type.kind:
-                                case HirTypeKind.Unit | HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
-                                case _:
-                                    field_type = self.lower_type(expr_type)
+                        val expr_type = expr_value.type_
+                        match expr_type.kind:
+                            case HirTypeKind.Unit | HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                            case _:
+                                field_type = self.lower_type(expr_type)
                 val projected_struct_name2 = self.resolve_base_struct_name(base, base_local)
                 if val psn2 = projected_struct_name2:
                     if self.struct_field_repr_name.contains(psn2):
@@ -12990,6 +13184,8 @@ impl MirLowering:
                             match declared_field_type_post2.kind:
                                 case HirTypeKind.Optional(_):
                                     self.option_value_locals[result.id] = true
+                                    self.mark_runtime_value_local(result.id)
+                                case HirTypeKind.Any:
                                     self.mark_runtime_value_local(result.id)
                                 case _:
                                     ()

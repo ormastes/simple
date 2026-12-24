@@ -21,7 +21,8 @@ use compiler.driver.cache.native_build_environment_identity.{
     native_build_environment_snapshot_fingerprint_v1,
     native_build_module_environment_snapshot_fingerprint_v1,
     native_build_post_mir_environment_pair_from_snapshot_v2,
-    native_build_ordinary_scv_environment_pair_from_snapshot_v1
+    native_build_ordinary_scv_environment_pair_from_snapshot_v1,
+    native_build_object_environment_digest_from_snapshot_v1
 }
 use compiler.driver.driver_build.native_entry_closure_receipt.{NativePostMirReuseAuthorityV2}
 use compiler.driver.driver_hir_cache.{hir_cache_key, hir_cache_header}
@@ -302,7 +303,7 @@ fn ordinary_scv_env_witness_v1(digest: text):
     native_module_cache_witness_v1("m", "mir", [], [], [], config)
 
 describe "ordinary SCV module environment projection":
-    it "keeps only authenticated generation rotation out of ordinary module witness identity":
+    it "keeps the authenticated names of the frozen tree out of ordinary module witness identity":
         step("construct the same immutable acquisition and route with distinct inventory envelopes")
         val a = NativePostMirReuseAuthorityV2("/snapshot/a", "revision-a", "commit-a", "tree-a",
             sha256_text("immutable-inventory"), sha256_text("same-rows-generation-1"), "1", sha256_text("route"))
@@ -328,7 +329,7 @@ describe "ordinary SCV module environment projection":
         expect(unproved_b.0).to_equal(unproved_b.1)
         expect(unproved_a.1 == unproved_b.1).to_equal(false)
         expect(unproved_a.1 == one.1).to_equal(false)
-        step("changed codegen, route or immutable tree remain distinct")
+        step("changed codegen or route remain distinct, another tree or commit does not")
         val changed_cpu = native_build_ordinary_scv_environment_pair_from_snapshot_v1(
             ordinary_scv_env_rows_v1(b, "+avx2"), Some(b)).unwrap()
         val changed_route = NativePostMirReuseAuthorityV2(..b, semantic_route_digest: sha256_text("other-route"))
@@ -336,8 +337,14 @@ describe "ordinary SCV module environment projection":
         val changed_commit = NativePostMirReuseAuthorityV2(..b, commit: "commit-other")
         expect(ordinary_scv_env_witness_v1(changed_cpu.1).digest() == witness_a.digest()).to_equal(false)
         expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, Some(changed_route)).unwrap().1 == two.1).to_equal(false)
-        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_tree, "baseline"), Some(changed_tree)).unwrap().1 == two.1).to_equal(false)
-        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_commit, "baseline"), Some(changed_commit)).unwrap().1 == two.1).to_equal(false)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_tree, "baseline"), Some(changed_tree)).unwrap().1).to_equal(two.1)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_commit, "baseline"), Some(changed_commit)).unwrap().1).to_equal(two.1)
+        step("bootstrap mode keeps tree and commit: the emitter reads a table of the whole program")
+        val boot = [("SIMPLE_BOOTSTRAP", "1")]
+        val boot_two = native_build_ordinary_scv_environment_pair_from_snapshot_v1(second + boot, Some(b)).unwrap().1
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(first + boot, Some(a)).unwrap().1).to_equal(boot_two)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_tree, "baseline") + boot, Some(changed_tree)).unwrap().1 == boot_two).to_equal(false)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_commit, "baseline") + boot, Some(changed_commit)).unwrap().1 == boot_two).to_equal(false)
         step("missing or mismatched live acquisition and duplicate fields fail closed")
         expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, Some(a)).is_err()).to_equal(true)
         for name in ["SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_TREE_ID",
@@ -356,3 +363,37 @@ describe "ordinary SCV module environment projection":
         expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second + [("SIMPLE_SCV_INVENTORY_GENERATION", "2")], Some(b)).is_err()).to_equal(true)
         val malformed = NativePostMirReuseAuthorityV2(..b, generation: "02")
         expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(malformed, "baseline"), Some(malformed)).is_err()).to_equal(true)
+
+describe "object environment of the in-process route":
+    it "leaves out the six names of the frozen tree and nothing else":
+        val base: [(text, text)] = [("PATH", "/usr/bin"), ("SIMPLE_CPU_FEATURES", "baseline")]
+        val plain = native_build_object_environment_digest_from_snapshot_v1(base)
+        expect(plain.len()).to_equal(64)
+        for name in ["SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
+                "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION"]:
+            expect(native_build_object_environment_digest_from_snapshot_v1(base + [(name, "one")])).to_equal(plain)
+        for row in [("SIMPLE_HIR_CFG_SELECT", "1"), ("SIMPLE_SCV_REVISION", "x"), ("SIMPLE_RUNTIME_ABI_DIGEST", "x")]:
+            expect(native_build_object_environment_digest_from_snapshot_v1(base + [row]) == plain).to_equal(false)
+
+    it "gives no such key in bootstrap mode or for a name given twice":
+        # Each of the three lets the LLVM emitter read the table of all functions.
+        for name in ["SIMPLE_BOOTSTRAP", "SIMPLE_BOOTSTRAP_DEBUG", "SIMPLE_BOOTSTRAP_REAL_LLVM"]:
+            expect(native_build_object_environment_digest_from_snapshot_v1([(name, "1")])).to_equal("")
+            expect(native_build_object_environment_digest_from_snapshot_v1([(name, "0")]).len()).to_equal(64)
+        expect(native_build_object_environment_digest_from_snapshot_v1([("SIMPLE_A", "1"), ("SIMPLE_A", "2")])).to_equal("")
+
+    it "names the entry file by its path inside the frozen tree":
+        val entry = "SIMPLE_NATIVE_BUILD_ENTRY"
+        val key = \root, name, file: native_build_object_environment_digest_from_snapshot_v1(
+            [("PATH", "/usr/bin"), ("SIMPLE_SCV_SNAPSHOT_ROOT", root), (name, file)])
+        expect(key("/s/one", entry, "/s/one/app/main.spl")).to_equal(key("/s/two", entry, "/s/two/app/main.spl"))
+        expect(key("/s/one", entry, "/s/one/app/main.spl") == key("/s/one", entry, "/s/one/app/other.spl")).to_equal(false)
+        # The content of any other file there is in no key, so its path stays.
+        expect(key("/s/one", "SIMPLE_RUNTIME_PATH", "/s/one/rt") == key("/s/two", "SIMPLE_RUNTIME_PATH", "/s/two/rt")).to_equal(false)
+        step("the same on the worker route, and not in bootstrap mode")
+        val a = NativePostMirReuseAuthorityV2("/s/one", "revision-a", "commit-a", "tree-a", sha256_text("inv-a"), sha256_text("source-a"), "1", sha256_text("route-stable"))
+        val b = NativePostMirReuseAuthorityV2("/s/two", "revision-b", "commit-b", "tree-b", sha256_text("inv-b"), sha256_text("source-b"), "2", sha256_text("route-stable"))
+        val unit_key = \authority, more: native_build_ordinary_scv_environment_pair_from_snapshot_v1(
+            ordinary_scv_env_rows_v1(authority, "baseline") + [(entry, authority.snapshot_root + "/app/main.spl")] + more, Some(authority)).unwrap().1
+        expect(unit_key(a, [])).to_equal(unit_key(b, []))
+        expect(unit_key(a, [("SIMPLE_BOOTSTRAP", "1")]) == unit_key(b, [("SIMPLE_BOOTSTRAP", "1")])).to_equal(false)

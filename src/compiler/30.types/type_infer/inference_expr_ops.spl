@@ -267,7 +267,12 @@ impl HmInferContext:
                     case HirBinOp.And | HirBinOp.Or:
                         match self.infer_bool_condition(left, left.span, false):
                             case Err(e): return Err(e)
-                            case Ok(_): return self.infer_bool_condition(right, right.span, false)
+                            case Ok(_):
+                                self.narrowing.push_scope()
+                                self.note_present_keys_v1(left, op == HirBinOp.And, true)
+                                val right_result = self.infer_bool_condition(right, right.span, false)
+                                self.narrowing.pop_scope()
+                                return right_result
                     case _: pass
             case _: pass
         match self.synthesize_expr(cond):
@@ -419,6 +424,53 @@ impl HmInferContext:
             fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id),
             fn(sym_id: i64) -> bool: self.if_val_locals.contains_key(sym_id) or self.exists_check_locals.contains_key(sym_id)
         )
+
+    me note_present_keys_v1(cond: HirExpr, holds: bool, with_var: bool):
+        """Note the locals that `cond` proves present when its value is `holds`.
+        Only `[W-DICT-OPTIONAL-KEY]` asks for them; the type of the local stays
+        `K?`. `x == None` counts, `x == nil` does not: compiled code answers the
+        second one wrongly for a `None`. A `var` counts only inside the same
+        expression, where it is not assigned."""
+        match cond.kind:
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.And | HirBinOp.Or:
+                        if holds == (op == HirBinOp.And):
+                            self.note_present_keys_v1(left, holds, with_var)
+                            self.note_present_keys_v1(right, holds, with_var)
+                    case HirBinOp.Eq | HirBinOp.NotEq:
+                        if holds == (op == HirBinOp.NotEq):
+                            if is_none_name_v1(right): self.note_present_key_v1(left, with_var)
+                            elif is_none_name_v1(left): self.note_present_key_v1(right, with_var)
+                    case _: pass
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Not: self.note_present_keys_v1(operand, not holds, with_var)
+                    case _: pass
+            case HirExprKind.ExistsCheck(base):
+                if holds: self.note_present_key_v1(base, with_var)
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if args.len() == 0 and method == (if holds: "is_some" else: "is_none"):
+                    self.note_present_key_v1(receiver, with_var)
+            case _: pass
+
+    me note_arms_not_taken_v1(arms: [HirIfArm], count: i64):
+        for i in 0..count:
+            val arm: HirIfArm = arms[i]
+            self.note_present_keys_v1(arm.cond, false, false)
+
+    me note_surviving_arm_v1(arms: [HirIfArm], survivor: i64):
+        """Only one arm goes on after the `if`: what it proved holds from there."""
+        self.note_arms_not_taken_v1(arms, survivor)
+        if survivor < arms.len():
+            val arm: HirIfArm = arms[survivor]
+            self.note_present_keys_v1(arm.cond, true, false)
+
+    me note_present_key_v1(expr: HirExpr, with_var: bool):
+        val id = local_symbol_id_v1(expr)
+        if id < 0: return
+        if not with_var and self.mutable_symbols.contains_key(id) and self.mutable_symbols[id]: return
+        self.narrowing.add_present(id)
 
     me _add_immutable_facts(facts: [NarrowingFact]):
         """Add narrowing facts to the current scope, filtering out mutable symbols.

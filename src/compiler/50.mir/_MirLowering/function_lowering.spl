@@ -1540,6 +1540,15 @@ impl MirLowering:
             case HirTypeKind.Result(_, _):
                 fn_tail_into_result = true
             case _: ()
+        # ... and for a `-> fn(..) -> R` function: a lambda in the tail gets its
+        # parameter types from there, as after an explicit `return`. A signature
+        # with an open type keeps the plain path.
+        # Bug: native_returned_closure_param_untyped_2026-12-24
+        var fn_tail_into_function = false
+        match tail_plain_expected.kind:
+            case HirTypeKind.Function(_, _, _):
+                fn_tail_into_function = lambda_abi_type_resolved(tail_plain_expected)
+            case _: ()
         var fn_tail_into_u64_option_ctor = false
         match tail_return_type.kind:
             case HirTypeKind.Optional(tail_u64_inner):
@@ -1556,10 +1565,10 @@ impl MirLowering:
         # below: this is a hot site, and an if/elif over `LocalId?` arms is
         # the construct class this bug doc is about.
         var tail_block_expected: HirType = tail_return_type
-        if fn_tail_conditional_into_plain_tuple or fn_tail_packed_array_lit or fn_tail_into_result:
+        if fn_tail_conditional_into_plain_tuple or fn_tail_packed_array_lit or fn_tail_into_result or fn_tail_into_function:
             tail_block_expected = tail_plain_expected
         val has_narrow_return_literal = narrow_return_literal.is_some()
-        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_packed_array_lit or fn_tail_into_result or fn_tail_into_u64_option_ctor:
+        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_packed_array_lit or fn_tail_into_result or fn_tail_into_function or fn_tail_into_u64_option_ctor:
             self.lower_block_expected(fn_.body, tail_block_expected, narrow_return_literal)
         else:
             # This path lowers the tail without an expected type. Check the
@@ -2608,6 +2617,7 @@ impl MirLowering:
             var tail_coerced_to_bool = false
             var tail_literal_coerced = false
             var tail_trait_expected = false
+            var tail_lambda_lowered = false
             if val trait_expected = expected_type:
                 tail_trait_expected = self.native_trait_owner_for_type(trait_expected) != ""
             # Decode IfChain via value_access before pattern dispatch, matching
@@ -2639,6 +2649,15 @@ impl MirLowering:
                             val inner_local = self.lower_block_expected(inner_block, expected_type)
                             local = inner_local ?? LocalId(id: 0)
                         else:
+                            local = self.lower_expr(value)
+                    case HirExprKind.Lambda(_, _, _) | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                        if val function_slot = expected_type:
+                            match function_slot.kind:
+                                case HirTypeKind.Function(_, _, _):
+                                    local = self.lower_expr_for_slot(value, function_slot)
+                                    tail_lambda_lowered = true
+                                case _: ()
+                        if not tail_lambda_lowered:
                             local = self.lower_expr(value)
                     case HirExprKind.ExistsCheck(_):
                         if tail_bool_position:
@@ -2747,7 +2766,7 @@ impl MirLowering:
             # the rt_is_some predicate, not the `T?` that value.type_ names, and
             # recording the stale Option type would mislead every downstream
             # consumer of local_hir_types (option handling, field resolution).
-            if value.has_type_ and not tail_coerced_to_bool and not tail_literal_coerced and not tail_trait_converted and not tail_tuple_narrowed:
+            if value.has_type_ and not tail_coerced_to_bool and not tail_literal_coerced and not tail_lambda_lowered and not tail_trait_converted and not tail_tuple_narrowed:
                 self.remember_local_hir_type(local.id, value.type_, 0, 0)
             if trace_enabled:
                 print "[mir-lower] block:value-lowered"
