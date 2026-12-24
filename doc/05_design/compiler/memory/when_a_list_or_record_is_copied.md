@@ -195,7 +195,7 @@ src/a.spl: [W-PARAM-WRITE-NO-MUT] (pass_mut) parameter `xs` of `f` is changed wi
 
 **Compared between the compilers:** code, form, parameter, function, called function, file, line, column. The rest of the text may differ.
 - File: from the root of the repository, with `/`.
-- Place: the first character of the innermost statement that holds the write. For a condition that is the `if` or `while` statement; an `elif` arm has its own place, the `e` of `elif`. For a one-line body, a one-line `if` and a match arm it is the statement after the colon or arrow. If a statement goes on over several lines, it is still its first character: for `val q =` with `p.push(v)` on the next line, the `v` of `val`.
+- Place: the first character of the innermost statement that holds the write. For a condition that is the `if` or `while` statement; an `elif` arm has its own place, the `e` of `elif`. A `defer` and an `assert` at the end of a `while` or `if` body have no place of their own; the line names their first expression. For a one-line body, a one-line `if` and a match arm it is the statement after the colon or arrow. If a statement goes on over several lines, it is still its first character: for `val q =` with `p.push(v)` on the next line, the `v` of `val`.
 - Function: `f`, or `Type.f` for a method; no module, no type arguments. A nested function has its own name.
 - The same form, parameter and called function at one place give one line, also when a file is loaded twice or a generic function is built for several types. Two forms at one place give two lines: `p.items = p.items.push(v)` prints `field` and `push_result`.
 
@@ -227,7 +227,7 @@ Measured with simple-p3 and rc.78 (`sort_reverse_plus.spl`), parameter without `
 
 With `mut`, `p += [9]` writes back in both. The seed is right for `+=`; its lanes for `sort` and `reverse` are not measured yet.
 
-**Open, a fault of native code (simple-p3), not of the rule** (row `native_sum_rewrite_changes_other_holder_2026-12-24`): the self-hosted frontend turns a sum of a list variable and new elements into a `push`, and that also changes other holders of the list. The seed and the self-hosted interpreter are right in all these cases.
+**A fault of native code (simple-p3), not of the rule** (row `native_sum_rewrite_changes_other_holder_2026-12-24`), repaired in the compiler source on 2026-12-25 (`sum_keeps_other_holders_native_spec`); a built compiler that contains the repair is not measured yet. The frontend of simple-p3 turns a sum of a list variable and new elements into a `push`, and that also changes other holders of the list. The seed and the self-hosted interpreter are right in all these cases.
 
 | Statement | simple-p3, native |
 |---|---|
@@ -237,7 +237,7 @@ With `mut`, `p += [9]` writes back in both. The seed is right for `+=`; its lane
 | `var b = a`, then `b = b + [9]` | right |
 | `d[k] = d[k] + [9]` | right |
 
-`p = p + [9]` is still not reported: by the rule it is a new list, so the program is right and the compiler is to be repaired.
+`p = p + [9]` is still not reported: by the rule it is a new list, so the program is right.
 
 `sorted()` and `reversed()` always return a new list and are not reported.
 
