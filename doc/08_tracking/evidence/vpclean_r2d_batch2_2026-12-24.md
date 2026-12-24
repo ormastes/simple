@@ -59,8 +59,14 @@ Results: 4 total, 4 passed, 0 failed
 
 - `native_unwrap_of_optional_generic_struct_forgets_type_2026-12-24` (P2): `opt().unwrap().item.size` with
   `opt() -> Box<Stat>?` is refused by the MIR lowering of release; `??`, `if val` and `Result` are accepted.
-- `native_lambda_untyped_param_text_prints_address_2026-12-24` (P1): `val c = \s: s + "t"`; the lowering of release `4ad7e1b71c2`
-  calls `rt_raw_i64_to_string` on the text.
+- `native_captured_record_field_reads_first_field_2026-12-24` (P1, lane R1) and
+  `native_generic_field_text_default_prints_address_2026-12-24` (P1, lane O1), linked runs, all exit 0:
+
+| Fixture in `vpclean_r2d/` | Expected | S2C llvm | S2C cranelift | release `4ad7e1b71c2`, lowered by the seed, llvm |
+|---|---|---|---|---|
+| `captured_record_field.spl` | `9` | `7` | `7` | `7` |
+| `generic_field_text_default.spl` | `x` | `187651281509185` | `187651162995521` | `187650691599169` |
+
 - `selfhosted_parser_refuses_tag_after_spec_name_2026-12-24` (P2).
 - `selfhosted_interp_generic_narrow_result_keeps_wide_2026-12-24` (P2): S2C `run` of `generic_narrow_sum.spl` prints
   `44 300 -56 300 464 200 44`.
