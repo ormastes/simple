@@ -33,35 +33,33 @@ describe "ui.web window_gesture capability negotiation":
         val wm = file_read("src/app/ui.web/wm.js")
         val cap_block = extract_js_case_block(wm, "case 'capabilities': {", "break;\n      }")
         expect(cap_block).to_contain("this.windowGestureSupported")
-        val send_block = extract_js_case_block(wm, "_sendWindowGesture(kind, e, extra = {}) {", "    });\n  }")
+        val send_block = extract_js_case_block(wm, "_sendWindowGesture(kind, e, extra = {}) {", "\n  }")
         expect(send_block).to_contain("this.windowGestureSupported === false")
 
-        val driver = r"""const fs = require('fs');
-const src = fs.readFileSync('src/app/ui.web/wm.js', 'utf8');
-const capStart = src.indexOf("case 'capabilities': {");
-const capEndMarker = "break;\n      }";
-const capEnd = src.indexOf(capEndMarker, capStart) + capEndMarker.length;
-const capBody = src.slice(capStart, capEnd);
-const sendStart = src.indexOf('_sendWindowGesture(kind, e, extra = {}) {');
-const sendEndMarker = '    });\n  }';
-const sendEnd = src.indexOf(sendEndMarker, sendStart) + sendEndMarker.length;
-const sendFn = src.slice(sendStart, sendEnd);
-const errors = [];
-const fakeConsole = { error: (m) => errors.push(m) };
-const fakeWin = { innerWidth: 800, innerHeight: 600 };
-const PROTOCOL_VERSION = 1;
-const Harness = eval('((console, window) => (class Harness { constructor() { this.sent = []; this.sessionId = null; this._pendingResume = null; this._gesture = { id: 7 }; this.windowGestureSupported = null; this._windowGestureWarned = false; this.desktop = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) }; } _send(f) { this.sent.push(f); } _startAckTimer() {} dispatchCap(frame) { switch (frame.t) { ' + capBody + ' } } ' + sendFn + ' }))')(fakeConsole, fakeWin);
-const h = new Harness();
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const errors = [], huds = [];
+const ctx = { console: { error: (m) => errors.push(m) }, window: { innerWidth: 800, innerHeight: 600 }, document: {}, setTimeout() {}, clearTimeout() {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+function make() {
+  const w = Object.create(ctx.WM.prototype);
+  const desktop = { dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), querySelectorAll: () => [], querySelector: () => null };
+  return Object.assign(w, { sent: [], sessionId: 's', transport: 'ws', _hostAnswers: true, _pendingResume: null, _gesture: null, _gestureSeq: 0, windowGestureSupported: null, _windowGestureWarned: false, desktop,
+    _send(f) { this.sent.push(f); }, _startAckTimer() {}, _hideResizeHud() {}, _setDragFeedback() {}, _markSnapLayoutFeedback() {},
+    _showSystemHud(...a) { huds.push(a[1]); }, _createGhost: () => ({ dataset: {}, classList: { add() {} }, remove() {} }) });
+}
+const h = make();
+const caps = (granted) => h._dispatch({ t: 'capabilities', payload: { granted } });
 h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
 const beforeCap = h.sent.length;
-h.dispatchCap({ t: 'capabilities', payload: { granted: [] } });
+caps([]);
 const supAfterEmpty = h.windowGestureSupported;
 const sentBeforeDrop = h.sent.length;
 h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
 h._sendWindowGesture('pointer_move', { clientX: 15, clientY: 25, buttons: 1 });
 const droppedCount = h.sent.length - sentBeforeDrop;
 const errCountAfterDrop = errors.length;
-h.dispatchCap({ t: 'capabilities', payload: { granted: ['window_gesture'] } });
+caps(['window_gesture']);
 const supAfterGrant = h.windowGestureSupported;
 const sentBeforeAllow = h.sent.length;
 h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
@@ -70,3 +68,45 @@ console.log(JSON.stringify({ beforeCap, supAfterEmpty, droppedCount, errCountAft
         val (out, err, code) = process_run("node", ["-e", driver])
         expect(code).to_equal(0)
         expect(out.trim()).to_equal(r"""{"beforeCap":1,"supAfterEmpty":false,"droppedCount":0,"errCountAfterDrop":2,"supAfterGrant":true,"allowedCount":1}""")
+
+    it "holds no gesture and says so once per action when the server lacks the capability":
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const errors = [], huds = [];
+const ctx = { console: { error: (m) => errors.push(m) }, window: { innerWidth: 800, innerHeight: 600 }, document: {}, setTimeout() {}, clearTimeout() {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+function make() {
+  const w = Object.create(ctx.WM.prototype);
+  const desktop = { dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), querySelectorAll: () => [], querySelector: () => null };
+  return Object.assign(w, { sent: [], sessionId: 's', transport: 'ws', _hostAnswers: true, _pendingResume: null, _gesture: null, _gestureSeq: 0, windowGestureSupported: null, _windowGestureWarned: false, desktop,
+    _send(f) { this.sent.push(f); }, _startAckTimer() {}, _hideResizeHud() {}, _setDragFeedback() {}, _markSnapLayoutFeedback() {},
+    _showSystemHud(...a) { huds.push(a[1]); }, _createGhost: () => ({ dataset: {}, classList: { add() {} }, remove() {} }) });
+}
+const h = make();
+const caps = (granted) => h._dispatch({ t: 'capabilities', payload: { granted } });
+const ev = (x, buttons) => ({ clientX: x, clientY: 5, buttons, preventDefault() {}, target: { closest: () => null } });
+const win = { dataset: { surfaceId: 'win1' }, offsetLeft: 1, offsetTop: 2, offsetWidth: 300, offsetHeight: 200 };
+const kinds = () => h.sent.splice(0).filter((f) => f.t === 'window_gesture').map((f) => f.payload.kind).join();
+const said = () => huds.splice(0).join();
+const out = {};
+caps([]); h.sent.length = 0;
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMousemove(ev(2, 1)); h._onMouseup(ev(3, 0));
+out.drag = [kinds(), said(), h._gesture === null];
+h._onResizeMousedown(ev(0, 1), win, 'e'); h._onMousemove(ev(1, 1)); h._onMouseup(ev(2, 0));
+out.resize = [kinds(), said(), win.dataset.resizeActive === 'true'];
+for (const zone of ['left', 'right', 'full']) h._sendWindowGesture('snap_preview', null, { zone });
+h._applySnapLayoutChoice('win1', 'left');
+out.snap = [kinds(), said()];
+caps(['window_gesture']); h.sent.length = 0;
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMousemove(ev(2, 1));
+const held = h._gesture.moveInFlight && !!h._gesture.nextMove;
+caps([]);
+h._onMousemove(ev(3, 1)); h._onMouseup(ev(4, 0));
+out.reconnected = [held, kinds(), h._gesture === null];
+caps(['window_gesture']); h.sent.length = 0; said();
+h._onTitlebarMousedown(ev(0, 1), win); h._onMousemove(ev(1, 1)); h._onMouseup(ev(2, 0));
+out.granted = [kinds(), said()];
+console.log(JSON.stringify(out));"""
+        val (out, _err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"drag":["","not supported by this host",true],"resize":["","not supported by this host",false],"snap":["","not supported by this host"],"reconnected":[true,"drag_begin,pointer_move",true],"granted":["drag_begin,pointer_move,pointer_up",""]}""")

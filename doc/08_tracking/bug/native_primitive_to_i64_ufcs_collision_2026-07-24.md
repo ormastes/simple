@@ -1,6 +1,6 @@
 # Native primitive `to_i64` collides with imported custom methods
 
-**Status:** VERIFICATION PENDING (P2; fixture refreshed 2026-12-23, Stage 2/3 native-build pending)
+**Status:** OPEN (P1; the own `to_i64` of an enum value in a variable gives an address; see the last section)
 
 ## Reproduction
 
@@ -146,3 +146,13 @@ without proving that path executes for this entry.
 Returned to open. Native-build of the reproducer test/03_system/native/primitive_to_i64_collision.spl still fails: by default with E-CHAR-INT-CONTEXT at 51:21 (the fixture calls to_i64 on a char, which is now forbidden), and with SIMPLE_CHAR_INT_CONTEXT=warn with MIR unresolved method call: unwrap_or. The original UFCS collision is therefore not reached natively.
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
+
+## 2026-12-24: reopened, no import is needed
+
+```
+val own = Own.B          # enum Own has fn to_i64: A gives 7, B gives 8
+print own.to_i64()       # native: an address, exit 0; right: 8
+```
+
+Linked runs of `test/fixtures/repro/vpclean_r2d/imported_enum_method/main.spl`, release sources and two Stage 2, LLVM and Cranelift;
+the numbers are in the row. `Own.B.to_i64()` is right. Cause, found and measured by lane C1 of the compiler session, not by this lane: in method_calls_literals.spl a receiver whose type is not known there is taken as text for the names of the text methods; structs, lists and numbers are excluded, enums are not. Wrong by their measurement: to_i64, to_int and trim on an enum variable, a parameter, a loop variable and a match payload. Right: the same enum as a field or a list element; to_i32, to_f64, to_text, len, unwrap and others; structs and classes everywhere. The repair of 2026-11-10 (primitive_intrinsic_method_name_v1) is in another place, never covered this form and is still in the source: a new cause with the same symptom.

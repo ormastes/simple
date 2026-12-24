@@ -16,7 +16,7 @@ use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, de
 use std.nogc_async_mut.io.time_ops.{sleep_ms}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.process_ops.{process_kill, process_spawn_async}
-use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
 val PNG: [u8] = [137, 80, 78, 71]
 val KOREAN: [u8] = [237, 149, 156, 237, 149, 156, 237, 149, 156]
@@ -39,6 +39,15 @@ fn letters(count: i64) -> [u8]:
 
 fn with_length(count: i64) -> [u8]:
     "POST /up HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {count}\r\n\r\n".bytes()
+
+fn free_address() -> text:
+    """An address nobody listens on; the system chooses the port."""
+    match TcpListener.bind("127.0.0.1:0"):
+        Err(_): ""
+        Ok(listener):
+            val address = listener.local_addr() ?? ""
+            val _closed = listener.close()
+            address
 
 fn exchange(address: text, reads: [[u8]]) -> text:
     """Send the parts with a pause between them and return the answer."""
@@ -65,17 +74,25 @@ fn exchange(address: text, reads: [[u8]]) -> text:
             val _closed = client.close_status()
     answer
 
-fn expect_every_body(address: text):
+fn wrong_answers(address: text) -> [text]:
+    """The answers that do not name the exact body. It expects nothing itself, so that the
+    caller can end the server first."""
     val png = describe_bytes(PNG, 0)
-    val korean = describe_bytes(KOREAN, 9)
     val long = letters(30000)
-    expect(exchange(address, [joined([with_length(4), "ABCD".bytes()])])).to_contain(describe_bytes("ABCD".bytes(), 4))
-    expect(exchange(address, [with_length(8), "ABC".bytes(), "DEF".bytes(), "GH".bytes()])).to_contain(describe_bytes("ABCDEFGH".bytes(), 8))
-    expect(exchange(address, [joined([with_length(9), KOREAN.slice(0, 4)]), KOREAN.slice(4, 9)])).to_contain(korean)
-    expect(exchange(address, [joined([with_length(30000), long])])).to_contain(describe_bytes(long, 30000))
-    expect(exchange(address, [joined([with_length(4), PNG])])).to_contain(png)
-    expect(exchange(address, [with_length(4), PNG])).to_contain(png)
-    expect(exchange(address, [joined([with_length(99999999), PNG])])).to_contain("HTTP/1.1 413")
+    val cases = [
+        ([joined([with_length(4), "ABCD".bytes()])], describe_bytes("ABCD".bytes(), 4)),
+        ([with_length(8), "ABC".bytes(), "DEF".bytes(), "GH".bytes()], describe_bytes("ABCDEFGH".bytes(), 8)),
+        ([joined([with_length(9), KOREAN.slice(0, 4)]), KOREAN.slice(4, 9)], describe_bytes(KOREAN, 9)),
+        ([joined([with_length(30000), long])], describe_bytes(long, 30000)),
+        ([joined([with_length(4), PNG])], png),
+        ([with_length(4), PNG], png),
+        ([joined([with_length(99999999), PNG])], "HTTP/1.1 413")]
+    var wrong: [text] = []
+    for one in cases:
+        val answer = exchange(address, one.0)
+        if not answer.contains(one.1):
+            wrong.push("expected {one.1}, got {answer}")
+    wrong
 
 fn describe_body(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
     default_response_data(200, "OK", describe_bytes(request.body_bytes, request.body.byte_len()))
@@ -85,7 +102,7 @@ describe "std.http_server":
         var location = default_location_config()
         location.handler_type = "describe"
         var config = default_server_config()
-        config.listen_addr = "127.0.0.1:18991"
+        config.listen_addr = free_address()
         config.worker_count = 1
         config.locations = [location]
         var registry = HandlerRegistry.new()
@@ -93,19 +110,22 @@ describe "std.http_server":
         var server = HttpServer.new(config)
         server.set_handler_registry(registry)
         expect(server.start().is_ok()).to_equal(true)
-        expect_every_body(config.listen_addr)
+        val wrong = wrong_answers(config.listen_addr)
         val _stopped = server.stop()
+        expect(wrong).to_equal([])
 
 describe "std.web.http.server":
     it "gives the handler the exact body":
         # run() never returns, so the server is a program of its own.
         val configured = env_get("SIMPLE_BIN") ?? ""
         val simple = if configured == "": "bin/simple" else: configured
-        val pid = process_spawn_async("env", ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpret", simple, "run", "test/fixtures/lib/http_request_body/web_server.spl"])
+        val address = free_address()
+        val pid = process_spawn_async("env", ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpret", "HTTP_BODY_PORT=" + address.split(":")[1], simple, "run", "test/fixtures/lib/http_request_body/web_server.spl"])
         expect(pid > 0).to_equal(true)
         var tries = 0
-        while tries < 300 and exchange("127.0.0.1:18992", [joined([with_length(0)])]) == "no connection":
+        while tries < 300 and exchange(address, [joined([with_length(0)])]) == "no connection":
             tries = tries + 1
             sleep_ms(200)
-        expect_every_body("127.0.0.1:18992")
+        val wrong = wrong_answers(address)
         val _killed = process_kill(pid)
+        expect(wrong).to_equal([])

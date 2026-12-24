@@ -6377,12 +6377,14 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
     RtCoreString* b = rt_core_as_string(right);
     int64_t left_text = left;
     int64_t right_text = right;
+    /* A nil operand stays empty text here, as before rt_to_string rendered
+     * nil as `nil`: native callers of text `+` may rely on it. */
     if (!a) {
-        left_text = rt_to_string(left);
+        left_text = left == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(left);
         a = rt_core_as_string(left_text);
     }
     if (!b) {
-        right_text = rt_to_string(right);
+        right_text = right == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(right);
         b = rt_core_as_string(right_text);
     }
     if (!a || !b) spl_panic("text concat: conversion failed");
@@ -6563,6 +6565,11 @@ int64_t rt_to_string(int64_t value) {
             case RT_VALUE_SPECIAL_FALSE:
                 return rt_string_new((const uint8_t*)"false", 5);
             case RT_VALUE_SPECIAL_NIL:
+                /* As the interpreter: a nil element of a `list`, a nil in an
+                 * interpolation or in a printed array/dict is `nil`
+                 * (native_nil_element_prints_empty_2026-12-23). Text
+                 * concatenation keeps nil as empty text: rt_string_concat. */
+                return rt_string_new((const uint8_t*)"nil", 3);
             default:
                 return rt_string_new(NULL, 0);
         }
