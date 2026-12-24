@@ -40,6 +40,16 @@ fn interp_receiver_write_back_exit():
     if _interp_receiver_write_back_depth > 0:
         _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
 
+fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
+    """A value no variable holds, so a mutating method on it has nothing to
+    write back. Forms that may hand out an existing array (`unwrap`, `if`,
+    `match`, `??`) are not temporaries: dropping their write would be silent."""
+    match receiver:
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.Binary(_, _, _): true
+        case HirExprKind.Call(_, _, _) | HirExprKind.StaticCall(_, _, _, _): true
+        case HirExprKind.MethodCall(_, method, _, _): not method.starts_with("unwrap")
+        case _: false
+
 fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64, span: Span):
     if val sess = ctx.spy_session:
         if spy_hir_family_enabled_v1(ctx.spy_session, ctx.module.name, ctx.env.spy_active_fn, SanitizerFamilyV1.Address, true):
@@ -941,6 +951,9 @@ impl InterpreterBackendImpl:
             case _:
                 name = ""
         if name == "":
+            # `row().items.reverse()`: the struct rebuilt here belongs to no one.
+            if _interp_receiver_write_back_depth > 0 and interp_receiver_is_temporary(place_kind):
+                return Ok(())
             return self.assign_compound_place(place, None, value, ctx, span)
         # Plain fn receivers stay local value copies (no caller writeback); only
         # a `me` frame (with `<me:struct>`) publishes the receiver back to caller.
