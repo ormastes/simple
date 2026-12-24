@@ -1,6 +1,6 @@
 # Native: `xs.remove(i)` returns the tagged word instead of the element
 
-**Status:** VERIFICATION PENDING (P1), repaired in the source (`eb7b6cc9e8e`), awaiting rebuilt Stage 2 / RC verification
+**Status:** CLOSED (2026-12-24): repaired by `eb7b6cc9e8e`; run with an admitted Stage 2, see the row.
 **Date:** 2026-12-23
 
 | Program | rc.78 `native-build` | Seed |
