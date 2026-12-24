@@ -1,0 +1,313 @@
+# `r = v` on a `mut` parameter reaches the caller: list, dictionary, struct.
+# Prints one line per wrong case, what other holders show, and the number of cases.
+struct Rec:
+    a: i64
+    b: i64
+struct Bag:
+    name: text
+    items: [i64]
+struct Holder:
+    list: [i64]
+struct Node:
+    n: i64
+    kids: [Node]
+
+var g_list: [i64] = [1, 2]
+var g_cases: i64 = 0
+
+fn show(xs: [i64]) -> text:
+    var out = ""
+    for x in xs: out = out + "{x},"
+    out
+fn show_dict(d: Dict<text, i64>) -> text:
+    var out = ""
+    for k in d.keys(): out = out + "{k}{d[k]},"
+    out
+fn check(name: text, got: text, want: text):
+    g_cases = g_cases + 1
+    if got != want: print("{name}: {got} not {want}")
+fn churn() -> i64:
+    """Fresh allocations, so that storage released too early is overwritten."""
+    var n = 0
+    for i in 0..200:
+        val junk: [i64] = [777, 777, 777, i]
+        val words = "junk{i}"
+        n = n + junk.len() + words.len()
+    n
+
+# Plain replacement
+fn list_new(mut r: [i64]):
+    r = [7, 8, 9]
+fn dict_new(mut r: Dict<text, i64>):
+    r = {"x": 7, "y": 8}
+fn rec_new(mut r: Rec):
+    r = Rec(a: 7, b: 8)
+fn bag_new(mut r: Bag):
+    r = Bag(name: "new", items: [7, 8])
+fn list_empty(mut r: [i64]):
+    r = []
+fn list_ref(r: mut [i64]):
+    r = [7, 8, 9]
+fn read_back(mut r: [i64]) -> i64:
+    r = [7, 8, 9]
+    r.push(10)
+    r[0] + r.len()
+
+# Built from the old value
+fn tail_of(mut r: [i64]):
+    r = r[1..]
+fn front_twice(mut r: [i64]):
+    r = [r[0]] + r
+fn swapped(mut r: [i64]):
+    r = [r[1], r[0]]
+fn doubled(mut r: [i64]):
+    r = r + r
+fn filtered(mut r: [i64]):
+    r = r.filter(\x: x > 1)
+fn rec_swap(mut r: Rec):
+    r = Rec(a: r.b, b: r.a)
+fn bag_tail(mut r: Bag):
+    r = Bag(name: r.name + "!", items: r.items[1..])
+fn dict_from_old(mut r: Dict<text, i64>):
+    r = {"a": r["b"], "b": r["a"]}
+
+# The same handle comes back
+fn grown(mut r: [i64]) -> [i64]:
+    r.push(5)
+    r
+fn same_list(mut r: [i64]):
+    r = grown(r)
+fn same_self(mut r: [i64]):
+    r = r
+fn dict_grown(mut r: Dict<text, i64>) -> Dict<text, i64>:
+    r["z"] = 5
+    r
+fn same_dict(mut r: Dict<text, i64>):
+    r = dict_grown(r)
+fn rec_same(mut r: Rec) -> Rec:
+    r.a = 5
+    r
+fn same_rec(mut r: Rec):
+    r = rec_same(r)
+
+# Two names of one place
+fn two_params(mut p: [i64], mut q: [i64]) -> text:
+    p = [1]
+    q = [2, 3]
+    show(p) + "|" + show(q)
+fn with_module(mut p: [i64]) -> text:
+    p = [4, 5]
+    show(g_list) + "|" + show(p)
+
+# The old and the new value under another name
+fn keeps_old(mut r: [i64]) -> text:
+    val old = r
+    r = [7]
+    show(old) + "|" + show(r)
+fn live_changes(mut r: [i64]) -> text:
+    var v = [7, 8]
+    r = v
+    v.push(9)
+    r[0] = 1
+    show(v) + "|" + show(r)
+fn live_dict_changes(mut r: Dict<text, i64>) -> text:
+    var v = {"v": 1}
+    r = v
+    v["w"] = 2
+    r["r"] = 3
+    show_dict(v) + "|" + show_dict(r)
+fn live_rec_changes(mut r: Rec) -> text:
+    var v = Rec(a: 7, b: 8)
+    r = v
+    v.a = 1
+    r.b = 2
+    "{v.a}{v.b}|{r.a}{r.b}"
+
+# Flow
+fn down(mut r: [i64], n: i64):
+    if n == 0: return
+    r = [n] + r
+    down(r, n - 1)
+    r = r + [n]
+fn early(mut r: [i64], leave: bool) -> i64:
+    val next = [7, 8]
+    if leave: return 1
+    r = next
+    if not leave: return 2
+    3
+fn half(n: i64) -> Result<i64, text>:
+    if n % 2 == 1: return Err("odd")
+    Ok(n / 2)
+fn asked(mut r: [i64], n: i64) -> Result<i64, text>:
+    r = [half(n)?]
+    r = [half(r[0])?, 9]
+    Ok(1)
+fn in_branch(mut r: [i64], c: bool):
+    if c:
+        r = [7]
+    else:
+        r.push(7)
+
+fn plain_cases():
+    var l = [1, 2]
+    list_new(l)
+    check("list", show(l), "7,8,9,")
+    l.push(4)
+    check("list then push", show(l), "7,8,9,4,")
+    list_empty(l)
+    check("empty list", show(l), "")
+    list_new(l)
+    check("list after empty", show(l), "7,8,9,")
+    var none: [i64] = []
+    list_new(none)
+    check("list that was empty", show(none), "7,8,9,")
+    l = [1, 2]
+    list_ref(l)
+    check("r: mut [i64]", show(l), "7,8,9,")
+    l = [1, 2]
+    check("read back", "{read_back(l)}", "11")
+    check("read back at caller", show(l), "7,8,9,10,")
+    var d = {"a": 1, "b": 2}
+    dict_new(d)
+    check("dict", show_dict(d), "x7,y8,")
+    var r = Rec(a: 1, b: 2)
+    rec_new(r)
+    check("record", "{r.a}{r.b}", "78")
+    var b = Bag(name: "old", items: [1])
+    bag_new(b)
+    val _n = churn()
+    check("record with list", b.name + show(b.items), "new7,8,")
+
+fn from_old_cases():
+    var l = [1, 2, 3]
+    tail_of(l)
+    val _a = churn()
+    check("r[1..]", show(l), "2,3,")
+    front_twice(l)
+    val _b = churn()
+    check("[r[0]] + r", show(l), "2,2,3,")
+    swapped(l)
+    check("[r[1], r[0]]", show(l), "2,2,")
+    l = [1, 2]
+    swapped(l)
+    check("swap", show(l), "2,1,")
+    doubled(l)
+    val _c = churn()
+    check("r + r", show(l), "2,1,2,1,")
+    filtered(l)
+    val _d = churn()
+    check("filter", show(l), "2,2,")
+    var r = Rec(a: 1, b: 2)
+    rec_swap(r)
+    check("record swap", "{r.a}{r.b}", "21")
+    var b = Bag(name: "bag", items: [1, 2, 3])
+    bag_tail(b)
+    val _e = churn()
+    check("record tail", b.name + show(b.items), "bag!2,3,")
+    var d = {"a": 1, "b": 2}
+    dict_from_old(d)
+    val _f = churn()
+    check("dict from old", show_dict(d), "a2,b1,")
+
+fn same_handle_cases():
+    var l = [1, 2]
+    same_list(l)
+    check("r = f(r)", show(l), "1,2,5,")
+    same_self(l)
+    check("r = r", show(l), "1,2,5,")
+    var d = {"a": 1}
+    same_dict(d)
+    check("dict r = f(r)", show_dict(d), "a1,z5,")
+    var r = Rec(a: 1, b: 2)
+    same_rec(r)
+    check("record r = f(r)", "{r.a}{r.b}", "52")
+
+fn sharing_cases():
+    var l = [9]
+    check("two parameters", two_params(l, l), "2,3,|2,3,")
+    check("two parameters at caller", show(l), "2,3,")
+    check("module variable", with_module(g_list), "4,5,|4,5,")
+    check("module variable after", show(g_list), "4,5,")
+    l = [1, 2]
+    check("live value", live_changes(l), "7,8,9,|1,8,")
+    check("live value at caller", show(l), "1,8,")
+    var d = {"a": 1}
+    check("live dict", live_dict_changes(d), "v1,w2,|v1,r3,")
+    var r = Rec(a: 1, b: 2)
+    check("live record", live_rec_changes(r), "18|72")
+    var h = Holder(list: [1, 2])
+    list_new(h.list)
+    check("field", show(h.list), "7,8,9,")
+    var outer = [[1, 2], [3]]
+    list_new(outer[1])
+    check("element", show(outer[0]) + "|" + show(outer[1]), "1,2,|7,8,9,")
+
+fn flow_cases():
+    var l = [0]
+    down(l, 3)
+    check("recursion", show(l), "1,2,3,0,1,2,3,")
+    l = [1]
+    check("left early", "{early(l, true)}" + show(l), "11,")
+    check("return after", "{early(l, false)}" + show(l), "27,8,")
+    val whole = asked(l, 8)
+    check("?", "{whole.is_ok()}" + show(l), "true2,9,")
+    val odd = asked(l, 6)
+    check("? leaves", "{odd.is_ok()}" + show(l), "false3,")
+    in_branch(l, true)
+    in_branch(l, false)
+    check("branch", show(l), "7,7,")
+
+# Another name of the list is not yet a value of its own (decision 43): what it
+# shows differs per engine and is printed, not judged.
+fn keeps_old_dict(mut r: Dict<text, i64>) -> text:
+    val old = r
+    r = {"new": 7}
+    show_dict(old)
+fn keeps_old_bag(mut r: Bag) -> text:
+    val old = r
+    val items = r.items
+    r = Bag(name: "new", items: [7])
+    old.name + show(old.items) + show(items)
+fn other_holders():
+    var d = {"a": 1}
+    val dict_inside = keeps_old_dict(d)
+    d = {"a": 1}
+    val dict_keep = d
+    dict_new(d)
+    print("dict holders: in the function {dict_inside}, at the caller {show_dict(dict_keep)}")
+    var b = Bag(name: "old", items: [1])
+    val bag_inside = keeps_old_bag(b)
+    b = Bag(name: "old", items: [1])
+    val bag_keep = b
+    bag_new(b)
+    print("record holders: in the function {bag_inside}, at the caller {bag_keep.name}{show(bag_keep.items)}")
+    var l = [1, 2]
+    val inside = keeps_old(l)
+    l = [1, 2]
+    val keep = l
+    list_new(l)
+    print("holders: in the function {inside}, at the caller {show(keep)}")
+
+# The new value holds the old one
+fn wrapped(mut n: Node):
+    n = Node(n: n.n + 1, kids: [n])
+fn count(n: Node, left: i64) -> i64:
+    if left == 0: return 100
+    var total = 1
+    for kid in n.kids: total = total + count(kid, left - 1)
+    total
+fn self_held_cases():
+    var n = Node(n: 1, kids: [])
+    wrapped(n)
+    wrapped(n)
+    check("record that holds the old one", "{n.n}{n.kids[0].n}{n.kids[0].kids[0].n} {count(n, 9)}", "321 3")
+
+fn main():
+    plain_cases()
+    from_old_cases()
+    same_handle_cases()
+    sharing_cases()
+    flow_cases()
+    self_held_cases()
+    other_holders()
+    print("cases {g_cases}")

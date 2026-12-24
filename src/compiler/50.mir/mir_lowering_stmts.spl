@@ -3094,6 +3094,7 @@ impl MirLowering:
 
                     case Assign(target, op, value):
                         val declared_list = self.declared_list_target_v1(target)
+                        val replaced_sid = self.bind_kept_mut_param_v1(target, op.is_some(), value)
                         val stored = self.declared_list_assigned_v1(target, self.int_assigned_value_v1(target, value))
                         var packed_literal: LocalId? = None
                         if not op.? and declared_list.is_none():
@@ -3101,6 +3102,7 @@ impl MirLowering:
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val lowered_value: LocalId = packed_literal ?? self.lower_assigned_value_v1(target, op.?, stored)
                         val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, lowered_value, list_slot) ?? lowered_value
+                        if replaced_sid >= 0: self.bind_local(replaced_sid, LocalId(id: self.kept_mut_param_place))
                         self.lower_assign(target, op, value_local, stored.kind)
                         if val list_local = declared_list:
                             if self.find_local_hir_type(value_local.id).is_none():
@@ -3149,6 +3151,158 @@ impl MirLowering:
                         val unknown_stmt_disc = _sffi_hir_stmt_discriminant(stmt_kind_value)
                         self.report_unknown_statement(unknown_stmt_disc, span)
                         eprint("[mir-lower-stmt] E-MIR-STMT-Unknown disc={unknown_stmt_disc} at={span.file}:{span.line}:{span.col}\n")
+
+    me replace_mut_param_contents_v1(symbol_id: i64, local: LocalId, value: LocalId, value_kind: HirExprKind) -> bool:
+        """`r = v` on a `mut` list, dictionary or struct parameter changes the caller's value (decision 44):
+        its contents are replaced behind the handle, once the new value is complete. The same handle coming
+        back (`r = f(r)`) is left alone. Other types answer false and keep the plain store."""
+        if not self.mut_param_syms.contains(symbol_id):
+            return false
+        val declared = self.find_local_hir_type(local.id)
+        if declared.is_none():
+            return false
+        val target = match declared.unwrap().kind:
+            case HirTypeKind.Ref(inner, _): inner
+            case _: declared.unwrap()
+        val record = self.struct_value_syms.get(local.id) ?? ""
+        val form = match target.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): 1
+            case HirTypeKind.Dict(_, _): 2
+            case HirTypeKind.Named(_, _):
+                if record != "" and self.struct_field_order.contains(record) and not self.class_type_names.contains(record) and not self.mir_layout_or_runtime_key_is_enum(record): 3 else: 0
+            case _: 0
+        if form == 0:
+            return false
+        val word = MirType.i64()
+        var b = self.builder
+        val address = b.emit_const_int(-8)
+        val old_word = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_bitcast(mir_operand_copy(local), word)), mir_operand_copy(address), word)
+        val new_word = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_bitcast(mir_operand_copy(value), word)), mir_operand_copy(address), word)
+        val differs = b.emit_binop(MirBinOp.Ne, mir_operand_copy(old_word), mir_operand_copy(new_word), MirType.bool())
+        val refill_block = b.new_block(Some("mut_param_refill"))
+        val done_block = b.new_block(Some("mut_param_done"))
+        b.terminate_if(mir_operand_copy(differs), refill_block, done_block)
+        b.switch_to_block(refill_block)
+        self.builder = b
+        if form == 1: self.refill_list_v1(local, value)
+        elif form == 2: self.refill_dict_v1(local, value)
+        else: self.refill_struct_v1(local, value, record, value_kind)
+        var b_done = self.builder
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+        true
+
+    me emit_word_call_v1(name: text, args: [LocalId], result: MirType) -> LocalId:
+        var params: [MirType] = []
+        var operands: [MirOperand] = []
+        for arg in args:
+            params.push(MirType.i64())
+            operands.push(mir_operand_copy(arg))
+        var b = self.builder
+        val called = b.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: result, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime), operands, result)
+        val got = called ?? b.new_temp(result)
+        self.builder = b
+        got
+
+    fn literal_holds_symbol_v1(e: HirExpr, sid: i64) -> bool:
+        """A list, tuple, dictionary, record or enum value written out with the bare variable `sid` as a
+        part, at any depth."""
+        var parts: [HirExpr] = []
+        match e.kind:
+            case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements): parts = elements
+            case HirExprKind.DictLit(entries, _, _):
+                for entry in entries: parts.push(entry.1)
+            case HirExprKind.StructLit(_, fields):
+                for field in fields: parts.push(field.1)
+            case HirExprKind.Call(callee, args, _):
+                match callee.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if val built = self.symbols.get_symbol_raw(symbol.id):
+                            if built.kind == SymbolKind.Struct or built.kind == SymbolKind.Class or built.kind == SymbolKind.EnumVariant:
+                                for arg in args: parts.push(arg.value)
+                    case _: ()
+            case _: ()
+        for part in parts:
+            val whole = match part.kind:
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id == sid
+                case _: self.literal_holds_symbol_v1(part, sid)
+            if whole: return true
+        false
+
+    me bind_kept_mut_param_v1(target: HirExpr, compound: bool, value: HirExpr) -> i64:
+        """`n = Node(kids: [n])`: the new value holds the parameter itself, so refilling the caller's record
+        from it would make a circle. While the right side is built, the name stands for a copy of the old
+        value. Answers the symbol whose place the caller binds again, or -1."""
+        val sid = match target.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+            case _: -1
+        if sid < 0 or compound or not self.mut_param_syms.contains(sid) or not self.literal_holds_symbol_v1(value, sid):
+            return -1
+        val place = self.find_local(sid)
+        val record = self.struct_value_syms.get(place.id)
+        var kept = self.maybe_copy_struct_value(place, record, true)
+        if kept.is_none(): kept = self.maybe_copy_array_value(place, self.local_mir_type_of(place) ?? MirType.i64(), true)
+        if kept.is_none():
+            return -1
+        self.kept_mut_param_place = place.id
+        self.bind_local(sid, kept.unwrap())
+        sid
+
+    me refill_list_v1(target: LocalId, source: LocalId):
+        val flag = MirType(kind: MirTypeKind.I8)
+        _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
+        var b = self.builder
+        val all = b.emit_const_int(-1)
+        self.builder = b
+        _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, all], flag)
+
+    me refill_dict_v1(target: LocalId, source: LocalId):
+        val word = MirType.i64()
+        _ = self.emit_word_call_v1("rt_dict_clear", [target], word)
+        val keys = self.emit_word_call_v1("rt_dict_keys", [source], word)
+        val count = self.emit_word_call_v1("rt_array_len", [keys], word)
+        var b = self.builder
+        val index = b.new_local(None, word, LocalKind.Var)
+        b.emit_copy(index, b.emit_const_int(0))
+        val cond_block = b.new_block(Some("mut_param_dict_cond"))
+        val body_block = b.new_block(Some("mut_param_dict_body"))
+        val exit_block = b.new_block(Some("mut_param_dict_exit"))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(index), mir_operand_copy(count), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        self.builder = b
+        val key = self.emit_word_call_v1("rt_array_get", [keys, index], word)
+        val stored = self.emit_word_call_v1("rt_dict_get", [source, key], word)
+        _ = self.emit_word_call_v1("rt_dict_set", [target, key, stored], MirType(kind: MirTypeKind.I8))
+        var b_next = self.builder
+        val next = b_next.emit_binop(MirBinOp.Add, mir_operand_copy(index), mir_operand_copy(b_next.emit_const_int(1)), word)
+        b_next.emit_copy(index, next)
+        b_next.terminate_goto(cond_block)
+        b_next.switch_to_block(exit_block)
+        self.builder = b_next
+        _ = self.emit_word_call_v1("rt_array_free", [keys], MirType.unit())
+
+    me refill_struct_v1(target: LocalId, source: LocalId, record: text, value_kind: HirExprKind):
+        # A live record keeps its inner records to itself, as in `val x = v`.
+        val from_place = match value_kind:
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _): true
+            case _: false
+        val own = self.maybe_copy_struct_value(source, Some(record), from_place) ?? source
+        val declared = self.struct_field_hir_type.get(record) ?? []
+        var b = self.builder
+        var fields: [LocalId] = []
+        for i in 0..self.struct_field_order[record].len():
+            val type_ = if i < declared.len() and self.native_trait_value_type(declared[i]): self.lower_type(declared[i]) else: MirType.i64()
+            fields.push(b.emit_get_field(mir_operand_copy(own), i, type_))
+        for i in 0..fields.len():
+            b.emit_set_field(mir_operand_copy(target), i, mir_operand_copy(fields[i]))
+        self.builder = b
 
     me lower_assign_var(symbol_id: i64, op: HirAssignOp?, value_local: LocalId, span: Span, value_kind: HirExprKind):
         self.ensure_imported_global_initialized(symbol_id)
@@ -3364,6 +3518,8 @@ impl MirLowering:
                             if local_was_tagged_text:
                                 keep_local_tagged_text = true
                 val keep_unmarked_str_var = local_mir_is_str and not local_was_tagged_text and not local_was_runtime_value and assign_keep_declared_any == None
+                if self.replace_mut_param_contents_v1(symbol_id, local, assigned_value, value_kind):
+                    return
                 val assignment_moves = self.ownership_assignment_requires_move(value_local, value_kind, span)
                 var b = self.builder
                 # Bug iso_transfer_sites_missing_move_return_assign_field
