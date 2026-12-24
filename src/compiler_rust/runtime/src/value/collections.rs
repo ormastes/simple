@@ -3380,7 +3380,14 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
                 }
             }
             for i in 0..n as usize {
-                if !rt_array_push_grow(dst, (*src_arr).element_at(i)) {
+                let item = (*src_arr).element_at(i);
+                // The word of a boxed u64: its slot holds an address.
+                let stored = if (*dst_arr).is_byte_packed() {
+                    rt_typed_bytes_u8_push(dst, slot_word(item))
+                } else {
+                    rt_array_push_grow(dst, item)
+                };
+                if !stored {
                     return false;
                 }
             }

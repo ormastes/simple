@@ -5239,6 +5239,19 @@ mod packed_f64_tests {
         }
     }
 
+    /// A u64 above the i64 maximum is a boxed number; its slot is an address.
+    #[test]
+    fn extend_takes_the_low_byte_of_a_boxed_u64() {
+        let source = rt_array_new(1);
+        for v in [u64::MAX, (1u64 << 63) + 5] {
+            assert!(rt_array_push(source, RuntimeValue::from_u64(v)));
+        }
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_extend_i64(bytes, source, 2));
+        let got: Vec<i64> = (0..2).map(|i| rt_array_get(bytes, i).as_int()).collect();
+        assert_eq!(got, [255, 5]);
+    }
+
     const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
 
     /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
