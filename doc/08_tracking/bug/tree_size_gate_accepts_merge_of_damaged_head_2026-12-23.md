@@ -1,6 +1,6 @@
 # Tree size check passed a merge that kept a damaged PR head
 
-- **Status:** verification pending (fixed 2026-12-23; needs one CI run on a real PR)
+- **Status:** closed (2026-12-24, evidence in doc/08_tracking/evidence/vpclean_r2b_2026-12-24.md)
 - **Severity:** P1
 - **Area:** `scripts/check/check-tree-size-push.shs`, `.github/workflows/required-gates.yml`
 
