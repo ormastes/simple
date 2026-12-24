@@ -1829,6 +1829,68 @@ impl MirLowering:
             case _: ()
         None
 
+    me result_coalesce_ok_type_v1(operand: HirExpr, operand_local: LocalId, right: HirExpr) -> HirType?:
+        """The Ok type when `operand ?? right` reads a Result. An optional read
+        (`d[k]`, `rr.ok`) reports the type of its payload, which may be a Result
+        too; there the test is for absence, not for Err."""
+        match operand.kind:
+            case HirExprKind.Field(_, field_name, _):
+                if field_name == "ok" or field_name == "err":
+                    return None
+            case HirExprKind.Index(base, _):
+                if val base_type = self.enum_match_expr_type(base):
+                    match base_type.kind:
+                        case HirTypeKind.Dict(_, _): return None
+                        case _: ()
+            case _: ()
+        var ok_type = self.result_ok_hir_type(operand)
+        if ok_type == None:
+            # A method call often has its type only on the lowered local.
+            var lowered_type = self.find_local_hir_type(operand_local.id)
+            if lowered_type == None:
+                lowered_type = self.owner_row_method_return_type_v1(operand)
+            if val found_type = lowered_type:
+                match found_type.kind:
+                    case HirTypeKind.Result(found_ok, _): ok_type = Some(found_ok)
+                    case _: ()
+        if ok_type == None:
+            return None
+        if val right_type = self.enum_match_expr_type(right):
+            match right_type.kind:
+                case HirTypeKind.Result(_, _):
+                    if val found_ok = ok_type:
+                        match found_ok.kind:
+                            case HirTypeKind.Result(_, _): ()
+                            case _:
+                                match operand.kind:
+                                    # `xs.first() ?? r`: the element, not a Result to open.
+                                    case HirExprKind.MethodCall(_, _, _, _): ()
+                                    case _: self.error_fatal("the default of `??` on a Result is the plain value, not another Result; use match", Some(right.span))
+                                return None
+                case _: ()
+        ok_type
+
+    fn result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType) -> HirExpr:
+        """`operand.ok` with its type spelled out. `Result<T?, E>` gives `T?`:
+        an Ok without a value is as absent as an Err (decision 25)."""
+        val option_type = match ok_type.kind:
+            case HirTypeKind.Optional(_): ok_type
+            case _: HirType(kind: HirTypeKind.Optional(ok_type), span: operand.span)
+        HirExpr(kind: HirExprKind.Field(operand, "ok", None), has_type_: true, type_: option_type, span: operand.span)
+
+    me lower_result_coalesce_operand_v1(operand: HirExpr, ok_type: HirType, operand_local: LocalId) -> LocalId:
+        val nil_type = HirType(kind: HirTypeKind.Unit, span: operand.span)
+        val nil_fallback = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: nil_type, span: operand.span)
+        val projected = self.lower_result_unwrap_core(operand, ok_type, Some(nil_fallback), false, operand_local, true)
+        match ok_type.kind:
+            case HirTypeKind.Optional(_):
+                # The word is the payload's own Option handle or nil: presence
+                # is that Option's, not the variant tag's.
+                self.presence_word_locals.remove(projected.id)
+                self.remember_local_hir_type(projected.id, ok_type, 0, 0)
+            case _: ()
+        projected
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -2127,16 +2189,17 @@ impl MirLowering:
 
     me struct_structural_eq_supported(struct_name: text) -> bool:
         """Whether lower_struct_structural_eq can compare every field of
-        `struct_name` (recursively): a known layout and no erased native
-        trait-object field."""
+        `struct_name` (recursively): a known layout, and no trait field whose
+        trait this module cannot name."""
         if struct_name != "":
             self.provider_layout_demand_v1(struct_name)
         val layout_key = self.declared_struct_layout_key(struct_name)
         if not self.struct_field_order.has(layout_key):
             return false
         val declared_field_types = self.struct_field_hir_type.get(layout_key) ?? []
-        for declared in declared_field_types:
-            if self.native_trait_value_type(declared):
+        for index in 0..declared_field_types.len():
+            val declared = declared_field_types[index]
+            if self.native_trait_value_type(declared) and self.trait_field_type_v1(layout_key, index, declared) == None:
                 return false
         true
 
@@ -2218,7 +2281,9 @@ impl MirLowering:
             var declared_field_is_enum = false
             var declared_field_enum_owner: i64 = -1
             var declared_field_enum_type: HirType? = None
+            var trait_type: HirType? = None
             if fi < declared_field_types.len():
+                trait_type = self.trait_field_type_v1(layout_key, fi, declared_field_types[fi])
                 val rebound_df = self.declared_field_type_in_current_table(layout_key, fi, declared_field_types[fi])
                 match rebound_df.kind:
                     case HirTypeKind.Named(df_sym, _):
@@ -2278,12 +2343,18 @@ impl MirLowering:
             elif fi < repr_names.len() and repr_names[fi] == "str":
                 field_mode = 1
                 field_type = MirType(kind: MirTypeKind.Opaque("str"))
+            self.mark_field_of_v1("read", layout_key, field_names[fi], "the left side of ==")
             var fb = self.builder
             val left_field = fb.emit_get_field(mir_operand_copy(left), fi, field_type)
+            self.builder = fb
+            self.mark_field_of_v1("read", layout_key, field_names[fi], "the right side of ==")
+            fb = self.builder
             val right_field = fb.emit_get_field(mir_operand_copy(right), fi, field_type)
             self.builder = fb
             var field_equal = LocalId(id: 0)
-            if field_mode == 3:
+            if val held_trait = trait_type:
+                field_equal = self.lower_trait_slot_eq_v1(left_field, right_field, held_trait)
+            elif field_mode == 3:
                 var nested_chain: [text] = []
                 for seen in chain:
                     nested_chain.push(seen)
@@ -5451,6 +5522,7 @@ impl MirLowering:
         val saved_33 = self.extern_result_locals
         val saved_34 = self.static_scalar_locals
         val saved_35 = self.exists_scalar_word_locals
+        val saved_kept_exists_ints = self.kept_exists_int_locals
         val saved_36 = self.presence_word_locals
         val saved_37 = self.resource_owned_locals
         val saved_38 = self.consumed_resource_locals
@@ -5522,6 +5594,7 @@ impl MirLowering:
         self.extern_result_locals = saved_33
         self.static_scalar_locals = saved_34
         self.exists_scalar_word_locals = saved_35
+        self.kept_exists_int_locals = saved_kept_exists_ints
         self.presence_word_locals = saved_36
         self.resource_owned_locals = saved_37
         self.consumed_resource_locals = saved_38
@@ -9393,51 +9466,15 @@ impl MirLowering:
                     val eq_negate = match op:
                         case NotEq: true
                         case _: false
+                    if val trait_equal = self.lower_trait_operands_eq_v1(left, left_local, right, right_local, eq_negate):
+                        return trait_equal
                     val left_optional_tuple = self.tuple_eq_operand_type_v1(left, left_local)
                     val right_optional_tuple = self.tuple_eq_operand_type_v1(right, right_local)
                     val tuple_arity = self.tuple_eq_arity_v1(left, left_local, left_optional_tuple)
                     if tuple_arity > 0 and tuple_arity == self.tuple_eq_arity_v1(right, right_local, right_optional_tuple):
                         return self.lower_tuple_eq_v1(left_local, right_local, left_optional_tuple, right_optional_tuple, tuple_arity, eq_negate, expr_value.span)
-                    # Native trait objects are fat-pointer tuples `(data_ptr, vtable_ptr)`.
-                    # Copying a trait object allocates a new tuple wrapper holding the same
-                    # data and vtable pointers, so compare both words instead of the wrapper
-                    # tuple address.
-                    var left_trait_owner = ""
-                    var right_trait_owner = ""
-                    if val l_ty = self.local_mir_type_of(left_local):
-                        match l_ty.kind:
-                            case MirTypeKind.Tuple(l_members):
-                                if l_members.len() == 2:
-                                    if val l_hir = self.receiver_declared_or_result_type(left, left_local):
-                                        left_trait_owner = self.native_trait_owner_for_type(l_hir)
-                            case _: ()
-                    if val r_ty = self.local_mir_type_of(right_local):
-                        match r_ty.kind:
-                            case MirTypeKind.Tuple(r_members):
-                                if r_members.len() == 2:
-                                    if val r_hir = self.receiver_declared_or_result_type(right, right_local):
-                                        right_trait_owner = self.native_trait_owner_for_type(r_hir)
-                            case _: ()
-                    if left_trait_owner != "" and left_trait_owner == right_trait_owner:
-                        var b_trait_eq = self.builder
-                        val trait_ptr_ty = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
-                        val l_data = b_trait_eq.emit_get_field(mir_operand_copy(left_local), 0, trait_ptr_ty)
-                        val r_data = b_trait_eq.emit_get_field(mir_operand_copy(right_local), 0, trait_ptr_ty)
-                        val l_vtable = b_trait_eq.emit_get_field(mir_operand_copy(left_local), 1, trait_ptr_ty)
-                        val r_vtable = b_trait_eq.emit_get_field(mir_operand_copy(right_local), 1, trait_ptr_ty)
-                        val l_data_w = b_trait_eq.emit_bitcast(mir_operand_copy(l_data), MirType.i64())
-                        val r_data_w = b_trait_eq.emit_bitcast(mir_operand_copy(r_data), MirType.i64())
-                        val l_vtable_w = b_trait_eq.emit_bitcast(mir_operand_copy(l_vtable), MirType.i64())
-                        val r_vtable_w = b_trait_eq.emit_bitcast(mir_operand_copy(r_vtable), MirType.i64())
-                        val data_eq = b_trait_eq.emit_binop(MirBinOp.Eq, mir_operand_copy(l_data_w), mir_operand_copy(r_data_w), MirType.bool())
-                        val vtable_eq = b_trait_eq.emit_binop(MirBinOp.Eq, mir_operand_copy(l_vtable_w), mir_operand_copy(r_vtable_w), MirType.bool())
-                        val both_eq = b_trait_eq.emit_binop(MirBinOp.BitAnd, mir_operand_copy(data_eq), mir_operand_copy(vtable_eq), MirType.bool())
-                        val trait_eq_res = if eq_negate:
-                            b_trait_eq.emit_unary(MirUnaryOp.Not, mir_operand_copy(both_eq), MirType.bool())
-                        else:
-                            both_eq
-                        self.builder = b_trait_eq
-                        return trait_eq_res
+                    if val optional_element = self.optional_array_pair_element_v1(left_local, right_local):
+                        return self.lower_optional_array_eq_v1(left_local, right_local, optional_element, eq_negate)
                     if self.local_is_declared_scalar_optional(left_local) and self.local_is_declared_scalar_optional(right_local):
                         return self.lower_scalar_optional_eq_optional(left_local, right_local, eq_negate)
                     if self.local_is_declared_scalar_optional(left_local) and self.local_is_provably_scalar_payload(right_local):
@@ -9461,7 +9498,8 @@ impl MirLowering:
                             if hir_types_equal(left_inner, right_inner) and self.element_needs_typed_eq_v1(left_inner):
                                 return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
                         elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner):
-                            return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
+                            # Nil has no contents to compare.
+                            return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type
@@ -10879,6 +10917,7 @@ impl MirLowering:
                         return base_local
                     val bitfield_result = self.try_lower_bitfield_get(base, base_local, field_name)
                     if val bitfield_local = bitfield_result:
+                        self.note_field_access_v1("read", base, base_local, field_name)
                         return bitfield_local
                     val field_idx = self.resolve_field_index(base, base_local, field_name, resolved)
                     # Bug (native_class_array_field_mutation_segfault /
@@ -11123,6 +11162,8 @@ impl MirLowering:
         if expr_disc == call_disc:
             match expr_value.kind:
                 case HirExprKind.Call(callee, args, call_type_args):
+                    if self.element_alias_places.len() > 0:
+                        self.note_container_args_v1(callee, args, expr_value.span.line)
                     # Built-in Option construction: `Some(v)` / `None(...)` ->
                     # rt_enum_new with Option's discriminants (Some=0, None=1,
                     # registered in enum_variant_index). The callee is a bare
@@ -11193,6 +11234,8 @@ impl MirLowering:
                     val pre_symbol_id = mir_expr_symbol_id_value(pre_symbol)
                     val pre_local = self.find_local(pre_symbol_id)
                     if pre_symbol_id >= 0 and pre_local.id >= 0:
+                        if self.element_alias_changed.len() > 0:
+                            self.warn_element_alias_read_v1(pre_symbol_id, expr_value.span)
                         return pre_local
                     # Module-level `val`/`var` read: without this, the fall
                     # through below mis-dispatches into UnitLit's bare
@@ -11229,6 +11272,8 @@ impl MirLowering:
             val named_var_symbol_id = mir_expr_symbol_id_value(named_var_symbol)
             val raw_named_local = self.find_local(named_var_symbol_id)
             if named_var_symbol_id >= 0 and raw_named_local.id >= 0:
+                if self.element_alias_changed.len() > 0:
+                    self.warn_element_alias_read_v1(named_var_symbol_id, expr_value.span)
                 return raw_named_local
             # Prefer the symbol id resolved onto the NamedVar node:
             # self.symbols.lookup(name) returns nil here (scope
@@ -11611,6 +11656,8 @@ impl MirLowering:
                 self.lower_if_chain(arms, else_, expected_if_chain_type)
 
             case MethodCall(receiver, method, args, resolution):
+                if self.element_alias_places.len() > 0:
+                    self.note_container_call_v1(receiver, args, resolution, expr_value.span.line)
                 if val declared_enum_call = self.try_lower_declared_enum_static_call(receiver, method, args, resolution):
                     if self.object_lend_expected.len() > 0:
                         self.confirm_object_method_lends_v1(receiver, args, resolution)
@@ -11654,7 +11701,7 @@ impl MirLowering:
             case TupleLit(elements):
                 self.lower_tuple_lit(elements)
 
-            case NullCoalesce(left, right):
+            case NullCoalesce(coalesce_operand, right):
                 # `x ?? default` -- Some(v) yields v, nil yields default.
                 # Must branch on rt_is_some(x), NOT on truthiness of the
                 # decoded payload: `Some(0) ?? 3` must yield 0, not 3.
@@ -11669,7 +11716,20 @@ impl MirLowering:
                 # ("PHI nodes not grouped at top of basic block!"). Mirror the
                 # ExistsCheck (`.?`) fix just below, which sidesteps this the
                 # same way `lower_if` (mir_lowering_stmts.spl) does.
+                var left = coalesce_operand
                 var left_local = self.lower_optional_probe_operand(left)
+                if val result_ok = self.result_coalesce_ok_type_v1(coalesce_operand, left_local, right):
+                    var ok_needs_width = false
+                    match result_ok.kind:
+                        # `.ok` has no nil word beside a char, a narrow or an
+                        # unsigned integer: both sides meet in the declared width.
+                        case HirTypeKind.Int(ok_bits, ok_signed): ok_needs_width = ok_bits != 64 or not ok_signed
+                        case HirTypeKind.Char: ok_needs_width = true
+                        case _: ()
+                    if ok_needs_width:
+                        return self.lower_result_unwrap_core(coalesce_operand, result_ok, Some(right), false, left_local, true)
+                    left = self.result_coalesce_operand_v1(coalesce_operand, result_ok)
+                    left_local = self.lower_result_coalesce_operand_v1(coalesce_operand, result_ok, left_local)
                 # A STATICALLY non-optional primitive scalar on the left has
                 # no nil state: `v ?? d` is `v`. Branching on rt_is_some(v)
                 # here read the payload bits against the raw nil sentinel,
@@ -12393,10 +12453,10 @@ impl MirLowering:
                 val base_presence_bit = self.presence_word_bit(base_local.id)
                 var is_some_local = LocalId(id: base_presence_bit)
                 if base_presence_bit < 0:
-                    var b_ec = self.builder
                     # Bare if/while val tests the Option discriminant. Explicit .?
                     # also filters empty collections, which are valid payloads.
-                    val predicate = if expr.implicit_option_binding: "rt_is_some" else: "rt_is_present"
+                    val predicate = self.exists_check_predicate_v1(expr.implicit_option_binding, base, base_local)
+                    var b_ec = self.builder
                     val is_some_func = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(predicate),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -12420,6 +12480,7 @@ impl MirLowering:
                 self.builder = b_then
                 val decoded_text_base = self.is_decoded_text_option_local(base_local.id)
                 var some_value = base_local
+                var exists_int_is_tagged = false
                 if base_presence_bit < 0 and not decoded_text_base:
                     some_value = self.option_payload_or_self(base_local)
                 if base_presence_bit >= 0 or decoded_text_base:
@@ -12494,7 +12555,9 @@ impl MirLowering:
                             match erased_inner.kind:
                                 case HirTypeKind.Int(64, false):
                                     self.mark_runtime_value_local(some_value.id)
-                                case HirTypeKind.Int(_, _) | HirTypeKind.Char: some_value = self.box_runtime_value(some_value)
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Char:
+                                    some_value = self.box_runtime_value(some_value)
+                                    exists_int_is_tagged = true
                                 case _: ()
                 b_then = self.builder
                 b_then.emit_copy(result_local, some_value)
@@ -12562,6 +12625,14 @@ impl MirLowering:
                 if val present_exists_payload_type = self.option_inner_hir_type_for_local(base, base_local):
                     val exists_payload_type: HirType = present_exists_payload_type
                     match exists_payload_type.kind:
+                        case HirTypeKind.Int(_, _):
+                            # An explicit `x.?` is `T?`, like `d.get(k)`: the
+                            # word and its presence bit. An `if val` binder is
+                            # the payload.
+                            if not expr.implicit_option_binding and not exists_int_is_tagged:
+                                val optional_int = HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, optional_int, 0, 0)
+                                self.kept_exists_int_locals[result_local.id] = true
                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
                             self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.exists_scalar_word_locals[result_local.id] = true
@@ -12928,6 +12999,7 @@ impl MirLowering:
                     return base_local
                 val bitfield_result = self.try_lower_bitfield_get(base, base_local, field_name)
                 if val bitfield_local = bitfield_result:
+                    self.note_field_access_v1("read", base, base_local, field_name)
                     return bitfield_local
                 val field_idx = self.resolve_field_index(base, base_local, field_name, resolved)
                 # Bug (native_class_array_field_mutation_segfault /

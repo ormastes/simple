@@ -1,0 +1,48 @@
+# Lowers one module as a bootstrap build does: in a HIR shard worker with a cold
+# cache, and in one that takes the module from the cache. The spec reads the log.
+# SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1: without it a bootstrap parse of a module
+# that is not the entry is empty.
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.io_runtime.{dir_create_all, env_get, env_set, file_write}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_hir_pipeline_lowering.*
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+fn main() -> i64:
+    env_set("SIMPLE_BOOTSTRAP", "1")
+    env_set("SIMPLE_NATIVE_ARENA_DECLS", "1")
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+    env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "spec-optional-dict-key-v1")
+    val tmp = env_get("TMPDIR") ?? ""
+    val root = secure_temp_dir(if tmp == "": "/tmp" else: tmp, "dict-key-log-").unwrap()
+    env_set("SIMPLE_HIR_CACHE_DIR", root + "/hir")
+    var body = ""
+    for i in 0..12: body = body + "    val a{i} = d[k]\n"
+    val content = "pub fn f(d: Dict<text, i64>, k: text?) -> i64:\n" + body + "    a0\n"
+    dir_create_all(root + "/src/app")
+    val path = root + "/src/app/keys.spl"
+    file_write(path, content)
+    val source = SourceFile(path: path, content: content, module_name: "app.keys")
+    var builder = ModuleSurfaceBuilder.new()
+    builder.add_parsed_canonical(parse_full_frontend(content, path, "app.keys", Logger(level: 0)), source, 0, path).unwrap()
+    val surfaces = builder.finish().unwrap()
+    val key = hir_cache_key(path, sha256_text(content), false)
+    for step in ["cold worker", "cached worker"]:
+        eprint("STEP " + step)
+        var driver = CompilerDriver.create(CompileOptions.default())
+        var lowering = hirlowering_for_module(path, surfaces)
+        val receipt = driver.lower_streaming_hir_shard_receipt_transaction_v1(lowering, source, false, key, nil, -1)
+        val errors = driver.ctx.errors.join(" / ")
+        eprint("STATUS {receipt.status} errors=[{errors}]")
+    dir_remove_all(root)
+    0
