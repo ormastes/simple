@@ -451,6 +451,63 @@ pub(in crate::codegen::llvm) fn llvm_get_owner_is_array(func_name: &str) -> bool
 }
 
 impl LlvmBackend {
+    /// Lower `needle in collection` / `needle not in collection` through
+    /// `rt_contains`, mirroring Cranelift (codegen/instr/core.rs BinOp::In).
+    /// The generic integer binop path used to return the needle itself for
+    /// `In`/`NotIn`, so `9 in {7: 1}` was truthy (9) and a present key's
+    /// result was its key value, not 1
+    /// (doc/08_tracking/bug/db/seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.sdn).
+    /// The needle is boxed exactly like `.contains(x)`; the u8 result (i1 or
+    /// i8 depending on which declaration the module saw first; anything wider
+    /// is truncated to its low byte) is compared against zero, so stray upper
+    /// return-register bits cannot leak, and the MIR bool is a raw 0/1.
+    #[cfg(feature = "llvm")]
+    pub(in crate::codegen::llvm) fn build_membership_binop(
+        &self,
+        negate: bool,
+        needle_vreg: crate::mir::VReg,
+        needle: inkwell::values::BasicValueEnum<'static>,
+        collection: inkwell::values::BasicValueEnum<'static>,
+        vreg_types: &VRegTypes,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
+        use inkwell::IntPredicate;
+        let i64_type = self.runtime_int_type();
+        let needle = self.build_wrap_membership_needle(needle_vreg, needle, vreg_types, builder, module)?;
+        let needle = self.coerce_value_to_type(needle, Some(i64_type.into()), builder)?;
+        let collection = self.coerce_value_to_type(collection, Some(i64_type.into()), builder)?;
+        let bool_type = self.context_ref().bool_type();
+        let func = module.get_function("rt_contains").unwrap_or_else(|| {
+            let fn_type = bool_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+            module.add_function("rt_contains", fn_type, None)
+        });
+        let call = builder
+            .build_call(func, &[collection.into(), needle.into()], "in_contains")
+            .map_err(|e| crate::error::factory::llvm_build_failed("rt_contains", &e))?;
+        let raw = call
+            .try_as_basic_value()
+            .basic()
+            .map(|v| v.into_int_value())
+            .unwrap_or_else(|| bool_type.const_zero());
+        let i8_type = self.context_ref().i8_type();
+        let low = if raw.get_type().get_bit_width() > 8 {
+            builder
+                .build_int_truncate(raw, i8_type, "in_low_byte")
+                .map_err(|e| crate::error::factory::llvm_build_failed("trunc", &e))?
+        } else {
+            raw
+        };
+        let pred = if negate { IntPredicate::EQ } else { IntPredicate::NE };
+        let cond = builder
+            .build_int_compare(pred, low, low.get_type().const_zero(), "in_bool")
+            .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+        let result = builder
+            .build_int_z_extend(cond, i64_type, "in_result")
+            .map_err(|e| crate::error::factory::llvm_build_failed("bool zero extend", &e))?;
+        Ok(result.into())
+    }
+
     /// Box a membership-test needle (`.contains(x)` / `.has(k)` / `x in c`) so
     /// an int/bool/float key compares equal to what the tagged store path
     /// recorded (dict/array stores box keys/elements via `rt_value_*`, i.e.
@@ -1474,6 +1531,22 @@ impl LlvmBackend {
                     vreg_map,
                     builder,
                 )?;
+            }
+            MirInst::BinOp { dest, op, left, right }
+                if matches!(op, crate::hir::BinOp::In | crate::hir::BinOp::NotIn) =>
+            {
+                let left_val = self.get_vreg(left, vreg_map)?;
+                let right_val = self.get_vreg(right, vreg_map)?;
+                let result = self.build_membership_binop(
+                    matches!(op, crate::hir::BinOp::NotIn),
+                    *left,
+                    left_val,
+                    right_val,
+                    vreg_types,
+                    builder,
+                    module,
+                )?;
+                vreg_map.insert(*dest, result);
             }
             MirInst::BinOp { dest, op, left, right } => {
                 let left_val = self.get_vreg(left, vreg_map)?;
@@ -6294,6 +6367,57 @@ int main(void) {{
         assert!(ir.contains("icmp ne i32"));
         assert!(!ir.contains("rt_native_neq"));
         backend.verify().unwrap();
+    }
+
+    /// `x in c` / `x not in c` must call `rt_contains` with a boxed needle and
+    /// produce a 0/1 bool, not pass the needle through as the result
+    /// (seed_llvm_in_operator_result_is_wrong_bool_2026-12-24).
+    #[test]
+    fn membership_binop_calls_rt_contains_with_boxed_needle() {
+        for (op, pred) in [(crate::hir::BinOp::In, "icmp ne i1"), (crate::hir::BinOp::NotIn, "icmp eq i1")] {
+            let backend = LlvmBackend::new(Target::host()).unwrap();
+            backend.create_module("membership_binop").unwrap();
+            let mut func = MirFunction::new(
+                "member".to_string(),
+                crate::hir::TypeId::BOOL,
+                simple_parser::ast::Visibility::Private,
+            );
+            func.params.push(MirLocal {
+                name: "d".to_string(),
+                ty: crate::hir::TypeId::ANY,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            });
+            func.blocks[0].instructions.push(MirInst::LocalAddr {
+                dest: VReg(0),
+                local_index: 0,
+            });
+            func.blocks[0].instructions.push(MirInst::Load {
+                dest: VReg(1),
+                addr: VReg(0),
+                ty: crate::hir::TypeId::ANY,
+            });
+            func.blocks[0].instructions.push(MirInst::ConstInt {
+                dest: VReg(2),
+                value: 9,
+            });
+            func.blocks[0].instructions.push(MirInst::BinOp {
+                dest: VReg(3),
+                op,
+                left: VReg(2),
+                right: VReg(1),
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+
+            backend.compile_function(&func).unwrap();
+            backend.verify().unwrap();
+            let ir = backend.get_ir().unwrap();
+            assert!(ir.contains("%wrap_needle = call i64 @rt_value_int("), "needle must be boxed: {ir}");
+            assert!(ir.contains("call i1 @rt_contains(i64 %v14, i64 %wrap_needle)"), "{ir}");
+            assert!(ir.contains(pred), "{op:?} must compare the rt_contains result: {ir}");
+            assert!(ir.contains("zext i1 %in_bool"), "{ir}");
+            assert!(ir.contains("store i64 %in_result, ptr %v3"), "{op:?} must store the bool, not the needle: {ir}");
+        }
     }
 
     #[test]

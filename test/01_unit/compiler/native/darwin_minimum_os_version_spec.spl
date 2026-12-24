@@ -2,11 +2,24 @@
 """The internal Mach-O link stamped every program with the build host's macOS
 version, so a program built for macOS 15 on macOS 26 was marked 26."""
 use std.spec.{describe, it, expect}
-use std.io_runtime.{env_get, env_set}
+use std.io_runtime.{env_get, env_set, env_remove_process}
 use compiler.backend.linker.native_config.{NativeLinkConfig}
 use compiler.backend.linker._LinkerWrapper.native_linking.{
-    _darwin_minimum_os_version, _adapt_darwin_host_macho_config
+    _darwin_minimum_os_version, _darwin_sdk_version, _adapt_darwin_host_macho_config
 }
+use compiler.backend.linker.macho.native_adapter.{native_macho_plan_v1}
+
+# The adapted config for MACOSX_DEPLOYMENT_TARGET=target. env_get cannot tell an
+# unset variable from an empty one, so an empty old value is restored as unset.
+fn adapted_for_target(target: text) -> NativeLinkConfig:
+    val old = env_get("MACOSX_DEPLOYMENT_TARGET") ?? ""
+    env_set("MACOSX_DEPLOYMENT_TARGET", target)
+    val adapted = _adapt_darwin_host_macho_config(NativeLinkConfig__default(), "/tmp/app")
+    if old == "":
+        env_remove_process("MACOSX_DEPLOYMENT_TARGET")
+    else:
+        env_set("MACOSX_DEPLOYMENT_TARGET", old)
+    adapted
 
 describe "Darwin minimum macOS version":
     it "uses the requested deployment target":
@@ -18,12 +31,42 @@ describe "Darwin minimum macOS version":
         for bad in ["", "10.15", "15.", "abc", "15.0.0.1", "150.0", "-5", "1é.0"]:
             expect(_darwin_minimum_os_version(bad, "26.5")).to_equal("26.5")
 
+    it "keeps the host version as SDK for a target at or below it":
+        expect(_darwin_sdk_version("15.0", "26.5")).to_equal("26.5")
+        expect(_darwin_sdk_version("15.6", "15.6")).to_equal("15.6")
+        expect(_darwin_sdk_version("15", "15.0")).to_equal("15.0")
+        expect(_darwin_sdk_version("15.6.0", "15.6")).to_equal("15.6")
+
+    it "uses a target above the host version as SDK":
+        expect(_darwin_sdk_version("26.0", "15.6")).to_equal("26.0")
+        expect(_darwin_sdk_version("16", "15.6")).to_equal("16")
+
+    it "compares two-digit parts as numbers":
+        expect(_darwin_sdk_version("15.10", "15.9")).to_equal("15.10")
+        expect(_darwin_sdk_version("15.9", "15.10")).to_equal("15.10")
+
+    it "counts the patch part, which the host version does not carry":
+        expect(_darwin_sdk_version("15.6.1", "15.6")).to_equal("15.6.1")
+        expect(_darwin_sdk_version("15.6.1", "15.7")).to_equal("15.7")
+
     it "puts the requested version in the link flags":
-        val old = env_get("MACOSX_DEPLOYMENT_TARGET") ?? ""
-        env_set("MACOSX_DEPLOYMENT_TARGET", "15.0")
-        val flags = _adapt_darwin_host_macho_config(NativeLinkConfig__default(), "/tmp/app").extra_flags
-        env_set("MACOSX_DEPLOYMENT_TARGET", old)
+        val flags = adapted_for_target("15.0").extra_flags
         val at = flags.index_of("-platform_version") ?? -1
         expect(at >= 0).to_equal(true)
         expect(flags[at + 1]).to_equal("macos")
         expect(flags[at + 2]).to_equal("15.0")
+
+    it "raises the SDK version to a target above the host version":
+        val flags = adapted_for_target("99.0").extra_flags
+        val at = flags.index_of("-platform_version") ?? -1
+        expect(at >= 0).to_equal(true)
+        expect(flags[at + 2]).to_equal("99.0")
+        expect(flags[at + 3]).to_equal("99.0")
+
+    it "gives the internal linker versions it accepts":
+        for target in ["11.0", "99.0", "99.10.1"]:
+            val plan = native_macho_plan_v1("aarch64", adapted_for_target(target), "/tmp/app")
+            val message = match plan:
+                case Ok(_): "accepted"
+                case Err(e): e
+            expect(message).to_equal("accepted")

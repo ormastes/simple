@@ -4,18 +4,18 @@
 # Stage3/Stage4 surface bounds.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_types.{HirType, MethodResolution, HirTypeKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_type_keeps_option}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_present, interp_present_inner, interp_type_keeps_option}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
@@ -33,12 +33,134 @@ extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 # outside a `me` frame is not a write-back and stays refused.
 var _interp_receiver_write_back_depth: i64 = 0
 
+# Names no program can write, for the value at the root of a place while a
+# method or an assignment stores into it (pin_place_root). A store that reaches
+# the HELD one is refused: `o.unwrap()` may be a copy of a struct in `o`.
+val INTERP_TEMP_ROOT = "$temp_root"
+val INTERP_HELD_ROOT = "$held_root"
+# Followed by its handle: a class instance as the root of a place. It is bound
+# nowhere; reading the name gives the instance (interp_lookup_checked).
+val INTERP_OBJECT_ROOT = "$object:"
+
+fn interp_object_place(place: HirExpr, value: Value) -> HirExpr:
+    """`place`, or the instance itself when that is what it holds."""
+    match value:
+        case Value.Object(object):
+            val instance: ObjectValue = object
+            interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), "{INTERP_OBJECT_ROOT}{instance.handle}"))
+        case _: place
+
+fn interp_place_behind_call(place: HirExpr) -> bool:
+    interp_place_root_runs_code(place) and not interp_place_has_range(place)
+
+fn interp_place_has_range(place: HirExpr) -> bool:
+    """`f().xs[1..3]` is a cut, not a place."""
+    match place.kind:
+        case HirExprKind.Field(fb, _, _): interp_place_has_range(fb)
+        case HirExprKind.Index(ib, ix):
+            match ix.kind:
+                case HirExprKind.Range(_, _, _, _): true
+                case _: interp_place_has_range(ib)
+        case _:
+            if val opened = interp_opened_base(place): interp_place_has_range(opened) else: false
+
 fn interp_receiver_write_back_enter():
     _interp_receiver_write_back_depth = _interp_receiver_write_back_depth + 1
 
 fn interp_receiver_write_back_exit():
     if _interp_receiver_write_back_depth > 0:
         _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
+
+fn interp_opened_base(place: HirExpr) -> HirExpr?:
+    """`o` for `o!`, `o.unwrap()` and `o.expect(..)`: each opens the place `o`."""
+    match place.kind:
+        case HirExprKind.Unwrap(base): Some(base)
+        case HirExprKind.MethodCall(base, method, args, MethodResolution.Unresolved):
+            if method == "unwrap" and args.len() == 0: return Some(base)
+            # The store reads the place again, which must not run a message twice.
+            if method == "expect" and args.len() == 1 and interp_is_plain_text(args[0].value): return Some(base)
+            None
+        case _: None
+
+fn interp_is_plain_text(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.StringLit(_, parts): (parts ?? []).len() == 0
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
+        case _: false
+
+fn interp_changed_base(place: HirExpr) -> HirExpr?:
+    """`a` for `a.push(2)`: a changing builtin hands back its receiver."""
+    match place.kind:
+        case HirExprKind.MethodCall(base, method, _, MethodResolution.Unresolved):
+            if interp_method_hands_back_receiver(method): Some(base) else: None
+        case _: None
+
+fn interp_with_base(place: HirExpr, base: HirExpr) -> HirExpr:
+    match place.kind:
+        case HirExprKind.Unwrap(_): interp_hir_expr_with_kind(place, HirExprKind.Unwrap(base))
+        case HirExprKind.MethodCall(_, method, args, resolution):
+            interp_hir_expr_with_kind(place, HirExprKind.MethodCall(base, method, args, resolution))
+        case _: place
+
+fn interp_method_hands_back_receiver(method: text) -> bool:
+    match method:
+        case "push" | "append" | "insert" | "extend" | "clear" | "reverse" | "sort" | "set" | "write_span" | "fill_span": true
+        case _: false
+
+fn interp_place_root_runs_code(place: HirExpr) -> bool:
+    """A Field/Index chain whose root is neither a variable nor `*r`: storing
+    into it reads the root again, so `box().items.push(1)` called box() twice."""
+    var cur = place
+    var chain = false
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+                chain = true
+            case HirExprKind.Index(ib, _):
+                cur = ib
+                chain = true
+            case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.Unary(_, _): return false
+            case _:
+                if val opened = interp_opened_base(cur):
+                    cur = opened
+                    chain = true
+                elif chain:
+                    return true
+                elif val changed = interp_changed_base(cur):
+                    cur = changed
+                else:
+                    return false
+    false
+
+fn interp_is_builtin_collection(resolution: MethodResolution) -> bool:
+    match resolution:
+        case MethodResolution.BuiltinCollection(_): true
+        case _: false
+
+fn interp_method_gives_temporary(base: HirExpr, method: text) -> bool:
+    """Whether `base.method(..)` is a value of its own. A changing list method
+    hands back its receiver (`a.push(2).push(3)` is two pushes onto `a`), an
+    accessor may hand out what its receiver holds."""
+    if interp_method_hands_back_receiver(method):
+        return interp_receiver_is_temporary(base.kind)
+    match method:
+        case "expect" | "at" | "get" | "first" | "last": false
+        case _: not method.starts_with("unwrap")
+
+fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
+    """A value no variable holds, so a mutating method on it has nothing to
+    write back. Forms that may hand out an existing array (`unwrap`, `if`,
+    `match`, `??`) are not temporaries: dropping their write would be silent."""
+    match receiver:
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.Binary(_, _, _): true
+        case HirExprKind.Call(_, _, _) | HirExprKind.StaticCall(_, _, _, _): true
+        # A user method hands back a value of its own, whatever its name.
+        case HirExprKind.MethodCall(_, _, _, MethodResolution.InstanceMethod(_, _) | MethodResolution.TraitMethod(_, _) | MethodResolution.FreeFunction(_)): true
+        case HirExprKind.MethodCall(base, method, _, _): interp_method_gives_temporary(base, method)
+        case _: false
 
 fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64, span: Span):
     if val sess = ctx.spy_session:
@@ -231,11 +353,48 @@ impl InterpreterBackendImpl:
         match e.kind:
             case HirExprKind.Index(_, key):
                 match key.kind:
-                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) | HirExprKind.Range(_, _, _, _): false
+                    case HirExprKind.Range(_, _, _, _): false
+                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): interp_place_behind_call(e)
                     case _: true
-            case _: false
+            case _: interp_place_behind_call(e)
+
+    fn eval_place_behind_call(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+        """`held().r` as an argument: its value, and the place a `mut` parameter
+        writes back to. Each step runs once. A class instance on the way is the
+        same object for every holder, so the place starts again at its handle;
+        behind a returned struct there is no place, and `place` stays a chain
+        rooted at the call, which copyout_finish skips."""
+        match e.kind:
+            case HirExprKind.Field(fb, fname, fres):
+                val field_base = self.eval_place_behind_call(fb, ctx)?
+                val field_owner: Value = interp_present_inner(field_base.value)
+                val field_place = interp_hir_expr_with_kind(e, HirExprKind.Field(interp_object_place(field_base.place, field_owner), fname, fres))
+                Ok(EvaluatedIndexArgument(value: self.read_field(field_owner, fname, e.span, ctx)?, place: field_place))
+            case HirExprKind.Index(ib, ix):
+                val list = self.eval_place_behind_call(ib, ctx)?
+                val key: Value = self.deref_value(self.eval_expr(ix, ctx)?, ctx)
+                val key_kind = match key:
+                    case Value.Int(i): HirExprKind.IntLit(i, None)
+                    case Value.String(s): HirExprKind.StringLit(s, None)
+                    case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
+                val slot = interp_hir_expr_with_kind(e, HirExprKind.Index(list.place, interp_hir_expr_with_kind(ix, key_kind)))
+                Ok(EvaluatedIndexArgument(value: self.read_index_value(list.value, key, e.span, ctx)?, place: slot))
+            case HirExprKind.MethodCall(_, "expect", msg, MethodResolution.Unresolved) if interp_opened_base(e).is_some():
+                val held = self.eval_place_behind_call(interp_opened_base(e)!, ctx)?
+                if interp_absent(held.value):
+                    match self.deref_value(self.eval_expr(msg[0].value, ctx)?, ctx):
+                        case Value.String(why): return Err(BackendError.runtime_error(why, Some(e.span)))
+                        case _: ()
+                Ok(EvaluatedIndexArgument(value: interp_open_present(held.value, e.span)?, place: interp_with_base(e, held.place)))
+            case _:
+                if val base = interp_opened_base(e):
+                    val opened = self.eval_place_behind_call(base, ctx)?
+                    return Ok(EvaluatedIndexArgument(value: interp_open_present(opened.value, e.span)?, place: interp_with_base(e, opened.place)))
+                Ok(EvaluatedIndexArgument(value: self.deref_value(self.eval_expr(e, ctx)?, ctx), place: e))
 
     fn eval_computed_index_arg(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+        if interp_place_behind_call(e):
+            return self.eval_place_behind_call(e, ctx)
         # Evaluate the base before the key, as eval_index_expr does. Pin the
         # base now because evaluating the key can itself change a module index.
         match e.kind:
@@ -896,6 +1055,52 @@ impl InterpreterBackendImpl:
             case _:
                 Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
 
+    fn pin_receiver_root(receiver: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`box().items.push(1)` as a receiver keeps its call, on a pinned root:
+        it runs when the outer method reads its receiver, once."""
+        if val changed = interp_changed_base(receiver):
+            return Ok(interp_with_base(receiver, self.pin_receiver_root(changed, ctx)?))
+        self.pin_place_root(receiver, ctx)
+
+    fn pin_place_root(place: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`place` with its root evaluated once and bound in the current scope,
+        which the caller opens and closes. Only for interp_place_root_runs_code."""
+        match place.kind:
+            case HirExprKind.Field(fb, fname, fres):
+                val field_base: HirExpr = self.pin_place_root(fb, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.Field(field_base, fname, fres)))
+            case HirExprKind.Index(ib, ix):
+                val index_base: HirExpr = self.pin_place_root(ib, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.Index(index_base, ix)))
+            case _:
+                if val opened = interp_opened_base(place):
+                    return Ok(interp_with_base(place, self.pin_place_root(opened, ctx)?))
+                val root = self.eval_expr(place, ctx)?
+                val name = if interp_receiver_is_temporary(place.kind): INTERP_TEMP_ROOT else: INTERP_HELD_ROOT
+                ctx.env.define(name, root)
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), name)))
+
+    fn eval_pinned_method_call(call: HirExpr, receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, ctx: EvalContext) -> Result<Value, BackendError>:
+        """`held().r.bump()`: held() runs once and the method works on a place
+        that starts at the value it gave, so a change to `r` is stored there."""
+        val pinned: HirExpr = self.pin_receiver_root(receiver, ctx)?
+        self.eval_expr(interp_hir_expr_with_kind(call, HirExprKind.MethodCall(pinned, method, args, resolution)), ctx)
+
+    fn assign_pinned_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        val pinned = self.copyout_prepin_expr(self.pin_place_root(place, ctx)?, ctx)?
+        self.assign_compound_place(pinned, op, value, ctx, span)
+
+    fn store_opened_place(opt_place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+        """Store through `o!`: `o` keeps its form, Some(..) or the bare value."""
+        val held = self.eval_expr(opt_place, ctx)?
+        match held:
+            case Value.Result(_, _) | Value.Object(_):
+                Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
+            case Value.Option(_):
+                self.store_place(opt_place, backend_value_option_v1(Some(value)), ctx, span)
+            case _:
+                self.store_place(opt_place, value, ctx, span)
+
     fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Write `value` to an assignable place: a variable, or a field of a
         class instance / value-type struct (nested struct fields are rebuilt
@@ -939,9 +1144,13 @@ impl InterpreterBackendImpl:
             case HirExprKind.Var(psym2):
                 name = resolve_sym_name(psym2, ctx)
             case _:
+                if val opt_place = interp_opened_base(place):
+                    return self.store_opened_place(opt_place, value, ctx, span)
                 name = ""
         if name == "":
             return self.assign_compound_place(place, None, value, ctx, span)
+        if name == INTERP_HELD_ROOT:
+            return Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
         # Plain fn receivers stay local value copies (no caller writeback); only
         # a `me` frame (with `<me:struct>`) publishes the receiver back to caller.
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
@@ -1161,6 +1370,11 @@ impl InterpreterBackendImpl:
                 case _: ()
         if interp_has_vs_frames_v1():
             interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
+        if interp_copyout_pin_candidate(target) and interp_place_root_runs_code(target):
+            ctx.env.push_scope()
+            val pinned_res = self.assign_pinned_place(target, op, new_value, ctx, span)
+            ctx.env.pop_scope()
+            return pinned_res
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
         # `target.kind` may be a struct-shadowed `Field` whose pattern
         # test is always-true on stage4, so DISC-DISPATCH on the target's
