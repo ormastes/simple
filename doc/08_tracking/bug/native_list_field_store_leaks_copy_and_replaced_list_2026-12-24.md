@@ -11,6 +11,8 @@ fn mk(n: i64) -> [i64]      # n fresh numbers
 h.l = mk(1000)              # 20,000 times
 ```
 
+Measured with the release pass off (`free_returned_structs`), which a native build turns on:
+
 | Version | Time | Peak memory | Lost per round |
 |---|---|---|---|
 | a36bddec0b3 | 0.59 s | 163 MB | about 8 KB |
@@ -36,7 +38,5 @@ measured with it off. With it on, peak memory of the loop, repaired and at a36bd
 
 ## Still open
 
-The replaced list. A field declared `[i64]` loses it as well (163 MB in the same loop), so this
-belongs to every store into an array field. The `[f64]` and `[u8]` lines are bigger because the
-replaced list holds tagged words. A release needs proof that no `val`, parameter or struct copy
-still holds the replaced array.
+The replaced list, for every array field: `native_array_field_store_leaks_replaced_array_2026-12-24` (P1). The `[f64]` and
+`[u8]` lines are bigger because the replaced list holds tagged words.
