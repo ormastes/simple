@@ -173,3 +173,61 @@ describe "HIR interpreter: a place opened with !":
 
     it "still stops at an absent value":
         expect(place("n.o = None\n    n.o!.n = 9\n    0")).to_start_with("err:")
+
+val MUTS = """
+var CALLS: i64 = 0
+
+fn grow(mut xs: [i64]):
+    xs.push(9)
+
+fn raise(mut r: Row):
+    r.n = r.n + 100
+
+fn both(mut r: Row, mut xs: [i64]):
+    r.n = r.n + xs.len()
+    xs.push(4)
+
+class Counter:
+    b: Box
+
+    fn next() -> Box:
+        CALLS = CALLS + 1
+        self.b
+
+    fn add(mut xs: [i64], n: i64):
+        xs.push(n)
+
+fn bump_all(mut xs: [i64]) -> i64:
+    xs.push(1)
+    xs.len()
+
+"""
+
+fn muts(body: text) -> text:
+    call_root_run(PLACES + MUTS + "fn main() -> i64:\n    val k = keeper()\n    val c = Counter(b: k.b)\n    {body}\n")
+
+# interp_mut_argument_behind_a_call_loses_write_2026-12-24: `mut` is the
+# caller's place all the way down, also inside the object a call returned.
+describe "HIR interpreter: a mut argument inside the object a call returned":
+    it "keeps the change to a list, a struct, an element and an opened optional":
+        expect(muts("grow(k.held().r.xs)\n    k.b.r.xs.len()")).to_equal("int:2")
+        expect(muts("raise(k.held().r)\n    k.b.r.n")).to_equal("int:101")
+        expect(muts("raise(k.held().rs[0])\n    k.b.rs[0].n")).to_equal("int:101")
+        expect(muts("grow(k.held().l!)\n    k.b.l!.len()")).to_equal("int:2")
+
+    it "runs the call once and keeps two such arguments apart":
+        expect(muts("raise(c.next().r)\n    CALLS")).to_equal("int:1")
+        expect(muts("both(c.next().r, c.next().rs[0].xs)\n    CALLS * 1000 + k.b.r.n * 10 + k.b.rs[0].xs.len()")).to_equal("int:2022")
+        expect(muts("val j = keeper()\n    both(k.held().r, j.held().r.xs)\n    k.b.r.n * 100 + k.b.r.xs.len() * 10 + j.b.r.xs.len()")).to_equal("int:212")
+
+    it "keeps the change in a method argument and in a nested call":
+        expect(muts("c.add(k.held().r.xs, 7)\n    k.b.r.xs[1]")).to_equal("int:7")
+        expect(muts("c.add(k.held().r.xs, bump_all(k.held().rs[0].xs))\n    k.b.r.xs[1] * 10 + k.b.rs[0].xs.len()")).to_equal("int:22")
+
+    it "leaves a returned struct to the call":
+        expect(muts("grow(k.held_row().xs)\n    k.row.xs.len()")).to_equal("int:1")
+
+    it "still reads and cuts such an argument when the parameter is not mut":
+        expect(muts("bump_all(k.held().r.xs[0..1])\n    k.b.r.xs.len()")).to_equal("int:1")
+        expect(muts("val f = \\n: n + 1\n    f(c.next().r.n) * 10 + CALLS")).to_equal("int:21")
+
