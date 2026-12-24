@@ -1,4 +1,4 @@
-# W-CLASS-EQUALITY: a count of the places that compare class instances.
+# W-CLASS-EQ-IDENTITY: a count of the places that compare class instances.
 #
 # The interpreter compares class instances by identity; native code compares
 # them by content (bug native_class_in_tuple_or_array_compared_by_content_
@@ -16,17 +16,28 @@ use compiler.hir.hir_lowering.items.*
 val CE_HEAD = "class C:\n    n: i64\nstruct S:\n    n: i64\nfn yes(v: bool) -> i64:\n    if v: return 1\n    0\n"
 
 fn ce_warnings(body: text) -> i64:
-    """How often a default lowering of `CE_HEAD` and `body` reports W-CLASS-EQUALITY."""
+    """How often a default lowering of `CE_HEAD` and `body` reports W-CLASS-EQ-IDENTITY."""
     val ast = parse_full_frontend(CE_HEAD + body, "ce.spl", "ce", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("ce.spl")
     val hir = hir_lowering.lower_module(ast)
     var count = 0
     for message in hir_lowering.diagnostic_messages:
-        if message.contains("[W-CLASS-EQUALITY]"):
+        if message.contains("[W-CLASS-EQ-IDENTITY]"):
             count = count + 1
     count
 
-describe "W-CLASS-EQUALITY":
+fn ce_own(body: text) -> i64:
+    """The reported sites whose class declares its own `eq` or `equals`."""
+    val ast = parse_full_frontend(CE_HEAD + body, "ce.spl", "ce", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ce.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var count = 0
+    for message in hir_lowering.diagnostic_messages:
+        if message.contains("[W-CLASS-EQ-IDENTITY]") and not message.contains("(own equality: none)"):
+            count = count + 1
+    count
+
+describe "W-CLASS-EQ-IDENTITY":
     it "reports == and != of two class instances":
         expect(ce_warnings("fn f(a: C, b: C) -> i64:\n    yes(a == b)\n")).to_equal(1)
         expect(ce_warnings("fn f(a: C, b: C) -> i64:\n    yes(a != b)\n")).to_equal(1)
@@ -42,6 +53,12 @@ describe "W-CLASS-EQUALITY":
         expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    yes(xs.contains(c))\n")).to_equal(1)
         expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    xs.index_of(c) ?? -1\n")).to_equal(1)
         expect(ce_warnings("fn f(xs: [(C, i64)], c: C) -> i64:\n    yes(xs.contains((c, 1)))\n")).to_equal(1)
+
+    it "reports `in` and marks a class with its own eq or equals":
+        expect(ce_warnings("fn f(xs: [C], c: C) -> i64:\n    yes(c in xs)\n")).to_equal(1)
+        val own = "class D:\n    n: i64\n    fn eq(other: D) -> bool:\n        self.n == other.n\nclass E:\n    n: i64\n    fn equals(other: E) -> bool:\n        self.n == other.n\n"
+        expect(ce_own(own + "fn f(a: D, b: D, x: E, y: E, p: C, q: C) -> i64:\n    yes(a == b) + yes(x != y) + yes(p == q)\n")).to_equal(2)
+        expect(ce_warnings(own + "fn f(a: D, b: D, x: E, y: E, p: C, q: C) -> i64:\n    yes(a == b) + yes(x != y) + yes(p == q)\n")).to_equal(3)
 
     it "leaves structs, numbers, text and a presence test alone":
         expect(ce_warnings("fn f(a: S, b: S) -> i64:\n    yes(a == b)\n")).to_equal(0)
