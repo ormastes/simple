@@ -1320,10 +1320,12 @@ impl Lowerer {
         expected: TypeId,
         value: &HirExpr,
         slot: &str,
+        ctx: &FunctionContext,
     ) -> LowerResult<()> {
         if hir_is_value_join(value) {
             self.reject_float_for_int_slot(expected, value, slot)?;
         }
+        self.census_option_slot(expected, value, slot, ctx);
         Ok(())
     }
 
@@ -5312,18 +5314,9 @@ impl Lowerer {
         // Both the presence test and payload extraction must read the same
         // value. Cloning the original HIR expression here duplicates calls
         // (and their effects) on the present branch.
-        let subject_ty = expr_hir.ty;
-        let subject_idx = ctx.locals.len();
-        ctx.add_local("$coalesce_subject".to_string(), subject_ty, Mutability::Immutable);
-        let store_subject = HirStmt::Let {
-            local_index: subject_idx,
-            ty: subject_ty,
-            value: Some(expr_hir),
-        };
-        let expr_hir = HirExpr {
-            kind: HirExprKind::Local(subject_idx),
-            ty: subject_ty,
-        };
+        let mut subject_ty = expr_hir.ty;
+        let (store_subject, mut expr_hir) = Self::coalesce_subject(expr_hir, ctx);
+        let mut stores = vec![store_subject];
 
         // `result ?? d` is the `Ok` payload, else `d`. The nil test below is
         // true for every Result, so the whole Result stayed in the slot.
@@ -5331,10 +5324,24 @@ impl Lowerer {
             Some(HirType::Enum { name, .. }) if name == "Result" => self.result_like_payload_type(subject_ty),
             _ => None,
         };
-        if let Some(payload_ty) = ok_payload {
+        // An `Ok(nil)` takes `d` too, so `Result<T?, E> ?? d` with a plain `d` is
+        // a `T`: the `T?` of the payload is coalesced in its turn.
+        let ok_optional = ok_payload.filter(|ty| self.is_option_type(*ty) && !self.is_option_type(default_hir.ty));
+        if let Some(payload_ty) = ok_optional {
+            let absent = HirExpr {
+                kind: HirExprKind::Nil,
+                ty: TypeId::NIL,
+            };
+            let payload = self.result_or_default(&expr_hir, payload_ty, absent);
+            let (store, opened) = Self::coalesce_subject(payload, ctx);
+            stores.push(store);
+            subject_ty = payload_ty;
+            expr_hir = opened;
+        } else if let Some(payload_ty) = ok_payload {
             let selected = self.result_or_default(&expr_hir, payload_ty, default_hir);
+            stores.push(HirStmt::Expr(selected));
             return Ok(HirExpr {
-                kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
+                kind: HirExprKind::Block(stores),
                 ty: payload_ty,
             });
         }
@@ -5513,7 +5520,7 @@ impl Lowerer {
                 kind: PointerKind::Shared,
                 inner,
                 ..
-            }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. }))
+            }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. } | HirType::Dict { .. }))
                 || (self.module.types.same_declared_type(default_hir.ty, *inner)
                     && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
                         || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
@@ -5561,10 +5568,27 @@ impl Lowerer {
             },
             ty: result_ty,
         };
+        stores.push(HirStmt::Expr(selected));
         Ok(HirExpr {
-            kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
+            kind: HirExprKind::Block(stores),
             ty: result_ty,
         })
+    }
+
+    /// Evaluates `value` once: its store and the read of the slot.
+    fn coalesce_subject(value: HirExpr, ctx: &mut FunctionContext) -> (HirStmt, HirExpr) {
+        let (ty, local_index) = (value.ty, ctx.locals.len());
+        ctx.add_local("$coalesce_subject".to_string(), ty, Mutability::Immutable);
+        let store = HirStmt::Let {
+            local_index,
+            ty,
+            value: Some(value),
+        };
+        let read = HirExpr {
+            kind: HirExprKind::Local(local_index),
+            ty,
+        };
+        (store, read)
     }
 
     /// `if subject is Ok(p) and p is present: p else: default`. A nil payload

@@ -952,6 +952,7 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     let mut local_env = Env::clone(&captured);
                     if let Some(param) = params.first() {
@@ -976,6 +977,7 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     if dropping {
                         let mut local_env = Env::clone(&*captured);
@@ -1042,6 +1044,7 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 let mut count = 0i64;
                 for item in arr {
                     let mut local_env = Env::clone(&captured);
@@ -1068,6 +1071,7 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     let mut local_env = Env::clone(&captured);
                     if let Some(param) = params.first() {
@@ -1092,6 +1096,7 @@ pub fn handle_array_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     let mut local_env = Env::clone(&captured);
                     if let Some(param) = params.first() {
@@ -1345,6 +1350,7 @@ pub fn handle_tuple_methods(
                 env: captured,
             } = func
             {
+                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 let mut result = Vec::new();
                 for item in tup {
                     let mut local_env = Env::clone(&captured);
@@ -2097,6 +2103,7 @@ pub fn handle_dict_methods(
                             let arg_val = eval_arg(args, i, Value::Nil, env, functions, classes, enums, impl_methods)?;
                             local_env.insert(param.clone(), arg_val);
                         }
+                        let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured);
                         let result = evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods)?;
                         return Ok(Some(result));
                     }

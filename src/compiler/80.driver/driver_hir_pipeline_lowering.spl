@@ -162,7 +162,9 @@ use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_sha
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_add_from_module, hir_module_logical_name_from_path}
 use compiler.common.cache.reverse_reference_facts.{
-    reverse_reference_owner_register_source_alias_v1, reverse_reference_module_begin_v1
+    reverse_reference_owner_register_source_alias_v1, reverse_reference_module_begin_v1,
+    reverse_reference_module_seal_v1, reverse_reference_module_publish_v1,
+    reverse_reference_module_abort_v1
 }
 extern fn rt_transient_array_scope_begin() -> bool
 extern fn rt_transient_array_scope_pause() -> bool
@@ -348,6 +350,9 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
     project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
     val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("typecheck-receipt", name)
+    # The trait solver registers reverse-reference facts during inference; the
+    # module batch keeps them past scope end and drops them before a rerun.
+    val reverse_token = if receipt_scoped: reverse_reference_module_begin_v1() else: 0
     var receipt: HirTypecheckReceiptV1 = collect_streaming_module_typecheck_receipt_v1(
         ctx, name, module, project_modules, project_layer)
     if receipt_scoped:
@@ -356,8 +361,10 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
             transient_promote(receipt.messages) and
             transient_promote(receipt.warnings) and
             transient_promote(receipt.errors)
+        val facts_sealed = owned and reverse_reference_module_seal_v1(reverse_token)
         val ended = transient_scope_end()
-        if not paused or not owned or not ended:
+        if not facts_sealed or not ended or not reverse_reference_module_publish_v1(reverse_token):
+            val _dropped = reverse_reference_module_abort_v1(reverse_token)
             eprint("[hir-loop-scope] WARNING typecheck-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
             receipt = collect_streaming_module_typecheck_receipt_v1(
                 ctx, name, module, project_modules, project_layer)
@@ -2548,6 +2555,7 @@ impl CompilerDriver:
                 bootstrap_lowering.begin_module(name)
                 val hir_module: HirModule = bootstrap_lowering.lower_module(module)
                 driver_collect_hir_errors(self.ctx, name, bootstrap_lowering.errors)
+                driver_collect_hir_errors(self.ctx, name, bootstrap_lowering.warnings)
                 val (_resolved_module_ignored, resolve_errors) = resolve_methods(hir_module)
                 # Cycle-130: the tuple's module slot corrupts at the native
                 # value ABI; the owner carries the authoritative copy.
@@ -3479,6 +3487,7 @@ impl CompilerDriver:
             compatibility_lowering.begin_module(driver_module_owner_filename_v1(name, src_path2 ?? ""))
             val hir_module: HirModule = compatibility_lowering.lower_module(module)
             driver_collect_hir_errors(ctx, name, compatibility_lowering.errors)
+            driver_collect_hir_errors(ctx, name, compatibility_lowering.warnings)
             if not ctx.hir_modules.contains_key(name):
                 ctx.hir_module_count_value = ctx.hir_module_count_value + 1
             ctx.hir_modules[name] = hir_module

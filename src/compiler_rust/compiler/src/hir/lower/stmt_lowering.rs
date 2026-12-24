@@ -2365,6 +2365,8 @@ impl Lowerer {
                             let value = Self::narrowed_payload_read(lowered?, ctx);
                             if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
                                 self.array_accessor_as_optional(value)
+                            } else if let Some(slot) = explicit_target_ty {
+                                self.narrowed_value_for_slot(value, slot, ctx)
                             } else {
                                 value
                             }
@@ -2417,7 +2419,7 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
-                        self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_float_join_for_int_slot(ty, v, &slot, ctx)?;
                         self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                         self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
@@ -2895,11 +2897,12 @@ impl Lowerer {
                     Self::narrowed_payload_read(value, ctx)
                 };
                 let value = if compound_assign_binop(assign.op).is_none() {
+                    let value = self.narrowed_value_for_slot(value, target.ty, ctx);
                     self.coerce_array_store(&target, value, ctx)?
                 } else {
                     value
                 };
-                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target", ctx)?;
                 // A compound assignment's right operand is not the stored
                 // value (`x -= 200` on an i8 holding 100 stores -100).
                 if compound_assign_binop(assign.op).is_none() {
@@ -4534,7 +4537,7 @@ impl Lowerer {
     fn optional_reference_payload_inner(&self, subject_ty: TypeId) -> Option<TypeId> {
         let inner = self.module.types.optional_inner(subject_ty)?;
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -4581,7 +4584,7 @@ impl Lowerer {
             return Some(inner);
         }
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -7169,7 +7172,18 @@ impl Lowerer {
             }
 
             "before_each" => {
-                // For now, just execute the block inline (simplified)
+                // The block is lowered in place and so runs once, where it is
+                // written, and a failed expectation in it is cleared by the next
+                // example. Record it: the JIT run lane hands the spec to the
+                // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
+                // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
+                // The spec library registers its own env-gated hooks
+                // (`_dir_prevention_init` in `src/lib/**/spec.spl`); those are
+                // in every spec and are not the spec's, so they are not
+                // recorded.
+                if !self.in_spec_library_file() {
+                    crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
+                }
                 if !args.is_empty() {
                     let mut stmts = Vec::new();
                     self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
@@ -7181,12 +7195,21 @@ impl Lowerer {
             }
 
             "after_each" => {
-                // For now, skip after_each (simplified)
+                // Not lowered at all; see before_each.
+                if !self.in_spec_library_file() {
+                    crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
+                }
                 Ok(Some(vec![]))
             }
 
             _ => Ok(None),
         }
+    }
+
+    /// The file being lowered is the spec library itself.
+    fn in_spec_library_file(&self) -> bool {
+        let file = self.body_diagnostic_file().replace('\\', "/");
+        file.contains("src/lib/") && file.ends_with("/spec.spl")
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).

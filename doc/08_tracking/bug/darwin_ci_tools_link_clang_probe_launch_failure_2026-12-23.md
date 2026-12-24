@@ -44,6 +44,19 @@ with the bootstrap seed interpreter (`SIMPLE_LIB=src`):
 - `test/01_unit/compiler/backend/c_driver_clang_only_spec.spl`: 13/13 PASS
 - `test/01_unit/compiler/backend/llvm_tool_resolution_spec.spl`: 2/2 PASS
 
+## Reproduced in CI (2026-12-24, run 51488861885, macos-15, rc-1.0.0-rc.80)
+
+| job | `SIMPLE_CC` | result |
+|---|---|---|
+| hello program | set | links and is published |
+| `spm` | set | refused after about 51 minutes, same text |
+| `spm` | not set | refused after about 56 minutes, same text |
+
+All jobs ran with `ulimit -n 4096`, so the raised limit alone does not help this compiler.
+Sampled every 3 seconds in the `spm` jobs: at least 66% memory free, at most one zombie
+and at most 549 processes. Open files were not sampled. The hello job is red in GitHub
+only because of a broken pipe in the sampling script.
+
 ## Left to do
 
 CI builds the tools with a published compiler, so the change takes effect with

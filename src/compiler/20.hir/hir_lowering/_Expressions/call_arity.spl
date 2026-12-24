@@ -18,7 +18,7 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock}
 use compiler.frontend.parser_types_expr.{Expr, ExprKind}
-use compiler.hir.hir_operators.{HirUnaryOp}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.types.{hir_float_slot_literal_v1}
@@ -39,7 +39,9 @@ fn call_arity_type_is_non_option(has_type_: bool, type_: Type, type_name_fallbac
         return false
     val parsed_named = parser_type_kind_named_name(type_.kind)
     val named = if parsed_named != "": parsed_named else: type_name_fallback
-    if named == "any":
+    # The flat parser registers a written `any` as the named type `Any`
+    # (core/parser.spl), the tree parser keeps `any`.
+    if named == "any" or named == "Any":
         return false
     for tp in type_params:
         val tp_t: ParserTypeParam = tp
@@ -129,7 +131,68 @@ fn hir_non_bool_scalar_type_kind(declared: HirType) -> text:
         case HirTypeKind.Str: "text"
         case _: ""
 
+fn hir_is_placeholder_lambda(value: HirExpr) -> bool:
+    """A lambda the parser made from `_` or `_N`: its parameters are `__pN`."""
+    match value.kind:
+        case HirExprKind.Lambda(params, _, _): params.len() > 0 and params[0].name.starts_with("__p")
+        case _: false
+
 impl HirLowering:
+    # Decision 27: the parser places a placeholder callback by syntax alone, so
+    # the types refuse it here. Without this the function address is used as
+    # the number, text or record that the place holds.
+    fn is_placeholder_callback(value: HirExpr) -> bool:
+        match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                self.placeholder_callback_symbols.contains_key(symbol.id)
+            case _: hir_is_placeholder_lambda(value)
+
+    me note_placeholder_callback(symbol: SymbolId, init: HirExpr):
+        if self.is_placeholder_callback(init):
+            self.placeholder_callback_symbols[symbol.id] = true
+
+    fn non_callback_type_name(declared: HirType) -> text:
+        """Name of a type that certainly holds no function; "" for the rest
+        (a function, `any`, a type parameter, an alias, a trait)."""
+        match declared.kind:
+            case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+            case HirTypeKind.Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case HirTypeKind.Str: "text"
+            case HirTypeKind.Tuple(_): "a tuple"
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): "an array"
+            case HirTypeKind.Dict(_, _): "a dict"
+            case HirTypeKind.Optional(inner):
+                val inner_name = self.non_callback_type_name(inner)
+                if inner_name == "": "" else: inner_name + "?"
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class or info.kind == SymbolKind.Enum:
+                        return info.name
+                ""
+            case _: ""
+
+    me refuse_placeholder_callback(value: HirExpr, place: text) -> bool:
+        if not self.is_placeholder_callback(value):
+            return false
+        self.error("[E-HIR-PLACEHOLDER-002] the placeholder `_` or `_N` makes a function here, but {place} is not a function; write the value, or an explicit lambda where the function belongs", value.span)
+        true
+
+    me refuse_placeholder_callback_slot(value: HirExpr, declared: HirType, place: text) -> bool:
+        if not self.is_placeholder_callback(value):
+            return false
+        val type_name = self.non_callback_type_name(declared)
+        type_name != "" and self.refuse_placeholder_callback(value, "{place} (`{type_name}`)")
+
+    me check_placeholder_operands(op: HirBinOp, left: HirExpr, right: HirExpr):
+        match op:
+            case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.And | HirBinOp.Or | HirBinOp.PipeForward | HirBinOp.Compose | HirBinOp.ComposeBack | HirBinOp.Parallel | HirBinOp.LayerConnect: ()
+            case HirBinOp.In | HirBinOp.NotIn | HirBinOp.Is | HirBinOp.IsNot: ()
+            case _:
+                if not self.refuse_placeholder_callback(left, "the operand"):
+                    val _ = self.refuse_placeholder_callback(right, "the operand")
+
     # Bug bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04:
     # reject any argument expression positively proven to be a non-bool scalar
     # (variable, const, call result, field read, array element, arithmetic, cast).
@@ -326,7 +389,12 @@ impl HirLowering:
         val callee_kind: HirExprKind = callee.kind
         var symbol_id = -1
         match callee_kind:
-            case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
+            case HirExprKind.NamedVar(sym, callee_name):
+                symbol_id = sym.id
+                if callee_name == "print" or callee_name == "eprint":
+                    for raw_arg in args:
+                        val arg: HirCallArg = raw_arg
+                        val _ = self.refuse_placeholder_callback(arg.value, "the argument of `{callee_name}`")
             case HirExprKind.Var(sym): symbol_id = sym.id
             case _: return args
         self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
@@ -440,6 +508,8 @@ impl HirLowering:
                     return args
                 if bound >= 0 and has_exact_slots and misbind == "":
                     val slot_type: HirType = signature_params[bound + param_offset]
+                    if self.refuse_placeholder_callback_slot(arg.value, slot_type, "parameter `{call_arity_spec_name(param_specs[bound])}` of `{fn_name}`"):
+                        return args
                     val takes_bool = match slot_type.kind:
                         case HirTypeKind.Bool: true
                         case _: false
@@ -475,7 +545,7 @@ impl HirLowering:
             self.error(misbind, span)
         if slotted.len() == args.len(): slotted else: args
 
-    fn float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span) -> [HirCallArg]:
+    me float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span) -> [HirCallArg]:
         var slotted: [HirCallArg] = []
         val order_key = self.constructor_field_order_key_v1(symbol_id)
         val field_order: [text] = if order_key != "": self.struct_field_order_by_name[order_key] else: []
@@ -483,10 +553,14 @@ impl HirLowering:
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
             if arg.has_name:
-                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, self.binding_declared_field_type(symbol_id, arg.name, span), self), span: arg.span))
+                val named_type = self.binding_declared_field_type(symbol_id, arg.name, span)
+                val _ = self.refuse_placeholder_callback_slot(arg.value, named_type, "field `{arg.name}`")
+                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, named_type, self), span: arg.span))
             elif positional < field_order.len() and not hir_arg_is_spread_expr(arg.value):
                 # `P(3, 1)`: the field of a positional argument is the next declared one.
-                slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, self.binding_declared_field_type(symbol_id, field_order[positional], span), self), span: arg.span))
+                val field_type = self.binding_declared_field_type(symbol_id, field_order[positional], span)
+                val _ = self.refuse_placeholder_callback_slot(arg.value, field_type, "field `{field_order[positional]}`")
+                slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, field_type, self), span: arg.span))
                 positional = positional + 1
             else:
                 slotted.push(arg)
@@ -517,10 +591,12 @@ impl HirLowering:
             case _: ()
 
     me warn_named_arg_function_value_v1(callee: HirExpr, args: [HirCallArg], span: Span):
-        """Decision 35: a lambda, or a local or parameter that holds a
-        function, has no parameter names, so a named argument is bound by
-        position there. Counted warning first (one line per site with this
-        code), then the error. A nested `fn` is bound by name above."""
+        """Decision 35: a lambda, or a local, parameter, module-level value,
+        function-typed field or list element that holds a function, has no
+        parameter names, so a named argument is bound by position there.
+        Counted warning first (one line per site with this code), then the
+        error. A nested `fn` is bound by name above; a declared function or
+        method never reaches here as a value callee."""
         var named = ""
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
@@ -535,8 +611,17 @@ impl HirLowering:
                 if self.nested_fn_param_names.has(callee_symbol.id):
                     return
                 if val info = self.symbols.get_symbol_raw(callee_symbol.id):
-                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter:
+                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Const:
                         what = "`{info.name}`"
+            case HirExprKind.Field(_, field_name, _):
+                # Only a field typed as a function: `h.f(...)` over a
+                # function-typed field is rewritten to Call(Field) with the
+                # field type attached; a method call never has this shape.
+                if callee.has_type_:
+                    match callee.type_.kind:
+                        case HirTypeKind.Function(_, _, _): what = "the field `{field_name}`"
+                        case _: ()
+            case HirExprKind.Index(_, _): what = "an element"
             case _: ()
         if what == "":
             return
@@ -655,4 +740,5 @@ impl HirLowering:
                 if not arg.has_name and not hir_arg_is_spread_expr(arg.value):
                     positional = positional + 1
             if positional > field_order.len():
+                val record_name = self.symbols.symbol_name_scalar_raw(symbol_id)
                 self.error("constructor '{record_name}' accepts at most {field_order.len()} positional argument(s), but {positional} were provided", span)

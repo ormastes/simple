@@ -1,0 +1,461 @@
+#![allow(primitive_api)] # descriptors, sizes, times and mode bits of the kernel interface; the callers keep the descriptors
+# File access confined to one directory, the home of an account.
+#
+# The caller holds a descriptor of the home (confined_home_open) and reaches
+# everything from it with the *at calls, one component at a time and never
+# through a symbolic link. A path is resolved and used in one step, so there is
+# no moment between a check and its use in which a component could be replaced.
+# Consequence: a link inside the home is refused as well, even when it points
+# inside the home; the link itself can be renamed and removed.
+#
+# Paths are absolute inside the home ("/" is the home) and normalized; one with
+# the component "." or ".." is refused.
+# Descriptors are plain numbers; the caller closes each with confined_close.
+# Linux only: on other systems nothing but the value types exists here, and a
+# server must refuse to serve files.
+
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+@when(os="linux"):
+use std.nogc_sync_mut.io.linux_protected_storage_abi_v1.{
+    malloc, free, openat, close, fsync, fchmod, mkdirat, renameat, unlinkat, __errno_location,
+    AnchoredLinuxMetadataV1, anchored_linux_directory_flags_v1, anchored_linux_file_flags_v1,
+    anchored_linux_name_v1, anchored_linux_metadata_v1
+}
+use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.{readlinkat}
+use std.nogc_sync_mut.sffi.bounded_bytes.{FOREIGN_BYTES_LIMIT, foreign_bytes_allocate, foreign_bytes_copy_in, foreign_bytes_copy_out, foreign_bytes_release}
+use std.nogc_sync_mut.sffi.fs.{file_pread_fd, file_pwrite_fd}
+use std.nogc_sync_mut.io.retained_directory_empty_v1.{fdopendir, readdir, closedir}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_write_u32}
+@end
+
+pub enum ConfinedKind:
+    File
+    Dir
+    Link
+    Other
+
+pub struct ConfinedEntry:
+    name: text                                              # empty for the home and for an open descriptor
+    kind: ConfinedKind
+    size: i64
+    mtime_us: i64                                           # Unix microseconds, whole seconds
+    mode: i64                                               # permission bits
+
+# One open directory stream; `dir` is the directory its names belong to.
+pub struct ConfinedListing:
+    dir: i64
+    stream: i64
+
+pub fn confined_is_file(entry: ConfinedEntry) -> bool:
+    match entry.kind:
+        case ConfinedKind.File: true
+        case _: false
+
+pub fn confined_leaf(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0: path else: path.slice(slash + 1, path.byte_len())
+
+@when(os="linux"):
+# How confined_open_file opens: open(2) flags, alike on x86_64 and AArch64.
+pub val CONFINED_WRITE: i32 = 1
+pub val CONFINED_READ_WRITE: i32 = 2
+pub val CONFINED_CREATE: i32 = 64
+pub val CONFINED_EXCLUSIVE: i32 = 128
+pub val CONFINED_TRUNCATE: i32 = 512
+pub val CONFINED_APPEND: i32 = 1024
+
+val AT_FDCWD: i32 = -100
+val AT_REMOVEDIR: i32 = 512
+val MODE_KIND: i64 = 61440
+val FILE_MODE: i64 = 420                                    # 0644, reduced by the umask
+val DIR_MODE: u32 = 493u32                                  # 0755, reduced by the umask
+val RENAME_NOREPLACE: u32 = 1u32
+val LINK_TEXT_MAX: i64 = 4096
+
+@unsafe(reason: "renames between held directories, never replacing a name", capabilities: [ffi, raw_ptr])
+extern fn renameat2(source_parent: i32, source: i64, target_parent: i32, target: i64, flags: u32) -> i32
+@unsafe(reason: "sets the length of one held file", capabilities: [ffi])
+extern fn ftruncate(fd: i32, length: i64) -> i32
+
+@unsafe(reason: "reads errno right after a failed libc call", capabilities: [ffi, raw_ptr])
+fn _last_error() -> FsError:
+    _error_of(volatile_read_u32(__errno_location()))
+
+fn _error_of(code: i64) -> FsError:
+    if code == 2: return FsError.NotFound
+    if code == 17: return FsError.AlreadyExists
+    if code == 39: return FsError.Busy                      # directory not empty
+    if code == 28 or code == 122: return FsError.NoSpace
+    if code == 20 or code == 40: return FsError.PathTraversal   # a link, or a file used as a directory
+    if code == 1 or code == 13 or code == 21 or code == 30: return FsError.Permission
+    FsError.IoError(code: 5)
+
+# openat of one name below a held directory.
+@unsafe(reason: "opens one no-follow child of a held directory; the name is owned for the call", capabilities: [ffi, raw_ptr])
+fn _open_at(dir: i64, name: text, flags: i32) -> Result<i64, FsError>:
+    confined_create_at(dir, name, flags, FILE_MODE)
+
+@unsafe(reason: "opens one no-follow child of a held directory; the name is owned for the call", capabilities: [ffi, raw_ptr])
+pub fn confined_create_at(dir: i64, name: text, flags: i32, mode: i64) -> Result<i64, FsError>:
+    val memory = anchored_linux_name_v1(name)
+    if memory == 0:
+        return Err(FsError.InvalidArg)
+    val fd = openat(dir as i32, memory, flags, mode as u32)
+    if fd < 0:
+        val error = _last_error()
+        free(memory)
+        return Err(error)
+    free(memory)
+    Ok(fd as i64)
+
+@unsafe(reason: "closes one descriptor this module opened", capabilities: [ffi])
+pub fn confined_close(fd: i64):
+    if fd >= 0:
+        close(fd as i32)
+
+# Descriptor of the directory made of the first `depth` components. The caller
+# closes it.
+@unsafe(reason: "walks held descriptors; each one is closed exactly once", capabilities: [ffi, raw_ptr])
+fn _walk(root: i64, parts: [text], depth: i64) -> Result<i64, FsError>:
+    var dir = _open_at(root, ".", anchored_linux_directory_flags_v1())?
+    var i = 0
+    while i < depth:
+        val next = _open_at(dir, parts[i], anchored_linux_directory_flags_v1())
+        confined_close(dir)
+        dir = next?
+        i = i + 1
+    Ok(dir)
+
+fn _parts(path: text) -> Result<[text], FsError>:
+    var out: [text] = []
+    for part in path.split("/"):
+        if part == "." or part == "..":
+            return Err(FsError.PathTraversal)
+        if part != "":
+            out.push(part)
+    Ok(out)
+
+fn _entry(name: text, meta: AnchoredLinuxMetadataV1) -> ConfinedEntry:
+    val mode = meta.mode as i64
+    val kind = match mode & MODE_KIND:
+        case 32768: ConfinedKind.File
+        case 16384: ConfinedKind.Dir
+        case 40960: ConfinedKind.Link
+        case _: ConfinedKind.Other
+    # revision = inode, size, ctime (16 bytes), mtime (seconds, little endian)
+    var seconds = 0
+    var i = 39
+    while i >= 32:
+        seconds = seconds * 256 + (meta.revision[i] as i64)
+        i = i - 1
+    ConfinedEntry(name: name, kind: kind, size: meta.size, mtime_us: seconds * 1000000, mode: mode & 0o777)
+
+@unsafe(reason: "no-follow metadata of one child, or of the descriptor itself for an empty name", capabilities: [ffi, raw_ptr])
+pub fn confined_stat_at(dir: i64, name: text) -> Result<ConfinedEntry, FsError>:
+    match anchored_linux_metadata_v1(dir, name, name == ""):
+        case Ok(meta): Ok(_entry(name, meta))
+        case Err(why): Err(if why == "anchored-io-absent": FsError.NotFound else: FsError.Permission)
+
+@unsafe(reason: "reads one libc dirent: record length at 16, name at 19", capabilities: [raw_ptr])
+fn _entry_name(entry: i64) -> text:
+    val length = volatile_read_u16(entry + 16)
+    var name: [u8] = []
+    var at = 19
+    while at < length and volatile_read_u8(entry + at) != 0:
+        name.push(volatile_read_u8(entry + at) as u8)
+        at = at + 1
+    if utf8_bytes_valid(name): bytes_to_text(name) else: ""
+
+@unsafe(reason: "unlinks one name below a held directory", capabilities: [ffi, raw_ptr])
+pub fn confined_unlink_at(dir: i64, name: text, is_dir: bool) -> Result<(), FsError>:
+    val memory = anchored_linux_name_v1(name)
+    if memory == 0:
+        return Err(FsError.InvalidArg)
+    val failed = unlinkat(dir as i32, memory, if is_dir: AT_REMOVEDIR else: 0) != 0
+    val error = _last_error()
+    free(memory)
+    if failed: Err(error) else: Ok(())
+
+@unsafe(reason: "renames one name between held directories", capabilities: [ffi, raw_ptr])
+pub fn confined_rename_at(from_dir: i64, from: text, to_dir: i64, to: text, replace: bool) -> Result<(), FsError>:
+    val source = anchored_linux_name_v1(from)
+    val target = anchored_linux_name_v1(to)
+    if source == 0 or target == 0:
+        free(source)
+        free(target)
+        return Err(FsError.InvalidArg)
+    val status = if replace: renameat(from_dir as i32, source, to_dir as i32, target)
+        else: renameat2(from_dir as i32, source, to_dir as i32, target, RENAME_NOREPLACE)
+    val failed = status != 0
+    val error = _last_error()
+    free(source)
+    free(target)
+    if failed: Err(error) else: Ok(())
+
+# The home is configured by the administrator, so links above it are
+# followed; the home itself must be a real directory.
+@unsafe(reason: "opens the configured home", capabilities: [ffi, raw_ptr])
+pub fn confined_home_open(home: text) -> Result<i64, FsError>:
+    if not home.starts_with("/"):
+        return Err(FsError.InvalidArg)
+    # 0 on a processor whose flag values are not known: without them a link
+    # would be followed.
+    if anchored_linux_directory_flags_v1() == 0 or anchored_linux_file_flags_v1() == 0:
+        return Err(FsError.Unsupported)
+    _open_at(AT_FDCWD as i64, home, anchored_linux_directory_flags_v1())
+
+@unsafe(reason: "opens the directory that holds the last component", capabilities: [ffi, raw_ptr])
+pub fn confined_parent(home: i64, path: text) -> Result<i64, FsError>:
+    if home < 0:
+        return Err(FsError.StaleHandle)
+    val parts = _parts(path)?
+    if parts.len() == 0:
+        return Err(FsError.Permission)
+    _walk(home, parts, parts.len() - 1)
+
+@unsafe(reason: "no-follow metadata through held descriptors", capabilities: [ffi, raw_ptr])
+pub fn confined_stat(home: i64, path: text) -> Result<ConfinedEntry, FsError>:
+    if home < 0:
+        return Err(FsError.StaleHandle)
+    val name = confined_leaf(path)
+    if name == "":
+        return confined_stat_at(home, "")
+    val dir = confined_parent(home, path)?
+    val found = confined_stat_at(dir, name)
+    confined_close(dir)
+    found
+
+# A regular file below the home, or an error; a pipe or device is refused.
+# `extra_flags` are CONFINED_* flags, 0 for reading only.
+@unsafe(reason: "opens one no-follow file and proves its type on the descriptor", capabilities: [ffi, raw_ptr])
+pub fn confined_open_file(home: i64, path: text, extra_flags: i32) -> Result<i64, FsError>:
+    confined_open_file_mode(home, path, extra_flags, FILE_MODE)
+
+# `mode`, reduced by the umask, is for a file that this call creates.
+@unsafe(reason: "opens one no-follow file and proves its type on the descriptor", capabilities: [ffi, raw_ptr])
+pub fn confined_open_file_mode(home: i64, path: text, extra_flags: i32, mode: i64) -> Result<i64, FsError>:
+    val dir = confined_parent(home, path)?
+    val opened = confined_create_at(dir, confined_leaf(path), anchored_linux_file_flags_v1() | extra_flags, mode)
+    confined_close(dir)
+    val fd = opened?
+    val regular = match confined_stat_at(fd, ""):
+        case Ok(entry): confined_is_file(entry)
+        case Err(_): false
+    if not regular:
+        confined_close(fd)
+        return Err(FsError.Permission)
+    Ok(fd)
+
+@unsafe(reason: "opens a directory stream that owns its descriptor", capabilities: [ffi, raw_ptr])
+pub fn confined_list_open(home: i64, path: text) -> Result<ConfinedListing, FsError>:
+    if home < 0:
+        return Err(FsError.StaleHandle)
+    val parts = _parts(path)?
+    val dir = _walk(home, parts, parts.len())?
+    match _open_at(dir, ".", anchored_linux_directory_flags_v1()):
+        case Ok(copy):
+            val stream = fdopendir(copy as i32)
+            if stream != 0:
+                return Ok(ConfinedListing(dir: dir, stream: stream))
+            confined_close(copy)
+            confined_close(dir)
+            Err(FsError.IoError(code: 5))
+        case Err(error):
+            confined_close(dir)
+            Err(error)
+
+# At most `max` entries, none at the end. Leaves out "." and "..", names that
+# are not UTF-8, and entries that vanished meanwhile.
+@unsafe(reason: "reads entries of the open directory stream", capabilities: [ffi, raw_ptr])
+pub fn confined_list_next(listing: ConfinedListing, max: i64) -> Result<[ConfinedEntry], FsError>:
+    var out: [ConfinedEntry] = []
+    while listing.stream != 0 and out.len() < max:
+        volatile_write_u32(__errno_location(), 0)
+        val entry = readdir(listing.stream)
+        if entry == 0:
+            if volatile_read_u32(__errno_location()) != 0:
+                return Err(FsError.IoError(code: 5))
+            return Ok(out)
+        val name = _entry_name(entry)
+        if name != "" and name != "." and name != "..":
+            match confined_stat_at(listing.dir, name):
+                case Ok(found): out.push(found)
+                case Err(_): pass_do_nothing                # vanished meanwhile
+    Ok(out)
+
+@unsafe(reason: "releases the stream and its directory", capabilities: [ffi])
+pub fn confined_list_close(listing: ConfinedListing):
+    if listing.stream != 0:
+        closedir(listing.stream)
+    confined_close(listing.dir)
+
+@unsafe(reason: "removes one name below a held directory", capabilities: [ffi, raw_ptr])
+pub fn confined_remove(home: i64, path: text, is_dir: bool) -> Result<(), FsError>:
+    val dir = confined_parent(home, path)?
+    val done = confined_unlink_at(dir, confined_leaf(path), is_dir)
+    confined_close(dir)
+    done
+
+@unsafe(reason: "creates one directory below a held directory", capabilities: [ffi, raw_ptr])
+pub fn confined_mkdir(home: i64, path: text) -> Result<(), FsError>:
+    val dir = confined_parent(home, path)?
+    val memory = anchored_linux_name_v1(confined_leaf(path))
+    if memory == 0:
+        confined_close(dir)
+        return Err(FsError.InvalidArg)
+    val failed = mkdirat(dir as i32, memory, DIR_MODE) != 0
+    val error = _last_error()
+    free(memory)
+    confined_close(dir)
+    if failed: Err(error) else: Ok(())
+
+@unsafe(reason: "renames between two held directories", capabilities: [ffi, raw_ptr])
+fn _rename(home: i64, from: text, to: text, replace: bool) -> Result<(), FsError>:
+    val source = confined_parent(home, from)?
+    match confined_parent(home, to):
+        case Ok(target):
+            val done = confined_rename_at(source, confined_leaf(from), target, confined_leaf(to), replace)
+            confined_close(source)
+            confined_close(target)
+            done
+        case Err(error):
+            confined_close(source)
+            Err(error)
+
+@unsafe(reason: "renames between two held directories", capabilities: [ffi, raw_ptr])
+pub fn confined_rename(home: i64, from: text, to: text) -> Result<(), FsError>:
+    _rename(home, from, to, true)
+
+# AlreadyExists when `to` is a name of any kind; the kernel decides it in the
+# rename itself. A file system that cannot do that gives an error.
+@unsafe(reason: "renames between two held directories, never replacing a name", capabilities: [ffi, raw_ptr])
+pub fn confined_rename_new(home: i64, from: text, to: text) -> Result<(), FsError>:
+    _rename(home, from, to, false)
+
+# At most `max` bytes and 1 MiB from `offset`, none at the end. The position of
+# the descriptor is neither used nor moved.
+@unsafe(reason: "reads one held file into an owned buffer", capabilities: [ffi, raw_ptr])
+pub fn confined_read_at(fd: i64, offset: i64, max: i64) -> Result<[u8], FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if offset < 0 or max < 0:
+        return Err(FsError.InvalidArg)
+    if max == 0:
+        return Ok([])
+    val size = if max > FOREIGN_BYTES_LIMIT: FOREIGN_BYTES_LIMIT else: max
+    val memory = foreign_bytes_allocate(size)
+    if memory == 0:
+        return Err(FsError.NoSpace)
+    val count = file_pread_fd(fd as i32, memory, size, offset)
+    if count < 0:
+        foreign_bytes_release(memory)
+        return Err(_error_of(0 - count))
+    val data = foreign_bytes_copy_out(memory, count)
+    foreign_bytes_release(memory)
+    Ok(data)
+
+# All of `data` (at most 1 MiB) at `offset`, or an error; a file opened with
+# CONFINED_APPEND gets it at its end whatever `offset` says.
+@unsafe(reason: "writes one held file from an owned buffer", capabilities: [ffi, raw_ptr])
+pub fn confined_write_at(fd: i64, offset: i64, data: [u8]) -> Result<(), FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if offset < 0 or data.len() > FOREIGN_BYTES_LIMIT:
+        return Err(FsError.InvalidArg)
+    if data.len() == 0:
+        return Ok(())
+    val memory = foreign_bytes_copy_in(data)
+    if memory == 0:
+        return Err(FsError.NoSpace)
+    var written = 0
+    var count = 1
+    while written < data.len() and count > 0:
+        count = file_pwrite_fd(fd as i32, memory + written, data.len() - written, offset + written)
+        if count > 0:
+            written = written + count
+    foreign_bytes_release(memory)
+    if count < 0: return Err(_error_of(0 - count))
+    if count == 0: Err(FsError.NoSpace) else: Ok(())
+
+@unsafe(reason: "sets the length of one held file", capabilities: [ffi, raw_ptr])
+pub fn confined_truncate(fd: i64, length: i64) -> Result<(), FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if length < 0:
+        return Err(FsError.InvalidArg)
+    if ftruncate(fd as i32, length) != 0: Err(_last_error()) else: Ok(())
+
+@unsafe(reason: "syncs one held file", capabilities: [ffi, raw_ptr])
+pub fn confined_sync(fd: i64) -> Result<(), FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if fsync(fd as i32) != 0: Err(_last_error()) else: Ok(())
+
+# Permission bits; set-user-id, set-group-id and sticky are refused.
+@unsafe(reason: "changes the mode of one held file", capabilities: [ffi, raw_ptr])
+pub fn confined_chmod_file(fd: i64, mode: i64) -> Result<(), FsError>:
+    if fd < 0:
+        return Err(FsError.StaleHandle)
+    if mode < 0 or mode > 0o777:
+        return Err(FsError.InvalidArg)
+    if fchmod(fd as i32, mode as u32) != 0: Err(_last_error()) else: Ok(())
+
+# The same for a name of a file or directory that the server can read. The type
+# is proven on the descriptor whose mode changes.
+@unsafe(reason: "changes the mode of one no-follow descriptor", capabilities: [ffi, raw_ptr])
+pub fn confined_chmod(home: i64, path: text, mode: i64) -> Result<(), FsError>:
+    val dir = confined_parent(home, path)?
+    val opened = _open_at(dir, confined_leaf(path), anchored_linux_file_flags_v1())
+    confined_close(dir)
+    val fd = opened?
+    val admitted = match confined_stat_at(fd, ""):
+        case Ok(entry): _has_mode(entry.kind)
+        case Err(_): false
+    val done = if admitted: confined_chmod_file(fd, mode) else: Err(FsError.Permission)
+    confined_close(fd)
+    done
+
+fn _has_mode(kind: ConfinedKind) -> bool:
+    match kind:
+        case ConfinedKind.File: true
+        case ConfinedKind.Dir: true
+        case _: false
+
+# Text of the link itself; it is not followed and may lead out of the home.
+@unsafe(reason: "reads one link into an owned buffer", capabilities: [ffi, raw_ptr])
+pub fn confined_read_link(home: i64, path: text) -> Result<text, FsError>:
+    val dir = confined_parent(home, path)?
+    val name = anchored_linux_name_v1(confined_leaf(path))
+    val memory = malloc(LINK_TEXT_MAX as u64)
+    if name == 0 or memory == 0:
+        free(name)
+        free(memory)
+        confined_close(dir)
+        return Err(FsError.InvalidArg)
+    val length = readlinkat(dir as i32, name, memory, LINK_TEXT_MAX as u64)
+    val error = _last_error()
+    free(name)
+    confined_close(dir)
+    var bytes: [u8] = []
+    var at = 0
+    while at < length:
+        bytes.push(volatile_read_u8(memory + at) as u8)
+        at = at + 1
+    free(memory)
+    if length < 0:
+        return Err(error)
+    # A full buffer may hold only the beginning.
+    if length >= LINK_TEXT_MAX or not utf8_bytes_valid(bytes):
+        return Err(FsError.InvalidArg)
+    Ok(bytes_to_text(bytes))
+
+export confined_home_open, confined_close, confined_parent, confined_stat, confined_stat_at
+export confined_open_file, confined_open_file_mode, confined_create_at, confined_unlink_at, confined_rename_at
+export confined_list_open, confined_list_next, confined_list_close
+export confined_remove, confined_mkdir, confined_rename, confined_rename_new
+export confined_read_at, confined_write_at, confined_truncate, confined_sync, confined_chmod, confined_chmod_file, confined_read_link
+export CONFINED_WRITE, CONFINED_READ_WRITE, CONFINED_CREATE, CONFINED_EXCLUSIVE, CONFINED_TRUNCATE, CONFINED_APPEND
+@end
+
+export ConfinedKind, ConfinedEntry, ConfinedListing, confined_is_file, confined_leaf

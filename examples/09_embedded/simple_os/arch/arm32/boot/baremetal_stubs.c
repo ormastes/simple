@@ -1077,8 +1077,8 @@ S2(rt_expect_contains) S2(rt_expect_throws)
 S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
-S0(rt_debug_break) S1(rt_panic) S1(rt_assert) S2(rt_assert_eq)
-S2(rt_assert_ne) S1(rt_abort)
+#include "../../common/boot/baremetal_panic.h"
+S0(rt_debug_break)
 S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
 S1(rt_typeof)
 
@@ -2076,7 +2076,6 @@ RuntimeValue rt_mmio_write_u64(RuntimeValue addr, RuntimeValue val)
     return NIL_VALUE;
 }
 
-RuntimeValue unsafe_addr_of(RuntimeValue v) { return ENCODE_INT((int32_t)(uint32_t)v); }
 RuntimeValue rt_memcpy(RuntimeValue dst, RuntimeValue src, RuntimeValue n)
 {
     void *d = (void *)(uintptr_t)(uint32_t)dst;

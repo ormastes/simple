@@ -1,6 +1,6 @@
 # Nine LLVM and MIR lowering specs have failures that a load error had hidden
 
-**Status:** VERIFICATION PENDING (P2): all 8 remaining specs pass (77/77 on tip seed); `llvm_struct_receiver_guard_spec` dropped and removed; Stage 2 receipt pending (`S2B run` cannot yet parse `describe "...", tag: [...]:`).
+**Status:** VERIFICATION PENDING (P2): all 8 remaining specs pass (77/77 on tip seed); `llvm_struct_receiver_guard_spec` dropped and removed; Stage 2 receipt waits for the repair of `selfhosted_parser_refuses_tag_after_spec_name_2026-12-24`: three of the eight have `tag: [...]` before the colon.
 **Date:** 2026-12-22
 
 28 specs ran no example on the seed, because two classes were named `BlockId`

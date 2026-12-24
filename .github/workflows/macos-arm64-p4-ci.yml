@@ -525,7 +525,20 @@ jobs:
           echo "RC_BIN=$rc_bin" >> "$GITHUB_ENV"
           echo "RC_RUNTIME_DIR=$rc_runtime_dir" >> "$GITHUB_ENV"
 
+      # A cold build can outlast one runner. The build step stops before the job
+      # limit and its content-keyed cache is saved, so the next run resumes it.
+      - name: Restore p3 build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p3/phase3-a/cache
+            ${{ runner.temp }}/macos-p3/phase3-b/cache
+          key: macos-arm64-p4-ci-v1-p3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: macos-arm64-p4-ci-v1-p3-
+
       - name: Build HEAD Phase 3a->3b compiler
+        id: build_p3
+        timeout-minutes: 300
         run: |
           set -euo pipefail
           set --
@@ -570,6 +583,36 @@ jobs:
           p3b_bin="$RUNNER_TEMP/macos-p3/phase3-b/simple"
           [ -x "$p3b_bin" ] || { echo "ERROR: missing $p3b_bin" >&2; exit 1; }
           "$p3b_bin" --version
+
+      - name: Settle p3 build cache
+        id: settle_p3
+        if: always() && steps.build_p3.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ runner.temp }}/macos-p3
+        run: |
+          set -euo pipefail
+          # A timed-out build may leave workers writing for a moment. Never save under them.
+          tries=0
+          while pgrep -f "$CACHE_PATH/" >/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 30 ]; then
+              echo "::warning::build workers are still running; not saving the p3 cache"
+              exit 0
+            fi
+            sleep 2
+          done
+          find "$CACHE_PATH" -path "*cache/*" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Save p3 build cache
+        if: always() && steps.settle_p3.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p3/phase3-a/cache
+            ${{ runner.temp }}/macos-p3/phase3-b/cache
+          key: macos-arm64-p4-ci-v1-p3-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Stage P3b binary and logs
         if: always()
@@ -745,7 +788,19 @@ jobs:
           "$p3b_bin" --version
           echo "P3B_BIN=$p3b_bin" >> "$GITHUB_ENV"
 
+      - name: Restore p4a build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-debug/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-release/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/tools-cache
+          key: macos-arm64-p4-ci-v1-p4a-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: macos-arm64-p4-ci-v1-p4a-
+
       - name: Build Phase 4a debug+xray (or single-job Phase 4)
+        id: build_p4a
+        timeout-minutes: 300
         run: |
           set -euo pipefail
           set --
@@ -787,6 +842,37 @@ jobs:
               --compile-mode=file \
               --threads="$THREADS" \
               --non-interactive
+
+      - name: Settle p4a build cache
+        id: settle_p4a
+        if: always() && steps.build_p4a.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ runner.temp }}/macos-p4
+        run: |
+          set -euo pipefail
+          # A timed-out build may leave workers writing for a moment. Never save under them.
+          tries=0
+          while pgrep -f "$CACHE_PATH/" >/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 30 ]; then
+              echo "::warning::build workers are still running; not saving the p4a cache"
+              exit 0
+            fi
+            sleep 2
+          done
+          find "$CACHE_PATH" -path "*cache/*" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Save p4a build cache
+        if: always() && steps.settle_p4a.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-debug/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-release/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/tools-cache
+          key: macos-arm64-p4-ci-v1-p4a-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify P4a debug+xray artifacts
         run: |
@@ -1030,7 +1116,18 @@ jobs:
           "$p3b_bin" --version
           echo "P3B_BIN=$p3b_bin" >> "$GITHUB_ENV"
 
+      - name: Restore p4b build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-release/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/tools-cache
+          key: macos-arm64-p4-ci-v1-p4b-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: macos-arm64-p4-ci-v1-p4b-
+
       - name: Build Phase 4b release CLI and Stage-5 tools
+        id: build_p4b
+        timeout-minutes: 300
         run: |
           set -euo pipefail
           set --
@@ -1072,6 +1169,36 @@ jobs:
               --compile-mode=file \
               --threads="$THREADS" \
               --non-interactive
+
+      - name: Settle p4b build cache
+        id: settle_p4b
+        if: always() && steps.build_p4b.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ runner.temp }}/macos-p4
+        run: |
+          set -euo pipefail
+          # A timed-out build may leave workers writing for a moment. Never save under them.
+          tries=0
+          while pgrep -f "$CACHE_PATH/" >/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 30 ]; then
+              echo "::warning::build workers are still running; not saving the p4b cache"
+              exit 0
+            fi
+            sleep 2
+          done
+          find "$CACHE_PATH" -path "*cache/*" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Save p4b build cache
+        if: always() && steps.settle_p4b.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/cli-release/cache
+            ${{ runner.temp }}/macos-p4/p4-from-p3b/tools-cache
+          key: macos-arm64-p4-ci-v1-p4b-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify P4b release CLI, zero-xray, Stage-5 tools, and interpreter test gate
         run: |

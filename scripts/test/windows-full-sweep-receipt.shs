@@ -1,0 +1,143 @@
+#!/bin/sh
+# Produce doc/10_metrics/bootstrap/windows_full_sweep_receipt.txt (TODO 931).
+#
+# test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl
+# reads that receipt and needs three lines:
+#   shared_scheduler_failed: <n>   lines with "SHARED-SCHEDULER-FAILED:" in the log
+#   owned_completion_missing: <n>  lines with "OWNED-COMPLETION-MISSING:" in the log
+#   unclassified_failures: <n>     failing spec files not named in --classified
+# A failing spec file is a "SPEC FILE VERDICT: <path> ..." line with failed=,
+# dropped=, timeout= or inconclusive= above 0.
+#
+# Usage:
+#   sh scripts/test/windows-full-sweep-receipt.shs --log <sweep.log> \
+#       --classified <file> --binary <simple.exe> [--out <receipt>]
+#   sh scripts/test/windows-full-sweep-receipt.shs --selftest
+#
+# --classified: one "<spec path> <class>" per line, class one of
+#   real_bug stale_spec host_blocked seed. A path with another class, or a
+#   classified path that did not fail, is an error: the file must describe
+#   this sweep, not an older one.
+# The binary is hashed into the receipt so a sweep on the wrong compiler
+# cannot be passed off as the P4 sweep. Exit: 0 written, 1 bad input, 2 usage.
+set -u
+
+usage() { echo "usage: $0 --log <sweep.log> --classified <file> --binary <exe> [--out <receipt>] | --selftest" >&2; exit 2; }
+
+# host.shs: beside this script's tree, else the repo root it is run from (a
+# copy of this script outside the tree).
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
+host_lib="$script_dir/../lib/host.shs"
+[ -f "$host_lib" ] || host_lib=./scripts/lib/host.shs
+[ -f "$host_lib" ] || { echo "ERROR: scripts/lib/host.shs not found; run from the repo root" >&2; exit 2; }
+. "$host_lib"
+
+# failing_paths <log>: one path per failing SPEC FILE VERDICT line, sorted unique.
+failing_paths() {
+    tr '\\' '/' < "$1" | sed -n 's/^.*SPEC FILE VERDICT: \([^ ]*\) .*$/\1 &/p' |
+    while read -r path rest; do
+        case " $rest" in
+            *" outcome=ERROR"*|*" failed="[1-9]*|*" dropped="[1-9]*|*" timeout="[1-9]*|*" inconclusive="[1-9]*) echo "$path" ;;
+        esac
+    done | sort -u
+}
+
+count_marker() {
+    n=$(grep -c "$1" "$2" 2>/dev/null)
+    echo "${n:-0}"
+}
+
+# build_receipt <log> <classified> <binary> <out>
+build_receipt() {
+    log=$1; cls=$2; bin=$3; out=$4
+    [ -f "$log" ] || { echo "ERROR: no sweep log: $log" >&2; return 1; }
+    [ -f "$cls" ] || { echo "ERROR: no classification file: $cls" >&2; return 1; }
+    [ -f "$bin" ] || { echo "ERROR: no binary: $bin" >&2; return 1; }
+    verdicts=$(grep -c 'SPEC FILE VERDICT:' "$log")
+    [ "${verdicts:-0}" -gt 0 ] || { echo "ERROR: $log has no SPEC FILE VERDICT lines; nothing was swept" >&2; return 1; }
+    bin_sha=$(host_sha256_file "$bin") || { echo "ERROR: cannot hash binary: $bin" >&2; return 1; }
+    tmp=$(mktemp -d) || return 1
+    failing_paths "$log" > "$tmp/fail"
+    bad=0
+    while read -r cpath cclass extra; do
+        [ -n "$cpath" ] || continue
+        case "$cpath" in \#*) continue ;; esac
+        cpath=$(printf '%s' "$cpath" | tr '\\' '/')
+        case "$cclass" in
+            real_bug|stale_spec|host_blocked|seed) ;;
+            *) echo "ERROR: $cpath: unknown class '$cclass'" >&2; bad=1 ;;
+        esac
+        grep -qxF "$cpath" "$tmp/fail" || { echo "ERROR: $cpath is classified but did not fail in this sweep" >&2; bad=1; }
+        echo "$cpath" >> "$tmp/classified"
+    done < "$cls"
+    [ "$bad" -eq 0 ] || { rm -rf "$tmp"; return 1; }
+    touch "$tmp/classified"
+    unclassified=0
+    while read -r fpath; do
+        grep -qxF "$fpath" "$tmp/classified" || { unclassified=$((unclassified + 1)); echo "unclassified: $fpath" >> "$tmp/unc"; }
+    done < "$tmp/fail"
+    {
+        echo "binary: $bin"
+        echo "binary_sha256: $bin_sha"
+        echo "spec_files: $verdicts"
+        echo "failing_spec_files: $(wc -l < "$tmp/fail" | tr -d ' ')"
+        echo "shared_scheduler_failed: $(count_marker 'SHARED-SCHEDULER-FAILED:' "$log")"
+        echo "owned_completion_missing: $(count_marker 'OWNED-COMPLETION-MISSING:' "$log")"
+        echo "unclassified_failures: $unclassified"
+        [ -f "$tmp/unc" ] && cat "$tmp/unc"
+    } > "$out"
+    rm -rf "$tmp"
+    return 0
+}
+
+selftest() {
+    d=$(mktemp -d) || exit 1
+    printf 'bin' > "$d/simple.exe"
+    cat > "$d/log" <<'EOF'
+SPEC FILE VERDICT: test/a_spec.spl outcome=OK declared>=3 executed=3 passed=3 failed=0 in_development=0 blocked=0 dropped=0
+SPEC FILE VERDICT: test\b_spec.spl outcome=FAIL declared>=2 executed=2 passed=1 failed=1 in_development=0 blocked=0 dropped=0
+SPEC FILE VERDICT: test/c_spec.spl declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=1 reason=outer-bound-timeout budget_ms=900000
+SPEC FILE VERDICT: test/d_spec.spl outcome=BLOCKED declared>=1 executed=0 passed=0 failed=0 in_development=0 blocked=1 dropped=0
+SPEC FILE VERDICT: test/e_spec.spl outcome=ERROR declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0
+EOF
+    printf 'test/b_spec.spl real_bug\ntest/c_spec.spl host_blocked\ntest\\e_spec.spl stale_spec\n' > "$d/cls"
+    fails=0
+    build_receipt "$d/log" "$d/cls" "$d/simple.exe" "$d/r1" || fails=$((fails + 1))
+    grep -qx 'unclassified_failures: 0' "$d/r1" 2>/dev/null || { echo "selftest 1: all classified must give 0" >&2; fails=$((fails + 1)); }
+    grep -qx 'shared_scheduler_failed: 0' "$d/r1" 2>/dev/null || { echo "selftest 1: no scheduler marker must give 0" >&2; fails=$((fails + 1)); }
+    grep -qx 'failing_spec_files: 3' "$d/r1" 2>/dev/null || { echo "selftest 1: b, c, e must fail; a and BLOCKED d must not" >&2; fails=$((fails + 1)); }
+    printf 'test/b_spec.spl real_bug\n' > "$d/cls2"
+    echo 'error: SHARED-SCHEDULER-FAILED: worker gone' >> "$d/log"
+    echo 'error: OWNED-COMPLETION-MISSING: no marker' >> "$d/log"
+    build_receipt "$d/log" "$d/cls2" "$d/simple.exe" "$d/r2" || fails=$((fails + 1))
+    grep -qx 'unclassified_failures: 2' "$d/r2" 2>/dev/null || { echo "selftest 2: two unclassified failures (c, e) expected" >&2; fails=$((fails + 1)); }
+    grep -qx 'shared_scheduler_failed: 1' "$d/r2" 2>/dev/null || { echo "selftest 2: scheduler marker not counted" >&2; fails=$((fails + 1)); }
+    grep -qx 'owned_completion_missing: 1' "$d/r2" 2>/dev/null || { echo "selftest 2: completion marker not counted" >&2; fails=$((fails + 1)); }
+    printf 'test/a_spec.spl real_bug\n' > "$d/cls3"
+    if build_receipt "$d/log" "$d/cls3" "$d/simple.exe" "$d/r3" 2>/dev/null; then echo "selftest 3: classifying a passing spec must fail" >&2; fails=$((fails + 1)); fi
+    printf 'test/b_spec.spl flaky\n' > "$d/cls4"
+    if build_receipt "$d/log" "$d/cls4" "$d/simple.exe" "$d/r4" 2>/dev/null; then echo "selftest 4: unknown class must fail" >&2; fails=$((fails + 1)); fi
+    : > "$d/empty"
+    if build_receipt "$d/empty" "$d/cls" "$d/simple.exe" "$d/r5" 2>/dev/null; then echo "selftest 5: a log with no verdicts must fail" >&2; fails=$((fails + 1)); fi
+    rm -rf "$d"
+    if [ "$fails" -ne 0 ]; then echo "FAIL - $fails selftest check(s) failed"; exit 1; fi
+    echo "PASS - 5 selftest fixture(s) checked"
+    exit 0
+}
+
+[ $# -gt 0 ] || usage
+LOG=""; CLS=""; BIN=""; OUT="doc/10_metrics/bootstrap/windows_full_sweep_receipt.txt"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest ;;
+        --log) LOG=${2:-}; shift 2 ;;
+        --classified) CLS=${2:-}; shift 2 ;;
+        --binary) BIN=${2:-}; shift 2 ;;
+        --out) OUT=${2:-}; shift 2 ;;
+        *) usage ;;
+    esac
+done
+[ -n "$LOG" ] && [ -n "$CLS" ] && [ -n "$BIN" ] || usage
+build_receipt "$LOG" "$CLS" "$BIN" "$OUT" || exit 1
+echo "wrote $OUT"
+tail -n +5 "$OUT" | head -3
