@@ -12,6 +12,7 @@ use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
@@ -202,6 +203,39 @@ fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value,
     if not interp_is_option(v) or not interp_is_accessor_call(e): return Ok(v)
     if ctx.env.take_array_accessor() != "": interp_open_element(e, v) else: Ok(v)
 
+fn interp_goes_to_optional_place(symbol_id: i64, ctx: EvalContext) -> bool:
+    """Whether the module uses the variable as an optional: the marking that MIR
+    lowering reads. Asked only for an empty array, computed once per module."""
+    if val known = ctx.env.optional_uses.get(ctx.module.name): return known.contains(symbol_id)
+    var names: Dict<text, [text]> = {}
+    var types: Dict<text, [HirType]> = {}
+    var payloads: Dict<text, [HirType]> = {}
+    var seen: Dict<text, bool> = {}
+    for owner in ctx.type_owner.values() + ctx.fn_owner.values():
+        if not seen.contains(owner.name):
+            seen[owner.name] = true
+            interp_add_field_tables(owner, names, types, payloads)
+    interp_add_field_tables(ctx.module, names, types, payloads)
+    var marked: [i64] = []
+    for f in ctx.module.functions.values():
+        for id in hir_optional_use_symbols_v1(f.body, f.return_type, ctx.module.symbols, names, types, payloads).keys(): marked.push(id)
+    ctx.env.optional_uses[ctx.module.name] = marked
+    marked.contains(symbol_id)
+
+fn interp_add_field_tables(module: HirModule, mut names: Dict<text, [text]>, mut types: Dict<text, [HirType]>, mut payloads: Dict<text, [HirType]>):
+    for s in module.structs.values():
+        names[s.name] = s.fields.map(\f: f.name)
+        types[s.name] = s.fields.map(\f: f.type_)
+    for c in module.classes.values():
+        names[c.name] = c.fields.map(\f: f.name)
+        types[c.name] = c.fields.map(\f: f.type_)
+    for e in module.enums.values():
+        for v in e.variants:
+            match v.kind:
+                case HirVariantKind.Tuple(slots): payloads["{e.name}::{v.name}"] = slots
+                case HirVariantKind.Struct(fields): payloads["{e.name}::{v.name}"] = fields.map(\f: f.type_)
+                case HirVariantKind.Unit: ()
+
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
         case HirTypeKind.Named(sym, _): resolve_sym_name(sym, ctx)
@@ -323,7 +357,7 @@ impl InterpreterBackendImpl:
             return self.eval_expr(right, ctx)
         Ok(interp_present_inner(lv))
 
-    fn eval_let_init(let_type: HirType, init: HirExpr, declared_slot: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn eval_let_init(symbol_id: i64, let_type: HirType, init: HirExpr, declared_slot: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """A binding `val v = e.?` (the `if val v = e` / `?.` desugar) holds
         the payload or nil; elsewhere `.?` is the presence bool. A declared
         bool binder keeps presence unless `e` itself is `bool?` (MIR rule,
@@ -354,7 +388,11 @@ impl InterpreterBackendImpl:
                     return Ok(interp_present_inner(bv))
             case HirExprKind.MethodCall(_, _, _, _):
                 if init.implicit_option_binding:
-                    return interp_open_accessor(init, self.eval_expr(init, ctx)?, ctx)
+                    val found = self.eval_expr(init, ctx)?
+                    if interp_absent(found) and interp_is_accessor_call(init) and interp_goes_to_optional_place(symbol_id, ctx):
+                        ctx.env.take_array_accessor()
+                        return Ok(found)
+                    return interp_open_accessor(init, found, ctx)
             case _: ()
         self.eval_expr(init, ctx)
 
