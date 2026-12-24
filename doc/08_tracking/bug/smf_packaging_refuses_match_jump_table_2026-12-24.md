@@ -48,7 +48,9 @@ Every function compiled for an SMF part carries the LLVM attribute
 An earlier version of this record suggested `-fno-jump-tables` for the clang
 path. That does nothing here: it is a C frontend option and the input is IR.
 Measured with clang 18.1.8, `-x ir`, x86_64 ELF, `-fPIC`, on a dense switch that
-calls (jump table) and one that returns pointers (lookup table):
+calls (jump table) and one that returns the addresses of private constants (lookup
+table; with other pointers LLVM can use an absolute table in `.data.rel.ro`, which
+SMF accepts):
 
 | option | relocated `.rodata` left at `-O2` |
 |---|---|
