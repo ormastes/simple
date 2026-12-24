@@ -1,6 +1,6 @@
 # Programs on the simple-core runtime that need `spl_f64_to_bits` do not link
 
-- Status: open
+- Status: CLOSED (fixed) 2026-12-24
 - Severity: P2
 - Found: 2026-12-24, macOS arm64, admitted Stage 2 `26ae7c85553b` (source `afe3fab680b`). Nothing in the cause is specific to macOS; not run elsewhere.
 
@@ -41,3 +41,15 @@ Build with `--backend llvm`. The emitted LLVM text has the `(...)` declaration.
 
 Admit `Float(64)` in `mir_exact_extern_type_v1`. That gives every extern with an `f64` a
 fixed prototype, on both backends, so it needs a rebuilt Stage 2 and the compiler tests.
+
+## Fix (2026-12-24)
+
+`record_exact_extern_declaration_v1` also records `spl_f64_to_bits(f64) -> i64` and
+`spl_bits_to_f64(i64) -> f64`, and only with exactly these types. Other externs with `f64`
+keep `declared_params`, which also carries the marks Cranelift uses to refuse an integer
+literal for an imported `f64` parameter. These two externs lose those marks: on LLVM,
+`spl_f64_to_bits(1)` gives the bits of 1.0. Cranelift was not run.
+
+Checked on macOS arm64 with a compiler (`6fd692ccecb7`) built by the seed from the fixed
+source: four small programs, and `check-simple-core-runtime-smoke.shs`, which now passes the
+managed closure step and stops later at `simple_core_missing_bytes_u8_at_2026-12-24`.
