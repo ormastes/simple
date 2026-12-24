@@ -1,5 +1,7 @@
 use compiler.driver.cache.visibility_manifest_inventory_v1.{visibility_manifest_inventory_maps_v1}
 use compiler.driver.driver_build.native_entry_closure_receipt.*
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_is_identity_v1, package_stdlib_row_valid_v1, package_stdlib_pin_request_v1}
 use compiler.common.library_mode_policy_v1.{LibraryModePolicyV1}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{EnvironmentVariantPolicyCollectionV1}
 use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_open_v1}
@@ -44,6 +46,9 @@ pub struct NativeEntryClosureRequestV1:
     alias_physical_count: i64 = 0
     alias_original_count: i64 = 0
     alias_logical_count: i64 = 0
+    # Installed package whose stdlib the selection uses; "" for none.
+    package_root: text = ""
+    package_digest: text = ""
 
 pub fn native_entry_closure_request_identity_matches_v1(
         actual_root: text, actual_entry: text, actual_roots: [text], actual_producer: text,
@@ -67,7 +72,14 @@ pub fn native_entry_closure_request_publish_v1(path: text, request: NativeEntryC
             request.alias_original_count < request.alias_physical_count or
             request.alias_logical_count < request.alias_original_count or request.alias_logical_count > 100000):
         return Err("entry-closure-request-alias-binding-invalid")
-    var parts: [text] = [if has_map: "native-entry-closure-request-v2\n" else: "native-entry-closure-request-v1\n"]
+    var parts: [text] = []
+    # A package prefixes the v1/v2 wire; without one the bytes are unchanged.
+    if request.package_root != "" or request.package_digest != "":
+        if request.package_root == "" or request.package_root.contains("\n") or
+                request.package_root.contains("\r") or request.package_digest.len() != 64:
+            return Err("entry-closure-request-package-invalid")
+        parts.push("native-entry-closure-request-v3\n" + request.package_root + "\n" + request.package_digest + "\n")
+    parts.push(if has_map: "native-entry-closure-request-v2\n" else: "native-entry-closure-request-v1\n")
     for field in fields:
         if field == "" or field.contains("\n") or field.contains("\r"):
             return Err("entry-closure-request-field-invalid")
@@ -97,7 +109,15 @@ pub fn native_entry_closure_request_read_v1(path: text, expected_digest: text,
     val wire = opened.unwrap()
     if sha256_text(wire) != expected_digest or wire.contains("\r") or not wire.ends_with("\n"):
         return Err("entry-closure-request-digest-invalid")
-    val rows = wire.split("\n")
+    var rows = wire.split("\n")
+    var package_root = ""
+    var package_digest = ""
+    if rows[0] == "native-entry-closure-request-v3":
+        if rows.len() < 19 or rows[1] == "" or rows[2].len() != 64:
+            return Err("entry-closure-request-package-invalid")
+        package_root = rows[1]
+        package_digest = rows[2]
+        rows = rows.slice(3, rows.len())
     if rows.len() < 16 or (rows[0] != "native-entry-closure-request-v1" and
             rows[0] != "native-entry-closure-request-v2"):
         return Err("entry-closure-request-schema-invalid")
@@ -135,9 +155,12 @@ pub fn native_entry_closure_request_read_v1(path: text, expected_digest: text,
     if not snapshot.valid: return Err("entry-closure-request-snapshot-invalid:" + snapshot.reason)
     val binding = NativeEntryClosureBindingV1(rows[3], rows[4], rows[5], rows[6],
         rows[9], roots, rows[10], rows[11])
+    # Last step: a rejected request never changes this process's package.
+    val package_error = package_stdlib_pin_request_v1(package_root, package_digest)
+    if package_error != "": return Err("entry-closure-request-package-rejected:" + package_error)
     Ok(NativeEntryClosureRequestV1(rows[1], snapshot, rows[7], generation,
         binding, rows[12], rows[13], alias_path, alias_digest,
-        physical_count, original_count, logical_count))
+        physical_count, original_count, logical_count, package_root, package_digest))
 
 pub fn native_entry_closure_request_open_v1(request: NativeEntryClosureRequestV1,
         expected_policy_digest: text) -> Result<NativeEntryClosureSelectionV1, text>:
@@ -154,7 +177,37 @@ pub fn native_entry_closure_admit_v1(root: text, snapshot: ScvCompileSnapshotV1,
         records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
     val authenticated = native_entry_closure_authenticated_rows_v1(
         root, snapshot, source_digest, generation, binding)?
-    native_entry_closure_admit_rows_v1(authenticated.rows, authenticated.inventory.entries, binding, records)
+    native_entry_closure_admit_partitioned_v1(authenticated.rows, authenticated.inventory.entries, binding, records)
+
+# Project rows must be snapshot members, exactly as before. Package rows are
+# checked against the pinned package inventory instead; neither authority can
+# vouch for the other's rows.
+pub(package) fn native_entry_closure_admit_partitioned_v1(rows: [text], inventory: [CompileSourceInventoryEntryV1],
+        binding: NativeEntryClosureBindingV1,
+        records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    var has_package = false
+    for identity in records.identities:
+        if package_stdlib_is_identity_v1(identity): has_package = true
+    if not has_package:
+        return native_entry_closure_admit_rows_v1(rows, inventory, binding, records)
+    if records.identities.len() > 20000 or records.identities.len() != records.digests.len() or
+            records.identities.len() != records.byte_counts.len():
+        return Err("entry-closure-selection-invalid")
+    var project = NativeEntryClosureSelectionV1(records.binding_digest, [], [], [])
+    var seen: {text: bool} = {}
+    for index in 0..records.identities.len():
+        val identity = records.identities[index]
+        if not package_stdlib_is_identity_v1(identity):
+            project.identities.push(identity)
+            project.digests.push(records.digests[index])
+            project.byte_counts.push(records.byte_counts[index])
+        elif seen.has(identity) or not package_stdlib_row_valid_v1(
+                identity, records.digests[index], records.byte_counts[index]):
+            return Err("entry-closure-package-source-invalid: " + identity)
+        else:
+            seen[identity] = true
+    val _admitted = native_entry_closure_admit_rows_v1(rows, inventory, binding, project)?
+    Ok(records)
 
 struct NativeEntryClosureAuthenticatedRowsV1:
     inventory: CompileSourceInventoryV1
@@ -295,7 +348,7 @@ pub fn native_entry_closure_request_driver_inputs_v1(request: NativeEntryClosure
     val records = native_entry_closure_open_records_v1(request.receipt_path, request.receipt_digest)?
     val authenticated = native_entry_closure_authenticated_rows_v1(request.source_root,
         request.snapshot, request.source_digest, request.generation, request.binding)?
-    val selected = native_entry_closure_admit_rows_v1(authenticated.rows,
+    val selected = native_entry_closure_admit_partitioned_v1(authenticated.rows,
         authenticated.inventory.entries, request.binding, records)?
     # Both consumers see the same digest-checked bytes. There is no second
     # inventory decode or manifest read between selection and visibility.
