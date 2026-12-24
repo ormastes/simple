@@ -2988,8 +2988,8 @@ impl MirLowering:
     me field_slot_of_v1(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?) -> i64:
         """Resolve field index within a struct/class type.
 
-        Uses lowered value provenance before the base expression's type.
-        Falls back to 0 if type cannot be determined.
+        Uses lowered value provenance before the receiver's type. A receiver
+        whose class no tier knows gives slot 0 with W-FIELD-UNKNOWN-RECEIVER.
         """
         if self.result_err_record_owners.contains(base_local.id):
             val owner = self.checked_result_err_record_owner(base_local.id, base.span)
@@ -3026,7 +3026,7 @@ impl MirLowering:
             return 0
 
         # Try to get the type symbol from the base expression's type
-        val type_sym = self.expr_type_symbol(base)
+        val type_sym = self.receiver_type_symbol_v1(base, base_local)
         if val found_type_sym = type_sym:
             # MODULE-QUALIFIED name tier FIRST (stage3 borrow-checker
             # field-index-collision SIGSEGV, 2026-08-07): both fallback tiers
@@ -3168,7 +3168,30 @@ impl MirLowering:
                     self.error_fatal("field '{field_name}' on erased generic value '{binder_name}': no record identity could be inferred at this call site", Some(base.span))
                     return 0
                 case _: ()
-        0  # Default fallback when type is unknown
+        # Becomes an error when a build of the compiler, the library and the
+        # applications reports none (decision 50).
+        self.advisory("W-FIELD-UNKNOWN-RECEIVER", "field '{field_name}' of {self.receiver_text_v1(base)}: the receiver's class or its fields are not known here, so the first field is used; annotate the receiver", Some(base.span))
+        0
+
+    me receiver_type_symbol_v1(base: HirExpr, base_local: LocalId) -> SymbolId?:
+        """Symbol of the receiver's type: from the expression, else the type
+        recorded for its local, else the declared type of the named value (a
+        unit parameter, a captured value of an inlined lambda)."""
+        val direct = self.expr_type_symbol(base)
+        if direct.is_some():
+            return direct
+        if val recorded = self.find_local_hir_type(base_local.id):
+            match recorded.kind:
+                case HirTypeKind.Named(symbol, _): return Some(symbol)
+                case _: ()
+        if val declared = self.receiver_declared_type(base):
+            val value_type = match declared.kind:
+                case HirTypeKind.Optional(inner): inner
+                case _: declared
+            match value_type.kind:
+                case HirTypeKind.Named(symbol, _): return Some(symbol)
+                case _: ()
+        None
 
     me resolve_base_struct_name(base: HirExpr, base_local: LocalId) -> text?:
         """Resolve the struct/class type NAME that `base` evaluates to.
