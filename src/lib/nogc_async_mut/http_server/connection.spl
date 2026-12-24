@@ -25,6 +25,7 @@ use std.http_server.types.{
     ServerConfig
 }
 use std.http_server.parser.{HttpRequestParser}
+use std.common.text_bytes.{text_to_utf8_bytes}
 use std.http_server.response.{
     serialize_response, serialize_response_bytes, add_keepalive_headers,
     response_for_method, refuse_unfinal_status, status_reason
@@ -133,11 +134,7 @@ class Connection:
 
     me reset_for_reuse(fd: i64, peer_addr: text, now: i64):
         """Reset a pooled connection + parser for a brand-new accepted socket."""
-        self.parser.buffer = ""
-        self.parser.buf_pos = 0
-        self.parser.rx_chunks.clear()
-        self.parser.rx_pending_bytes = 0
-        self.parser.reset()
+        self.parser.discard_received()
         self.fd = fd
         self.peer_addr = peer_addr
         self.state = ConnectionState.ReadingRequest
@@ -195,13 +192,17 @@ class Connection:
         self.keepalive = false
 
     me on_data_received(data: text, now: i64) -> ConnectionAction:
+        """`on_bytes_received` for input that is text already."""
+        self.on_bytes_received(text_to_utf8_bytes(data), now)
+
+    me on_bytes_received(data: [u8], now: i64) -> ConnectionAction:
         """Process data received from socket.
 
         Feeds data to the incremental parser. When the request is
         complete, transitions to RequestReady.
 
         Args:
-            data: Raw data from recv completion
+            data: Bytes from recv completion, split anywhere
             now: Current timestamp
 
         Returns:
@@ -211,7 +212,7 @@ class Connection:
 
         match self.state:
             ConnectionState.ReadingRequest:
-                val result = self.parser.feed(data)
+                val result = self.parser.feed_bytes(data)
                 match result:
                     Ok(_):
                         if self.parser.is_complete():
@@ -227,7 +228,7 @@ class Connection:
                 # Data arrived on keep-alive connection = new request
                 self.state = ConnectionState.ReadingRequest
                 self.request_started_at = now
-                val result = self.parser.feed(data)
+                val result = self.parser.feed_bytes(data)
                 match result:
                     Ok(_):
                         if self.parser.is_complete():
@@ -373,7 +374,7 @@ class Connection:
             if self.parser.has_pending_data():
                 self.state = ConnectionState.ReadingRequest
                 self.request_started_at = now
-                val result = self.parser.feed("")
+                val result = self.parser.feed_bytes([])
                 match result:
                     Ok(_):
                         if self.parser.is_complete():
@@ -422,8 +423,9 @@ class Connection:
     fn is_read_timeout(now: i64, timeout_ms: i64) -> bool:
         """Check if request read has timed out.
 
-        The whole request line + header block must arrive within the timeout;
-        a body may take longer as long as bytes keep coming.
+        The whole request line + header block must arrive within the timeout.
+        A body may take longer as long as bytes keep coming, but not for ever:
+        it has one more timeout and 1 ms for each byte (1000 bytes a second).
         """
         if timeout_ms <= 0:
             return false
@@ -431,7 +433,8 @@ class Connection:
             ConnectionState.ReadingRequest:
                 if self.parser.reading_head():
                     return (now - self.request_started_at) > timeout_ms
-                (now - self.last_activity) > timeout_ms
+                (now - self.last_activity) > timeout_ms or
+                    (now - self.request_started_at) > 2 * timeout_ms + self.parser.received_body_len()
             _:
                 false
 

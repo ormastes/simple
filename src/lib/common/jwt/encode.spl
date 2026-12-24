@@ -3,6 +3,8 @@
 #
 # This module handles Base64URL encoding and JSON encoding operations.
 
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+
 # ============================================================================
 # Base64URL Encoding/Decoding
 # ============================================================================
@@ -70,54 +72,6 @@ fn _jwt_base64_encode(data: text) -> text:
 
     return parts.join("")
 
-# Decode Base64 to bytes
-fn _jwt_base64_decode(encoded: text) -> text:
-    var alphabet = base64_chars()
-    var parts: [text] = []
-    var i = 0
-
-    # Remove padding
-    var raw_clean = encoded.replace("=", "")
-    var clean = ""
-    var ci = 0
-    while ci < raw_clean.byte_len():
-        val ch = raw_clean.substring(ci, ci + 1)
-        if base64_char_index(ch, alphabet) >= 0:
-            clean = clean + ch
-        ci = ci + 1
-    var clean_len = clean.byte_len()
-
-    while i < clean_len:
-        var c1 = clean.substring(i, i + 1)
-        var idx1 = base64_char_index(c1, alphabet)
-
-        if i + 1 >= clean_len:
-            break
-
-        var c2 = clean.substring(i + 1, i + 2)
-        var idx2 = base64_char_index(c2, alphabet)
-
-        # First byte
-        var b1 = (idx1 << 2) | (idx2 >> 4)
-        parts.push(b1.chr())
-
-        var idx3 = 0
-        if i + 2 < clean_len:
-            var c3 = clean.substring(i + 2, i + 3)
-            idx3 = base64_char_index(c3, alphabet)
-            var b2 = ((idx2 & 15) << 4) | (idx3 >> 2)
-            parts.push(b2.chr())
-
-        if i + 3 < clean_len:
-            var c4 = clean.substring(i + 3, i + 4)
-            var idx4 = base64_char_index(c4, alphabet)
-            var b3 = ((idx3 & 3) << 6) | idx4
-            parts.push(b3.chr())
-
-        i = i + 4
-
-    return parts.join("")
-
 # Encode to Base64URL (URL-safe Base64 without padding)
 pub fn base64url_encode(data: text) -> text:
     var b64 = _jwt_base64_encode(data)
@@ -126,19 +80,16 @@ pub fn base64url_encode(data: text) -> text:
     result = result.replace("=", "")
     return result
 
-# Decode from Base64URL
+# The text of a header or payload segment. Bytes that are not UTF-8 are refused, never
+# replaced: with a replacement two different claims could become equal.
+pub fn jwt_segment_text(segment: text) -> Result<text, text>:
+    match validated_utf8_bytes_to_text_linear(base64url_decode_to_bytes(segment)):
+        Ok(decoded): Ok(decoded)
+        Err(_): Err("malformed JWT: segment is not UTF-8 text")
+
+# Decode from Base64URL; "" when the bytes are not UTF-8 text (see jwt_segment_text).
 pub fn base64url_decode(encoded: text) -> text:
-    var b64 = encoded.replace("-", "+")
-    b64 = b64.replace("_", "/")
-
-    # Add padding
-    var mod = b64.byte_len() % 4
-    if mod == 2:
-        b64 = b64 + "=="
-    if mod == 3:
-        b64 = b64 + "="
-
-    return _jwt_base64_decode(b64)
+    jwt_segment_text(encoded).unwrap_or("")
 
 # Encode bytes ([u8]) to Base64URL (URL-safe, no padding)
 # Used for JWT second/third segment where signature is raw bytes.
