@@ -22,7 +22,8 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_option}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
+use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_end_element_base, interp_is_last_call, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
@@ -1561,7 +1562,7 @@ impl InterpreterBackendImpl:
                         return Ok(backend_value_bool_v1(len_elems.len() == 0))
                     case _: ()
         val raw_recv = self.eval_expr(receiver, ctx)?
-        val recv = match raw_recv:
+        var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
             case _: raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
@@ -1615,6 +1616,7 @@ impl InterpreterBackendImpl:
                     um_pargs = self.copyout_pin_arg_at(um_pargs, args, um_i, ctx)
             um_i = um_i + 1
         val um_kept = self.xfer_release(um_xfer, ctx)
+        recv = self.receiver_after_args(um_pin ?? receiver, recv, args, um_xfer, ctx)
         match recv:
             case Value.String(s):
                 # `s[a:b]` cuts by code point; `s.slice(a, b)` below by byte.
@@ -2505,7 +2507,57 @@ impl InterpreterBackendImpl:
                 if val opened = interp_opened_base(e):
                     if val nu = self.copyout_pin_place(opened, ctx):
                         return Some(interp_with_base(e, nu))
-                None
+                self.copyout_list_call_place(e, ctx)
+
+    fn copyout_list_call_place(e: HirExpr, ctx: EvalContext) -> HirExpr?:
+        """The place whose value a list call hands on: `a` for `a.push(6)`, the
+        element for `rows.last()` and `rows.first()`."""
+        val at_end = interp_end_element_base(e)
+        val list_base: HirExpr? = if at_end.is_some(): at_end else: interp_changed_base(e)
+        if val list_place = list_base:
+            val pinned: HirExpr = self.copyout_pin_place(list_place, ctx) ?? list_place
+            if self.copyout_place_kind(pinned, ctx) == 0:
+                return None
+            val held = self.eval_expr(pinned, ctx)
+            if held.is_err():
+                return None
+            match held.unwrap():
+                case Value.Array(elements):
+                    if at_end.is_none():
+                        return Some(pinned)
+                    if elements.len() == 0:
+                        return None
+                    val at = if interp_is_last_call(e): elements.len() - 1 else: 0
+                    val index: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.IntLit(at, None))
+                    return Some(interp_hir_expr_with_kind(e, HirExprKind.Index(pinned, index)))
+                case _: ()
+        None
+
+    fn receiver_after_args(place: HirExpr, recv: Value, args: [HirCallArg], xfer: [text], ctx: EvalContext) -> Value:
+        """The receiver as the arguments left it. Lists, dictionaries and
+        structs are values here, so what an argument changed in the receiver is
+        only seen by reading its place again. Text keeps the value it had, as
+        in native code."""
+        if xfer.len() > 0 and xfer[0] != "":
+            return recv
+        var runs_code = false
+        for arg in args:
+            if not interp_pure_or_lit_arg(arg.value):
+                runs_code = true
+        if not runs_code:
+            return recv
+        match recv:
+            case Value.Array(_) | Value.Dict(_) | Value.Struct(_, _): ()
+            case _: return recv
+        if self.copyout_place_kind(place, ctx) == 0:
+            return recv
+        match self.eval_expr(place, ctx):
+            case Ok(now):
+                val current: Value = match now:
+                    case Value.Ref(_, _): self.deref_value(now, ctx)
+                    case _: now
+                if current.type_name() == recv.type_name(): current else: recv
+            case Err(_): recv
 
     fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`e` with each call-computed index on its Field/Index chain (not a
