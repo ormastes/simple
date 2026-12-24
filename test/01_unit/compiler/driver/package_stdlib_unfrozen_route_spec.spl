@@ -14,6 +14,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
 use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
 use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, native_build_package_source_error_v1}
@@ -21,7 +22,7 @@ use compiler.driver.driver_build.package_stdlib_authority_v1.*
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_source_pipeline_loading.*
 use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release,
-    driver_entry_sync_resolver_cwd_v1, _driver_resolve_entry_import}
+    driver_entry_sync_resolver_cwd_v1, _driver_resolve_entry_import, driver_package_stdlib_prepare_v1}
 use compiler.common.driver_core_modes.{CompileMode}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 
@@ -158,3 +159,36 @@ describe "a native build without a closure request":
         package_stdlib_request_release_v1()
         expect(package_stdlib_request_error_v1("/own.v1")).to_equal("package-stdlib-request-not-opened: /own.v1")
         expect(package_stdlib_request_error_v1("")).to_equal("")
+
+    it "finds the package after a cache release inside a transient scope":
+        # The published closure walk (--entry-closure) does exactly this.
+        val root = fixture("scoped")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        driver_entry_sync_resolver_cwd_v1()
+        val scoped = transient_scope_begin()
+        driver_entry_scan_cache_release()
+        val hit = _driver_resolve_entry_import("std.common.string_core", "src") == root + MODULE
+        val none = _driver_resolve_entry_import("std.common.absent", "src") == ""
+        transient_scope_end()
+        driver_entry_scan_cache_release()
+        leave(home, mcdc)
+        expect(scoped).to_equal(true)
+        expect(hit).to_equal(true)
+        expect(none).to_equal(true)
+
+    it "keeps a synced project without a package away from an earlier package":
+        val root = fixture("stale")
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        # The next project in this process has a stdlib of its own.
+        dir_create_all(root + "-project/src/lib/common")
+        file_write(root + "-project" + MODULE, "pub fn own() -> i64:\n    1\n")
+        file_write(root + "/src/lib/common/only_packaged.spl", "pub fn x() -> i64:\n    1\n")
+        # No new prepare: the resolver's own sync must end the released state.
+        driver_entry_scan_cache_release()
+        val found = _driver_resolve_entry_import("std.common.only_packaged", "src")
+        leave(home, mcdc)
+        expect(found).to_equal("")
