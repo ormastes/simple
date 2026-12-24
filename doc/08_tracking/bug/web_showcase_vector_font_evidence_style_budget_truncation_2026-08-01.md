@@ -6,7 +6,7 @@ bookkeeping from in-file evidence, not a re-run of the repro. Re-open with a
 fresh dated repro if the symptom returns.
 
 **Date:** 2026-08-01
-**Status:** ROOT-CAUSED (fix plan below; not yet landed)
+**Status:** verification_pending (fixes landed; the compiled showcase run and the font evidence are open, see the last section)
 **Severity:** HIGH — sole blocker for showcase web cell #3; also a fail-open
 evidence channel (a truncated render reports plausible-but-wrong font evidence)
 **Gate:** `examples/06_io/ui/web_render_file_gui.spl`,
@@ -240,3 +240,12 @@ Not claimed: the compiled-lane showcase cell #3 itself (`examples/06_io/ui/web_r
   - Seed `SIMPLE_WEB_PHASE_TRACE=1 SIMPLE_TIMEOUT_SECONDS=300 simple-seed-tip run examples/06_io/ui/web_render_file_gui.spl`: completed CSS style pass for all `3498/3498` nodes in `10164 ms` (`style_memo hits=1855 misses=127 font_hits=2286 font_misses=644`, zero `budget-break` lines), then timed out at `300 s` inside Rust tree-walking interpreter layout/paint.
   - Native Stage-2 ARM64 LLVM build & execution of `examples/06_io/ui/web_render_page_bench.spl` (`421` modules, `363` objects, `29m40.74s`): `browser_common_elements_showcase.html` (`900x760`, `266` nodes, `style_end=966 ms`, `frame=0` `9.27 s`, warm frames `225-268 ms`, `px=684000`, `sample_cs=2949529980279`, `EXIT=0`) and `complex_layered_desktop_web.html` (`168` nodes, `style_end=953 ms`, `frame=0` `9.04 s`, warm `1.61-1.70 s`, `px=684000`, `EXIT=0`) with zero `budget-break` lines.
 - **Open blocker preventing closure:** `examples/06_io/ui/web_render_file_gui.spl` itself timed out at `300 s` on seed layout/paint, and Stage-2 `native-build --entry-closure` aborted at `lib.gc_async_mut.web.browser_session` (`sealed_failed=64`) because `--file-worker` modular HIR closure omits out-of-module `impl BrowserSession:` extension blocks in `browser_session_runtime.spl`, `browser_session_loading.spl`, and `browser_session_ui_access.spl`. Full end-to-end `web_standards_showcase status=measured` + `vector-font-evidence` native showcase execution remains blocked until split-`impl` extension methods resolve in modular `--file-worker` builds or a compiled showcase runner exists.
+
+## 2026-12-25: what is still open
+
+- The compiled run of `examples/06_io/ui/web_render_file_gui.spl` was not made: too little disk space. The row has the
+  command.
+- The program no longer compares the font identity, and no page under `examples/06_io/ui` has the
+  `vector-font-evidence` element. A truncated render still fails, with `reason=render-degraded` and exit 8.
+- The row cannot close until it is settled whether the font check was dropped on purpose or the font evidence is shown
+  another way.
