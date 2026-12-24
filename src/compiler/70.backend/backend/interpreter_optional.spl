@@ -151,9 +151,18 @@ fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
     match found:
         case Value.Nil: ctx.env.take_array_accessor()
         case Value.Option(found_inner):
-            if found_inner.is_none(): ctx.env.take_array_accessor()
+            if found_inner.is_none():
+                ctx.env.take_array_accessor()
+            else:
+                ctx.env.mark_array_accessor("some")
         case _: ()
     interp_read_option(found)
+
+fn interp_mark_opens_element(marked: text) -> bool:
+    """Whether the accessor mark is that of an element of a `[T]` array, which
+    a literal or binding match arm sees opened: not a stored nil ("nil") and
+    not a stored Some of a `[T?]` array ("some"), whose arms see the option."""
+    marked != "" and marked != "nil" and marked != "some"
 
 fn interp_is_option(v: Value) -> bool:
     match v:
@@ -247,6 +256,17 @@ fn interp_add_field_tables(module: HirModule, mut names: Dict<text, [text]>, mut
                 case HirVariantKind.Tuple(slots): payloads["{e.name}::{v.name}"] = slots
                 case HirVariantKind.Struct(fields): payloads["{e.name}::{v.name}"] = fields.map(\f: f.type_)
                 case HirVariantKind.Unit: ()
+
+fn interp_open_present_element(v: Value, ctx: EvalContext) -> Value:
+    """The element of a present `[T]` accessor result just evaluated; an absent
+    one (an empty array) and any other value as they are, so a `None` or
+    wildcard arm still takes it and no literal arm does."""
+    match v:
+        case Value.Option(inner):
+            if inner.is_none(): return v
+            if not interp_mark_opens_element(ctx.env.take_array_accessor()): return v
+            interp_present_inner(v)
+        case _: v
 
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:

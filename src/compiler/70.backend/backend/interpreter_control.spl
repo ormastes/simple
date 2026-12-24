@@ -22,7 +22,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option, interp_absent}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option, interp_absent, interp_is_option, interp_mark_opens_element, interp_open_element, interp_present_inner}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
@@ -1410,6 +1410,16 @@ impl InterpreterBackendImpl:
         val sv_present = match sv:
             case Value.Option(sv_inner): sv_inner.is_some()
             case _: false
+        # `match xs.pop():` over a `[T]` array: a literal, binding or guarded
+        # arm sees the element (decision 21), a `None` / `Some(x)` arm the
+        # option. Only an option scrutinee pays for the test.
+        var elem_sv = sv
+        var elem_seen = false
+        if interp_is_option(sv) and interp_is_accessor_call(scrutinee):
+            if interp_mark_opens_element(ctx.env.take_array_accessor()):
+                elem_seen = true
+                if sv_present:
+                    elem_sv = interp_present_inner(sv)
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
@@ -1430,16 +1440,31 @@ impl InterpreterBackendImpl:
                 case HirPatternKind.Enum(_type, _variant, payload): not payload.?
                 case _: false
             if no_bind_pat:
-                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                val no_bind_sv = match arm_t.pattern.kind:
+                    case HirPatternKind.Literal(_): elem_sv
+                    case _: sv
+                var hit = self.pattern_binds(arm_t.pattern, no_bind_sv, ctx, span)?
                 if hit and arm_t.has_guard:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
                     return self.eval_block_mode(arm_t.body, ctx, discard)
             else:
+                var bind_sv = sv
+                if elem_seen:
+                    match arm_t.pattern.kind:
+                        case HirPatternKind.Binding(bind_sym, _):
+                            # `case None` (see above) keeps the option.
+                            if resolve_sym_name(bind_sym, ctx) != "None":
+                                # No element to bind: the untested read of an empty array.
+                                if not sv_present:
+                                    return interp_open_element(scrutinee, sv)
+                                bind_sv = elem_sv
+                        case HirPatternKind.Or(_): bind_sv = elem_sv
+                        case _: ()
                 ctx.env.push_scope()
                 var hit = false
-                match self.pattern_binds(arm_t.pattern, sv, ctx, span):
+                match self.pattern_binds(arm_t.pattern, bind_sv, ctx, span):
                     case Ok(matched): hit = matched
                     case Err(err):
                         ctx.env.pop_scope()
