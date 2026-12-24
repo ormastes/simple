@@ -18,11 +18,12 @@
 #define TEXT_REPLACE_MAX 0x0FFFFFFFu
 #endif
 
+#include "../object_header.h"
 #ifndef TEXT_REPLACE_DECODE
 #define TEXT_REPLACE_DECODE(value) text_replace_decode(value)
 static RuntimeString *text_replace_decode(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return (RuntimeString *)0;
+    if (!HAS_HEADER(value)) return (RuntimeString *)0;
     RuntimeString *text = (RuntimeString *)DECODE_PTR(value);
     return text && text->hdr.type == HEAP_STRING ? text : (RuntimeString *)0;
 }
@@ -34,8 +35,9 @@ static int text_replace_match(const RuntimeString *text, uint64_t at, const Runt
 }
 
 /* A replacement that is not a text counts as empty. The input is returned
- * unchanged when nothing matches, or when the result would be too long. */
-RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)
+ * unchanged when nothing matches, or when the result would be too long. Compiled
+ * code passes each text as a pointer: 4 bytes on a 32-bit target. */
+RuntimeValue rt_string_replace(uintptr_t str, uintptr_t old_val, uintptr_t new_val)
 {
     const RuntimeString *text = TEXT_REPLACE_DECODE(str);
     const RuntimeString *old = TEXT_REPLACE_DECODE(old_val);
@@ -77,7 +79,7 @@ RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeVa
     return ENCODE_PTR(result);
 }
 
-RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)
+RuntimeValue rt_string_replace_all(uintptr_t str, uintptr_t old_val, uintptr_t new_val)
 {
     return rt_string_replace(str, old_val, new_val);
 }
