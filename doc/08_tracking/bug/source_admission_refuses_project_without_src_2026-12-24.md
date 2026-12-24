@@ -1,6 +1,6 @@
 # Source admission refuses a project that has no `src/` directory
 
-- Status: OPEN (source fix in the same change; needs a retest with a release candidate that contains it)
+- Status: CLOSED 2026-12-25 (retested with rc-1.0.0-rc.84)
 - Severity: P2
 - Owner: `src/app/cli/_CliMain/main_and_help.spl` (admission roots), `src/app/compiler_entrypoint/inventory_events.spl` (cold init)
 
@@ -51,3 +51,6 @@ A command that names no usable file in such a project is still refused, now with
 
 With a release candidate that contains this change, dispatch `ci.yml` on `ormastes/simple-restaurant`. The compile check
 must exit 0.
+
+Done 2026-12-25: https://github.com/ormastes/simple-restaurant/actions/runs/51544181167 (rerun, at b2c2604b2) downloaded
+rc-1.0.0-rc.84 for linux-x86_64 and the compile check of `tests/standalone_workflow_check.spl` exited 0.
