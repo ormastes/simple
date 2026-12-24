@@ -124,6 +124,35 @@ describe "the defers of the function around the lambda":
         expect(shows("var T176 = 0\nfn m176(d: i64):\n    T176 = T176 * 10 + d\nfn f176(i: i64) -> i64:\n    defer:\n        m176(1)\n    val h = \\j:\n        if j % 2 == 1: return 7\n        j\n    val a = h(i)\n    m176(2)\n    a\nfn w176(i: i64) -> i64:\n    T176 = 0\n    val r = f176(i)\n    T176\n", "\{w176(1)\}", "defer").ends_with("21\n")).to_equal(true)
         expect(shows("var T177 = 0\nfn m177(d: i64):\n    T177 = T177 * 10 + d\nfn f177(i: i64) -> i64:\n    defer:\n        m177(1)\n    val ys = [i, i + 1].map(\\j:\n        if j % 2 == 1: return 7\n        j)\n    m177(2)\n    ys.len()\nfn w177(i: i64) -> i64:\n    T177 = 0\n    val r = f177(i)\n    T177\n", "\{w177(1)\}", "defermap").ends_with("21\n")).to_equal(true)
 
+describe "the values that a lambda can end with":
+    it "are refused when two `?` have different error types":
+        expect(ae_native_ir("fn a180(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b180(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f180(i: i64) -> text:\n    val h = \\j:\n        val x = a180(j)?\n        val y = b180(x)?\n        Ok(x + y)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\nfn main():\n    print \"\{f180(-1)\}\"\n")).to_contain("its ends have different types")
+        expect(ae_native_ir("fn a181(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b181(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f181(i: i64) -> text:\n    val h = \\j:\n        val x = a181(j)?\n        if x > 9: return Err(4)\n        Ok(x)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\nfn main():\n    print \"\{f181(-1)\}\"\n")).to_contain("its ends have different types")
+
+    it "are refused when one `return` has no value and another end has one":
+        expect(ae_native_ir("fn f188(i: i64) -> i64:\n    val h = \\j:\n        if j > 1: return\n        j * 2\n    h(i)\n    0\nfn main():\n    print \"\{f188(3)\}\"\n")).to_contain("its ends have different types")
+
+    it "keep one error type":
+        if host_os() != "linux":
+            return
+        expect(shows("fn a182(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b182(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f182(i: i64) -> text:\n    val h = \\j:\n        val x = a182(j)?\n        val y = a182(x - 5)?\n        if x > 9: return Err(\"high\")\n        Ok(x + y)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f182(-1)\} \{f182(3)\} \{f182(7)\} \{f182(12)\}", "x182")).to_equal("err low err low ok 9 err high\n")
+
+    it "are refused in a lambda variable that gets a second lambda":
+        expect(ae_native_ir("fn f183(i: i64) -> text:\n    var h = \\j: j + 1\n    if i > 0:\n        h = \\j:\n            if j > 5: return \"big\"\n            j * 2\n    \"\{h(i)\}\"\nfn main():\n    print \"\{f183(9)\}\"\n")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+        expect(ae_native_ir("fn f184(i: i64) -> text:\n    var h = \\j:\n        if j > 5: return \"big\"\n        j\n    if i > 90: h = \\j: j\n    \"\{h(i)\}\"\nfn main():\n    print \"\{f184(9)\}\"\n")).to_contain("in one place and")
+
+    it "may agree in a lambda variable that gets a second lambda":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f185(i: i64) -> text:\n    var h = \\j: j + 1\n    if i > 0:\n        h = \\j:\n            if j > 5: return 0\n            j * 2\n    \"\{h(i)\}\"\n", "\{f185(9)\} \{f185(2)\} \{f185(0)\}", "x185")).to_equal("0 4 1\n")
+        expect(shows("fn a186(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b186(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f186(i: i64) -> text:\n    var h = \\j: a186(j)\n    if i < 90:\n        h = \\j:\n            val x = a186(j)?\n            if x == 4: return Err(\"four\")\n            a186(x + 1)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f186(-1)\} \{f186(3)\} \{f186(4)\}", "x186")).to_equal("err low ok 4 err four\n")
+
+describe "an unsigned element of map":
+    it "keeps its value through a callback that is called":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f187() -> text:\n    val a: [u8] = [200, 3]\n    val b: [u16] = [65535, 3]\n    val c: [u32] = [4294967295, 3]\n    val d: [i8] = [-5, 3]\n    \"\{a.map(\\x: if x > 100: return x else: x)\} \{b.map(\\x: if x > 100: return x else: x)\} \{c.map(\\x: if x > 100: return x else: x)\} \{d.map(\\x: if x > 100: return x else: x)\}\"\n", "\{f187()\}", "x187")).to_equal("[200, 3] [65535, 3] [4294967295, 3] [-5, 3]\n")
+
 describe "a lambda without an exit":
     it "is still written into the loop of map and into a direct call":
         val ir = ae_native_ir("fn t(n: i64) -> i64:\n    val h = \\k: n + k\n    val ys = [1, 2].map(\\k: k * 3)\n    h(ys[0])\nfn main():\n    print \"\{t(4)\}\"\n")
@@ -135,4 +164,4 @@ describe "a lambda without an exit":
         expect(body.contains("__lambda_lift_")).to_equal(false)
 
     it "asks for a written type when the type of the result is unknown":
-        expect(ae_native_ir("fn main():\n    val h = \\j:\n        if j == 1: return 7\n        \"a\"\n    print \"\{h(1)\}\"\n")).to_contain("put it in a variable with a written type")
+        expect(ae_native_ir("fn main():\n    val h = \\j:\n        if j == 1: return 7\n        \"a\"\n    print \"\{h(1)\}\"\n")).to_contain("put the lambda in a variable with a written type")

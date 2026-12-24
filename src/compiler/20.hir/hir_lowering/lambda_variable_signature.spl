@@ -11,6 +11,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block}
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
@@ -50,6 +51,73 @@ struct LambdaVarTupleV1:
     symbol: i64
     elements: [HirExpr]
     span: Span
+
+pub struct LambdaExitsV1:
+    # values of `return value`
+    returned: [HirExpr]
+    # `base` of `base?`
+    tried: [HirExpr]
+    # `val name = value` in the body
+    named: Dict<i64, HirExpr>
+    bare: bool
+
+pub fn lambda_exits_v1(body: HirExpr) -> LambdaExitsV1:
+    """The exits in `body`, without those of the lambdas inside it."""
+    var returned: [HirExpr] = []
+    var tried: [HirExpr] = []
+    var named: Dict<i64, HirExpr> = {}
+    var bare = false
+    var pending: [HirNode] = [HirNode.Expr(body)]
+    var index = 0
+    while index < pending.len():
+        val node: HirNode = pending[index]
+        index = index + 1
+        var inside = true
+        match node:
+            case HirNode.Expr(expression):
+                match expression.kind:
+                    case HirExprKind.Return(value):
+                        if val present = value: returned.push(present)
+                        else: bare = true
+                    case HirExprKind.Try(base): tried.push(base)
+                    case HirExprKind.Lambda(_, _, _): inside = false
+                    case _: ()
+            case HirNode.Stmt(statement):
+                match statement.kind:
+                    case HirStmtKind.Let(symbol, _, init): named[symbol.id] = init
+                    case _: ()
+            case _: ()
+        if inside:
+            for child in hir_children_of(node): pending.push(child)
+    LambdaExitsV1(returned: returned, tried: tried, named: named, bare: bare)
+
+pub fn lambda_exit_wrapper_v1(value: HirExpr, symbols: SymbolTable) -> text:
+    """`Ok`, `Err`, `Some` or `None` when `value` is written as one."""
+    var name = ""
+    match value.kind:
+        case HirExprKind.NilLit: return "None"
+        case HirExprKind.NamedVar(_, written):
+            return if written == "None": written else: ""
+        case HirExprKind.Call(callee, args, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, written): name = written
+                case HirExprKind.Var(symbol): name = symbols.symbol_display_name(symbol, "")
+                case _: ()
+            if args.len() != 1 or not (name == "Ok" or name == "Err" or name == "Some"): name = ""
+        case _: ()
+    name
+
+fn lambda_exit_fits_v1(value: HirExpr, given: HirType, wanted: HirType) -> bool:
+    if hir_types_equal(given, wanted):
+        return true
+    match wanted.kind:
+        case HirTypeKind.Optional(payload): lambda_exit_fits_v1(value, given, payload)
+        case HirTypeKind.Int(_, _):
+            # A plain `0` takes the written width.
+            match value.kind:
+                case HirExprKind.IntLit(_, suffix): suffix.is_none()
+                case _: false
+        case _: false
 
 class LambdaVarScanV1:
     writes: [LambdaVarWriteV1]
@@ -214,6 +282,11 @@ class LambdaVarSignatureV1:
             val place = if slot < 0: "its result" else: "parameter {slot + 1}"
             self.problem = "{place} is `{vm_type_label(known)}` in one place and `{vm_type_label(found)}` in another"
 
+    me note_exit(wanted: HirType, found: HirType):
+        """A `return` or `?` that gives `found` where the last value gives `wanted`."""
+        if self.problem == "" and not (self.written and not lambda_var_plain_conflict_v1(wanted, found)):
+            self.problem = "its result is `{vm_type_label(wanted)}` in one place and `{vm_type_label(found)}` in another"
+
     fn missing() -> text:
         var slot = 0
         while slot < self.params.len():
@@ -377,15 +450,59 @@ impl HirLowering:
 
     fn lambda_var_payload_v1(value: HirExpr, wrapper: text) -> HirExpr:
         """`g` of `Some(g)`; any other value as it is."""
+        if lambda_exit_wrapper_v1(value, self.symbols) != wrapper:
+            return value
         match value.kind:
-            case HirExprKind.Call(callee, args, _):
-                val name = match callee.kind:
-                    case HirExprKind.NamedVar(_, written): written
-                    case HirExprKind.Var(symbol): self.symbols.symbol_display_name(symbol, "")
-                    case _: ""
-                if name == wrapper and args.len() == 1: return args[0].value
-            case _: ()
-        value
+            case HirExprKind.Call(_, args, _): args[0].value
+            case _: value
+
+    fn note_lambda_exits_v1(scan: LambdaVarScanV1, body: HirExpr, signature: LambdaVarSignatureV1, depth: i64) -> bool:
+        """Compares each `return` and `?` of a lambda body with the result type in
+        `signature`, which its last value gave. False where a type is not known."""
+        if signature.problem != "" or not hir_const_type_settled(signature.result):
+            return true
+        val exits = lambda_exits_v1(body)
+        val result: HirType = signature.result
+        if exits.bare:
+            match result.kind:
+                case HirTypeKind.Unit: ()
+                case _: signature.problem = "it ends with `{vm_type_label(result)}` in one place and with a `return` without a value in another"
+        var known = true
+        for value in exits.returned:
+            val wrapper = lambda_exit_wrapper_v1(value, self.symbols)
+            var wanted: HirType = result
+            match result.kind:
+                case HirTypeKind.Result(ok, err):
+                    if wrapper == "Ok": wanted = ok
+                    elif wrapper == "Err": wanted = err
+                case HirTypeKind.Optional(payload):
+                    if wrapper == "None": continue
+                    if wrapper == "Some": wanted = payload
+                case _: ()
+            val part: HirExpr = if wrapper == "" or wrapper == "None": value else: self.lambda_var_payload_v1(value, wrapper)
+            val given: HirType = self.lambda_var_expr_type_v1(scan, part, depth + 1)
+            if not hir_const_type_settled(given): known = false
+            elif not lambda_exit_fits_v1(part, given, wanted): signature.note_exit(wanted, given)
+        for base in exits.tried:
+            match self.lambda_var_expr_type_v1(scan, base, depth + 1).kind:
+                case HirTypeKind.Result(_, given):
+                    match result.kind:
+                        case HirTypeKind.Result(_, wanted):
+                            if not hir_types_equal(wanted, given): signature.note_exit(wanted, given)
+                        case _: signature.problem = "it has a `?` on a result, but it ends with `{vm_type_label(result)}`"
+                case HirTypeKind.Optional(_):
+                    match result.kind:
+                        case HirTypeKind.Optional(_): ()
+                        case _: signature.problem = "it has a `?` on an optional, but it ends with `{vm_type_label(result)}`"
+                case _: known = false
+        known
+
+    fn lambda_var_body_type_v1(scan: LambdaVarScanV1, body: HirExpr, depth: i64) -> HirType:
+        """The type of all values that a lambda body can end with, Error where
+        one is unknown or two disagree."""
+        val result: HirType = self.lambda_var_expr_type_v1(scan, body, depth)
+        val signature = LambdaVarSignatureV1(params: [], result: result, problem: "", written: false)
+        if self.note_lambda_exits_v1(scan, body, signature, depth) and signature.problem == "": result else: HirType(kind: HirTypeKind.Error, span: body.span)
 
     fn lambda_var_joined_v1(scan: LambdaVarScanV1, target: i64) -> bool:
         if not scan.joined.contains(target):
@@ -487,7 +604,7 @@ impl HirLowering:
                             case _: ()
                         for slot in 0..types.len():
                             scan.params[params[slot].symbol.id] = types[slot]
-                        val result: HirType = self.lambda_var_expr_type_v1(scan, body, 0)
+                        val result: HirType = self.lambda_var_body_type_v1(scan, body, 0)
                         if hir_const_type_settled(result):
                             for slot in 0..types.len():
                                 self.set_lambda_var_symbol_type_v1(params[slot].symbol.id, types[slot])
@@ -605,6 +722,7 @@ impl HirLowering:
                             val result: HirType = self.lambda_var_expr_type_v1(scan, lambda_body, 0)
                             if not hir_const_type_settled(result): open_body = true
                             signature.note(-1, result)
+                            if not self.note_lambda_exits_v1(scan, lambda_body, signature, 0): open_body = true
                         case _: ()
         var problem = signature.problem
         if problem == "": problem = signature.missing()
@@ -743,7 +861,7 @@ impl HirLowering:
                                 var alone = true
                                 for other in scan.writes:
                                     if other.target == write.target and not other.first: alone = false
-                                if alone: return self.lambda_var_expr_type_v1(scan, lambda_body, depth + 1)
+                                if alone: return self.lambda_var_body_type_v1(scan, lambda_body, depth + 1)
                             case _: ()
                 val made = _hir_expr_symbol_or_invalid(callee.kind)
                 if made.is_valid() and type_args.len() == 0:

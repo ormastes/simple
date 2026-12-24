@@ -5,7 +5,7 @@
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.hir.generated.hir_children.{HirNode, hir_children_of}
+use compiler.hir.hir_lowering.lambda_variable_signature.{lambda_exits_v1, lambda_exit_wrapper_v1}
 use compiler.hir.hir_lowering.binding_types.{hir_binding_index_element, hir_binding_method_call_return_kind}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.mir.mir_types.*
@@ -13,45 +13,6 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
-
-struct LambdaExitsV1:
-    # values of `return value`
-    returned: [HirExpr]
-    # `base` of `base?`
-    tried: [HirExpr]
-    # `val name = value` in the body
-    named: Dict<i64, HirExpr>
-    bare: bool
-
-fn lambda_exits_v1(body: HirExpr) -> LambdaExitsV1:
-    """The exits in `body`, without those of the lambdas inside it."""
-    var returned: [HirExpr] = []
-    var tried: [HirExpr] = []
-    var named: Dict<i64, HirExpr> = {}
-    var bare = false
-    var pending: [HirNode] = [HirNode.Expr(body)]
-    var index = 0
-    while index < pending.len():
-        val node: HirNode = pending[index]
-        index = index + 1
-        var inside = true
-        match node:
-            case HirNode.Expr(expression):
-                match expression.kind:
-                    case HirExprKind.Return(value):
-                        if val present = value: returned.push(present)
-                        else: bare = true
-                    case HirExprKind.Try(base): tried.push(base)
-                    case HirExprKind.Lambda(_, _, _): inside = false
-                    case _: ()
-            case HirNode.Stmt(statement):
-                match statement.kind:
-                    case HirStmtKind.Let(symbol, _, init): named[symbol.id] = init
-                    case _: ()
-            case _: ()
-        if inside:
-            for child in hir_children_of(node): pending.push(child)
-    LambdaExitsV1(returned: returned, tried: tried, named: named, bare: bare)
 
 # reason: a yes/no question about a body; there is no wrapper for it.
 @allow(primitive_api)
@@ -100,7 +61,7 @@ impl MirLowering:
             self.bind_local(params[slot].symbol.id, shown)
         val result: HirType = self.leaving_lambda_result_type_v1(body)
         if not lambda_abi_type_resolved(result):
-            self.error_fatal("the result type of this lambda, which has a `return` or `?`, is not known here: put it in a variable with a written type, for example `val f: fn(text) -> text`", Some(body.span))
+            self.error_fatal("the result type of this lambda, which has a `return` or `?`, is not known here, or its ends have different types: give all of them one type, or put the lambda in a variable with a written type, for example `val f: fn(text) -> text`", Some(body.span))
             return self.builder.emit_const_int(0)
         val signature = HirType(kind: HirTypeKind.Function(types, result, []), span: body.span)
         val callee = self.lower_expr(HirExpr(kind: HirExprKind.Lambda(params, body, []), has_type_: true, type_: signature, span: body.span))
@@ -137,7 +98,10 @@ impl MirLowering:
         for base in exits.tried:
             if val from = self.scalar_trait_receiver_type_v1(base):
                 match from.kind:
-                    case HirTypeKind.Result(_, other): err = other
+                    case HirTypeKind.Result(_, other):
+                        if not lambda_abi_type_resolved(other): return unknown
+                        if lambda_abi_type_resolved(err) and not hir_types_equal(err, other): return unknown
+                        err = other
                     case HirTypeKind.Optional(_): optional = true
                     case _: return unknown
             else: return unknown
@@ -150,7 +114,7 @@ impl MirLowering:
         for end in ends:
             if self.leaving_lambda_plain_int_v1(end): ordered.push(end)
         for end in ordered:
-            val wrapper = self.leaving_lambda_wrapper_v1(end)
+            val wrapper = lambda_exit_wrapper_v1(end, self.symbols)
             val given: HirType = self.leaving_lambda_value_type_v1(if wrapper == "": end else: call_first_argument_v1(end), exits.named)
             if wrapper == "None":
                 optional = true
@@ -169,17 +133,34 @@ impl MirLowering:
             elif wrapper == "Some": some = given
             else: plain = given
         val has_plain = lambda_abi_type_resolved(plain)
+        if exits.bare and ends.len() > 0:
+            # `return` without a value agrees only with an end that has none.
+            match plain.kind:
+                case HirTypeKind.Unit: ()
+                case _: return unknown
         if lambda_abi_type_resolved(err) or lambda_abi_type_resolved(ok):
+            if optional or lambda_abi_type_resolved(some): return unknown
             if has_plain:
                 match plain.kind:
-                    case HirTypeKind.Result(_, _): return plain
+                    case HirTypeKind.Result(of_ok, of_err):
+                        if lambda_abi_type_resolved(ok) and not hir_types_equal(ok, of_ok): return unknown
+                        if lambda_abi_type_resolved(err) and not hir_types_equal(err, of_err): return unknown
+                        return plain
                     # `g(x)?` as the last value: as in a named function, the
                     # reader of the result fails, not this lowering.
-                    case _: return HirType(kind: HirTypeKind.Result(plain, err), span: body.span)
+                    case _:
+                        if not lambda_abi_type_resolved(err): return unknown
+                        if lambda_abi_type_resolved(ok) and not hir_types_equal(ok, plain): return unknown
+                        return HirType(kind: HirTypeKind.Result(plain, err), span: body.span)
             if lambda_abi_type_resolved(ok) and lambda_abi_type_resolved(err):
                 return HirType(kind: HirTypeKind.Result(ok, err), span: body.span)
             return unknown
         if optional or lambda_abi_type_resolved(some):
+            if has_plain and lambda_abi_type_resolved(some):
+                val whole: HirType = match plain.kind:
+                    case HirTypeKind.Optional(held): held
+                    case _: plain
+                if not hir_types_equal(some, whole): return unknown
             val payload = if lambda_abi_type_resolved(some): some else: plain
             match payload.kind:
                 case HirTypeKind.Optional(_): return payload
@@ -189,25 +170,9 @@ impl MirLowering:
         elif ends.len() == 0: HirType(kind: HirTypeKind.Unit, span: body.span)
         else: unknown
 
-    fn leaving_lambda_wrapper_v1(value: HirExpr) -> text:
-        """`Ok`, `Err`, `Some` or `None` when `value` is written as one."""
-        var name = ""
-        match value.kind:
-            case HirExprKind.NilLit: return "None"
-            case HirExprKind.NamedVar(_, written):
-                return if written == "None": written else: ""
-            case HirExprKind.Call(callee, args, _):
-                match callee.kind:
-                    case HirExprKind.NamedVar(_, written): name = written
-                    case HirExprKind.Var(symbol): name = self.symbols.symbol_display_name(symbol, "")
-                    case _: ()
-                if args.len() != 1 or not (name == "Ok" or name == "Err" or name == "Some"): name = ""
-            case _: ()
-        name
-
     fn leaving_lambda_plain_int_v1(value: HirExpr) -> bool:
         """`0`, or `Ok(0)` and the like, without a written width."""
-        val plain = if self.leaving_lambda_wrapper_v1(value) == "": value else: call_first_argument_v1(value)
+        val plain = if lambda_exit_wrapper_v1(value, self.symbols) == "": value else: call_first_argument_v1(value)
         match plain.kind:
             case HirExprKind.IntLit(_, suffix): not suffix.is_some()
             case _: false
