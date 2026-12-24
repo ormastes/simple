@@ -1,5 +1,7 @@
 # SMF image loader needs 1.3 s for a 3.4 MB image
 
+**Status:** OPEN (P2)
+
 - Severity: P2, open (2026-12-24)
 - File: `src/compiler/99.loader/smf_image_exec.spl`
 
