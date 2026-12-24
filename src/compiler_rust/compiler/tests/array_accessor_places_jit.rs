@@ -664,3 +664,68 @@ fn a_float_pop_shortens_the_list_and_ends_absent() {
     let source = "fn main() -> i64:\n    var a: [f64] = [1.5, 2.5]\n    val x = a.pop()\n    val y = a.pop()\n    val z = a.pop()\n    if (x ?? 9.0) != 2.5 or (y ?? 9.0) != 1.5: return 1\n    if z.is_some() or a.len() != 0: return 2\n    a.push(7.5)\n    if (a.last() ?? 9.0) != 7.5 or a.len() != 1: return 3\n    0\n";
     assert_eq!(run_jit(source), 0);
 }
+
+const SCALARS: [(&str, &str, &str); 10] = [
+    ("i8", "3i8", "4i8"),
+    ("i16", "3i16", "4i16"),
+    ("i32", "3i32", "4i32"),
+    ("i64", "4611686018427387904", "4"),
+    ("u8", "200u8", "4u8"),
+    ("u16", "3u16", "4u16"),
+    ("u32", "3u32", "4u32"),
+    ("u64", "18446744073709551615u64", "4u64"),
+    ("f32", "1.5f32", "4.0f32"),
+    ("f64", "0.1", "4.0"),
+];
+
+/// Decision 34, rule 0 (ii): behind a presence guard the value goes into every
+/// plain place as itself, from an `Option::Some` and from a flat word.
+#[test]
+fn a_guarded_optional_is_opened_for_every_plain_place() {
+    let places = [
+        "keep(o)",
+        "S(k: 1).m(o)",
+        "S.p(o)",
+        "F(v: o).v",
+        "set_field(o)",
+        "bound(o)",
+        "later(o)",
+        "listed(o)",
+        "pushed(o)",
+        "stored(o)",
+    ];
+    for (ty, value, other) in SCALARS {
+        let mut source = format!(
+            "struct S:\n    k: i64\n    fn m(x: {ty}) -> {ty}: x\n    static fn p(x: {ty}) -> {ty}: x\nstruct F:\n    v: {ty}\nfn keep(x: {ty}) -> {ty}: x\nfn some(x: {ty}) -> {ty}?: Some(x)\nfn flat(x: {ty}) -> {ty}?: x\n"
+        );
+        for (name, body) in [
+            ("set_field", "    var f = F(v: OTHER)\n    f.v = o\n    f.v"),
+            ("bound", "    val n: TY = o\n    n"),
+            ("later", "    var n: TY = OTHER\n    n = o\n    n"),
+            ("listed", "    val a: [TY] = [o]\n    a[0]"),
+            ("pushed", "    var a: [TY] = [OTHER]\n    a.push(o)\n    a[1]"),
+            ("stored", "    var a: [TY] = [OTHER]\n    a[0] = o\n    a[0]"),
+        ] {
+            let body = body.replace("TY", ty).replace("OTHER", other);
+            source += &format!("fn {name}(o: {ty}?) -> {ty}:\n    if o.is_none(): return {other}\n{body}\n");
+        }
+        source += &format!("fn count(o: {ty}?) -> i64:\n    if o.is_none(): return 1000\n    val want: {ty} = {value}\n    var bad = 0\n");
+        for (bit, place) in places.iter().enumerate() {
+            source += &format!("    if {place} != want: bad = bad + {}\n", 1 << bit);
+        }
+        source += &format!("    bad\nfn probe() -> i64: count(some({value})) + 10000 * count(flat({value})) + 100000000 * count(nil)\n");
+        assert_eq!(run_jit_function(&source, "probe"), 100_000_000_000, "{ty}");
+    }
+}
+
+/// Decision 25, addition: `Result<T?, E> ?? d` is a `T`; an absent payload
+/// takes `d`.
+#[test]
+fn the_default_of_a_result_opens_an_optional_payload() {
+    for (ty, value, other) in SCALARS {
+        let source = format!(
+            "fn some(x: {ty}) -> {ty}?: Some(x)\nfn ok(o: {ty}?) -> Result<{ty}?, text>: Ok(o)\nfn err() -> Result<{ty}?, text>: Err(\"e\")\nfn probe() -> i64:\n    val want: {ty} = {value}\n    val d: {ty} = {other}\n    val a = ok(some(want)) ?? d\n    val b = ok(want) ?? d\n    val c = ok(nil) ?? d\n    val e = err() ?? d\n    var bad = 0\n    if a != want: bad = bad + 1\n    if b != want: bad = bad + 2\n    if c != d: bad = bad + 4\n    if e != d: bad = bad + 8\n    bad\n"
+        );
+        assert_eq!(run_jit_function(&source, "probe"), 0, "{ty}");
+    }
+}
