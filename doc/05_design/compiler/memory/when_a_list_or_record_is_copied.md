@@ -68,7 +68,7 @@ Results of function values, externs, erased generics and `any` count as possibly
 ## 4. Behaviour today
 
 **own** = follows the rule, **shared** = a write shows on the other side, **–** = not measured. aarch64 Linux, 2026-12-24, unless marked. Every **shared** is a deviation, not the rule.
-There are two interpreters. "Self-hosted native" is rc.78; for (c) also the Phase 3 binary built from 1e7b1aa9402, with the same output in every line.
+There are two interpreters. "Self-hosted native" is rc.78; for (c) also the Phase 3 binary built from 55ee3c4b00e, with the same output in every line.
 
 | Lists, dictionaries, sets | Seed interpreter | Self-hosted interpreter | Seed JIT | Seed native | Self-hosted native |
 |---|---|---|---|---|---|
