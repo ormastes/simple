@@ -18,6 +18,8 @@ use os.kernel.memory.vmm.{vmm_teardown_user_space, vmm_new_process_space}
 use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea, VMA_READ, VMA_WRITE, VMA_EXEC, VMA_ANON}
 use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
 use os.kernel.memory.vmm_copy.{vmm_copy_clear_test_words, vmm_copy_set_test_word}
+use os.kernel.boot.mmio.{mmio_write64, mmio_disable_test_mode}
+use test.helpers.syscall_fixture.{spawn_machine_begin}
 use os.posix.fd_table.{fd_table_init, fd_activate_task}
 
 fn _capable_ipc_for(task: TaskId) -> IpcManager:
@@ -39,6 +41,14 @@ fn _capable_ipc_for(task: TaskId) -> IpcManager:
     var ipc = IpcManager.new()
     ipc.cap_manager.init_task_record(task, true)
     ipc
+
+# A machine that can give a program a page table. _map_user_bytes publishes the
+# table at 0x140000 as the kernel's root; its low entry is what a new page table
+# copies from the kernel.
+fn _spawn_machine_begin() -> bool:
+    val ready = spawn_machine_begin()
+    mmio_write64(0x140000u64, 0x141007u64)
+    ready
 
 # Publish a page table that maps exactly the page of `user_va` with `leaf_flags`
 # (7 = present|writable|user, 3 = present|writable, supervisor only) and place
@@ -125,7 +135,7 @@ fn _make_x86_64_exec() -> [u8]:
     # e_version
     bytes = _push_u32_le(bytes, 1)
     # e_entry
-    bytes = _push_u64_le(bytes, 0x400000)
+    bytes = _push_u64_le(bytes, 0x40000000)
     # e_phoff (program header at offset 64)
     bytes = _push_u64_le(bytes, 64)
     # e_shoff
@@ -144,8 +154,8 @@ fn _make_x86_64_exec() -> [u8]:
     bytes = _push_u32_le(bytes, 1)    # p_type = PT_LOAD
     bytes = _push_u32_le(bytes, 5)    # p_flags = PF_R | PF_X
     bytes = _push_u64_le(bytes, 0x1000)    # p_offset
-    bytes = _push_u64_le(bytes, 0x400000)  # p_vaddr
-    bytes = _push_u64_le(bytes, 0x400000)  # p_paddr
+    bytes = _push_u64_le(bytes, 0x40000000)  # p_vaddr
+    bytes = _push_u64_le(bytes, 0x40000000)  # p_paddr
     bytes = _push_u64_le(bytes, 4)         # p_filesz
     bytes = _push_u64_le(bytes, 4)         # p_memsz
     bytes = _push_u64_le(bytes, 0x1000)    # p_align
@@ -187,6 +197,7 @@ describe "execve syscall":
     it "dispatches exec (syscall 59) with valid path and replaces process image":
         # @req: REQ-TEST-IPC_EXECVE-001
         step("Verify: dispatches exec (syscall 59) with valid path and replaces process image")
+        expect(_spawn_machine_begin()).to_equal(true)
         fd_table_init()
         val path = "/sys/apps/hello_world"
         _clear_synthetic_vfs_for_test()
@@ -228,6 +239,7 @@ describe "execve syscall":
         # exec returns 0 on success
         expect(exec_state.result.value).to_equal(0)  # oracle: expected value pinned by spec
         _clear_synthetic_vfs_for_test()
+        mmio_disable_test_mode()  # the cases below run without the machine
 
 # ============================================================================
 # Test Group 2: Exec error paths
@@ -312,6 +324,7 @@ describe "execve PID preservation":
     it "preserves task PID across exec (structural assertion)":
         # @req: REQ-TEST-IPC_EXECVE-001
         step("Verify: preserves task PID across exec (structural assertion)")
+        expect(_spawn_machine_begin()).to_equal(true)
         fd_table_init()
         val path = "/sys/apps/hello_world"
         _clear_synthetic_vfs_for_test()
@@ -358,6 +371,7 @@ describe "execve PID preservation":
             expect(task.id.id).to_equal(pid_before)
             expect(task.is_user).to_equal(true)
         _clear_synthetic_vfs_for_test()
+        mmio_disable_test_mode()  # the cases below run without the machine
 
 # ============================================================================
 # Test Group 4: VMM teardown
