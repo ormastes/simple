@@ -1,6 +1,16 @@
 # Sandboxing & Isolation
 *Source:* `test/03_system/feature/usage/sandboxing_spec.spl`
-**Feature IDs:** #916-923  |  **Status:** ✅ Implemented
+**Feature IDs:** #916-923  |  **Status:** Not enforced by the self-hosted CLI
+
+> **State on 2026-12-24.** The self-hosted `simple` enforces none of the
+> options below. It refuses them with exit code 2 and starts nothing; use
+> operating system restrictions instead. Only the Rust bootstrap seed applies
+> them, and it goes on without them when their setup fails. The examples
+> marked `pass` below are `expect true` and prove nothing about enforcement.
+> Records in `doc/08_tracking/bug/db/`:
+> `cli_unenforced_restriction_options_2026-12-24`,
+> `seed_continues_unrestricted_after_sandbox_setup_error_2026-12-24`,
+> `seed_restriction_option_equals_form_value_not_parsed_2026-12-24`.
 
 ## Overview
 
@@ -25,6 +35,8 @@ Simple provides two complementary isolation models for secure code execution:
 - **Reproducible Builds** - Lock files for exact versions
 
 ## CLI Usage
+
+Required form, not available in the self-hosted CLI today (see the state note):
 
 ```bash
 # Basic sandboxing

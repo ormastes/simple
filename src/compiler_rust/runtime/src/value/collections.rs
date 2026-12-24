@@ -1719,23 +1719,29 @@ pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec
 ///
 /// In a mixed link the C runtime owns the arrays: `checked_byte_array_bytes`
 /// does not know them, and C's `rt_array_get` returns a packed byte raw where
-/// Rust's returns a tagged int. So the owner is asked for the layout and packed
-/// bytes are copied, never read through `rt_array_get`.
+/// Rust's returns a tagged int. So the owner is asked for the packed bytes and
+/// they are copied, never read through `rt_array_get`. Length and pointer are
+/// two calls: the array must not be resized by another thread meanwhile.
 pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
     if let Some(decided) = checked_byte_array_bytes(data) {
         return decided;
     }
-    let len = usize::try_from(rt_array_len(data)).ok()?;
-    // The C twin returns `int`, so only the low 32 bits are defined.
-    if rt_array_is_byte_packed(data) as i32 != 0 {
+    let raw = data.to_raw() as i64;
+    // -1 means "not byte-packed": a boxed or word-packed array, or no array.
+    if let Ok(len) = usize::try_from(rt_array_bytes_basis_len(raw)) {
         if len == 0 {
             return Some(Vec::new());
         }
-        let bytes = rt_array_data_ptr(data) as *const u8;
+        let bytes = rt_array_bytes_basis_ptr(raw) as *const u8;
         if bytes.is_null() {
             return None;
         }
         return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
+    }
+    let len = usize::try_from(rt_array_len(data)).ok()?;
+    // Nil reads as an empty array; any other value must be one.
+    if len == 0 && data.to_raw() & !7 != 0 && !is_owned_array(data) {
+        return None;
     }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -1746,6 +1752,15 @@ pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
         out.push(u8::try_from(value.as_int()).ok()?);
     }
     Some(out)
+}
+
+/// Whether the runtime that owns the arrays knows `data` as one. The length
+/// alone does not tell: C's `rt_array_len` answers 0 for a value that is none.
+pub(crate) fn is_owned_array(data: RuntimeValue) -> bool {
+    get_typed_ptr_packed::<RuntimeArray>(data, HeapObjectType::Array).is_some()
+        || rt_array_len(data) > 0
+        || rt_array_bytes_basis_len(data.to_raw() as i64) >= 0
+        || rt_array_data_ptr(data) != 0
 }
 
 /// Write bytes into either native representation of Simple `[u8]`.
@@ -1820,6 +1835,7 @@ pub unsafe extern "C" fn rt_array_bytes_copy_checked(raw: i64, out: *mut u8, cap
 /// Bytes-basis length (Rust twin of runtime_native.c): the logical byte count
 /// of a byte-packed `[u8]`, or -1 when the backing is not a contiguous byte span.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return -1;
@@ -1834,6 +1850,7 @@ pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
 /// Bytes-basis address (Rust twin of runtime_native.c): the data pointer of a
 /// byte-packed `[u8]`, or 0 for non-packed or unallocated storage.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_ptr(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return 0;
@@ -2067,6 +2084,7 @@ pub extern "C" fn rt_i64_array_alloc(len: i64) -> RuntimeValue {
 
 /// Get the length of an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_len(array: RuntimeValue) -> i64 {
     if array.to_raw() & !7 == 0 {
         return 0;
@@ -2115,6 +2133,7 @@ pub extern "C" fn rt_arm_array_get_byte_u32(array: RuntimeValue, index: i64) -> 
 
 /// Get an element from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -5488,6 +5507,7 @@ pub(crate) fn rt_string_new_with_len_hash(bytes: *const u8, len: u64) -> Runtime
 
 /// Get the length of a string in bytes
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_len(string: RuntimeValue) -> i64 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
     unsafe { (*str_ptr).len as i64 }
@@ -5510,6 +5530,7 @@ pub extern "C" fn rt_len(value: RuntimeValue) -> i64 {
 
 /// Get a pointer to the string data
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, std::ptr::null());
     unsafe { str_ptr.add(1) as *const u8 }
