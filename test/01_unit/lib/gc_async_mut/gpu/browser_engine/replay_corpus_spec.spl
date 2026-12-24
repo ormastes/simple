@@ -1,0 +1,127 @@
+# Purpose and audience: executable specification for engineers who replay captured sites of the browser top-100 corpus.
+# @req REQ-SSPEC-LIB
+"""
+# Browser top-100 corpus: manifest and WARC replay
+
+The repository holds only digests of captured sites; the captures live in a
+store outside git. `replay_corpus_open` turns one captured site into the
+fail-closed replay source that FetchEngine and the BrowserSession pump use.
+
+These examples need neither the network nor the real store. They use
+`test/fixtures/browser_corpus/`: one self-authored page archived by the capture
+tool's own selftest, so the WARC layout the tool writes and the layout the
+replay source reads are checked against each other.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.gpu.browser_engine.net.replay_corpus.{
+    REPLAY_CORPUS_MANIFEST_PATH, replay_corpus_load, replay_corpus_open, replay_corpus_parse
+}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{ReplayManifest, replay_manifest_parse}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_replay.{browser_session_replay_drain}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+val _FIXTURE = "test/fixtures/browser_corpus/manifest.sdn"
+
+fn get(source: ReplayManifest, url: text) -> text:
+    val request = FetchRequest(
+        method: "GET", url: Url.parse_or_opaque(url), headers: "", body: [],
+        mode: RequestMode.NoCors, credentials: "omit"
+    )
+    match source.serve(request):
+        Ok(response): "{response.status} {response.body_text() ?? "not text"}"
+        Err(error): error.message
+
+describe "Browser top-100 corpus: manifest and WARC replay":
+    # @manual_section("The frozen list")
+
+    it "lists 100 sites in rank order with an 80/20 cohort split":
+        # @req REQ-SSPEC-LIB
+        step("Load the committed manifest")
+        val corpus = replay_corpus_load(REPLAY_CORPUS_MANIFEST_PATH)
+        expect(corpus.load_error).to_equal("")
+        expect(corpus.sites.len()).to_equal(100)
+        step("Ranks rise and every fifth site is held out")
+        var last_rank: i64 = 0
+        var holdout: i64 = 0
+        for site in corpus.sites:
+            expect(site.rank > last_rank).to_equal(true)
+            last_rank = site.rank
+            if site.cohort == "holdout":
+                holdout = holdout + 1
+        expect(holdout).to_equal(20)
+
+    it "rejects a manifest with a malformed digest or a missing column":
+        # @req REQ-SSPEC-LIB
+        step("Damage the fixture manifest in two ways")
+        val good = file_read(_FIXTURE)
+        expect(replay_corpus_parse(good).load_error).to_equal("")
+        expect(replay_corpus_parse(good.replace("b7c7bde8", "B7c7bde8")).load_error).to_contain("invalid digest")
+        expect(replay_corpus_parse(good.replace(", holdout", "")).load_error).to_contain("17 fields")
+
+    # @manual_section("Serving a page from its archive")
+
+    it "loads a captured page and its stylesheet, and reports unrecorded URLs as misses":
+        # @req REQ-SSPEC-LIB
+        step("Open the fixture site from its store")
+        val corpus = replay_corpus_load(_FIXTURE)
+        val site = corpus.site("fixture_site").unwrap()
+        val source = replay_corpus_open(site, corpus.store_default)
+        expect(source.load_error).to_equal("")
+        step("Navigate and answer every request from the archive")
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(site.start_url, "GET", "", "", "").is_ok()).to_equal(true)
+        val pump = browser_session_replay_drain(session, source)
+        expect(pump.session.current_title).to_equal("Corpus fixture")
+        expect(pump.served).to_equal(2)
+        step("The image and the nested stylesheet were never recorded")
+        expect(pump.misses.len()).to_be_greater_than(0)
+        for miss in pump.misses:
+            expect(miss).to_contain("replay miss")
+
+    it "serves the exact recorded span, also through the URL that redirected to it":
+        # @req REQ-SSPEC-LIB
+        step("Request the stylesheet and both URLs of the page")
+        val corpus = replay_corpus_load(_FIXTURE)
+        val source = replay_corpus_open(corpus.site("fixture_site").unwrap(), corpus.store_default)
+        expect(get(source, "https://corpus.test/site/s.css")).to_equal(
+            "200 p \{ color: #102030 \}\r\n@import \"more.css\";\nb \{ background: url( bg.png ) \}\n"
+        )
+        val page = get(source, "https://corpus.test/site/")
+        expect(page).to_start_with("200 <!DOCTYPE html>")
+        expect(get(source, "https://corpus.test/")).to_equal(page)
+
+    # @manual_section("Failing closed")
+
+    it "refuses a site that is pending, absent from the store, or whose index changed":
+        # @req REQ-SSPEC-LIB
+        step("Open a pending site")
+        val corpus = replay_corpus_load(_FIXTURE)
+        val pending = replay_corpus_open(corpus.site("absent_site").unwrap(), corpus.store_default)
+        expect(get(pending, "https://absent.test/")).to_contain("is not captured")
+        step("Open a captured site from a store that does not hold it")
+        val site = corpus.site("fixture_site").unwrap()
+        expect(replay_corpus_open(site, "test/fixtures/no_such_store").load_error).to_contain("no archive")
+        step("Open it with another index digest")
+        val wrong = replay_corpus_parse(file_read(_FIXTURE).replace("53d82c3f", "00000000"))
+        val refused = replay_corpus_open(wrong.site("fixture_site").unwrap(), corpus.store_default)
+        expect(refused.load_error).to_contain("index digest mismatch")
+        expect(get(refused, site.start_url)).to_contain("index digest mismatch")
+
+    it "refuses a body span that does not hash to the index, and spans outside the file":
+        # @req REQ-SSPEC-LIB
+        step("Shift, overrun and negate the span of the stylesheet")
+        val corpus = replay_corpus_load(_FIXTURE)
+        val dir = "{corpus.store_default}/{corpus.site("fixture_site").unwrap().archive_sha256}/"
+        val index = file_read(dir + "replay.sdn")
+        val css = "https://corpus.test/site/s.css"
+        expect(get(replay_manifest_parse(index.replace(", 1669, 74,", ", 1668, 74,"), dir), css)).to_contain("replay hash mismatch")
+        expect(get(replay_manifest_parse(index.replace(", 1669, 74,", ", 1669, 7400,"), dir), css)).to_contain("replay ")
+        expect(replay_manifest_parse(index.replace(", 1669, 74,", ", -1, 74,"), dir).load_error).to_contain("invalid body span")
