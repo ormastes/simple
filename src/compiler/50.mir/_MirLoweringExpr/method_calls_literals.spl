@@ -7564,11 +7564,11 @@ impl MirLowering:
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
                                 return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, args[1].value, None)
-                            # A list built from integers is all words: the lifted path is right.
-                            if not (self.local_is_runtime_array(fold_init_raw) and self.builtin_mir_value_class(fold_elem_type) == 1):
+                            if not self.fold_word_call_right_v1(receiver, unresolved_receiver_local, fold_init_raw, fold_elem_type):
                                 return self.hof_return_refused_v1(method, args[1].value)
-                        val fold_start = if self.array_receiver_is_u64_v1(unresolved_receiver_local) and self.builtin_numeric_expr_kind(args[0].value) == 2: "u64" else: ""
-                        val fold_lambda_operand = self.lower_lambda_value(args[1].value, false, [fold_start, self.hof_element_param_v1(unresolved_receiver_local)])
+                        val fold_start = if self.array_receiver_is_u64_v1(unresolved_receiver_local) and self.builtin_numeric_expr_kind(args[0].value) == 2: "u64" else: self.struct_value_syms.get(fold_init_raw.id) ?? ""
+                        val fold_elem_kind = if self.builtin_mir_value_class(fold_elem_type) == 5: "text" else: self.hof_element_param_v1(unresolved_receiver_local)
+                        val fold_lambda_operand = self.lower_lambda_value(args[1].value, false, [fold_start, fold_elem_kind])
                         if val fold_lam_op = fold_lambda_operand:
                             return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, args[1].value, Some(fold_lam_op))
 
@@ -10063,6 +10063,25 @@ impl MirLowering:
         val init_class = self.builtin_mir_value_class(self.local_mir_type_of(init) ?? MirType.i64())
         init_class == 3 or init_class == 4 or (init_class == 1 and self.builtin_mir_value_class(elem_type) != 1 and self.array_hof_element_record_owner(arr) == "")
 
+    me fold_word_call_right_v1(receiver: HirExpr, arr: LocalId, init: LocalId, elem_type: MirType) -> bool:
+        """A callback with a `return` is lifted. Its word call is right for an
+        integer, text, enum or record element with an integer, bool or record
+        accumulator; any other combination would lose a value's type."""
+        val elem_class = self.builtin_mir_value_class(elem_type)
+        var elem_is_word = elem_class == 1 or elem_class == 5
+        if val elem_hir = self.builtin_array_elem_hir_type(receiver, arr):
+            match elem_hir.kind:
+                case HirTypeKind.Named(_, _) | HirTypeKind.Str: elem_is_word = true
+                case HirTypeKind.Int(_, _): ()
+                case HirTypeKind.Optional(inner): elem_is_word = inner.kind == HirTypeKind.Str or self.builtin_mir_value_class(self.lower_type(inner)) > 0
+                case _: elem_is_word = false
+        if not elem_is_word or self.local_is_runtime_array(init) or self.local_is_str(init):
+            return false
+        if (self.struct_value_syms.get(init.id) ?? "") != "":
+            return true
+        val init_class = self.builtin_mir_value_class(self.local_mir_type_of(init) ?? MirType.i64())
+        init_class == 1 or init_class == 4
+
     me lower_fold_step_in_place_v1(callback: HirExpr, acc: LocalId, elem_raw: LocalId):
         """`acc = callback(acc, elem)` with the callback lowered here."""
         match callback.kind:
@@ -10077,8 +10096,10 @@ impl MirLowering:
                 elif (self.struct_value_syms.get(acc.id) ?? "") == "":
                     next_acc = self.decode_erased_word_v1(next_acc, acc_type)
                     val next_type = self.local_mir_type_of(next_acc) ?? MirType.i64()
-                    if self.builtin_mir_value_class(next_type) != self.builtin_mir_value_class(acc_type):
-                        self.builtin_extra_fail_closed("array.fold(): the callback gives another type than the start value; start with a value of that type (`0.0`) or write the loop", Some(callback.span))
+                    val next_class = self.builtin_mir_value_class(next_type)
+                    if next_class != self.builtin_mir_value_class(acc_type):
+                        val start_hint = if next_class == 3: "0.0" else: "a value of that type"
+                        self.builtin_extra_fail_closed("array.fold(): the callback gives another type than the start value; start with {start_hint} or write the loop", Some(callback.span))
                         return
                 var b = self.builder
                 b.emit_copy(acc, next_acc)
@@ -10126,15 +10147,15 @@ impl MirLowering:
         b_init.emit_const(one, MirConstValue.Int(1), loop_ty)
         self.builder = b_init
 
+        val acc_owner = self.struct_value_syms.get(init.id) ?? ""
+        if acc_owner != "":
+            self.struct_value_syms[acc.id] = acc_owner
         if lifted.is_none():
             if self.local_is_str(init):
                 self.mark_tagged_text_local(acc.id)
             if self.local_is_runtime_array(init):
                 self.runtime_array_locals[acc.id] = true
                 self.mark_runtime_value_local(acc.id)
-            val acc_owner = self.struct_value_syms.get(init.id) ?? ""
-            if acc_owner != "":
-                self.struct_value_syms[acc.id] = acc_owner
 
         var b_blocks = self.builder
         val cond_block = b_blocks.new_block(Some("fold_cond"))
@@ -10179,7 +10200,12 @@ impl MirLowering:
 
         var b_exit = self.builder
         b_exit.switch_to_block(exit_block)
-        val folded = if lifted.is_some() and self.local_is_raw_u64_v1(init): b_exit.emit_cast(mir_operand_copy(acc), MirType(kind: MirTypeKind.U64)) else: acc
+        var folded = acc
+        if lifted.is_some():
+            if self.local_is_raw_u64_v1(init):
+                folded = b_exit.emit_cast(mir_operand_copy(acc), MirType(kind: MirTypeKind.U64))
+            elif self.local_is_bool(init):
+                folded = b_exit.emit_binop(MirBinOp.Ne, mir_operand_copy(acc), mir_operand_copy(zero), MirType.bool())
         self.builder = b_exit
         folded
 

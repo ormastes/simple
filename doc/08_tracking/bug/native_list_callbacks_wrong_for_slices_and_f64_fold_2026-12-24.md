@@ -36,7 +36,12 @@ Refused with a clear error, no longer a wrong number:
 
 - a `fold` whose callback gives another type than the start value, such as
   `[1.5, 2.5].fold(0, \a, x: a + x)` (the Rust seed's interpreter gives 4.0);
-- a `return` in the callback where the values are no plain integers.
+- a `return` in the callback of `filter`, `any` or `all` over floats;
+- a `return` in the callback of `fold` with a text, float or list accumulator, or over
+  floats, bools, lists, tuples or dictionaries.
+
+A `return` in a `fold` callback works for an integer, bool or record accumulator over
+integers, texts, enums, records and optional scalars.
 
 Still refused as before: `map` with a named function.
 
