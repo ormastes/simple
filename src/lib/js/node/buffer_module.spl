@@ -5,7 +5,7 @@
 # can share the same UTF-8, hex, and base64 behavior in tests.
 
 use std.js.types.js_types.{JsValue}
-use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
+use std.common.base_encoding.base64.{base64_encode_bytes, base64url_encode_bytes, base64_decode_bytes}
 
 class NodeBuffer:
     bytes: [u8]
@@ -202,6 +202,10 @@ fn _buffer_normalize_encoding(encoding: text) -> text:
     val clean = encoding.trim().lower()
     if clean == "" or clean == "utf-8":
         return "utf8"
+    if clean == "binary":
+        return "latin1"
+    if clean == "ucs2" or clean == "ucs-2" or clean == "utf-16le":
+        return "utf16le"
     clean
 
 fn _buffer_hex_digit(ch: text) -> i64:
@@ -287,9 +291,51 @@ fn _buffer_decode(value: text, encoding: text) -> [u8]:
     val enc = _buffer_normalize_encoding(encoding)
     if enc == "hex":
         return _buffer_decode_hex(value)
-    if enc == "base64":
-        return base64_decode_bytes(value)
+    if enc == "base64" or enc == "base64url":
+        # As in Node.js, both alphabets are read for either name and the first "=" ends the data.
+        return base64_decode_bytes(value.split("=")[0].replace("-", "+").replace("_", "/"))
+    if enc == "latin1" or enc == "ascii":
+        return _buffer_utf16_units(value).map(\unit: (unit & 255) as u8)
+    if enc == "utf16le":
+        var out: [u8] = []
+        for unit in _buffer_utf16_units(value):
+            out.push((unit & 255) as u8)
+            out.push((unit >> 8) as u8)
+        return out
     value.bytes()
+
+# The UTF-16 code units of a text: a JavaScript string is made of these.
+fn _buffer_utf16_units(value: text) -> [i64]:
+    var units: [i64] = []
+    for ch in value.chars():
+        val code = ch.char_code_at(0)
+        if code > 0xFFFF:
+            units.push(0xD800 + ((code - 0x10000) >> 10))
+            units.push(0xDC00 + ((code - 0x10000) & 0x3FF))
+        else:
+            units.push(code)
+    units
+
+# Half of a surrogate pair alone becomes U+FFFD, because text cannot hold it.
+fn _buffer_decode_utf16le(bytes: [u8]) -> text:
+    var parts: [text] = []
+    var high = 0
+    for i in 0..bytes.len() / 2:
+        val unit = (bytes[2 * i] as i64) | ((bytes[2 * i + 1] as i64) << 8)
+        if high != 0 and unit >= 0xDC00 and unit <= 0xDFFF:
+            parts.push((0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00)).chr())
+            high = 0
+            continue
+        if high != 0:
+            parts.push(65533.chr())
+            high = 0
+        if unit >= 0xD800 and unit <= 0xDBFF:
+            high = unit
+        else:
+            parts.push((if unit >= 0xDC00 and unit <= 0xDFFF: 65533 else: unit).chr())
+    if high != 0:
+        parts.push(65533.chr())
+    parts.join("")
 
 fn _buffer_encode(bytes: [u8], encoding: text) -> text:
     val enc = _buffer_normalize_encoding(encoding)
@@ -297,6 +343,13 @@ fn _buffer_encode(bytes: [u8], encoding: text) -> text:
         return _buffer_encode_hex(bytes)
     if enc == "base64":
         return base64_encode_bytes(bytes)
+    if enc == "base64url":
+        return base64url_encode_bytes(bytes)
+    if enc == "latin1" or enc == "ascii":
+        val mask = if enc == "ascii": 127 else: 255
+        return bytes.map(\b: ((b as i64) & mask).chr()).join("")
+    if enc == "utf16le":
+        return _buffer_decode_utf16le(bytes)
     _buffer_decode_utf8_bytes(bytes)
 
 fn buffer_byteLength(args: [JsValue]) -> JsValue:
