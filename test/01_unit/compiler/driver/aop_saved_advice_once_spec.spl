@@ -4,10 +4,14 @@ rules of that module count once, else every advice runs once per unit.
 """
 
 use std.spec.*
-use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
 use compiler.driver.driver.{CompilerDriver}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.mir.mir_aop_injection.{aop_advices_requested}
 
 # Two rules with the same words are still two rules.
@@ -27,3 +31,22 @@ describe "saved advice":
         driver.weave_aop_for_explicit_compilation()
         expect(aop_advices_requested()).to_equal(2)
         expect(driver.ctx.has_errors()).to_equal(false)
+
+    it "counts the same imported rule of two modules twice":
+        val rule = "use lib.audit.\{seen\}\n\non pc\{ execution(* open(..)) \} use seen before priority 50\n"
+        var driver = CompilerDriver.create(driver_core_compile_options_default())
+        val audit = parse_full_frontend("pub fn seen():\n    print \"seen\"\n", "lib/audit.spl", "lib.audit", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {"lib.audit": audit}
+        var sources = [SourceFile(path: "lib/audit.spl", content: "", module_name: "lib.audit")]
+        for name in ["app.one", "app.two"]:
+            val path = name.replace(".", "/") + ".spl"
+            modules[name] = parse_full_frontend(rule, path, name, Logger(level: 0))
+            sources.push(SourceFile(path: path, content: rule, module_name: name))
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        for round in 0..2:
+            for name in ["lib.audit", "app.one", "app.two"]:
+                var lowering = hirlowering_for_module(name.replace(".", "/") + ".spl", surfaces)
+                driver.ctx.hir_modules[name] = lowering.lower_module(modules[name])
+            for name in ["app.one", "app.two"]: driver.ctx.save_aop_inputs(name)
+        expect(driver.ctx.has_errors()).to_equal(false)
+        expect(driver.ctx.hir_aop_advices_saved.len()).to_equal(2)
