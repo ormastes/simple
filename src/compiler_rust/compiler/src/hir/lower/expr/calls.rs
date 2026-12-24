@@ -1974,6 +1974,7 @@ impl Lowerer {
                     if !optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false) {
                         self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
                         self.reject_accessor_argument(*pty, arg, i, callee_name)?;
+                        self.census_option_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1), ctx);
                     }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;

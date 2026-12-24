@@ -517,9 +517,15 @@ impl<'a> MirLowerer<'a> {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
                 let (value, tokens) =
-                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any)?;
+                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any, coerce_options_for_any)?;
                 *arg_reg = value;
                 release_tokens.extend(tokens);
+                continue;
+            }
+            // `A?` of a type parameter reads a tagged payload, not the raw
+            // bits of the float.
+            if self.is_optional_any(param_ty) && self.is_f64_optional(arg_expr) {
+                *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg, false, true, false)?.0;
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
@@ -660,7 +666,10 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
-        let ty = arg.ty;
+        self.is_f64_optional_type(arg.ty)
+    }
+
+    pub(super) fn is_f64_optional_type(&self, ty: TypeId) -> bool {
         let Some(tr) = self.type_registry else {
             return false;
         };
@@ -714,6 +723,11 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// `A?` of a type parameter, or `any?`.
+    pub(super) fn is_optional_any(&self, ty: TypeId) -> bool {
+        self.type_registry.and_then(|tr| tr.optional_inner(ty)) == Some(TypeId::ANY)
+    }
+
     fn is_non_float_optional_for_any(&self, ty: TypeId) -> bool {
         let Some(tr) = self.type_registry else {
             return false;
@@ -744,7 +758,7 @@ impl<'a> MirLowerer<'a> {
         }
         let plain_join = self.is_plain_scalar_join(expr);
         if plain_join && self.is_f64_optional(expr) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
         }
         if self.is_f64_optional(expr) {
             return self.with_func(|func, current_block| {
@@ -858,13 +872,15 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// `if rt_enum_check_variant(v, Option, Some): Option::Some(BoxFloat(payload bits))
-    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`), or raw
+    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`; without
+    /// `wrap_flat` a flat word stays as it is, for an `A?` slot), or raw
     /// `BoxFloat` / passthrough for `extern fn` calls.
     pub(super) fn f64_option_some_as_tagged_float(
         &mut self,
         value: VReg,
         track: bool,
         wrap_for_any: bool,
+        wrap_flat: bool,
     ) -> MirLowerResult<(VReg, Vec<(&'static str, Vec<VReg>)>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
@@ -1006,7 +1022,7 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
         self.set_current_block(else_id)?;
         let coerced_fresh = self.with_func(|func, current_block| {
-            let (stored, fresh) = if wrap_for_any {
+            let (stored, fresh) = if wrap_flat {
                 let coerced = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                     dest: Some(coerced),

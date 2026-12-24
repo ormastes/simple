@@ -33,6 +33,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 val NC_CALLS = "231 271 921 21 922 4 231 271 258 231 231 21 21 27 9241 231 2357 278"
 val NC_MORE = "8 12 123 329 12749 12385 200007 55 9 16340"
 val NC_NESTED = "21 21 21 231 231 10 521 12"
+val NC_LOCALS = "true 601 606 601 106"
 val NC_METHOD = "struct S:\n    k: i64\nimpl S:\n    fn m(a: i64, b: i64) -> i64:\n        return self.k * 100 + a * 10 + b\nfn main() -> text:\n    val s = S(k: 9)\n"
 
 fn nc_interpret(source: text) -> text:
@@ -48,6 +49,17 @@ fn nc_interpret(source: text) -> text:
         case Ok(BackendResult.Value(Value.String(s))): s
         case Ok(_): "other"
         case Err(e): "error: " + e.message
+
+fn nc_function_value_warnings(source: text) -> i64:
+    """How often a default lowering reports W-NAMED-ARG-FUNCTION-VALUE."""
+    val ast = parse_full_frontend(source, "nc.spl", "nc", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("nc.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var count = 0
+    for message in hir_lowering.diagnostic_messages:
+        if message.contains("[W-NAMED-ARG-FUNCTION-VALUE]"):
+            count = count + 1
+    count
 
 fn nc_interpret_two(main_text: text, shapes: text) -> text:
     """`main` of two modules on the interpreter; the first module runs."""
@@ -88,6 +100,7 @@ describe "Named call arguments":
     it "reach the parameter of a nested fn on the interpreter":
         val nested = file_read("test/fixtures/compiler/named_call_args/nested.spl")
         expect(nc_interpret(nested + "\nfn main() -> text:\n    report()\n")).to_equal(NC_NESTED)
+        expect(nc_interpret(nested + "\nfn main() -> text:\n    report_locals()\n")).to_equal(NC_LOCALS)
 
     it "are refused for a nested fn when the name is unknown, given twice, or an argument is missing":
         val head = "fn main() -> text:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n"
@@ -95,12 +108,21 @@ describe "Named call arguments":
         expect(nc_interpret(head + "    \"\{inner(a: 1, a: 2)\}\"\n")).to_contain("argument `a` is given twice")
         expect(nc_interpret(head + "    \"\{inner(b: 1)\}\"\n")).to_contain("nested function takes 2 argument(s) (a, b), but 1 were provided")
 
+    it "are reported for a lambda, a function-holding local and a function parameter (decision 35)":
+        val head = "fn total(k: i64, n: i64) -> i64:\n    k * 10 + n\n"
+        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    val f = \\a, b: a * 10 + b\n    f(b: 1, a: 2)\n")).to_equal(1)
+        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    val fv = total\n    fv(n: 1, k: 2)\n")).to_equal(1)
+        expect(nc_function_value_warnings(head + "fn ap(g: fn(i64, i64) -> i64) -> i64:\n    g(n: 1, k: 2)\nfn main() -> i64:\n    ap(total)\n")).to_equal(1)
+        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val g = inner\n    g(b: 1, a: 2)\n")).to_equal(1)
+        # Declared callees have names; calls without names are not touched.
+        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val f = \\a, b: a * 10 + b\n    total(n: 1, k: 2) + inner(b: 1, a: 2) + inner(a: 1, b: 2) + f(1, 2)\n")).to_equal(0)
+
     if host_os() != "linux":
         skip("reach the parameter of a nested fn in native code", "the link line uses Linux linker flags")
     else:
         it "reach the parameter of a nested fn in native code":
             val nested = file_read("test/fixtures/compiler/named_call_args/nested.spl")
-            expect(native_program_output(nested + "\nfn main() -> i64:\n    print report()\n    0\n", "named_call_args_nested")).to_equal(NC_NESTED + "\n")
+            expect(native_program_output(nested + "\nfn main() -> i64:\n    print report()\n    print report_locals()\n    0\n", "named_call_args_nested")).to_equal(NC_NESTED + "\n" + NC_LOCALS + "\n")
 
     if host_os() != "linux":
         skip("reach the parameter they name in native code", "the link line uses Linux linker flags")
