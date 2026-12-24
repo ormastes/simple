@@ -970,6 +970,76 @@ int64_t rt_current_task_id(void) {
 }
 #endif
 
+/* The JIT sandbox exists only in the seed interpreter (interpreter_extern/
+   jit_sandbox_native.rs, jit_jir.rs). A core-C link has none, so no handle can
+   exist here and each entry refuses; none reports success. The only caller,
+   std.jit.sandboxed_jit, turns a create result <= 0 into a refused module and
+   scripts stay in the interpreter. A strong definition from a linked provider
+   overrides these where SPL_HOSTED_UNAVAILABLE_WEAK is weak (clang). It cannot
+   override the Rust runtime's twins (compiler_rust/runtime/src/
+   jit_sandbox_twins.rs): those are strong, so a provider linked beside them is
+   a duplicate symbol. */
+static int64_t spl_jit_sandbox_unavailable(void) {
+    static const char message[] = "sandbox: no JIT provider in this runtime";
+    return rt_string_new((const uint8_t*)message, sizeof(message) - 1);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_create(int64_t imports) {
+    (void)imports;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_set_budget(int64_t handle, int64_t steps, int64_t task_micros, int64_t memory_bytes) {
+    (void)handle; (void)steps; (void)task_micros; (void)memory_bytes;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_compile(int64_t handle, int64_t source, int64_t trust) {
+    (void)handle; (void)source; (void)trust;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_jit_sandbox_has_function(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_arg_i64(int64_t handle, int64_t value) {
+    (void)handle; (void)value;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_invoke(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_result_i64(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_error(int64_t handle) {
+    (void)handle;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_steps_used(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_sandbox_cleanup(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_compile_ir(int64_t handle, int64_t module_id, int64_t ir_bytes, int64_t limits_blob) {
+    (void)handle; (void)module_id; (void)ir_bytes; (void)limits_blob;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_ir_function_count(int64_t handle, int64_t module_id) {
+    (void)handle; (void)module_id;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_desc(int64_t handle, int64_t module_id, int64_t function_index, int64_t desc, int64_t args) {
+    (void)handle; (void)module_id; (void)function_index; (void)desc; (void)args;
+    return (int64_t)(uintptr_t)rt_array_new(0);
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_entry_count(int64_t handle, int64_t module_id, int64_t function_index) {
+    (void)handle; (void)module_id; (void)function_index;
+    return -1;
+}
+
 #undef SPL_HOSTED_UNAVAILABLE_WEAK
 
 /* Core-C fallbacks. Full hosted builds provide stronger implementations. */
@@ -6307,12 +6377,14 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
     RtCoreString* b = rt_core_as_string(right);
     int64_t left_text = left;
     int64_t right_text = right;
+    /* A nil operand stays empty text here, as before rt_to_string rendered
+     * nil as `nil`: native callers of text `+` may rely on it. */
     if (!a) {
-        left_text = rt_to_string(left);
+        left_text = left == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(left);
         a = rt_core_as_string(left_text);
     }
     if (!b) {
-        right_text = rt_to_string(right);
+        right_text = right == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(right);
         b = rt_core_as_string(right_text);
     }
     if (!a || !b) spl_panic("text concat: conversion failed");
@@ -6493,6 +6565,11 @@ int64_t rt_to_string(int64_t value) {
             case RT_VALUE_SPECIAL_FALSE:
                 return rt_string_new((const uint8_t*)"false", 5);
             case RT_VALUE_SPECIAL_NIL:
+                /* As the interpreter: a nil element of a `list`, a nil in an
+                 * interpolation or in a printed array/dict is `nil`
+                 * (native_nil_element_prints_empty_2026-12-23). Text
+                 * concatenation keeps nil as empty text: rt_string_concat. */
+                return rt_string_new((const uint8_t*)"nil", 3);
             default:
                 return rt_string_new(NULL, 0);
         }

@@ -84,6 +84,8 @@ use compiler.driver.driver_hir_pipeline_support.{
     driver_hir_validation_blob_encode_enabled_v1,
     driver_shown_fatal_count,
     driver_collect_hir_errors,
+    driver_hir_replace_warning_prints_v1,
+    driver_hir_print_replace_warnings_rest_v1,
     driver_admit_nogc_param_effects_v1,
     driver_dict_entry_count,
     driver_validate_value_struct_layout_declarations_v1,
@@ -163,7 +165,9 @@ use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_sha
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_add_from_module, hir_module_logical_name_from_path}
 use compiler.common.cache.reverse_reference_facts.{
-    reverse_reference_owner_register_source_alias_v1, reverse_reference_module_begin_v1
+    reverse_reference_owner_register_source_alias_v1, reverse_reference_module_begin_v1,
+    reverse_reference_module_seal_v1, reverse_reference_module_publish_v1,
+    reverse_reference_module_abort_v1, reverse_reference_note_scope_v1
 }
 extern fn rt_transient_array_scope_begin() -> bool
 extern fn rt_transient_array_scope_pause() -> bool
@@ -284,11 +288,13 @@ fn driver_hir_shard_stage_publish_v1(queue: text, source_path: text, cache_key: 
 # loop (bug native_build_hir_phase_scopes_2026_10_24). The caller promotes its
 # result in its own frame and does every persistent write after scope end.
 # SIMPLE_HIR_LOOP_AUX_SCOPE=0 keeps those steps unscoped.
+# `step`: pass a literal, the pointer is kept without a copy.
 fn driver_hir_loop_aux_scope_begin_v1(step: text, name: text) -> bool:
     if (env_get("SIMPLE_HIR_LOOP_AUX_SCOPE") ?? "") == "0": return false
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         eprint("[hir-loop-scope] WARNING transient scope refused; running {step} UNSCOPED, arena retained: module={name}")
         return false
+    reverse_reference_note_scope_v1(step)
     true
 
 var _streaming_miss_interface_applied_v1: bool = false
@@ -349,6 +355,14 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
     project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
     val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("typecheck-receipt", name)
+    # The trait solver registers reverse-reference facts during inference; the
+    # module batch keeps them past scope end and drops them before a rerun.
+    val reverse_token = if receipt_scoped: reverse_reference_module_begin_v1() else: 0
+    if reverse_token < 0:
+        val ended_unbatched = transient_scope_end()
+        eprint("[hir-loop-scope] WARNING typecheck-receipt has no reverse-reference batch (ended={ended_unbatched}); recomputing UNSCOPED: module={name}")
+        return collect_streaming_module_typecheck_receipt_v1(
+            ctx, name, module, project_modules, project_layer)
     var receipt: HirTypecheckReceiptV1 = collect_streaming_module_typecheck_receipt_v1(
         ctx, name, module, project_modules, project_layer)
     if receipt_scoped:
@@ -357,8 +371,10 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
             transient_promote(receipt.messages) and
             transient_promote(receipt.warnings) and
             transient_promote(receipt.errors)
+        val facts_sealed = owned and reverse_reference_module_seal_v1(reverse_token)
         val ended = transient_scope_end()
-        if not paused or not owned or not ended:
+        if not facts_sealed or not ended or not reverse_reference_module_publish_v1(reverse_token):
+            val _dropped = reverse_reference_module_abort_v1(reverse_token)
             eprint("[hir-loop-scope] WARNING typecheck-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
             receipt = collect_streaming_module_typecheck_receipt_v1(
                 ctx, name, module, project_modules, project_layer)
@@ -432,6 +448,7 @@ fn driver_hir_warning_is_printed_v1(message: text, bootstrap: bool) -> bool:
     in its context, so every lowering warning with a code is written there: a
     census that counts a code in the log must not read a false 0. The
     `[typecheck] ` lines of type inference have a printer of their own."""
+    if message.contains("[W-MUT-PARAM-REPLACE]"): return driver_hir_replace_warning_prints_v1(message)
     driver_hir_is_written_any_warning_v1(message) or message.contains("[W-HIR-PRIVATE-IMPORT-001]") or
         (bootstrap and message.contains("[W-") and not message.starts_with("[typecheck] "))
 
@@ -1312,6 +1329,7 @@ impl CompilerDriver:
                 eprint(message)
             if not driver_hir_ambient_bootstrap_enabled(self.ctx):
                 self.ctx.add_warning(message)
+        driver_hir_print_replace_warnings_rest_v1()
         for message in errors:
             self.ctx.add_error(message)
         if infrastructure_error != "":
@@ -2235,6 +2253,7 @@ impl CompilerDriver:
         # below. Each step now leaves a marker so a crash names its own step.
         log_phase("phase3:hir:loop:done modules={progress_hir_done}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         publish_param_writes(self.ctx, param_writes)
+        driver_hir_print_replace_warnings_rest_v1()
         if project_type_index_layered > 0 or project_type_index_fallbacks > 0:
             log_compiler_message_v1("[hir-project-index] registrations={project_type_index.registrations} rebuilds={project_type_index.rebuilds} pending_applied={project_type_index.pending_applied} layered={project_type_index_layered} fallback={project_type_index_fallbacks}", self.ctx.options.diagnostics_to_stderr)
         lowered_by_surface = {}
@@ -2552,6 +2571,7 @@ impl CompilerDriver:
                 bootstrap_lowering.begin_module(name)
                 val hir_module: HirModule = bootstrap_lowering.lower_module(module)
                 driver_collect_hir_errors(self.ctx, name, bootstrap_lowering.errors)
+                driver_collect_hir_errors(self.ctx, name, bootstrap_lowering.warnings)
                 val (_resolved_module_ignored, resolve_errors) = resolve_methods(hir_module)
                 # Cycle-130: the tuple's module slot corrupts at the native
                 # value ABI; the owner carries the authoritative copy.
@@ -2566,6 +2586,7 @@ impl CompilerDriver:
                 bootstrap_validation_module_values.push(value_struct_layout_declarations_v1(
                     name, resolved_module.path, resolved_module.structs,
                     resolved_module.symbols))
+            driver_hir_print_replace_warnings_rest_v1()
             self.ctx.hir_modules = bootstrap_hir_modules
             self.ctx.hir_module_count_value = bootstrap_validation_module_keys.len()
             val bootstrap_entry_module = bootstrap_hir_modules[bootstrap_entry_name]
@@ -3235,6 +3256,7 @@ impl CompilerDriver:
                 self.ctx.sources.len(), name, 2, 6, 0, hir_cache_hits(), "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
 
         log_phase("phase3:hir:loop:done modules={hir_loop_pos}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        driver_hir_print_replace_warnings_rest_v1()
         # Step 3b: ParserTrait coherence checking (Check mode only)
         # ParserTrait coherence errors (orphan rules, overlapping impls, blanket conflicts)
         # are surfaced through the trait solver in the HmInferContext above.
@@ -3485,9 +3507,11 @@ impl CompilerDriver:
             compatibility_lowering.begin_module(driver_module_owner_filename_v1(name, src_path2 ?? ""))
             val hir_module: HirModule = compatibility_lowering.lower_module(module)
             driver_collect_hir_errors(ctx, name, compatibility_lowering.errors)
+            driver_collect_hir_errors(ctx, name, compatibility_lowering.warnings)
             if not ctx.hir_modules.contains_key(name):
                 ctx.hir_module_count_value = ctx.hir_module_count_value + 1
             ctx.hir_modules[name] = hir_module
+        driver_hir_print_replace_warnings_rest_v1()
         (ctx, not ctx.has_errors())
 
 pub fn driver_hir_source_body_custody_reset_v1():

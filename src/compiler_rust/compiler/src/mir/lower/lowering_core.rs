@@ -5143,7 +5143,9 @@ impl<'a> MirLowerer<'a> {
             let non_escaping_float = self
                 .type_registry
                 .map(|registry| super::array_move::compute_non_escaping_float_opt_params(&hir.functions, registry, &excluded_fn));
+            let answered = super::array_move::compute_answered_params(&hir.functions, &excluded_fn, &|ty| self.is_optional_any(ty));
             self.borrow_summary.set_non_escaping_any_params(non_escaping);
+            self.borrow_summary.set_answered_params(answered);
             if let Some(non_escaping_float) = non_escaping_float {
                 self.borrow_summary.set_non_escaping_float_opt_params(non_escaping_float);
             }

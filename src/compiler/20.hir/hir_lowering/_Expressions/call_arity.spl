@@ -39,7 +39,9 @@ fn call_arity_type_is_non_option(has_type_: bool, type_: Type, type_name_fallbac
         return false
     val parsed_named = parser_type_kind_named_name(type_.kind)
     val named = if parsed_named != "": parsed_named else: type_name_fallback
-    if named == "any":
+    # The flat parser registers a written `any` as the named type `Any`
+    # (core/parser.spl), the tree parser keeps `any`.
+    if named == "any" or named == "Any":
         return false
     for tp in type_params:
         val tp_t: ParserTypeParam = tp
@@ -397,6 +399,24 @@ impl HirLowering:
             case _: return args
         self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
 
+    fn named_param_slot_v1(symbol_id: i64, name: text) -> i64:
+        """The position of parameter `name` of a declared function, or -1."""
+        var scan = 0
+        while scan < self.call_arity_symbol_ids.len():
+            if self.call_arity_symbol_ids[scan] == symbol_id:
+                val row: text = self.call_arity_rows[scan]
+                val bar = row.index_of("|")
+                if bar < 0:
+                    return -1
+                var slot = 0
+                for spec in row.substring(bar + 1, row.byte_len()).split(","):
+                    if call_arity_spec_name(spec) == name:
+                        return slot
+                    slot = slot + 1
+                return -1
+            scan = scan + 1
+        -1
+
     me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false) -> [HirCallArg]:
         if symbol_id < 0:
             return args
@@ -589,10 +609,12 @@ impl HirLowering:
             case _: ()
 
     me warn_named_arg_function_value_v1(callee: HirExpr, args: [HirCallArg], span: Span):
-        """Decision 35: a lambda, or a local or parameter that holds a
-        function, has no parameter names, so a named argument is bound by
-        position there. Counted warning first (one line per site with this
-        code), then the error. A nested `fn` is bound by name above."""
+        """Decision 35: a lambda, or a local, parameter, module-level value,
+        function-typed field or list element that holds a function, has no
+        parameter names, so a named argument is bound by position there.
+        Counted warning first (one line per site with this code), then the
+        error. A nested `fn` is bound by name above; a declared function or
+        method never reaches here as a value callee."""
         var named = ""
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
@@ -607,8 +629,17 @@ impl HirLowering:
                 if self.nested_fn_param_names.has(callee_symbol.id):
                     return
                 if val info = self.symbols.get_symbol_raw(callee_symbol.id):
-                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter:
+                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Const:
                         what = "`{info.name}`"
+            case HirExprKind.Field(_, field_name, _):
+                # Only a field typed as a function: `h.f(...)` over a
+                # function-typed field is rewritten to Call(Field) with the
+                # field type attached; a method call never has this shape.
+                if callee.has_type_:
+                    match callee.type_.kind:
+                        case HirTypeKind.Function(_, _, _): what = "the field `{field_name}`"
+                        case _: ()
+            case HirExprKind.Index(_, _): what = "an element"
             case _: ()
         if what == "":
             return

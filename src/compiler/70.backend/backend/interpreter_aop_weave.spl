@@ -13,42 +13,28 @@ use compiler.hir.hir_types.{HirAttrAccessV1, hir_attr_access_kind_name_v1}
 # self-contained pointcut matcher plus two InterpreterBackendImpl methods
 # invoked from a single narrow hook in `call_hir_function`.
 #
-# `HirModule.aop_advices: [HirAopAdvice]` is populated by HIR lowering
-# (src/compiler/20.hir/hir_lowering/_Items/module_lowering.spl) regardless of
-# execution path, so it is already available on `ctx.module` here — no
-# frontend/HIR/driver changes were needed, only consuming what already exists.
+# The rules of every module of the program are matched against every function
+# once, before `main` (interp_prepare_advice); a call then only looks up its
+# plan. `HirModule.aop_advices` holds the rules.
 #
-# Scope (core, per task escape hatch — see follow-ups below):
-#   - `execution(RET NAME(ARGS))` selector: NAME matched as a glob against the
-#     callee's HIR function name. RET/ARGS are accepted but not filtered.
-#   - `&`, `|`, `!`, `( )` combinators (precedence: ! > & > |).
-#   - before / after_success / after_error advice forms. after_success fires
-#     unless the returned Value is a Result with an Err payload;
-#     after_error fires only when it is.
-#
-# Follow-ups (not implemented — matches the task's documented escape hatch):
-#   - `attr(name)` always evaluates false: HirFunction carries no generic
-#     custom-attribute list (only @entry/@naked/@section/@interrupt via
-#     func_attr). Needs a HIR field before attr()-based pointcuts can match
-#     in the interpreter (or the compiled path, which has the same gap via
-#     matches_predicate/glob_match in 10.frontend/core/aop.spl).
-#   - `within(...)` always evaluates false (module-path selector; only used
-#     by forbid/allow architecture rules today, not by advice weaving specs).
-#   - `around` advice is not woven automatically (no proceed-callback wiring
-#     at this hook); use the existing manual `wrap_call`/`AroundAdvice` API
-#     in std.aop for around advice under the interpreter.
-#   - Advice denial (before-advice skipping the join point) is not
-#     implemented; advice return values are discarded.
+#   - Selectors: execution, attr, within, with `&`, `|`, `!` and `( )`
+#     (precedence: ! > & > |). get/set rules are refused.
+#   - Forms: before, after_success, after_error. after_error runs when the
+#     returned Value is a Result with an Err payload, after_success otherwise.
+#     around is refused; use `wrap_call`/`AroundAdvice` in std.aop.
+#   - An advice that returns an Err denies the call, as in native code
+#     (mir_aop_injection.spl): its Err is the result of a function that
+#     returns Result<_, text>, any other function stops the program.
 
 use compiler.hir.hir_types.{SymbolId}
 use compiler.hir.hir.{HirFunction, HirAopAdvice}
-use compiler.backend.env.{EvalContext}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.mir.mir_aop_injection.{aop_result_error_type_v1}
+use compiler.backend.env.{Environment, EvalContext, InterpAdviceCall, InterpAdvicePlan}
+use compiler.backend.interpreter_calls.{interp_method_key, interp_short_method_key}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
-use compiler.backend.backend_types.{Value}
-
-# Reentrancy guard: while invoking an advice function we must not re-weave
-# (an advice function accidentally matching a pointcut would otherwise loop).
-var _interp_aop_running: bool = false
+use compiler.backend.backend_types.{BackendError, Value}
 
 # ============================================================================
 # Pointcut matcher — operates on the raw, already space-tokenized
@@ -282,67 +268,122 @@ pub fn interp_aop_sort_by_priority(advices: [HirAopAdvice], highest_first: bool)
 # InterpreterBackendImpl hook methods — called from call_hir_function.
 # ============================================================================
 
+struct InterpAdviceRule:
+    rule: HirAopAdvice
+    call: InterpAdviceCall
+
+fn interp_advice_error(message: text) -> BackendError:
+    BackendError.compile_error("[AOP] " + message, None)
+
+fn interp_advice_target(advice: HirAopAdvice, module: HirModule, env: Environment) -> InterpAdviceCall?:
+    """The free function a rule names, in its own module or imported there."""
+    for own_ in module.functions.values():
+        val own: HirFunction = own_
+        if own.name == advice.advice_function and not own.is_method:
+            return Some(InterpAdviceCall(name: "{module.name}.{own.name}", target: own, owner: module))
+    val symbol = module.symbols.lookup_or_invalid(advice.advice_function)
+    if not symbol.is_valid():
+        return None
+    if val row = module.symbols.get_symbol_raw(symbol.id):
+        val short = row.name.substring(row.name.last_index_of(".") + 1, row.name.byte_len())
+        if val owner = env.modules_by_name.get(hir_symbol_owner_module(row.defining_module ?? "")):
+            for far_ in owner.functions.values():
+                val far: HirFunction = far_
+                if far.name == short and not far.is_method:
+                    return Some(InterpAdviceCall(name: "{owner.name}.{short}", target: far, owner: owner))
+    None
+
+fn interp_advice_rules(modules: [HirModule], env: Environment) -> Result<[InterpAdviceRule], BackendError>:
+    """Every rule of the program. One that cannot run is an error: a skipped
+    rule may be the check that protects the function."""
+    var rules: [InterpAdviceRule] = []
+    for module in modules:
+        for advice in module.aop_advices:
+            val at = "rule '{advice.predicate_text}' of module '{module.name}'"
+            val tokens = interp_aop_tokenize(advice.predicate_text)
+            val invalid = validate_predicate_tokens(tokens)
+            if invalid != "":
+                return Err(interp_advice_error("{at}: {invalid}"))
+            if tokens.contains("get") or tokens.contains("set"):
+                return Err(interp_advice_error("{at}: the interpreter does not run get/set rules; build the program with native-build"))
+            if advice.form != "before" and advice.form != "after_success" and advice.form != "after_error":
+                return Err(interp_advice_error("{at}: the interpreter does not run '{advice.form}' advice"))
+            match interp_advice_target(advice, module, env):
+                case Some(call): rules.push(InterpAdviceRule(rule: advice, call: call))
+                case None: return Err(interp_advice_error("E-AOP-ADVICE-UNKNOWN: {at} uses '{advice.advice_function}', which is no function there"))
+    Ok(rules)
+
+fn interp_advice_calls(rules: [InterpAdviceRule], form: text, target: InterpAopTargetContext) -> [InterpAdviceCall]:
+    """Matching advice in running order: before advice from the highest
+    priority down, after advice from the lowest up."""
+    var ordered: [InterpAdviceRule] = []
+    for item in rules:
+        if item.rule.form == form and interp_aop_matches_target(item.rule.predicate_text, target):
+            var at = 0
+            while at < ordered.len() and (if form == "before": ordered[at].rule.priority >= item.rule.priority else: ordered[at].rule.priority <= item.rule.priority):
+                at = at + 1
+            ordered.insert(at, item)
+    var calls: [InterpAdviceCall] = []
+    for item in ordered:
+        calls.push(item.call)
+    calls
+
+fn interp_advice_fn_name(func: HirFunction, module: HirModule) -> text:
+    """`Type.method` for a method, as the native weaver names it."""
+    if val symbol = module.symbols.get_symbol_raw(func.symbol.id):
+        val key = interp_method_key(symbol.name)
+        if key != "":
+            val short = interp_short_method_key(key)
+            return (if short != "": short else: key).replace("::", ".")
+    func.name
+
+fn interp_prepare_advice(modules: [HirModule], mut env: Environment) -> Result<(), BackendError>:
+    """Match the rules against every function once, before `main` runs."""
+    val rules = interp_advice_rules(modules, env)?
+    if rules.len() == 0:
+        return Ok(())
+    for module in modules:
+        var plans: Dict<i64, InterpAdvicePlan> = {}
+        for func_ in module.functions.values():
+            val func: HirFunction = func_
+            # As in the native weaver, an advice function is never advised.
+            val advises = rules.any(\r: r.call.owner.name == module.name and r.call.target.symbol.id == func.symbol.id)
+            if not advises:
+                val names = func.func_attr.names
+                val attributes = if names == "": join_point_attr_names_of(module.path, func.name) else: names.split(",")
+                val short = interp_advice_fn_name(func, module)
+                val target = InterpAopTargetContext(fn_name: short, module_path: module.name, attributes: attributes,
+                    access_kind: "", field_target: "", is_semantic_artifact: interp_aop_is_semantic_artifact_attr(attributes))
+                val plan = InterpAdvicePlan(name: "{module.name}.{short}",
+                    before: interp_advice_calls(rules, "before", target),
+                    after_success: interp_advice_calls(rules, "after_success", target),
+                    after_error: interp_advice_calls(rules, "after_error", target))
+                if plan.before.len() + plan.after_success.len() + plan.after_error.len() > 0:
+                    plans[func.symbol.id] = plan
+        if plans.len() > 0:
+            env.advice_plans[module.name] = plans
+            env.has_advice = true
+    Ok(())
+
 impl InterpreterBackendImpl:
-    fn interp_aop_invoke(advice_fn_name: text, ctx: EvalContext):
-        """Invoke a zero-arg advice function by name, if present. Result and
-        errors are intentionally discarded (core scope has no denial path)."""
-        val candidates = ctx.module.functions.values()
-        var target_index = -1
-        var i = 0
-        while i < candidates.len():
-            val c: HirFunction = candidates[i]
-            if c.name == advice_fn_name:
-                target_index = i
-            i = i + 1
-        if target_index >= 0:
-            val target = candidates[target_index]
-            _interp_aop_running = true
-            match self.call_hir_function(target, [], ctx):
-                case Ok(_): pass_do_nothing
-                case Err(_): pass_do_nothing
-            _interp_aop_running = false
+    fn run_advice(calls: [InterpAdviceCall], plan: InterpAdvicePlan, func: HirFunction, ctx: EvalContext) -> Result<Value?, BackendError>:
+        """Run the advice in order. The value is the result of the advised call
+        when one denies it with an Err; the rest does not run then."""
+        for call in calls:
+            match self.call_hir_function(call.target, [], self.module_context(call.owner, ctx))?:
+                case Value.Result(ok, Some(reason)):
+                    if aop_result_error_type_v1(func.return_type) == "text" and aop_result_error_type_v1(call.target.return_type) == "text":
+                        return Ok(Some(Value.Result(None, Some(reason))))
+                    return Err(BackendError.runtime_error("advice {call.name} denied {plan.name}", Some(func.span)))
+                case _: ()
+        Ok(None)
 
-    fn interp_aop_run_before(fn_: HirFunction, ctx: EvalContext):
-        if _interp_aop_running or ctx.module.aop_advices.len() == 0:
-            return
-        val fn_attrs = join_point_attr_names_of(ctx.module.path, fn_.name)
-        val target = InterpAopTargetContext(
-            fn_name: fn_.name,
-            module_path: ctx.module.name,
-            attributes: fn_attrs,
-            access_kind: "",
-            field_target: "",
-            is_semantic_artifact: interp_aop_is_semantic_artifact_attr(fn_attrs)
-        )
-        val matched = interp_aop_collect_for_target(ctx.module.aop_advices, "before", target)
-        if matched.len() == 0:
-            return
-        val ordered = interp_aop_sort_by_priority(matched, true)
-        for adv in ordered:
-            self.interp_aop_invoke(adv.advice_function, ctx)
-
-    fn interp_aop_run_after(fn_: HirFunction, ctx: EvalContext, result: Value):
-        if _interp_aop_running or ctx.module.aop_advices.len() == 0:
-            return
-        val is_err = match result:
-            case Value.Result(ok, err): err.?
+    fn run_after_advice(plan: InterpAdvicePlan, func: HirFunction, result: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+        val failed = match result:
+            case Value.Result(_, err): err.is_some()
             case _: false
-        val form = if is_err: "after_error" else: "after_success"
-        val fn_attrs = join_point_attr_names_of(ctx.module.path, fn_.name)
-        val target = InterpAopTargetContext(
-            fn_name: fn_.name,
-            module_path: ctx.module.name,
-            attributes: fn_attrs,
-            access_kind: "",
-            field_target: "",
-            is_semantic_artifact: interp_aop_is_semantic_artifact_attr(fn_attrs)
-        )
-        val matched = interp_aop_collect_for_target(ctx.module.aop_advices, form, target)
-        if matched.len() == 0:
-            return
-        val ordered = interp_aop_sort_by_priority(matched, false)
-        for adv in ordered:
-            self.interp_aop_invoke(adv.advice_function, ctx)
+        val denied = self.run_advice(if failed: plan.after_error else: plan.after_success, plan, func, ctx)?
+        Ok(if failed: result else: denied ?? result)
 
 export InterpAopTargetContext, interp_aop_is_semantic_artifact_attr, interp_aop_matches_target
 export interp_aop_collect_for_target, interp_aop_collect_field_advices

@@ -6,6 +6,7 @@ pub fn inline_small_pure_functions(mir: &MirModule, functions: Vec<MirFunction>)
     let mut functions = inline_in_pool(functions);
     devirtualize_closure_calls(&mut functions);
     let mut functions = inline_in_pool(functions);
+    release_answered_boxes_after_use(&mut functions);
     release_direct_lambda_call_boxes(&mut functions);
     let mut functions = inline_outlined_lambda_calls(&mir.type_registry, functions);
     eliminate_dead_closures(&mut functions);
@@ -963,6 +964,103 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
     }
 }
 
+/// Operations that only read an erased argument.
+const ANY_NON_RETAINING: [&str; 13] = [
+    "rt_any_add",
+    "rt_any_sub",
+    "rt_any_mul",
+    "rt_any_div",
+    "rt_any_mod",
+    "rt_any_lt",
+    "rt_any_gt",
+    "rt_any_le",
+    "rt_any_ge",
+    "print",
+    "println",
+    "rt_print_value",
+    "rt_println_value",
+];
+
+/// A callee may answer the float box its caller made for an argument
+/// (`x ?? d`), so lowering frees that box only when it is not the result. When
+/// the result has one more use, a non-retaining one in the same block, the box
+/// is dead after it: free it there, whether it was answered or not.
+/// seed_jit_float_option_into_type_parameter_leaks_2026-12-24
+fn release_answered_boxes_after_use(functions: &mut [MirFunction]) {
+    // A replaced operator may keep its operand.
+    if functions.iter().any(|f| crate::mir::ERASED_FLOAT_OPERATORS.contains(&f.name.as_str())) {
+        return;
+    }
+    let guarded = |inst: &MirInst| match inst {
+        MirInst::Call { dest: None, target, args } if target.name() == "rt_float_release_fresh_unless_returned" => {
+            Some((args[0], args[1]))
+        }
+        _ => None,
+    };
+    for func in functions.iter_mut() {
+        if !func.blocks.iter().flat_map(|b| &b.instructions).any(|inst| guarded(inst).is_some()) {
+            continue;
+        }
+        let mut defs: HashMap<VReg, usize> = HashMap::new();
+        let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                inst.for_each_def(|v| *defs.entry(v).or_insert(0) += 1);
+                if guarded(inst).is_none() {
+                    inst.for_each_use(|v| uses.entry(v).or_default().push((bi, ii)));
+                }
+            }
+            for v in block.terminator.uses() {
+                uses.entry(v).or_default().push((bi, usize::MAX));
+            }
+        }
+        for (bi, block) in func.blocks.iter_mut().enumerate() {
+            // Position and the token to free there; `None` removes the old release.
+            let mut edits: Vec<(usize, Option<VReg>)> = Vec::new();
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                let Some((token, result)) = guarded(inst) else {
+                    continue;
+                };
+                let answered_here = defs.get(&result) == Some(&1)
+                    && block.instructions[..ii]
+                        .iter()
+                        .any(|def| matches!(def, MirInst::Call { dest: Some(dest), .. } if *dest == result));
+                let Some(&[(use_block, at)]) = uses.get(&result).map(Vec::as_slice) else {
+                    continue;
+                };
+                if !answered_here || use_block != bi || at == usize::MAX || at <= ii {
+                    continue;
+                }
+                let only_read = match &block.instructions[at] {
+                    MirInst::UnboxFloat { .. } => true,
+                    MirInst::Call { target, .. } => ANY_NON_RETAINING.contains(&target.name()),
+                    _ => false,
+                };
+                if only_read {
+                    edits.push((ii, None));
+                    edits.push((at + 1, Some(token)));
+                }
+            }
+            // Back to front, so that the earlier positions stay valid.
+            edits.sort_by_key(|&(pos, freed)| (std::cmp::Reverse(pos), freed.is_some()));
+            for (pos, freed) in edits {
+                let Some(token) = freed else {
+                    block.instructions.remove(pos);
+                    continue;
+                };
+                block.instructions.insert(
+                    pos,
+                    MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_float_release_fresh"),
+                        args: vec![token],
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Todo 1124 (a): free the `f64` boxes around a DIRECT call of a lambda
 /// created in this function. `devirtualize_closure_calls` turns
 /// `f(1.0)` on `val f = \x: x + k` into `Call L(closure, box)`, which skips
@@ -981,6 +1079,8 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
 ///   operand of a non-retaining `rt_any_*` arithmetic/comparison helper;
 /// - an `rt_any_{add,sub,mul,div,mod}` result (always a new value) whose
 ///   only use, later in the same block, is an `UnboxFloat`;
+/// - a `BoxFloat` made for one operand of such a helper, `rt_any_add`
+///   excepted, or for a print;
 /// - the answer of `a.reduce(init, f)` (see the arm).
 /// The release goes right after that only use. A box that is bound to a
 /// local, stored, pushed, returned, captured, passed elsewhere or read in
@@ -1000,23 +1100,6 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         return;
     }
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
-    // Printing formats the value and never retains it.
-    const PRINT_NON_RETAINING: [&str; 4] = ["print", "println", "rt_print_value", "rt_println_value"];
-    const ANY_NON_RETAINING: [&str; 13] = [
-        "rt_any_add",
-        "rt_any_sub",
-        "rt_any_mul",
-        "rt_any_div",
-        "rt_any_mod",
-        "rt_any_lt",
-        "rt_any_gt",
-        "rt_any_le",
-        "rt_any_ge",
-        "print",
-        "println",
-        "rt_print_value",
-        "rt_println_value",
-    ];
     let signatures: HashMap<_, _> = functions
         .iter()
         .filter(|f| !f.blocks.is_empty() && crate::codegen::closure_boxed_entry::is_outlined_lambda(f))
@@ -1130,13 +1213,17 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 if let MirInst::BoxFloat { dest, .. } = inst {
                     // Printing a raw float (e.g. the result of a lambda
                     // inferred `fn(f64) -> f64`, todo 1121) boxes it for
-                    // `print`. A box made in this block whose single use is a
-                    // non-retaining print dies right after that call.
+                    // `print`, and `x * 1.0` on an erased x boxes the 1.0. A box
+                    // made in this block whose single use is such a
+                    // non-retaining call dies right after that call. Addition
+                    // also joins texts and is left out.
                     if let Some(at) = only_use_after(*dest, bi, ii) {
                         if matches!(
                             &block.instructions[at],
                             MirInst::Call { target, args, .. }
-                                if PRINT_NON_RETAINING.contains(&target.name()) && args.contains(dest)
+                                if ANY_NON_RETAINING.contains(&target.name())
+                                    && target.name() != "rt_any_add"
+                                    && args.contains(dest)
                         ) {
                             inserts.push((bi, ii, at, *dest, None));
                         }
@@ -2153,10 +2240,10 @@ mod tests {
                     caller.blocks[1].instructions = insts;
                     caller.blocks[1].terminator = Terminator::Return(Some(bx));
                 }
-                "rt_any_add" => {
+                "rt_any_add" | "rt_any_mul" => {
                     insts.push(MirInst::Call {
                         dest: Some(other),
-                        target: CallTarget::from_name("rt_any_add"),
+                        target: CallTarget::from_name(sink),
                         args: vec![bx, other],
                     });
                     caller.blocks[1].instructions = insts;
@@ -2202,6 +2289,8 @@ mod tests {
         let (released, bx) = released_for("rt_println_value", true);
         assert_eq!(released, vec![bx]);
         assert!(released_for("print", false).0.is_empty(), "cross-block box is kept");
+        let (released, bx) = released_for("rt_any_mul", true);
+        assert_eq!(released, vec![bx], "a product is a new value");
         assert!(released_for("rt_any_add", true).0.is_empty(), "any-arith operand may alias");
         assert!(released_for("return", true).0.is_empty(), "returned box escapes");
     }

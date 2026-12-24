@@ -1,14 +1,17 @@
 """
 # A native sum leaves the list of every other holder alone
 
-`x = x + [v]` and `x += v` make a new list. The program is built by the
-compiler binary under test (SIMPLE_BINARY), which takes up to some minutes.
-The Rust seed builds with the compiler source of the tree in two processes,
-together about 5.7 GB; give the runner more than 6 GB there.
+`x = x + [v]` and `x += v` make a new list. This checks the compiler source of
+this tree, not a built compiler: the source lowers the program in the process of
+the test, and the result is linked with this tree's C runtime and run.
+`native-build` under the Rust seed loads the compiler twice and does not fit the
+limits of the runner. The link line uses Linux linker flags, so other hosts skip.
 Bug: native_sum_rewrite_changes_other_holder_2026-12-24
 """
 use std.spec.{describe, it, expect}
-use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
 
 val DIRECTORY = "test/fixtures/compiler/collection_desugar"
 
@@ -56,19 +59,10 @@ val EXPECTED: [text] = [
 ]
 val OPEN: [text] = ["field of a param", "the field is the target", "result of same(a), push"]
 
-fn native_lines() -> [text]:
-    val compiler = env_get("SIMPLE_BINARY") ?? ""
-    if compiler == "": return ["SIMPLE_BINARY is not set"]
-    val directory = "build/test/sum_keeps_other_holders_{getpid()}_{time_now_unix_micros()}"
-    dir_create_all(directory)
-    val program = directory + "/probe"
-    val (out, err, code) = process_run_timeout("env", ["-u", "SIMPLE_MCDC_MODE", "SIMPLE_LIB=src", "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1", compiler, "native-build", "--backend", "llvm", "--entry-closure", "--source", DIRECTORY, "--entry", DIRECTORY + "/sum_keeps_other_holders.spl", "--threads", "1", "-o", program], 1800000)
-    if code != 0: return ["build exit={code}", out, err]
-    val (shown, problem, run_code) = process_run_timeout(program, [], 60000)
-    if run_code != 0: return ["run exit={run_code}", shown, problem]
-    shown.trim().split("\n")
-
 describe "a sum in native code":
-    it "leaves the caller, a field, a list and a second name alone":
-        val lines = native_lines()
-        expect(lines.filter(\l: not OPEN.contains(l.split(" : ")[0])).join("\n")).to_equal(EXPECTED.join("\n"))
+    if host_os() != "linux":
+        skip("leaves the other holders alone", "the link line uses Linux linker flags")
+    else:
+        it "leaves the caller, a field, a list and a second name alone":
+            val lines = native_program_output(file_read(DIRECTORY + "/sum_keeps_other_holders.spl"), "sum_keeps_other_holders").trim().split("\n")
+            expect(lines.filter(\l: not OPEN.contains(l.split(" : ")[0])).join("\n")).to_equal(EXPECTED.join("\n"))

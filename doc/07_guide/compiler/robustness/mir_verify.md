@@ -79,6 +79,31 @@ so no line is not a zero), add up unique lines (`sort -u`), and match the code w
 the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
+`W-FIELD-UNKNOWN-RECEIVER` names a field read or write on a value whose class
+the compiler does not know. The first field is used, which is right only by
+luck. Annotate the receiver. It becomes an error once a build of the compiler,
+the library and the applications reports none (decision 50); count unique
+`[W-FIELD-UNKNOWN-RECEIVER]` lines over all workers of a build, with
+`SIMPLE_MIR_VERIFY_WARNING_CAP=100000`.
+
+```simple
+fn second(items) -> i64:           # `items: [Rec]` has no warning
+    items[0].b
+```
+
+`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
+elements are of different kinds. A later release refuses them (decision 37):
+
+```simple
+val d = [1, "x", true]          # warning: mixes integer and text
+val d: list = [1, "x", true]    # fine
+```
+
+Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
+beside a value, an integer beside a float, integers of two widths, and two
+different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
+too. The same cap and level switch apply.
+
 ### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
 
 Printed after HIR, not by the MIR verifier, but under the same limit. One line per
@@ -96,19 +121,6 @@ loaded as an interface has no bodies to look at. Not reported: class objects, ow
 values (`var own = p`, loop and `if val` names, `p.unwrap()`), lambdas, writes after
 `p = ...` at the outermost level, and what is not known: a field whose type is a type
 parameter, a method the compiler did not resolve, a function value.
-
-`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
-elements are of different kinds. A later release refuses them (decision 37):
-
-```simple
-val d = [1, "x", true]          # warning: mixes integer and text
-val d: list = [1, "x", true]    # fine
-```
-
-Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
-beside a value, an integer beside a float, integers of two widths, and two
-different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
-too. The same cap and level switch apply.
 
 ## Level switch
 

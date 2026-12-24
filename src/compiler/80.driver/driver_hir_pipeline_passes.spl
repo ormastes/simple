@@ -41,6 +41,9 @@ use compiler.driver.driver_typecheck_severity.{
 use compiler.common.parallel_policy.policy_schema.{ResolvedParallelPolicyV1}
 use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use compiler.driver.driver_pass_receipt.{PassReceipt, record_pass_receipt}
+use compiler.common.cache.reverse_reference_facts.{reverse_reference_module_begin_v1,
+    reverse_reference_module_seal_v1, reverse_reference_module_publish_v1,
+    reverse_reference_module_abort_v1, reverse_reference_note_scope_v1}
 
 impl CompilerDriver:
     fn resolve_methods_impl() -> (CompileContext, bool):
@@ -344,6 +347,7 @@ fn hir_pass_scope_skipped_v1(skip_list: text, pass_name: text) -> bool:
 
 # SIMPLE_HIR_SEMANTIC_PASS_TRACE=1 prints the module entering each scoped pass,
 # so the last line before E-HIR-VISIT-UNHANDLED names the failing module.
+# `pass_name`: pass a literal, the pointer is kept without a copy.
 fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
     if not hir_semantic_pass_scope_enabled_v1(): return false
     if (env_get("SIMPLE_HIR_SEMANTIC_PASS_TRACE") ?? "") == "1":
@@ -352,6 +356,7 @@ fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         eprint("[hir-pass-scope] WARNING transient scope refused; running {pass_name} UNSCOPED, arena retained: module={name}")
         return false
+    reverse_reference_note_scope_v1(pass_name)
     true
 
 # Promotion stays in the frame that owns the receipt (a struct passed by value
@@ -361,10 +366,17 @@ fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
 fn _hir_pass_scope_failed_v1(pass_name: text, name: text, paused: bool, owned: bool, ended: bool):
     eprint("[hir-pass-scope] WARNING receipt promotion failed (paused={paused} owned={owned} ended={ended}); re-running {pass_name} UNSCOPED: module={name}")
 
+# Type inference is not read-only: the trait solver registers reverse-reference
+# facts. The module batch keeps them past scope end and drops them before a rerun.
 fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
         severity: TypecheckPassSeverity, collect_signatures: bool,
         script_mode: bool, project_modules: Dict<text, HirModule>) -> HirTypecheckReceiptV1:
     if not _hir_pass_scope_open_v1("typecheck", name):
+        return collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
+    val reverse_token = reverse_reference_module_begin_v1()
+    if reverse_token < 0:
+        val ended_unbatched = transient_scope_end()
+        _hir_pass_scope_failed_v1("typecheck", name, false, false, ended_unbatched)
         return collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
     val receipt: HirTypecheckReceiptV1 = collect_module_typecheck_receipt_v1(
         name, module, severity, collect_signatures, script_mode, project_modules)
@@ -378,8 +390,10 @@ fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
                 transient_promote(facts_v.unknown_reasons) and transient_promote(facts_v.module_name) and
                 transient_promote(facts_v.module_path) and transient_promote(facts_v.surface_path) and
                 transient_promote(facts_v.surface_binding_reason)
+    val facts_sealed = owned and reverse_reference_module_seal_v1(reverse_token)
     val ended = transient_scope_end()
-    if paused and owned and ended: return receipt
+    if facts_sealed and ended and reverse_reference_module_publish_v1(reverse_token): return receipt
+    val _dropped = reverse_reference_module_abort_v1(reverse_token)
     _hir_pass_scope_failed_v1("typecheck", name, paused, owned, ended)
     collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
 
@@ -388,12 +402,19 @@ fn _fn_value_receipt_scoped_v1(name: text, module: HirModule,
         project_layer: HmProjectTypeLayerV1? = None) -> HirTypecheckReceiptV1:
     if not _hir_pass_scope_open_v1("typecheck_fn_value", name):
         return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+    val reverse_token = reverse_reference_module_begin_v1()
+    if reverse_token < 0:
+        val ended_unbatched = transient_scope_end()
+        _hir_pass_scope_failed_v1("typecheck_fn_value", name, false, false, ended_unbatched)
+        return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val paused = transient_scope_pause()
     val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
         transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val facts_sealed = owned and reverse_reference_module_seal_v1(reverse_token)
     val ended = transient_scope_end()
-    if paused and owned and ended: return receipt
+    if facts_sealed and ended and reverse_reference_module_publish_v1(reverse_token): return receipt
+    val _dropped = reverse_reference_module_abort_v1(reverse_token)
     _hir_pass_scope_failed_v1("typecheck_fn_value", name, paused, owned, ended)
     collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
 

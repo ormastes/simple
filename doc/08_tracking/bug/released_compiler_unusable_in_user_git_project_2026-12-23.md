@@ -1,9 +1,15 @@
 # A released compiler cannot use the stdlib in a user's own Git project
 
-Status: OPEN for `native-build`; `run` has a source fix. The Stage 2 of
-92c632e24ed runs a `std` program from another directory and from a Git project
-with `SIMPLE_ASSET_ROOT` set to the rc.82 linux-aarch64 package; rc.82 itself
-fails in both. No published package has the fix. Found 2026-12-23.
+Status: OPEN. `run` has a source fix: the Stage 2 of 92c632e24ed runs a `std`
+program from another directory and from a Git project with `SIMPLE_ASSET_ROOT`
+set to the rc.82 linux-aarch64 package; rc.82 itself fails in both.
+`native-build` (#20539, and #20560 for the default closure route) is verified on an
+installed package (2026-12-25): with a compiler built
+from the local commit 58302380f35, which carries both fixes,
+`test-installed-package.shs` builds and runs a library program in a
+Git project (unpublished linux-x86_64 test package), so that test no longer accepts
+a failure here. No published package has either fix yet; this record stays open until
+one does. Found 2026-12-23.
 
 Project: a Git repository holding only `src/p.spl` (prints a line) and
 `src/s.spl` (`use std.common.string_core.{*}`), both committed. Measured with
@@ -28,12 +34,60 @@ from the executable.
   project nor its snapshot has a stdlib.
 - With a frozen snapshot (the default), `native-build` accepts only sources in it
   (`visibility-manifest-source-binding-invalid`), so a packaged stdlib file is
-  refused even when resolved. Admitting the package as a second root changes the
-  SCV trust boundary and needs an owner decision.
+  refused even when resolved. The owner approved using the packaged stdlib with
+  its checksums recorded in the build record (2026-12-23); see below.
 - `--entry-closure` without `--source` hands off default roots (`src/app`, ...)
   that a user project does not have.
 - The SDK assembler shipped `src/lib` and `src/app` but not `src/runtime`, so an
   SDK is expected to fail native links (not measured). Fixed with this record.
+
+## `native-build` fix
+
+The package is a second source authority with the same checks, not an exemption
+(`src/compiler/80.driver/driver_build/package_stdlib_authority_v1.spl`):
+
+- The SDK ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
+  `simple.sdn` below `src/lib`. Its own sha256 is the package identity.
+- Only listed files below `<package>/src/lib/` are admitted, with content and
+  `__init__.spl` policy checks. Symlinks, `..`, `src/app` and `src/compiler`
+  are refused. Each directory below the package root must be a real one, which
+  also refuses Windows junctions; that part has not run on Windows.
+- An installed package is not frozen, so the `__init__.spl` policies of every
+  used module are compared with the inventory on disk: an edited, removed or
+  linked one is refused, and so is one the inventory does not list. The closure
+  walk, the driver load and a warm-receipt hit all do this.
+- "Has its own stdlib" means `src/lib/common/string_core.spl` exists, because
+  `src/lib` is an ordinary directory name in user projects. A project with an
+  unrelated `src/lib` uses its own modules first and the package for the rest;
+  package modules resolve each other inside the package. Explicit source roots
+  come first for every importer, though: with `--source src/lib` a project's
+  `std.X` replaces the package's, for package modules too. A partial copy of the stdlib
+  without that file therefore builds as a mix, with the package recorded.
+- The coordinator pins package root and digest in the closure request (wire v3);
+  workers verify the pin and never choose a package from the environment. A
+  build without a package writes the same request bytes as before.
+- A driver load refuses (`package-stdlib-request-not-opened`) when
+  `SIMPLE_PARSE_CLOSURE_REQUEST` is set but this process neither opened nor
+  wrote a request, whether or not the sources use the package.
+- Cross-job unit resume records and the MIR shard run key bind the package digest as well.
+- The digest is part of the source identities in the closure receipt, of the
+  unit action keys and of the warm-receipt key. The warm receipt lists the
+  inventory file with its sha256.
+- An SDK without the inventory is still refused, now with the reason.
+
+Builds without a published request (`compile --source`, positional builds with
+`SIMPLE_TLDR_IMPORTS=1`) verify the same files and refuse a package without an
+inventory. As for project sources, that route has no visibility evidence, so the
+frozen visibility rules are not applied there. `compile` without `--source`
+resolves imports in the driver, like `run`, and does not verify the package.
+
+The inventory detects corruption, partial upgrades and stray edits. It does not
+prove authenticity: whoever can write to the package can also rewrite the
+inventory. That rests on the `.spk` checksum verified at install.
+
+Limit: 31 of 9,566 stdlib modules import `compiler.*` or `app.*`. In a Git
+project a native build that reaches one of those imports is refused, because
+only `src/lib` is admitted.
 
 ## Workaround
 

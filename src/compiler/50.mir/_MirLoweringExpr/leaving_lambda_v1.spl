@@ -1,0 +1,221 @@
+# A lambda whose body can leave through `return` or `?`. In place, such an exit
+# would leave the function around the lambda, so it becomes a function of its
+# own and is called with the arguments that are already there.
+# Bug: native_return_in_inlined_callback_leaves_caller_2026-12-24
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.lambda_variable_signature.{lambda_exits_v1, lambda_exit_wrapper_v1}
+use compiler.hir.hir_lowering.binding_types.{hir_binding_index_element, hir_binding_method_call_return_kind}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.mir.mir_types.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+# reason: a yes/no question about a body; there is no wrapper for it.
+@allow(primitive_api)
+pub fn lambda_body_leaves_v1(body: HirExpr) -> bool:
+    val exits = lambda_exits_v1(body)
+    exits.bare or exits.returned.len() > 0 or exits.tried.len() > 0
+
+fn lambda_tail_values_v1(value: HirExpr) -> [HirExpr]:
+    """The values that can stand at the end of `value`: one for each arm."""
+    var blocks: [HirBlock] = []
+    match value.kind:
+        case HirExprKind.Block(block): blocks = [block]
+        case HirExprKind.If(_, then_, else_):
+            blocks = [then_]
+            if val other = else_: blocks.push(other)
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms: blocks.push(arm.then_)
+            if val other = else_: blocks.push(other)
+        case HirExprKind.MatchCase(_, arms):
+            for arm in arms: blocks.push(arm.body)
+        case HirExprKind.Return(_): return []
+        case _: return [value]
+    var found: [HirExpr] = []
+    for block in blocks:
+        if block.has:
+            for one in lambda_tail_values_v1(block.value): found.push(one)
+    found
+
+impl MirLowering:
+    me call_leaving_lambda_v1(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
+        """Lift the lambda with the types of its arguments and call it. The
+        caller restores the names that this binds to read the result type."""
+        var types: [HirType] = []
+        for slot in 0..params.len():
+            val place: HirType = if slot < arg_locals.len(): self.leaving_lambda_argument_type_v1(params[slot], arg_locals[slot]) else: HirType(kind: HirTypeKind.Error, span: body.span)
+            if not lambda_abi_type_resolved(place):
+                self.error_fatal("the type of parameter {slot + 1} of this lambda, which has a `return` or `?`, is not known here: put it in a variable with a written type, for example `val f: fn(text) -> text`", Some(body.span))
+                return self.builder.emit_const_int(0)
+            types.push(place)
+            var typed = self.builder
+            val shown = typed.new_temp(self.lower_type(place))
+            typed.emit_copy(shown, arg_locals[slot])
+            self.builder = typed
+            self.copy_local_hir_type_metadata(arg_locals[slot].id, shown.id)
+            self.remember_local_hir_type(shown.id, place, 0, 0)
+            self.bind_local(params[slot].symbol.id, shown)
+        val result: HirType = self.leaving_lambda_result_type_v1(body)
+        if not lambda_abi_type_resolved(result):
+            self.error_fatal("the result type of this lambda, which has a `return` or `?`, is not known here, or its ends have different types: give all of them one type, or put the lambda in a variable with a written type, for example `val f: fn(text) -> text`", Some(body.span))
+            return self.builder.emit_const_int(0)
+        val signature = HirType(kind: HirTypeKind.Function(types, result, []), span: body.span)
+        val callee = self.lower_expr(HirExpr(kind: HirExprKind.Lambda(params, body, []), has_type_: true, type_: signature, span: body.span))
+        var operands: [MirOperand] = []
+        for given in arg_locals: operands.push(mir_operand_copy(given))
+        self.emit_typed_function_value_call(callee, operands, Some(signature), body.span, None, [], operands.len())
+
+    fn leaving_lambda_argument_type_v1(param: HirParam, given: LocalId) -> HirType:
+        if val known = self.find_local_hir_type(given.id):
+            if lambda_abi_type_resolved(known): return known
+        if lambda_abi_type_resolved(param.type_):
+            return param.type_
+        var kind = HirTypeKind.Error
+        if self.local_is_str(given): kind = HirTypeKind.Str
+        elif val physical = self.local_mir_type_of(given):
+            match physical.kind:
+                case MirTypeKind.I64: kind = HirTypeKind.Int(64, true)
+                case MirTypeKind.F64: kind = HirTypeKind.Float(64)
+                case MirTypeKind.Bool: kind = HirTypeKind.Bool
+                case _: ()
+        HirType(kind: kind, span: param.span)
+
+    me leaving_lambda_result_type_v1(body: HirExpr) -> HirType:
+        """The one type of all the values that the lambda can end with, Error
+        where it is unknown or two disagree. `Ok(..)`, `Err(..)`, `Some(..)` and
+        each `base?` say a part of it."""
+        val unknown = HirType(kind: HirTypeKind.Error, span: body.span)
+        val exits = lambda_exits_v1(body)
+        var plain = unknown
+        var ok = unknown
+        var err = unknown
+        var some = unknown
+        var optional = false
+        for base in exits.tried:
+            if val from = self.scalar_trait_receiver_type_v1(base):
+                match from.kind:
+                    case HirTypeKind.Result(_, other):
+                        if not lambda_abi_type_resolved(other): return unknown
+                        if lambda_abi_type_resolved(err) and not hir_types_equal(err, other): return unknown
+                        err = other
+                    case HirTypeKind.Optional(_): optional = true
+                    case _: return unknown
+            else: return unknown
+        var ends: [HirExpr] = exits.returned
+        for tail in lambda_tail_values_v1(body): ends.push(tail)
+        # A plain `0` takes the width of the other values, so it comes last.
+        var ordered: [HirExpr] = []
+        for end in ends:
+            if not self.leaving_lambda_plain_int_v1(end): ordered.push(end)
+        for end in ends:
+            if self.leaving_lambda_plain_int_v1(end): ordered.push(end)
+        for end in ordered:
+            val wrapper = lambda_exit_wrapper_v1(end, self.symbols)
+            val given: HirType = self.leaving_lambda_value_type_v1(if wrapper == "": end else: call_first_argument_v1(end), exits.named)
+            if wrapper == "None":
+                optional = true
+                continue
+            if not lambda_abi_type_resolved(given): return unknown
+            val before: HirType = if wrapper == "Ok": ok elif wrapper == "Err": err elif wrapper == "Some": some else: plain
+            if lambda_abi_type_resolved(before):
+                if hir_types_equal(before, given): continue
+                match before.kind:
+                    case HirTypeKind.Int(_, _):
+                        if self.leaving_lambda_plain_int_v1(end): continue
+                    case _: ()
+                return unknown
+            if wrapper == "Ok": ok = given
+            elif wrapper == "Err": err = given
+            elif wrapper == "Some": some = given
+            else: plain = given
+        val has_plain = lambda_abi_type_resolved(plain)
+        if exits.bare and ends.len() > 0:
+            # `return` without a value agrees only with an end that has none.
+            match plain.kind:
+                case HirTypeKind.Unit: ()
+                case _: return unknown
+        if lambda_abi_type_resolved(err) or lambda_abi_type_resolved(ok):
+            if optional or lambda_abi_type_resolved(some): return unknown
+            if has_plain:
+                match plain.kind:
+                    case HirTypeKind.Result(of_ok, of_err):
+                        if lambda_abi_type_resolved(ok) and not hir_types_equal(ok, of_ok): return unknown
+                        if lambda_abi_type_resolved(err) and not hir_types_equal(err, of_err): return unknown
+                        return plain
+                    # `g(x)?` as the last value: as in a named function, the
+                    # reader of the result fails, not this lowering.
+                    case _:
+                        if not lambda_abi_type_resolved(err): return unknown
+                        if lambda_abi_type_resolved(ok) and not hir_types_equal(ok, plain): return unknown
+                        return HirType(kind: HirTypeKind.Result(plain, err), span: body.span)
+            if lambda_abi_type_resolved(ok) and lambda_abi_type_resolved(err):
+                return HirType(kind: HirTypeKind.Result(ok, err), span: body.span)
+            return unknown
+        if optional or lambda_abi_type_resolved(some):
+            if has_plain and lambda_abi_type_resolved(some):
+                val whole: HirType = match plain.kind:
+                    case HirTypeKind.Optional(held): held
+                    case _: plain
+                if not hir_types_equal(some, whole): return unknown
+            val payload = if lambda_abi_type_resolved(some): some else: plain
+            match payload.kind:
+                case HirTypeKind.Optional(_): return payload
+                case HirTypeKind.Error: return unknown
+                case _: return HirType(kind: HirTypeKind.Optional(payload), span: body.span)
+        if has_plain: plain
+        elif ends.len() == 0: HirType(kind: HirTypeKind.Unit, span: body.span)
+        else: unknown
+
+    fn leaving_lambda_plain_int_v1(value: HirExpr) -> bool:
+        """`0`, or `Ok(0)` and the like, without a written width."""
+        val plain = if lambda_exit_wrapper_v1(value, self.symbols) == "": value else: call_first_argument_v1(value)
+        match plain.kind:
+            case HirExprKind.IntLit(_, suffix): not suffix.is_some()
+            case _: false
+
+    me leaving_lambda_value_type_v1(value: HirExpr, named: Dict<i64, HirExpr>) -> HirType:
+        if val known = self.scalar_trait_receiver_type_v1(value):
+            if lambda_abi_type_resolved(known): return known
+        match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if named.has(symbol.id):
+                    val init: HirExpr = named[symbol.id]
+                    return self.leaving_lambda_value_type_v1(init, named)
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.Var(made) | HirExprKind.NamedVar(made, _):
+                        if val symbol = self.symbols.get_symbol_raw(made.id):
+                            if symbol.kind == SymbolKind.Struct or symbol.kind == SymbolKind.Class:
+                                return HirType(kind: HirTypeKind.Named(made, []), span: value.span)
+                    case _: ()
+            case HirExprKind.MethodCall(receiver, method, args, resolution):
+                val owner: HirType = self.leaving_lambda_value_type_v1(receiver, named)
+                if lambda_abi_type_resolved(owner):
+                    val typed = HirExpr(kind: receiver.kind, has_type_: true, type_: owner, span: receiver.span)
+                    if val given = hir_binding_method_call_return_kind(HirExprKind.MethodCall(typed, method, args, resolution), self.symbols): return given
+            case HirExprKind.Index(base, _):
+                if val element = hir_binding_index_element(self.leaving_lambda_value_type_v1(base, named)): return element
+            case HirExprKind.Field(_, _, _):
+                if val declared = self.receiver_declared_type(value): return declared
+            case HirExprKind.Binary(op, left, _):
+                match op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
+                        return self.leaving_lambda_value_type_v1(left, named)
+                    case _: ()
+            case HirExprKind.ArrayLit(elements, _):
+                if elements.len() > 0:
+                    return HirType(kind: HirTypeKind.Array(self.leaving_lambda_value_type_v1(elements[0], named), None), span: value.span)
+            case _: ()
+        if val inferred = self.infer_lambda_body_return_hir_type_v1(value):
+            return inferred
+        HirType(kind: HirTypeKind.Error, span: value.span)
+
+fn call_first_argument_v1(value: HirExpr) -> HirExpr:
+    match value.kind:
+        case HirExprKind.Call(_, args, _):
+            if args.len() > 0: args[0].value else: value
+        case _: value

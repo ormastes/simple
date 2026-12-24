@@ -1,0 +1,69 @@
+# @tag:unix
+# `cs` started by its launcher refuses the restriction options as `simple cs`
+# does. The launchers do not go through the CLI, so they carry a copy of the
+# option list; the examples compare it with the one in the CLI
+# (cli_unenforced_restriction_options_2026-12-24). The programs are stubs: no
+# agent and no cs starts here.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.io.process_ops.{process_run}
+use app.cli._CliMain.unenforced_restriction.{cli_restriction_option_name_v1, cli_unenforced_restriction_error_v1}
+
+# The CLI's list: every quoted word of its source that it calls an option.
+fn cli_options() -> [text]:
+    var found: [text] = []
+    for word in file_read("src/app/cli/_CliMain/unenforced_restriction.spl").split("\""):
+        if word != "" and cli_restriction_option_name_v1(word) == word and not found.contains(word):
+            found.push(word)
+    found
+
+fn sorted_words(words: [text]) -> text:
+    words.sorted().join(" ")
+
+# Runs `launcher words` with stub programs; combined output and exit code.
+fn launch(launcher: text, words: text) -> text:
+    val script = "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; " +
+        "printf '#!/bin/sh\\necho \"STARTED $*\"\\n' > \"$T/stub\"; chmod +x \"$T/stub\"; " +
+        "for lane in native source; do " +
+        "if [ $lane = native ]; then export SIMPLE_CS_NATIVE=\"$T/stub\" SIMPLE_CARET_SUITE_NATIVE=\"$T/stub\"; " +
+        "else unset SIMPLE_CS_NATIVE SIMPLE_CARET_SUITE_NATIVE; export SIMPLE_CARET_ALLOW_SOURCE_FALLBACK=1 SIMPLE_BINARY=\"$T/stub\"; fi; " +
+        "out=$(sh bin/" + launcher + " " + words + " 2>&1 </dev/null); echo \"[$?] $out\"; done"
+    val (out, _err, _code) = process_run("sh", ["-c", script])
+    out.trim()
+
+fn refused(option: text) -> text:
+    val line = "[2] " + cli_unenforced_restriction_error_v1(option)
+    line + "\n" + line
+
+describe "cs launchers and the restriction options":
+    it "refuses each option before anything starts":
+        val options = cli_options()
+        expect(options.len()).to_equal(10)
+        for launcher in ["cs", "caret_suite"]:
+            for option in options:
+                expect(launch(launcher, "team " + option + " 5")).to_equal(refused(option))
+            expect(launch(launcher, "--gui --time-limit=5")).to_equal(refused("--time-limit"))
+            # cs has no `--` separator.
+            expect(launch(launcher, "-- --sandbox")).to_equal(refused("--sandbox"))
+
+    it "starts cs with its own options and with words for a running cs":
+        for words in ["", "team --gui", "--ctl 8721 /launch codex --sandbox read-only", "--ctl=8721 /launch codex --sandbox",
+                "--monitor 8721 --read-only", "--screen 8721 --no-network"]:
+            val out = launch("cs", words)
+            expect(out).to_contain("[0] STARTED " + words)
+            expect(out).to_contain("cs_main.spl" + (if words == "": "" else: " " + words))
+            expect(out.contains("[2]")).to_equal(false)
+
+    it "carries the CLI's list in each launcher":
+        # cmd.exe is not here, so the Windows launchers are read, not run.
+        val expected = sorted_words(cli_options())
+        for pair in [["bin/caret", "for option in ", ";"], ["bin/cs.cmd", "for %%O in (", ")"], ["bin/caret_suite.cmd", "for %%O in (", ")"]]:
+            val parts = file_read(pair[0]).split(pair[1])
+            expect(parts.len()).to_equal(2)
+            expect(sorted_words(parts[1].split(pair[2])[0].split(" "))).to_equal(expected)
+        for launcher in ["bin/cs.cmd", "bin/caret_suite.cmd"]:
+            val source = file_read(launcher)
+            expect(source).to_contain("for %%S in (--ctl --monitor --screen) do if \"%%A\"==\"%%S\" goto restriction_done")
+            expect(source).to_contain(">&2 echo " + cli_unenforced_restriction_error_v1("%%A"))
+            # The check stands before the first start.
+            expect(source.split("%*")[0]).to_contain("\n:restriction_done")

@@ -1,0 +1,83 @@
+# @req REQ-01
+# The dispatcher's decision over a whole command line: which command owns the
+# options, and where the program's own arguments start
+# (cli_unenforced_restriction_options_2026-12-24).
+use std.spec.{describe, it, expect}
+use app.cli._CliMain.restriction_gate.{cli_command_line_restriction_v1}
+
+fn gate(args: [text]) -> text:
+    cli_command_line_restriction_v1(args)
+
+describe "restriction options on a whole command line":
+    it "refuses every registered command that runs a user's program and would drop the option":
+        for line in [["js", "p.js"], ["js", "-e", "1"], ["spy", "run", "p.spl"], ["spy", "sklee", "replay", "--file", "p.spl"],
+                ["mem", "trace", "p.spl"], ["mem", "gpu", "--sanitize", "memcheck"], ["game", "run"], ["game", "test"],
+                ["spm", "run", "build"], ["qemu", "record", "--kernel", "k.elf"], ["t32", "cmm", "s.cmm"], ["optimize", "p.spl", "--compare"],
+                ["run", "p.spl"], ["test", "a_spec.spl"], ["leak-check", "p.spl"]]:
+            expect(gate(line + ["--sandbox"])).to_equal("--sandbox")
+            expect(gate(line + ["--sandbox=1"])).to_equal("--sandbox")
+            expect(gate(line + ["--no-network=1"])).to_equal("--no-network")
+            expect(gate(line + ["--read-only=/tmp"])).to_equal("--read-only")
+
+    it "refuses the options cs would drop, not those of an agent program":
+        for option in ["--sandbox", "--no-network", "--sandbox=1", "--no-network=1", "--time-limit=5", "--memory-limit=1", "--fd-limit=9",
+                "--thread-limit=2", "--network-allow=a", "--network-block=a", "--read-only=/tmp", "--read-write=/tmp"]:
+            expect(gate(["cs", option])).to_equal(option.split("=")[0])
+            expect(gate(["cs", "team", "--gui", option])).to_equal(option.split("=")[0])
+        # cs has no separator: what follows -- starts no program of its own.
+        expect(gate(["cs", "--", "--sandbox"])).to_equal("--sandbox")
+        # The words after these go to a running cs, whose /launch hands them on.
+        expect(gate(["cs", "--ctl", "8721", "/launch", "claude", "--sandbox"])).to_equal("")
+        expect(gate(["cs", "--ctl=8721", "/launch", "codex", "--sandbox", "read-only"])).to_equal("")
+        for line in [["cs"], ["cs", "--help"], ["cs", "team", "--gui", "--backend", "gpu"], ["cs", "--gui-native"],
+                ["cs", "--demo-roster", "--capture-png", "/tmp/a.png"], ["cs", "--ui-access-port", "8721"],
+                ["cs", "--control-port", "8721"], ["cs", "--monitor", "8721", "--json"], ["cs", "--screen", "8721", "a"]]:
+            expect(gate(line)).to_equal("")
+
+    it "leaves the option alone where nothing is dropped":
+        # The words after the program name are that program's arguments.
+        expect(gate(["process", "spawn", "docker", "run", "--read-only", "img"])).to_equal("")
+        expect(gate(["task-daemon", "submit", "docker", "run", "--read-only", "img"])).to_equal("")
+        expect(gate(["workspace", "run", "--", "docker", "run", "--read-only", "img"])).to_equal("")
+        # These run no user program.
+        expect(gate(["perf", "record", "a_spec.spl", "c", "5", "--sandbox"])).to_equal("")
+        expect(gate(["ide", "a.spl", "--sandbox"])).to_equal("")
+        expect(gate(["browser", "--sandbox-status"])).to_equal("")
+        # The words of a cs /launch belong to the agent program, whose --sandbox
+        # is real.
+        expect(gate(["cs", "--ctl", "8765", "/launch", "codex", "--sandbox"])).to_equal("")
+
+    it "does not end at a -- that is the value of another option":
+        expect(gate(["--timeout", "--", "run", "f.spl", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["--jit-threshold", "--", "f.spl", "--read-only", "/tmp"])).to_equal("--read-only")
+        expect(gate(["--timeout", "--", "js", "p.js", "--no-network"])).to_equal("--no-network")
+        expect(gate(["--mode", "--", "test", "a_spec.spl", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["run", "--timeout", "--", "f.spl", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["run", "f.spl", "--link", "--", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["f.spl", "--link", "--", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["-c", "x", "--timeout", "--", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["mem", "trace", "p.spl", "-o", "--", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["spy", "run", "p.spl", "--session", "--", "--sandbox"])).to_equal("--sandbox")
+
+    it "refuses an option that another option takes as its value":
+        expect(gate(["--timeout", "--sandbox", "run", "f.spl"])).to_equal("--sandbox")
+        expect(gate(["f.spl", "--timeout", "--sandbox"])).to_equal("--sandbox")
+
+    it "still ends at the program's separator":
+        expect(gate(["run", "f.spl", "--", "--sandbox"])).to_equal("")
+        expect(gate(["f.spl", "--", "--sandbox"])).to_equal("")
+        expect(gate(["--timeout", "5", "run", "f.spl", "--", "--sandbox"])).to_equal("")
+        expect(gate(["mem", "trace", "p.spl", "--", "--sandbox"])).to_equal("")
+        expect(gate(["-c", "x", "--", "--sandbox"])).to_equal("")
+        # A direct script receives --timeout and --output itself; the next -- is the separator.
+        expect(gate(["f.spl", "--timeout", "--", "--sandbox"])).to_equal("")
+        expect(gate(["f.spl", "--output", "--", "--sandbox"])).to_equal("")
+
+    it "finds the owning command behind global options":
+        expect(gate(["--gc-log", "scv", "--read-only", "x"])).to_equal("")
+        expect(gate(["--timeout", "5", "scv", "--read-only", "x"])).to_equal("")
+        expect(gate(["--gc-log", "js", "p.js", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["--timeout", "scv", "run", "f.spl", "--sandbox"])).to_equal("--sandbox")
+        expect(gate(["--sandbox", "scv"])).to_equal("--sandbox")
+        expect(gate(["--gc-log", "--timeout", "5"])).to_equal("")
+        expect(gate([])).to_equal("")

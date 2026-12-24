@@ -1,0 +1,166 @@
+# A `defer` runs at the exits of its function, as a copy that the flat bridge
+# puts there (convert_nodes.spl, `defer_replay_stmts`). A name that is bound
+# again between the `defer` and the exit would be read there instead of the one
+# the `defer` was written with. This pass renames those later bindings and
+# their uses in the raw arena, before the function body is converted.
+use compiler.core.ast.{
+    STMT_DEFER, STMT_VAL_DECL, STMT_VAR_DECL, STMT_LAZY_VAL_DECL, STMT_BIND,
+    STMT_FOR, STMT_STATIC_FOR, stmt_get_tag, stmt_get_name, stmt_set_name,
+    arm_get_pattern, arm_get_guard, arm_get_body
+}
+use compiler.core.ast_expr.{
+    EXPR_IDENT, EXPR_CALL, EXPR_METHOD_CALL, EXPR_FIELD_ACCESS, EXPR_LAMBDA,
+    EXPR_FOR, EXPR_BLOCK, EXPR_LIST_COMP, EXPR_DICT_COMP, expr_get_tag, expr_get_str,
+    expr_get_left, expr_get_args, expr_owner_str_set
+}
+use compiler.core.ast_traversal.{
+    flat_stmt_child_exprs, flat_stmt_child_stmts, flat_stmt_child_arms,
+    flat_expr_child_exprs, flat_expr_child_stmts, flat_expr_child_arms
+}
+
+# A binding that got a private name; the last entry of a list wins.
+struct DeferShadowV1:
+    name: text
+    spelling: text
+
+# '$' cannot occur in a source identifier; `site` is unique per binding place.
+fn ds_inner(site: text, name: text) -> text: "__simple$inner_" + site + "_" + name
+
+fn ds_spelling(active: [DeferShadowV1], name: text) -> text:
+    var found = name
+    for shadow in active:
+        if shadow.name == name: found = shadow.spelling
+    found
+
+# The names a deferred statement or expression reads.
+fn ds_collect_expr(eid: i64, names: [text]) -> [text]:
+    var out = names
+    if expr_get_tag(eid) == EXPR_IDENT:
+        val name = expr_get_str(eid)
+        if name != "_" and name != "self" and not out.contains(name): out.push(name)
+    for child in flat_expr_child_exprs(eid): out = ds_collect_expr(child, out)
+    for child in flat_expr_child_stmts(eid): out = ds_collect_stmt(child, out)
+    for arm in flat_expr_child_arms(eid): out = ds_collect_arm(arm, out)
+    out
+
+fn ds_collect_stmt(sid: i64, names: [text]) -> [text]:
+    var out = names
+    for child in flat_stmt_child_exprs(sid): out = ds_collect_expr(child, out)
+    for child in flat_stmt_child_stmts(sid): out = ds_collect_stmt(child, out)
+    for arm in flat_stmt_child_arms(sid): out = ds_collect_arm(arm, out)
+    out
+
+fn ds_collect_arm(arm: i64, names: [text]) -> [text]:
+    var out = names
+    if arm_get_guard(arm) >= 0: out = ds_collect_expr(arm_get_guard(arm), out)
+    for child in arm_get_body(arm): out = ds_collect_stmt(child, out)
+    out
+
+fn ds_plus(active: [DeferShadowV1], name: text, site: text) -> [DeferShadowV1]:
+    active + [DeferShadowV1(name: name, spelling: ds_inner(site, name))]
+
+# A binder is one name or a destructuring "(a, b)".
+fn ds_binder_parts(binder: text) -> [text]:
+    if not binder.starts_with("("): return [binder]
+    var parts: [text] = []
+    for part in binder.replace("(", "").replace(")", "").split(","): parts.push(part.trim())
+    parts
+
+fn ds_bind(names: [text], active: [DeferShadowV1], binder: text, site: text) -> [DeferShadowV1]:
+    var out = active
+    for part in ds_binder_parts(binder):
+        if names.contains(part): out = ds_plus(out, part, site)
+    out
+
+fn ds_binder_text(names: [text], binder: text, site: text) -> text:
+    var parts: [text] = []
+    for part in ds_binder_parts(binder): parts.push(if names.contains(part): ds_inner(site, part) else: part)
+    if binder.starts_with("("): "(" + parts.join(if binder.contains(", "): ", " else: ",") + ")" else: parts[0]
+
+# Binders of a pattern. A callee, a variant and a type are no binders.
+fn ds_pattern(eid: i64, names: [text], active: [DeferShadowV1], site: text) -> [DeferShadowV1]:
+    if eid < 0: return active
+    var out = active
+    val tag = expr_get_tag(eid)
+    if tag == EXPR_IDENT:
+        val name = expr_get_str(eid)
+        if names.contains(name) and name.substring(0, 1).lower() == name.substring(0, 1):
+            expr_owner_str_set(eid, ds_inner(site, name))
+            return ds_plus(out, name, site)
+        return out
+    if tag == EXPR_FIELD_ACCESS: return out
+    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
+        val callee = expr_get_left(eid)
+        val is_type_test = tag == EXPR_CALL and expr_get_tag(callee) == EXPR_IDENT and expr_get_str(callee) == "__type_test"
+        var position = 0
+        for arg in expr_get_args(eid):
+            if position > 0 or not is_type_test: out = ds_pattern(arg, names, out, site)
+            position = position + 1
+        return out
+    for child in flat_expr_child_exprs(eid): out = ds_pattern(child, names, out, site)
+    out
+
+fn ds_arm(arm: i64, names: [text], active: [DeferShadowV1]) -> ():
+    val inner = ds_pattern(arm_get_pattern(arm), names, active, "a{arm}")
+    if arm_get_guard(arm) >= 0: ds_expr(arm_get_guard(arm), names, inner)
+    ds_block(arm_get_body(arm), names, inner)
+
+fn ds_expr(eid: i64, names: [text], active: [DeferShadowV1]) -> ():
+    val tag = expr_get_tag(eid)
+    val site = "e{eid}"
+    if tag == EXPR_IDENT:
+        val spelling = ds_spelling(active, expr_get_str(eid))
+        if spelling != expr_get_str(eid): expr_owner_str_set(eid, spelling)
+        return
+    var inner = active
+    var children = flat_expr_child_exprs(eid)
+    if tag == EXPR_LAMBDA:
+        for param in expr_get_args(eid): inner = ds_pattern(param, names, inner, site)
+    elif tag == EXPR_FOR or tag == EXPR_LIST_COMP or tag == EXPR_DICT_COMP:
+        # The iterable is read outside the binding.
+        val iterable = expr_get_left(eid)
+        ds_expr(iterable, names, active)
+        inner = ds_bind(names, active, expr_get_str(eid), site)
+        expr_owner_str_set(eid, ds_binder_text(names, expr_get_str(eid), site))
+        var rest: [i64] = []
+        for child in children:
+            if child != iterable: rest.push(child)
+        children = rest
+    # A block's value is read after its statements, a loop's condition before.
+    if tag == EXPR_BLOCK: inner = ds_block(flat_expr_child_stmts(eid), names, inner)
+    for child in children: ds_expr(child, names, inner)
+    for arm in flat_expr_child_arms(eid): ds_arm(arm, names, inner)
+    if tag != EXPR_BLOCK: ds_block(flat_expr_child_stmts(eid), names, inner)
+
+# Returns the bindings that hold after `sid` in the block around it.
+fn ds_stmt(sid: i64, names: [text], active: [DeferShadowV1]) -> [DeferShadowV1]:
+    val tag = stmt_get_tag(sid)
+    for child in flat_stmt_child_exprs(sid): ds_expr(child, names, active)
+    for arm in flat_stmt_child_arms(sid): ds_arm(arm, names, active)
+    val is_loop = tag == STMT_FOR or tag == STMT_STATIC_FOR
+    val is_binding = tag == STMT_VAL_DECL or tag == STMT_VAR_DECL or tag == STMT_LAZY_VAL_DECL or tag == STMT_BIND
+    if not is_loop and not is_binding:
+        ds_block(flat_stmt_child_stmts(sid), names, active)
+        return active
+    val binder = stmt_get_name(sid)
+    val inner = ds_bind(names, active, binder, "s{sid}")
+    stmt_set_name(sid, ds_binder_text(names, binder, "s{sid}"))
+    if is_loop:
+        ds_block(flat_stmt_child_stmts(sid), names, inner)
+        return active
+    inner
+
+fn ds_block(stmts: [i64], names: [text], active: [DeferShadowV1]) -> [DeferShadowV1]:
+    var inner = active
+    for sid in stmts: inner = ds_stmt(sid, names, inner)
+    inner
+
+# Entry: the top-level statements of one function. Without a `defer` nothing
+# is read or changed.
+@allow(primitive_api)  # reason: flat AST statement arena indices
+pub fn defer_rename_shadows(body: [i64]) -> ():
+    var names: [text] = []
+    var active: [DeferShadowV1] = []
+    for sid in body:
+        if names.len() > 0: active = ds_stmt(sid, names, active)
+        if stmt_get_tag(sid) == STMT_DEFER: names = ds_collect_stmt(sid, names)
