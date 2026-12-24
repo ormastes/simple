@@ -4,6 +4,14 @@ The Simple Dashboard CLI provides project monitoring and analytics: metrics coll
 
 For the `llm_dashboard` web login and Peer Base Pack bootstrap flow, including `SIMPLE_LLM_DASHBOARD_ADMIN_USER`, `SIMPLE_LLM_DASHBOARD_ADMIN_PASSWORD`, and `.build/llm_dashboard/auth` session storage, see [llm_dashboard_web_login.md](llm_dashboard_web_login.md).
 
+> **State on 2026-12-24.** The commands in this guide are not available.
+> `simple dashboard` is a deprecated alias of `simple agents`, the LLM agent
+> dashboard, which has no `collect`, `trends`, `export`, `compare`, `query`,
+> alert or config command. A line below that carries an option, such as
+> `--mode=full`, ends with exit code 2; one without starts the LLM dashboard.
+> The options that exist: `simple agents --help`. Record:
+> `dashboard_guide_describes_removed_commands_2026-12-24`.
+
 ---
 
 ## Quick Start
