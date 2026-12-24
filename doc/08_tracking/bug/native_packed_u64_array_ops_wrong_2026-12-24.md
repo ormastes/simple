@@ -31,11 +31,26 @@ A callback parameter of type `u64` also arrived as a signed word, so
   beside a `[u64]`.
 - `filter` on a `[u64]` gives a packed list.
 
-## Still tagged (read correctly by the typed accessors)
+- A number without a suffix (`xs[0] = 6`) is stored as the raw word. It was
+  stored tagged, and 6 was read back as 48. This was wrong before for a list
+  bound to a packed literal; the change above made more lists packed.
+- `a + b` of two `[u64]` is a copy of `a` with the elements of `b` appended
+  (`rt_array_copy`, `rt_array_extend_i64`). The result has the form of `a`, and
+  packed and tagged lists can be mixed. `rt_array_concat` gave an empty list for
+  a mixed pair.
+- `map` on a slice, and an untyped callback parameter on any `[u64]` (slice,
+  filter or map result, dict value), use the element type of the list. See
+  `native_u64_list_map_after_slice_or_filter_zero_2026-12-24`.
+
+## Still tagged (read, stored and joined correctly)
 
 A literal in an arm of an `if` or `match` expression, a dict value, and an inner
-list of a `[[u64]]`. `+` of such a list with a packed one depends on the runtime
-rule "the result has the form of the left list" (lane L16, C and Rust runtime).
+list of a `[[u64]]`. Comparison and interpolation of such a list are still wrong
+from 2^63 up: `native_tagged_u64_list_equality_and_print_2026-12-24`.
+
+The mixed append is right in the C runtime (`runtime_native.c`), which native
+programs link. The Rust and Simple runtimes copy the words without conversion
+until the repair of `rt_array_extend_i64` (lane L16) is in.
 
 `find`, `min`, `max`, `reduce`, `enumerate` and comprehensions over a `[u64]` are
 refused at compile time with a message, as on rc.78. `val h: [u64] = ["a"]` is
