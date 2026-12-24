@@ -519,15 +519,17 @@ static struct bytes elf_image(const char *marker, int machine, bool is64)
     write_u16(out.data, 18, (uint16_t)machine);
     write_u32(out.data, 20, 1);
     if (is64) {
-        write_u64(out.data, 24, 0x1000);
+        /* x86-64 programs may not use addresses below 1 GiB. */
+        uint64_t base = machine == 62 ? 0x40000000 : 0x1000;
+        write_u64(out.data, 24, base);
         write_u64(out.data, 32, 64);
         write_u16(out.data, 52, 64);
         write_u16(out.data, 54, 56);
         write_u16(out.data, 56, 1);
         write_u32(out.data, 64, 1);
         write_u32(out.data, 68, 5);
-        write_u64(out.data, 80, 0x1000);
-        write_u64(out.data, 88, 0x1000);
+        write_u64(out.data, 80, base);
+        write_u64(out.data, 88, base);
         write_u64(out.data, 96, out.len);
         write_u64(out.data, 104, out.len);
         write_u64(out.data, 112, 0x1000);
