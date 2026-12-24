@@ -46,10 +46,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    # The gates read committed bytes: Git takes path attributes from the empty
-    # tree for every command of this job, the checkout included, so no file is
-    # converted on its way to the working tree. The step after the checkout
-    # compares every checked-out file with its blob.
+    # The gates read committed bytes: every Git command of this job takes path
+    # attributes from the empty tree, and the step after the checkout compares
+    # each checked-out file with its blob.
     env:
       GIT_ATTR_SOURCE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
       GIT_ATTR_NOSYSTEM: '1'
@@ -182,25 +181,35 @@ jobs:
             tools/counterpart/sdk/c
           sparse-checkout-cone-mode: true
 
-      # `git archive` reads attributes from the archived tree whatever the
-      # environment says, so the same rule is also set for the repository.
-      # The comparison does not depend on either setting being honoured.
+      # The same rule is set for the repository, for commands that take
+      # attributes from a tree. The comparison holds without either setting.
       - name: Compare the checked-out files with their committed blobs
         shell: sh
         run: |
           set -eu
-          mkdir -p .git/info
+          t="$RUNNER_TEMP/checkout-bytes"
+          rm -rf "$t"
+          mkdir -p "$t" .git/info
           printf '%s\n' '* -text -eol -ident -filter -working-tree-encoding -export-ignore -export-subst' > .git/info/attributes
-          git -c core.quotePath=false ls-files -t --stage |
-            awk '{ tab = index($0, "\t"); p = substr($0, tab + 1); split(substr($0, 1, tab - 1), m, " ") }
-              m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print m[3] "\t" p }' > "$RUNNER_TEMP/checkout.want"
-          [ -s "$RUNNER_TEMP/checkout.want" ] || { echo "ERROR — nothing was checked (no checked-out file)"; exit 2; }
-          cut -f 2- "$RUNNER_TEMP/checkout.want" | git hash-object --no-filters --stdin-paths > "$RUNNER_TEMP/checkout.got"
-          want=$(wc -l < "$RUNNER_TEMP/checkout.want"); got=$(wc -l < "$RUNNER_TEMP/checkout.got")
-          [ "$want" -eq "$got" ] || { echo "ERROR — nothing was checked ($got of $want file(s) hashed)"; exit 2; }
-          paste "$RUNNER_TEMP/checkout.got" "$RUNNER_TEMP/checkout.want" |
-            awk -F '\t' '$1 != $2 { n++; if (n <= 10) print "::error::checked-out file differs from its blob: " $3 }
-              END { if (n) { print "FAIL — " n " checked-out file(s) differ from their blobs"; exit 1 } }'
+          git -c core.quotePath=false ls-files -t --stage > "$t/entries" ||
+            { echo "ERROR — nothing was checked (cannot list the index)"; exit 2; }
+          awk -v want="$t/want" '
+            { tab = index($0, "\t"); p = substr($0, tab + 1); split(substr($0, 1, tab - 1), m, " ") }
+            m[4] != "0" { bad = 1; next }
+            m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print m[3] "\t" p > want }
+            END { exit bad }' "$t/entries" ||
+            { echo "ERROR — nothing was checked (the index has unmerged entries)"; exit 2; }
+          [ -s "$t/want" ] || { echo "ERROR — nothing was checked (no checked-out file)"; exit 2; }
+          cut -f 2- "$t/want" > "$t/paths"
+          git hash-object --no-filters --stdin-paths < "$t/paths" > "$t/got" ||
+            { echo "ERROR — nothing was checked (a checked-out file is missing or unreadable)"; exit 2; }
+          want=$(wc -l < "$t/want")
+          got=$(wc -l < "$t/got")
+          [ "$want" -gt 0 ] && [ "$want" -eq "$got" ] ||
+            { echo "ERROR — nothing was checked ($got of $want file(s) hashed)"; exit 2; }
+          paste "$t/got" "$t/want" > "$t/pairs"
+          awk -F '\t' '$1 != $2 { n++; if (n <= 10) print "::error::checked-out file differs from its blob: " $3 }
+            END { if (n) { print "FAIL — " n " checked-out file(s) differ from their blobs"; exit 1 } }' "$t/pairs"
           echo "PASS — $want checked-out file(s) equal their blobs"
 
       # The event payload's base.sha can lag the base GitHub actually merged
