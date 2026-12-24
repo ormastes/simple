@@ -1,25 +1,7 @@
-#include <stdio.h>
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-RuntimeValue *runtime_array_items(RuntimeArray *array)
-{
-    return array->items;
-}
-
-RuntimeArray *runtime_array_from_abi(RuntimeValue value)
-{
-    return IS_HEAP(value) ? DECODE_PTR(value) : NULL;
-}
-
-RuntimeValue rt_value_to_string(RuntimeValue value)
-{
-    if (value & TAG_MASK) return value;
-    char number[24];
-    snprintf(number, sizeof number, "%lld", (long long)(value >> 3));
-    return rt_string_from_cstr(number);
-}
 
 RuntimeValue rt_string_from_cstr(const char *text)
 {
@@ -60,11 +42,6 @@ RuntimeValue rt_string_concat(RuntimeValue left, RuntimeValue right)
     return ENCODE_PTR(out);
 }
 
-RuntimeString *decode_string(RuntimeValue value)
-{
-    return (RuntimeString *)DECODE_PTR(value);
-}
-
 RuntimeValue rt_array_new(RuntimeValue capacity)
 {
     uint32_t cap = (uint32_t)(capacity >> 3);
@@ -98,6 +75,14 @@ RuntimeValue rt_string_slice(RuntimeValue value, RuntimeValue start, RuntimeValu
     return ENCODE_PTR(out);
 }
 
+RuntimeValue rt_value_to_string(RuntimeValue value)
+{
+    if (value & TAG_MASK) return value;
+    char number[24];
+    snprintf(number, sizeof number, "%lld", (long long)(value >> 3));
+    return rt_string_from_cstr(number);
+}
+
 static RuntimeValue text_array(RuntimeValue *items, uint32_t len)
 {
     RuntimeArray *array = calloc(1, sizeof(*array));
@@ -119,11 +104,6 @@ static void expect_text(RuntimeValue value, const char *expected)
 
 int main(void)
 {
-    uint8_t raw[] = { 7, 200 };
-    RuntimeValue packed = text_array((RuntimeValue *)(void *)raw, 2);
-    ((RuntimeArray *)DECODE_PTR(packed))->hdr.gc_flags = BYTE_PACKED;
-    assert(strcmp(decode_string(rt_array_join(packed, rt_string_from_cstr(",")))->data, "7,200") == 0);
-
     RuntimeValue items[] = {
         rt_string_from_cstr("DB"),
         rt_string_from_cstr("FS"),
@@ -169,6 +149,11 @@ int main(void)
     expect_text(rt_char_from_code(70), "F");
     expect_text(rt_char_from_code(124), "|");
     expect_text(rt_char_from_code(52), "4");
+
+    uint8_t raw[] = { 7, 200 };
+    RuntimeValue packed = text_array((RuntimeValue *)(void *)raw, 2);
+    ((RuntimeArray *)DECODE_PTR(packed))->hdr.gc_flags = BYTE_PACKED;
+    assert(strcmp(decode_string(rt_array_join(packed, rt_string_from_cstr(",")))->data, "7,200") == 0);
 
     return 0;
 }
