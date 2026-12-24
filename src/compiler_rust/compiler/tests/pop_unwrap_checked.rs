@@ -87,3 +87,29 @@ fn pop_unwrap_fixture_executes_in_jit() {
     let result = unsafe { jit.call_i64_void("main").expect("fixture execution") };
     assert_eq!(result, 0, "pop/unwrap/coalesce fixture failed at case {result}");
 }
+
+/// A user enum element is its own unwrapped value: its payload must not be read.
+/// Regression: doc/08_tracking/bug/seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25.md
+#[test]
+fn accessor_unwrap_keeps_a_user_enum_element() {
+    let source = r#"
+struct Leaf:
+    id: i64
+enum Node:
+    Expr(node: Leaf)
+    Stmt(node: Leaf)
+fn pop_enum(input: [Node]) -> Node:
+    var xs = input
+    xs.pop().unwrap()
+fn first_enum(xs: [Node]) -> Node:
+    xs.first().unwrap()
+fn last_enum(xs: [Node]) -> Node:
+    xs.last().unwrap()
+"#;
+    let module = lower(source);
+    for name in ["pop_enum", "first_enum", "last_enum"] {
+        let function = module.functions.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(call_count(function, "rt_unwrap_or_trap"), 1, "{name}: {function:?}");
+        assert_eq!(call_count(function, "rt_enum_payload"), 0, "{name}: {function:?}");
+    }
+}
