@@ -34,6 +34,7 @@ use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_sy
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
 use compiler.mir._MirLoweringExpr.element_equality_v1.*
 use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 # MIR Lowering - Expression Lowering
 #
 # Expression lowering from HIR to MIR:
@@ -8641,6 +8642,17 @@ impl MirLowering:
         # cannot dispatch (as_cast_trait_to_trait_unsupported_natively).
         if not conversion_call and self.native_trait_owner_for_type(target) != "":
             return self.lower_native_trait_as(operand_local, operand, target, span, false)
+        # `(xs.last() as i64)`: a scalar option converts its payload, and an absent
+        # one stops the program. Read as an enum it gave the discriminant 0.
+        var opened_option = false
+        if self.kept_exists_int_locals.contains(operand_local.id):
+            # A kept `x.?` cast to bool is its truth, also for an absent `x`.
+            match target.kind:
+                case HirTypeKind.Bool: return self.kept_exists_truth_v1(operand_local)
+                case _: ()
+        if hir_type_is_plain_scalar(target) and self.local_is_declared_scalar_optional(operand_local):
+            operand_local = self.option_scalar_payload_via(operand_local, "rt_unwrap_or_trap")
+            opened_option = true
         val mir_target = self.lower_type(target)
         var target_is_integer = false
         match target.kind:
@@ -8662,7 +8674,7 @@ impl MirLowering:
         # receiver -> ud2/SIGILL, which is what killed Stage 3 here (rc 132).
         # lower_index_expr_from_hir above already pairs the flag with an
         # explicit `!= nil` test for exactly this reason; mirror it.
-        if operand.has_type_ and operand.type_ != None:
+        if not opened_option and operand.has_type_ and operand.type_ != None:
             match operand.type_.kind:
                 case HirTypeKind.Named(symbol, _):
                     val enum_name = self.symbols.symbol_name_scalar_raw(symbol.id)
@@ -9426,6 +9438,12 @@ impl MirLowering:
         acc_local
 
     me lower_binary_expr(expr_value: HirExpr, op: HirBinOp, left: HirExpr, right: HirExpr) -> LocalId:
+        # `d == [1, "x"]` for a `list` d: the literal is a list, nobody can write its type there.
+        if op == HirBinOp.Eq or op == HirBinOp.NotEq:
+            if self.is_untyped_literal_beside_list_v1(right, left):
+                return self.lower_binary_expr(expr_value, op, left, self.literal_in_list_slot_v1(right, Some(HirType(kind: HirTypeKind.Any, span: right.span))))
+            if self.is_untyped_literal_beside_list_v1(left, right):
+                return self.lower_binary_expr(expr_value, op, self.literal_in_list_slot_v1(left, Some(HirType(kind: HirTypeKind.Any, span: left.span))), right)
 
         # A qualified enum variant on the RHS of `is` names a PATTERN, not a
         # value to construct.  Lowering `E.A` through the ordinary Field path
