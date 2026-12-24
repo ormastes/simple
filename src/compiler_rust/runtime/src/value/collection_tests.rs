@@ -621,6 +621,35 @@ fn test_typed_words_i64_push_uses_signed_heap_int_when_unpacked() {
 }
 
 #[test]
+fn extend_re_encodes_every_element_when_the_layouts_differ() {
+    use super::{rt_array_new_with_cap_u64, rt_typed_words_u64_push};
+    // 0: tagged values, 1: raw bytes, 2: raw words
+    let list = |layout: i64, items: &[i64]| {
+        let array = match layout {
+            1 => rt_byte_array_new(1),
+            2 => rt_array_new_with_cap_u64(1),
+            _ => rt_array_new(1),
+        };
+        for item in items {
+            if layout == 2 {
+                assert!(rt_typed_words_u64_push(array, *item));
+            } else {
+                assert!(rt_array_push(array, RuntimeValue::from_int(*item)));
+            }
+        }
+        array
+    };
+    for dst_layout in 0..3 {
+        for src_layout in 0..3 {
+            let dst = list(dst_layout, &[9]);
+            assert!(rt_array_extend_i64(dst, list(src_layout, &[8, 195, 255, 0, 16]), 5));
+            let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+            assert_eq!(got, [9, 8, 195, 255, 0, 16], "layouts {dst_layout} <- {src_layout}");
+        }
+    }
+}
+
+#[test]
 fn test_byte_array_packed_storage_fast_path() {
     let array = rt_byte_array_new(2);
     let second = rt_byte_array_new(1);
