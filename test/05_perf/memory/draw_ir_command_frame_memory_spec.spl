@@ -10,8 +10,8 @@ desktop, whose kernel heap frees no struct, lost its memory to redraws.
 Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/draw_ir_command_frame_memory_spec.spl`
 """
 use std.spec.{describe, it, expect}
-use common.ui.draw_ir.{DrawIrCommand, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect}
-use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use common.ui.draw_ir.{DrawIrCommand, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_image_command, draw_ir_rect}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images, engine2d_resolved_draw_ir_image, Engine2dResolvedDrawIrImage}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.nogc_sync_mut.io_runtime.{file_read}
@@ -20,13 +20,14 @@ fn rss_kb() -> i64:
         if line.starts_with("VmRSS:"):
             return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
     -1
-fn draws(eng0: Engine2D, count: i32, frames: i64) -> i64:
-    var eng = eng0
+fn draws(eng: Engine2D, count: i32, frames: i64) -> i64:
     var cmds: [DrawIrCommand] = []
     var i = 0
     while i < count:
         cmds.push(draw_ir_rect("r", (i * 5) % 60, (i * 7) % 44, 4, 4, 0xff102030u32))
         i = i + 1
+    kept_per_frame(eng, cmds, [], frames)
+fn kept_per_frame(eng: Engine2D, cmds: [DrawIrCommand], images: [Engine2dResolvedDrawIrImage], frames: i64) -> i64:
     val scene = draw_ir_composition("s", "s", "cpu", [
         draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, 64, 48, 0, 1000, true), cmds)])
     var start: i64 = 0
@@ -34,7 +35,7 @@ fn draws(eng0: Engine2D, count: i32, frames: i64) -> i64:
     while n < frames + 5:
         if n == 5:
             start = rss_kb()
-        val r = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+        val r = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, images)
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(r.pixels)
         n = n + 1
@@ -51,3 +52,11 @@ describe "a frame of many commands on the software lane":
         print "[command-memory] kept_kb_per_frame commands_30={few} commands_120={many}"
         expect(few < 30 * 40).to_equal(true)
         expect(many < 120 * 40).to_equal(true)
+
+    it "keeps no copy of a window's picture":
+        # 512x512 pixels of 8 bytes: a copy per frame is 2048 KB.
+        val eng = Engine2D.create_with_backend(64, 48, "software")
+        val picture = engine2d_resolved_draw_ir_image("p", 512, 512, [0xff405060u32; 262144])
+        val kept = kept_per_frame(eng, [draw_ir_image_command("i", 0, 0, 512, 512, "p", [])], [picture], 40)
+        print "[picture-memory] kept_kb_per_frame={kept}"
+        expect(kept < 512).to_equal(true)

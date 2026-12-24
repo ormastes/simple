@@ -5,7 +5,8 @@ use std.io_runtime.{file_read}
 use compiler.driver.driver_build.native_mir_fork_v1.{
     native_mir_fork_set_persistent_worker_v1,
     native_mir_fork_persistent_exit_code_v1,
-    native_mir_fork_exit_v1
+    native_mir_fork_exit_v1,
+    native_mir_fork_shard_ended_in_process_v1
 }
 
 describe "direct file-worker in-process unit persistent exit guard":
@@ -32,3 +33,21 @@ describe "direct file-worker in-process unit persistent exit guard":
         expect(direct_src).to_contain("build_session_end_reset_globals_v1()")
         val session_src = file_read("src/compiler/80.driver/session/build_session.spl")
         expect(session_src).to_contain("pub fn build_session_end_reset_globals_v1():")
+
+    it "knows a shard that ended inside this process from a linking build":
+        native_mir_fork_set_persistent_worker_v1(true)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(false)
+        native_mir_fork_exit_v1(0)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(true)
+        native_mir_fork_set_persistent_worker_v1(false)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(false)
+
+    it "asks for no linked output after such a shard, and still asks a linking build":
+        val phase_src = file_read("src/compiler/80.driver/driver_orchestration.spl")
+        expect(phase_src).to_contain("if aot_result.is_success() and native_noop_eligible and not native_mir_fork_shard_ended_in_process_v1():")
+        val cli_src = file_read("src/app/io/_CliCompile/compile_targets.spl")
+        val ended = cli_src.index_of("if native_mir_fork_shard_ended_in_process_v1():")
+        val checked = cli_src.index_of("if not _cli_file_exists_impl(staged_output):")
+        expect(ended >= 0).to_equal(true)
+        expect(ended < checked).to_equal(true)
+        expect(cli_src).to_contain("produced no fresh output binary")
