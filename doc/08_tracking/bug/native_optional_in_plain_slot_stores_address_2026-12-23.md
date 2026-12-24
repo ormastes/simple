@@ -1,6 +1,6 @@
 # Native: an optional value stored in a plain slot leaves the address of the option box there
 
-**Status:** open (P1). Repaired in source by `4b30fd53acb` except for one case, reopened 2026-12-24: an optional pushed into a `list` and read with `get`.
+**Status:** VERIFICATION PENDING. Repaired in source by `4b30fd53acb`, and the last case, an optional pushed into a `list` and read with `get`, by PR #20325 (`03cbe100340`). Waits for a Stage 2 with that merge.
 
 - **Found:** 2026-12-23, beside `untyped_var_collection_binding_loses_identity_2026-10-10`
 - **Component:** `src/compiler/50.mir/mir_lowering_stmts.spl`, field assignment (line 3447)
