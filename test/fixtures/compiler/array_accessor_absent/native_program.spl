@@ -1,0 +1,94 @@
+# Lower a program with this tree's compiler, link it with this tree's C runtime and run it.
+use std.spec.{expect}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable, host_arch, host_os, file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val AA_UNITS = ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]
+var AA_WORK = ""
+
+fn aa_lower(source: text) -> text:
+    val ast = parse_full_frontend(source, "aa.spl", "aa", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("aa.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    # The driver registers defaults and declared types in this pass.
+    mir_lowering.prescan_module_struct_names({"aa": hir}, "aa")
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create("aa", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn aa_ir(source: text) -> text:
+    """Lowered for the runtime bundle that native-build links, but with plain
+    closures: the thread pool's closure units are not linked here."""
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    env_set("SIMPLE_NATIVE_POOL_I64_RETURN_ABI", "0")
+    val ir = aa_lower(source)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    env_set("SIMPLE_NATIVE_POOL_I64_RETURN_ABI", "")
+    ir
+
+fn aa_work_dir() -> text:
+    cwd_process() + "/build/test/" + AA_WORK
+
+pub fn aa_build_runtime(directory: text) -> text:
+    """Compile the C runtime once into a directory of the calling spec, since two
+    specs may run at once; "" or the compiler's error."""
+    AA_WORK = directory
+    val root = cwd_process()
+    expect(dir_create_all(aa_work_dir())).to_equal(true)
+    for unit in AA_UNITS:
+        val (_, err, code) = process_run_timeout(find_clang_portable(), ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+            "-ffunction-sections", "-fdata-sections", "-c", root + "/src/runtime/" + unit + ".c", "-o", aa_work_dir() + "/" + unit + ".o"], 150000)
+        if code != 0:
+            return "clang: " + err
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    expect(file_write(aa_work_dir() + "/shim.c", shim)).to_equal(true)
+    ""
+
+pub fn aa_run(source: text) -> text:
+    """Exit-checked stdout of the native program."""
+    val ir = aa_ir(source)
+    if not ir.contains("define "):
+        return ir
+    val base = aa_work_dir() + "/program"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    var args = ["-O1", "-w", base + ".ll", aa_work_dir() + "/shim.c"]
+    for unit in AA_UNITS:
+        args.push(aa_work_dir() + "/" + unit + ".o")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val (_, link_error, link_code) = process_run_timeout(find_clang_portable(), args, 150000)
+    if link_code != 0:
+        return "clang: " + link_error
+    val (out, err, code) = process_run_timeout(base + ".exe", [], 60000)
+    if code != 0: "exit {code} after: {out}{err}" else: out
+
+pub fn aa_expect_stop(source: text, message: text):
+    val stopped = aa_run(source)
+    expect(stopped).to_start_with("exit ")
+    expect(stopped).to_contain(message)
+    expect(stopped.contains("bad")).to_equal(false)
