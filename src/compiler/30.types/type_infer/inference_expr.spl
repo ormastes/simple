@@ -838,6 +838,48 @@ impl HmInferContext:
         if branch.has:
             self.note_option_into_plain_v1("branch", branch.value, given, declared)
 
+    me note_option_operand_v1(op: HirBinOp, value: HirExpr, given: HirType):
+        """`o + 1` with `o: T?` reads the `T` and stops the program when it is
+        absent (decision 34). `[W-OPTION-OPERAND]` counts these places before
+        that is an error. Not reported: an operand proven present, and an
+        accessor of an array, whose untested result is the element (decision
+        21); `d.get(k)` is a `T?` like any other."""
+        val sign = match op:
+            case Add: "+"
+            case Sub: "-"
+            case Mul: "*"
+            case Div: "/"
+            case Mod: "%"
+            case Pow: "**"
+            case Lt: "<"
+            case LtEq: "<="
+            case Gt: ">"
+            case GtEq: ">="
+            case BitAnd: "&"
+            case BitOr: "|"
+            case BitXor: "^"
+            case Shl: "<<"
+            case Shr: ">>"
+            case _: ""
+        if sign == "": return
+        match given.kind:
+            case Optional(_) | Infer(_, _): pass
+            case Named(_, type_args):
+                if type_args.len() != 1: return
+            case _: return
+        val inner = self.optional_key_inner(given)
+        if inner.is_none(): return
+        if self.narrowing.is_present(local_symbol_id_v1(value)): return
+        if val container = self.container_read_type_v1(value):
+            match container.kind:
+                case Dict(_, _): pass
+                case _: return
+        var at = value.span
+        if at.line <= 0:
+            if val statement = self.statement_span: at = statement
+        val payload: HirType = inner.unwrap()
+        self.report_array_elem_message("[W-OPTION-OPERAND] an operand of `{sign}` has the type `{self.nil_compare_type_name(payload)}?` in function `{self.current_fn_name}`: the program stops here when it is absent, and this becomes an error; open it (`if val v = x`, `x ?? default`, `x.unwrap()`)", at)
+
     fn option_payload_fits_v1(payload: HirType, target: HirType) -> bool:
         match payload.kind:
             case HirTypeKind.Int(_, _):
@@ -849,21 +891,26 @@ impl HmInferContext:
         tag != "" and tag == self.option_arg_kind_tag(target)
 
     me option_from_container_v1(value: HirExpr) -> bool:
+        self.container_read_type_v1(value).is_some()
+
+    me container_read_type_v1(value: HirExpr) -> HirType?:
+        """The container whose `pop`/`first`/`last`/`get` gave `value`."""
         match value.kind:
-            case Var(symbol): self.container_read_locals.contains_key(symbol.id)
-            case NamedVar(symbol, _): self.container_read_locals.contains_key(symbol.id)
+            case Var(symbol): self.container_read_locals.get(symbol.id)
+            case NamedVar(symbol, _): self.container_read_locals.get(symbol.id)
             case MethodCall(receiver, method, _, _):
-                if not (method == "pop" or method == "first" or method == "last" or method == "get"): return false
+                if not (method == "pop" or method == "first" or method == "last" or method == "get"): return None
                 val mark = self.errors.len()
                 val receiver_ty = self.synthesize_expr(receiver)
                 self.keep_census_since_v1(mark)
                 match receiver_ty:
                     case Ok(ty):
-                        match self.resolve(ty).kind:
-                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: true
-                            case _: false
-                    case Err(_): false
-            case _: false
+                        val held: HirType = self.resolve(ty)
+                        match held.kind:
+                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: Some(held)
+                            case _: None
+                    case Err(_): None
+            case _: None
 
     fn imported_record_type_v1(value: HirExpr) -> HirType?:
         """The type of `P(..)` for an imported struct or class `P`, whose check
@@ -881,7 +928,7 @@ impl HmInferContext:
             case _: None
 
     me keep_census_since_v1(mark: i64):
-        """Drop what was reported since `mark`, except the lines of the two
+        """Drop what was reported since `mark`, except the lines of the
         counted optional warnings."""
         if self.errors.len() <= mark: return
         val named = self.error_fn_names.len() == self.errors.len()
@@ -890,7 +937,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-DICT-OPTIONAL-KEY]")
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -1571,6 +1618,8 @@ impl HmInferContext:
                                 # Report it here with the declared type and a span;
                                 # the generic unification mismatch that used to fire
                                 # carried span 0:0 and named neither rule nor type.
+                                self.note_option_operand_v1(op, left, left_ty)
+                                self.note_option_operand_v1(op, right, right_ty)
                                 val mixed_sign_code = match op:
                                     case Div: 1
                                     case Mod: 2
@@ -1656,6 +1705,13 @@ impl HmInferContext:
                         val _ = self.errors.pop()
                         if self.error_fn_names.len() > self.errors.len():
                             val _ = self.error_fn_names.pop()
+                    if method == "__plus_merge__" and args.len() == 1:
+                        # The parser's spelling of `x = x + y`.
+                        val merge_mark = self.errors.len()
+                        val sides = (self.synthesize_expr(receiver), self.synthesize_expr(args[0].value))
+                        self.keep_census_since_v1(merge_mark)
+                        if val receiver_ty = sides.0.ok(): self.note_option_operand_v1(HirBinOp.Add, receiver, receiver_ty)
+                        if val added_ty = sides.1.ok(): self.note_option_operand_v1(HirBinOp.Add, args[0].value, added_ty)
                     self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access

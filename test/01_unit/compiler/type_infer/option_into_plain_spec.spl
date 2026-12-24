@@ -53,6 +53,50 @@ fn op_places(body: text) -> text:
     val receipt = op_receipt(op_source(body))
     if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: op_places_of(receipt.warnings)
 
+fn op_operands(body: text) -> text:
+    """The operator and the type of every [W-OPTION-OPERAND]."""
+    val receipt = op_receipt(op_source(body))
+    if receipt.errors.len() > 0: return "errors: " + receipt.errors.join(" ")
+    var out = ""
+    for line in receipt.warnings:
+        val parts = line.split("[W-OPTION-OPERAND] an operand of `")
+        if parts.len() > 1:
+            val words = parts[1].split("`")
+            out = out + words[0] + " " + words[2] + ";"
+    out
+
+describe "an optional value as an operand":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+
+    it "is reported on either side of an arithmetic or ordering operator":
+        expect(op_operands("    o + 1")).to_equal("+ i64?;")
+        expect(op_operands("    1 * o")).to_equal("* i64?;")
+        expect(op_operands("    if o < 3: 1 else: 0")).to_equal("< i64?;")
+        expect(op_operands("    val r = t + \"a\"\n    0")).to_equal("+ text?;")
+
+    it "is reported for a dictionary read, direct and through a binding":
+        expect(op_operands("    d.get(\"a\") + 1")).to_equal("+ i64?;")
+        expect(op_operands("    val g = d.get(\"a\")\n    g + 1")).to_equal("+ i64?;")
+
+    it "is reported for the place of a compound assignment and for `x = x + y`":
+        expect(op_operands("    var q: i64? = o\n    q += 1\n    0")).to_equal("+ i64?;")
+        expect(op_operands("    var r = \"\"\n    r = r + t\n    0")).to_equal("+ text?;")
+
+    it "is silent for an operand that is opened, proven present or an element of an array":
+        expect(op_operands("    (o ?? 0) + 1")).to_equal("")
+        expect(op_operands("    if o.is_none(): return 0\n    o + 1")).to_equal("")
+        expect(op_operands("    val k = xs.last()\n    k + 1")).to_equal("")
+        expect(op_operands("    xs.first() + 1")).to_equal("")
+
+    it "is silent where the operator tests the option":
+        expect(op_operands("    if o == nil: 1 else: 0")).to_equal("")
+        expect(op_operands("    o ?? 3")).to_equal("")
+
+    it "is a warning of an explicit check as well":
+        val checked = simple_semantic_check_source(op_source("    val r = t + \"a\"\n    0"), "op.spl")
+        expect(checked.warnings.filter(\w: w.contains("[W-OPTION-OPERAND]")).len()).to_equal(1)
+
 describe "an optional value at a place of the plain type":
     before_each:
         env_set("SIMPLE_OPTION_CENSUS", "1")

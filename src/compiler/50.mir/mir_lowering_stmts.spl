@@ -3100,7 +3100,8 @@ impl MirLowering:
                             packed_literal = self.lower_assigned_u64_array_lit_v1(target, stored)
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val lowered_value: LocalId = packed_literal ?? self.lower_assigned_value_v1(target, op.?, stored)
-                        val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, lowered_value, list_slot) ?? lowered_value
+                        val operand_value: LocalId = if op.?: self.open_operand_v1(stored, lowered_value) else: lowered_value
+                        val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, operand_value, list_slot) ?? operand_value
                         self.lower_assign(target, op, value_local, stored.kind)
                         if val list_local = declared_list:
                             if self.find_local_hir_type(value_local.id).is_none():
@@ -3232,6 +3233,11 @@ impl MirLowering:
             if op.?:
                 # Compound assignment (x += y etc.)
                 val assign_op = op.unwrap()
+                if val slot_type = self.find_local_hir_type(local.id):
+                    if val combined = self.lower_optional_compound_v1(local, slot_type, assign_op, value_local, self.hir_kind_is_nonzero_int_literal_v1(value_kind)):
+                        # The slot stays a `T?`: also when this line does not run.
+                        self.lower_assign_var(symbol_id, None, combined, span, value_kind)
+                        return
                 # `+=` on an array extends the local in place and on text
                 # concatenates (lower_compound_combine); either way the local
                 # keeps its kind, so its markers must survive the write.
@@ -3704,7 +3710,8 @@ impl MirLowering:
                 if op.? and not is_bitfield:
                     # Read-modify-write through the same (receiver, field_index)
                     # place the emit_set_field below writes to.
-                    val current_type = self.compound_field_mir_type(base, receiver, field_index, value_local)
+                    val optional_slot = self.optional_field_slot_v1(base, receiver, field_index)
+                    val current_type = if val slot = optional_slot: self.lower_type(slot) else: self.compound_field_mir_type(base, receiver, field_index, value_local)
                     val place_tagged = self.field_holds_tagged_param_word_v1(base, receiver, field_index)
                     var b_load = self.builder
                     var current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, if place_tagged: MirType.i64() else: current_type)
@@ -3722,7 +3729,12 @@ impl MirLowering:
                     elif self.field_is_declared_any_v1(base, receiver, field_index):
                         self.mark_runtime_value_local(current_local.id)
                         self.remember_local_hir_type(current_local.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
-                    rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
+                    val nonzero_rhs = self.hir_kind_is_nonzero_int_literal_v1(value_kind)
+                    rhs_value = if val slot = optional_slot:
+                        self.remember_local_hir_type(current_local.id, slot, 0, 0)
+                        self.lower_optional_compound_v1(current_local, slot, op.unwrap(), value_local, nonzero_rhs) ?? value_local
+                    else:
+                        self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, nonzero_rhs)
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
                 if val owner_name = field_owner:
@@ -3783,6 +3795,9 @@ impl MirLowering:
             case Index(base, index):
                 # Index assignment: arr[i] = value
                 # Lower to runtime call: rt_array_set(arr, index, value)
+                if val element_op = op:
+                    if self.lower_optional_element_compound_v1(target, element_op, value_local, value_kind):
+                        return
                 val receiver: LocalId = self.lower_expr(base)
                 # Dict handles insert via rt_dict_set with a tagged key, NOT the
                 # raw rt_array_set/GEP path below (which treats the string key as
@@ -5410,6 +5425,18 @@ impl MirLowering:
         match slot.kind:
             case MirTypeKind.Bool | MirTypeKind.Char: true
             case _: false
+
+    me optional_field_slot_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> HirType?:
+        """The declared type of a field when it is a `T?`."""
+        if val owner = self.resolve_base_struct_name(base, receiver):
+            if self.struct_field_hir_type.contains(owner):
+                val types: [HirType] = self.struct_field_hir_type[owner]
+                if field_index >= 0 and field_index < types.len():
+                    val declared = types[field_index]
+                    match declared.kind:
+                        case HirTypeKind.Optional(_): return Some(declared)
+                        case _: ()
+        None
 
     me lower_compound_combine(current: LocalId, op: HirAssignOp, rhs: LocalId, type_: MirType, rhs_nonzero_const: bool) -> LocalId:
         """Read-modify-write core of `place <op>= rhs`.

@@ -3,7 +3,9 @@
 # `val p = xs.pop()` has the type `T?` when a presence test names `p` anywhere
 # in its scope, closures included, or when `p` goes to a place that accepts an
 # absence: a parameter, a field, a result, a binding or an element of type `T?`,
-# `any` or a type parameter. Otherwise it is a place of type `T` and an empty
+# a parameter of type `any` or a type parameter. An element of a list or
+# dictionary without a declared element type is no such place: it is read back
+# far from here, where nobody tests it. Otherwise it is a place of type `T` and an empty
 # array stops the program at the binding. A place of unknown type accepts it:
 # the option then stops where a plain `T` is needed.
 use compiler.hir.hir_definitions.*
@@ -43,7 +45,7 @@ pub fn hir_optional_use_symbols_v1(body: HirBlock, result: HirType, symbols: Sym
                             if target_id >= 0 and hir_type_is_unknown(place):
                                 for source in value_symbols(value): copies.push((target_id, source))
                             else:
-                                optional_values = absent_parts(value, place)
+                                optional_values = if hir_target_is_element(target): element_parts(value, place) else: absent_parts(value, place)
                     case _: ()
             case _: ()
         for value in optional_values:
@@ -74,6 +76,23 @@ fn hir_type_accepts_absence(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
         case _: false
+
+fn hir_element_accepts_absence(element: HirType) -> bool:
+    """An element of a list or dictionary: only a written `T?` accepts it."""
+    match element.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
+fn hir_target_is_element(target: HirExpr) -> bool:
+    match target.kind:
+        case HirExprKind.Index(_, _): true
+        case _: false
+
+fn element_parts(value: HirExpr, element: HirType) -> [HirExpr]:
+    """`absent_parts` for an element: `out[0] = p` in a `list` stores the element."""
+    match element.kind:
+        case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: []
+        case _: absent_parts(value, element)
 
 fn value_symbols(value: HirExpr) -> [i64]:
     """The variables whose value `value` hands on, through branches and blocks."""
@@ -117,15 +136,17 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
                 val listed = args.enumerate().map(\a: (if a.1.has_name: a.1.name else: field_name_at(field_names[owner], a.0), a.1.value))
                 return absence_fields(listed, field_names[owner], field_types[owner])
             absence_arguments(args, callee_parameter_types(callee, symbols))
-        case HirExprKind.MethodCall(receiver, _, args, resolution):
+        case HirExprKind.MethodCall(receiver, called, args, resolution):
             match resolution:
                 case MethodResolution.InstanceMethod(_, method) | MethodResolution.TraitMethod(_, method) | MethodResolution.FreeFunction(method) | MethodResolution.StaticMethod(_, method):
                     absence_arguments(args, method_parameter_types(method.id, args.len(), symbols))
                 case _:
                     # `ys.push(p)`: the element type decides.
                     val plain = match place_type(receiver, symbols).kind:
-                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): not hir_type_accepts_absence(element)
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): not hir_element_accepts_absence(element)
                         case HirTypeKind.Str | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+                        # `var out = []` has no type here.
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: called == "push" or called == "append" or called == "insert"
                         case _: false
                     if plain: [] else: absence_arguments(args, None)
         case HirExprKind.StaticCall(_, _, args, resolution):
@@ -154,11 +175,11 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
             parts
         case HirExprKind.ArrayLit(elements, declared):
             if val element = declared:
-                if hir_type_accepts_absence(element): return elements
+                if hir_element_accepts_absence(element): return elements
             []
         case HirExprKind.DictLit(entries, _, declared):
             if val element = declared:
-                if hir_type_accepts_absence(element): return entries.map(\e: e.1)
+                if hir_element_accepts_absence(element): return entries.map(\e: e.1)
             []
         case _: []
 
@@ -183,12 +204,12 @@ fn absent_parts(value: HirExpr, slot: HirType) -> [HirExpr]:
             case HirExprKind.ArrayLit(elements, _):
                 match inner.kind:
                     case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                        for part in elements: found = found + absent_parts(part, element)
+                        for part in elements: found = found + element_parts(part, element)
                     case _: ()
             case HirExprKind.DictLit(entries, _, _):
                 match inner.kind:
                     case HirTypeKind.Dict(_, entry):
-                        for part in entries: found = found + absent_parts(part.1, entry)
+                        for part in entries: found = found + element_parts(part.1, entry)
                     case _: ()
             case HirExprKind.TupleLit(elements):
                 match inner.kind:

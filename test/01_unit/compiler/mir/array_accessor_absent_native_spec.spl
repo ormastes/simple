@@ -57,6 +57,18 @@ val AA_PLACES = [
     ("a pushed value", "    var b: [i64] = [1]\n    b.push(a.last())\n    print \"bad\"\n", "last on empty array"),
     ("a tested binding used as a number", "    val p = a.last()\n    if p.is_some(): print \"bad\"\n    print \"bad \{p + 5\}\"\n", "called on None")]
 
+# An absent `T?` as an operand, the statements of `main`.
+val AA_ABSENT_OPERANDS = [
+    ("text +", "    print \"bad \{no(false) + \"!\"\}\"\n"),
+    ("+ text", "    val t = no(false)\n    print \"bad \" + t\n"),
+    ("a number", "    print \"bad \{none(false) + 1\}\"\n"),
+    ("a comparison", "    print \"bad \{none(false) < 1\}\"\n"),
+    ("d.get of a text", "    val d = \{\"a\": \"x\"\}\n    print \"bad \{d.get(\"b\") + \"!\"\}\"\n"),
+    ("d.get of a number", "    val d = \{\"a\": 3\}\n    val g = d.get(\"b\")\n    print \"bad \{g + 1\}\"\n"),
+    ("the place of +=", "    var t = no(false)\n    t += \"!\"\n    print \"bad\"\n"),
+    ("x = x + y", "    var s = \"a\"\n    val t = no(false)\n    s = s + t\n    print \"bad \{s\}\"\n")]
+val AA_INI_MAIN = "\nfn main():\n    val e = ini_parse(\"[a]\\nx = 1\\ny = 2\\n\")\n    val f = ini_set(e, \"a\", \"y\", \"3\")\n    val g = ini_remove(f, \"a\", \"x\")\n    print \"\{ini_get(f, \"a\", \"x\")\} \{ini_get(f, \"a\", \"y\")\} \{f.len()\} \{g.len()\} \{ini_get(g, \"a\", \"y\")\}\"\n"
+
 fn aa_lower(source: text) -> text:
     val ast = parse_full_frontend(source, "aa.spl", "aa", Logger(level: 0))
     if parser_has_errors():
@@ -180,6 +192,19 @@ describe "An array accessor and an empty array, native":
             for (call, message) in [("pop()", "pop on empty array"), ("first()", "first on empty array"), ("last()", "last on empty array"), ("get(0)", "get out of range")]:
                 step("An empty array stops at the plain binding: {call}")
                 aa_expect_stop("fn main():\n    var a: [i64] = []\n    val p = a." + call + "\n    print \"bad \{p + 1\}\"\n", message)
+        it "reads a `T?` operand as its `T` and puts an untested element into a `list`":
+            step("The interpreter spec runs the same file and wants the same text")
+            expect(aa_run(file_read(AA_DIR + "operands.spl") + "\nfn main(): print all()\n")).to_equal(file_read(AA_DIR + "operands.txt") + "\n")
+        for (operand, body) in AA_ABSENT_OPERANDS:
+            it "stops at an absent operand: {operand}":
+                step("No text or number is made from the word of nil")
+                aa_expect_stop("fn no(b: bool) -> text?: if b: \"x\" else: None\nfn none(b: bool) -> i64?: if b: 1 else: None\nfn main():\n" + body, "called on None")
+        it "gives the entries of the ini library their type":
+            step("`val entry = entries.get(i)` goes into an untyped list in ini_set and ini_remove")
+            expect(aa_run(file_read("src/lib/common/encoding/ini.spl") + AA_INI_MAIN)).to_equal("1 3 2 1 3\n")
+        it "stops at the binding before an untyped list gets the element":
+            for push in ["out.push(w)", "out[0] = w"]:
+                aa_expect_stop("fn main():\n    val e: [text] = []\n    val w = e.last()\n    var out: list = [\"\"]\n    " + push + "\n    print \"bad\"\n", "last on empty array")
         it "refuses a program that tests a binding of type i64":
             step("A compiled lane has no `is_some` on an i64 (SPL-PAT-001), so the program does not get to the empty array")
             expect(aa_run("fn main():\n    val a: [i64] = []\n    val p: i64 = a.first()\n    print \"bad \{p.is_some()\}\"\n")).to_contain("unresolved method call: is_some")

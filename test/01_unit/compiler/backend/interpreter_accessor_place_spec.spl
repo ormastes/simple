@@ -16,6 +16,7 @@ use compiler.hir.hir_definitions.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
+use std.io_runtime.{file_read}
 
 struct PlaceCase:
     name: text
@@ -167,6 +168,31 @@ describe "array accessors in a place of type T (self-hosted interpreter)":
         expect(answers(EMPTY)).to_equal(wanted(EMPTY))
     it "keeps an option that is tested or asked for":
         expect(answers(OPTION)).to_equal(wanted(OPTION))
+
+val ABSENT_OPERAND: [PlaceCase] = [
+    PlaceCase(name: "text +", body: "    val t: text? = None\n    t + \"!\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "+ text", body: "    val t: text? = None\n    \"a\" + t", shown: "error: unwrap called on None"),
+    PlaceCase(name: "a number", body: "    val n: i64? = None\n    \"\{n + 1\}\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "a comparison", body: "    val n: i64? = None\n    yes(n < 1)", shown: "error: unwrap called on None"),
+    PlaceCase(name: "d.get", body: "    val d = \{\"a\": \"x\"\}\n    d.get(\"b\") + \"!\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "the place of +=", body: "    var t: text? = None\n    t += \"!\"\n    t ?? \"none\"", shown: "error: unwrap called on None"),
+    PlaceCase(name: "x = x + y", body: "    val t: text? = None\n    var s = \"a\"\n    s = s + t\n    s", shown: "error: unwrap called on None"),
+    PlaceCase(name: "== is a test", body: "    val n: i64? = None\n    yes(n == Some(1))", shown: "0")
+]
+
+describe "an option as an operand (self-hosted interpreter)":
+    it "is read as its `T`, as in native code":
+        val source = file_read("test/fixtures/compiler/array_accessor_absent/operands.spl") + "\nfn main() -> text: all()\n"
+        var lowering = HirLowering.with_filename("operands.spl")
+        val hir = lowering.lower_module(parse_full_frontend(source, "operands.spl", "operands", Logger(level: 0)))
+        var backend = InterpreterBackendImpl.new()
+        val shown = match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.String(s))): s
+            case Ok(_): "no text"
+            case Err(e): "error: " + e.message
+        expect(shown).to_equal(file_read("test/fixtures/compiler/array_accessor_absent/operands.txt"))
+    it "stops when it is absent":
+        expect(answers(ABSENT_OPERAND)).to_equal(wanted(ABSENT_OPERAND))
 
 describe "an option at a place declared with a plain type (self-hosted interpreter)":
     it "opens in an annotated binding and in a return, and stops on None":

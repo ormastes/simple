@@ -50,6 +50,14 @@ fn array_literal_is_plain_v1(elements: [HirExpr]) -> bool:
                 if hir_expr_is_static_scalar(element, 0): plain = true
     plain
 
+fn place_reads_only_v1(place: HirExpr) -> bool:
+    match place.kind:
+        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): true
+        case HirExprKind.Field(base, _, _): place_reads_only_v1(base)
+        case HirExprKind.Index(base, index): place_reads_only_v1(base) and place_reads_only_v1(index)
+        case HirExprKind.Binary(_, left, right): place_reads_only_v1(left) and place_reads_only_v1(right)
+        case _: false
+
 impl MirLowering:
     me lower_stored_element_v1(array: LocalId, value: HirExpr) -> LocalId:
         """The value of `array.push(value)`."""
@@ -121,6 +129,92 @@ impl MirLowering:
             if self.is_plain_accessor_place_v1(declared):
                 return self.lower_plain_operand_v1(value)
         self.lower_expr(value)
+
+    me open_operand_v1(operand: HirExpr, local: LocalId) -> LocalId:
+        """An operand of an arithmetic or ordering operator, or the right side
+        of `+=`: a `T?` gives its payload, an absent one stops the program
+        (decision 34, until such a program is refused). Any other operand is
+        returned as it is."""
+        val scalar = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        if scalar.id != local.id:
+            return scalar
+        if self.is_decoded_text_option_local(local.id):
+            return self.open_decoded_text_v1(local, operand.span)
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return local
+        if val inner = self.option_inner_hir_type_for_local(operand, local):
+            return self.open_optional_slot_v1(local, inner)
+        local
+
+    me open_optional_slot_v1(local: LocalId, inner: HirType) -> LocalId:
+        """The payload of an option handle, typed as `inner`."""
+        if self.is_decoded_text_option_local(local.id):
+            return self.open_decoded_text_v1(local, inner.span)
+        if hir_type_is_plain_scalar(inner):
+            return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        if val opened = self.option_payload_for_plain_sink(local, HirType(kind: HirTypeKind.Optional(inner), span: inner.span)):
+            self.remember_local_hir_type(opened.id, inner, 0, 0)
+            return opened
+        local
+
+    me open_decoded_text_v1(local: LocalId, span: Span) -> LocalId:
+        """`d.get(k)` of a dictionary of texts is the text itself or the nil
+        word, not a handle: only its presence is checked."""
+        var b = self.builder
+        val is_some = b.emit_call_value(
+            MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_some"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(local)], MirType.bool())
+        val present = b.new_block(Some("operand_present"))
+        val absent = b.new_block(Some("operand_absent"))
+        b.terminate_if(mir_operand_copy(is_some), present, absent)
+        b.switch_to_block(absent)
+        val message = b.emit_const_str("unwrap called on None")
+        b.emit_call(
+            MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_panic"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(message)], MirType.unit())
+        b.terminate_abort("unwrap called on None")
+        b.switch_to_block(present)
+        self.builder = b
+        val opened = self.option_text_value(local, self.bootstrap_text_type())
+        self.remember_local_hir_type(opened.id, HirType(kind: HirTypeKind.Str, span: span), 0, 0)
+        opened
+
+    me lower_optional_compound_v1(current: LocalId, slot: HirType, op: HirAssignOp, rhs: LocalId, rhs_nonzero_const: bool) -> LocalId?:
+        """The new value of `place <op>= rhs` for a place of type `T?`, as a
+        plain `T`; the caller stores it as any other assignment does. `current`
+        is a load of the place. None for a place of another type."""
+        match slot.kind:
+            case HirTypeKind.Optional(inner):
+                val opened = self.open_optional_slot_v1(current, inner)
+                val combined = self.lower_compound_combine(opened, op, rhs, self.lower_type(inner), rhs_nonzero_const)
+                self.remember_local_hir_type(combined.id, inner, 0, 0)
+                if hir_type_is_plain_scalar(inner): self.static_scalar_locals[combined.id] = true
+                Some(combined)
+            case _: None
+
+    me lower_optional_element_compound_v1(target: HirExpr, op: HirAssignOp, rhs: LocalId, value_kind: HirExprKind) -> bool:
+        """`xs[i] += v` for an element of type `T?`: read it as an expression
+        does, combine, store it as an assignment does. The place is lowered
+        twice, so one that calls something is refused."""
+        if val element = self.declared_container_read_type(target):
+            match element.kind:
+                case HirTypeKind.Optional(_): ()
+                case _: return false
+            if not place_reads_only_v1(target):
+                self.error_fatal("a compound assignment to an element of type `T?` needs a place without calls: bind the index first", Some(target.span))
+                return true
+            if val combined = self.lower_optional_compound_v1(self.lower_expr(target), element, op, rhs, self.hir_kind_is_nonzero_int_literal_v1(value_kind)):
+                self.lower_assign(target, None, combined, value_kind)
+                return true
+        false
 
     me binding_is_presence_tested_v1(symbol_id: i64) -> bool:
         """Computed at the first accessor binding of a function."""

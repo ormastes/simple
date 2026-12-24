@@ -225,6 +225,11 @@ and `or` in the same condition. No guard, so all of these still warn: `o != nil`
 the guard. Use `if val` there. `SIMPLE_OPTION_CENSUS=1` (with a new `SIMPLE_CACHE_SCOPE`) also counts behind an error that ends the check of a
 function; it is slower. State and count: `doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md`.
 
+The same value as an operand (`o + 1`, `o < 3`, `o += 1`, `d.get(k) + "x"`) is read as its `T`: the program stops with
+"unwrap called on None" when it is absent, and `W-OPTION-OPERAND` (an error later) names the place. An untested
+`val w = xs.last()` is the element already, so `w + 1` does not warn; into a `list` without an element type goes the
+element, and an empty array stops at the binding.
+
 ## A dictionary key is never absent
 
 An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type
