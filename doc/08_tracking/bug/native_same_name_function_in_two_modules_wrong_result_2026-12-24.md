@@ -50,6 +50,22 @@ The other call places found by a text scan of the files the compiler can reach
 returns a tuple in one loader module and a list in another; its callers only
 pass the tuple on, which is right also with source 55ee3c4b00e.
 
+## Functions that link under their bare name (review 177)
+
+An `extern fn` and an `@export("C")` function have the bare name as their link
+name, so the check above found the row of the other function and took it for
+the callee's own. `extern fn labs(n: i64) -> i64` beside `fn labs(..) -> [i64]`
+in another module gave 0 for `labs(-3) + labs(-3)`; an exported `u32`, `f64`,
+`text` or `bool` function was as wrong, and so was a plain scalar function
+beside an exported list function. Now the declaration of the called function
+decides as well: a declared result that is no list never takes the row "list"
+(`callee_declares_no_list_v1`). Test "keeps `extern` and exported functions
+apart" of the same spec.
+
+Pairs in src, text scan (scalar extern or export against a list function):
+`rt_array_new`, `rt_thread_join`, `sys_malloc`, `readdir`. Every caller on the
+scalar side passes the value on or compares it, so none was wrong.
+
 ## Open
 
 - Not proven in a real build: that needs a compiler that contains the repair.
