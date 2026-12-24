@@ -18,7 +18,7 @@
 
 use compiler.core.ast.{
     STMT_ASSIGN, STMT_COMPOUND_ASSIGN, STMT_VAL_DECL, STMT_VAR_DECL,
-    STMT_LAZY_VAL_DECL, STMT_EXPR, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
+    STMT_LAZY_VAL_DECL, STMT_DEFER, STMT_ERRDEFER, STMT_EXPR, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
     STMT_BIND, STMT_LABELED_LOOP, DECL_FN,
     stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name,
     stmt_get_span, stmt_set_expr, stmt_assign_stmt,
@@ -54,6 +54,7 @@ class SumOwnerScan:
     loops: [i64]                 # start position of every open loop
     lambdas: i64                 # open lambdas
     bound: i64                   # open expressions whose value something receives
+    leaving: bool                # inside the value of a `return`: nothing after it adds to a list
     origin: Dict<text, ListOwner>  # name -> who holds the list right after its declaration
     declared_by: Dict<text, i64>   # name -> its `var` statement, when it starts from an unknown value
     received: Dict<text, bool>     # list parameters without `mut`
@@ -68,7 +69,7 @@ class SumOwnerScan:
     as_sum: Dict<i64, bool>      # `+=` that must become `x = x + ..`
 
     static fn empty() -> SumOwnerScan:
-        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, origin: {}, declared_by: {}, received: {}, listed: {}, depth: {}, held_from: {},
+        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, leaving: false, origin: {}, declared_by: {}, received: {}, listed: {}, depth: {}, held_from: {},
             sum_nodes: [], sum_names: [], sum_pos: [], sum_repeats: [], in_place: {}, as_sum: {})
 
     me module():
@@ -81,6 +82,7 @@ class SumOwnerScan:
         self.loops = []
         self.lambdas = 0
         self.bound = 0
+        self.leaving = false
         self.origin = {}
         self.declared_by = {}
         self.received = {}
@@ -151,14 +153,18 @@ class SumOwnerScan:
         for part in name.replace("(", "").replace(")", "").split(","): self.declare(part.trim(), ListOwner.Shared, true)
 
     me hold(name: text):
+        if not self.leaving: self.hold_from_here(name)
+
+    me hold_from_here(name: text):
         self.pos = self.pos + 1
         val open = if self.depth.contains(name): self.depth[name] else: 0
         val from_ = if self.loops.len() > open: self.loops[open] else: self.pos
         if not self.held_from.contains(name) or from_ < self.held_from[name]: self.held_from[name] = from_
 
     me add_sum(node: i64, name: text):
-        # A lambda has its own copy of the name.
-        if self.lambdas > 0: self.hold(name)
+        # A lambda has its own copy of the name, a `defer` runs after the rest of
+        # the function, and takes inside a returned value are not recorded.
+        if self.lambdas > 0 or self.leaving: self.hold_from_here(name)
         self.pos = self.pos + 1
         self.sum_nodes.push(node)
         self.sum_names.push(name)
@@ -184,8 +190,15 @@ class SumOwnerScan:
         elif tag == STMT_ASSIGN or tag == STMT_COMPOUND_ASSIGN:
             val values = stmt_get_body(s)
             if values.len() > 0: self.assign(e, values[0], values[0])
-        elif tag == STMT_RETURN and self.lambdas == 0 and e >= 0 and expr_owner_tag(e) == EXPR_IDENT:
-            return
+        elif tag == STMT_RETURN and self.lambdas == 0 and not self.leaving:
+            self.leaving = true
+            self.expression(e)
+            self.leaving = false
+        elif tag == STMT_DEFER or tag == STMT_ERRDEFER:
+            self.lambdas = self.lambdas + 1
+            for child in flat_stmt_child_exprs(s): self.expression(child)
+            self.statements(flat_stmt_child_stmts(s))
+            self.lambdas = self.lambdas - 1
         elif tag == STMT_EXPR:
             self.result(e)
         elif tag == STMT_FOR or tag == STMT_STATIC_FOR:
