@@ -192,6 +192,21 @@ class ParamWriteCensusV1:
         val at = "{100000000 + site.line}:{100000 + site.col}"
         rows["{site.file}|{at}|{form}|{name}|{f.label}|{through}"] = "{site.file}: [W-PARAM-WRITE-NO-MUT] ({form}) parameter `{name}` of `{f.label}` is changed without `mut`{by}: by the rule the caller does not see this write, today that depends on the lane; write `mut {name}` if the caller should see it, else change a copy (line {site.line}, col {site.col})"
 
+fn pw_skip_spaces_back(row: text, from_: i64) -> i64:
+    """The end of what stands before `from_`, without trailing spaces."""
+    var end = from_
+    while end > 0 and row.substring(end - 1, end) == " ": end = end - 1
+    end
+
+fn pw_is_empty_list(value: HirExpr) -> bool:
+    """The right side of `x + []`"""
+    match value.kind:
+        case HirExprKind.Binary(_, _, right):
+            match right.kind:
+                case HirExprKind.ArrayLit(items, _): items.len() == 0
+                case _: false
+        case _: false
+
 fn pw_unknown() -> PwType: PwType(tag: "", name: "", inner: [])
 
 fn pw_type(module: HirModule, t: HirType) -> PwType:
@@ -266,13 +281,13 @@ class PwWalk:
         for s in f.body.stmts:
             self.statement(s)
             self.forget_assigned(s)
-        if f.body.has: self.expression(f.body.value, pw_start(f.body.value), used)
+        if f.body.has: self.last_value(f.body.value, used)
 
     me forget_assigned(s: HirStmt):
         """After `p = ..` at the outermost level `p` is the callee's own value."""
         match s.kind:
             case HirStmtKind.Assign(target, op, value):
-                if op.?: return
+                if op.? or self.made_of_sum(s, value): return
                 val to = self.path(target)
                 if to.symbol >= 0 and to.steps.len() == 0:
                     match value.kind:
@@ -285,23 +300,28 @@ class PwWalk:
                 match e.kind:
                     case HirExprKind.MethodCall(receiver, name, _, _):
                         val to = self.path(receiver)
-                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(s, receiver) == "=": self.live.remove(to.symbol)
+                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(PwPlace(line: s.span.line, col: s.span.col), receiver) == "=": self.live.remove(to.symbol)
                     case _: ()
             case _: ()
 
-    me sum_operator(s: HirStmt, receiver: HirExpr) -> text:
+    fn made_of_sum(s: HirStmt, value: HirExpr) -> bool:
+        """sum_owner_scan.spl makes `x = x + v` of `x += v`, and puts `x = x + []`
+        before a loop: there the right x has the place of the statement itself."""
+        match value.kind:
+            case HirExprKind.Binary(_, left, _): pw_start(left).col == s.span.col
+            case _: false
+
+    me sum_operator(at: PwPlace, receiver: HirExpr) -> text:
         """collection_desugar.spl makes `x.push(v)` of `x += [v]`, `x = x + [v]`
         and `x = x.push(v)`. "+=" or "=" for the first two, "" for a push."""
-        if pw_start(receiver).col != s.span.col: return ""
-        if self.lines.len() == 0: self.lines = self.source.split("\n")
-        if s.span.line < 1 or s.span.line > self.lines.len(): return ""
-        pw_operator(self.lines[s.span.line - 1].substring(s.span.col - 1))
+        if pw_start(receiver).col != at.col: return ""
+        pw_operator(self.line(at.line).substring(at.col - 1))
 
-    me pushed(s: HirStmt, receiver: HirExpr, args: [HirCallArg], at: PwPlace):
+    me pushed(at: PwPlace, receiver: HirExpr, args: [HirCallArg]):
         """A statement `x.push(v)`, by what the source says."""
         val to = self.path(receiver)
-        val sum = self.sum_operator(s, receiver)
-        val assigned = sum == "" and pw_start(receiver).col != s.span.col
+        val sum = self.sum_operator(at, receiver)
+        val assigned = sum == "" and pw_start(receiver).col != at.col
         if (sum != "" or assigned) and to.steps.len() > 0:
             val last = to.steps[to.steps.len() - 1]
             val form = if sum == "+=": "compound" elif last == "[]": "element" else: "field"
@@ -337,7 +357,30 @@ class PwWalk:
 
     me block(b: HirBlock, used: bool):
         for s in b.stmts: self.statement(s)
-        if b.has: self.expression(b.value, pw_start(b.value), used)
+        if b.has: self.last_value(b.value, used)
+
+    me last_value(e: HirExpr, used: bool):
+        """The last statement of a body is its value and has lost its own place."""
+        match e.kind:
+            case HirExprKind.MethodCall(receiver, name, args, _):
+                if not used and name == "push" and self.path(receiver).symbol >= 0:
+                    self.pushed(self.statement_start(pw_start(e)), receiver, args)
+                    return
+            case _: ()
+        self.expression(e, pw_start(e), used)
+
+    me statement_start(at: PwPlace) -> PwPlace:
+        """Of `x = x.push(v)` and `x = x + [v]` only the right x has a place: go back over `x =`."""
+        val row = self.line(at.line)
+        val equals = pw_skip_spaces_back(row, at.col - 1) - 1
+        if equals < 1 or row.substring(equals, equals + 1) != "=" or row.substring(equals - 1, equals) == "+": return at
+        var col = pw_skip_spaces_back(row, equals)
+        while col > 0 and row.substring(col - 1, col) != " " and row.substring(col - 1, col) != ":": col = col - 1
+        PwPlace(line: at.line, col: col + 1)
+
+    me line(number: i64) -> text:
+        if self.lines.len() == 0: self.lines = self.source.split("\n")
+        if number < 1 or number > self.lines.len(): "" else: self.lines[number - 1]
 
     me statement(s: HirStmt):
         val at = PwPlace(line: s.span.line, col: s.span.col)
@@ -346,7 +389,7 @@ class PwWalk:
                 match e.kind:
                     case HirExprKind.MethodCall(receiver, name, args, _):
                         if name == "push" and self.path(receiver).symbol >= 0:
-                            self.pushed(s, receiver, args, at)
+                            self.pushed(at, receiver, args)
                             return
                     case _: ()
                 self.expression(e, at, false)
@@ -355,7 +398,7 @@ class PwWalk:
                 match target.kind:
                     case HirExprKind.Index(base, _): self.site(self.path(base), if op.?: "compound" else: "element", at)
                     case HirExprKind.Field(base, _, _): self.site(self.path(base), if op.?: "compound" else: "field", at)
-                    case _: if op.?: self.site(self.path(target), "extend", at)
+                    case _: if op.? or (self.made_of_sum(s, value) and not pw_is_empty_list(value)): self.site(self.path(target), "extend", at)
                 self.expression(target, at, true)
                 self.expression(value, at, true)
             case HirStmtKind.Block(b): self.block(b, false)
