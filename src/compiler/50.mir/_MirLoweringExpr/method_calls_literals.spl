@@ -7336,6 +7336,8 @@ impl MirLowering:
                         self.builder = b_remove
                         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, unresolved_receiver_local)
                         if val removed_local = remove_result:
+                            if val optional_element = self.scalar_optional_element_type(unresolved_receiver_local):
+                                return self.optional_slot_value_v1(removed_local, optional_element)
                             # The word is tagged for every storage. Decode it
                             # here: a tagged word that leaves as the element
                             # read as eight times the integer, and as a raw
@@ -7650,6 +7652,13 @@ impl MirLowering:
                             return is_found
                     if val selected_arr = self.lower_collection_array_literal_membership(receiver, args[0].value, unresolved_receiver_local, poly_arg_local):
                         return selected_arr
+                    if val optional_element = self.scalar_optional_element_type(unresolved_receiver_local):
+                        val found_index = self.optional_array_scan_v1(unresolved_receiver_local, poly_arg_local, optional_element, false)
+                        var b_found = self.builder
+                        val no_index = b_found.emit_const_int(0)
+                        val found = b_found.emit_binop(MirBinOp.Ge, mir_operand_copy(found_index), mir_operand_copy(no_index), MirType.bool())
+                        self.builder = b_found
+                        return found
                     val poly_arg_boxed = self.box_runtime_value(poly_arg_local)
                     val poly_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(poly_symbol),
@@ -8276,6 +8285,8 @@ impl MirLowering:
         val undeclared = not element_context.? and not slot_element.?
         var first_kind = ""
         var other_kind = ""
+        var mixes_kinds = false
+        var first_word = ""
         # Bug (array-of-structs field misread): `pts[i].y` on
         # `[Point(x:1,y:2), Point(x:3,y:4)]` always read field 0 (x) no
         # matter which field name was requested, because reading an array
@@ -8389,16 +8400,21 @@ impl MirLowering:
                                     if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case _: ()
                         case _: ()
+                    if self.list_element_needs_type_v1(current_hir): shaped_element = true
+                    # `-5` or a call has no type of its own; the lowered local shows its kind.
+                    val word = self.literal_element_word_v1(local)
                     if val slot = slot_element:
-                        # `-5` and `n + 1` carry no type, and are integers all the same.
                         match current_hir.kind:
                             case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
-                                if slot.kind == HirTypeKind.Any and self.builtin_numeric_expr_kind(elem) == 1:
-                                    current_hir = HirType(kind: HirTypeKind.Int(64, true), span: elem.span)
+                                if slot.kind == HirTypeKind.Any and word == "bool":
+                                    current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
                             case _: ()
-                    if self.list_element_needs_type_v1(current_hir): shaped_element = true
+                    if operands.len() == 0:
+                        first_word = word
+                    elif word != first_word:
+                        mixes_kinds = true
                     if undeclared:
-                        val kind = self.array_literal_kind_v1(current_hir)
+                        val kind = self.array_literal_kind_v1(current_hir, elem, word)
                         if first_kind == "":
                             first_kind = kind
                         elif other_kind == "" and self.array_literal_kinds_mix_v1(first_kind, kind):
@@ -8441,6 +8457,10 @@ impl MirLowering:
                                     inferred_element_hir = current_hir
                                 else:
                                     complete_element_hir = false
+                                    match (inferred_element_hir.kind, current_hir.kind):
+                                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
+                                        case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
+                                        case _: mixes_kinds = true
                 val boxed = self.box_runtime_value(local)
                 operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
 
@@ -8455,20 +8475,14 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif slot.kind == HirTypeKind.Any and elements.len() > 0:
+            elif slot.kind == HirTypeKind.Any and mixes_kinds and not shaped_element:
                 # `[true, 1, "x"]` in a `list`: elements of any kind, not of the first one's.
-                # Elements of one kind keep it: a tuple or option is read by its type.
+                # Elements of one kind keep it, and a tuple or option is read by its type.
                 # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
-                if not complete_element_hir and not shaped_element:
-                    elem_type = MirType.i64()
-                    inferred_element_hir = slot
-                    observed_element_hir = true
-                    complete_element_hir = true
-                else:
-                    # A later store may be of another kind: the slot is a tagged word.
-                    match inferred_element_hir.kind:
-                        case HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Array(_, _): elem_type = MirType.i64()
-                        case _: ()
+                elem_type = MirType.i64()
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
             elif elements.len() > 0 and self.has_narrow_integer_elements(slot):
                 # `var a: [i32] = [1]` is an `[i32]`: a later `a = a + [wide]` wraps.
                 # An empty literal carries only the parser's placeholder type.
@@ -9972,7 +9986,9 @@ impl MirLowering:
         # in `Optional(...)` and remember it on the result local below --
         # mirrors why `Option.map` above only calls `ensure_option_handle`
         # when `map_value_type != nil` at all.
-        val option_type = HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
+        # A `[T?]` slot is the optional itself.
+        val elem_is_scalar_optional = self.is_scalar_optional_type(elem_hir_type)
+        val option_type = if elem_is_scalar_optional: elem_hir_type else: HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
         val name_prefix = if access_index != None: "get" else: if want_last: "last" else: "first"
 
         var b_len = self.builder
@@ -10014,7 +10030,7 @@ impl MirLowering:
         # An element of `[T]` keeps its tagged word, as `d[i]` does: its type
         # is not known in the one erased body, and the caller decodes it.
         val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type) or elem_hir_type.kind == HirTypeKind.Any
-        val elem_decoded = if elem_is_type_param: elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_decoded = if elem_is_type_param: elem_tagged elif elem_is_scalar_optional: self.optional_slot_value_v1(elem_tagged, elem_hir_type) else: self.decode_runtime_value(elem_tagged, elem_type)
         if elem_is_type_param:
             self.mark_runtime_value_local(elem_decoded.id)
             self.remember_local_hir_type(elem_decoded.id, elem_hir_type, 0, 0)
