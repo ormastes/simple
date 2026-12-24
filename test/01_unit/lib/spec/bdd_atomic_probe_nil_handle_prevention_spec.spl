@@ -1,0 +1,53 @@
+"""
+## Purpose and audience
+Prevention for bug simple_run_any_spec_invalid_operands_ge_windows_2026-12-16.
+Every spec run on a Windows binary without `rt_atomic_int_new` backing died
+with `invalid operands for >=`, because std.spec compared a nil atomic handle
+with 2097152. A second skew, `text.lower()`, broke the host probe in env_ops.
+This spec pins both fixes in source so a refactor cannot bring them back.
+## Operator workflow
+`bin/release/x86_64-pc-windows-msvc/simple.exe test <this file>`.
+## Compatibility and limitations
+Static source assertions only; the behaviour is covered by
+test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl.
+## Verification guidance and troubleshooting
+A failure names the file whose guard was removed. Restore the nil-handle
+mapping or the `to_lower()` call; do not soften the assertion.
+"""
+use std.io_runtime.{read_file_text, file_exists}
+use std.spec.{step}
+
+fn source_text(path: text) -> text:
+    if file_exists(path):
+        read_file_text(path)
+    else:
+        ""
+
+fn section_after(content: text, marker: text, span: i64) -> text:
+    val at = content.index_of(marker) ?? -1
+    if at < 0:
+        return ""
+    val stop = if at + span > content.len(): content.len() else: at + span
+    content.slice(at, stop)
+
+describe "std.spec atomic probe and env_ops host probe (invalid operands for >=)":
+    it "maps a nil atomic handle to 0 before any comparison":
+        step("Read the BDD atomic probe in std.spec")
+        val probe = section_after(source_text("src/lib/nogc_sync_mut/spec.spl"), "fn _bdd_probe_atomic_cell() -> i64:", 260)
+        expect(probe.len()).to_be_greater_than(0)
+        expect(probe.contains("atomic_int_new(0)")).to_equal(true)
+        expect(probe.contains("if raw == nil:")).to_equal(true)
+        expect(probe.contains("return 0")).to_equal(true)
+
+    it "compares only the probed i64, never the raw extern result":
+        step("Read the counter-lane selector")
+        val sel = section_after(source_text("src/lib/nogc_sync_mut/spec.spl"), "fn _bdd_use_hir_atomic_cells() -> bool:", 260)
+        expect(sel.contains("val probe = _bdd_probe_atomic_cell()")).to_equal(true)
+        expect(sel.contains("probe >= 2097152")).to_equal(true)
+
+    it "uses to_lower in the env_ops host probe":
+        step("Read env_ops host os and arch probes")
+        val env_src = source_text("src/lib/nogc_async_mut/io/env_ops.spl")
+        expect(env_src.len()).to_be_greater_than(0)
+        expect(env_src.contains(".lower()")).to_equal(false)
+        expect(env_src.contains("os_env.to_lower()")).to_equal(true)

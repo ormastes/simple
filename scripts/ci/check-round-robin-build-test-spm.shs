@@ -360,6 +360,11 @@ classify_spm_failure_reason() {
         echo "crash_signature"
         return 0
     fi
+    # Source admission runs before any download, so this is not a download failure.
+    if grep -q 'SCV-E-ADMISSION' "$_csf_log"; then
+        echo "source_admission_rejected"
+        return 0
+    fi
     if grep -Eiq 'No published GitHub release|0 published releases|zero published releases|No releases found|no release found|empty releases|releases returned \[\]|^[[:space:]]*\[\][[:space:]]*$' "$_csf_log"; then
         echo "no_published_releases"
         return 0
@@ -394,6 +399,9 @@ format_spm_fallback_hint() {
             ;;
         crash_signature)
             printf 'inspect crash signature log for %s before retrying' "$_fsh_repo"
+            ;;
+        source_admission_rejected)
+            printf 'nothing was downloaded for %s: run from a git checkout or set SIMPLE_PROJECT_ROOT to one' "$_fsh_repo"
             ;;
         missing_manifest)
             printf 'ensure package.sdn or simple.sdn exists in %s' "$_fsh_repo"
@@ -501,6 +509,8 @@ run_spm_download_check() {
     if [ "$_rsd_has_run" -eq 1 ]; then
         (
             cd "$_rsd_ws"
+            # The cwd is a scratch directory, not a git checkout: name the admission root.
+            SIMPLE_PROJECT_ROOT="$_rsd_root" \
             SIMPLE_LIB="$_rsd_root/src" \
             SIMPLE_PACKAGES_DIR="$_rsd_ws/pkgs" \
             timeout 60 "$_rsd_runner" run "$_rsd_root/src/app/spm/main.spl" -- install "$_rsd_pkg"
@@ -721,6 +731,25 @@ EOF
         echo "SELFTEST FAIL: mock SPM exit 1 should fail" >&2
         exit 1
     fi
+    # The runner starts in a scratch directory, so it must be handed a git
+    # checkout as admission root while installs still land in the scratch.
+    mkdir -p "$_st_dir/mock_root/.git"
+    cat > "$_st_dir/mock_runner_admission" <<'EOS'
+#!/bin/sh
+if [ ! -e "${SIMPLE_PROJECT_ROOT:-$PWD}/.git" ]; then
+    echo "SCV-E-ADMISSION: source-inventory-root-not-git: admission root '$PWD' is not a git repository"
+    exit 1
+fi
+echo "admission_root=$SIMPLE_PROJECT_ROOT"
+[ "$SIMPLE_PACKAGES_DIR" = "$PWD/pkgs" ] || { echo "packages dir is not in the scratch cwd"; exit 1; }
+exec "$(dirname -- "$0")/mock_runner_pass" "$@"
+EOS
+    chmod +x "$_st_dir/mock_runner_admission"
+    if ! run_spm_download_check "$_st_dir/mock_root" "" "$_st_dir/mock_runner_admission" "simple-payment" "https://example.invalid/repo" "main" "src/card/card_validator.spl" 1 "$_st_dir/spm_admission.log" ||
+        ! grep -Fxq "admission_root=$_st_dir/mock_root" "$_st_dir/spm_admission.log"; then
+        echo "SELFTEST FAIL: SPM runner did not receive the admission root (reason=$SPM_CHECK_REASON)" >&2
+        exit 1
+    fi
     echo "PASS (c): mock SPM downloadable pass vs failure"
 
     # Exercise the same pinned fetch as CI, with a branch that moved after the pin.
@@ -799,6 +828,12 @@ EOF
     printf 'Release '\''v0.2.0'\'' does not publish asset matching simple-browser-0.2.0-linux-x86_64.tar.gz\n' > "$_st_dir/missing_linux.log"
     printf 'network error: connection reset\n' > "$_st_dir/net_err.log"
 
+    printf "SCV-E-ADMISSION: source-inventory-root-not-git: admission root '/tmp/ci-spm-check.XXXX' is not a git repository\n" > "$_st_dir/admission.log"
+    [ "$(classify_spm_failure_reason "$_st_dir/admission.log")" = "source_admission_rejected" ] || { echo "SELFTEST FAIL: admission classification" >&2; exit 1; }
+    case "$(format_spm_fallback_hint example source_admission_rejected)" in
+        *SIMPLE_PROJECT_ROOT*) ;;
+        *) echo "SELFTEST FAIL: admission fallback hint" >&2; exit 1 ;;
+    esac
     [ "$(classify_spm_failure_reason "$_st_dir/zero_rel.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: zero_rel classification" >&2; exit 1; }
     [ "$(classify_spm_failure_reason "$_st_dir/empty_json.log")" = "no_published_releases" ] || { echo "SELFTEST FAIL: empty_json classification" >&2; exit 1; }
     [ "$(classify_spm_failure_reason "$_st_dir/missing_linux.log")" = "missing_linux_asset" ] || { echo "SELFTEST FAIL: missing_linux classification" >&2; exit 1; }

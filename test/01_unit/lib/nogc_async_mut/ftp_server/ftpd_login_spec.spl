@@ -75,7 +75,7 @@ describe "ftpd login":
         # One entry each: a second one takes time that would tell it as well.
         expect(world.audit_lines.len()).to_equal(2)
         # It counts as a failure: a faster second try would tell the password was right.
-        expect(shared.throttle.delay_ms("127.0.0.1:1", "shell", client.now) > 0).to_equal(true)
+        expect(shared.throttle.delay_ms("127.0.0.1", "shell", client.now) > 0).to_equal(true)
 
     it "answers 530 to commands before login and refuses TLS":
         val client = fake_client(fake_shared(FakeWorld.new(), false), 0, "127.0.0.1")
@@ -110,7 +110,7 @@ describe "ftpd login":
         val shared = fake_shared(world, false)
         var i = 0
         while i < 10:
-            shared.throttle.record("127.0.0.1:1", "x{i}", false, 1000000)
+            shared.throttle.record("127.0.0.1", "x{i}", false, 1000000)
             i = i + 1
         val client = fake_client(shared, 0, "127.0.0.1")
         expect(code(client.login("alice"))).to_equal("421")
@@ -119,11 +119,23 @@ describe "ftpd login":
         expect(world.verify_calls).to_equal(0)
         expect(code(fake_client(shared, 2, "127.0.0.2").login("alice"))).to_equal("230")
 
+    it "counts the ports of an address and an IPv6 network of 64 bits as one client":
+        # One wrong login from the first; is the second made to wait for it?
+        for pair in ["10.0.0.1 10.0.0.1 true", "10.0.0.1 10.0.0.2 false", "[2001:db8::1] [2001:db8::2] true", "[2001:db8::1] [2001:db8:0:1::1] false"]:
+            val part = pair.split(" ")
+            val world = FakeWorld.new()
+            val shared = fake_shared(world, false)
+            shared.login("{part[0]}:1", "bob", "no".bytes(), false, 1000000)
+            shared.verify_free_ms = 0
+            shared.login("{part[1]}:2", "alice", "pw-alice".bytes(), false, 1000000)
+            val held_back = world.verify_calls == 1
+            expect("{part[0]} {part[1]} {held_back}").to_equal(pair)
+
     it "writes few audit entries however often a locked address comes back":
         val world = FakeWorld.new()
         val shared = fake_shared(world, false)
         for i in 0..10:
-            shared.throttle.record("127.0.0.1:1", "x{i}", false, 1000000)
+            shared.throttle.record("127.0.0.1", "x{i}", false, 1000000)
         val client = fake_client(shared, 0, "127.0.0.1")
         val guesses = "USER alice\r\n" + "PASS no\r\n".repeat(6)
         for i in 0..50:
@@ -159,7 +171,7 @@ describe "ftpd login":
         val wrong = fake_client(shared, 2, "127.0.0.2")
         wrong.say("USER bob")
         expect(code(wrong.pass_word("no"))).to_equal("530")
-        expect(shared.throttle.delay_ms("127.0.0.2:5", "x", wrong.now) > 0).to_equal(true)
+        expect(shared.throttle.delay_ms("127.0.0.2", "x", wrong.now) > 0).to_equal(true)
         val calls = world.verify_calls
         expect(code(fake_client(shared, 4, "127.0.0.9").login("alice"))).to_equal("421")
         expect(world.verify_calls).to_equal(calls)
