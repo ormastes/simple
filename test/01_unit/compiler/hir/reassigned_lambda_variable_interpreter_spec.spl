@@ -48,8 +48,32 @@ describe "a var bound to a lambda and assigned again, interpreted":
         expect(interpreted("    val c = 3\n    var g = \\s: \"none\"\n    if c > 2:\n        g = \\s: \"q\" + s\n    g(\"z\")\n")).to_equal("qz")
         expect(interpreted("    var g = \\x: x\n    var sum = 0.0\n    for i in 0..3:\n        sum = sum + g(1.5)\n        g = \\x: x * 2.0\n    \"\{sum\}\"\n")).to_equal("7.5")
 
+    it "takes its type from the place that it goes to":
+        expect(interpreted("    var g = \\s: s\n    g = \\s: s + \"b\"\n    app(g, \"x\")\nfn app(f: fn(text) -> text, x: text) -> text:\n    f(x)\n")).to_equal("xb")
+        expect(interpreted("    var g = \\s: s\n    g = \\s: s + \"b\"\n    app(g, \"x\")\nfn app<T>(f: fn(T) -> T, x: T) -> T:\n    f(x)\n")).to_equal("xb")
+        expect(interpreted("    var g = \\s: s\n    g = \\s: s + \"b\"\n    val h: fn(text) -> text = g\n    h(\"x\")\n")).to_equal("xb")
+        expect(interpreted("    var g = \\x: x + 1\n    g = \\x: x * 2\n    val ys = [1, 2, 3].map(g)\n    \"\{ys[2]\}\"\n")).to_equal("6")
+        expect(interpreted("    var g = \\k: k\n    for ch in \"abc\":\n        g = \\k: ch + k\n    g(\"x\")\n")).to_equal("cx")
+
+    it "needs no type when nothing reads it":
+        expect(interpreted("    var g = \\x: x\n    g = \\x: x\n    \"a\"\n")).to_equal("a")
+
     it "refuses functions without a common type and an unknown type":
         val refused = "refused: [E-HIR-LAMBDA-VARIABLE-001] `g` starts with a lambda"
-        for body in ["    g = \\x: \"a\"\n    val r = g(1)\n", "    val r = g(\"a\")\n    val q = g(1)\n    g = \\x: x\n", "    g = \\x: x\n", "    g = \\x, y: x\n    val r = g(1, 2)\n"]:
+        for body in ["    g = \\x: \"a\"\n    val r = g(1)\n", "    val r = g(\"a\")\n    val q = g(1)\n    g = \\x: x\n", "    g = \\x, y: x\n    val r = g(1, 2)\n"]:
             expect(interpreted("    var g = \\x: x\n" + body + "    \"a\"\n")).to_start_with(refused)
         expect(interpreted("    var g: fn(i64) -> i64 = \\x: x\n    g = \\x: \"a\"\n    \"a\"\n")).to_start_with(refused)
+
+describe "a lambda in a tuple, an if or a generic argument, interpreted":
+    it "runs with the type of its calls":
+        expect(interpreted("    val t = (\\s: s + \"a\", 1)\n    t[0](\"x\")\n")).to_equal("xa")
+        expect(interpreted("    val t = (\\x: x * 2.0, 1)\n    \"\{t[0](1.5)\}\"\n")).to_equal("3.0")
+        expect(interpreted("    val c = 1\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    g(\"x\")\n")).to_equal("xa")
+        expect(interpreted("    mk(2)(\"x\")\nfn mk(c: i64) -> fn(text) -> text:\n    val g = if c > 0: (\\s: s + \"a\") else: (\\s: s + \"b\")\n    g\n")).to_equal("xa")
+        expect(interpreted("    val g = \\s: s + \"a\"\n    app(g, \"x\")\nfn app<T>(f: fn(T) -> T, x: T) -> T:\n    f(x)\n")).to_equal("xa")
+
+    it "is refused where no type is known or two disagree":
+        val place = "refused: [E-HIR-LAMBDA-VARIABLE-001] the lambda in `t[0]` needs a function type"
+        expect(interpreted("    val t = (\\s: s, 1)\n    \"a\"\n")).to_start_with(place)
+        expect(interpreted("    val t = (\\x: x, 1)\n    val a = t[0](\"x\")\n    val b = t[0](1)\n    \"a\"\n")).to_start_with(place)
+        expect(interpreted("    val g = \\x: x\n    val a = app(g, \"x\")\n    val b = app(g, 1)\n    a\nfn app<T>(f: fn(T) -> T, x: T) -> T:\n    f(x)\n")).to_start_with("refused: [E-HIR-LAMBDA-VARIABLE-001] `g` is one function")

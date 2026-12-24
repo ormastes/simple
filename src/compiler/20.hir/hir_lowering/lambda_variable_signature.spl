@@ -29,9 +29,45 @@ struct LambdaVarCallV1:
     callee: i64
     args: [HirCallArg]
 
+struct LambdaVarStoreV1:
+    # `xs.push(value)`, `xs.map(value)`; for an assigned place no method
+    container: HirExpr
+    method: text
+    value: HirExpr
+
+struct LambdaVarFieldV1:
+    # `K(cb: value)` or `K { cb: value }`
+    owner: i64
+    field: text
+    value: HirExpr
+
+struct LambdaVarFillV1:
+    # `val h: wanted = value`
+    wanted: HirType
+    value: HirExpr
+
+struct LambdaVarTupleV1:
+    symbol: i64
+    elements: [HirExpr]
+    span: Span
+
 class LambdaVarScanV1:
     writes: [LambdaVarWriteV1]
     calls: [LambdaVarCallV1]
+    stores: [LambdaVarStoreV1]
+    # `k.cb = value`: the container is the place itself.
+    sets: [LambdaVarStoreV1]
+    fields: [LambdaVarFieldV1]
+    fills: [LambdaVarFillV1]
+    returned: [HirExpr]
+    # `val t = (\x: .., 1)`: each lambda place is a variable of its own.
+    tuples: [LambdaVarTupleV1]
+    # `val f = if c: \x: .. else: \x: ..`: the arms are the functions of `f`.
+    joined: [i64]
+    # `apply(f)`, `val h: fn(..) = f`: parameter types that a use of `f` names.
+    wanted: [LambdaVarFillV1]
+    # How often a variable is read. An assignment to it does not count.
+    reads: Dict<i64, i64>
     loops: Dict<i64, HirExpr>
     # Parameters of the lambdas that keep their variable, typed by their calls.
     # Used by this scan only.
@@ -40,22 +76,51 @@ class LambdaVarScanV1:
 impl HirVisitor for LambdaVarScanV1:
     me on_expr(node: HirExpr):
         match node.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.reads[symbol.id] = (self.reads.get(symbol.id) ?? 0) + 1
             case HirExprKind.Call(callee, args, _):
-                val symbol = _hir_expr_symbol_or_invalid(callee.kind)
-                if symbol.is_valid():
-                    self.calls = self.calls.push(LambdaVarCallV1(callee: symbol.id, args: args))
+                val key = lambda_var_key_v1(callee)
+                if key != -1:
+                    self.calls = self.calls.push(LambdaVarCallV1(callee: key, args: args))
+                for given in args:
+                    if key >= 0 and given.has_name:
+                        self.fields = self.fields.push(LambdaVarFieldV1(owner: key, field: given.name, value: given.value))
+            case HirExprKind.StructLit(made, given):
+                match made.kind:
+                    case HirTypeKind.Named(owner, _):
+                        for pair in given:
+                            self.fields = self.fields.push(LambdaVarFieldV1(owner: owner.id, field: pair[0], value: pair[1]))
+                    case _: ()
+            case HirExprKind.Return(result):
+                if val returned = result: self.returned = self.returned.push(returned)
+            case HirExprKind.MethodCall(container, method, args, _):
+                if args.len() == 1:
+                    self.stores = self.stores.push(LambdaVarStoreV1(container: container, method: method, value: args[0].value))
             case HirExprKind.For(variable, iterated, _, _):
                 self.loops[variable.id] = iterated
             case _: ()
 
     me on_stmt(node: HirStmt):
         match node.kind:
-            case HirStmtKind.Let(symbol, _, init):
-                self.writes = self.writes.push(LambdaVarWriteV1(target: symbol.id, value: init, first: true, span: node.span))
+            case HirStmtKind.Let(symbol, written, init):
+                self.fills = self.fills.push(LambdaVarFillV1(wanted: written, value: init))
+                val arms = lambda_var_arms_v1(init)
+                if arms.len() > 0:
+                    self.joined = self.joined.push(symbol.id)
+                    for arm in arms:
+                        self.writes = self.writes.push(LambdaVarWriteV1(target: symbol.id, value: arm, first: true, span: node.span))
+                else:
+                    self.writes = self.writes.push(LambdaVarWriteV1(target: symbol.id, value: init, first: true, span: node.span))
+                match init.kind:
+                    case HirExprKind.TupleLit(elements):
+                        self.tuples = self.tuples.push(LambdaVarTupleV1(symbol: symbol.id, elements: elements, span: node.span))
+                    case _: ()
             case HirStmtKind.Assign(target, op, value):
                 val symbol = _hir_expr_symbol_or_invalid(target.kind)
                 if symbol.is_valid() and op.is_none():
+                    self.reads[symbol.id] = (self.reads.get(symbol.id) ?? 0) - 1
                     self.writes = self.writes.push(LambdaVarWriteV1(target: symbol.id, value: value, first: false, span: node.span))
+                elif op.is_none():
+                    self.sets = self.sets.push(LambdaVarStoreV1(container: target, method: "", value: value))
             case _: ()
 
     me on_type(node: HirType):
@@ -68,6 +133,52 @@ fn lambda_var_is_lambda_v1(value: HirExpr) -> bool:
     match value.kind:
         case HirExprKind.Lambda(_, _, _): true
         case _: false
+
+fn lambda_var_place_v1(symbol: i64, slot: i64) -> i64:
+    """The key of place `slot` in the tuple `symbol`: below every symbol id."""
+    0 - (symbol * 64 + slot + 2)
+
+fn lambda_var_key_v1(value: HirExpr) -> i64:
+    """The variable, or the place `t[0]` of a tuple, that `value` reads; -1 for neither."""
+    match value.kind:
+        case HirExprKind.Index(base, index):
+            val owner = _hir_expr_symbol_or_invalid(base.kind)
+            match index.kind:
+                case HirExprKind.IntLit(slot, _):
+                    if owner.is_valid() and slot >= 0 and slot < 64: lambda_var_place_v1(owner.id, slot) else: -1
+                case _: -1
+        case _:
+            val symbol = _hir_expr_symbol_or_invalid(value.kind)
+            if symbol.is_valid(): symbol.id else: -1
+
+fn lambda_var_tail_v1(block: HirBlock) -> [HirExpr]:
+    if not block.has:
+        return []
+    if lambda_var_is_lambda_v1(block.value): [block.value] else: lambda_var_arms_v1(block.value)
+
+fn lambda_var_arms_v1(value: HirExpr) -> [HirExpr]:
+    """The lambdas of a conditional whose every arm ends in one, else none."""
+    var blocks: [HirBlock] = []
+    match value.kind:
+        case HirExprKind.If(_, then_, else_):
+            blocks = [then_]
+            if val other = else_: blocks = blocks.push(other)
+            else: return []
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms: blocks = blocks.push(arm.then_)
+            if val other = else_: blocks = blocks.push(other)
+            else: return []
+        case HirExprKind.MatchCase(_, arms):
+            for arm in arms: blocks = blocks.push(arm.body)
+        case HirExprKind.Block(block): blocks = [block]
+        case _: return []
+    var found: [HirExpr] = []
+    for block in blocks:
+        val tail: [HirExpr] = lambda_var_tail_v1(block)
+        if tail.len() == 0:
+            return []
+        for one in tail: found = found.push(one)
+    found
 
 fn lambda_var_scalar_rank_v1(type_: HirType) -> i64:
     match type_.kind:
@@ -112,20 +223,42 @@ class LambdaVarSignatureV1:
         if hir_const_type_settled(self.result): "" else: "the type of its result is not known"
 
 impl HirLowering:
-    me settle_lambda_variables_v1(body: HirBlock):
+    me settle_lambda_variables_v1(body: HirBlock, result: HirType):
         """Types every lambda variable of one function body that is assigned
-        again, with the lambda variables it is assigned from or to."""
-        var scan = LambdaVarScanV1(writes: [], calls: [], loops: {}, params: {})
+        again, with the lambda variables it is assigned from or to. `result` is
+        the declared result type of the function, Error without one."""
+        var scan = LambdaVarScanV1(writes: [], calls: [], stores: [], sets: [], fields: [], fills: [], returned: [], tuples: [], joined: [], wanted: [], reads: {}, loops: {}, params: {})
         hir_visit_block(body, scan)
+        if body.has: scan.returned = scan.returned.push(body.value)
         var pending: [i64] = []
         for first in scan.writes:
             if first.first and lambda_var_is_lambda_v1(first.value):
                 for later in scan.writes:
                     if not later.first and later.target == first.target and not pending.contains(first.target):
                         pending = pending.push(first.target)
+        var has_lambda = scan.joined.len() > 0 or scan.tuples.len() > 0
+        for write in scan.writes:
+            if write.first and lambda_var_is_lambda_v1(write.value): has_lambda = true
+        if not has_lambda:
+            return
+        self.add_tuple_places_v1(scan)
+        self.settle_passed_lambdas_v1(scan, pending)
+        self.settle_filled_lambdas_v1(scan, pending, result)
+        for target in scan.joined:
+            if not pending.contains(target) and not hir_const_type_settled(self.lambda_var_symbol_type_v1(target)):
+                val _ = self.settle_lambda_variable_v1(scan, target, true)
+        self.settle_tuple_types_v1(scan)
         if pending.len() == 0:
             return
         self.type_kept_lambda_params_v1(scan, pending)
+        # Nothing reads it: no function in it ever runs, so no type is needed.
+        # A written type is still checked.
+        # MIR makes no value for such a variable.
+        var used: [i64] = []
+        for target in pending:
+            if (scan.reads.get(target) ?? 0) == 0 and not hir_const_type_settled(self.lambda_var_symbol_type_v1(target)): self.store_lambda_var_type_v1(target, HirType(kind: HirTypeKind.Never, span: body.span))
+            else: used = used.push(target)
+        pending = used
         # `g = f` gives `f` the same type; `val h = g` gets it from `g`.
         var index = 0
         while index < pending.len():
@@ -146,6 +279,255 @@ impl HirLowering:
             pending = open
         for target in pending:
             val _ = self.settle_lambda_variable_v1(scan, target, true)
+
+    me settle_passed_lambdas_v1(scan: LambdaVarScanV1, reassigned: [i64]):
+        """`val g = \\s: ..` passed to `fn ap<T>(f: fn(T) -> T, v: T)`: the other
+        arguments say what `T` is, so `g` gets its function type from them."""
+        for call in scan.calls:
+            match self.lambda_var_callee_type_v1(call.callee).kind:
+                case HirTypeKind.Function(places, _, _):
+                    var plain = call.args.len() == places.len()
+                    for given in call.args:
+                        if given.has_name: plain = false
+                    if plain:
+                        for slot in 0..places.len():
+                            val passed = lambda_var_key_v1(call.args[slot].value)
+                            if passed != -1 and self.lambda_var_starts_with_lambda_v1(scan, passed):
+                                match places[slot].kind:
+                                    case HirTypeKind.Function(wanted, _, _):
+                                        var bound: Dict<text, HirType> = {}
+                                        for other in 0..places.len():
+                                            if other != slot:
+                                                bound = self.bind_type_params_v1(places[other], self.lambda_var_expr_type_v1(scan, call.args[other].value, 0), bound)
+                                        if reassigned.contains(passed): self.want_lambda_type_v1(scan, call.args[slot].value, wanted, bound)
+                                        elif bound.len() > 0 or self.lambda_var_needs_type_v1(scan, passed): self.settle_passed_lambda_v1(scan, passed, wanted, bound)
+                                    case _: ()
+                            self.settle_filled_lambda_v1(scan, reassigned, call.args[slot].value, places[slot])
+                case _: ()
+        for store in scan.stores:
+            val kept = lambda_var_key_v1(store.value)
+            if kept != -1 and (reassigned.contains(kept) or self.lambda_var_needs_type_v1(scan, kept)):
+                match self.lambda_var_expr_type_v1(scan, store.container, 0).kind:
+                    case HirTypeKind.Array(element, _):
+                        if store.method == "push" or store.method == "append": self.settle_filled_lambda_v1(scan, reassigned, store.value, element)
+                        elif self.lambda_method_takes_element_v1(store.method):
+                            val open_result = HirType(kind: HirTypeKind.Error, span: element.span)
+                            self.settle_filled_lambda_v1(scan, reassigned, store.value, HirType(kind: HirTypeKind.Function([element], open_result, []), span: element.span))
+                    case _: ()
+
+    fn lambda_var_callee_type_v1(callee: i64) -> HirType:
+        """The type of a called function. A generic one that is lowered later has
+        its declared parameters under `#fn_sig#`."""
+        val known: HirType = self.lambda_var_symbol_type_v1(callee)
+        match known.kind:
+            case HirTypeKind.Function(_, _, _): return known
+            case _: ()
+        self.class_method_return_types_by_name.get("#fn_sig#" + callee.to_text()) ?? known
+
+    me want_lambda_type_v1(scan: LambdaVarScanV1, value: HirExpr, wanted: [HirType], bound: Dict<text, HirType>):
+        """A reassigned variable collects what each use says and is typed once."""
+        val open_place = HirType(kind: HirTypeKind.Error, span: value.span)
+        var types: [HirType] = []
+        for place in wanted:
+            val given: HirType = self.with_type_params_v1(place, bound)
+            types = types.push(if self.type_param_name_v1(given) != "": open_place else: given)
+        scan.wanted = scan.wanted.push(LambdaVarFillV1(wanted: HirType(kind: HirTypeKind.Function(types, open_place, []), span: value.span), value: value))
+
+    me settle_filled_lambdas_v1(scan: LambdaVarScanV1, reassigned: [i64], result: HirType):
+        """The places with a written type that a lambda of this scan goes to:
+        a typed variable, a field, the result of the function."""
+        if reassigned.len() == 0 and scan.joined.len() == 0 and scan.tuples.len() == 0:
+            return
+        for fill in scan.fills: self.settle_filled_lambda_v1(scan, reassigned, fill.value, fill.wanted)
+        for returned in scan.returned: self.settle_filled_lambda_v1(scan, reassigned, returned, result)
+        for place in scan.sets: self.settle_filled_lambda_v1(scan, reassigned, place.value, self.lambda_var_expr_type_v1(scan, place.container, 0))
+        for given in scan.fields: self.settle_filled_lambda_v1(scan, reassigned, given.value, self.binding_declared_field_type(given.owner, given.field, given.value.span))
+
+    me settle_filled_lambda_v1(scan: LambdaVarScanV1, reassigned: [i64], value: HirExpr, wanted: HirType):
+        """`value` goes to a place of type `wanted`: the join or the tuple that
+        it names gets its function type from there."""
+        val key = lambda_var_key_v1(value)
+        match wanted.kind:
+            case HirTypeKind.Function(params, _, _):
+                if key != -1 and reassigned.contains(key): self.want_lambda_type_v1(scan, value, params, {})
+                elif key != -1 and self.lambda_var_needs_type_v1(scan, key):
+                    self.settle_passed_lambda_v1(scan, key, params, {})
+            case HirTypeKind.Tuple(slots):
+                for made in scan.tuples:
+                    if made.symbol == key:
+                        for slot in 0..slots.len():
+                            match slots[slot].kind:
+                                case HirTypeKind.Function(params, _, _): self.settle_passed_lambda_v1(scan, lambda_var_place_v1(key, slot), params, {})
+                                case _: ()
+                match value.kind:
+                    case HirExprKind.TupleLit(elements):
+                        for slot in 0..slots.len():
+                            if slot < elements.len(): self.settle_filled_lambda_v1(scan, reassigned, elements[slot], slots[slot])
+                    case _: ()
+            case HirTypeKind.Array(element, _):
+                match value.kind:
+                    case HirExprKind.ArrayLit(elements, _):
+                        for one in elements: self.settle_filled_lambda_v1(scan, reassigned, one, element)
+                    case _: ()
+            case HirTypeKind.Optional(payload):
+                self.settle_filled_lambda_v1(scan, reassigned, self.lambda_var_payload_v1(value, "Some"), payload)
+            case HirTypeKind.Result(ok, _):
+                self.settle_filled_lambda_v1(scan, reassigned, self.lambda_var_payload_v1(value, "Ok"), ok)
+            case _: ()
+
+    fn lambda_var_payload_v1(value: HirExpr, wrapper: text) -> HirExpr:
+        """`g` of `Some(g)`; any other value as it is."""
+        match value.kind:
+            case HirExprKind.Call(callee, args, _):
+                val name = match callee.kind:
+                    case HirExprKind.NamedVar(_, written): written
+                    case HirExprKind.Var(symbol): self.symbols.symbol_display_name(symbol, "")
+                    case _: ""
+                if name == wrapper and args.len() == 1: return args[0].value
+            case _: ()
+        value
+
+    fn lambda_var_joined_v1(scan: LambdaVarScanV1, target: i64) -> bool:
+        if not scan.joined.contains(target):
+            return false
+        for write in scan.writes:
+            if write.target == target and not write.first:
+                return false
+        true
+
+    fn lambda_var_name_v1(target: i64) -> text:
+        """`g`, or `t[0]` for a place in a tuple."""
+        val slot = if target < -1: (0 - target - 2) % 64 else: 0
+        val owner = if target < -1: (0 - target - 2) / 64 else: target
+        if val symbol = self.symbols.get_symbol_raw(owner):
+            return if target < -1: "{symbol.name}[{slot}]" else: symbol.name
+        "a lambda"
+
+    fn lambda_var_needs_type_v1(scan: LambdaVarScanV1, key: i64) -> bool:
+        """A tuple place or the join of a conditional: its value is made before
+        the use that names its type. A plain `val g = \x: ..` is lifted there."""
+        key < -1 or scan.joined.contains(key)
+
+    me add_tuple_places_v1(scan: LambdaVarScanV1):
+        for made in scan.tuples:
+            for slot in 0..made.elements.len():
+                val element: HirExpr = made.elements[slot]
+                val source = _hir_expr_symbol_or_invalid(element.kind)
+                var value = element
+                if source.is_valid() and self.lambda_var_starts_with_lambda_v1(scan, source.id) and not scan.joined.contains(source.id) and not hir_const_type_settled(self.lambda_var_symbol_type_v1(source.id)):
+                    for write in scan.writes:
+                        if write.first and write.target == source.id: value = write.value
+                if slot < 64 and lambda_var_is_lambda_v1(value):
+                    scan.writes = scan.writes.push(LambdaVarWriteV1(target: lambda_var_place_v1(made.symbol, slot), value: value, first: true, span: made.span))
+
+        # `val f = t[0]`: the calls of `f` are calls of the place.
+        for write in scan.writes:
+            match write.value.kind:
+                case HirExprKind.Index(_, _):
+                    val place = lambda_var_key_v1(write.value)
+                    if write.first and place != -1 and self.lambda_var_starts_with_lambda_v1(scan, place):
+                        for call in scan.calls:
+                            if call.callee == write.target:
+                                scan.calls = scan.calls.push(LambdaVarCallV1(callee: place, args: call.args))
+                case _: ()
+
+    me settle_tuple_types_v1(scan: LambdaVarScanV1):
+        """The type of `t` once each lambda in it is known from `t[0](..)` or
+        from the place that `t[0]` is passed to."""
+        for made in scan.tuples:
+            var types: [HirType] = []
+            var has_lambda = false
+            val open_type = not hir_const_type_settled(self.lambda_var_symbol_type_v1(made.symbol))
+            var known = open_type
+            var other = ""
+            for slot in 0..made.elements.len():
+                val place = lambda_var_place_v1(made.symbol, slot)
+                var found: HirType = self.lambda_var_expr_type_v1(scan, made.elements[slot], 0)
+                if self.lambda_var_starts_with_lambda_v1(scan, place):
+                    has_lambda = true
+                    if open_type and not scan.params.has(place):
+                        val _ = self.settle_lambda_variable_v1(scan, place, true)
+                    if scan.params.has(place): found = scan.params[place]
+                elif not hir_const_type_settled(found): other = self.lambda_var_name_v1(place)
+                if not hir_const_type_settled(found): known = false
+                types = types.push(found)
+            if open_type and has_lambda and other != "":
+                self.error("[E-HIR-LAMBDA-VARIABLE-001] a tuple with a lambda needs its type, but the type of `{other}` is not known here; write the type of the tuple, for example `(fn(text) -> text, i64)`", made.span)
+            if known and has_lambda:
+                self.set_lambda_var_symbol_type_v1(made.symbol, HirType(kind: HirTypeKind.Tuple(types), span: made.span))
+                for read in scan.writes:
+                    if read.first and read.target >= 0:
+                        for slot in 0..types.len():
+                            if lambda_var_key_v1(read.value) == lambda_var_place_v1(made.symbol, slot):
+                                self.set_lambda_var_symbol_type_v1(read.target, types[slot])
+
+    me settle_passed_lambda_v1(scan: LambdaVarScanV1, target: i64, wanted: [HirType], bound: Dict<text, HirType>):
+        for write in scan.writes:
+            if write.first and write.target == target:
+                match write.value.kind:
+                    case HirExprKind.Lambda(params, body, _):
+                        if params.len() != wanted.len():
+                            return
+                        var types: [HirType] = []
+                        for slot in 0..wanted.len():
+                            val given: HirType = if hir_const_type_settled(params[slot].type_): params[slot].type_ else: self.with_type_params_v1(wanted[slot], bound)
+                            if not hir_const_type_settled(given) or self.type_param_name_v1(given) != "":
+                                return
+                            types = types.push(given)
+                        val before: HirType = if scan.params.has(target): scan.params[target] else: self.lambda_var_symbol_type_v1(target)
+                        match before.kind:
+                            case HirTypeKind.Function(known, _, _):
+                                for slot in 0..types.len():
+                                    if slot < known.len() and hir_const_type_settled(known[slot]) and not hir_types_equal(known[slot], types[slot]):
+                                        val name = self.lambda_var_name_v1(target)
+                                        self.error("[E-HIR-LAMBDA-VARIABLE-001] `{name}` is one function, but parameter {slot + 1} is `{vm_type_label(known[slot])}` in one place and `{vm_type_label(types[slot])}` in another; write a lambda for each", write.span)
+                                        return
+                                if known.len() == types.len() and hir_const_type_settled(before):
+                                    return
+                            case _: ()
+                        for slot in 0..types.len():
+                            scan.params[params[slot].symbol.id] = types[slot]
+                        val result: HirType = self.lambda_var_expr_type_v1(scan, body, 0)
+                        if hir_const_type_settled(result):
+                            for slot in 0..types.len():
+                                self.set_lambda_var_symbol_type_v1(params[slot].symbol.id, types[slot])
+                            scan.params[target] = HirType(kind: HirTypeKind.Function(types, result, []), span: write.span)
+                            self.set_lambda_var_symbol_type_v1(target, scan.params[target])
+                    case _: ()
+
+    fn type_param_name_v1(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.TypeParam(name, _): name
+            case HirTypeKind.Named(symbol, _):
+                if val named = self.symbols.get_symbol_raw(symbol.id):
+                    if named.kind == SymbolKind.TypeParam: return named.name
+                ""
+            case _: ""
+
+    fn bind_type_params_v1(declared: HirType, actual: HirType, bound: Dict<text, HirType>) -> Dict<text, HirType>:
+        """What `actual` says about the type parameters in `declared`."""
+        if not hir_const_type_settled(actual):
+            return bound
+        val name = self.type_param_name_v1(declared)
+        if name != "":
+            var known = bound
+            if not known.has(name): known[name] = actual
+            return known
+        match (declared.kind, actual.kind):
+            case (HirTypeKind.Array(element, _), HirTypeKind.Array(given, _)): self.bind_type_params_v1(element, given, bound)
+            case (HirTypeKind.Optional(payload), HirTypeKind.Optional(given)): self.bind_type_params_v1(payload, given, bound)
+            case (HirTypeKind.Optional(payload), _): self.bind_type_params_v1(payload, actual, bound)
+            case _: bound
+
+    fn with_type_params_v1(declared: HirType, bound: Dict<text, HirType>) -> HirType:
+        """`declared` with the known type parameters in place, Error where one is open."""
+        val name = self.type_param_name_v1(declared)
+        if name != "":
+            return if bound.has(name): bound[name] else: HirType(kind: HirTypeKind.Error, span: declared.span)
+        match declared.kind:
+            case HirTypeKind.Array(element, size): HirType(kind: HirTypeKind.Array(self.with_type_params_v1(element, bound), size), span: declared.span)
+            case HirTypeKind.Optional(payload): HirType(kind: HirTypeKind.Optional(self.with_type_params_v1(payload, bound)), span: declared.span)
+            case _: declared
 
     me type_kept_lambda_params_v1(scan: LambdaVarScanV1, reassigned: [i64]):
         """`val outer = \m: ..` with `outer("a")` makes `m` a text. A parameter
@@ -205,6 +587,8 @@ impl HirLowering:
                 # `other = target`: the variable must have the type of `other`.
                 if _hir_expr_symbol_or_invalid(write.value.kind).id == target and not write.first:
                     self.note_function_type_v1(signature, self.lambda_var_symbol_type_v1(write.target))
+        for use_ in scan.wanted:
+            if lambda_var_key_v1(use_.value) == target: self.note_function_type_v1(signature, use_.wanted)
         for call in scan.calls:
             if call.callee == target and call.args.len() == arity:
                 for slot in 0..arity:
@@ -226,11 +610,18 @@ impl HirLowering:
         if problem == "": problem = signature.missing()
         if problem == "" and open_body and not signature.written: problem = "the type of its result is not known"
         if problem == "":
-            if not signature.written: self.set_lambda_var_symbol_type_v1(target, HirType(kind: HirTypeKind.Function(signature.params, signature.result, []), span: span))
+            if not signature.written:
+                scan.params[target] = HirType(kind: HirTypeKind.Function(signature.params, signature.result, []), span: span)
+                self.set_lambda_var_symbol_type_v1(target, scan.params[target])
             return true
         if report:
-            var name = ""
-            if val symbol = self.symbols.get_symbol_raw(target): name = symbol.name
+            val name = self.lambda_var_name_v1(target)
+            if target < -1:
+                self.error("[E-HIR-LAMBDA-VARIABLE-001] the lambda in `{name}` needs a function type, but {problem}; write the type of the tuple, for example `(fn(text) -> text, i64)`", span)
+                return false
+            if self.lambda_var_joined_v1(scan, target):
+                self.error("[E-HIR-LAMBDA-VARIABLE-001] `{name}` is one of several lambdas, so it needs one function type, but {problem}; write the type, for example `val {name}: fn(text) -> text`", span)
+                return false
             self.error("[E-HIR-LAMBDA-VARIABLE-001] `{name}` starts with a lambda and more than one function is used in its place, so it needs one function type, but {problem}; write the type, for example `var {name}: fn(text) -> text`", span)
         false
 
@@ -252,8 +643,9 @@ impl HirLowering:
         HirType(kind: HirTypeKind.Error, span: Span.empty())
 
     me set_lambda_var_symbol_type_v1(id: i64, type_: HirType):
-        if not hir_const_type_settled(type_):
-            return
+        if hir_const_type_settled(type_): self.store_lambda_var_type_v1(id, type_)
+
+    me store_lambda_var_type_v1(id: i64, type_: HirType):
         if val found = self.symbols.get_symbol_raw(id):
             var symbol = found
             symbol.type_ = Some(type_)
@@ -330,6 +722,10 @@ impl HirLowering:
                     case (HirTypeKind.Array(element, _), HirTypeKind.Int(_, _)): return element
                     case _: ()
             case HirExprKind.MethodCall(receiver, method, _, _):
+                if method == "chars":
+                    match self.lambda_var_expr_type_v1(scan, receiver, depth + 1).kind:
+                        case HirTypeKind.Str: return HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Str, span: value.span), None), span: value.span)
+                        case _: ()
                 if method == "len":
                     match self.lambda_var_expr_type_v1(scan, receiver, depth + 1).kind:
                         case HirTypeKind.Str | HirTypeKind.Array(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: value.span)
@@ -339,6 +735,16 @@ impl HirLowering:
                     case HirTypeKind.Function(_, result, _):
                         if hir_const_type_settled(result): return result
                     case _: ()
+                # `val run = \v: ..`: the result of its body.
+                for write in scan.writes:
+                    if write.first and write.target == _hir_expr_symbol_or_invalid(callee.kind).id:
+                        match write.value.kind:
+                            case HirExprKind.Lambda(_, lambda_body, _):
+                                var alone = true
+                                for other in scan.writes:
+                                    if other.target == write.target and not other.first: alone = false
+                                if alone: return self.lambda_var_expr_type_v1(scan, lambda_body, depth + 1)
+                            case _: ()
                 val made = _hir_expr_symbol_or_invalid(callee.kind)
                 if made.is_valid() and type_args.len() == 0:
                     if val owner = self.symbols.get_symbol_raw(made.id):
@@ -355,6 +761,7 @@ impl HirLowering:
                         case _: ()
                     match self.lambda_var_expr_type_v1(scan, iterated, depth + 1).kind:
                         case HirTypeKind.Array(element, _): return element
+                        case HirTypeKind.Str: return HirType(kind: HirTypeKind.Str, span: value.span)
                         case _: return unknown
                 for write in scan.writes:
                     if write.first and write.target == symbol.id and not lambda_var_is_lambda_v1(write.value):
