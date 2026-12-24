@@ -9,7 +9,9 @@
 # function names: seed_unused_lazy_import_runs_no_statement_2026-12-23.
 #
 # A binding that needs a later one of its module waits for it; without such a
-# need the written order stays (decision 28, addition of 2026-12-24).
+# need the written order stays (decision 28, addition of 2026-12-24). If a
+# statement stands between them, the needed one runs before it only when
+# the statement names nothing that the needed one reads; else it is an error.
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserModule, ParserFunction, ParserFunctionHeader, ParserConst, StmtKind}
 use compiler.frontend.parser_types_expr.*
@@ -145,32 +147,58 @@ fn named_symbols(start: [HirNode], in_lambdas: bool) -> [i64]:
             pending.push(child)
     out
 
-fn needed_before_statement(left: [i64], statements: [bool], direct: [[i64]], called: [[i64]]) -> Dict<i64, bool>:
-    """What the bindings before the first statement of `left` need, directly or
-    through other bindings."""
-    var pending: [i64] = []
-    for position in left:
-        if statements[position]: break
-        pending.push(position)
-    var found: Dict<i64, bool> = {}
+fn reached_from(start: [i64], direct: [[i64]], called: [[i64]], until: i64) -> [i64]:
+    """What the items in `start` name, directly or through other bindings; not
+    what is named only through a binding that needs `until` itself."""
+    var pending = start
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
     var at = 0
     while at < pending.len():
         val position = pending[at]
+        val followed = at < start.len() or until < 0 or (position != until and not reached_from([position], direct, called, -1).contains(until))
         at = at + 1
+        if not followed: continue
         for needs in [direct[position], called[position]]:
             for need in needs:
-                if not found.has(need):
-                    found[need] = true
+                if not seen.has(need):
+                    seen[need] = true
+                    out.push(need)
                     pending.push(need)
+    out
+
+fn needed_before_statement(left: [i64], statements: [bool], direct: [[i64]], called: [[i64]]) -> Dict<i64, bool>:
+    """What the bindings before the first statement of `left` need, directly or
+    through other bindings."""
+    var waiting: [i64] = []
+    for position in left:
+        if statements[position]: break
+        waiting.push(position)
+    var found: Dict<i64, bool> = {}
+    for need in reached_from(waiting, direct, called, -1):
+        found[need] = true
     found
+
+pub struct InitializerConflict:
+    """`needed` is needed above `statement`, and both name `shared`."""
+    needed: HirConst
+    statement: HirConst
+    shared: HirConst
+
+pub struct InitializerOrder:
+    """The order in which initializers run, as indices, and the first binding
+    for which no order is right."""
+    positions: [i64]
+    conflict: InitializerConflict?
 
 # reason: symbol numbers, as in the HIR tables
 @allow(primitive_api)
-pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) -> [i64]:
-    """The order in which `items` run, as indices. A binding waits for the
+pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) -> InitializerOrder:
+    """The order in which `items` run. A binding waits for the
     bindings that it names or that a function of the module it calls names, and
     a statement for every binding before it. A binding passes a waiting statement
-    only if one that waits before the statement needs it."""
+    only if one that waits before the statement needs it, and it is a conflict if
+    both name the same binding, also through functions and other bindings."""
     var out: [i64] = []
     var index_of: Dict<i64, i64> = {}
     var left: [i64] = []
@@ -178,8 +206,9 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
         val item: HirConst = raw_item
         index_of[item.symbol.id] = left.len()
         left.push(left.len())
+    var conflict: InitializerConflict? = None
     if left.len() < 2:
-        return left
+        return InitializerOrder(positions: left, conflict: conflict)
     var function_at: Dict<i64, i64> = {}
     var function_count = 0
     for raw_function in functions:
@@ -192,32 +221,30 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
     var called: [[i64]] = []
     for position in left:
         val item: HirConst = items[position]
-        val is_statement = initializer_is_statement(item.name)
-        statements.push(is_statement)
+        statements.push(initializer_is_statement(item.name))
         var needs: [i64] = []
         var through_calls: [i64] = []
-        if not is_statement:
-            var names = named_symbols([HirNode.Expr(item.value)], true)
-            val direct_count = names.len()
-            var seen: Dict<i64, bool> = {}
-            for id in names:
-                seen[id] = true
-            var at = 0
-            while at < names.len():
-                val id = names[at]
-                val target = index_of.get(id) ?? -1
-                if target >= 0 and target != position:
-                    if at < direct_count: needs.push(target) else: through_calls.push(target)
-                val callee = function_at.get(id) ?? -1
-                if callee >= 0:
-                    if not function_names.has(id):
-                        val body_of: HirFunction = functions[callee]
-                        function_names[id] = named_symbols(hir_children_of_block(body_of.body), true)
-                    for inner in function_names[id]:
-                        if not seen.has(inner):
-                            seen[inner] = true
-                            names.push(inner)
-                at = at + 1
+        var names = named_symbols([HirNode.Expr(item.value)], true)
+        val direct_count = names.len()
+        var seen: Dict<i64, bool> = {}
+        for id in names:
+            seen[id] = true
+        var at = 0
+        while at < names.len():
+            val id = names[at]
+            val target = index_of.get(id) ?? -1
+            if target >= 0 and target != position:
+                if at < direct_count: needs.push(target) else: through_calls.push(target)
+            val callee = function_at.get(id) ?? -1
+            if callee >= 0:
+                if not function_names.has(id):
+                    val body_of: HirFunction = functions[callee]
+                    function_names[id] = named_symbols(hir_children_of_block(body_of.body), true)
+                for inner in function_names[id]:
+                    if not seen.has(inner):
+                        seen[inner] = true
+                        names.push(inner)
+            at = at + 1
         direct.push(needs)
         called.push(through_calls)
     var done: [bool] = []
@@ -251,6 +278,13 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
                     for need in called[position]:
                         if not done[need]: ready = false
             if ready:
+                if statement_waits and conflict.is_none():
+                    val reads = reached_from([position], direct, called, -1)
+                    for passed in still:
+                        if not statements[passed] or conflict.is_some(): continue
+                        for shared in reached_from([passed], direct, called, position):
+                            if reads.contains(shared) and conflict.is_none():
+                                conflict = Some(InitializerConflict(needed: items[position], statement: items[passed], shared: items[shared]))
                 done[position] = true
                 out.push(position)
                 relax = 0
@@ -258,7 +292,7 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
                 still.push(position)
         relax = if still.len() < left.len(): 0 else: tried + 1
         left = still
-    out
+    InitializerOrder(positions: out, conflict: conflict)
 
 fn literal_initializer(kind: HirExprKind) -> bool:
     match kind:

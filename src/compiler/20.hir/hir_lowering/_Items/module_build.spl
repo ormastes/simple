@@ -57,7 +57,7 @@ use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_
 use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.hir.hir_function_order.{hir_function_symbol_order}
-use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers, module_initializer_cycle}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers, module_initializer_cycle, module_initializers_by_need, hir_module_initializers_in_order, initializer_is_statement}
 
 # A module `var` named in its owner's `export` list is public API (exported
 # symbols are Public by default). Lift only an undeclared (Private) mutable
@@ -117,6 +117,14 @@ impl HirLowering:
             else:
                 self.error("the module values `{cycle.first.name}` and `{cycle.second.name}` need each other for their first value", cycle.first.span)
         self.settle_const_decls_v1(lowered)
+
+    me report_initializer_conflict_v1(module: HirModule):
+        """A value that is needed above a statement, but reads what the
+        statement names: neither order is the written one."""
+        val items = hir_module_initializers_in_order(module)
+        if not items.any(\c: initializer_is_statement(c.name)): return
+        if val found = module_initializers_by_need(items, module.functions.values()).conflict:
+            self.error("the module value `{found.needed.name}` is needed above the statement in line {found.statement.span.line}, but both read or change `{found.shared.name}`: write the value above the statement, or what needs it below", found.needed.span)
 
     fn parser_constants_from_module_v1(module: ParserModule) -> [ParserConst]:
         var out: [ParserConst] = []
@@ -992,6 +1000,7 @@ impl HirLowering:
                 attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
             )
             self.hir_required_init_apply_v1(built_bootstrap, module.classes, module.required_init_mode, module.functions, module.impls)
+            self.report_initializer_conflict_v1(built_bootstrap)
             self.report_import_name_conflicts_v1()
             return built_bootstrap
 
@@ -1160,5 +1169,6 @@ impl HirLowering:
             attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions, self.imported_node_classes_v1())
         )
         self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode, module.functions, module.impls)
+        self.report_initializer_conflict_v1(built)
         self.report_import_name_conflicts_v1()
         built

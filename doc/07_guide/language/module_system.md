@@ -256,6 +256,20 @@ val STATE = status()         # runs last: sees what `start` did
 val NAMES = ["a", "b"]       # runs first
 ```
 
+It is a compile error if that value and the statement name the same module value,
+directly or through functions and other values. No order would be the written one:
+
+```simple:skip
+var steps = 1
+val TOTAL = PART + 1         # needs `PART`
+steps = steps + 1            # changes what `PART` reads
+val PART = steps             # error: needed above the statement, but both read or change `steps`
+```
+
+Write the value above the statement, or what needs it below. State that is only reached
+through a method or a function of another module is not seen. Native code and the
+interpreter use the same order.
+
 Values that need each other are a compile error. A need in one branch of an `if`,
 or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
 
