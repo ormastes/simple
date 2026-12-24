@@ -13,12 +13,15 @@ use compiler.hir.hir_definitions.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
-val CLASSES = "class Font:\n    pad: i64\n    ident: i64\nclass Metal:\n    ident: i64\nclass Eng:\n    w: i64\n    metal: Metal? = None\n    font: Font\n"
+val CLASSES = "class Box<T>:\n    v: T\n    font: Font\nclass Font:\n    pad: i64\n    ident: i64\nclass Metal:\n    ident: i64\nclass Eng:\n    w: i64\n    metal: Metal? = None\n    font: Font\n"
 
 fn field_classes(constructor: text, lower: bool) -> [text]:
-    """The classes recorded for each field of Eng after scanning `constructor`,
-    joined over every key Eng is stored under."""
-    val source = CLASSES + "fn make() -> Eng:\n    " + constructor + "\n"
+    classes_of("Eng", "fn make(e: Eng) -> Eng:\n    " + constructor + "\n", lower)
+
+fn classes_of(record: text, maker: text, lower: bool) -> [text]:
+    """The classes recorded for each field of `record` after scanning `maker`,
+    joined over every key the record is stored under."""
+    val source = CLASSES + maker
     var hir = HirLowering.with_filename("app/ctor/eng.spl")
     val module = hir.lower_module(parse_full_frontend(source, "app/ctor/eng.spl", "app.ctor.eng", Logger(level: 0)))
     expect(hir.errors.len()).to_equal(0)
@@ -34,7 +37,7 @@ fn field_classes(constructor: text, lower: bool) -> [text]:
             lowering.prescan_block_for_struct_types(body_owner.body)
     var found = ["", "", ""]
     for owner in lowering.struct_field_type_name.keys():
-        if owner == "Eng" or owner.ends_with(".Eng"):
+        if owner == record or owner.ends_with(".{record}"):
             val names = lowering.struct_field_type_name[owner]
             for i in 0..names.len():
                 found[i] = found[i] + names[i]
@@ -60,3 +63,25 @@ describe "Field classes recorded from a constructor":
         val names = field_classes("Eng(w: 3, font: Font(pad: 1, ident: 9))", true)
         expect(names[1]).to_equal("")
         expect(names[2]).to_end_with("Font")
+
+    # A `..base` takes no field: the arguments behind it keep their place.
+    # Bug: ctor_spread_counts_as_argument_in_class_scan_2026-12-24
+    it "gives a spread no field, first or last":
+        for constructor in ["Eng(..e, 3, Metal(ident: 7))", "Eng(3, Metal(ident: 7), ..e)", "Eng(3, ..e, Metal(ident: 7))"]:
+            val names = field_classes(constructor, false)
+            expect(names[1]).to_end_with("Metal")
+            expect(names[2].contains("Metal")).to_equal(false)
+
+    it "matches a named argument behind a spread":
+        val names = field_classes("Eng(..e, font: Font(pad: 1, ident: 9))", false)
+        expect(names[1]).to_equal("")
+        expect(names[2]).to_end_with("Font")
+
+    # Every instance of Box shares the table, so the class one instance puts
+    # into `v: T` is not the class of the field.
+    # Bug: ctor_type_parameter_field_class_in_scan_2026-12-24
+    it "records no class for a field of a bare type parameter":
+        val maker = "fn make() -> Box<Font>:\n    Box(v: Font(pad: 1, ident: 9), font: Font(pad: 1, ident: 9))\n"
+        val names = classes_of("Box", maker, false)
+        expect(names[0]).to_equal("")
+        expect(names[1]).to_end_with("Font")
