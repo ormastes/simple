@@ -1,0 +1,167 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A `return` or `?` in a lambda leaves the lambda, also in native code
+
+Bug native_return_in_inlined_callback_leaves_caller_2026-12-24: native code
+writes the body of a lambda into the place of the call, and an exit in that body
+became the exit of the function around it. A direct call of `val h = \\j: ..` and
+a `map` callback ended the calling function without a word. A lambda with such an
+exit is a function of its own now. Each program is compiled by this tree, linked
+and run; the expected line is what the interpreter prints.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run, ae_native_ir}
+
+fn shows(body: text, main_line: text, name: text) -> text:
+    ae_run(body + "fn main():\n    print \"" + main_line + "\"\n", "lamexit_" + name)
+
+describe "a lambda called where it is bound":
+    it "returns to its caller and not from the function around it":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f139(i: i64) -> i64:\n    val h = \\j:\n        if j % 2 == 1: return 7\n        j\n    val a = h(i)\n    val b = h(i + 1)\n    a * 10 + b + 100\n", "\{f139(0)\} \{f139(1)\} \{f139(2)\}", "direct")).to_equal("107 172 127\n")
+        expect(shows("fn f140(i: i64) -> i64:\n    val h: fn(i64) -> i64 = \\j:\n        if j % 2 == 1: return 7\n        j\n    val a = h(i)\n    val b = h(i + 1)\n    a * 10 + b + 100\n", "\{f140(0)\} \{f140(1)\}", "typed")).to_equal("107 172\n")
+        expect(shows("fn f150(i: i64) -> i64:\n    val h = \\j:\n        if j % 2 == 1: return 7\n        return j + 1\n    h(i) * 10\n", "\{f150(0)\} \{f150(1)\}", "allreturn")).to_equal("10 70\n")
+        expect(shows("fn f174(i: i64) -> i64:\n    val h = \\j:\n        if j == 1: return\n        print \"x\"\n    h(i)\n    i + 100\n", "\{f174(1)\}", "bare")).to_equal("101\n")
+        expect(shows("fn f160(i: i64) -> i64:\n    val a = (\\j:\n        if j == 1: return 7\n        j)(i)\n    a + 100\n", "\{f160(1)\} \{f160(2)\}", "iife")).to_equal("107 102\n")
+
+    it "gives an error of `?` to its caller":
+        if host_os() != "linux":
+            return
+        expect(shows("fn g141(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o141(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f141(i: i64) -> text:\n    val h = \\j: g141(j)?\n    val r = h(i)\n    val s = h(i + 2)\n    \"end\"\n", "\{f141(0)\} \{f141(1)\}", "qdirect")).to_equal("end end\n")
+        expect(shows("fn g142(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o142(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f142(i: i64) -> text:\n    val h = \\j: Ok(g142(j)? + 1)\n    val r: Result<i64, text> = h(i)\n    match r:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f142(0)\} \{f142(1)\}", "qok")).to_equal("ok 1 err q\n")
+        expect(shows("fn g143(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o143(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f143(i: i64) -> text:\n    val h: fn(i64) -> Result<i64, text> = \\j: Ok(g143(j)? + 1)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f143(0)\} \{f143(1)\}", "qtyped")).to_equal("ok 1 err q\n")
+        expect(shows("fn g144(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o144(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f144(i: i64) -> text:\n    val h = \\j: Some(o144(j)? + 1)\n    val r: i64? = h(i)\n    if val v = r: return \"some \{v\}\"\n    \"none\"\n", "\{f144(0)\} \{f144(1)\}", "qopt")).to_equal("some 1 none\n")
+        expect(shows("fn g145(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o145(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f145(i: i64) -> text:\n    val h = \\j: g145(j)?\n    val r: Result<i64, text> = h(i)\n    match r:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f145(1)\}", "qtail")).to_equal("err q\n")
+
+    it "keeps the type of its arguments and of its result":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f146(i: i64) -> text:\n    val h = \\j:\n        if j % 2 == 1: return \"odd\"\n        \"even\"\n    h(i) + h(i + 1)\n", "\{f146(0)\} \{f146(1)\}", "text")).to_equal("evenodd oddeven\n")
+        expect(shows("fn f147(s: text) -> text:\n    val h = \\j:\n        if j.len() > 2: return \"long \" + j\n        j\n    val r = h(s)\n    r + \"!\"\n", "\{f147(\"ab\")\} \{f147(\"abc\")\}", "textparam")).to_equal("ab! long abc!\n")
+        expect(shows("fn f148(x: f64) -> f64:\n    val h = \\j:\n        if j > 2.0: return 0.5\n        j * 2.0\n    h(x) + 1.0\n", "\{f148(1.5)\} \{f148(2.5)\}", "float")).to_equal("4.0 1.5\n")
+        expect(shows("fn f149(x: i64) -> bool:\n    val h = \\j:\n        if j > 2: return true\n        j == 1\n    not h(x)\n", "\{f149(1)\} \{f149(2)\} \{f149(3)\}", "bool")).to_equal("false true false\n")
+        expect(shows("fn f178(i: i32) -> i32:\n    val h = \\j:\n        if j == 1: return j\n        j + 1\n    h(i)\n", "\{f178(1)\} \{f178(2)\}", "widths")).to_equal("1 3\n")
+        expect(shows("struct R172:\n    n: i64\nfn f172(i: i64) -> i64:\n    val h = \\r:\n        if r.n == 1: return r\n        R172(n: r.n * 2)\n    h(R172(n: i)).n + 100\n", "\{f172(1)\} \{f172(2)\}", "record")).to_equal("101 104\n")
+        expect(shows("fn f179(i: i64) -> i64:\n    val h = \\j:\n        if j == 1: return [1, 2]\n        [j]\n    h(i).len() + 100\n", "\{f179(1)\} \{f179(2)\}", "listret")).to_equal("102 101\n")
+        expect(shows("fn f132(i: i64) -> text:\n    val h = \\j:\n        val a = \"x\{j\}\"\n        if j == 1: return a\n        val b = a + \"y\"\n        b\n    h(i)\n", "\{f132(1)\} \{f132(2)\}", "localname")).to_equal("x1 x2y\n")
+
+    it "knows the result of a text method, an element, a call and a plain 0":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f100(e: text) -> text:\n    val h = \\d:\n        val i = e.find(\":-\")\n        if i >= 0: return e.substring(0, i)\n        d\n    h(\"none\")\n", "\{f100(\"ab:-c\")\} \{f100(\"x\")\}", "textmethod")).to_equal("ab none\n")
+        expect(shows("fn f103(i: i64) -> text:\n    val xs = [\"a\", \"b\"]\n    val h = \\j:\n        if j > 1: return \"none\"\n        xs[j]\n    h(i)\n", "\{f103(1)\} \{f103(2)\}", "indexed")).to_equal("b none\n")
+        expect(shows("fn t102(n: i64) -> text: \"t\{n\}\"\nfn f102(i: i64) -> text:\n    val h = \\j:\n        if j == 1: return t102(0)\n        t102(j)\n    h(i)\n", "\{f102(1)\} \{f102(2)\}", "callzero")).to_equal("t0 t2\n")
+        expect(shows("fn f101(i: i32) -> i32:\n    val h = \\j:\n        if j == 1: return 0\n        j\n    h(i)\n", "\{f101(1)\} \{f101(-2)\}", "narrowlit")).to_equal("0 -2\n")
+
+    it "reads what it captures":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f162(i: i64) -> text:\n    val t = \"t\{i\}\"\n    val h = \\j:\n        if j % 2 == 1: return t + \"odd\"\n        t\n    h(i) + h(i + 1)\n", "\{f162(0)\} \{f162(1)\}", "capture")).to_equal("t0t0odd t1oddt1\n")
+        expect(shows("fn f163(i: i64) -> i64:\n    var n = 5\n    val h = \\j:\n        if j == 1: return n\n        n * 2\n    n = 100\n    h(i) + n\n", "\{f163(0)\} \{f163(1)\}", "capturesnap")).to_equal("110 105\n")
+        expect(shows("fn f171(i: i64) -> f64:\n    val c = 1.5\n    val h = \\j:\n        if j == 1: return c\n        c * 2.0\n    h(i)\n", "\{f171(1)\} \{f171(2)\}", "floatcap")).to_equal("1.5 3.0\n")
+        expect(shows("struct R133:\n    n: i64\n    s: text\nfn f133(i: i64) -> text:\n    val r = R133(n: i, s: \"s\{i\}\")\n    val h = \\j:\n        if r.n == j: return r.s\n        \"none\"\n    h(1) + h(2)\n", "\{f133(1)\} \{f133(3)\}", "reccap")).to_equal("s1none nonenone\n")
+
+    it "leaves only the lambda in which the `return` stands":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f170(i: i64) -> i64:\n    val h = \\j:\n        val k = \\m:\n            if m == 1: return 7\n            m\n        k(j) + 1\n    h(i) + 100\n", "\{f170(1)\} \{f170(2)\}", "inner")).to_equal("108 103\n")
+
+describe "a callback of a list, an optional or a result":
+    it "returns one element and not from the function around it":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f151(i: i64) -> i64:\n    val ys = [i, i + 1].map(\\j:\n        if j % 2 == 1: return 7\n        j)\n    ys[0] * 10 + ys[1] + 100\n", "\{f151(0)\} \{f151(1)\}", "map")).to_equal("107 172\n")
+        expect(shows("fn f152(i: i64) -> text:\n    val ys = [\"a\", \"bcd\"].map(\\j:\n        if j.len() == 1: return j + \"1\"\n        j)\n    ys[0] + ys[1]\n", "\{f152(0)\}", "maptext")).to_equal("a1bcd\n")
+        expect(shows("struct R173:\n    n: i64\nfn f173(i: i64) -> i64:\n    val ys = [R173(n: 1), R173(n: 2)].map(\\r:\n        if r.n == i: return 50\n        r.n)\n    ys[0] * 100 + ys[1]\n", "\{f173(1)\} \{f173(2)\}", "maprecord")).to_equal("5002 150\n")
+        expect(shows("fn f134(c: f64) -> f64:\n    val ys = [1.0, 2.0].map(\\j:\n        if j > 1.5: return c\n        j * c)\n    ys[0] + ys[1]\n", "\{f134(1.5)\}", "floatmap")).to_equal("3.0\n")
+
+    it "answers for one element in filter, any, all and find":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f153(i: i64) -> i64:\n    val ys = [1, 2, 3, 4].filter(\\j:\n        if j == 3: return true\n        j < 2)\n    ys.len() * 10 + ys[1]\n", "\{f153(0)\}", "filter")).to_equal("23\n")
+        expect(shows("fn f154(i: i64) -> text:\n    val a = [1, 2, 3].any(\\j:\n        if j == i: return true\n        false)\n    val b = [1, 2, 3].all(\\j:\n        if j == i: return false\n        true)\n    \"\{a\} \{b\}\"\n", "\{f154(2)\} \{f154(9)\}", "any")).to_equal("true false false true\n")
+        expect(shows("fn f155(i: i64) -> i64:\n    val a = [1, 2, 3].find(\\j:\n        if j == i: return true\n        false)\n    (a ?? 50) + 100\n", "\{f155(2)\} \{f155(9)\}", "find")).to_equal("102 150\n")
+
+    it "gives the next value of reduce":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f156(i: i64) -> i64:\n    val a = [1, 2, 3].reduce(0, \\s, j:\n        if j == i: return s\n        s + j)\n    a + 100\n", "\{f156(2)\} \{f156(9)\}", "reduce")).to_equal("104 106\n")
+
+    it "maps the value of an optional and of a result":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f158(o: i64?) -> i64:\n    val a = o.map(\\j:\n        if j == 1: return 7\n        j)\n    (a ?? 50) + 100\n", "\{f158(Some(1))\} \{f158(Some(2))\} \{f158(None)\}", "optmap")).to_equal("107 102 150\n")
+        expect(shows("fn g159(i: i64) -> Result<i64, text>:\n    if i % 2 == 1: return Err(\"q\")\n    Ok(i)\nfn o159(i: i64) -> i64?:\n    if i % 2 == 1: return None\n    Some(i)\nfn f159(i: i64) -> text:\n    val a = g159(i).map(\\j:\n        if j == 0: return 7\n        j)\n    match a:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f159(0)\} \{f159(1)\} \{f159(2)\}", "resmap")).to_equal("ok 7 err q ok 2\n")
+
+describe "a lambda that captures a record":
+    it "finds the fields of the record":
+        if host_os() != "linux":
+            return
+        expect(shows("struct R124:\n    n: i64\n    s: text\nfn f124(i: i64) -> text:\n    val r = R124(n: i, s: \"s\{i\}\")\n    val h = \\j: if r.n == j: r.s else: \"none\"\n    h(1)\n", "\{f124(1)\} \{f124(3)\}", "directrec")).to_equal("s1 none\n")
+        expect(shows("struct R123:\n    n: i64\n    s: text\nfn ap123(h: fn(i64) -> text, i: i64) -> text: h(i)\nfn f123(i: i64) -> text:\n    val r = R123(n: i, s: \"s\{i\}\")\n    val h = \\j: if r.n == j: r.s else: \"none\"\n    ap123(h, 1)\n", "\{f123(1)\} \{f123(3)\}", "boundrec")).to_equal("s1 none\n")
+        expect(shows("struct R121:\n    n: i64\n    s: text\nfn f121(r: R121) -> text:\n    val h = \\j: r.s + j\n    h(\"!\")\nfn w121() -> text: f121(R121(n: 1, s: \"z\"))\n", "\{w121()\}", "capparam")).to_equal("z!\n")
+        expect(shows("struct G110<T>:\n    n: i64\n    v: T\nfn f110(i: i64) -> text:\n    val g = G110(n: i, v: \"a\{i\}\")\n    val h = \\j: g.v + j\n    h(\"!\")\n", "\{f110(1)\}", "capgen")).to_equal("a1!\n")
+        expect(shows("struct R113:\n    n: i64\n    s: text\nfn f113(i: i64) -> text:\n    val r = R113(n: i, s: \"abc\")\n    val h = \\j: if j > 0: r else: R113(n: 0, s: \"z\")\n    val a = h(1)\n    val b = h(0)\n    a.s + b.s + r.s\n", "\{f113(1)\}", "caprecret")).to_equal("abczabc\n")
+
+    it "keeps the record of that moment":
+        if host_os() != "linux":
+            return
+        expect(shows("struct R111:\n    n: i64\n    s: text\nfn f111(i: i64) -> text:\n    var r = R111(n: i, s: \"a\{i\}\")\n    val h = \\j: r.s + j\n    r.s = \"new\"\n    h(\"!\") + r.s\n", "\{f111(1)\}", "capwrite")).to_equal("a1!new\n")
+        expect(shows("struct R107:\n    n: i64\n    s: text\nfn f107(i: i64) -> text:\n    var r = R107(n: i, s: \"a\{i\}\")\n    val hs: [fn(text) -> text] = [\\j: r.s + j]\n    r.s = \"new\"\n    hs[0](\"!\") + r.s\n", "\{f107(1)\}", "capwritestored")).to_equal("a1!new\n")
+        expect(shows("struct R108:\n    n: i64\n    s: text\nfn f108(i: i64) -> text:\n    var r = R108(n: i, s: \"a\{i\}\")\n    val h = \\j:\n        if j == \"?\": return \"q\"\n        r.s + j\n    r.s = \"new\"\n    h(\"!\") + h(\"?\") + r.s\n", "\{f108(1)\}", "capwriteleave")).to_equal("a1!qnew\n")
+
+describe "the defers of the function around the lambda":
+    it "run once the function itself ends":
+        if host_os() != "linux":
+            return
+        # mark(2) after the call, then mark(1) of the defer: before the repair
+        # the function ended at the lambda, without mark(2).
+        expect(shows("var T176 = 0\nfn m176(d: i64):\n    T176 = T176 * 10 + d\nfn f176(i: i64) -> i64:\n    defer:\n        m176(1)\n    val h = \\j:\n        if j % 2 == 1: return 7\n        j\n    val a = h(i)\n    m176(2)\n    a\nfn w176(i: i64) -> i64:\n    T176 = 0\n    val r = f176(i)\n    T176\n", "\{w176(1)\}", "defer").ends_with("21\n")).to_equal(true)
+        expect(shows("var T177 = 0\nfn m177(d: i64):\n    T177 = T177 * 10 + d\nfn f177(i: i64) -> i64:\n    defer:\n        m177(1)\n    val ys = [i, i + 1].map(\\j:\n        if j % 2 == 1: return 7\n        j)\n    m177(2)\n    ys.len()\nfn w177(i: i64) -> i64:\n    T177 = 0\n    val r = f177(i)\n    T177\n", "\{w177(1)\}", "defermap").ends_with("21\n")).to_equal(true)
+
+describe "the values that a lambda can end with":
+    it "are refused when two `?` have different error types":
+        expect(ae_native_ir("fn a180(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b180(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f180(i: i64) -> text:\n    val h = \\j:\n        val x = a180(j)?\n        val y = b180(x)?\n        Ok(x + y)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\nfn main():\n    print \"\{f180(-1)\}\"\n")).to_contain("its ends have different types")
+        expect(ae_native_ir("fn a181(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b181(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f181(i: i64) -> text:\n    val h = \\j:\n        val x = a181(j)?\n        if x > 9: return Err(4)\n        Ok(x)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\nfn main():\n    print \"\{f181(-1)\}\"\n")).to_contain("its ends have different types")
+
+    it "are refused when one `return` has no value and another end has one":
+        expect(ae_native_ir("fn f188(i: i64) -> i64:\n    val h = \\j:\n        if j > 1: return\n        j * 2\n    h(i)\n    0\nfn main():\n    print \"\{f188(3)\}\"\n")).to_contain("its ends have different types")
+
+    it "keep one error type":
+        if host_os() != "linux":
+            return
+        expect(shows("fn a182(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b182(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f182(i: i64) -> text:\n    val h = \\j:\n        val x = a182(j)?\n        val y = a182(x - 5)?\n        if x > 9: return Err(\"high\")\n        Ok(x + y)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f182(-1)\} \{f182(3)\} \{f182(7)\} \{f182(12)\}", "x182")).to_equal("err low err low ok 9 err high\n")
+
+    it "are refused in a lambda variable that gets a second lambda":
+        expect(ae_native_ir("fn f183(i: i64) -> text:\n    var h = \\j: j + 1\n    if i > 0:\n        h = \\j:\n            if j > 5: return \"big\"\n            j * 2\n    \"\{h(i)\}\"\nfn main():\n    print \"\{f183(9)\}\"\n")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+        expect(ae_native_ir("fn f184(i: i64) -> text:\n    var h = \\j:\n        if j > 5: return \"big\"\n        j\n    if i > 90: h = \\j: j\n    \"\{h(i)\}\"\nfn main():\n    print \"\{f184(9)\}\"\n")).to_contain("in one place and")
+
+    it "may agree in a lambda variable that gets a second lambda":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f185(i: i64) -> text:\n    var h = \\j: j + 1\n    if i > 0:\n        h = \\j:\n            if j > 5: return 0\n            j * 2\n    \"\{h(i)\}\"\n", "\{f185(9)\} \{f185(2)\} \{f185(0)\}", "x185")).to_equal("0 4 1\n")
+        expect(shows("fn a186(x: i64) -> Result<i64, text>:\n    if x < 0: return Err(\"low\")\n    Ok(x)\nfn b186(x: i64) -> Result<i64, i64>:\n    if x > 9: return Err(77)\n    Ok(x)\nfn f186(i: i64) -> text:\n    var h = \\j: a186(j)\n    if i < 90:\n        h = \\j:\n            val x = a186(j)?\n            if x == 4: return Err(\"four\")\n            a186(x + 1)\n    match h(i):\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n", "\{f186(-1)\} \{f186(3)\} \{f186(4)\}", "x186")).to_equal("err low ok 4 err four\n")
+
+describe "an unsigned element of map":
+    it "keeps its value through a callback that is called":
+        if host_os() != "linux":
+            return
+        expect(shows("fn f187() -> text:\n    val a: [u8] = [200, 3]\n    val b: [u16] = [65535, 3]\n    val c: [u32] = [4294967295, 3]\n    val d: [i8] = [-5, 3]\n    \"\{a.map(\\x: if x > 100: return x else: x)\} \{b.map(\\x: if x > 100: return x else: x)\} \{c.map(\\x: if x > 100: return x else: x)\} \{d.map(\\x: if x > 100: return x else: x)\}\"\n", "\{f187()\}", "x187")).to_equal("[200, 3] [65535, 3] [4294967295, 3] [-5, 3]\n")
+
+describe "a lambda without an exit":
+    it "is still written into the loop of map and into a direct call":
+        val ir = ae_native_ir("fn t(n: i64) -> i64:\n    val h = \\k: n + k\n    val ys = [1, 2].map(\\k: k * 3)\n    h(ys[0])\nfn main():\n    print \"\{t(4)\}\"\n")
+        val start = ir.index_of("@ae.t(i64 %") ?? 0
+        val rest = ir.substring(start, ir.len())
+        val body = rest.substring(0, rest.index_of("\n}") ?? 0)
+        expect(body).to_contain("mul nsw i64")
+        expect(body.contains("rt_closure_")).to_equal(false)
+        expect(body.contains("__lambda_lift_")).to_equal(false)
+
+    it "asks for a written type when the type of the result is unknown":
+        expect(ae_native_ir("fn main():\n    val h = \\j:\n        if j == 1: return 7\n        \"a\"\n    print \"\{h(1)\}\"\n")).to_contain("put the lambda in a variable with a written type")
