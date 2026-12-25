@@ -52,6 +52,13 @@ fn val_add(a: i64, b: i64) -> i64:
     if ka == VAL_TEXT:
         if kb == VAL_TEXT:
             return val_make_text(val_get_text(a) + val_get_text(b))
+    # unit + unit (same unit type, decision 48)
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            val inner = val_add(val_unit_payload(a), val_unit_payload(b))
+            if inner < 0: return -1
+            return val_unit_wrap_like(a, inner)
     ops_set_error("type error: cannot add " + val_kind_name(ka) + " and " + val_kind_name(kb))
     return -1
 
@@ -70,6 +77,13 @@ fn val_sub(a: i64, b: i64) -> i64:
             return val_make_float(val_get_float(a) - val_get_float(b))
         if kb == VAL_INT:
             return val_make_float(val_get_float(a) - f64(val_get_int(b)))
+    # unit - unit (same unit type, decision 48)
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            val inner = val_sub(val_unit_payload(a), val_unit_payload(b))
+            if inner < 0: return -1
+            return val_unit_wrap_like(a, inner)
     ops_set_error("type error: cannot subtract " + val_kind_name(ka) + " and " + val_kind_name(kb))
     return -1
 
@@ -88,6 +102,24 @@ fn val_mul(a: i64, b: i64) -> i64:
             return val_make_float(val_get_float(a) * val_get_float(b))
         if kb == VAL_INT:
             return val_make_float(val_get_float(a) * f64(val_get_int(b)))
+    # unit * scalar, scalar * unit, unit * unit (decision 48)
+    if ka == VAL_STRUCT or kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        val ub = val_unit_canonical_type(b)
+        if ua != "" and ub != "":
+            return val_mul(val_unit_payload(a), val_unit_payload(b))
+        if ua != "" and (kb == VAL_INT or kb == VAL_FLOAT):
+            val pa = val_unit_payload(a)
+            if not (val_get_kind(pa) == VAL_INT and kb == VAL_FLOAT):
+                val inner = val_mul(pa, b)
+                if inner < 0: return -1
+                return val_unit_wrap_like(a, inner)
+        if ub != "" and (ka == VAL_INT or ka == VAL_FLOAT):
+            val pb = val_unit_payload(b)
+            if not (val_get_kind(pb) == VAL_INT and ka == VAL_FLOAT):
+                val inner = val_mul(a, pb)
+                if inner < 0: return -1
+                return val_unit_wrap_like(b, inner)
     ops_set_error("type error: cannot multiply " + val_kind_name(ka) + " and " + val_kind_name(kb))
     return -1
 
@@ -114,6 +146,30 @@ fn val_div(a: i64, b: i64) -> i64:
             return val_make_float(val_get_float(a) / val_get_float(b))
         if kb == VAL_INT:
             return val_make_float(val_get_float(a) / f64(val_get_int(b)))
+    # unit / scalar, unit / unit (decision 48)
+    if ka == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        val ub = val_unit_canonical_type(b)
+        if ua != "" and ub != "":
+            val pa = val_unit_payload(a)
+            val pb = val_unit_payload(b)
+            if val_get_kind(pa) == VAL_INT and val_get_kind(pb) == VAL_INT:
+                val d = val_get_int(pb)
+                if d != 0 and val_get_int(pa) % d != 0:
+                    ops_set_error("SPL-UNIT-002: integer unit division is inexact (remainder is not zero); use an exact ratio")
+                    return -1
+            return val_div(pa, pb)
+        if ua != "" and (kb == VAL_INT or kb == VAL_FLOAT):
+            val pa = val_unit_payload(a)
+            if not (val_get_kind(pa) == VAL_INT and kb == VAL_FLOAT):
+                if val_get_kind(pa) == VAL_INT and kb == VAL_INT:
+                    val d = val_get_int(b)
+                    if d != 0 and val_get_int(pa) % d != 0:
+                        ops_set_error("SPL-UNIT-002: integer unit division is inexact (remainder is not zero); use an exact ratio")
+                        return -1
+                val inner = val_div(pa, b)
+                if inner < 0: return -1
+                return val_unit_wrap_like(a, inner)
     ops_set_error("type error: cannot divide " + val_kind_name(ka) + " and " + val_kind_name(kb))
     return -1
 
@@ -164,6 +220,10 @@ fn val_lt(a: i64, b: i64) -> i64:
     if ka == VAL_TEXT:
         if kb == VAL_TEXT:
             return val_make_bool(val_get_text(a) < val_get_text(b))
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            return val_lt(val_unit_payload(a), val_unit_payload(b))
     if (ka == VAL_TEXT and kb == VAL_INT) or (ka == VAL_INT and kb == VAL_TEXT):
         ops_set_error("type error: comparing string with integer — use .ord() to get the character code, or compare with a string literal instead")
         return -1
@@ -184,6 +244,10 @@ fn val_gt(a: i64, b: i64) -> i64:
     if ka == VAL_TEXT:
         if kb == VAL_TEXT:
             return val_make_bool(val_get_text(a) > val_get_text(b))
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            return val_gt(val_unit_payload(a), val_unit_payload(b))
     if (ka == VAL_TEXT and kb == VAL_INT) or (ka == VAL_INT and kb == VAL_TEXT):
         ops_set_error("type error: comparing string with integer — use .ord() to get the character code, or compare with a string literal instead")
         return -1
@@ -204,6 +268,10 @@ fn val_lteq(a: i64, b: i64) -> i64:
     if ka == VAL_TEXT:
         if kb == VAL_TEXT:
             return val_make_bool(val_get_text(a) <= val_get_text(b))
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            return val_lteq(val_unit_payload(a), val_unit_payload(b))
     if (ka == VAL_TEXT and kb == VAL_INT) or (ka == VAL_INT and kb == VAL_TEXT):
         ops_set_error("type error: comparing string with integer — use .ord() to get the character code, or compare with a string literal instead")
         return -1
@@ -224,6 +292,10 @@ fn val_gteq(a: i64, b: i64) -> i64:
     if ka == VAL_TEXT:
         if kb == VAL_TEXT:
             return val_make_bool(val_get_text(a) >= val_get_text(b))
+    if ka == VAL_STRUCT and kb == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "" and ua == val_unit_canonical_type(b):
+            return val_gteq(val_unit_payload(a), val_unit_payload(b))
     if (ka == VAL_TEXT and kb == VAL_INT) or (ka == VAL_INT and kb == VAL_TEXT):
         ops_set_error("type error: comparing string with integer — use .ord() to get the character code, or compare with a string literal instead")
         return -1
@@ -251,6 +323,11 @@ fn val_negate(a: i64) -> i64:
         return val_make_int(0 - val_get_int(a))
     if ka == VAL_FLOAT:
         return val_make_float(0.0 - val_get_float(a))
+    if ka == VAL_STRUCT:
+        if val_unit_canonical_type(a) != "":
+            val neg_p = val_negate(val_unit_payload(a))
+            if neg_p < 0: return -1
+            return val_unit_wrap_like(a, neg_p)
     ops_set_error("type error: cannot negate " + val_kind_name(ka))
     return -1
 

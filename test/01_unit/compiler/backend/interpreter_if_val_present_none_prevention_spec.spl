@@ -1,0 +1,46 @@
+"""Prevention spec for interp_if_val_dict_get_present_none_value_not_entered_2026-12-24.
+
+Extends interpreter_if_val_present_none_spec.spl with text? arrays, int-keyed
+dicts of text?, stored nil vs None values, and 2-arg dict get defaults.
+"""
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(src: text) -> text:
+    val file = "testdata/if_val_present_none_prevention.spl"
+    val parsed = parse_full_frontend(src, file, "if_val_present_none_prevention", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.lowering_error_count() > 0:
+        return "refused:" + hir_lowering.lowering_error_message_at(0, file)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "flat optional container reads prevention (decision 38)":
+    it "flattens None and nil in [text?] and Dict<i64, text?> across all built-in reads":
+        val src = (
+            "fn main() -> text:\n" +
+            "    var ts: [text?] = [None, Some(\"ok\"), nil]\n" +
+            "    var hit_nil = 0\n" +
+            "    if val s = ts.pop(): hit_nil = 1\n" +
+            "    var hit_ok = \"\"\n" +
+            "    if val s = ts.last(): hit_ok = s\n" +
+            "    var hit_none = 0\n" +
+            "    if val s = ts.first(): hit_none = 1\n" +
+            "    val dm: {i64: text?} = {1: None, 2: Some(\"hi\")}\n" +
+            "    val a = dm.get(1) ?? \"fallback\"\n" +
+            "    val b = dm.get(2) ?? \"fallback\"\n" +
+            "    val c = dm.get(9) ?? \"fallback\"\n" +
+            "    \"{{hit_nil}}|{{hit_ok}}|{{hit_none}}|{{a}}|{{b}}|{{c}}\"\n"
+        )
+        expect(run_interp(src)).to_equal("0|ok|0|fallback|hi|fallback")

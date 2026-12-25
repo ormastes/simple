@@ -3,8 +3,9 @@
 # Wraps the common/cert X.509 library for TLS certificate loading,
 # chain building, and private key parsing.
 
-use std.cert.pem.{base64_decode, PEM_CERT_BEGIN, PEM_CERT_END}
+use std.cert.pem.{base64_decode_bytes, PEM_CERT_BEGIN, PEM_CERT_END}
 use std.cert.x509_typed.{x509_parse_pem, X509ParseResult, X509Cert, x509_cert_cn, x509_cert_issuer_cn}
+use std.nogc_sync_mut.io.tls_common_hooks.{tls_hook_bytes_to_text}
 
 use std.io_runtime.{read_file_text}
 @unsafe(reason: "raw wall-clock microsecond provider; negative i64 sentinel is failure", capabilities: [ffi])
@@ -21,9 +22,10 @@ class TlsCertificate:
     issuer_cn: text
 
     static fn from_pem(pem_text: text) -> Result<TlsCertificate, text>:
-        val der = decode_pem_block(pem_text, PEM_CERT_BEGIN, PEM_CERT_END)
-        if der.len() == 0:
+        val der_bytes = decode_pem_block_bytes(pem_text, PEM_CERT_BEGIN, PEM_CERT_END)
+        if der_bytes.len() == 0:
             return Err("failed to decode PEM certificate")
+        val der = tls_hook_bytes_to_text(der_bytes)
         val parse_result = x509_parse_pem(pem_text)
         if val X509ParseResult.Ok(cert) = parse_result:
             return Ok(TlsCertificate(
@@ -100,19 +102,19 @@ class TlsPrivateKey:
 
     static fn from_pem(pem_text: text) -> Result<TlsPrivateKey, text>:
         if pem_text.contains(PEM_RSA_KEY_BEGIN):
-            val der = decode_pem_block(pem_text, PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END)
-            if der.len() == 0:
+            val der_bytes = decode_pem_block_bytes(pem_text, PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END)
+            if der_bytes.len() == 0:
                 return Err("failed to decode RSA private key")
-            return Ok(TlsPrivateKey(raw_der: der, key_type: "rsa"))
+            return Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "rsa"))
         if pem_text.contains(PEM_EC_KEY_BEGIN):
-            val der = decode_pem_block(pem_text, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END)
-            if der.len() == 0:
+            val der_bytes = decode_pem_block_bytes(pem_text, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END)
+            if der_bytes.len() == 0:
                 return Err("failed to decode EC private key")
-            return Ok(TlsPrivateKey(raw_der: der, key_type: "ec"))
-        val der = decode_pem_block(pem_text, PEM_KEY_BEGIN, PEM_KEY_END)
-        if der.len() == 0:
+            return Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "ec"))
+        val der_bytes = decode_pem_block_bytes(pem_text, PEM_KEY_BEGIN, PEM_KEY_END)
+        if der_bytes.len() == 0:
             return Err("failed to decode private key")
-        Ok(TlsPrivateKey(raw_der: der, key_type: "pkcs8"))
+        Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "pkcs8"))
 
     static fn from_pem_file(path: text) -> Result<TlsPrivateKey, text>:
         val content = read_file_text(path)
@@ -136,16 +138,22 @@ fn tls_certificate_oid_is_ed25519(oid: [i64]) -> bool:
 # nogc_async_mut.tls.certificate (compatibility facades over this module).
 # Deleting them breaks those facades' `export use ... {...}` lists.
 
-fn decode_pem_block(pem: text, begin_marker: text, end_marker: text) -> text:
+fn decode_pem_block_bytes(pem: text, begin_marker: text, end_marker: text) -> [u8]:
     val start = pem.index_of(begin_marker)
     if start < 0:
-        return ""
+        return []
     val after_header = start + begin_marker.byte_len()
     val end = pem.index_of(end_marker)
-    if end < 0:
+    if end < 0 or end <= after_header:
+        return []
+    val b64 = pem.substring(after_header, end).replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+    base64_decode_bytes(b64)
+
+fn decode_pem_block(pem: text, begin_marker: text, end_marker: text) -> text:
+    val der_bytes = decode_pem_block_bytes(pem, begin_marker, end_marker)
+    if der_bytes.len() == 0:
         return ""
-    val b64 = pem.substring(after_header, end).replace("\n", "").replace("\r", "").replace(" ", "")
-    base64_decode(b64)
+    tls_hook_bytes_to_text(der_bytes)
 
 fn extract_cn(dn: text) -> text:
     if dn == nil:

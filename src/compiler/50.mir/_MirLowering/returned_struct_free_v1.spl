@@ -3548,6 +3548,39 @@ impl MirLowering:
                 work = work.push(child)
         rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
 
+    me rsf_for_collection_unmutated_in_body_v1(body: HirBlock, collection_sym_id: i64) -> bool:
+        """True when a local variable `collection_sym_id` iterated by `for x in r`
+        cannot be rebound, cleared, popped, or otherwise mutated while `body` runs.
+        A `mut` parameter only qualifies when `body` contains no calls (an indirect
+        call could mutate a caller-owned alias). Any mention of `r` in `body` other
+        than `r.len()` / `r.is_empty()` disqualifies elision so the loop snapshots `r`
+        before iterating (native_for_over_list_shrunk_in_body_reads_past_end_2026-12-25)."""
+        if collection_sym_id < 0:
+            return false
+        if self.find_local(collection_sym_id).id < 0:
+            return false
+        if self.global_symbol_ids.contains(collection_sym_id):
+            return false
+        if self.mut_param_syms.contains(collection_sym_id) and self.rsf_body_has_calls_v1(body):
+            return false
+        var safe_coll_reads: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if (method == "len" or method == "is_empty") and args.len() == 0 and rsf_bare_symbol_v1(receiver) == collection_sym_id:
+                                safe_coll_reads = safe_coll_reads + 1
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
+
     me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
         """Return destructured value-struct binding symbol IDs from leading
         `Let(sym, ty, __elem[idx])` statements in `body` (emitted by HIR for

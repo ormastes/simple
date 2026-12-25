@@ -672,6 +672,34 @@ fn bracket_delta(line: &str) -> i32 {
     depth
 }
 
+/// The code on `line` before any `#` comment outside strings, trimmed.
+fn strip_trailing_comment(line: &str) -> &str {
+    if !line.contains('#') {
+        return line.trim();
+    }
+    let (mut quote, mut escaped, mut raw) = (None, false, false);
+    let (mut before, mut last) = (' ', ' ');
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if ch == '\\' && !raw => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    raw = last == 'r' && !before.is_ascii_alphanumeric() && before != '_';
+                }
+                '#' => return line[..idx].trim(),
+                _ => {}
+            },
+        }
+        before = last;
+        last = ch;
+    }
+    line.trim()
+}
+
 /// `""` for a comment.
 fn without_comment(rest: &str) -> &str {
     let rest = rest.trim();
@@ -896,8 +924,9 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
                 i += 1;
             } else if depth > 0 {
                 depth += bracket_delta(lines[i]);
+                let code = strip_trailing_comment(lines[i]);
                 i += 1;
-                if depth <= 0 && !(t.ends_with(':') || t.ends_with('{')) {
+                if depth <= 0 && !(code.ends_with(':') || code.ends_with('{')) {
                     break;
                 }
             } else if indent_of(lines[i]) > indent {
@@ -1104,5 +1133,13 @@ mod tests {
         crate::Parser::new(src).parse().expect("block @when chain parses");
         let real = include_str!("../../../lib/nogc_sync_mut/io/windows_redirected_process.spl");
         crate::Parser::new(real).parse().expect("windows_redirected_process.spl parses");
+    }
+
+    #[test]
+    fn multiline_header_closing_comment_removes_body() {
+        let src = "@cfg(false)\npub fn gone(\n    a: i64\n) -> i64:  # note\n    a\nfn kept() -> i64: 7\n";
+        let sel = select_branches(src, "linux", "x86_64");
+        assert!(sel.balanced && sel.diagnostics.is_empty(), "{:?}", sel.diagnostics);
+        assert_eq!(kept(src, "linux", "x86_64"), vec!["fn kept() -> i64: 7"]);
     }
 }

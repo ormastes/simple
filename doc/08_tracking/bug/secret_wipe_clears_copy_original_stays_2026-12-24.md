@@ -1,6 +1,6 @@
 # A wipe clears a copy of the secret and the original stays in memory
 
-**Status:** OPEN (P2, a secret stays in memory and the wipe reports success). **Date:** 2026-12-24
+**Status:** FIXED (P2 — all in-repo stdlib sites repaired in `244d691d27` and `ab3d49f7e5`, verified 2026-12-25; remaining `src/os/**` and `src/app/orchestrator/**` sites are `phase1_frozen` migrated sources owned by `simple-os` and `simple-caret-suite`). **Date:** 2026-12-24 (closed 2026-12-25)
 
 ```simple
 if val pt_u8 = pt_opt:

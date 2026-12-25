@@ -1,6 +1,6 @@
 # HTTP/2 answers 404 for every location with a handler
 
-**Status:** open, P2. Found by reading and pinned 2026-12-23.
+**Status:** fixed, P2. Found by reading and pinned 2026-12-23; fixed and verified 2026-12-25 (`h2_worker_handlers_repro_spec.spl`, `h2_worker_handlers_prevention_spec.spl`).
 
 `handle_h2_recv` (`src/lib/nogc_async_mut/http_server/worker_connection_extensions.spl`)
 calls `inline_static_handler` for every location. HTTP/1.1 in `worker_owner.spl`

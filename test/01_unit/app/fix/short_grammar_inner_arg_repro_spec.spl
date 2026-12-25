@@ -1,0 +1,46 @@
+"""Reproducer for short_grammar_fix_puts_placeholder_into_inner_argument_2026-12-24.
+
+When a lambda is NOT an argument of a higher-order callee (map/filter/then/...),
+rewriting a compound inner call argument like `self.read_register(reg as i64)`
+to `self.read_register(_1 as i64)` changes meaning: the parser turns `_1 as i64`
+into a callback passed to `read_register`, instead of wrapping the outer call.
+"""
+
+use std.spec
+use compiler.tools.fix.rules.{check_short_grammar_refactor}
+
+describe "short grammar inner-argument placeholder reproducer":
+    it "does not rewrite casted inner call argument in ordinary outer call":
+        val source = "fn sample():\n    HardwareReplayController.create(16, \\reg: self.read_register(reg as i64))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite casted inner call argument in typed val lambda":
+        val source = "fn sample(callback: fn(T) -> ()):\n    val wrapped: fn(Any) -> () = \\v: callback(v as T)\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite indexed inner call argument in non-higher-order call":
+        val source = "fn sample(column: text, predicate: fn(Any) -> bool):\n    self.where(\\row: predicate(row[column]))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite method-call inner argument in non-higher-order call":
+        val source = "fn sample():\n    val block = define_block(\"csv\", LexerMode.Raw, \\p: Ok(p.trim()))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite nested call inside inner argument in non-higher-order call":
+        val source = "fn sample():\n    take_cb(\\x: outer(inner(x)))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite compact binary expression with compound inner call argument":
+        val source = "fn sample():\n    take_cb(\\x: x + self.read_register(x as i64))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)
+
+    it "does not rewrite lambda whose body passes parameter into an inner higher-order call":
+        val source = "fn sample():\n    items.map(\\x: xs.filter(check(x)))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(0)

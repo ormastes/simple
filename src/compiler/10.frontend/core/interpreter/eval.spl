@@ -235,12 +235,12 @@ use compiler.core.interpreter.module_loader_core.{try_force_any_deferred_for}
 use compiler.core.interpreter.ops.{ops_get_error, val_binary_op, val_unary_op}
 use compiler.core.interpreter.value.{VAL_ARRAY, VAL_BOOL, VAL_FLOAT, VAL_INT, VAL_NIL}
 use compiler.core.interpreter.value.{VAL_STRUCT, VAL_TEXT, val_equals, val_exists, val_get_array}
-use compiler.core.interpreter.value.{val_get_bool, val_get_int, val_get_kind, val_get_struct_name, val_get_text}
+use compiler.core.interpreter.value.{val_get_bool, val_get_float, val_get_int, val_get_kind, val_get_struct_name, val_get_text}
 use compiler.core.interpreter.value.{val_is_int, val_is_nil, val_is_struct, val_is_thunk, val_is_truthy}
 use compiler.core.interpreter.value.{val_kind_name, val_make_array, val_make_bool, val_make_float, val_make_function}
-use compiler.core.interpreter.value.{val_make_int, val_make_nil, val_make_text, val_struct_find_field_idx, val_struct_get_field_idx, val_struct_get_field, val_get_struct_fields}
-use compiler.core.interpreter.value.{val_get_struct_decl}
-use compiler.core.types.{span_col, span_is_valid, span_line, span_start}
+use compiler.core.interpreter.value.{val_make_int, val_make_nil, val_make_struct, val_make_text, val_struct_find_field_idx, val_struct_get_field_idx, val_struct_get_field, val_get_struct_fields}
+use compiler.core.interpreter.value.{val_get_struct_decl, val_to_text, val_unit_canonical_type, val_unit_payload, val_unit_type_is_registered, val_unit_type_underlying}
+use compiler.core.types.{span_col, span_is_valid, span_line, span_start, unit_decl_find}
 use compiler.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_ANY}
 use compiler.core.types.{TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_I8, TYPE_I16, TYPE_I32}
 use compiler.core.types.{TYPE_NAMED_BASE, TYPE_STRUCT, named_type_name, type_tag_name}
@@ -626,6 +626,44 @@ fn eval_char_cast(operand_id: i64) -> i64:
     eval_set_error("cast operand is not an integer code point or char")
     return -1
 
+fn eval_unwrap_unit_cast_value(value: i64) -> i64:
+    if val_is_struct(value):
+        if val_unit_canonical_type(value) != "":
+            return val_unit_payload(value)
+        val fields = val_get_struct_fields(value)
+        if val_is_unit(value) or (fields.len() == 1 and fields[0] == "value"):
+            return val_struct_get_field(value, "value")
+    value
+
+fn eval_cast_to_scalar(value: i64, target_tag: i64, target_name: text) -> i64:
+    val raw = eval_unwrap_unit_cast_value(value)
+    if target_tag == TYPE_F64 or target_name == "f64" or target_name == "f32":
+        if val_get_kind(raw) == VAL_FLOAT:
+            return raw
+        if val_is_int(raw):
+            return val_make_float(val_get_int(raw) * 1.0)
+        eval_set_error("cast operand is not numeric for float cast")
+        return -1
+    if target_tag == TYPE_TEXT or target_name == "text":
+        if val_get_kind(raw) == VAL_TEXT:
+            return raw
+        return val_make_text(val_to_text(raw))
+    if target_tag == TYPE_BOOL or target_name == "bool":
+        if val_get_kind(raw) == VAL_BOOL:
+            return raw
+        if val_is_int(raw):
+            return val_make_bool(val_get_int(raw) != 0)
+        eval_set_error("cast operand is not bool or integer")
+        return -1
+    if eval_integer_cast_type(target_tag):
+        if val_is_int(raw):
+            return raw
+        if val_get_kind(raw) == VAL_FLOAT:
+            return val_make_int(val_get_float(raw) as i64)
+        if val_get_kind(raw) == VAL_BOOL:
+            return val_make_int(if val_get_bool(raw): 1 else: 0)
+    raw
+
 fn eval_cast_expr(eid: i64) -> i64:
     val cast_node = expr_get(eid)
     # `raw as Port` for a constrained unit (`unit Port: u16 where ...` /
@@ -637,6 +675,19 @@ fn eval_cast_expr(eid: i64) -> i64:
         return eval_unit_checked_cast(cast_unit_name, cast_payload)
     if cast_unit_name == "char":
         return eval_char_cast(cast_node.left)
+    # `v as Dist` or `a as Len` for an unconstrained unit or newtype (decision 48).
+    if val_unit_type_is_registered(cast_unit_name) or unit_decl_find(cast_unit_name) >= 0:
+        val cast_operand = eval_expr(cast_node.left)
+        if eval_post_call_trap_active(): return -1
+        val under_tag = val_unit_type_underlying(cast_unit_name)
+        val under_name = if under_tag >= 0: type_tag_name(under_tag) else: ""
+        val payload = if under_tag >= 0: eval_cast_to_scalar(cast_operand, under_tag, under_name) else: eval_unwrap_unit_cast_value(cast_operand)
+        if eval_post_call_trap_active() or payload < 0: return -1
+        return val_make_struct(cast_unit_name, ["value"], [payload])
+    if cast_node.i_val == TYPE_F64 or cast_unit_name == "f64" or cast_unit_name == "f32" or cast_node.i_val == TYPE_TEXT or cast_unit_name == "text" or cast_node.i_val == TYPE_BOOL or cast_unit_name == "bool":
+        val scalar_operand = eval_expr(cast_node.left)
+        if eval_post_call_trap_active(): return -1
+        return eval_cast_to_scalar(scalar_operand, cast_node.i_val, cast_unit_name)
     if not eval_integer_cast_type(cast_node.i_val):
         eval_set_error("core interpreter only supports enum/integer casts to integer types")
         return -1
@@ -655,12 +706,13 @@ fn eval_cast_expr(eid: i64) -> i64:
     var value = eval_expr(operand_id)
     if eval_post_call_trap_active(): return -1
     # `d as i64` of a unit or newtype reads its field (decision 48).
-    if val_is_struct(value):
-        val fields = val_get_struct_fields(value)
-        if val_is_unit(value) or (fields.len() == 1 and fields[0] == "value"):
-            value = val_struct_get_field(value, "value")
+    value = eval_unwrap_unit_cast_value(value)
     if val_is_int(value):
         return value
+    if val_get_kind(value) == VAL_FLOAT:
+        return val_make_int(val_get_float(value) as i64)
+    if val_get_kind(value) == VAL_BOOL:
+        return val_make_int(if val_get_bool(value): 1 else: 0)
     # A char is a one-scalar text in the core interpreter (ADR-005 char
     # literals lower to the same node), so `c as i64` is its code point.
     if val_get_kind(value) == VAL_TEXT:
