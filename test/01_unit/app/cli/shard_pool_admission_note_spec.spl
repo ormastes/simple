@@ -1,0 +1,135 @@
+# Purpose and audience: engineers who read a native build's log.
+# @cover src/app/cli/shard_pool_admission_note.spl
+# Tracks: native_build_pool_logs_requested_workers_not_admitted_2026-12-26
+# @req REQ-SSPEC-UNIT
+"""
+# The pool's log names the limit that holds back its workers
+
+`[file-worker] workers=2` is what was asked for. When fewer run, one more line
+says how many and names each limit that refuses the next worker by itself.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, getpid}
+use app.cli.shard_pool_admission_note.{ShardPoolAdmissionV1, shard_pool_held_by_v1, shard_pool_admission_note_v1,
+    shard_tree_held_peak_kib_v1, shard_tree_peak_note_v1}
+use app.cli.shard_worker_reap_v1.{shard_proc_subtree_anon_kib_v1}
+use app.cli.shard_mem_clamp.{shard_pool_live_window_target_v1, shard_pool_unmeasured_window_v1, shard_pool_spawn_admit_v1}
+
+val GIB: i64 = 1048576
+
+# One of two workers runs on an idle host with room for both.
+fn roomy() -> ShardPoolAdmissionV1:
+    ShardPoolAdmissionV1(asked: 2, live: 1, host_max: 0, cpus: 20, idle_cpu: 12, avail_kib: 80 * GIB,
+        cgroup_spare_kib: -1, headroom_kib: 80 * GIB, reserve_kib: 2 * GIB, tree_budget_kib: 30 * GIB,
+        price_kib: 14 * GIB, no_peak: false, live_private_kib: [3 * GIB], live_grants_kib: [14 * GIB])
+
+fn note(a: ShardPoolAdmissionV1) -> text:
+    shard_pool_admission_note_v1(a, shard_pool_held_by_v1(a))
+
+# What the pool loop itself decides on the same figures.
+fn loop_admits(a: ShardPoolAdmissionV1) -> bool:
+    val window = shard_pool_unmeasured_window_v1(
+        shard_pool_live_window_target_v1(a.asked, a.host_max, a.cpus, a.idle_cpu, a.live, a.avail_kib,
+            a.cgroup_spare_kib, a.reserve_kib, a.price_kib),
+        if a.no_peak: 0 else: 1, 0, 0, true)
+    a.live < window and shard_pool_spawn_admit_v1(a.headroom_kib, a.reserve_kib, a.tree_budget_kib, a.price_kib,
+        a.live_private_kib, a.live, a.live_grants_kib)
+
+describe "the limit that holds back the next worker":
+    it "is nothing when there is room, no worker yet or a full pool":
+        expect(shard_pool_held_by_v1(roomy())).to_equal(0)
+        var first = roomy()
+        first.live = 0
+        expect(shard_pool_held_by_v1(first)).to_equal(0)
+        var full = roomy()
+        full.live = 2
+        expect(shard_pool_held_by_v1(full)).to_equal(0)
+
+    it "is the busy host when no CPU is idle":
+        var a = roomy()
+        a.idle_cpu = 0
+        expect(note(a)).to_equal("1 of 2 workers admitted: no idle CPU of 20")
+
+    it "is the missing peak in a fresh cache":
+        var a = roomy()
+        a.no_peak = true
+        expect(note(a)).to_equal("1 of 2 workers admitted: no worker has finished yet, so its peak memory is not known (fresh cache)")
+
+    it "is the memory budget when the first worker was granted all of it":
+        var a = roomy()
+        a.tree_budget_kib = 4792336
+        a.price_kib = 4792336
+        a.live_grants_kib = [4792336]
+        expect(note(a)).to_equal("1 of 2 workers admitted: memory budget for workers 4792336 kB, price of one 4792336 kB")
+
+    it "is the free memory, the CPU limit or the host limit":
+        var memory = roomy()
+        memory.cgroup_spare_kib = 20 * GIB
+        expect(note(memory)).to_equal("1 of 2 workers admitted: free memory does not cover another worker of 14680064 kB")
+        var cpus = roomy()
+        cpus.cpus = 1
+        expect(note(cpus)).to_equal("1 of 2 workers admitted: only 1 CPU(s)")
+        var host = roomy()
+        host.host_max = 1
+        expect(note(host)).to_equal("1 of 2 workers admitted: host limit max_threads=1")
+
+    it "names each one when several hold by themselves":
+        var a = roomy()
+        a.idle_cpu = 0
+        a.no_peak = true
+        expect(note(a)).to_contain("no idle CPU of 20; no worker has finished yet")
+
+    it "agrees with the pool loop on every combination":
+        var differs = ""
+        for idle in [0, 1, 12]:
+            for peak in [true, false]:
+                for budget in [4 * GIB, 28 * GIB, 30 * GIB, -1]:
+                    for spare in [-1, 13 * GIB, 28 * GIB]:
+                        for cap in [0, 1, 2]:
+                            for live in [1, 2]:
+                                var a = roomy()
+                                a.asked = 3
+                                a.live = live
+                                a.idle_cpu = idle
+                                a.no_peak = peak
+                                a.tree_budget_kib = budget
+                                a.cgroup_spare_kib = spare
+                                a.host_max = cap
+                                if live == 2:
+                                    a.live_private_kib = [3 * GIB, 3 * GIB]
+                                    a.live_grants_kib = [14 * GIB, 14 * GIB]
+                                if (shard_pool_held_by_v1(a) == 0) != loop_admits(a):
+                                    differs = "{differs} {idle}/{peak}/{budget}/{spare}/{cap}/{live}"
+        expect(differs).to_equal("")
+
+    it "is printed by the pool loop":
+        val source = file_read("src/app/cli/native_build_main.spl")
+        expect(source).to_contain("shard_pool_admission_note_v1(")
+
+describe "the peak memory of the whole build":
+    it "is said in one line under the limit":
+        val line = shard_tree_peak_note_v1(5 * GIB)
+        expect(line).to_start_with("peak memory of the build tree: 5242880 kB")
+        expect(shard_tree_peak_note_v1(6 * GIB)).to_start_with("peak memory of the build tree: 6291456 kB")
+        expect(shard_tree_peak_note_v1(0)).to_end_with("not measured")
+
+    it "is a warning that names the row when it is over 6 GiB":
+        val line = shard_tree_peak_note_v1(6 * GIB + 1)
+        expect(line).to_start_with("WARNING: peak memory of the build tree: 6291457 kB")
+        expect(line).to_contain("native_build_tree_rss_no_default_budget_2026-12-16")
+
+    it "takes only what two samples in a row held":
+        expect(shard_tree_held_peak_kib_v1(100, 100, 900)).to_equal(100)
+        expect(shard_tree_held_peak_kib_v1(100, 900, 850)).to_equal(850)
+        expect(shard_tree_held_peak_kib_v1(850, 850, 200)).to_equal(850)
+
+    it "counts the anonymous memory of a process and its children":
+        val own = shard_proc_subtree_anon_kib_v1(getpid())
+        expect(own).to_be_greater_than(1000)
+        expect(own).to_be_less_than(6 * GIB)
+        expect(shard_proc_subtree_anon_kib_v1(0)).to_equal(0)
+
+    it "is sampled and printed by every pool":
+        val source = file_read("src/app/cli/native_build_main.spl")
+        expect(source).to_contain("shard_proc_subtree_anon_kib_v1(getpid())")
+        expect(source).to_contain("shard_tree_peak_note_v1(tree_peak_kib)")

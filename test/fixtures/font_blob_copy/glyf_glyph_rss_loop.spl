@@ -1,0 +1,148 @@
+# Fixture for test/01_unit/lib/common/encoding/sfnt_glyf_no_whole_font_copy_repro_spec.spl.
+# Loads the bundled 1.7 MB NotoSansMono face, exercises glyph measurement,
+# outline parsing, gray-row ink check, cmap lookup, and registered-face loads
+# in a loop, and reports RSS delta per call plus a glyph-output checksum.
+use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{
+    SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX,
+    sfnt_measure_glyph_into, sfnt_render_glyph_into,
+    sfnt_glyph_gray_row_has_ink, parse_sfnt_glyf_outline
+}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    FontRenderer, font_renderer_register_selected_bytes
+}
+
+extern fn rt_is_jit_runtime() -> bool
+
+fn _digit_value(ch: text) -> i64:
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+fn _parse_ps_decimal(s: text) -> i64:
+    var i: i64 = 0
+    val n = s.len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch != " " and ch != "\t" and ch != "\r" and ch != "\n":
+            break
+        i = i + 1
+    var value: i64 = 0
+    var seen_digit = false
+    while i < n:
+        val d = _digit_value(s.substring(i, i + 1))
+        if d < 0:
+            break
+        value = value * 10 + d
+        seen_digit = true
+        i = i + 1
+    if not seen_digit:
+        return -1
+    value
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    val pid = getpid()
+    val (out, _err, code) = process_run("/bin/ps", ["-o", "rss=", "-p", "{pid}"])
+    if code == 0:
+        return _parse_ps_decimal(out)
+    return -1
+
+fn _bench_registered(path: text, calls: i64) -> (bool, i64, i64):
+    val blob = file_read_bytes(path)
+    val reg_ok = font_renderer_register_selected_bytes(path, blob)
+    val r0 = _rss_kb()
+    var reg_hits: i64 = 0
+    var i: i64 = 0
+    while i < calls:
+        val r = FontRenderer.browser_default_for_family("monospace")
+        if r.has_sffi_ttf():
+            reg_hits = reg_hits + 1
+        i = i + 1
+    val r1 = _rss_kb()
+    (reg_ok, reg_hits, (r1 - r0) / calls)
+
+fn main():
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    val path = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+    val blob = file_read_bytes(path)
+    var meta: [i64] = [0; 20]
+
+    # Warm the parse memo once before measuring steady-state per-glyph growth.
+    sfnt_measure_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 65, 16, meta)
+    val gid = meta[6]
+    val width = meta[0]
+    val height = meta[1]
+    val advance = meta[2]
+    var pixels: [u8] = [0u8; meta[5]]
+    sfnt_render_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 65, 16, meta, pixels)
+    var pixel_sum: i64 = 0
+    for b in pixels:
+        pixel_sum = pixel_sum + (b as i64)
+
+    val calls: i64 = 20
+
+    val m0 = _rss_kb()
+    var i: i64 = 0
+    while i < calls:
+        sfnt_measure_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 65 + (i % 26), 16, meta)
+        i = i + 1
+    val m1 = _rss_kb()
+    val measure_cp_per_call = (m1 - m0) / calls
+
+    val idx0 = _rss_kb()
+    i = 0
+    while i < calls:
+        sfnt_measure_glyph_into(blob, SFNT_GLYPH_SELECTOR_INDEX, gid, 16, meta)
+        i = i + 1
+    val idx1 = _rss_kb()
+    val measure_idx_per_call = (idx1 - idx0) / calls
+
+    val g0 = _rss_kb()
+    var ink_hits: i64 = 0
+    i = 0
+    while i < calls:
+        if sfnt_glyph_gray_row_has_ink(blob, gid, 16):
+            ink_hits = ink_hits + 1
+        i = i + 1
+    val g1 = _rss_kb()
+    val gray_per_call = (g1 - g0) / calls
+
+    var outline_per_call: i64 = -1
+    var cmap_per_call: i64 = -1
+    if val Some(font) = parse_offset_table(blob):
+        val o0 = _rss_kb()
+        i = 0
+        while i < calls:
+            val _o = parse_sfnt_glyf_outline(font, gid as u32)
+            i = i + 1
+        val o1 = _rss_kb()
+        outline_per_call = (o1 - o0) / calls
+
+        val c0 = _rss_kb()
+        i = 0
+        while i < calls:
+            val _g = sfnt_cmap_glyph_id(font, (65 + (i % 26)) as u32)
+            i = i + 1
+        val c1 = _rss_kb()
+        cmap_per_call = (c1 - c0) / calls
+
+    val (reg_ok, reg_hits, reg_per_call) = _bench_registered(path, calls)
+
+    print "REPORT jit={is_jit} blob_len={blob.len()} gid={gid} w={width} h={height} adv={advance} pxsum={pixel_sum} ink={ink_hits} reg_ok={reg_ok} reg_hits={reg_hits} measure_cp_kb={measure_cp_per_call} measure_idx_kb={measure_idx_per_call} gray_kb={gray_per_call} outline_kb={outline_per_call} cmap_kb={cmap_per_call} reg_kb={reg_per_call}"
