@@ -144,6 +144,18 @@ must fail closed before it mints tokens or upgrades WebSockets:
 - `SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1` is only for explicit non-TLS local
   development fallback.
 - TLS serving must never use the insecure dev secret fallback.
+- The servers listen on `127.0.0.1`. `--host <address>` chooses another address;
+  the start then says that the UI is reachable from the network, and
+  `--host 0.0.0.0` needs `SIMPLE_UI_WEB_ALLOWED_ORIGINS`.
+- A request whose `Host` or `Origin` is not exactly one of the server's own
+  addresses, port included, gets `403` before any route. With
+  `SIMPLE_UI_WEB_ALLOWED_ORIGINS` that list is the complete one.
+- Pages carry the rendered UI, so `/` and `/wm/native_window*` need the session.
+  The start prints a URL with a login secret in the fragment; the login page
+  takes it out of the address bar and presents it once at `/ui/login`, which
+  sets an `HttpOnly`, `SameSite=Strict` session cookie. After each login the
+  server prints the next URL. All of this holds for `--tls` too.
+- `/api/test/*` exists only with `--test-api` and needs the session bearer.
 - `/ui/login` requires an allowed `Origin` and is bounded by body-size and
   fixed-window burst gates.
 - `/ui/ws`, `/ui/resume`, and sensitive `/api/*` routes require an

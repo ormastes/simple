@@ -196,6 +196,26 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
     }
 }
 
+/// A value that `push`, `insert`, `set` or `extend` stores into the list `name`
+/// takes the element type the list was declared with, as `name[i] = value`
+/// does. Without it the list holds a value of another form, and the next typed
+/// return or assignment copies the whole list to convert it: a new handle, so
+/// `p = append(p, x)` looks like a new list for the parameter `p`.
+pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
+    let mut ty = env.declared_slot_type(name);
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner);
+    }
+    let Some(list @ Type::Array { element, .. }) = ty else {
+        return value;
+    };
+    let target = if whole_list { list } else { element.as_ref() };
+    if !value_needs_declared_coercion(&value, target) {
+        return value;
+    }
+    coerce_to_declared_type(value, Some(target))
+}
+
 fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
     match value {
         Value::Array(items) => {
@@ -2302,6 +2322,9 @@ pub(crate) fn exec_assignment(
                         _ => None,
                     };
                     if let Some(items) = items {
+                        // The append changes the list in place: keep the old
+                        // one of a by-value parameter for its caller.
+                        crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, None);
                         if try_array_append_in_place(name, items, env, functions, classes, enums, impl_methods)? {
                             if let Some(v) = env.get(name).cloned() {
                                 sync_module_global_write(env, name, &v);
@@ -3928,9 +3951,10 @@ pub(crate) fn exec_augmented_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
-    // `self.items += [v]` in a plain method replaces the container (the JIT
-    // builds a new array): keep the old handle before any in-place append.
-    if matches!(&assign.target, Expr::FieldAccess { .. }) {
+    // `self.items += [v]` in a plain method and `p += [v]` of a by-value
+    // parameter replace the container (the JIT builds a new array): keep the
+    // old handle before any in-place append.
+    if matches!(&assign.target, Expr::FieldAccess { .. } | Expr::Identifier(_)) {
         crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, None);
     }
     // Check if this is a suspension assignment that needs await

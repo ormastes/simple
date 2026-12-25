@@ -17,13 +17,12 @@ use app.ui.web.html.{generate_html_page}
 use app.ui.web.async_ws.{start_ws_reader, ws_send_render}
 use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed}
 use app.ui.test_api.handler.{handle_test_request}
-use app.ui.test_api.mount.{test_api_matches, dispatch_and_format}
+use app.ui.test_api.mount.{test_api_matches, test_api_refused_response, dispatch_and_format}
 use app.ui.web.web_runtime_adapter.{WebRuntimeAdapter}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized}
 use app.ui.web.tls_serve_loop.{ConnStream}
-use app.ui.web.origin_guard.{OriginGuard}
-use app.ui.web.session_token.{load_secret}
-use app.ui.web.auth_params.{ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_json_security_headers, ui_web_html_security_headers, ui_web_request_head_status}
+use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response}
+use app.ui.web.auth_params.{ui_web_ws_response_protocol, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_json_security_headers, ui_web_html_security_headers, ui_web_request_head_status}
 use std.io_runtime.{file_exists, read_file}
 
 use std.common.string_core.{text_to_bytes}
@@ -53,8 +52,7 @@ class AsyncWebServer:
     ws_adapters: [WebRuntimeAdapter]
     last_file_content: text
     running: bool
-    origin_guard: OriginGuard
-    token_secret: text
+    access: UiWebAccess
 
     static fn new(file_path: text, port: i32) -> Result<AsyncWebServer, text>:
         return AsyncWebServer.new_with_access_store_path(file_path, port, "")
@@ -77,9 +75,9 @@ class AsyncWebServer:
                     ""
                 var event_ch: BoundedChannel<UIEvent> = BoundedChannel.new(256)
                 var render_ch: BoundedChannel<text> = BoundedChannel.new(256)
-                val secret = load_secret(false)
-                if secret == "":
-                    return Err("SIMPLE_UI_WEB_TOKEN_SECRET is required unless SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1 is set for local development")
+                val access: UiWebAccess = match UiWebAccess.from_args("http", port as i64):
+                    Err(e): return Err(e)
+                    Ok(a): a
                 return Ok(AsyncWebServer(
                     file_path: file_path,
                     port: port,
@@ -90,8 +88,7 @@ class AsyncWebServer:
                     ws_adapters: [],
                     last_file_content: content,
                     running: true,
-                    origin_guard: OriginGuard.from_env(),
-                    token_secret: secret
+                    access: access
                 ))
 
     fn start():
@@ -102,12 +99,12 @@ class AsyncWebServer:
         Task 3 (main thread after accept_timeout): Process events + broadcast
         """
         print "Starting Async UI Web Server on port {self.port}..."
-        print "Open http://localhost:{self.port} in your browser"
+        self.access.announce()
         print "Supports multiple concurrent connections with live push"
         print "Press Ctrl+C to stop"
         print ""
 
-        match TcpListener.bind("0.0.0.0:{self.port}"):
+        match TcpListener.bind(self.access.bind_address):
             Err(e):
                 print "Error: Failed to bind to port {self.port}: {e}"
                 return
@@ -158,7 +155,7 @@ class AsyncWebServer:
                 print "Error reading request: {e}"
             Ok(request_line):
                 if ui_web_request_head_status(request_line, "") != "ok":
-                    stream.write_all(http_response(413, "application/json", "{\"error\": \"request_head_too_large\"}"))
+                    stream.write_text(http_response(413, "application/json", "{\"error\": \"request_head_too_large\"}"))
                     return
                 val parts = request_line.split(" ")
                 if parts.len() < 2:
@@ -177,12 +174,17 @@ class AsyncWebServer:
                                 break
                             headers = "{headers}{header_line}\n"
                             if ui_web_request_head_status(request_line, headers) != "ok":
-                                stream.write_all(http_response(413, "application/json", "{\"error\": \"request_head_too_large\"}"))
+                                stream.write_text(http_response(413, "application/json", "{\"error\": \"request_head_too_large\"}"))
                                 return
                             if is_ws_upgrade_request(headers):
                                 is_ws = true
                         Err(_):
                             break
+
+                val refusal = self.access.refusal(headers)
+                if refusal != "":
+                    stream.write_text(ui_web_refused(refusal))
+                    return
 
                 # Route /ui/* requests via ui_routes dispatcher
                 if path.starts_with("/ui/"):
@@ -190,23 +192,27 @@ class AsyncWebServer:
                     if method == "POST":
                         val body_status = ui_web_request_body_status(headers)
                         if body_status == "invalid_request_framing":
-                            stream.write_all(http_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}"))
+                            stream.write_text(http_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}"))
                             return
                         if body_status == "request_body_too_large":
-                            stream.write_all(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
+                            stream.write_text(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                             return
                         body = _read_request_body(stream, headers)
+                    if path == "/ui/login" and method == "POST":
+                        val answer = self.access.login(headers, body, async_web_server_time_ms())
+                        stream.write_text(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
+                        return
                     var conn_stream = ConnStream.from_tcp(stream)
-                    val handled = dispatch_ui_route(path, method, headers, body, conn_stream, self.session, self.origin_guard, self.token_secret)
+                    val handled = dispatch_ui_route(path, method, headers, body, conn_stream, self.session, self.access.guard, self.access.secret)
                     if handled:
                         return
 
                 if is_ws:
                     if not ui_web_ws_upgrade_path_allowed(path):
-                        stream.write_all(http_response(404, "application/json", "{\"error\": \"not_found\"}"))
+                        stream.write_text(http_response(404, "application/json", "{\"error\": \"not_found\"}"))
                         return
                     if not ui_web_ws_upgrade_method_allowed(method):
-                        stream.write_all(http_response(405, "application/json", "{\"error\": \"method_not_allowed\"}"))
+                        stream.write_text(http_response(405, "application/json", "{\"error\": \"method_not_allowed\"}"))
                         return
                     self.handle_ws_upgrade(stream, path, headers)
                     return
@@ -215,35 +221,41 @@ class AsyncWebServer:
                 # across host WM, TUI web, standalone apps, and SimpleOS
                 # compositor bridge. See src/app/ui.test_api/mount.spl.
                 if test_api_matches(path):
+                    val api_refusal = self.access.test_api_refusal(headers, async_web_server_time_ms())
+                    if api_refusal != "":
+                        stream.write_text(test_api_refused_response(api_refusal))
+                        return
                     var body = ""
                     if method == "POST":
                         val body_status = ui_web_request_body_status(headers)
                         if body_status == "invalid_request_framing":
-                            stream.write_all(http_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}"))
+                            stream.write_text(http_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}"))
                             return
                         if body_status == "request_body_too_large":
-                            stream.write_all(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
+                            stream.write_text(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                             return
                         body = _read_request_body(stream, headers)
                     val event_ch = self.event_channel
                     val inject_event_fn = \event:
                         event_ch.send(event)
-                    stream.write_all(dispatch_and_format(path, method, body, self.session, inject_event_fn))
+                    stream.write_text(dispatch_and_format(path, method, body, self.session, inject_event_fn))
                     return
 
                 # Route HTTP requests
                 val response = match path:
                     "/":
-                        val html = generate_html_page(self.session.current_state(), self.port)
-                        http_response(200, "text/html", html)
+                        if self.access.page_allowed(headers, async_web_server_time_ms()):
+                            http_response(200, "text/html", generate_html_page(self.session.current_state(), self.port))
+                        else:
+                            ui_web_login_page_response()
                     "/api/state":
-                        if ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, async_web_server_time_ms()):
+                        if ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, async_web_server_time_ms()):
                             val state_json = async_state_to_json(self.session.current_state())
                             http_response(200, "application/json", state_json)
                         else:
                             http_response(403, "application/json", "{\"error\": \"forbidden\"}")
                     "/api/clients":
-                        if ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, async_web_server_time_ms()):
+                        if ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, async_web_server_time_ms()):
                             val clients_json = "{\"connected\": {self.ws_clients.len()}}"
                             http_response(200, "application/json", clients_json)
                         else:
@@ -251,13 +263,13 @@ class AsyncWebServer:
                     _:
                         http_response(404, "text/plain", "Not Found")
 
-                stream.write_all(response)
+                stream.write_text(response)
 
     me handle_ws_upgrade(stream: TcpStream, path: text, headers: text):
         """Upgrade HTTP connection to WebSocket and register client."""
-        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, async_web_server_time_ms()):
+        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, async_web_server_time_ms()):
             val forbidden = http_response(403, "application/json", "{\"error\": \"forbidden\"}")
-            stream.write_all(forbidden)
+            stream.write_text(forbidden)
             return
         val key = extract_ws_key(headers)
         if key == "":
@@ -269,8 +281,11 @@ class AsyncWebServer:
         response = "{response}Upgrade: websocket\r\n"
         response = "{response}Connection: Upgrade\r\n"
         response = "{response}Sec-WebSocket-Accept: {accept}\r\n"
+        val protocol = ui_web_ws_response_protocol(headers)
+        if protocol != "":
+            response = "{response}Sec-WebSocket-Protocol: {protocol}\r\n"
         response = "{response}\r\n"
-        stream.write_all(response)
+        stream.write_text(response)
 
         # Build adapter and send initial snapshot (no HTML broadcast)
         var out_ch: BoundedChannel<text> = BoundedChannel.new(256)
@@ -282,7 +297,7 @@ class AsyncWebServer:
             val item = out_ch.try_recv()
             if item.is_none():
                 break
-            send_ws_text(conn_for_flush, item as text)
+            send_ws_text(conn_for_flush, item.unwrap())
 
         # Register as a WebSocket client
         self.ws_clients.push(stream)
@@ -380,7 +395,7 @@ class AsyncWebServer:
                 val item = adapter.out.try_recv()
                 if item.is_none():
                     break
-                val ok = ws_send_render(client, item as text)
+                val ok = ws_send_render(client, item.unwrap())
                 if not ok:
                     client_ok = false
             if client_ok:
@@ -459,7 +474,8 @@ fn _read_request_body(stream: TcpStream, headers: text) -> text:
     val content_length = ui_web_content_length(headers)
     if content_length <= 0:
         return ""
-    match stream.read_exact(content_length):
+    # read_exact yields bytes
+    match stream.read_bytes(content_length as i32):
         Ok(body_data):
             return body_data
         Err(_):
@@ -473,6 +489,7 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
     val status_text = match status:
         200: "OK"
         400: "Bad Request"
+        403: "Forbidden"
         404: "Not Found"
         405: "Method Not Allowed"
         413: "Payload Too Large"
@@ -485,8 +502,7 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
     response = "{response}X-UI-Protocol-Version: 1\r\n"
     response = "{response}{ui_web_json_security_headers(content_type)}"
     response = "{response}{ui_web_html_security_headers(content_type)}"
-    response = "{response}Content-Length: {body.len()}\r\n"
-    response = "{response}Access-Control-Allow-Origin: *\r\n"
+    response = "{response}Content-Length: {body.byte_len()}\r\n"
     response = "{response}Connection: close\r\n"
     response = "{response}\r\n"
     response = "{response}{body}"
