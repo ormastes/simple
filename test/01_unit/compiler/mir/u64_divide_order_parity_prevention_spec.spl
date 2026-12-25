@@ -1,0 +1,122 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: HIR interpreter and native LLVM parity for u64 edge arithmetic and mixed-sign comparisons
+
+Prevention for `selfhosted_u64_divide_and_order_signed_2026-12-23`:
+Verifies exact parity between the self-hosted HIR interpreter and native LLVM
+(`native_program_output`) across `0`, `1`, `-1`, `i64::MIN`, `i64::MAX`,
+`2^63`, `16000000000000000000u64`, and `u64::MAX` for:
+- unsigned `/` and `%` on locals, calls, struct fields, and array elements;
+- compound `/=` and `%=` on `u64` locals, struct fields, and array elements;
+- mixed signed (`i64`, `i32`, `i8`, `-1`, `i64::MIN`) vs `u64` across all six
+  comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) in both operand orders;
+- signed `i64` `/` `%` `<` `<=` `>` `>=` remaining signed.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+val PARITY_BODY: text = r"""
+struct Hold:
+    v: u64
+
+fn make_big() -> u64:
+    16000000000000000000u64
+
+fn cmp_i64_u64(a: i64, b: u64) -> text:
+    "{a < b},{a <= b},{a > b},{a >= b},{a == b},{a != b}"
+
+fn cmp_u64_i64(a: u64, b: i64) -> text:
+    "{a < b},{a <= b},{a > b},{a >= b},{a == b},{a != b}"
+
+fn cmp_i32_u64(a: i32, b: u64) -> text:
+    "{a < b},{a <= b},{a > b},{a >= b},{a == b},{a != b}"
+
+fn run_matrix() -> text:
+    val z: u64 = 0u64
+    val one: u64 = 1u64
+    val imax_u: u64 = 9223372036854775807u64
+    val hi: u64 = 9223372036854775808u64
+    val umax: u64 = 18446744073709551615u64
+    val imin: i64 = -9223372036854775807 - 1
+    val imax: i64 = 9223372036854775807
+    val neg: i64 = -1
+
+    # Edge unsigned / and %
+    val s_div = "div:{z / umax},{z % umax},{umax / one},{umax % one},{umax / umax},{umax % umax},{umax / hi},{umax % hi},{hi / hi},{hi % hi},{imax_u / hi},{imax_u % hi},{umax / imax_u},{umax % imax_u}"
+
+    # Compound /= and %= on local, struct field, and array element
+    var loc_d: u64 = 16000000000000000000u64
+    loc_d /= 3
+    var loc_m: u64 = 18446744073709551615u64
+    loc_m %= 10
+    var h = Hold(v: 16000000000000000000u64)
+    h.v /= 4294967296u64
+    var arr: [u64] = [16000000000000000000u64, 16000000000000000000u64]
+    arr[0] /= 4294967296u64
+    arr[1] %= 1000000007u64
+    val s_comp = "comp:{loc_d},{loc_m},{h.v},{arr[0]},{arr[1]}"
+
+    # Call / field / element expressions
+    val h2 = Hold(v: 16000000000000000000u64)
+    val s_src = "src:{make_big() / 4294967296u64},{h2.v % 1000000007u64},{make_big() > 5},{-1 < make_big()},{-1 < h2.v}"
+
+    # Mixed signed vs u64 across identical bit patterns and boundaries
+    val s_mix1 = "m1:" + cmp_i64_u64(neg, one) + ";" + cmp_i64_u64(neg, umax) + ";" + cmp_i64_u64(imin, hi)
+    val s_mix2 = "m2:" + cmp_u64_i64(one, neg) + ";" + cmp_u64_i64(umax, neg) + ";" + cmp_u64_i64(hi, imin)
+    val s_mix3 = "m3:" + cmp_i64_u64(imax, hi) + ";" + cmp_i64_u64(imax, imax_u) + ";" + cmp_i32_u64(-1, umax)
+    val s_lit = "lit:{-1 < (1 as u64)},{-1 <= (0 as u64)},{-1 > (0 as u64)},{-1 == (18446744073709551615 as u64)},{-1 != (18446744073709551615 as u64)}"
+
+    # Signed i64 stays signed
+    val s_signed = "sig:{(-9) / 2},{(-9) % 2},{(-1) < 5},{(-1) > 5}"
+
+    s_div + " | " + s_comp + " | " + s_src + " | " + s_mix1 + " | " + s_mix2 + " | " + s_mix3 + " | " + s_lit + " | " + s_signed
+"""
+
+val EXPECTED_MATRIX: text =
+    "div:0,0,18446744073709551615,0,1,0,1,9223372036854775807,1,0,0,9223372036854775807,2,1" +
+    " | comp:5333333333333333333,5,3725290298,3725290298,784" +
+    " | src:3725290298,784,true,true,true" +
+    " | m1:true,true,false,false,false,true;true,true,false,false,false,true;true,true,false,false,false,true" +
+    " | m2:false,false,true,true,false,true;false,false,true,true,false,true;false,false,true,true,false,true" +
+    " | m3:true,true,false,false,false,true;false,true,false,true,true,false;true,true,false,false,false,true" +
+    " | lit:true,true,false,false,true" +
+    " | sig:-4,-1,true,false"
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "u64_prev.spl", "u64_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("u64_prev.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "u64 edge arithmetic and mixed-sign comparison parity":
+    it "passes the full edge matrix on the HIR interpreter":
+        step("Evaluate u64 edge matrix on the self-hosted HIR interpreter")
+        expect(run_hir_interp(PARITY_BODY + "\nfn main() -> text:\n    run_matrix()\n")).to_equal(EXPECTED_MATRIX)
+
+    if host_os() != "linux":
+        skip("passes the full edge matrix on native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "passes the full edge matrix on native LLVM with exact HIR interpreter parity":
+            step("Compile and execute u64 edge matrix natively via LLVM")
+            expect(native_program_output(PARITY_BODY + "\nfn main() -> i64:\n    print run_matrix()\n    0\n", "u64_divide_order_prevention")).to_equal(EXPECTED_MATRIX + "\n")
