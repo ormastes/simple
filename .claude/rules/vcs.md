@@ -405,10 +405,22 @@ or gate error, a conflict, or "nothing was checked" refuses.
 
 ```
 PASS — release base unchanged: candidate <m> was validated on base <sha>
+PASS — NOTE, nothing revalidated: head <h> is already in <branch> at <sha>; the job checked it on base <b>, <branch> has moved on
 PASS — release base revalidated: merge of head <h> onto live base <sha> (tree <t>) passed <n> gate(s) in round <r>; the job checked base <b>[; not judged, already red on that base: <ids>]
 FAIL — <reason>
 Release base changed during validation. Sync the PR and validate the new merge tree.
 ```
+
+**PR already landed (2026-12-26).** Most release PRs are merged before their job
+gets a runner (47 of 56 runs measured). The live tip then contains the head,
+the merge to judge is the live tip itself, and five such runs failed only
+because the tip moved in both rounds. So before each round, and before that
+refusal, the step asks whether the head is an ancestor of the live tip of the
+PR's own base (`ls-remote`, complete history) and ends with the NOTE verdict
+above; it also writes it to the run's summary. It judges nothing, and only this
+step ends: all other steps ran. The commit must be contained, an equal tree
+does not count; a failed fetch or a rewound line gives no NOTE, and an open PR
+is judged as before.
 
 **Tree rows on the new merge (2026-12-24).** Fourteen `tree` rows can break
 only in the combination of the PR with what landed after the event base, so
