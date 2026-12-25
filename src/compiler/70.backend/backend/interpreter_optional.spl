@@ -16,8 +16,8 @@ use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.core.unit_constraint.{unit_mark_method_v1, unit_constraint_predicate, unit_constraint_eval, unit_constraint_violation_message}
 use compiler.backend.backend_types.*
-use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
+use compiler.backend.env.{EvalContext, env_is_float}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_is_uninit_marker_init, resolve_sym_name}
 use compiler.backend.interpreter_calls.{interp_find_method, interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_float_place, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
@@ -95,7 +95,7 @@ fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
     match v:
         case Value.Nil: true
-        case Value.Option(inner): not inner.?
+        case Value.Option(inner): inner.is_none()
         case _: false
 
 fn interp_exists_absent(v: Value) -> bool:
@@ -213,11 +213,16 @@ fn interp_is_plain_slot(t: HirType, ctx: EvalContext) -> bool:
         case _: false
 
 pub fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-    """An option that reaches a place declared with a plain type opens there, as in
-    native code (decision 34, until such a program is refused)."""
-    if not interp_is_option(v) or not interp_is_plain_slot(slot, ctx):
+    """An option (or bare nil for a non-float plain type) that reaches a place
+    declared with a plain type opens there, as in native code (decision 34,
+    until such a program is refused). A bare nil reaching a float place is left
+    for `interp_float_place` so it emits the compiled float refusal."""
+    if not interp_is_option(v):
+        if not interp_absent(v) or env_is_float(slot):
+            return Ok(v)
+    if not interp_is_plain_slot(slot, ctx):
         return Ok(v)
-    interp_open_operand(v, span)
+    interp_open_number(v, span)
 
 fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
     """The payload of a `T?` operand; an absent one stops the program."""
@@ -228,7 +233,7 @@ fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
     Ok(interp_present_inner(v))
 
 fn interp_open_number(v: Value, span: Span) -> Result<Value, BackendError>:
-    """The number of a `T?` where a number is needed; nil and None stop."""
+    """The payload of a `T?` where a value is needed; nil and None stop."""
     if interp_absent(v):
         return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
     Ok(interp_present_inner(v))
@@ -594,7 +599,10 @@ impl InterpreterBackendImpl:
                 ctx.env.enter_module(ctx.module.name)
                 val evaluated = self.eval_expr(dfield.default, ctx)
                 ctx.env.leave_module()
-                val dvalue = interp_float_place(evaluated?, dfield.type_)?
+                var raw_default = evaluated?
+                if (interp_is_option(raw_default) or interp_absent(raw_default)) and not interp_is_uninit_marker_init(dfield.default):
+                    raw_default = interp_open_into(raw_default, dfield.type_, ctx, dfield.default.span)?
+                val dvalue = interp_float_place(raw_default, dfield.type_)?
                 res[dfield.name] = if narrow: interp_narrow_init(dfield.default, dvalue, dfield.type_) else: dvalue
         Ok(res)
 
@@ -606,10 +614,12 @@ impl InterpreterBackendImpl:
             val fname: text = f[0]
             val fexpr: HirExpr = f[1]
             var slot_type: HirType? = None
+            var decl_type: HirType? = None
             var place: HirType? = None
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
+                    decl_type = Some(df.type_)
                     match df.type_.kind:
                         case HirTypeKind.Float(_): place = Some(df.type_)
                         case _: ()
@@ -617,6 +627,8 @@ impl InterpreterBackendImpl:
                         slot_type = Some(df.type_)
                     break
             var fvalue = self.eval_expr(fexpr, ctx)?
+            if (interp_is_option(fvalue) or interp_absent(fvalue)) and decl_type.is_some():
+                fvalue = interp_open_into(fvalue, decl_type.unwrap(), ctx, fexpr.span)?
             if place.is_some() and not fvalue.is_float(): fvalue = interp_float_place(fvalue, place.unwrap())?
             out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue
         val filled = self.fill_struct_lit_defaults(interp_hir_type_identity(type_, ctx), out, ctx)?
@@ -959,17 +971,24 @@ impl InterpreterBackendImpl:
             case _: false
 
     fn enum_pattern_binds(pat_type: HirType, variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
-        if not self.enum_pattern_head_matches(variant, value):
+        val pat_name = if variant == "Some": interp_hir_type_name(pat_type, ctx) else: ""
+        val bare_some = variant == "Some" and (pat_name == "" or pat_name == "Option") and match value:
+            case Value.Nil | Value.Option(_) | Value.Result(_, _): false
+            case Value.Enum(_t, vn, _): vn != "Some" and vn != "None"
+            case _: true
+        if not self.enum_pattern_head_matches(variant, value) and not bare_some:
             return Ok(false)
         if not payload.?:
             match value:
                 case Value.Option(inner):
-                    if variant == "None": return Ok(not inner.?)
+                    if variant == "None": return Ok(inner.is_none())
                 case Value.Nil:
                     return Ok(variant == "None")
                 case Value.Enum(_t, _vname, _vp):
                     return Ok(true)
-                case _: ()
+                case _:
+                    if bare_some:
+                        return Ok(true)
         var sub: [HirPattern] = []
         if val pp = payload:
             match pp:
@@ -984,7 +1003,7 @@ impl InterpreterBackendImpl:
         match value:
             case Value.Option(inner):
                 if variant == "None":
-                    return Ok(not inner.?)
+                    return Ok(inner.is_none())
                 if variant == "Some":
                     if val x = inner:
                         return self.payload_binds(sub, [x], ctx, span)
@@ -1001,6 +1020,10 @@ impl InterpreterBackendImpl:
                 Ok(variant == "None")
             case Value.Enum(val_type_identity, vname, vpayload):
                 if vname != variant:
+                    if bare_some:
+                        if sub.len() == 1:
+                            return self.payload_binds(sub, [value], ctx, span)
+                        return Ok(sub.len() == 0)
                     return Ok(false)
                 var vals: [Value] = []
                 if val vp = vpayload:
@@ -1034,7 +1057,12 @@ impl InterpreterBackendImpl:
                 if sub.len() == 0:
                     return Ok(true)
                 self.payload_binds(sub, vals, ctx, span)
-            case _: Ok(false)
+            case _:
+                if bare_some:
+                    if sub.len() == 1:
+                        return self.payload_binds(sub, [value], ctx, span)
+                    return Ok(sub.len() == 0)
+                Ok(false)
 
     fn struct_pattern_binds(fields: [(text, HirPattern)], value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
         for f in fields:

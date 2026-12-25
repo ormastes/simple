@@ -1,0 +1,587 @@
+"""# WebSocket endpoints of the HTTP server
+
+A worker and its clients on real sockets."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.h2_connection.{H2_MAX_HELD_ANSWER_BYTES}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.response.{build_error}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.http_server.worker.{Worker}
+use std.http_server.worker_wire.{TlsSessionState, tls_encrypt_record}
+use std.http_server.ws_endpoint.{WS_MAX_DISCARDED_BYTES, WsAnswer, WsEndpoint, WsMessage, WsPeer, ws_endpoint}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_alert, tls12_gcm_open_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+val MASK: [u8] = [1, 2, 3, 4]
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLOSE = 0x88
+val PING = 0x89
+val PONG = 0x8a
+
+# What the endpoint saw, and the clients it knows.
+class Seen:
+    log: [text]
+    peers: [WsPeer]
+    ticks: i64
+
+class Running:
+    worker: Worker
+    address: text
+    seen: Seen
+
+fn see_open(peer: WsPeer, own: Seen) -> Result<(), text>:
+    var seen = own
+    seen.peers.push(peer)
+    seen.log.push("open {peer.id}")
+    Ok(())
+
+fn see_closed(peer: WsPeer, own: Seen):
+    var seen = own
+    seen.log.push("closed {peer.id}")
+
+fn see_tick(own: Seen) -> Result<(), text>:
+    var seen = own
+    seen.ticks = seen.ticks + 1
+    if seen.ticks == 1: Err("the first tick") else: Ok(())
+
+fn on_message(peer: WsPeer, message: WsMessage, own: Seen) -> Result<(), text>:
+    var client = peer
+    match message:
+        WsMessage.Binary(value):
+            client.send_bytes(value)
+        WsMessage.Text("fail"):
+            return Err("asked to fail")
+        WsMessage.Text("bye"):
+            client.send_text("before")
+            client.close(4000)
+            own.log.push("after close {client.send_text("late")}")
+        WsMessage.Text("fill"):
+            # As if so much had been offered to the socket.
+            client.in_socket = H2_MAX_HELD_ANSWER_BYTES - 1000
+            var count = 0
+            while client.send_bytes("x".repeat(100).bytes()):
+                count = count + 1
+            own.log.push("took {count}")
+        WsMessage.Text(value):
+            for other in own.peers:
+                var to = other
+                to.send_text("{peer.id}: {value}")
+    Ok(())
+
+fn endpoint(seen: Seen) -> WsEndpoint:
+    var made = ws_endpoint(\peer, message: on_message(peer, message, seen))
+    made.opened = \peer: see_open(peer, seen)
+    made.closed = \peer: see_closed(peer, seen)
+    made.tick = \: see_tick(seen)
+    made.max_message_bytes = 200000
+    made
+
+fn unchanged(made: WsEndpoint):
+    pass_dn
+
+fn only_app_org(own: WsEndpoint):
+    var made = own
+    made.allowed_origins = ["https://app.org"]
+
+fn speaks_chat_v1(own: WsEndpoint):
+    var made = own
+    made.admit = \request: WsAnswer.Accept("chat.v1")
+
+fn wants_login(own: WsEndpoint):
+    var made = own
+    made.admit = \request: WsAnswer.Refuse(build_error(401, "log in"))
+
+fn page(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "page")
+
+fn location(pattern: text, kind: text) -> LocationConfig:
+    LocationConfig(pattern: pattern, match_type: "prefix", handler_type: kind, root: "", proxy_pass: "", middlewares: [])
+
+fn with_server(use_server: fn(Running), change: fn(WsEndpoint) = unchanged, proxies: [text] = []):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.max_connections = 3
+    config.read_timeout_ms = 5000
+    config.drain_timeout_ms = 4000
+    config.trusted_proxies = proxies
+    val seen = Seen(log: [], peers: [], ticks: 0)
+    val made = endpoint(seen)
+    change(made)
+    var registry = HandlerRegistry.new()
+    registry.register("page", page)
+    expect(registry.register_websocket("chat", made).is_ok()).to_equal(true)
+    val router = AsyncRouter.new([location("/chat", "chat"), location("/page", "page")])
+    var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    use_server(Running(worker: worker, address: config.listen_addr, seen: seen))
+    worker.abort_start()
+
+fn turns(worker: Worker):
+    """What the worker does until nothing more happens."""
+    var w = worker
+    var quiet = 0
+    while quiet < 5:
+        w.driver.flush()
+        val count = w.driver.poll_count(64, 5)
+        quiet = if count == 0: quiet + 1 else: 0
+        for i in 0..count:
+            val op_id = w.driver.poll_id(i)
+            val result = w.driver.poll_result(i)
+            if op_id == w.accept_op_id:
+                w.handle_accept(result, current_time_ms())
+            else:
+                w.handle_completion(op_id, result, i, current_time_ms())
+
+fn connected(server: Running) -> TcpStream:
+    val client = TcpStream.connect(server.address).unwrap()
+    client.set_read_timeout(20)
+    client
+
+fn received(server: Running, client: TcpStream) -> [u8]:
+    """All that comes, until nothing comes or the server has closed."""
+    var got: [u8] = []
+    var quiet = 0
+    while quiet < 3:
+        turns(server.worker)
+        match client.read(1048576):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 3 else: 0
+                for byte in chunk:
+                    got.push(byte)
+            Err(_): quiet = quiet + 1
+    got
+
+fn has_ended(client: TcpStream) -> bool:
+    match client.read(1):
+        Ok(chunk): chunk.len() == 0
+        Err(_): false
+
+fn handshake(extra: text = "", version: text = "13", key: text = KEY) -> text:
+    "GET /chat HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: {version}\r\nSec-WebSocket-Key: {key}\r\n{extra}\r\n"
+
+fn answer_to(server: Running, request: text) -> text:
+    val client = connected(server)
+    client.write_all(request.bytes())
+    val head = text.from_bytes(received(server, client))
+    client.close()
+    turns(server.worker)
+    head
+
+fn status_of(server: Running, request: text) -> text:
+    answer_to(server, request).slice(9, 12)
+
+fn opened(server: Running) -> TcpStream:
+    val client = connected(server)
+    client.write_all(handshake().bytes())
+    expect(text.from_bytes(received(server, client)).slice(9, 12)).to_equal("101")
+    client
+
+fn frame(first: i64, payload: [u8]) -> [u8]:
+    var out: [u8] = [first as u8]
+    if payload.len() < 126:
+        out.push((payload.len() + 128) as u8)
+    elif payload.len() < 65536:
+        out = out + [254u8, (payload.len() / 256) as u8, (payload.len() % 256) as u8]
+    else:
+        out = out + [255u8, 0u8, 0u8, 0u8, 0u8, 0u8, (payload.len() / 65536) as u8, (payload.len() / 256 % 256) as u8, (payload.len() % 256) as u8]
+    out = out + MASK
+    for index in 0..payload.len():
+        out.push(payload[index] ^ MASK[index % 4])
+    out
+
+fn say(client: TcpStream, value: text):
+    client.write_all(frame(0x81, value.bytes()))
+
+fn frames_in(bytes: [u8]) -> [text]:
+    """The server's frames, which have no mask."""
+    var found: [text] = []
+    var at = 0
+    while at + 2 <= bytes.len():
+        val first = bytes[at].to_i64()
+        var length = bytes[at + 1].to_i64()
+        at = at + 2
+        if length > 125:
+            val more = if length == 126: 2 else: 8
+            length = 0
+            for index in 0..more:
+                length = length * 256 + bytes[at + index].to_i64()
+            at = at + more
+        val payload = bytes.slice(at, at + length)
+        at = at + length
+        found.push(match first:
+            0x81: text.from_bytes(payload)
+            0x82: "{length} bytes"
+            0x88: if length == 0: "close" else: "close {payload[0].to_i64() * 256 + payload[1].to_i64()}"
+            0x89: "ping"
+            0x8a: "pong {length}"
+            _: "{first}?")
+    found
+
+fn heard(server: Running, client: TcpStream) -> [text]:
+    frames_in(received(server, client))
+
+describe "the handshake of a WebSocket endpoint":
+    it "is answered with 101 and the key's answer":
+        with_server(\server:
+            val head = answer_to(server, handshake())
+            expect(head).to_start_with("HTTP/1.1 101 Switching Protocols\r\n")
+            # RFC 6455 1.3
+            expect(head).to_contain("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+            expect(head.contains("Sec-WebSocket-Protocol")).to_equal(false)
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+        )
+
+    it "refuses what is no handshake":
+        with_server(\server:
+            val plain = answer_to(server, "GET /chat HTTP/1.1\r\nHost: a\r\n\r\n")
+            expect(plain).to_start_with("HTTP/1.1 426 Upgrade Required\r\n")
+            expect(plain).to_contain("Upgrade: websocket\r\n")
+            expect(plain).to_contain("Connection: Upgrade, close\r\n")
+            val old = answer_to(server, handshake(version: "8"))
+            expect(old).to_start_with("HTTP/1.1 426 ")
+            expect(old).to_contain("Sec-WebSocket-Version: 13\r\n")
+            expect(status_of(server, handshake(key: "short"))).to_equal("400")
+            expect(status_of(server, handshake(key: "dGhlIHNhbXBsZSBub25jZ==="))).to_equal("400")
+            expect(status_of(server, handshake().replace("GET ", "HEAD "))).to_equal("400")
+            # A client may send nothing before the 101.
+            expect(status_of(server, handshake() + "x")).to_equal("400")
+            expect(server.seen.log).to_equal([])
+            expect(server.worker.active_count).to_equal(0)
+        )
+
+    it "takes pages of its own host only, or of the origins it is given":
+        with_server(\server:
+            expect(status_of(server, handshake("Origin: http://EXAMPLE.org\r\n"))).to_equal("101")
+            expect(status_of(server, handshake("Origin: http://evil.org\r\n"))).to_equal("403")
+            expect(status_of(server, handshake("Origin: null\r\n"))).to_equal("403")
+        )
+        with_server(\server:
+            expect(status_of(server, handshake("Origin: https://app.org\r\n"))).to_equal("101")
+            expect(status_of(server, handshake("Origin: http://example.org\r\n"))).to_equal("403")
+            expect(status_of(server, handshake())).to_equal("101")
+        , only_app_org)
+
+    it "asks the endpoint, and names a protocol only when the client offered it":
+        with_server(\server:
+            expect(answer_to(server, handshake("Sec-WebSocket-Protocol: other, chat.v1\r\n"))).to_contain("\r\nSec-WebSocket-Protocol: chat.v1\r\n")
+            expect(status_of(server, handshake("Sec-WebSocket-Protocol: other\r\n"))).to_equal("500")
+        , speaks_chat_v1)
+        with_server(\server:
+            expect(status_of(server, handshake())).to_equal("401")
+            expect(server.seen.log).to_equal([])
+        , wants_login)
+
+    it "is refused at registration with a limit or an origin that means nothing":
+        val seen = Seen(log: [], peers: [], ticks: 0)
+        var registry = HandlerRegistry.new()
+        registry.register("page", page)
+        var made = endpoint(seen)
+        expect(registry.register_websocket("page", made).is_err()).to_equal(true)
+        made.max_message_bytes = 0
+        expect(registry.register_websocket("chat", made).is_err()).to_equal(true)
+        made.max_message_bytes = 8388609
+        expect(registry.register_websocket("chat", made).is_err()).to_equal(true)
+        made.max_message_bytes = 1
+        made.allowed_origins = ["example.org"]
+        expect(registry.register_websocket("chat", made).is_err()).to_equal(true)
+        made.allowed_origins = []
+        expect(registry.register_websocket("chat", made).is_ok()).to_equal(true)
+        expect(registry.dispatch("chat", HttpRequestData(method: "GET", path: "/chat", query: "", version: "HTTP/2", headers: [], body: "", params: {}, peer_addr: ""), location("/chat", "chat")).status).to_equal(501)
+
+describe "a WebSocket client":
+    it "gets messages, also those of another client, while HTTP is answered":
+        with_server(\server:
+            val a = opened(server)
+            val b = opened(server)
+            say(a, "héllo")
+            expect(heard(server, a)).to_equal(["1: héllo"])
+            expect(heard(server, b)).to_equal(["1: héllo"])
+            expect(status_of(server, "GET /page HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")).to_equal("200")
+            b.write_all(frame(0x82, "x".repeat(10000).bytes()))
+            expect(heard(server, b)).to_equal(["10000 bytes"])
+            b.write_all(frame(PING, [1, 2, 3]))
+            expect(heard(server, b)).to_equal(["pong 3"])
+            expect(server.worker.resource_snapshot().ws_connections).to_equal(2)
+            a.close()
+            turns(server.worker)
+            say(b, "x")
+            expect(heard(server, b)).to_equal(["2: x"])
+            b.close()
+            turns(server.worker)
+            expect(server.seen.log).to_equal(["open 1", "open 2", "closed 1", "closed 2"])
+            expect(server.worker.active_count).to_equal(0)
+            expect(server.worker.h2_held.share.used).to_equal(0)
+        )
+
+    it "counts for max_connections":
+        with_server(\server:
+            val clients = [opened(server), opened(server), opened(server)]
+            val fourth = connected(server)
+            fourth.write_all(handshake().bytes())
+            expect(received(server, fourth).len()).to_equal(0)
+            for client in clients:
+                client.close()
+            turns(server.worker)
+            expect(server.worker.active_count).to_equal(0)
+        )
+
+    it "gets its close code back, and the server closes":
+        with_server(\server:
+            val client = opened(server)
+            client.write_all(frame(CLOSE, [3, 233]))
+            expect(heard(server, client)).to_equal(["close 1001"])
+            expect(has_ended(client)).to_equal(true)
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+        )
+
+    it "is closed with the code of its fault, and nobody else is":
+        with_server(\server:
+            val other = opened(server)
+            val client = opened(server)
+            client.write_all([0x81u8, 1u8, 65u8])
+            expect(heard(server, client)).to_equal(["close 1002"])
+            val large = opened(server)
+            large.write_all([0x82u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 13u8, 65u8] + MASK)
+            expect(heard(server, large)).to_equal(["close 1009"])
+            say(other, "on")
+            expect(heard(server, other)).to_equal(["1: on"])
+        )
+
+    it "is closed with 1011 when the endpoint fails on its message":
+        with_server(\server:
+            val client = opened(server)
+            say(client, "fail")
+            expect(heard(server, client)).to_equal(["close 1011"])
+            val next = opened(server)
+            next.write_all(frame(PING, []))
+            expect(heard(server, next)).to_equal(["pong 0"])
+        )
+
+    it "gets what was sent before the close, and nothing after it":
+        with_server(\server:
+            val client = opened(server)
+            say(client, "bye")
+            expect(heard(server, client)).to_equal(["before", "close 4000"])
+            expect(server.seen.log).to_equal(["open 1", "after close false"])
+            say(client, "ignored")
+            expect(heard(server, client)).to_equal([])
+            client.write_all(frame(CLOSE, [15, 160]))
+            expect(heard(server, client)).to_equal([])
+            expect(has_ended(client)).to_equal(true)
+            expect(server.seen.peers[0].is_open()).to_equal(false)
+            expect(server.seen.peers[0].send_text("gone")).to_equal(false)
+        )
+
+    it "holds no more than 8 MiB of messages it does not take":
+        with_server(\server:
+            val client = opened(server)
+            say(client, "fill")
+            turns(server.worker)
+            expect(server.seen.log).to_equal(["open 1", "took 9"])
+            expect(server.worker.h2_held.refused).to_equal(1)
+            val got = heard(server, client)
+            expect(got.len()).to_equal(10)
+            expect(got[9]).to_equal("close 1013")
+            client.close()
+            turns(server.worker)
+            expect(server.worker.h2_held.share.used).to_equal(0)
+        )
+
+    it "counts for the share of its address, but a trusted proxy may go beyond it":
+        for proxies in [[], ["127.0.0.1"]]:
+            with_server(\server:
+                val client = opened(server)
+                # Half of the worker's limit is taken, and nearly all that one address gets.
+                val share = server.worker.h2_held.share
+                share.change("203.0.113.9", share.limit / 2)
+                share.change("127.0.0.1", share.limit / 8 - 50)
+                client.write_all(frame(0x82, "x".repeat(100).bytes()))
+                expect(heard(server, client)).to_equal(if proxies.len() == 0: ["close 1013"] else: ["100 bytes"])
+            , proxies: proxies)
+
+# The worker cannot start with TLS yet, so the state after a handshake is put in.
+fn session_of(client_writes: text, client_salt: text, server_writes: text, server_salt: text) -> TlsSessionState:
+    TlsSessionState(
+        keys: TlsSessionKeys(client_write_key: client_writes, server_write_key: server_writes, client_write_iv: client_salt,
+            server_write_iv: server_salt, client_write_mac_key: "", server_write_mac_key: ""),
+        cipher_suite: 156, client_seq: 1, server_seq: 1)
+
+class TlsClient:
+    socket: TcpStream
+    # The client's direction as a server's, to seal with the same function.
+    sealing: TlsSessionState
+    read_seq: i64
+
+    me send(bytes: [u8]):
+        self.socket.write_all(tls_encrypt_record(bytes, self.sealing))
+        self.sealing.server_seq = self.sealing.server_seq + 1
+
+    me hear(server: Running) -> [text]:
+        """The frames in the records that came, "notify" for a close_notify."""
+        val wire = received(server, self.socket)
+        var heard: [text] = []
+        var at = 0
+        while at + 5 <= wire.len():
+            val end = at + 5 + wire[at + 3].to_i64() * 256 + wire[at + 4].to_i64()
+            val record = wire.slice(at, end)
+            if wire[at] == 21u8:
+                expect(tls12_gcm_open_alert(record, SERVER_KEY, "ssal", self.read_seq).unwrap()).to_equal([1u8, 0u8])
+                heard.push("notify")
+            else:
+                val plain = tls12_gcm_open_record(record, SERVER_KEY, "ssal", self.read_seq).unwrap()
+                if plain.slice(0, 4) == "HTTP".bytes():
+                    heard.push(text.from_bytes(plain.slice(9, 12)))
+                else:
+                    heard = heard + frames_in(plain)
+            self.read_seq = self.read_seq + 1
+            at = end
+        heard
+
+fn opened_over_tls(server: Running) -> TlsClient:
+    val client = TlsClient(socket: connected(server), sealing: session_of(SERVER_KEY, "ssal", CLIENT_KEY, "csal"), read_seq: 1)
+    turns(server.worker)
+    val fd = server.worker.connections.keys()[0]
+    server.worker.tls_sessions[fd] = session_of(CLIENT_KEY, "csal", SERVER_KEY, "ssal")
+    client.send(handshake().bytes())
+    expect(client.hear(server)).to_equal(["101"])
+    client
+
+fn expect_no_tls_left(server: Running):
+    """And the next client, which gets the same socket number, needs none."""
+    expect(server.worker.resource_snapshot().tls_sessions).to_equal(0)
+    expect(server.worker.resource_snapshot().tls_buffers).to_equal(0)
+    expect(server.worker.resource_snapshot().active_connections).to_equal(0)
+    expect(server.worker.active_count).to_equal(0)
+    expect(status_of(server, "GET /page HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")).to_equal("200")
+
+describe "a WebSocket client over TLS":
+    it "gets a close_notify when it closes first":
+        with_server(\server:
+            val client = opened_over_tls(server)
+            client.send(frame(0x81, "hi".bytes()))
+            expect(client.hear(server)).to_equal(["1: hi"])
+            client.send(frame(CLOSE, [3, 232]))
+            expect(client.hear(server)).to_equal(["close 1000", "notify"])
+            expect_no_tls_left(server)
+        )
+
+    it "gets a close_notify when the server closes first, or stops":
+        with_server(\server:
+            val client = opened_over_tls(server)
+            client.send(frame(0x81, "bye".bytes()))
+            expect(client.hear(server)).to_equal(["before", "close 4000"])
+            client.send(frame(CLOSE, [15, 160]))
+            expect(client.hear(server)).to_equal(["notify"])
+            expect_no_tls_left(server)
+            val last = opened_over_tls(server)
+            server.worker.close_all_connections()
+            expect(last.hear(server)).to_equal(["close 1001", "notify"])
+        )
+
+describe "the time limits of a WebSocket client":
+    it "are a ping after 30 seconds and an answer within 10":
+        with_server(\server:
+            val client = opened(server)
+            val now = current_time_ms()
+            server.worker.sweep_websockets(now + 29000)
+            expect(heard(server, client)).to_equal([])
+            server.worker.sweep_websockets(now + 31000)
+            expect(heard(server, client)).to_equal(["ping"])
+            client.write_all(frame(PONG, []))
+            turns(server.worker)
+            server.worker.sweep_websockets(current_time_ms() + 29000)
+            expect(server.seen.log).to_equal(["open 1"])
+            val later = current_time_ms() + 31000
+            server.worker.sweep_websockets(later)
+            server.worker.sweep_websockets(later + 9000)
+            expect(server.seen.log).to_equal(["open 1"])
+            server.worker.sweep_websockets(later + 10000)
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+        )
+
+    it "are read_timeout_ms for a message, and 5 seconds for the client's close":
+        with_server(\server:
+            val client = opened(server)
+            client.write_all([0x81u8, 0x85u8])
+            turns(server.worker)
+            val now = current_time_ms()
+            server.worker.sweep_websockets(now + 4000)
+            expect(heard(server, client)).to_equal([])
+            server.worker.sweep_websockets(now + 5100)
+            expect(heard(server, client)).to_equal(["close 1008"])
+            server.worker.sweep_websockets(now + 9000)
+            expect(server.seen.log).to_equal(["open 1"])
+            server.worker.sweep_websockets(now + 10200)
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+        )
+
+    it "are not extended by a ping inside a message":
+        with_server(\server:
+            val client = opened(server)
+            client.write_all(frame(0x01, [65]))
+            turns(server.worker)
+            val fd = server.worker.ws_connections.keys()[0]
+            val since = server.worker.ws_connections[fd].unfinished_since
+            expect(since).to_be_greater_than(0)
+            client.write_all(frame(PING, []))
+            expect(heard(server, client)).to_equal(["pong 0"])
+            expect(server.worker.ws_connections[fd].unfinished_since).to_equal(since)
+            client.write_all(frame(0x80, [66]))
+            expect(heard(server, client)).to_equal(["1: AB"])
+            expect(server.worker.ws_connections[fd].unfinished_since).to_equal(0)
+        )
+
+    it "end a client that sends on after the close":
+        with_server(\server:
+            val client = opened(server)
+            say(client, "bye")
+            turns(server.worker)
+            val fd = server.worker.ws_connections.keys()[0]
+            server.worker.ws_connections[fd].discarded = WS_MAX_DISCARDED_BYTES - 10
+            say(client, "1")
+            turns(server.worker)
+            expect(server.worker.ws_connections.len()).to_equal(1)
+            say(client, "2")
+            turns(server.worker)
+            expect(server.seen.log).to_equal(["open 1", "after close false", "closed 1"])
+        )
+
+describe "a worker with a WebSocket endpoint":
+    it "ticks without clients, also after a tick that failed":
+        with_server(\server:
+            server.worker.reap_expired(current_time_ms())
+            server.worker.reap_expired(current_time_ms())
+            expect(server.seen.ticks).to_equal(2)
+        )
+
+    it "says 1001 when it drains, and takes no new client":
+        with_server(\server:
+            val client = opened(server)
+            server.worker.draining = true
+            val now = current_time_ms()
+            server.worker.reap_expired(now)
+            expect(heard(server, client)).to_equal(["close 1001"])
+            # Half of drain_timeout_ms.
+            server.worker.reap_expired(now + 2100)
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+            expect(status_of(server, handshake())).to_equal("503")
+        )
+
+    it "says 1001 when it stops":
+        with_server(\server:
+            val client = opened(server)
+            server.worker.close_all_connections()
+            expect(heard(server, client)).to_equal(["close 1001"])
+            expect(server.seen.log).to_equal(["open 1", "closed 1"])
+            expect(server.worker.resource_snapshot().active_connections).to_equal(0)
+        )

@@ -5,6 +5,7 @@
 
 # close_connection and cancel_async_handler live in worker.spl.
 use std.nogc_async_mut.http_server.worker
+use std.nogc_async_mut.http_server.worker_websocket
 use std.common.types.{Timestamp}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tcp_backend.{
@@ -20,7 +21,7 @@ use std.http_server.types.{
 use std.http_server.compression.{compress_response}
 use std.http_server.error.{HttpServerError}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
-use std.http_server.h2_connection.{H2Connection, H2_MAX_ANSWER_BYTES}
+use std.http_server.h2_connection.{H2Connection, H1_COUNTED_FROM_BYTES, H2_MAX_ANSWER_BYTES}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
@@ -43,9 +44,7 @@ use std.http_server.worker_owner.{
 }
 use std.tls.types.{
     ALERT_DESC_BAD_RECORD_MAC,
-    ALERT_DESC_CLOSE_NOTIFY,
-    ALERT_LEVEL_FATAL,
-    ALERT_LEVEL_WARNING
+    ALERT_LEVEL_FATAL
 }
 
 # Answers of one HTTP/2 connection before the others have their turn.
@@ -76,18 +75,12 @@ impl Worker:
                 if open_file.?:
                     self.driver.submit_close(open_file)
                     self.sendfile_open_files.remove(fd)
-            if is_h2:
-                self.close_h2_connection(fd)
-            else:
-                self.close_connection(fd)
+            self.close_wire_connection(fd)
             return
 
         if typ == OP_RECV:
             if result == 0:
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
             else:
                 # Never poll_data: it is "" when one byte is not UTF-8.
                 self.handle_recv(fd, self.driver.poll_recv_bytes(completion_index), now)
@@ -113,10 +106,7 @@ impl Worker:
             # .get() returns a corrupt payload under native codegen.
             if not self.sendfile_pending.contains_key(fd):
                 self.driver.submit_close(result)
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
                 return
             val pending = self.sendfile_pending[fd]
             val offset = pending.1
@@ -156,6 +146,9 @@ impl Worker:
         and the plaintext is fed to the connection parser. Partial records are
         held in the accumulator until the next recv completes them.
         """
+        if self.ws_connections.contains_key(fd) and not self.tls_sessions.contains_key(fd):
+            self.receive_websocket(fd, raw_bytes, now)
+            return
         # H2 connections are routed separately — feed raw bytes to avoid UTF-8 corruption
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
@@ -261,6 +254,9 @@ impl Worker:
             if self.h2_connections.contains_key(fd):
                 self.handle_h2_recv(fd, plaintext_all, now)
                 return
+            if self.ws_connections.contains_key(fd):
+                self.receive_websocket(fd, plaintext_all, now)
+                return
             # Feed decrypted plaintext into the connection parser
             # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
             # returns a corrupt payload under native codegen.
@@ -326,6 +322,9 @@ impl Worker:
 
     pub(package) me handle_send_complete(fd: i64, now: i64):
         """Handle write completion on a connection."""
+        if self.ws_connections.contains_key(fd):
+            self.websocket_sent(fd, now)
+            return
         # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
         if self.h2_connections.contains_key(fd):
@@ -415,10 +414,37 @@ impl Worker:
             self.send_queues[fd] = queue
             self._submit_queued(fd)
             return false
+        self._count_h1_answer(fd)
         if queue.close_after:
             self.close_wire_connection(fd)
             return false
         true
+
+    me _count_h1_answer(fd: i64):
+        """Counts what waits on an HTTP/1.1 connection, or nothing any more. Small
+        answers are left out: max_connections bounds them."""
+        if not self.connections.contains_key(fd):
+            return
+        var held = 0
+        if self.send_queues.contains_key(fd):
+            held = self.send_queues[fd].held_bytes()
+        if held < H1_COUNTED_FROM_BYTES:
+            held = 0
+        if held > 0 or self.h2_held.by_connection.contains_key(fd):
+            self.h2_held.hold(fd, self.connections[fd].peer_addr, held)
+
+    me _h1_takes_too_slowly(fd: i64, now: i64, timeout_ms: i64) -> bool:
+        var peer_addr = ""
+        if self.ws_connections.contains_key(fd):
+            peer_addr = self.ws_connections[fd].peer.peer_addr
+        elif self.connections.contains_key(fd) and self.h2_held.by_connection.contains_key(fd):
+            peer_addr = self.connections[fd].peer_addr
+        else:
+            return false
+        var queue = self.send_queues[fd]
+        val slow = queue.is_slow(now, timeout_ms, self.h2_held.share.is_scarce_and_large(peer_addr))
+        self.send_queues[fd] = queue
+        slow
 
     me _seal_records(fd: i64, bytes: [u8], record_limit: i64) -> [u8]:
         """`bytes` in TLS records of at most `record_limit` bytes, in one block.
@@ -477,7 +503,9 @@ impl Worker:
 
     pub(package) me close_wire_connection(fd: i64):
         """Close the active protocol owner without leaking TLS/H2 state."""
-        if self.h2_connections.contains_key(fd):
+        if self.ws_connections.contains_key(fd):
+            self.close_websocket(fd)
+        elif self.h2_connections.contains_key(fd):
             self.close_h2_connection(fd)
         else:
             self.close_connection(fd)
@@ -609,7 +637,7 @@ impl Worker:
         has taken the request and answers later."""
         # Without room for one byte the handler is not started.
         if not self.h2_held.share.admits(request.peer_addr, 1):
-            return Some(self._refuse_h2_answer())
+            return Some(self._refuse_answer())
         match self.pipeline.run_all_phases(request, self.config):
             PhaseResult.Respond(status, reason, headers, body):
                 return Some(compress_response(request, build_phase_response(status, reason, headers, body)))
@@ -627,7 +655,7 @@ impl Worker:
                     self.execute_handler_with_remote_security_context(location, request)
                 else:
                     self.inline_static_handler(location, request)
-                Some(self._bounded_h2_answer(held, request, resp))
+                Some(compress_response(request, self._bounded_answer(held, request.peer_addr, resp)))
             Err(e):
                 match e:
                     HttpServerError.ParseError(msg):
@@ -635,21 +663,21 @@ impl Worker:
                     _:
                         Some(build_not_found())
 
-    me _bounded_h2_answer(held: i64, request: HttpRequestData, response: HttpResponseData) -> HttpResponseData:
-        """The answer of a handler, compressed, or an error in place of one that is
-        too large by itself or with what the connection and its client hold.
-        The size counts before compression."""
+    me _bounded_answer(held: i64, peer_addr: text, response: HttpResponseData) -> HttpResponseData:
+        """The answer of a handler, or an error in place of one that is too large
+        by itself or with what the connection and its client hold. The size
+        counts before compression."""
         var size = response.body.byte_len()
         if response.body == "":
             size = response.body_bytes.len()
         if size > H2_MAX_ANSWER_BYTES:
             self.h2_held.note_too_large(size, current_time_ms())
             return build_error(500, "The answer is too large")
-        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(request.peer_addr, size):
-            return self._refuse_h2_answer()
-        compress_response(request, response)
+        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(peer_addr, size):
+            return self._refuse_answer()
+        response
 
-    me _refuse_h2_answer() -> HttpResponseData:
+    me _refuse_answer() -> HttpResponseData:
         """Too many answers wait for clients that do not take them."""
         self.h2_held.refused = self.h2_held.refused + 1
         build_error(503, "Too many answers wait")
@@ -663,7 +691,7 @@ impl Worker:
         if not self.h2_connections.contains_key(fd):
             return
         var conn = self.h2_connections[fd]
-        val resp = self._bounded_h2_answer(conn.held_answer_bytes(), request, response)
+        val resp = compress_response(request, self._bounded_answer(conn.held_answer_bytes(), request.peer_addr, response))
         self.h2_connections.remove(fd)
         conn.last_activity = now
         conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
@@ -674,23 +702,18 @@ impl Worker:
         """Close an H2 connection and clean up tracking state."""
         if not self.h2_connections.contains_key(fd):
             return
-        self.cancel_async_handler(fd)
         self.cancel_h2_async_handlers(fd)
-        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
-        self.driver.cancel_fd(fd)
-        self.release_fd_operations(fd)
-        tcp_backend_close(fd)
+        self.close_socket(fd)
         self.h2_held.hold(fd, self.h2_connections[fd].peer_addr, 0)
         self.h2_connections.remove(fd)
-        if self.active_count > 0:
-            self.active_count = self.active_count - 1
 
     pub fn resource_snapshot() -> WorkerResourceSnapshot:
         """Return bounded read-only ownership counts after cancellation/close."""
         WorkerResourceSnapshot(
             active_count: self.active_count,
-            active_connections: self.connections.len() + self.h2_connections.len(),
+            active_connections: self.connections.len() + self.h2_connections.len() + self.ws_connections.len(),
             h2_connections: self.h2_connections.len(),
+            ws_connections: self.ws_connections.len(),
             pending_operations: self.op_to_fd.len(),
             pending_sendfiles: self.sendfile_pending.len(),
             open_sendfiles: self.sendfile_open_files.len(),

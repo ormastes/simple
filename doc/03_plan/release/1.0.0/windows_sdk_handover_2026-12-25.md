@@ -1,121 +1,123 @@
-# Windows SDK handover (2026-12-25)
+# Windows SDK handover (2026-12-25, updated 2026-12-26)
 
 Goal: the Simple SDK for Windows can be downloaded through `spm` and the Simply page.
 
-**State at 15:30 KST:** not reached. No Windows SDK is published. Local work was
-stopped on the owner's request. What is left is one unlanded code branch, one good
-pair of hosted compiler builds, and the SDK release itself. None of it needs a
-large local build.
+**State at 02:20 KST on 2026-12-26:** not reached. No Windows SDK is published. The code
+that could be fixed without a new compiler has landed, and one hosted run is queued to build the
+Linux and Windows compilers from one commit. A tools release, the SDK release and the
+download test come after it.
 
-## Remaining work
+## Remaining work, in order
 
 | # | Item | State | Next action |
 |---|---|---|---|
-| 1 | SDK publish and download code | Local commits only, not reviewed, not pushed | Finish, test, review, land |
-| 2 | Linux and Windows compilers from one commit | No usable pair | Let one pair of `phase-ladder.yml` runs finish |
-| 3 | SDK release, then a real download test | Blocked by 1, 2 and the version decision | Dispatch `sdk-release.yml` |
-| 4 | Second review of the README and logo changes (already landed) | No result found; the scheduled job is gone | Run once |
+| 1 | SDK package and qualification fixes | **Landed**: #20774, #20824 | None |
+| 2 | Linux and Windows compilers from one commit | Dispatched, queued: `phase-ladder.yml` run 51820843056 | Check the published RC and the phase of each platform |
+| 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` from a commit with #20774, when no other run waits |
+| 4 | SDK release | Blocked by 2 and 3 | Dispatch `sdk-release.yml` |
+| 5 | Download test on Windows | Blocked by 4 | See item 5 below |
+| 6 | Second review of the README and logo changes (#18849, #18906) | Partly done | Look at the logo and the rendered page |
 
-## Owner decisions
+## Owner decisions (2026-12-25)
 
+- **SDK version:** `1.0.0-rc.2`, Linux and Windows together, from one commit.
+- **Who builds:** the session that wrote this update. It leaves the other session's
+  ladder runs (51726214357, 51726229897) alone.
 - **Decided 2026-12-24:** the first Windows SDK may ship without SMF support.
-- **Open: SDK version.** Recommended: `1.0.0-rc.2` with Linux and Windows together.
-  `sdk-1.0.0-rc.1` is Linux only and immutable, and every receipt in a release must
-  share one source revision. #20445 already lets the gate accept rc.2 without SMF,
-  but the owner has not confirmed the version in this session.
-- **Open: who runs the SDK builds.** Another session dispatches ladders and published
-  rc.1. The question on #20410 has no answer. Settle this before dispatching, so that
-  two releases do not collide.
 
-## Item 1: SDK publish and download code
+## Item 1: what landed
 
-These commits exist only on the Windows host, in `C:/dev/keep/wt-sdk-path`, branch
-`work/sdk-publish-path`:
+- `assemble-sdk-spk.shs` ships `libunwind.dll` beside Windows executables that import it,
+  and refuses the package when the DLL is missing.
+- `qualify-sdk-install.shs` gate 3 hashes the environment a native Windows program sees and
+  writes native paths into the runner manifest.
+- `cross-compile-platform-tools.shs` builds the Windows `simple_build_runner` from
+  `windows_main.spl`. The portable entry refuses every explicit root on Windows.
+- `native-build` finds the C runtime of the installed package through `SIMPLE_ASSET_ROOT`,
+  after the walk from the running executable (#20824).
 
-- `649719f0efb`: publish and find SDK packages from real release data (`spm`
-  install, downloads manifest writer, `sdk-release.yml`, two bug records).
-- `9274476c1a6` (WIP, on top; branch base `ddef0dcee04`): `assemble-sdk-spk.shs` copies `libunwind.dll` next to the
-  Windows executables that import it and refuses when it is missing. It also adds the
-  bug record `seed_built_run_bad_smf_prints_nil_2026-12-25`.
+**Lost commits.** `649719f0efb`, `9274476c1a6` and the notes in `C:/dev/keep` are not on the
+Windows host this update was written on, and the first two are not on GitHub. The DLL part
+was written again. The rest (`spm` install, downloads manifest writer, `sdk-release.yml`,
+its bug records) was not. The basic path works without it: on Windows the published
+`spm.exe` (tools-rc.82) found `sdk-1.0.0-rc.1`, chose `windows-x86_64` by itself, refused it
+because no such package exists, and installed the Linux package with a receipt. Bring the
+commits back only if a later step shows that they are needed.
 
-Test evidence:
+**Checked on Windows**
 
-- An earlier version of the first commit (`2676e4b551d`, before the last rebase)
-  passed its five specs, lint of both changed `.spl` files, the seal check and the
-  downloads check.
-- The last SDK qualification self-test was stopped part-way, so it has no result.
-- **Nothing was run on the WIP commit.** Its new self-test cases are written but unproven.
+- The self-tests of all three scripts pass (`qualify-sdk-install.shs` uses mock programs).
+- `spm_sdk_install`, `spm_sdk_fetch_all`, `tools_gh`, `sdk_downloads_manifest` and
+  `sdk_platform_plan` pass.
+- `runtime_compiler_spec`: 21 of 26 pass. The same 5 fail without the change.
+- With only the Windows folders on `PATH`, the rc.84 compiler starts when the DLL is beside
+  it and does not start without it.
 
-To finish:
+**Not proven**
 
-1. Rebase on `release/1.0.0` and look for overlapping SDK changes.
-2. Run the `assemble-sdk-spk.shs` and `qualify-sdk-install.shs` self-tests, the specs
-   `spm_sdk_install`, `spm_sdk_fetch_all`, `tools_gh`, `sdk_downloads_manifest` and
-   `sdk_platform_plan`, and lint.
-3. Check that `sdk-release.yml` hands the DLL over with the compiler. Near line 705 it
-   looks for `simple.exe` only. The Windows MSI builder was not checked either.
-4. Review, then land by PR.
-
-Known Windows qualification failures, not fixed by this branch:
-
-- **Gate 3:** `scv-task-environment-drift`. `qualify-sdk-install.shs` hashes the POSIX
-  environment, while the native program sees converted paths.
-- **Gate 4:** `native-build` cannot find `src/runtime`. In
-  `src/compiler/70.backend/backend/runtime_compiler.spl`, the search upward from the
-  executable is skipped on Windows and `SIMPLE_ASSET_ROOT` is not read. It works when
-  `SIMPLE_PROJECT_ROOT` points at the runtime source.
-
-- **`simple doc`:** the command is missing from the assembled SDK.
-
-Last seen with the rc.84 compiler. Recheck all three on a newer compiler: they can
-still block item 3. The `fmt`, `lint` and `test_runner` failures in the same local run
-came from stand-in tools and are not product bugs.
+- **No real SDK has passed the whole qualification on Windows.** Expect the first
+  `sdk-release.yml` run to find more in gate 3 or 4. The gates stop the release then.
+- The Windows runner entry has not run as a built program from this catalog.
+- The new runtime lookup has not run in a built compiler.
+- A program that uses `std` fails in `native-build` with the rc.84 Windows compiler
+  (`visibility-manifest-source-binding-invalid`). The fixes #20539 and #20560 are newer than
+  rc.84 and are untested on Windows. **Check this first** on the new compiler. Record:
+  `released_compiler_unusable_in_user_git_project_2026-12-23`.
+- `simple doc`: `simple_doc` is still not in the tools catalog. Gate 1 also accepts
+  `doc-coverage --help`, and `simple_doc_coverage` is a required SDK tool, so this should not stop
+  the release. Not tested with the real tools.
+- The standalone `spm` MSI holds only `spm.exe`. The tools-rc.82 `spm.exe` does not import the
+  DLL; if a later one does, that MSI will not start.
+- The gate environment must have `OS=Windows_NT`. Record:
+  `windows_host_os_depends_on_os_env_variable_2026-12-25`.
 
 ## Item 2: compilers
 
-| Run | Source | Result |
-|---|---|---|
-| 51472869919 (Windows) | `41e57b90b` | Rungs 2 and 3 failed; rung 4 produced a phase 2 compiler; publish skipped |
-| 51697733653 (Windows), 51697737275 (Linux) | `d24877a56` | Rung 1 passed on both; cancelled in rung 2 at 04:41 UTC |
-| 51726214357, 51726229897 (manual, release) | `e9e58bf570`, `dec56d15c4` | Waiting for a runner at 15:26 KST; platforms not known |
+- **Run 51820843056:** `lanes=linux-x86_64,windows-x86_64`, `fresh=true`, `max_rung=4`,
+  `publish=true`, and the input `commit=14d217f529efe77adc41e553675e7333b6280c1d`. GitHub
+  shows the branch head of that moment as the head of the run, not this commit. It has its own queue, so
+  pushes to `release/1.0.0` do not replace it. It publishes the next numbered RC.
+- **Phase needed:** the assembler refuses only seed compilers, so phase 1 is enough. A failed
+  later rung does not by itself block the SDK, as long as both platforms are published from
+  this commit.
+- Rung 2 failed in both runs of the other session (Windows 51726214357, Linux 51726229897), and
+  Windows rungs 2 and 3 failed in 51472869919. Expect the same risk here, on both platforms.
+- **Time:** the last Windows run of four rungs took about 21 hours.
+- `rc-1.0.0-rc.85` has no Windows package, so it is not a pair.
 
-- The two cancelled `d24877a56` runs came from branch `work/rel100-ci-sdk-20261225` with
-  publishing off. That branch is the best lead to the other SDK session.
-- The two waiting manual runs use different commits, so they are a matching pair only if
-  one run covers both platforms.
-- **Starting a pair:** dispatch `phase-ladder.yml` once with `lanes` naming both
-  platforms, `commit` set to one sha and `max_rung` 4. `publish` is on by default and
-  creates the next RC; with it off, someone must still publish the result.
-- **Phase needed:** `assemble-sdk-spk.shs` refuses only seed compilers, so phase 1 is
-  accepted. The rc.84 Windows package is phase 1.
-- The phase 2 compiler from run 51472869919 starts with only the Windows system folders
-  on `PATH`, and so do the programs it builds. Its `native-build` still needs llvm-mingw
-  on `PATH` and `SIMPLE_PROJECT_ROOT` set to the runtime source. It refuses projects without `src/`. `fc73c018b6e` fixes
-  that, so use a compiler built from a later commit.
-- The rc.84 Windows compiler is phase 1 and needs `libunwind.dll` beside it.
-  #20565 now ships the DLL in the compiler package.
-- **Time:** that Windows run took about 21 hours for four rungs, up to 5.7 hours each,
-  including waits. If rung 2 passes, expect about 8 hours.
-- **Main risk is cancellation.** Every push to `release/1.0.0` starts a ladder, and
-  nearly all recent push-started ones were cancelled. Keep one Linux and Windows pair,
-  from the same commit, running to the end.
+## Item 3: tools release
 
-## Item 3: SDK release
+The published tools (rc.84 and older) hold the Windows runner built from the portable entry,
+so gate 3 is expected to fail with them. Dispatch `platform-wide-tools-rc.yml` with `publish=true`,
+`commit=14d217f529efe77adc41e553675e7333b6280c1d` and `simple_rc_tag` set to the RC of item 2. Set both:
+an empty `commit` builds from the commit of `simple_rc_tag`, and an empty `simple_rc_tag` means the
+newest RC, so the tools could ship the portable runner again.
+That workflow keeps one waiting run only: a new dispatch cancels the one that waits. Run
+51746282896 was waiting on 2026-12-26, so look first.
 
-- No `sdk-release.yml` run has started since 2026-12-23. The last three were cancelled
-  or failed after 1 to 4.5 hours.
-- After publishing, install on Windows with a real `spm.exe` and no platform option,
-  start the compiler with only the Windows system folders on `PATH`, build and run a
-  small program, and check the Simply page link.
+## Items 4 and 5: SDK release and download test
+
+- Dispatch `sdk-release.yml` with the platforms `linux-x86_64,windows-x86_64`, the RC of
+  item 2, the tools release of item 3, `release_tag` `sdk-1.0.0-rc.2` and the same `commit` (empty
+  means the head of the branch). Every receipt in a release must share one source revision. `publish` is off by
+  default. Run it once with `publish` off, then with `publish` and `advance_index` on, so that
+  `spm` finds the new release.
+- Then on Windows: install with a real `spm.exe` and no platform option, start the compiler
+  with only the Windows system folders on `PATH`, build and run a small program and one that
+  uses `std`, and check the Simply page link.
+- The compiler starts with only the Windows folders on `PATH`, but `native-build` still needed
+  llvm-mingw on `PATH` when last tested. Add it for the build step, and say so in the result.
+
+## Item 6: README and logo
+
+The README changes were read again and every local link in them exists. The logo files and the
+rendered page were not looked at.
 
 ## Parked work
 
 - **SMF:** broken on all platforms; the bug records landed in #20506. Making the writer
   refuse is deferred, because three checks need `compile --format=smf` to exit 0.
 - **Windows stage 2 resume:** unproven and parked; nothing committed.
-- **`libunwind` static link:** dropped in favour of #20565. Local commit `42c67f28da6`
-  in `C:/dev/keep/wt-win-unwind` is kept but must not be landed.
-- **GPU fixes:** finished as far as this host allows.
-
-Detailed notes are on the Windows host in `C:/dev/keep/plans/`: `lane-notes-sdk-path.md`,
-`lane-notes-smf-coff.md`, `lane-notes-stage2.md` and `release-1.0.0-lanes.md`.
+- **`libunwind` static link:** dropped in favour of #20565.
+- **`windows-aarch64`:** not covered by the DLL step, and its qualification on Linux stops at
+  gate 3 without a gate result.

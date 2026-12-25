@@ -1,0 +1,182 @@
+"""Large HTTP/1.1 answers have the limits of HTTP/2 ones, and count with them:
+worker and client on a real socket."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.h2_connection.{H2_MAX_ANSWER_BYTES, H2_MAX_WORKER_HELD_BYTES}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.http_server.worker.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val LARGE: i64 = 8000000
+
+class Started:
+    jobs: [i64]
+
+class Peer:
+    worker: Worker
+    client: TcpStream
+
+fn answer(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    var response = default_response_data(200, "OK", "small")
+    if request.path == "/app/large":
+        response = default_response_data(200, "OK", "x".repeat(LARGE))
+    if request.path == "/app/huge":
+        response = default_response_data(200, "OK", "")
+        response.body_bytes = "x".repeat(H2_MAX_ANSWER_BYTES + 1).bytes()
+    response.headers = [("Content-Type", "application/octet-stream")]
+    response
+
+fn start_job(job_id: i64, seen: Started) -> bool:
+    var started = seen
+    started.jobs.push(job_id)
+    true
+
+fn location(pattern: text, kind: text) -> LocationConfig:
+    LocationConfig(pattern: pattern, match_type: "prefix", handler_type: kind, root: "", proxy_pass: "", middlewares: [])
+
+fn with_peer(seen: Started, use_peer: fn(Peer)):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.write_timeout_ms = 30000
+    var registry = HandlerRegistry.new()
+    registry.register("app", answer)
+    registry.register_async("slow", \job_id, channel_id, req, loc: start_job(job_id, seen))
+    val router = AsyncRouter.new([location("/app", "app"), location("/slow", "slow")])
+    var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    val client = TcpStream.connect(config.listen_addr).unwrap()
+    client.set_read_timeout(20)
+    use_peer(Peer(worker: worker, client: client))
+    client.close()
+    worker.abort_start()
+
+fn no_jobs() -> Started:
+    Started(jobs: [])
+
+fn turns(worker: Worker):
+    """What the worker does until nothing more happens."""
+    var w = worker
+    var quiet = 0
+    while quiet < 10:
+        w.driver.flush()
+        val count = w.driver.poll_count(64, 5)
+        quiet = if count == 0: quiet + 1 else: 0
+        for i in 0..count:
+            val op_id = w.driver.poll_id(i)
+            val result = w.driver.poll_result(i)
+            if op_id == w.accept_op_id:
+                w.handle_accept(result, current_time_ms())
+            else:
+                w.handle_completion(op_id, result, i, current_time_ms())
+
+fn ask(peer: Peer, path: text):
+    peer.client.write_all("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+    turns(peer.worker)
+
+fn received(peer: Peer) -> [u8]:
+    var got: [u8] = []
+    var quiet = 0
+    while quiet < 5:
+        match peer.client.read(1048576):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 5 else: 0
+                got = got + chunk
+            Err(_): quiet = quiet + 1
+        turns(peer.worker)
+    got
+
+fn status(peer: Peer, path: text) -> text:
+    ask(peer, path)
+    text.from_bytes(received(peer).slice(9, 12))
+
+fn held(peer: Peer) -> i64:
+    peer.worker.h2_held.share.used
+
+fn after_130_seconds(peer: Peer, began: i64, taken: i64):
+    """The client takes `taken` bytes in that time."""
+    var w = peer.worker
+    w.reap_expired(began)
+    for fd in w.send_queues.keys():
+        var queue = w.send_queues[fd]
+        queue.taken = queue.taken + taken
+        queue.progress_at = began + 130000
+        w.send_queues[fd] = queue
+    w.reap_expired(began + 130000)
+
+describe "an HTTP/1.1 answer in memory":
+    it "gets 500 above 32 MiB, and the connection goes on":
+        with_peer(no_jobs(), \peer:
+            expect(status(peer, "/app/huge")).to_equal("500")
+            expect(peer.worker.h2_held.too_large).to_equal(1)
+            expect(status(peer, "/app/small")).to_equal("200")
+        )
+
+    it "gets 500 above 32 MiB also when it comes from an async handler":
+        val seen = no_jobs()
+        with_peer(seen, \peer:
+            ask(peer, "/slow")
+            var huge = default_response_data(200, "OK", "")
+            huge.body_bytes = "x".repeat(H2_MAX_ANSWER_BYTES + 1).bytes()
+            peer.worker.park_async_response(seen.jobs[0], huge)
+            peer.worker.deliver_async_completion(seen.jobs[0], current_time_ms())
+            expect(text.from_bytes(received(peer).slice(9, 12))).to_equal("500")
+        )
+
+    it "counts while it waits for the client, until the client has all of it":
+        with_peer(no_jobs(), \peer:
+            ask(peer, "/app/large")
+            expect(held(peer) > LARGE and held(peer) < LARGE + 1000).to_equal(true)
+            val wire = received(peer)
+            expect(wire.len() > LARGE).to_equal(true)
+            expect(held(peer)).to_equal(0)
+            ask(peer, "/app/small")
+            expect(peer.worker.h2_held.by_connection.len()).to_equal(0)
+        )
+
+    it "counts no more when the client is gone":
+        with_peer(no_jobs(), \peer:
+            ask(peer, "/app/large")
+            expect(held(peer) > LARGE).to_equal(true)
+            peer.client.close()
+            turns(peer.worker)
+            expect(peer.worker.connections.len()).to_equal(0)
+            expect(held(peer)).to_equal(0)
+            expect(peer.worker.h2_held.share.by_client.len()).to_equal(0)
+        )
+
+    it "gets 503 when the worker holds too much, or this client more than its share":
+        with_peer(no_jobs(), \peer:
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES)
+            expect(status(peer, "/app/small")).to_equal("503")
+        )
+        with_peer(no_jobs(), \peer:
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(status(peer, "/app/small")).to_equal("503")
+            expect(peer.worker.h2_held.refused).to_equal(1)
+        )
+        with_peer(no_jobs(), \peer:
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(status(peer, "/app/small")).to_equal("200")
+        )
+
+    it "has to be taken faster by a client that holds much while room is scarce":
+        with_peer(no_jobs(), \peer:
+            ask(peer, "/app/large")
+            val began = current_time_ms()
+            after_130_seconds(peer, began, 120000)
+            expect(peer.worker.connections.len()).to_equal(1)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            after_130_seconds(peer, began + 130000, 1300000)
+            expect(peer.worker.connections.len()).to_equal(1)
+            after_130_seconds(peer, began + 260000, 0)
+            expect(peer.worker.connections.len()).to_equal(0)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+            expect(held(peer)).to_equal(H2_MAX_WORKER_HELD_BYTES / 2)
+        )

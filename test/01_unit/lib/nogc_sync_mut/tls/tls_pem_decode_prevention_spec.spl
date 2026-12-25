@@ -7,11 +7,22 @@ use std.spec.*
 use std.base_encoding.base64.{base64_encode_bytes}
 use std.cert.pem.{PEM_CERT_BEGIN, PEM_CERT_END}
 use std.tls.certificate.{
-    TlsCertificate, TlsPrivateKey, decode_pem_block,
+    TlsCertificate, TlsCertificateChain, TlsPrivateKey, decode_pem_block,
     PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END
 }
 use std.nogc_async_mut.io.tls_common.{wire_to_bytes}
 use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{file_read}
+
+fn _key_error(body: text) -> text:
+    match TlsPrivateKey.from_pem(PEM_EC_KEY_BEGIN + body + PEM_EC_KEY_END):
+        Ok(_): "accepted"
+        Err(e): e
+
+fn _chain_error(pem: text) -> text:
+    match TlsCertificateChain.from_pem(pem):
+        Ok(chain): "accepted {chain.chain_length()}"
+        Err(e): e
 
 describe "tls_pem_blocks_decoded_as_text_2026-12-25 prevention":
     it "preserves RSA DER key with non-UTF-8 sequences and embedded NUL bytes":
@@ -62,3 +73,26 @@ describe "tls_pem_blocks_decoded_as_text_2026-12-25 prevention":
         match TlsCertificate.from_pem("not a pem"):
             Ok(_): expect("should fail").to_equal("")
             Err(msg): expect(msg).to_contain("failed to decode PEM certificate")
+
+    it "refuses a body that is not whole base64":
+        expect(_key_error("\nMAMC\n")).to_equal("accepted")
+        expect(_key_error("\nMA!MC\n")).to_contain("failed to decode EC private key")
+        expect(_key_error("\nMAMCA\n")).to_contain("failed to decode EC private key")
+        expect(_key_error("\nMA==MAMC\n")).to_contain("failed to decode EC private key")
+        expect(_key_error("\nProc-Type: 4,ENCRYPTED\n\nMAMC\n")).to_contain("failed to decode EC private key")
+        expect(_key_error("\n\n")).to_contain("empty")
+
+    it "names the marker that is missing or stands in the wrong place":
+        match TlsPrivateKey.from_pem(PEM_EC_KEY_END + "\nMAMC\n" + PEM_EC_KEY_BEGIN):
+            Ok(_): expect("accepted").to_equal("")
+            Err(e): expect(e).to_contain("end marker before the begin marker")
+        match TlsPrivateKey.from_pem(PEM_EC_KEY_BEGIN + "\nMAMC\n"):
+            Ok(_): expect("accepted").to_equal("")
+            Err(e): expect(e).to_contain("no end marker")
+
+    it "refuses a chain file whose last certificate is cut off":
+        val cert = file_read("test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem")
+        expect(_chain_error(cert)).to_equal("accepted 1")
+        expect(_chain_error(cert + cert)).to_equal("accepted 2")
+        expect(_chain_error(cert + PEM_CERT_BEGIN + "\nMAMC\n")).to_contain("no end marker")
+        expect(_chain_error(PEM_CERT_END + "\n" + cert)).to_contain("end marker before the begin marker")

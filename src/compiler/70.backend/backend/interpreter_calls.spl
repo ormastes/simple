@@ -32,7 +32,7 @@ use compiler.backend.env.{
     env_is_float,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr, interp_u64_to_text}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -1730,6 +1730,30 @@ fn interp_part_init(init: HirExpr, at: i64) -> HirExpr:
         case HirExprKind.ArrayRepeat(part, _, _): part
         case _: init
 
+fn _interp_type_unwrap_optional(ty_opt: HirType?) -> HirType?:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Optional(inner): return Some(inner)
+                case _: ()
+    ty_opt
+
+fn _interp_type_is_unsigned_int(ty_opt: HirType?) -> bool:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Int(_, signed): return not signed
+                case _: ()
+    false
+
+fn _interp_type_array_elem(ty_opt: HirType?) -> HirType?:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): return Some(elem)
+                case _: ()
+    None
+
 impl InterpreterBackendImpl:
     fn narrow_array_literal_args(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, args: [Value]) -> [Value]:
         """Arguments with each array or tuple built in the call narrowed to its
@@ -2169,7 +2193,11 @@ impl InterpreterBackendImpl:
                     if bcode == 17:
                         return self.call_spec_catch_panic(args, ctx, span)
                     if bcode <= 16:
-                        val builtin_result = self.try_call_builtin(f_t.name, args)
+                        val builtin_arg0_ty: HirType? = if (bcode == 3 or bcode == 4 or bcode == 5) and has_hir_args and hir_args.len() > 0:
+                            self.resolve_expr_hir_type(hir_args[0].value, ctx)
+                        else:
+                            None
+                        val builtin_result = self.try_call_builtin_typed(f_t.name, args, builtin_arg0_ty)
                         if builtin_result.?:
                             return builtin_result.unwrap()
 
@@ -2370,17 +2398,27 @@ impl InterpreterBackendImpl:
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
+            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             var bound = value
+            if param_has_decl and rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+                val opened_param = interp_open_into(bound, param.type_, ctx, fn_.span)
+                if opened_param.is_err():
+                    interp_vs_frame_pop(frame_depth)
+                    ctx.env.spy_active_fn = prev_spy_fn
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    decrement_recursion_depth()
+                    return opened_param
+                bound = opened_param.unwrap()
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
                     if bits < 64:
-                        bound = interp_narrow_to_slot(value, param.type_)
+                        bound = interp_narrow_to_slot(bound, param.type_)
                 case HirTypeKind.Float(bits):
-                    val is_float = match value:
+                    val is_float = match bound:
                         case Value.Float(_): true
                         case _: false
                     if not is_float:
-                        val stopped = interp_float_place(value, param.type_)
+                        val stopped = interp_float_place(bound, param.type_)
                         if stopped.is_err():
                             interp_vs_frame_pop(frame_depth)
                             ctx.env.spy_active_fn = prev_spy_fn
@@ -2392,7 +2430,6 @@ impl InterpreterBackendImpl:
                         bound = interp_narrow_to_slot(bound, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
-            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             ctx.env.set_declared_type(param.name, tracked_param_ty)
             # Same answer as interp_copyout_param_eligible, read inline (no
@@ -3752,8 +3789,14 @@ impl InterpreterBackendImpl:
             val param = closure.params[i]
             val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             var bound = args[i]
+            if rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+                val opened_cparam = interp_open_into(bound, param.type_, ctx, closure.body.span)
+                if opened_cparam.is_err():
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    return opened_cparam
+                bound = opened_cparam.unwrap()
             if rt_heap_ref_wellformed(param.type_) and interp_holds_float(param.type_):
-                val stopped = interp_float_place(args[i], param.type_)
+                val stopped = interp_float_place(bound, param.type_)
                 if stopped.is_err():
                     ctx.env.leave_frame(frame_depth, caller_base)
                     return stopped
@@ -3881,7 +3924,11 @@ impl InterpreterBackendImpl:
                     return Err(e)
                 result = e.ctl_value ?? Value.Nil
                 returned = true
-        if not has_return_type or not interp_is_option(result):
+        if not has_return_type:
+            return Ok(result)
+        if not interp_is_option(result):
+            if interp_absent(result) and not env_is_float(fn_.return_type) and not interp_scalar_result_mismatch_v1(result, fn_.return_type):
+                return interp_open_into(result, fn_.return_type, ctx, fn_.span)
             return Ok(result)
         val accessor = ctx.env.take_array_accessor()
         if accessor != "":
@@ -3898,6 +3945,10 @@ impl InterpreterBackendImpl:
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
+        self.try_call_builtin_typed(name, args, None)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin_typed", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn try_call_builtin_typed(name: text, args: [Value], arg0_ty: HirType?) -> Result<Value, BackendError>?:
         """Try to call a builtin function. Returns None if not a builtin.
         Optimization D-6: resolves name to BuiltinTag via lookup_builtin_tag (one linear
         scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
@@ -3939,7 +3990,10 @@ impl InterpreterBackendImpl:
                         case Value.Int(iv):
                             if tracing:
                                 itrace("[BUILTIN] Print Int case")
-                            print "{iv}"
+                            if _interp_type_is_unsigned_int(_interp_type_unwrap_optional(arg0_ty)):
+                                print interp_u64_to_text(iv)
+                            else:
+                                print "{iv}"
                         case Value.Float(fv):
                             print "{fv}"
                         case Value.Bool(bv):
@@ -3953,7 +4007,7 @@ impl InterpreterBackendImpl:
                         case Value.Nil:
                             print "nil"
                         case _:
-                            val msg = self.value_to_string(arg)
+                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
@@ -3996,14 +4050,14 @@ impl InterpreterBackendImpl:
                             val sv_t: text = sv
                             print sv_t
                         case _:
-                            val msg = self.value_to_string(arg)
+                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
                 Some(Ok(Value.Nil))
             case BuiltinTag.ToString:
                 if args.len() > 0:
-                    Some(Ok(Value.String(self.value_to_string(args[0]))))
+                    Some(Ok(Value.String(self.value_to_string_typed(args[0], arg0_ty, false))))
                 else:
                     Some(Ok(Value.String("")))
 
@@ -4178,6 +4232,50 @@ impl InterpreterBackendImpl:
     # ========================================================================
     # SFFI RuntimeValue Conversion Helpers
     # ========================================================================
+
+    fn value_to_string_typed(value: Value, ty_opt: HirType?, bare_option: bool) -> text:
+        """Convert a Value to text using its static HIR type when available so
+        unsigned integer scalars and containers (`[u64]`, `[[u64]]`, `Dict<_, u64>`,
+        `u64?`) render values >= 2^63 as unsigned decimals."""
+        val eff_ty: HirType? = _interp_type_unwrap_optional(ty_opt)
+        match value:
+            case Value.Option(inner):
+                if bare_option:
+                    if val payload = inner:
+                        return self.value_to_string_typed(payload, eff_ty, true)
+                    return "nil"
+                if val payload = inner:
+                    return "Option::Some(" + self.value_to_string_typed(payload, eff_ty, false) + ")"
+                return "Option::None"
+            case Value.Int(i):
+                if _interp_type_is_unsigned_int(eff_ty):
+                    return interp_u64_to_text(i)
+                return "{i}"
+            case Value.Array(elements):
+                val elem_ty: HirType? = _interp_type_array_elem(eff_ty)
+                if elem_ty.is_none():
+                    return self.value_to_string(value)
+                var parts: [text] = []
+                for elem in elements:
+                    parts.push(self.value_to_string_typed(elem, elem_ty, false))
+                return "[{parts.join(\", \")}]"
+            case Value.Dict(entries):
+                if val dt = eff_ty:
+                    if rt_heap_ref_wellformed(dt):
+                        match dt.kind:
+                            case HirTypeKind.Dict(kt, vt):
+                                val de: Dict<text, Value> = entries
+                                var parts: [text] = []
+                                for k in de.keys():
+                                    val decoded_key = backend_dict_key_decode_v1(k)
+                                    val entry_opt: Value? = de.get(k)
+                                    val val_text = if val entry_val = entry_opt: self.value_to_string_typed(entry_val, Some(vt), false) else: "nil"
+                                    parts.push(self.value_to_string_typed(decoded_key, Some(kt), false) + ": " + val_text)
+                                return "{" + parts.join(", ") + "}"
+                            case _: ()
+                return self.value_to_string(value)
+            case _:
+                return self.value_to_string(value)
 
     fn value_to_string(value: Value) -> text:
         """Convert a Value to its string representation."""

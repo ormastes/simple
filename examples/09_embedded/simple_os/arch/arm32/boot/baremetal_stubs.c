@@ -1050,8 +1050,9 @@ _Bool rt_math_is_finite(double x) {
 
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
 S1(rt_net_close) S2(rt_net_bind) S1(rt_net_accept)
@@ -1083,7 +1084,7 @@ S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
 S1(rt_typeof)
 
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -1698,22 +1699,6 @@ RuntimeValue rt_arm32_context_switch(uint32_t from_ptr_val, uint32_t to_ptr_val)
     rt_arm32_context_save(from_ptr_val);
     rt_arm32_context_restore(to_ptr_val);
     return NIL_VALUE;
-}
-
-RuntimeValue rt_arm_stage_raw_image(RuntimeValue dst_phys_val, RuntimeValue bytes_val)
-{
-    uint32_t dst_phys = (uint32_t)dst_phys_val;
-    RuntimeArray *bytes = (RuntimeArray *)(IS_HEAP(bytes_val) ? DECODE_PTR(bytes_val) : (void *)(uintptr_t)(uint32_t)bytes_val);
-    if (!dst_phys || !bytes || bytes->hdr.type != HEAP_ARRAY || bytes->len > bytes->cap) return 0;
-    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)dst_phys;
-    for (uint32_t i = 0; i < bytes->len; i++) {
-        dst[i] = (uint8_t)arm32_array_byte_at_raw_index(bytes_val, i);
-    }
-    uint32_t padded = (bytes->len + 4095U) & ~4095U;
-    for (uint32_t i = bytes->len; i < padded; i++) {
-        dst[i] = 0;
-    }
-    return (RuntimeValue)((bytes->len + 4095U) / 4096U);
 }
 
 RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)

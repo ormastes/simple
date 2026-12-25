@@ -887,12 +887,14 @@ pub fn parser_skip_newlines_and_semicolons() -> ():
 # `[T]?`, `(T, T)?`, `{K: V}?`, `fn(...)?` parse like the named-type `i64?`
 # shorthand (which is inlined in the named branch below). Returns TYPE_OPTION
 # when a suffix is present, else the base type unchanged.
-fn parser_absorb_optional_suffix(base: i64) -> i64:
+# In cast position (`allow_double_question == false`), `??` is left for the
+# expression null-coalescing operator so `a as T ?? b` keeps its default.
+fn parser_absorb_optional_suffix_for(base: i64, allow_double_question: bool) -> i64:
     var kind = par_kind_get()
-    if kind != 130 and kind != 132:
+    if kind != 130 and not (allow_double_question and kind == 132):
         return base
     for _qi in 0..12:
-        if kind == 130 or kind == 132:
+        if kind == 130 or (allow_double_question and kind == 132):
             parser_advance()
             kind = par_kind_get()
         else:
@@ -926,6 +928,9 @@ fn parser_absorb_optional_suffix(base: i64) -> i64:
     if absorbed_opt_tag >= 0:
         return absorbed_opt_tag
     TYPE_OPTION
+
+fn parser_absorb_optional_suffix(base: i64) -> i64:
+    parser_absorb_optional_suffix_for(base, true)
 
 pub fn parser_parse_type() -> i64:
     parser_parse_type_impl(true)
@@ -1191,7 +1196,7 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
         if par_kind_get() == 167:
             fnty_has_shape = true
             parser_advance()
-            fnty_ret = parser_parse_type()
+            fnty_ret = parser_parse_type_impl(allow_spaced_generics)
         # A bare `fn` annotation (no parameter list, no arrow) means "any
         # callable", not `fn() -> void`: keep it on the shapeless TYPE_FN tag.
         if not fnty_has_shape:
@@ -1268,13 +1273,13 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             # Handle Option<T>
             if type_name == "Option":
                 if inner_type == TYPE_I64:
-                    return parser_absorb_optional_suffix(TYPE_OPTION_I64)
+                    return parser_absorb_optional_suffix_for(TYPE_OPTION_I64, allow_spaced_generics)
                 if inner_type == TYPE_F64:
-                    return parser_absorb_optional_suffix(TYPE_OPTION_F64)
+                    return parser_absorb_optional_suffix_for(TYPE_OPTION_F64, allow_spaced_generics)
                 if inner_type == TYPE_TEXT:
-                    return parser_absorb_optional_suffix(TYPE_OPTION_TEXT)
+                    return parser_absorb_optional_suffix_for(TYPE_OPTION_TEXT, allow_spaced_generics)
                 if inner_type == TYPE_BOOL:
-                    return parser_absorb_optional_suffix(TYPE_OPTION_BOOL)
+                    return parser_absorb_optional_suffix_for(TYPE_OPTION_BOOL, allow_spaced_generics)
                 # A non-primitive inner (a user class/struct/enum) has no
                 # dedicated TYPE_OPTION_<T> tag, so it used to collapse to bare
                 # TYPE_OPTION and erase the payload identity -- see
@@ -1293,17 +1298,17 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
                 val opt_generic_tag = option_generic_type_register(inner_type)
                 if opt_generic_tag < 0:
                     parser_error("too many distinct Option<T> annotations")
-                    return parser_absorb_optional_suffix(TYPE_OPTION)
-                return parser_absorb_optional_suffix(opt_generic_tag)
+                    return parser_absorb_optional_suffix_for(TYPE_OPTION, allow_spaced_generics)
+                return parser_absorb_optional_suffix_for(opt_generic_tag, allow_spaced_generics)
             # Preserve Result<T,E> generic args for match payload typing.
             if type_name == "Result":
                 if has_extra_type:
                     val result_tag = result_type_register(inner_type, extra_type)
                     if result_tag < 0:
                         parser_error("too many distinct Result<T,E> annotations")
-                        return parser_absorb_optional_suffix(TYPE_RESULT)
-                    return parser_absorb_optional_suffix(result_tag)
-                return parser_absorb_optional_suffix(TYPE_RESULT)
+                        return parser_absorb_optional_suffix_for(TYPE_RESULT, allow_spaced_generics)
+                    return parser_absorb_optional_suffix_for(result_tag, allow_spaced_generics)
+                return parser_absorb_optional_suffix_for(TYPE_RESULT, allow_spaced_generics)
             # Dict<K,V> -> register the key/value tags (bug: dicttype -- this
             # used to unconditionally return the bare TYPE_DICT sentinel,
             # silently dropping K/V so every dict-typed param/local arrived at
@@ -1313,9 +1318,9 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
                     val dict_tag = dict_type_register(inner_type, extra_type)
                     if dict_tag < 0:
                         parser_error("too many distinct Dict<K,V> annotations")
-                        return parser_absorb_optional_suffix(TYPE_DICT)
-                    return parser_absorb_optional_suffix(dict_tag)
-                return parser_absorb_optional_suffix(TYPE_DICT)
+                        return parser_absorb_optional_suffix_for(TYPE_DICT, allow_spaced_generics)
+                    return parser_absorb_optional_suffix_for(dict_tag, allow_spaced_generics)
+                return parser_absorb_optional_suffix_for(TYPE_DICT, allow_spaced_generics)
             # A generic base this file imports by name (`use lib.dep.{Box}`)
             # keeps its identity and argument types -- see
             # named_generic_instance_register. Collapsing it to ANY left
@@ -1325,17 +1330,17 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             # registers the base name, which must not erase these arguments.
             if par_state.par_imported_type_names.contains(type_name):
                 val instance_tag = named_generic_instance_register(type_name, generic_arg_tags)
-                return parser_absorb_optional_suffix(instance_tag)
+                return parser_absorb_optional_suffix_for(instance_tag, allow_spaced_generics)
             # Adaptive containers need their declared key/value instantiation
             # at the typed attribute boundary. Keep ordinary runtime layouts.
             if type_name == "AdaptiveMap" or type_name == "AdaptiveSet":
-                return parser_absorb_optional_suffix(named_type_apply(type_name, generic_arg_tags))
+                return parser_absorb_optional_suffix_for(named_type_apply(type_name, generic_arg_tags), allow_spaced_generics)
             # Local declarations need the same instance record as imports.
             # Returning the bare base tag here erased T in Bag<text> before
             # HIR and made parameter-field text operations integer adds.
             val gid = named_type_find(type_name)
             if gid >= 0:
-                return parser_absorb_optional_suffix(named_generic_instance_register(type_name, generic_arg_tags))
+                return parser_absorb_optional_suffix_for(named_generic_instance_register(type_name, generic_arg_tags), allow_spaced_generics)
             # SEED-PARITY: `List<T>` is the array type `[T]` (the seed's
             # type_resolver.rs maps "List" with one argument to
             # HirType::Array). It fell through to TYPE_ANY here, so every
@@ -1349,11 +1354,11 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             # scope -- explicit item/alias or a wildcard -- disables the
             # rewrite for the file (par_list_type_import_seen).
             if type_name == "List" and not has_extra_type and not par_state.par_list_type_import_seen:
-                return parser_absorb_optional_suffix(parser_array_tag_for_elem(inner_type))
+                return parser_absorb_optional_suffix_for(parser_array_tag_for_elem(inner_type), allow_spaced_generics)
             # Keep forward declarations too; HIR resolves the base after the
             # file's declarations are registered. Unresolvable imported
             # instances retain HIR's existing compatibility recovery.
-            return parser_absorb_optional_suffix(named_generic_instance_register(type_name, generic_arg_tags))
+            return parser_absorb_optional_suffix_for(named_generic_instance_register(type_name, generic_arg_tags), allow_spaced_generics)
         # Check for postfix ? for Option shorthand: i64? -> Option<i64>
         kind = par_kind_get()
         if kind == 130:
@@ -1394,13 +1399,14 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
                     val postfix_opt_tag = option_generic_type_register(TYPE_NAMED_BASE + postfix_nid)
                     if postfix_opt_tag >= 0:
                         opt_result = postfix_opt_tag
-            # Loop for additional ? marks (i64?? or i64???)
+            # Loop for additional ? marks (i64?? or i64???); in cast position
+            # (`allow_spaced_generics == false`) leave `??` for null-coalescing.
             for qi in 0..10:
                 if kind == 130:
                     parser_advance()
                     kind = par_kind_get()
                     opt_result = TYPE_OPTION
-                elif kind == 132:
+                elif kind == 132 and allow_spaced_generics:
                     parser_advance()
                     kind = par_kind_get()
                     opt_result = TYPE_OPTION
@@ -1408,7 +1414,8 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
                     break
             return opt_result
         # Check for ?? as double optional shorthand: i64?? -> Option<Option<i64>>
-        if kind == 132:
+        # In cast position (`a as T ?? b`), leave `??` for null-coalescing.
+        if kind == 132 and allow_spaced_generics:
             parser_advance()
             kind = par_kind_get()
             # i64?? = Option<Option<i64>>, treat as TYPE_OPTION (nested)
@@ -1473,7 +1480,7 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
         # Canonical empty array annotation `[]` means `[Any]`.
         if par_kind_get() == 145:
             parser_advance()
-            return parser_absorb_optional_suffix(TYPE_ARRAY_ANY)
+            return parser_absorb_optional_suffix_for(TYPE_ARRAY_ANY, allow_spaced_generics)
         val elem_type = parser_parse_type()
         # Sized array type: [T; N] — the returned type tag is dynamic and
         # drops N (stage4 arrays are dynamic; N may be a literal or const
@@ -1498,7 +1505,7 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             par_state.par_fixed_array_size = -1
         parser_expect(145)
         # absorb optional suffix: [T]? -> Option
-        return parser_absorb_optional_suffix(parser_array_tag_for_elem(elem_type))
+        return parser_absorb_optional_suffix_for(parser_array_tag_for_elem(elem_type), allow_spaced_generics)
     # Function type: fn(T, T) -> T (interned like the keyword branch above)
     if par_kind_get() == 20:
         parser_advance()
@@ -1517,8 +1524,8 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
         var fnty2_ret = TYPE_VOID
         if par_kind_get() == 167:
             parser_advance()
-            fnty2_ret = parser_parse_type()
-        return parser_absorb_optional_suffix(parser_function_type_tag(fnty2_params, fnty2_ret))
+            fnty2_ret = parser_parse_type_impl(allow_spaced_generics)
+        return parser_absorb_optional_suffix_for(parser_function_type_tag(fnty2_params, fnty2_ret), allow_spaced_generics)
     # Tuple type: (T, T)
     if par_kind_get() == 140:
         parser_advance()
@@ -1552,16 +1559,16 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
         # the `-> i64` tokens for the param parser to choke on.
         if par_kind_get() == 167:
             parser_advance()
-            val paren_fn_ret = parser_parse_type()
-            return parser_absorb_optional_suffix(parser_function_type_tag(tuple_elem_tags, paren_fn_ret))
+            val paren_fn_ret = parser_parse_type_impl(allow_spaced_generics)
+            return parser_absorb_optional_suffix_for(parser_function_type_tag(tuple_elem_tags, paren_fn_ret), allow_spaced_generics)
         # Unit `()` is the empty tuple and must retain an explicit type tag;
         # TYPE_ANY makes `-> ()` indistinguishable from a dynamic return.
         if tuple_elem_tags.len() == 0:
             val unit_tag = tuple_type_register([])
             if unit_tag < 0:
                 parser_error("too many distinct tuple type annotations")
-                return parser_absorb_optional_suffix(TYPE_ANY)
-            return parser_absorb_optional_suffix(unit_tag)
+                return parser_absorb_optional_suffix_for(TYPE_ANY, allow_spaced_generics)
+            return parser_absorb_optional_suffix_for(unit_tag, allow_spaced_generics)
         # A real tuple (2+ elements) carries its element tags via the
         # registry. A sole unseparated element is grouping, so retain its
         # actual type (including a nested union) instead of erasing it to Any.
@@ -1570,11 +1577,11 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             val tuple_tag = tuple_type_register(tuple_elem_tags)
             if tuple_tag < 0:
                 parser_error("too many distinct tuple type annotations")
-                return parser_absorb_optional_suffix(TYPE_ANY)
-            return parser_absorb_optional_suffix(tuple_tag)
+                return parser_absorb_optional_suffix_for(TYPE_ANY, allow_spaced_generics)
+            return parser_absorb_optional_suffix_for(tuple_tag, allow_spaced_generics)
         if not tuple_has_comma:
-            return parser_absorb_optional_suffix(tuple_elem_tags[0])
-        return parser_absorb_optional_suffix(TYPE_ANY)
+            return parser_absorb_optional_suffix_for(tuple_elem_tags[0], allow_spaced_generics)
+        return parser_absorb_optional_suffix_for(TYPE_ANY, allow_spaced_generics)
     # Dict type: {K: V}
     if par_kind_get() == 142:
         parser_advance()
@@ -1596,7 +1603,7 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
             else:
                 parser_error("expected ':' after dictionary key type")
         parser_expect(143)
-        return parser_absorb_optional_suffix(dict_tag)
+        return parser_absorb_optional_suffix_for(dict_tag, allow_spaced_generics)
     parser_error("expected type annotation")
     TYPE_VOID
 

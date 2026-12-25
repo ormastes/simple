@@ -243,6 +243,12 @@ fn parse_query_projection(first: i64, row_start: i64, row: text) -> [i64]:
     fields
 
 fn parse_bracket_tail(base: i64, reject_unit_suffix: bool) -> i64:
+    val bs_prev = brace_struct_suppress_set(false)
+    val result = parse_bracket_tail_inner(base, reject_unit_suffix)
+    brace_struct_suppress_set(bs_prev)
+    result
+
+fn parse_bracket_tail_inner(base: i64, reject_unit_suffix: bool) -> i64:
     val row_start = lex_token_start_get()
     parser_advance()
     if par_kind_get() == 161:
@@ -938,7 +944,9 @@ fn parse_call_arg(callee_is_higher_order: bool) -> (i64, text):
     # `xs.map(self.f(_.1))` is `xs.map(\p: self.f(p.1))`, not
     # `xs.map(self.f(\p: p.1))`.
     val ph_prev_depth = placeholder_enter_call_arg(callee_is_higher_order)
+    val bs_prev = brace_struct_suppress_set(false)
     val (raw, name) = parse_call_arg_raw()
+    brace_struct_suppress_set(bs_prev)
     placeholder_exit_call_arg(ph_prev_depth)
     val transformed = transform_placeholder_call_arg(raw, callee_is_higher_order)
     # Anonymous expression-bodied functions enable forced indentation before
@@ -1276,8 +1284,12 @@ fn tuple_index_pair_split(t: text) -> [text]:
 
 
 # Whether the `{` after a name opens a struct literal: `{}` or `{ field:`. In
-# `if a < b { a } else { b }` it opens the branch of the condition instead.
+# `if a < b { a } else { b }` or `if a {} else {}` it opens the branch of the
+# condition instead (suppressed via `brace_struct_suppress_set` in condition
+# position, matching the seed's `no_brace_postfix`).
 fn brace_opens_struct_lit() -> bool:
+    if expr_nest_state.g_brace_struct_suppressed:
+        return false
     val sl_snap = lex_snapshot_save()
     val (sl_tok_nums, sl_tok_text) = parser_tok_save()
     parser_advance()
@@ -1380,6 +1392,15 @@ fn pe_is_typed_empty_array_ctor(base: i64, argc: i64) -> bool:
 pub fn arrow_suppress_set(on: bool) -> bool:
     val prev = expr_nest_state.g_arrow_suppressed
     expr_nest_state.g_arrow_suppressed = on
+    prev
+
+# Suppress `Ident { ... }` struct-literal postfix while parsing `if`/`elif`/
+# `while` conditions so brace-delimited branches (`if flag {}`, `if a { ... }`,
+# `while cond { ... }`) are never misread as struct literals.
+# @allow(primitive_api) parser-internal flag hook, same raw-scalar parser API surface as arrow_suppress_set
+pub fn brace_struct_suppress_set(on: bool) -> bool:
+    val prev = expr_nest_state.g_brace_struct_suppressed
+    expr_nest_state.g_brace_struct_suppressed = on
     prev
 
 # Lexically scoped `val` registry so `v->m()` on an immutable binding is a
@@ -2295,6 +2316,7 @@ pub struct ExprNestState:
     # @allow(primitive_api) Parser-local marker that a bracket actually referenced its row.
     query_used_row: bool
     g_arrow_suppressed: bool
+    g_brace_struct_suppressed: bool
     g_arrow_names: [text]
     g_arrow_is_val: [bool]
     g_arrow_marks: [i64]
@@ -2303,7 +2325,7 @@ pub struct ExprNestState:
     paren_expr: i64
 
 fn expr_nest_state_fresh() -> ExprNestState:
-    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0, paren_expr: -1)
+    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_brace_struct_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0, paren_expr: -1)
 
 var expr_nest_state: ExprNestState = expr_nest_state_fresh()
 
@@ -2330,7 +2352,7 @@ pub fn expr_nest_state_install(s: ExprNestState) -> ():
     expr_nest_state = s
 
 export parser_paren_expr_mark
-export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
+export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, brace_struct_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
 export parser_pattern_depth_enter, parser_pattern_depth_leave, parser_in_pattern_context, parser_pattern_depth_reset
 
 # Arrow provenance: the METHOD_CALL that `x->m()` desugars to carries int 1

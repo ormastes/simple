@@ -1,0 +1,1043 @@
+"""
+## Purpose and audience
+Purpose: Prove that a sector that cannot be read, or a write without an answer, never loses data in Fat32Core.
+Audience: engineers who maintain the FAT32 library engine and the services on top of it.
+"""
+
+# @req: REQ-LIB-FAT32-DISK-FAILURE-001 — stable requirement identity for this spec.
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core, fat32_write_4k_overwrite}
+use std.fs_driver.fat32_stub.{fat32_driver_new, _fat32_lookup_error, _fat32_change_error}
+use std.fs_driver.fat32_consts.{FAT32_CHANGES_BLOCKED}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_dirent.{fat32_short_name_field}
+use std.fs_driver.types.{Path, OpenFlags, MountOptions}
+
+# One sector per cluster, 32 reserved sectors, two FATs of
+# two sectors. The root directory is cluster 2 at sector 36.
+val DF_FAT: i64 = 32
+val DF_DATA: i64 = 36
+val DF_SECTORS: i64 = 128
+
+var _df_size: i64 = 512          # bytes of a sector
+var _df_sectors: [[u8]] = []
+var _df_bad_sector: i64 = -1
+var _df_good_reads: i64 = 0      # reads of the bad sector that still work
+var _df_short: bool = false      # the bad sector is short instead
+var _df_lost_answer: i64 = -1    # writes before the one that is done but reported as failed
+var _df_left: i64 = -1           # writes before the disk takes no more
+var _df_bad_write: i64 = -1      # writes before the one that fails
+var _df_bad_flush: i64 = -1      # flushes before the one that fails
+var _df_flush_text: text = ""    # what every flush answers instead
+var _df_blind: bool = false      # a sector whose write failed cannot be read either
+var _df_log: [i64] = []          # sectors in the order of the writes; -1 is a flush
+
+fn _df_put(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+class DfDevice:
+    id: i64
+
+impl BlockDevice for DfDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba.to_i64() == _df_bad_sector:
+            if _df_good_reads == 0:
+                return if _df_short: Ok([0u8]) else: Err("sector cannot be read")
+            _df_good_reads = _df_good_reads - 1
+        Ok(_df_sectors[lba.to_i64()])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        _df_bad_write = _df_bad_write - 1
+        if _df_left == 0 or _df_bad_write == -1:
+            if _df_blind:
+                _df_bad_sector = lba.to_i64()
+            return Err("sector cannot be written")
+        _df_left = _df_left - 1
+        _df_sectors[lba.to_i64()] = data
+        _df_log.push(lba.to_i64())
+        _df_lost_answer = _df_lost_answer - 1
+        if _df_blind and _df_lost_answer == -1:
+            _df_bad_sector = lba.to_i64()
+        Ok(_df_lost_answer != -1)
+
+    fn sector_size() -> u32:
+        _df_size.to_u32()
+
+    me fn flush() -> Result<bool, text>:
+        if _df_flush_text != "":
+            return Err(_df_flush_text)
+        _df_bad_flush = _df_bad_flush - 1
+        if _df_bad_flush == -1:
+            return Err("flush timeout")
+        _df_log.push(-1)
+        Ok(true)
+
+fn _df_good_again():
+    _df_bad_sector = -1
+    _df_good_reads = 0
+    _df_short = false
+    _df_lost_answer = -1
+    _df_left = -1
+    _df_bad_write = -1
+    _df_bad_flush = -1
+    _df_flush_text = ""
+    _df_blind = false
+
+fn _df_mount() -> Fat32Core:
+    var core = Fat32Core.new(DfDevice(id: 1))
+    expect(core.mount().is_ok()).to_equal(true)
+    core
+
+fn _df_format() -> Fat32Core:
+    _df_good_again()
+    var zero: [u8] = []
+    while zero.len() < _df_size:
+        zero.push(0u8)
+    _df_sectors = []
+    while _df_sectors.len() < DF_SECTORS:
+        _df_sectors.push(zero)
+    var boot = zero
+    boot[12] = (_df_size / 256).to_u8()
+    boot[13] = 1u8
+    boot[14] = 32u8
+    boot[16] = 2u8
+    boot = _df_put(_df_put(_df_put(boot, 32, DF_SECTORS), 36, 2), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    _df_sectors[0] = boot
+    _df_sectors[DF_FAT] = _df_put(_df_put(_df_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    _df_sectors[DF_FAT + 2] = _df_sectors[DF_FAT]
+    _df_mount()
+
+fn _df_write(mut core: Fat32Core, path: text, size: i64, byte: u8):
+    var data: [u8] = []
+    while data.len() < size:
+        data.push(byte)
+    val handle = core.create_file(path).unwrap()
+    expect(core.write(handle, data, size).is_ok()).to_equal(true)
+    expect(core.close(handle).is_ok()).to_equal(true)
+
+fn _df_content(mut core: Fat32Core, path: text) -> i64:
+    # size * 1000 + first byte; -1 when there is no such file.
+    val opened = core.open(path)
+    if opened.is_err():
+        return -1
+    val data = core.read_bytes(opened.unwrap(), 4096)
+    expect(data.is_ok()).to_equal(true)
+    data.unwrap().len() * 1000 + data.unwrap()[0].to_i64()
+
+fn _df_two_files() -> Fat32Core:
+    var core = _df_format()
+    expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+    _df_write(core, "/SUB/B.TXT", 600, 66u8)
+    _df_write(core, "/A.TXT", 1, 65u8)
+    # A new mount has read nothing yet.
+    _df_mount()
+
+fn _df_bytes(size: i64, byte: u8) -> [u8]:
+    var data: [u8] = []
+    while data.len() < size:
+        data.push(byte)
+    data
+
+fn _df_flushed_between(first: i64, then: i64) -> bool:
+    # Both sectors were written, and a flush is between the last write of `first`
+    # and the first write of `then`.
+    var at = -1
+    for i in 0.._df_log.len():
+        if _df_log[i] == first:
+            at = i
+    val next = _df_log.index_of(then)
+    if at < 0 or next < at:
+        return false
+    for i in at..next:
+        if _df_log[i] == -1:
+            return true
+    false
+
+fn _df_holds(mut core: Fat32Core, path: text, want: [u8]) -> bool:
+    val opened = core.open(path)
+    if opened.is_err():
+        return false
+    val data = core.read_bytes(opened.unwrap(), want.len() + 4096)
+    data.is_ok() and data.unwrap() == want
+
+fn _df_same(mut core: Fat32Core, path: text, size: i64, byte: u8) -> bool:
+    # The file has exactly `size` bytes, and each is `byte`.
+    _df_holds(core, path, _df_bytes(size, byte))
+
+fn _df_break(kind: i64, at: i64):
+    # The flush or write number `at` fails once. 0: a flush; 1, 3: a write that
+    # does not reach the disk; 2, 4: one that does. With 3 and 4 that sector
+    # cannot be read afterwards.
+    if kind == 0:
+        _df_bad_flush = at
+    elif kind == 1 or kind == 3:
+        _df_bad_write = at
+    else:
+        _df_lost_answer = at
+    _df_blind = kind > 2
+
+fn _df_create(mut core: Fat32Core, path: text) -> i64:
+    # The first try can be the one that repairs a cut rename. Returns the size
+    # that was written through the new handle.
+    val first = core.create_file(path)
+    val made = if first.is_ok(): first else: core.create_file(path)
+    if made.is_err():
+        return -1
+    if core.write(made.unwrap(), _df_bytes(300, 71u8), 300).is_err():
+        return -1
+    300
+
+fn _df_grow(size: i64):
+    # The first file of the root directory claims this size.
+    _df_sectors[DF_DATA] = _df_put(_df_sectors[DF_DATA], 28, size)
+
+fn _df_kind(error: FsError) -> text:
+    match error:
+        case FsError.Transient(_): "try again"
+        case FsError.IoError(_): "disk error"
+        case FsError.NoSpace: "full"
+        case FsError.Corrupt: "damaged"
+        case _: "other"
+
+fn _df_missing(error: FsError) -> bool:
+    match error:
+        case FsError.NotFound: true
+        case _: false
+
+fn _df_unlink_cluster(directory: i64):
+    # E.TXT gets no cluster, as other systems write an empty file.
+    var data = _df_sectors[directory]
+    for entry in 0..16:
+        if data[entry * 32] == 69u8:
+            val cluster = data[entry * 32 + 26].to_i64()
+            data[entry * 32 + 26] = 0u8
+            for fat in [DF_FAT, DF_FAT + 2]:
+                _df_sectors[fat] = _df_put(_df_sectors[fat], cluster * 4, 0)
+    _df_sectors[directory] = data
+
+fn _df_add_fs_info():
+    var boot = _df_sectors[0]
+    boot[48] = 1u8
+    _df_sectors[0] = boot
+    _df_sectors[1] = _df_put(_df_put(_df_put(_df_sectors[1], 0, 0x41615252), 484, 0x61417272), 488, 0xFFFFFFFF)
+
+describe "FAT32 on a disk that fails":
+    it "never loses data in a replace when the target cannot be read":
+        for reads in 0..14:
+            var core = _df_two_files()
+            _df_bad_sector = DF_DATA + 1
+            _df_good_reads = reads
+            val outcome = core.replace("/A.TXT", "/SUB/B.TXT")
+            _df_good_again()
+            val _deleted = core.unlink("/A.TXT")
+            var again = _df_mount()
+            val target = _df_content(again, "/SUB/B.TXT")
+            expect(target == 1065 or (outcome.is_err() and target == 600066)).to_equal(true)
+
+    it "never loses data in a replace or rename when a write has no answer":
+        for change in ["replace", "rename"]:
+            for write in 0..12:
+                for bad in [false, true]:
+                    var core = _df_two_files()
+                    val target = if change == "replace": "/SUB/B.TXT" else: "/SUB/C.TXT"
+                    _df_lost_answer = write
+                    if bad:
+                        _df_bad_sector = DF_DATA + 1
+                        _df_good_reads = 5
+                    val outcome = if change == "replace": core.replace("/A.TXT", target) else: core.rename("/A.TXT", target)
+                    _df_good_again()
+                    # What a program does next must not reach the data of the other name.
+                    if outcome.is_err():
+                        val _deleted = core.unlink(target)
+                    var again = _df_mount()
+                    val left = [_df_content(again, "/A.TXT"), _df_content(again, target)]
+                    expect(left.contains(1065)).to_equal(true)
+
+    it "blocks changes when it cannot see whether a rename was cut":
+        for bad in [DF_FAT, DF_DATA + 1]:
+            var core = _df_two_files()
+            _df_sectors[DF_FAT] = _df_put(_df_sectors[DF_FAT], 4, 0x07FFFFFF)
+            _df_bad_sector = bad
+            var again = _df_mount()
+            expect(again.unlink("/A.TXT").is_err()).to_equal(true)
+            expect(again.create_file("/NEW.TXT").is_err()).to_equal(true)
+            _df_good_again()
+            # The first change repairs, and is refused: names can have gone.
+            expect(again.unlink("/A.TXT").is_err()).to_equal(true)
+            expect(_df_content(again, "/A.TXT")).to_equal(1065)
+            expect(again.unlink("/A.TXT").is_ok()).to_equal(true)
+
+    it "does not free a directory when the disk hides that it is one":
+        var core = _df_format()
+        expect(core.mkdir("/P").is_ok()).to_equal(true)
+        expect(core.mkdir("/P/D").is_ok()).to_equal(true)
+        _df_write(core, "/F.TXT", 1, 65u8)
+        var root = _df_sectors[DF_DATA]
+        root[32 + 26] = 4u8                 # the file has the cluster of /P/D
+        _df_sectors[DF_DATA] = root
+        var again = _df_mount()
+        _df_bad_sector = DF_DATA + 1        # /P cannot be read
+        expect(again.unlink("/F.TXT").is_err()).to_equal(true)
+        _df_good_again()
+        expect(_df_sectors[DF_FAT][16].to_i64() != 0).to_equal(true)
+
+    it "finds a cut replace behind a damaged directory":
+        var core = _df_format()
+        expect(core.mkdir("/BAD").is_ok()).to_equal(true)
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        _df_write(core, "/SUB/B.TXT", 1, 66u8)
+        _df_write(core, "/A.TXT", 1, 65u8)
+        # /A.TXT is marked and /SUB/B.TXT has its data already.
+        var root = _df_sectors[DF_DATA]
+        root[64 + 12] = 0x40u8
+        _df_sectors[DF_DATA] = root
+        var sub = _df_sectors[DF_DATA + 2]
+        sub[64 + 26] = root[64 + 26]
+        _df_sectors[DF_DATA + 2] = sub
+        # The chain of /BAD (cluster 3) is a loop. Both names have cluster 6.
+        expect(root[64 + 26].to_i64()).to_equal(6)
+        _df_sectors[DF_FAT] = _df_put(_df_put(_df_sectors[DF_FAT], 4, 0x07FFFFFF), 12, 3)
+        var again = _df_mount()
+        expect(again.follow_chain(3u32).is_err()).to_equal(true)
+        # The repair has removed the old name. To delete it would free cluster 6.
+        expect(again.unlink("/A.TXT").is_err()).to_equal(true)
+        expect(_df_sectors[DF_FAT][24].to_i64() != 0).to_equal(true)
+        expect(_df_content(again, "/SUB/B.TXT")).to_equal(1065)
+        expect(again.rename("/SUB/B.TXT", "/C.TXT").is_ok()).to_equal(true)
+
+    it "removes the note that no rename was cut, also after it could not be read":
+        var core = _df_two_files()
+        var info = _df_put(_df_put(_df_sectors[1], 0, 0x41615252), 484, 0x61417272)
+        _df_sectors[1] = _df_put(info, 496, 0x4B4D4F4E)
+        _df_sectors[0] = _df_put(_df_sectors[0], 48, 1)
+        _df_bad_sector = 1
+        var again = _df_mount()
+        expect(again.rename("/A.TXT", "/C.TXT").is_err()).to_equal(true)
+        expect(_df_content(again, "/A.TXT")).to_equal(1065)
+        _df_good_again()
+        expect(again.rename("/A.TXT", "/C.TXT").is_ok()).to_equal(true)
+        expect(_df_sectors[1][496].to_i64()).to_equal(0)
+
+    it "mounts disks with larger sectors":
+        for size in [1024, 2048, 4096]:
+            _df_size = size
+            var core = _df_two_files()
+            expect(_df_content(core, "/A.TXT")).to_equal(1065)
+            expect(core.unmount().is_ok()).to_equal(true)
+            expect(core.mount().is_ok()).to_equal(true)
+            expect(_df_content(core, "/SUB/B.TXT")).to_equal(600066)
+        _df_size = 512
+
+    it "refuses a sector that is longer than asked":
+        var core = _df_two_files()
+        var long = _df_sectors[DF_DATA + 1]
+        while long.len() < 1024:
+            long.push(0u8)
+        _df_sectors[DF_DATA + 1] = long
+        expect(core.readdir("/SUB").is_err()).to_equal(true)
+
+    it "treats a short sector as an error, not as zeros":
+        var core = _df_two_files()
+        _df_bad_sector = DF_DATA + 1
+        _df_short = true
+        expect(core.readdir("/SUB").is_err()).to_equal(true)
+        expect(core.create_file("/SUB/C.TXT").is_err()).to_equal(true)
+        _df_good_again()
+
+    it "never writes the size that an old handle remembers":
+        var core = _df_format()
+        _df_write(core, "/A.TXT", 1, 65u8)
+        val reader = core.open("/A.TXT").unwrap()
+        val writer = core.open("/A.TXT").unwrap()
+        val more = _df_bytes(600, 66u8)
+        expect(core.write(writer, more, 600).is_ok()).to_equal(true)
+        # Two handles, one file.
+        expect(core.read_bytes(reader, 4096).unwrap().len()).to_equal(600)
+        expect(core.close(writer).is_ok()).to_equal(true)
+        expect(core.close(reader).is_ok()).to_equal(true)
+        expect(_df_content(_df_mount(), "/A.TXT")).to_equal(600066)
+
+    it "keeps what is written to a file that another system left empty":
+        for name in ["/E.TXT", "/SUB/E.TXT", "/MOVED.TXT"]:
+            var core = _df_format()
+            expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+            val made = if name == "/MOVED.TXT": "/E.TXT" else: name
+            _df_write(core, made, 0, 0u8)
+            _df_unlink_cluster(if made == "/E.TXT": DF_DATA else: DF_DATA + 1)
+            core = _df_mount()
+            val first = core.open(made).unwrap()
+            val second = core.open(made).unwrap()
+            if name != made:
+                expect(core.rename(made, name).is_ok()).to_equal(true)
+            expect(core.write(first, _df_bytes(600, 66u8), 600).unwrap()).to_equal(600)
+            expect(core.read_bytes(second, 4096).unwrap().len()).to_equal(600)
+            expect(core.close(first).is_ok() and core.close(second).is_ok()).to_equal(true)
+            expect(_df_content(_df_mount(), name)).to_equal(600066)
+
+    it "frees the clusters of a truncated file only when its chain ends before them":
+        for size in [0, 1, 513]:
+            for write in 0..14:
+                for cut in [false, true]:
+                    var core = _df_format()
+                    _df_write(core, "/B.TXT", 2000, 66u8)
+                    val handle = core.open("/B.TXT").unwrap()
+                    if cut:
+                        _df_left = write
+                    else:
+                        _df_bad_write = write
+                    val outcome = core.truncate(handle, size)
+                    if outcome.is_ok() and not cut:
+                        expect(core.close(handle).is_ok()).to_equal(true)
+                    _df_good_again()
+                    core = _df_mount()
+                    _df_write(core, "/D.TXT", 2000, 68u8)
+                    core = _df_mount()
+                    val left = core.open("/B.TXT").unwrap()
+                    val data = core.read_bytes(left, 4096).unwrap()
+                    expect(data.contains(68u8)).to_equal(false)
+                    expect(data.len() == size or (data.len() == 2000 and (cut or outcome.is_err()))).to_equal(true)
+                    expect(_df_content(core, "/D.TXT")).to_equal(2000068)
+
+    it "fills a file that grows with zeros, not with old data":
+        var core = _df_format()
+        _df_write(core, "/OLD.TXT", 3000, 79u8)
+        expect(core.unlink("/OLD.TXT").is_ok()).to_equal(true)
+        _df_write(core, "/A.TXT", 600, 65u8)
+        val handle = core.open("/A.TXT").unwrap()
+        expect(core.truncate(handle, 10).is_ok()).to_equal(true)
+        expect(core.truncate(handle, 1500).is_ok()).to_equal(true)
+        expect(core.seek(handle, 2500).is_ok()).to_equal(true)
+        expect(core.write(handle, [66u8], 1).is_ok()).to_equal(true)
+        expect(core.close(handle).is_ok()).to_equal(true)
+        core = _df_mount()
+        val data = core.read_bytes(core.open("/A.TXT").unwrap(), 4096).unwrap()
+        expect(data.len()).to_equal(2501)
+        expect(data[2500]).to_equal(66u8)
+        var zeros = 0
+        for at in 10..2500:
+            if data[at] == 0u8:
+                zeros = zeros + 1
+        expect(zeros).to_equal(2490)
+
+    it "takes no part of a damaged directory for the whole":
+        # The second cluster of /SUB is not reachable: its first one says "free",
+        # "bad" or a cluster outside the volume comes next.
+        for next in [0, 1, 0x0FFFFFF7, 5000]:
+            var core = _df_format()
+            expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+            for i in 0..20:
+                _df_write(core, "/SUB/F{i}.TXT", 0, 0u8)
+            for fat in [DF_FAT, DF_FAT + 2]:
+                _df_sectors[fat] = _df_put(_df_sectors[fat], 12, next)
+            core = _df_mount()
+            val before = _df_sectors[DF_DATA + 1]
+            expect(core.create_file("/SUB/NEW.TXT").is_err()).to_equal(true)
+            expect(core.readdir("/SUB").is_err()).to_equal(true)
+            for i in 0..14:
+                val _gone = core.unlink("/SUB/F{i}.TXT")
+            expect(core.rmdir("/SUB").is_err()).to_equal(true)
+            if next != 0:           # a cluster that is marked free can be used again
+                _df_write(core, "/OK.TXT", 600, 65u8)
+            expect(_df_sectors[DF_DATA + 1] == before).to_equal(true)
+
+    it "leaves no ghost name when a rename is undone":
+        # Old bytes of a deleted file stand behind the end mark of /SUB.
+        for write in 0..14:
+            var core = _df_format()
+            expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+            _df_write(core, "/V.TXT", 600, 86u8)
+            _df_write(core, "/A.TXT", 1, 65u8)
+            var sub = _df_sectors[DF_DATA + 1]
+            val root = _df_sectors[DF_DATA]
+            for i in 0..32:
+                sub[96 + i] = root[32 + i]
+            sub[96] = 71u8                       # "G.TXT" with the data of /V.TXT
+            _df_sectors[DF_DATA + 1] = sub
+            core = _df_mount()
+            _df_bad_write = write
+            val _moved = core.rename("/A.TXT", "/SUB/A.TXT")
+            _df_good_again()
+            for again in [false, true]:
+                if again:
+                    core = _df_mount()
+                val _repaired = core.unlink("/NONE.TXT")
+                val _ghost = core.unlink("/SUB/G.TXT")
+                _df_write(core, if again: "/X2.TXT" else: "/X1.TXT", 600, 88u8)
+                expect(_df_content(core, "/V.TXT")).to_equal(600086)
+
+    it "searches for marked names although FSInfo is damaged":
+        for write in 0..12:
+            var core = _df_format()
+            _df_add_fs_info()
+            core = _df_mount()
+            _df_write(core, "/A.TXT", 1, 65u8)
+            _df_write(core, "/B.TXT", 1, 66u8)
+            # The note was removed.
+            expect(core.replace("/A.TXT", "/B.TXT").is_ok()).to_equal(true)
+            _df_write(core, "/A.TXT", 1, 67u8)
+            _df_sectors[DF_FAT] = _df_put(_df_sectors[DF_FAT], 4, 0x07FFFFFF)
+            core = _df_mount()                                              # and is written again
+            expect(_df_sectors[1][496] != 0u8).to_equal(true)
+            var info = _df_sectors[1]
+            info[0] = 0u8
+            _df_sectors[1] = info
+            _df_left = write
+            val outcome = core.replace("/A.TXT", "/B.TXT")
+            expect(outcome.is_err()).to_equal(true)
+            _df_good_again()
+            info[0] = 0x52u8
+            _df_sectors[1] = info
+            # Whatever a program does next, the data of one name is not in the other.
+            val _deleted = core.unlink("/A.TXT")
+            core = _df_mount()
+            _df_write(core, "/N.TXT", 1, 78u8)
+            val target = _df_content(core, "/B.TXT")
+            expect(target == 1065 or target == 1067).to_equal(true)
+
+    it "tells a disk error from a missing file":
+        var driver = fat32_driver_new("disk", DfDevice(id: 1))
+        var core = _df_format()
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        _df_write(core, "/SUB/A.TXT", 1, 65u8)
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val path = Path(raw: "/SUB/A.TXT")
+        expect(_df_missing(driver.open(Path(raw: "/SUB/B.TXT"), OpenFlags(bits: 0)).unwrap_err())).to_equal(true)
+        _df_bad_sector = DF_DATA + 1
+        expect(_df_missing(driver.open(path, OpenFlags(bits: 0)).unwrap_err())).to_equal(false)
+        expect(_df_missing(driver.stat(path).unwrap_err())).to_equal(false)
+        expect(_df_missing(driver.stat_path(path).unwrap_err())).to_equal(false)
+        expect(_df_missing(driver.opendir(path).unwrap_err())).to_equal(false)
+        _df_good_again()
+        # Too many open files do not make a file missing either.
+        expect(_df_missing(_fat32_lookup_error("FAT32 open-file table exhausted"))).to_equal(false)
+
+    it "uses only clusters that the table covers":
+        # The boot sector claims more clusters than two table sectors have.
+        val _formatted = _df_format()
+        _df_sectors[0] = _df_put(_df_sectors[0], 32, 1000)
+        var full = _df_sectors[DF_FAT]
+        for entry in 3..128:
+            full = _df_put(full, entry * 4, 0x0FFFFFFF)
+        var second = full
+        for entry in 0..3:
+            second = _df_put(second, entry * 4, 0x0FFFFFFF)
+        for copy in [DF_FAT, DF_FAT + 2]:
+            _df_sectors[copy] = full
+            _df_sectors[copy + 1] = second
+        var core = _df_mount()
+        val root = _df_sectors[DF_DATA]
+        expect(core.create_file("/A.TXT").is_err()).to_equal(true)
+        expect(_df_sectors[DF_DATA] == root).to_equal(true)
+
+    it "links a new cluster only when the disk has it as used":
+        # Free clusters are only in the second sector of the table, so the link
+        # and the new entry are two writes that the disk can swap.
+        var core = _df_format()
+        _df_write(core, "/A.TXT", 512, 65u8)
+        for copy in [DF_FAT, DF_FAT + 2]:
+            var full = _df_sectors[copy]
+            for entry in 4..128:
+                full = _df_put(full, entry * 4, 0x0FFFFFFF)
+            _df_sectors[copy] = full
+        for index in 0..40:
+            _df_sectors.push(_df_bytes(512, 0u8))
+        _df_sectors[0] = _df_put(_df_sectors[0], 32, _df_sectors.len())
+        core = _df_mount()
+        val handle = core.open("/A.TXT").unwrap()
+        expect(core.seek(handle, 512).is_ok()).to_equal(true)
+        _df_log = []
+        expect(core.write(handle, _df_bytes(512, 66u8), 512).is_ok()).to_equal(true)
+        val used = _df_log.index_of(DF_FAT + 1)
+        val linked = _df_log.index_of(DF_FAT)
+        expect(used >= 0 and used < linked).to_equal(true)
+        expect(_df_log[used:linked].contains(-1)).to_equal(true)
+
+    it "has the bytes on the disk before the size that shows them":
+        # Clusters have bytes of older files. A size that a power cut leaves
+        # alone would show those bytes.
+        for size in [512, 4096]:
+            _df_size = size
+            var core = _df_format()
+            val handle = core.create_file("/A.TXT").unwrap()
+            val data = DF_DATA + 1
+            _df_log = []
+            expect(core.write(handle, [65u8], 1).is_ok()).to_equal(true)
+            expect(_df_flushed_between(data, DF_DATA)).to_equal(true)
+            _df_log = []
+            expect(core.write(handle, [65u8], 1).is_ok()).to_equal(true)
+            expect(_df_flushed_between(data, DF_DATA)).to_equal(true)
+            _df_log = []
+            expect(core.truncate(handle, 20).is_ok()).to_equal(true)
+            expect(_df_flushed_between(data, DF_DATA)).to_equal(true)
+            if size == 4096:
+                _df_log = []
+                expect(core.write_4k_overwrite_at(handle, 0, _df_bytes(4096, 66u8)).is_ok()).to_equal(true)
+                expect(_df_flushed_between(data, DF_DATA)).to_equal(true)
+                expect(core.truncate(handle, 20).is_ok()).to_equal(true)
+                expect(core.seek(handle, 0).is_ok()).to_equal(true)
+                _df_log = []
+                expect(fat32_write_4k_overwrite(core, handle, _df_bytes(4096, 67u8)).is_ok()).to_equal(true)
+                expect(_df_flushed_between(data, DF_DATA)).to_equal(true)
+        _df_size = 512
+
+    it "keeps every name when full directories grow":
+        # Both directories have one cluster without a free entry.
+        var core = _df_format()
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        for i in 0..14:
+            _df_write(core, "/SUB/F{i}.TXT", 1, 70u8)
+        for i in 0..15:
+            _df_write(core, "/R{i}.TXT", 1, 82u8)
+        # No mount and no close between: the copies in memory answer.
+        for name in ["/D1", "/D2", "/SUB/E1", "/SUB/E2"]:
+            expect(core.mkdir(name).is_ok()).to_equal(true)
+        for round in 0..2:
+            expect(core.readdir("/").unwrap().len()).to_equal(18)
+            expect(core.readdir("/SUB").unwrap().len()).to_equal(16)
+            for name in ["/D1", "/D2", "/SUB/E1", "/SUB/E2"]:
+                expect(core.readdir(name).unwrap().len()).to_equal(0)
+            core = _df_mount()
+
+    it "does not change a directory image that was read before a write":
+        # A repair compares what was there with what is there now.
+        var core = _df_format()
+        _df_write(core, "/A.TXT", 1, 65u8)
+        core = _df_mount()
+        val chain: [u32] = [2u32]
+        val _first_read = core._read_dir_image(chain).unwrap()
+        val before = core._read_dir_image(chain).unwrap()
+        expect(core._write_dir_range(chain, 0, [90u8]).is_ok()).to_equal(true)
+        expect(before[0]).to_equal(65u8)
+        expect(core._read_dir_image(chain).unwrap()[0]).to_equal(90u8)
+
+    it "keeps the data of a marked file when its second name cannot be found":
+        var core = _df_format()
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        _df_write(core, "/SUB/B.TXT", 1, 66u8)
+        _df_write(core, "/A.TXT", 1, 65u8)
+        # /A.TXT is marked, /SUB/B.TXT has its data already, and the chain of /SUB loops.
+        var root = _df_sectors[DF_DATA]
+        root[32 + 12] = 0x40u8
+        _df_sectors[DF_DATA] = root
+        var sub = _df_sectors[DF_DATA + 1]
+        sub[64 + 26] = root[32 + 26]
+        _df_sectors[DF_DATA + 1] = sub
+        val shared = root[32 + 26].to_i64()
+        expect(shared > 3).to_equal(true)
+        _df_sectors[DF_FAT] = _df_put(_df_put(_df_sectors[DF_FAT], 4, 0x07FFFFFF), 12, 3)
+        core = _df_mount()
+        val _deleted = core.unlink("/A.TXT")
+        expect(_df_sectors[DF_FAT][shared * 4].to_i64() != 0).to_equal(true)
+
+    it "gives no new file the long name that a cut delete left":
+        # The entry of "Long.name" is deleted; its long name is still there.
+        val field = fat32_short_name_field("LONG.TXT").unwrap()
+        var sum: i64 = 0
+        for byte in field:
+            sum = ((((sum & 1) << 7) | (sum >> 1)) + byte.to_i64()) & 0xFF
+        var core = _df_format()
+        for i in 0..18:
+            _df_write(core, "/F{i}.TXT", 1, 70u8)
+        var slot: [u8] = _df_bytes(32, 0xFFu8)
+        val name = "Long.name"
+        val places = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22]
+        for i in 0..10:
+            slot[places[i]] = if i < name.len(): name.char_code_at(i).to_u8() else: 0u8
+            slot[places[i] + 1] = 0u8
+        slot[0] = 0x41u8
+        slot[11] = 0x0Fu8
+        slot[12] = 0u8
+        slot[13] = sum.to_u8()
+        slot[26] = 0u8
+        slot[27] = 0u8
+        var root = _df_sectors[DF_DATA]
+        for i in 0..32:
+            root[14 * 32 + i] = slot[i]
+        root[15 * 32] = 0xE5u8
+        _df_sectors[DF_DATA] = root
+        core = _df_mount()
+        _df_write(core, "/LONG.TXT", 1, 76u8)
+        expect(_df_content(core, "/Long.name")).to_equal(-1)
+        expect(_df_content(core, "/LONG.TXT")).to_equal(1076)
+
+    it "takes the name away before it frees the clusters":
+        # Write n fails, or is the last one before the power goes, for every n of
+        # a delete, a removed directory, a replaced file and a truncate. The file
+        # that is written next takes free clusters: no name may still have them.
+        for change in ["delete", "rmdir", "replace", "truncate"]:
+            for cut in [false, true]:
+                var write = 0
+                var finished = false
+                while not finished and write < 40:
+                    var core = _df_format()
+                    expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+                    expect(core.mkdir("/SUB/D").is_ok()).to_equal(true)
+                    _df_write(core, "/SUB/B.TXT", 1500, 66u8)
+                    _df_write(core, "/A.TXT", 600, 65u8)
+                    core = _df_mount()
+                    val handle = core.open("/SUB/B.TXT").unwrap()
+                    if cut:
+                        _df_left = write
+                    else:
+                        _df_bad_write = write
+                    var outcome: Result<(), text> = Ok(())
+                    if change == "delete":
+                        expect(core.close(handle).is_ok()).to_equal(true)
+                        outcome = core.unlink("/SUB/B.TXT")
+                    elif change == "rmdir":
+                        outcome = core.rmdir("/SUB/D")
+                    elif change == "replace":
+                        expect(core.close(handle).is_ok()).to_equal(true)
+                        outcome = core.replace("/A.TXT", "/SUB/B.TXT")
+                    else:
+                        val shorter = core.truncate(handle, 10)
+                        if shorter.is_err():
+                            outcome = Err(shorter.unwrap_err())
+                    finished = if cut: _df_left > 0 else: _df_bad_write >= 0
+                    _df_good_again()
+                    # Another mount, which has only the sectors of the disk.
+                    var later = _df_mount()
+                    _df_write(later, "/NEW.TXT", 3000, 78u8)
+                    later = _df_mount()
+                    val target = _df_content(later, "/SUB/B.TXT")
+                    val source = _df_content(later, "/A.TXT")
+                    if change == "delete":
+                        expect(target == 1500066 or target == -1).to_equal(true)
+                        if outcome.is_ok():
+                            expect(target).to_equal(-1)
+                    elif change == "truncate":
+                        expect(target == 1500066 or target == 10066).to_equal(true)
+                    elif change == "replace":
+                        expect(target == 1500066 or target == 600065).to_equal(true)
+                        expect(source == 600065 or (source == -1 and target == 600065)).to_equal(true)
+                    else:
+                        val listed = later.readdir("/SUB/D")
+                        expect(listed.is_err() or listed.unwrap().len() == 0).to_equal(true)
+                        if outcome.is_ok():
+                            expect(listed.is_err()).to_equal(true)
+                    if change != "replace":
+                        expect(source).to_equal(600065)
+                    if change != "delete" and change != "replace" and change != "truncate":
+                        expect(target).to_equal(1500066)
+                    expect(_df_content(later, "/NEW.TXT")).to_equal(3000078)
+                    write = write + 1
+                expect(finished).to_equal(true)
+
+    it "writes through an open handle to its own file after a failed replace":
+        for kind in 0..5:
+            for at in 0..14:
+                var core = _df_format()
+                _df_write(core, "/TMP", 600, 84u8)
+                _df_write(core, "/A", 1200, 65u8)
+                val source = core.open("/TMP").unwrap()
+                val target = core.open("/A").unwrap()
+                _df_break(kind, at)
+                val outcome = core.replace("/TMP", "/A")
+                _df_good_again()
+                # The new file takes the entry that the replace has freed.
+                expect(_df_create(core, "/G")).to_equal(300)
+                expect(core.write(source, _df_bytes(700, 115u8), 700).is_ok()).to_equal(true)
+                val _old_target = core.write(target, _df_bytes(1300, 116u8), 1300)
+                val fresh = core.open("/G").unwrap()
+                expect(core.write(fresh, _df_bytes(900, 71u8), 900).is_ok()).to_equal(true)
+                val replaced = _df_content(core, "/TMP") == -1
+                expect(replaced or outcome.is_err()).to_equal(true)
+                expect(_df_same(core, if replaced: "/A" else: "/TMP", 700, 115u8)).to_equal(true)
+                expect(replaced or _df_same(core, "/A", 1300, 116u8)).to_equal(true)
+                # A new handle of /A beside the old one. The old one has the same
+                # file only when nothing was replaced.
+                val newer = core.open("/A").unwrap()
+                expect(core.write(newer, _df_bytes(1400, 110u8), 1400).is_ok()).to_equal(true)
+                expect(core.seek(target, 0).is_ok()).to_equal(true)
+                val _in_place = core.write(target, _df_bytes(100, 116u8), 100)
+                val head = _df_bytes(100, if replaced: 110u8 else: 116u8)
+                for mounts in 0..2:
+                    expect(_df_same(core, "/G", 900, 71u8)).to_equal(true)
+                    expect(_df_holds(core, "/A", head + _df_bytes(1300, 110u8))).to_equal(true)
+                    expect(replaced or _df_same(core, "/TMP", 700, 115u8)).to_equal(true)
+                    core = _df_mount()
+
+    it "writes through an open handle to its own file after a failed rename":
+        for empty in [false, true]:
+            for kind in 0..5:
+                for at in 0..14:
+                    var core = _df_format()
+                    _df_write(core, "/E.TXT", if empty: 0 else: 600, 69u8)
+                    if empty:
+                        _df_unlink_cluster(DF_DATA)
+                        core = _df_mount()
+                    val source = core.open("/E.TXT").unwrap()
+                    _df_break(kind, at)
+                    val outcome = core.rename("/E.TXT", "/NEW")
+                    _df_good_again()
+                    expect(_df_create(core, "/G")).to_equal(300)
+                    # An empty file has no data that identifies it, so there the
+                    # write can be refused. It must not go anywhere else.
+                    val stored = core.write(source, _df_bytes(700, 115u8), 700)
+                    expect(stored.is_ok() or (empty and outcome.is_err())).to_equal(true)
+                    val fresh = core.open("/G").unwrap()
+                    expect(core.write(fresh, _df_bytes(900, 71u8), 900).is_ok()).to_equal(true)
+                    for mounts in 0..2:
+                        expect(_df_same(core, "/G", 900, 71u8)).to_equal(true)
+                        val old_name = _df_same(core, "/E.TXT", 700, 115u8)
+                        val new_name = _df_same(core, "/NEW", 700, 115u8)
+                        expect(stored.is_err() or old_name != new_name).to_equal(true)
+                        expect(outcome.is_err() or not old_name).to_equal(true)
+                        core = _df_mount()
+
+    it "writes into no other file after the disk hides that a name is gone":
+        # The write that takes the name away is done but reported as failed, and
+        # its sector cannot be read. The directory is removed next, and a new
+        # file gets its cluster while the old handle is still open.
+        var content: [u8] = []
+        while content.len() < DF_SECTORS * 512:
+            content.push(if content.len() % 32 == 0: 65u8 else: 0u8)
+        for change in ["rename", "delete"]:
+            var reused = 0
+            for at in 0..14:
+                var core = _df_format()
+                expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+                _df_write(core, "/SUB/F", 100, 70u8)
+                val handle = core.open("/SUB/F").unwrap()
+                _df_break(4, at)
+                val outcome = if change == "rename": core.rename("/SUB/F", "/X") else: core.unlink("/SUB/F")
+                _df_good_again()
+                # The first try can be the one that repairs.
+                val _repaired = core.rmdir("/SUB")
+                val _removed = core.rmdir("/SUB")
+                if core.open("/SUB").is_err():
+                    reused = reused + (if outcome.is_err(): 1 else: 0)
+                    val size = core.count_free_clusters().unwrap().to_i64() * 512
+                    val big = core.create_file("/BIG").unwrap()
+                    expect(core.write(big, content, size).is_ok()).to_equal(true)
+                    val stored = core.write(handle, _df_bytes(300, 115u8), 300)
+                    expect(_df_holds(core, "/BIG", content.slice(0, size))).to_equal(true)
+                    if change == "rename":
+                        expect(stored.is_ok()).to_equal(true)
+                        expect(_df_same(_df_mount(), "/X", 300, 115u8)).to_equal(true)
+            expect(reused > 0).to_equal(true)
+
+    it "reports a file whose clusters end before its size":
+        for size in [1500, 1536]:
+            # The size is wrong, or an end mark stands inside the chain.
+            for marked in [false, true]:
+                var core = _df_format()
+                _df_write(core, "/A.TXT", if marked: size else: 1000, 65u8)
+                if marked:
+                    for fat in [DF_FAT, DF_FAT + 2]:
+                        _df_sectors[fat] = _df_put(_df_sectors[fat], 16, 0x0FFFFFFF)
+                else:
+                    _df_grow(size)
+                core = _df_mount()
+                expect(core.follow_chain(3u32).unwrap().len()).to_equal(2)
+                val handle = core.open("/A.TXT").unwrap()
+                expect(core.read_bytes(handle, 4096).is_err()).to_equal(true)
+                expect(core.write(handle, [66u8], 1).is_err()).to_equal(true)
+                expect(core.read_bytes(handle, 1000).unwrap() == _df_bytes(1000, 65u8)).to_equal(true)
+        for size in [1500, 1536]:
+            var core = _df_format()
+            _df_write(core, "/A.TXT", 1000, 65u8)
+            _df_grow(size)
+            core = _df_mount()
+            val handle = core.open("/A.TXT").unwrap()
+            expect(core.read_bytes(handle, 4096).is_err()).to_equal(true)
+            expect(core.read(handle, _df_bytes(4096, 0u8), 4096).is_err()).to_equal(true)
+            expect(core.seek(handle, 1024).is_ok()).to_equal(true)
+            expect(core.read_bytes(handle, 512).is_err()).to_equal(true)
+            expect(core.read(handle, _df_bytes(512, 0u8), 512).is_err()).to_equal(true)
+            # What the clusters have can still be saved.
+            expect(core.seek(handle, 0).is_ok()).to_equal(true)
+            expect(core.read_bytes(handle, 1000).unwrap() == _df_bytes(1000, 65u8)).to_equal(true)
+
+    it "shows no old data in a file whose clusters end before its size":
+        for change in ["append", "overwrite", "grow"]:
+            var core = _df_format()
+            _df_write(core, "/A.TXT", 1000, 65u8)
+            _df_write(core, "/OLD.TXT", 3000, 79u8)
+            expect(core.unlink("/OLD.TXT").is_ok()).to_equal(true)
+            _df_grow(2000)
+            core = _df_mount()
+            val handle = core.open("/A.TXT").unwrap()
+            expect(core.seek(handle, if change == "append": 2000 else: 0).is_ok()).to_equal(true)
+            val before = _df_sectors[DF_DATA]
+            if change == "grow":
+                expect(core.truncate(handle, 2500).is_err()).to_equal(true)
+            else:
+                expect(core.write(handle, [66u8], 1).is_err()).to_equal(true)
+            expect(_df_sectors[DF_DATA] == before).to_equal(true)
+            # A size that the clusters have makes it a good file again.
+            expect(core.truncate(handle, 800).is_ok()).to_equal(true)
+            expect(core.seek(handle, 800).is_ok()).to_equal(true)
+            expect(core.write(handle, _df_bytes(1200, 65u8), 1200).is_ok()).to_equal(true)
+            expect(_df_same(_df_mount(), "/A.TXT", 2000, 65u8)).to_equal(true)
+
+    it "clears the bytes between the size and a 4k overwrite":
+        _df_size = 4096
+        for positioned in [false, true]:
+            var core = _df_format()
+            # Another system can give a file more clusters than its size needs.
+            _df_write(core, "/A.TXT", 8192, 79u8)
+            _df_grow(100)
+            core = _df_mount()
+            val handle = core.open("/A.TXT").unwrap()
+            expect(core.seek(handle, 4096).is_ok()).to_equal(true)
+            val more = _df_bytes(4096, 66u8)
+            val done = if positioned: core.write_4k_overwrite_at(handle, 4096, more) else: fat32_write_4k_overwrite(core, handle, more)
+            expect(done.is_ok()).to_equal(true)
+            expect(_df_holds(_df_mount(), "/A.TXT", _df_bytes(100, 79u8) + _df_bytes(3996, 0u8) + more)).to_equal(true)
+            # And none into a file whose clusters end before its size.
+            _df_grow(9000)
+            core = _df_mount()
+            val short = core.open("/A.TXT").unwrap()
+            val refused = if positioned: core.write_4k_overwrite_at(short, 0, more) else: fat32_write_4k_overwrite(core, short, more)
+            expect(refused.is_err()).to_equal(true)
+        _df_size = 512
+
+    it "takes no end mark for a cluster on a very large disk":
+        val _formatted = _df_format()
+        _df_sectors[0] = _df_put(_df_put(_df_sectors[0], 32, 0xFFFFFFFF), 36, 0x00400000)
+        var core = _df_mount()
+        # 0x0FFFFFF7 is the mark of a bad cluster, and the end marks follow it.
+        expect(core.total_clusters.to_i64() + 2 <= 0x0FFFFFF7).to_equal(true)
+
+    it "refuses the mount when the disk cannot flush, not when it has no flush":
+        var made = _df_format()
+        _df_write(made, "/A.TXT", 1, 65u8)
+        for answer in ["block device does not support durable flush", "virtio-blk FLUSH feature was not negotiated", "rv64 virtio-mmio device did not offer VIRTIO_BLK_F_FLUSH"]:
+            _df_flush_text = answer
+            var core = _df_mount()
+            expect(core.durable_flush_supported).to_equal(false)
+            _df_write(core, "/B.TXT", 1, 66u8)
+            expect(core.unlink("/B.TXT").is_ok()).to_equal(true)
+        _df_flush_text = "flush timeout"
+        var broken = Fat32Core.new(DfDevice(id: 1))
+        val refused = broken.mount()
+        expect(refused.is_err() and refused.unwrap_err().contains("flush timeout")).to_equal(true)
+        var driver = fat32_driver_new("disk", DfDevice(id: 1))
+        val outcome = driver.mount(MountOptions.default())
+        expect(outcome.is_err() and _df_kind(outcome.unwrap_err()) == "disk error").to_equal(true)
+        _df_good_again()
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        expect(_df_content(_df_mount(), "/A.TXT")).to_equal(1065)
+
+    it "tells a caller to look again after it has repaired a cut rename":
+        var repaired = 0
+        for at in 0..14:
+            var core = _df_format()
+            _df_write(core, "/TMP", 1, 84u8)
+            _df_write(core, "/A", 1, 65u8)
+            var driver = fat32_driver_new("disk", DfDevice(id: 1))
+            expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+            _df_break(4, at)
+            val _outcome = driver.rename(Path(raw: "/TMP"), Path(raw: "/A"))
+            _df_good_again()
+            val first = driver.mkdir(Path(raw: "/D"), 0u32)
+            if first.is_err():
+                repaired = repaired + 1
+                expect(_df_kind(first.unwrap_err())).to_equal("try again")
+                expect(driver.mkdir(Path(raw: "/D"), 0u32).is_ok()).to_equal(true)
+        expect(repaired > 0).to_equal(true)
+        expect(_df_kind(_fat32_change_error(FAT32_CHANGES_BLOCKED))).to_equal("disk error")
+        expect(_df_kind(_fat32_change_error("replaced, but both names may exist: flush timeout"))).to_equal("disk error")
+
+    it "reports a full disk as full":
+        val _formatted = _df_format()
+        var driver = fat32_driver_new("disk", DfDevice(id: 1))
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val handle = driver.open(Path(raw: "/A.TXT"), OpenFlags(bits: 64)).unwrap()
+        val more = DF_SECTORS * 512
+        expect(_df_kind(driver.write(handle, 0, _df_bytes(more, 65u8)).unwrap_err())).to_equal("full")
+        expect(_df_kind(driver.pwrite(handle, 0, _df_bytes(more, 65u8)).unwrap_err())).to_equal("full")
+        expect(_df_kind(driver.ftruncate(handle, more).unwrap_err())).to_equal("full")
+        expect(driver.write(handle, 0, _df_bytes(600, 65u8)).unwrap()).to_equal(600)
+
+    it "reports a disk error in close and unmount as one":
+        val _formatted = _df_format()
+        var driver = fat32_driver_new("disk", DfDevice(id: 1))
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        val path = Path(raw: "/A.TXT")
+        val handle = driver.open(path, OpenFlags(bits: 64)).unwrap()
+        expect(driver.unlink(path).is_ok()).to_equal(true)
+        # The last close of a deleted file frees its clusters.
+        _df_bad_write = 0
+        expect(_df_kind(driver.close(handle).unwrap_err())).to_equal("disk error")
+        _df_good_again()
+        _df_flush_text = "device stopped"
+        expect(_df_kind(driver.unmount().unwrap_err())).to_equal("disk error")
+        _df_good_again()
+        expect(driver.unmount().is_ok()).to_equal(true)
+
+    it "leaves a handle as it was when a write or truncate fails":
+        # A copy of the handle's record that shares storage with the record would
+        # change it before the disk has the change.
+        for change in ["append", "first", "grow", "shrink"]:
+            var failed = 0
+            for at in 0..12:
+                var core = _df_format()
+                val old = if change == "first": 0 else: 700
+                _df_write(core, "/A.TXT", old, 65u8)
+                val handle = core.open("/A.TXT").unwrap()
+                expect(core.seek(handle, old).is_ok()).to_equal(true)
+                _df_break(1, at)
+                var broke = false
+                if change == "grow" or change == "shrink":
+                    broke = core.truncate(handle, if change == "grow": 1100 else: 100).is_err()
+                else:
+                    broke = core.write(handle, _df_bytes(600, 66u8), 600).is_err()
+                _df_good_again()
+                if broke:
+                    failed = failed + 1
+                    # The same call again gives what the first should have given.
+                    if change == "grow":
+                        expect(core.truncate(handle, 1100).is_ok()).to_equal(true)
+                        expect(core.write(handle, _df_bytes(10, 66u8), 10).is_ok()).to_equal(true)
+                        expect(_df_holds(_df_mount(), "/A.TXT", _df_bytes(700, 65u8) + _df_bytes(10, 66u8) + _df_bytes(390, 0u8))).to_equal(true)
+                    elif change == "shrink":
+                        expect(core.truncate(handle, 100).is_ok()).to_equal(true)
+                        expect(_df_same(_df_mount(), "/A.TXT", 100, 65u8)).to_equal(true)
+                    else:
+                        expect(core.write(handle, _df_bytes(600, 66u8), 600).is_ok()).to_equal(true)
+                        expect(_df_holds(_df_mount(), "/A.TXT", _df_bytes(old, 65u8) + _df_bytes(600, 66u8))).to_equal(true)
+            expect(failed > 0).to_equal(true)
+
+    it "gives the first data of an empty file to its other handles":
+        var core = _df_format()
+        val first = core.create_file("/A.TXT").unwrap()
+        val second = core.open("/A.TXT").unwrap()
+        expect(core.write(first, _df_bytes(600, 65u8), 600).is_ok()).to_equal(true)
+        expect(core.seek(second, 600).is_ok()).to_equal(true)
+        expect(core.write(second, _df_bytes(600, 66u8), 600).is_ok()).to_equal(true)
+        expect(core.seek(first, 0).is_ok()).to_equal(true)
+        expect(core.read_bytes(first, 4096).unwrap() == _df_bytes(600, 65u8) + _df_bytes(600, 66u8)).to_equal(true)
+        expect(_df_holds(_df_mount(), "/A.TXT", _df_bytes(600, 65u8) + _df_bytes(600, 66u8))).to_equal(true)
+
+    it "keeps the content when a caller uses its buffer again":
+        _df_size = 4096
+        for way in ["write", "overwrite", "positioned", "read"]:
+            var core = _df_format()
+            _df_write(core, "/A.TXT", 4096, 65u8)
+            val handle = core.open("/A.TXT").unwrap()
+            var buffer = _df_bytes(4096, 65u8)
+            if way == "write":
+                expect(core.write(handle, buffer, 4096).is_ok()).to_equal(true)
+            elif way == "overwrite":
+                expect(fat32_write_4k_overwrite(core, handle, buffer).is_ok()).to_equal(true)
+            elif way == "positioned":
+                expect(core.write_4k_overwrite_at(handle, 0, buffer).is_ok()).to_equal(true)
+            else:
+                buffer = core.read_bytes(handle, 4096).unwrap()
+            buffer[7] = 90u8
+            expect(core.seek(handle, 0).is_ok()).to_equal(true)
+            expect(core.read_bytes(handle, 4096).unwrap() == _df_bytes(4096, 65u8)).to_equal(true)
+            # A small write takes the rest of the cluster from the cache.
+            expect(core.seek(handle, 0).is_ok()).to_equal(true)
+            expect(core.write(handle, [65u8], 1).is_ok()).to_equal(true)
+            expect(_df_same(_df_mount(), "/A.TXT", 4096, 65u8)).to_equal(true)
+        _df_size = 512

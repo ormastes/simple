@@ -1,0 +1,77 @@
+# @cover src/compiler/10.frontend/core/types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Newunit pool reset behavioral prevention across sequential and nested parses
+
+Prevention spec for `newunit_pool_reset_contract_spec_reads_absent_source_text_2026-12-25`:
+Verifies that real multi-file parses and `flat_pool_state_take` / `flat_pool_state_install`
+snapshots never leak `newunit` or `unit_decl` pool entries across parse boundaries.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.parser.{parse_module_silent}
+use compiler.core.types.{
+    TYPE_I64,
+    TYPE_F64,
+    newunit_register,
+    newunit_find,
+    unit_decl_find,
+    unit_decl_count,
+    unit_decl_short_symbol_at,
+    unit_decl_underlying_tag_at,
+    reset_all_pools,
+    flat_pool_state_take,
+    flat_pool_state_install
+}
+
+describe "newunit pool reset behavioral prevention":
+    it "clears prior newunit declarations when a subsequent file declares no units":
+        step("Parse a file with a newunit, then parse a plain file without any unit declarations")
+        val with_unit = "newunit EphemeralMass: i64 as emass\nfn f() -> i64:\n    1\n"
+        val plain = "fn g() -> i64:\n    2\n"
+
+        expect(parse_module_silent(with_unit, "with_unit.spl")).to_equal(false)
+        expect(newunit_find("EphemeralMass")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
+
+        expect(parse_module_silent(plain, "plain.spl")).to_equal(false)
+        expect(newunit_find("EphemeralMass")).to_equal(-1)
+        expect(unit_decl_find("EphemeralMass")).to_equal(-1)
+        expect(unit_decl_count()).to_equal(0)
+
+    it "re-binds the same newunit name cleanly with updated metadata in a later parse":
+        step("Parse the same unit name as i64 in file 1 and as f64 in file 2")
+        val v1 = "newunit SharedName: i64 as sn1\nfn a() -> i64:\n    1\n"
+        val v2 = "newunit SharedName: f64 as sn2\nfn b() -> i64:\n    2\n"
+
+        expect(parse_module_silent(v1, "v1.spl")).to_equal(false)
+        expect(newunit_find("SharedName")).to_equal(0)
+        expect(unit_decl_short_symbol_at(0)).to_equal("sn1")
+        expect(unit_decl_underlying_tag_at(0)).to_equal(TYPE_I64)
+
+        expect(parse_module_silent(v2, "v2.spl")).to_equal(false)
+        expect(newunit_find("SharedName")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
+        expect(unit_decl_short_symbol_at(0)).to_equal("sn2")
+        expect(unit_decl_underlying_tag_at(0)).to_equal(TYPE_F64)
+
+    it "preserves outer newunit pools across flat_pool_state_take and flat_pool_state_install":
+        step("Snapshot outer newunit state, run an inner parse, and restore outer state")
+        reset_all_pools()
+        val _outer = newunit_register("OuterUnit", "ou", TYPE_I64)
+        expect(newunit_find("OuterUnit")).to_equal(0)
+
+        val saved = flat_pool_state_take()
+        expect(newunit_find("OuterUnit")).to_equal(-1)
+        expect(unit_decl_count()).to_equal(0)
+
+        val inner = "newunit InnerUnit: f64 as iu\nfn inner_fn() -> i64:\n    3\n"
+        expect(parse_module_silent(inner, "inner.spl")).to_equal(false)
+        expect(newunit_find("InnerUnit")).to_equal(0)
+        expect(newunit_find("OuterUnit")).to_equal(-1)
+
+        flat_pool_state_install(saved)
+        expect(newunit_find("OuterUnit")).to_equal(0)
+        expect(newunit_find("InnerUnit")).to_equal(-1)
+        expect(unit_decl_count()).to_equal(1)
+        expect(unit_decl_short_symbol_at(0)).to_equal("ou")

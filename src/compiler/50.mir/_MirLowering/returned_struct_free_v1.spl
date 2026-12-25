@@ -34,7 +34,6 @@ use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, M
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name, mir_lower_env_get}
-use compiler.mir.mir_aop_injection.{aop_advices_requested}
 use compiler.mir.array_move.mir_array_move.{am_call_name_intercepted}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_export_attr_v1, cold_has_driver_manifest_attr_v1}
@@ -2018,7 +2017,7 @@ impl MirLowering:
         borrows found in pass 1."""
         if not self.free_returned_structs or self.free_literal_object_locals or self.verification_capture_enabled:
             return
-        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3" or aop_advices_requested() > 0:
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
             return
         val saved_symbols = self.symbols
         val saved_module_id = self.current_module_id
@@ -2064,7 +2063,7 @@ impl MirLowering:
                             mod_links.push(link_name)
                         if pass_idx == 0 and seen_links.has(link_name):
                             self.xmod_literal_lend_bad[link_name] = true
-                if xmod.aop_advices.len() > 0 or xmod.mock_decls.len() > 0:
+                if xmod.mock_decls.len() > 0:
                     for link_name in mod_links:
                         self.xmod_literal_lend_bad[link_name] = true
                 else:
@@ -2138,13 +2137,13 @@ impl MirLowering:
         stand-downs; any failure poisons the link name for every module."""
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
-        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3" or aop_advices_requested() > 0:
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
             return
         if not modules.has(module_key):
             return
         val xmod_module: HirModule = modules[module_key]
         val fn_values: [HirFunction] = xmod_module.functions.values()
-        val stand_down = xmod_module.aop_advices.len() > 0 or xmod_module.mock_decls.len() > 0
+        val stand_down = xmod_module.mock_decls.len() > 0
         val saved_symbols = self.symbols
         val saved_module_id = self.current_module_id
         self.symbols = xmod_module.symbols
@@ -2223,13 +2222,16 @@ impl MirLowering:
         self.entry_copy_params = {}
         self.literal_struct_releases = false
         self.literal_lend_params = {}
-        # The literal-object release (todo 611) stands down for the same
-        # late-use producers as the returned-struct pass below.
-        self.literal_object_release_blocked = self.verification_capture_enabled or module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0
+        # Aspect rules no longer block release: advice takes zero arguments,
+        # `around` is rejected by checked placement, denying Result advices
+        # renew stored Err via AdviceDenial.ReturnNewErr, non-Result denials
+        # abort via AdviceDenial.Stop, and mid-body denial exits release live
+        # owned locals (module_with_aspect_rule_never_frees_records_2026-12-24).
+        self.literal_object_release_blocked = self.verification_capture_enabled or module.mock_decls.len() > 0
         self.compute_object_borrow_summaries_v1(module)
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
-        if module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0:
+        if module.mock_decls.len() > 0:
             return
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}

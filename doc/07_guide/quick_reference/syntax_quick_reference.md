@@ -920,6 +920,10 @@ Ada
 Anonymous
 ```
 
+A cast binds before `??`: `a as T ?? b` is `(a as T) ?? b` for every type form.
+A cast type therefore cannot end in `??`: `x as T??` is not a cast to a double
+optional. A type annotation keeps `T??`.
+
 ### Nested Optional Access
 
 The interpreter example checks a complete chain, an absent intermediate
@@ -1489,6 +1493,21 @@ val {name, age} = person
 ---
 
 ## Control Flow
+
+### A `{` After a Name in a Condition (2026-12-26)
+
+In the condition of `if`, `elif`, `while` and `if val`, a `{` after a name does
+not open a struct literal; it opens the branch (`if flag { ... }`). To compare
+with a brace literal there, put it in parentheses:
+
+```text
+if p == (Pt { x: 1 }):
+    ...
+```
+
+Inside `( )`, `[ ]`, call arguments, an index and a dict literal the literal
+reads as everywhere else. The seed has the same rule; the parenthesised form
+above was run on the seed interpreter only.
 
 ### If/Else
 
