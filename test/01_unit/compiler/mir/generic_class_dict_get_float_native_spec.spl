@@ -1,0 +1,34 @@
+# @tag:native
+# A generic class over `Dict<K, T>` returned `T?` with the word the dict stored: a
+# decimal came out as a tiny number, because the method does not know `T`. The caller
+# decodes it (native_generic_class_dict_get_float_or_record_2026-12-25).
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OPT = "class Opt<T>:\n    hash: Dict<i64, T>\n\nimpl Opt<T>:\n    fn get_opt(k: i64) -> T?:\n        self.hash.get(k)\n    fn chain(k: i64) -> T?:\n        self.get_opt(k)\n    fn pick(d: T?) -> T?:\n        d\n    fn calc(f: fn() -> T?) -> T?:\n        f()\n\n"
+
+fn run_main(body: text, name: text) -> text:
+    native_program_output(OPT + "fn mk() -> f64?:\n    Some(0.1)\n\nfn main() -> i64:\n" + body + "    0\n", name)
+
+val FLOATS = "    val h: Dict<i64, f64> = \{1: 0.1, 2: -1.5, 3: 0.0\}\n    val o = Opt(hash: h)\n"
+
+describe "a decimal from the dict of a generic class":
+    it "is the stored value, and a missing key is nil":
+        expect(run_main(FLOATS + "    print(\"\{o.get_opt(1)\} \{o.get_opt(2)\} \{o.get_opt(3)\} \{o.get_opt(9)\} \{o.chain(1)\}\")\n", "gcdf_values")).to_equal("0.1 -1.5 0.0 nil 0.1\n")
+
+    it "is right in if val, ??, unwrap and is_some":
+        expect(run_main(FLOATS + "    if val x = o.get_opt(1): print(\"\{x + 1.0\}\")\n    print(\"\{o.get_opt(9) ?? 7.5\} \{o.get_opt(2).unwrap()\} \{o.get_opt(3).is_some()\} \{o.get_opt(9).is_some()\}\")\n", "gcdf_uses")).to_equal("1.1\n7.5 -1.5 true false\n")
+
+    it "is right for f32":
+        expect(run_main("    val h: Dict<i64, f32> = \{1: 2.5\}\n    val o = Opt(hash: h)\n    print(\"\{o.get_opt(1)\} \{o.get_opt(9)\}\")\n", "gcdf_f32")).to_equal("2.5 nil\n")
+
+    it "leaves an optional that came in as an argument alone":
+        expect(run_main(FLOATS + "    val q: f64? = Some(0.1)\n    print(\"\{o.pick(q)\} \{o.calc(mk)\}\")\n", "gcdf_args")).to_equal("0.1 0.1\n")
+
+    it "leaves whole numbers, booleans and texts as they were":
+        expect(run_main("    val i: Dict<i64, i64> = \{1: 3, 2: 40\}\n    val b: Dict<i64, bool> = \{1: true, 2: false\}\n    val t: Dict<i64, text> = \{1: \"abc\"\}\n    val oi = Opt(hash: i)\n    val ob = Opt(hash: b)\n    val ot = Opt(hash: t)\n    print(\"\{oi.get_opt(1)\} \{oi.get_opt(2)\} \{oi.get_opt(9)\} \{ob.get_opt(1)\} \{ob.get_opt(2)\} \{ob.get_opt(9)\} \{ot.get_opt(1)\} \{ot.get_opt(9)\}\")\n", "gcdf_others")).to_equal("3 40 nil true false nil abc nil\n")
+
+    it "is right when the class comes from another module":
+        val main_src = "use gcdf_lib.\{Opt\}\n\nfn main() -> i64:\n" + FLOATS + "    print(\"\{o.get_opt(1)\} \{o.get_opt(9)\}\")\n    0\n"
+        expect(native_modules_output(["gcdf_lib", "gcdf_main"], ["export Opt\n\n" + OPT, main_src], "gcdf_modules")).to_equal("0.1 nil\n")
