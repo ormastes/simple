@@ -6214,6 +6214,91 @@ impl MirLowering:
         self.fresh_text_temps[result.id] = true
         result
 
+    me interp_operand_result_type_v1(interp_expr: HirExpr, local: LocalId) -> HirType?:
+        """The static type of an interpolated operand when it is a Result."""
+        val subject_type = self.enum_match_subject_type(interp_expr, local.id)
+        if subject_type == None:
+            return None
+        val declared = subject_type ?? HirType(kind: HirTypeKind.Error, span: interp_expr.span)
+        match declared.kind:
+            case HirTypeKind.Result(_, _): Some(declared)
+            case _: None
+
+    me render_result_interp_arm_v1(open_text: text, payload: LocalId, payload_type: HirType) -> LocalId:
+        """`Result::Ok(<payload>)` / `Result::Err(<payload>)` for one variant.
+        The payload is rendered by its declared type; a nested Result in full,
+        as the interpreter prints it."""
+        var payload_text = LocalId(id: -1)
+        match payload_type.kind:
+            case HirTypeKind.Result(inner_ok, inner_err):
+                payload_text = self.render_result_interp_text_v1(payload, inner_ok, inner_err)
+            case HirTypeKind.Unit:
+                payload_text = self.emit_interpolation_segment("()")
+            case _:
+                payload_text = self.render_enum_payload_slot_text(payload, payload_type, false)
+        val open = self.emit_interpolation_segment(open_text)
+        val with_payload = self.emit_interpolation_concat(open, mir_operand_copy(payload_text))
+        self.emit_text_temp_free(open.id)
+        self.emit_text_temp_free(payload_text.id)
+        val close = self.emit_interpolation_segment(")")
+        val wrapped = self.emit_interpolation_concat(with_payload, mir_operand_copy(close))
+        self.emit_text_temp_free(with_payload.id)
+        self.emit_text_temp_free(close.id)
+        self.fresh_text_temps[wrapped.id] = false
+        wrapped
+
+    me render_result_interp_text_v1(word: LocalId, ok_type: HirType, err_type: HirType) -> LocalId:
+        """Fresh tagged text of a Result handle: its variant and payload. The
+        handle read as text added nothing
+        (native_result_in_interpolation_prints_empty_2026-12-26), and the
+        runtime cannot render the payload: a scalar is stored raw."""
+        val disc_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_discriminant"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_payload"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val disc_res = b.emit_call(disc_fn, [mir_operand_copy(word)], MirType.i64())
+        val payload_res = b.emit_call(payload_fn, [mir_operand_copy(word)], MirType.i64())
+        if disc_res == None or payload_res == None:
+            self.builder = b
+            self.error_fatal("unable to emit the Result read for interpolation", None)
+            return word
+        val disc = disc_res ?? word
+        val payload = payload_res ?? word
+        # Err is 1, or the legacy hashed tag the runtime still accepts
+        # (RT_DISC_ERR, runtime_native.c); everything else is Ok.
+        val err_disc = b.emit_const_int(1)
+        val err_legacy_disc = b.emit_const_int(4200179024)
+        val is_err_now = b.emit_binop(MirBinOp.Eq, mir_operand_copy(disc), mir_operand_copy(err_disc), MirType.bool())
+        val is_err_legacy = b.emit_binop(MirBinOp.Eq, mir_operand_copy(disc), mir_operand_copy(err_legacy_disc), MirType.bool())
+        val is_err = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_err_now), mir_operand_copy(is_err_legacy), MirType.bool())
+        val ok_block = b.new_block(Some("interp_result_ok"))
+        val err_block = b.new_block(Some("interp_result_err"))
+        val merge_block = b.new_block(Some("interp_result_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(is_err), err_block, ok_block)
+        b.switch_to_block(ok_block)
+        self.builder = b
+        val ok_text = self.render_result_interp_arm_v1("Result::Ok(", payload, ok_type)
+        var b_ok = self.builder
+        b_ok.emit_copy(result, ok_text)
+        b_ok.terminate_goto(merge_block)
+        b_ok.switch_to_block(err_block)
+        self.builder = b_ok
+        val err_text = self.render_result_interp_arm_v1("Result::Err(", payload, err_type)
+        var b_err = self.builder
+        b_err.emit_copy(result, err_text)
+        b_err.terminate_goto(merge_block)
+        b_err.switch_to_block(merge_block)
+        self.builder = b_err
+        self.mark_tagged_text_local(result.id)
+        self.fresh_text_temps[result.id] = true
+        result
+
     me lower_string_interpolation(value: text, interps: [HirInterpolation]) -> LocalId:
         """Produce owned tagged text, preserving counted segment/operand bytes.
 
@@ -6240,6 +6325,7 @@ impl MirLowering:
             val debug = interp_item.has_format and interp_item.format == "?"
             val plain_label = self.local_nominal_interp_label(interp_local)
             val plain_enum_owner = self.local_interp_enum_owner_id(interp_local)
+            val result_interp_type = self.interp_operand_result_type_v1(interp_expr, interp_local)
             if val option_text = self.render_optional_interp_operand(interp_local, debug):
                 rendered = option_text
             elif debug and (self.option_value_locals.has(interp_local.id) or self.local_declared_hir_type_is_optional(interp_local.id)):
@@ -6254,6 +6340,14 @@ impl MirLowering:
                     self.mark_tagged_text_local(opt_dbg_local.id)
                     self.fresh_text_temps[opt_dbg_local.id] = true
                     rendered = mir_operand_copy(opt_dbg_local)
+            elif result_interp_type != None:
+                # `{r}` and `{r:?}` alike: `Result::Ok(7)` / `Result::Err(bad)`,
+                # the text the interpreter prints.
+                val result_declared = result_interp_type ?? HirType(kind: HirTypeKind.Error, span: interp_expr.span)
+                match result_declared.kind:
+                    case HirTypeKind.Result(interp_ok_type, interp_err_type):
+                        rendered = mir_operand_copy(self.render_result_interp_text_v1(interp_local, interp_ok_type, interp_err_type))
+                    case _: ()
             elif plain_enum_owner >= 0:
                 # A plain user enum renders its variant (owner decision
                 # 2026-12-07), freed after the concat like a scalar render.
