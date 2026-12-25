@@ -5,6 +5,7 @@
 # admission, exactly-once completion/cancellation, and the connection close
 # path that tears a socket down only after its pending async job is revoked.
 use std.nogc_async_mut.http_server.worker_connection_extensions
+use std.nogc_async_mut.http_server.worker_websocket
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.nogc_async_mut.io.tcp_backend.{tcp_backend_close}
 use std.common.net.tls_application_record_stream_v1.{tls_application_record_sequence_can_advance_v1}
@@ -206,27 +207,34 @@ impl Worker:
         send_last_bytes(self.last_driver, fd, alert)
 
     pub(package) me close_connection(fd: i64):
-        """Close a connection and remove from tracking (including TLS state).
+        """Close an HTTP/1.1 connection and remove it from tracking."""
+        if not self.connections.contains_key(fd):
+            return
+        self.close_socket(fd)
+        self._count_h1_answer(fd)
+        self.connections.remove(fd)
+
+    me close_socket(fd: i64):
+        """The end of every connection, whatever it speaks: its socket, and all
+        that the worker keeps by the number of the socket, which the next client
+        gets again. The caller removes its own entry and the bytes it counted.
 
         An observed close routes through exactly-once async cancellation:
         any pending async handler job is revoked first, then any clean TLS
         session sends a sealed close_notify (RFC 5246 7.2.1), and the driver
         drops the fd's in-flight operations before the socket close.
         """
-        if not self.connections.contains_key(fd):
-            return
         self.cancel_async_handler(fd)
         self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
         tcp_backend_close(fd)
-        self._count_h1_answer(fd)
-        self.connections.remove(fd)
         if self.active_count > 0:
             self.active_count = self.active_count - 1
 
     pub(package) me close_all_connections():
         """Close all active connections during shutdown."""
+        self.close_all_websockets()
         # Snapshot and close open sendfile handles before connection teardown;
         # close_connection then only owns the socket and cancellation maps.
         val open_file_clients = self.sendfile_open_files.keys()

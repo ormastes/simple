@@ -1,0 +1,286 @@
+# A WebSocket endpoint of a location (RFC 6455): what the application gives, and
+# the handshake. The worker's side is in worker_websocket.spl.
+
+use std.http.ws.ws_frame.{
+    WsFrame, WsTextFrame, WsBinaryFrame, WsCloseFrame, WsPingFrame, WsPongFrame,
+    WS_CLOSE_NO_STATUS, WS_CLOSE_INTERNAL_ERROR
+}
+use std.http.ws.ws_messages.{WsMessageReader, ws_close_code_may_be_sent}
+use std.http.ws.ws_writer.{ws_write_frame_server}
+use std.http_server.h2_connection.{H2HeldAnswers, H2_MAX_HELD_ANSWER_BYTES}
+use std.http_server.response.{build_error}
+use std.http_server.types.{HttpRequestData, HttpResponseData}
+use std.nogc_sync_mut.websocket.handshake.{compute_websocket_accept}
+
+# A client that says nothing for this long gets a ping, and is closed when
+# nothing comes within the second time.
+val WS_PING_AFTER_MS: i64 = 30000
+val WS_PONG_WITHIN_MS: i64 = 10000
+# After our Close the client has this long to close as well, and may send this
+# much, which nobody reads.
+val WS_CLOSE_WITHIN_MS: i64 = 5000
+val WS_MAX_DISCARDED_BYTES: i64 = 1048576
+val WS_DEFAULT_MESSAGE_BYTES: i64 = 1048576
+val WS_MAX_MESSAGE_BYTES: i64 = 8388608
+# Small frames go to the socket in blocks of up to this size.
+val WS_JOINED_BYTES: i64 = 65536
+# Try again later: too much waits for the client.
+val WS_CLOSE_TRY_AGAIN: i64 = 1013
+
+pub enum WsAnswer:
+    """`Accept` names a protocol that the client offered, or "" for none."""
+    Accept(protocol: text)
+    Refuse(response: HttpResponseData)
+
+pub enum WsMessage:
+    Text(value: text)
+    Binary(value: [u8])
+
+class WsOutbox:
+    """The peers that a callback gave something to send, and the id given last. One
+    for each worker."""
+    held: H2HeldAnswers
+    ready: [WsPeer]
+    last_id: i64
+
+@allow(primitive_api)  # reason: an id, a socket and counts of bytes, as in Worker
+pub class WsPeer:
+    """One client. The application may keep it and send at any time, but only on
+    the thread of its worker: in a callback of its endpoint."""
+    id: i64
+    peer_addr: text
+    fd: i64
+    outbox: WsOutbox
+    # Frames that the socket has not been offered, their bytes, and the bytes it was.
+    waiting: [[u8]]
+    waiting_bytes: i64
+    in_socket: i64
+    # Bytes of the client's unfinished message.
+    received: i64
+    is_ready: bool
+    # Our Close is on its way: nothing follows it.
+    closing: bool
+    gone: bool
+
+    pub fn is_open() -> bool:
+        not self.closing and not self.gone
+
+    pub me send_text(value: text) -> bool:
+        """False: not sent. The peer is closed, or too much waits for it, and then
+        it is closed with 1013."""
+        self._send_message(ws_write_frame_server(WsFrame.Text(WsTextFrame(fin: true, rsv1: false, rsv2: false, rsv3: false, payload: value.bytes()))))
+
+    @allow(primitive_api)  # reason: the bytes of a binary message
+    pub me send_bytes(value: [u8]) -> bool:
+        """See send_text."""
+        self._send_message(ws_write_frame_server(WsFrame.Binary(WsBinaryFrame(fin: true, rsv1: false, rsv2: false, rsv3: false, payload: value))))
+
+    @allow(primitive_api)  # reason: a close code of RFC 6455 or of the application
+    pub me close(code: i64):
+        """What was sent before goes out first. A code that may not be sent becomes 1011."""
+        val sendable = code == WS_CLOSE_NO_STATUS or ws_close_code_may_be_sent(code)
+        val shown = if sendable: code else: WS_CLOSE_INTERNAL_ERROR
+        if self.is_open():
+            self._put(ws_write_frame_server(WsFrame.Close(WsCloseFrame(fin: true, has_status: shown != WS_CLOSE_NO_STATUS, code: shown, reason: []))))
+            self.closing = true
+
+    me _send_message(frame: [u8]) -> bool:
+        if not self.is_open():
+            return false
+        if not self.has_room_for(frame.len()):
+            self.outbox.held.refused = self.outbox.held.refused + 1
+            self.close(WS_CLOSE_TRY_AGAIN)
+            return false
+        self._put(frame)
+        true
+
+    fn has_room_for(count: i64) -> bool:
+        self.held_bytes() + count <= H2_MAX_HELD_ANSWER_BYTES and self.outbox.held.share.admits(self.peer_addr, count)
+
+    fn held_bytes() -> i64:
+        self.waiting_bytes + self.in_socket + self.received
+
+    me _put(frame: [u8]):
+        self.waiting.push(frame)
+        self.waiting_bytes = self.waiting_bytes + frame.len()
+        self.count_held()
+        if not self.is_ready:
+            self.is_ready = true
+            self.outbox.ready.push(self)
+
+    me take_waiting() -> [[u8]]:
+        """All that waits, for the socket. Small frames are joined, so that they
+        cost no send each."""
+        val frames = self.waiting
+        self.waiting = []
+        self.in_socket = self.waiting_bytes
+        self.waiting_bytes = 0
+        var pieces: [[u8]] = []
+        var piece: [u8] = []
+        for frame in frames:
+            if piece.len() + frame.len() > WS_JOINED_BYTES and piece.len() > 0:
+                pieces.push(piece)
+                piece = []
+            if piece.len() == 0:
+                piece = frame
+            else:
+                for byte in frame:
+                    piece.push(byte)
+        if piece.len() > 0:
+            pieces.push(piece)
+        pieces
+
+    me count_held():
+        """Counted into the sum of all answers that wait."""
+        self.outbox.held.hold(self.fd, self.peer_addr, self.held_bytes())
+
+    me send_ping():
+        self._put(ws_write_frame_server(WsFrame.Ping(WsPingFrame(fin: true, payload: []))))
+
+    me answer_ping(payload: [u8]):
+        val frame = ws_write_frame_server(WsFrame.Pong(WsPongFrame(fin: true, payload: payload)))
+        val sent = self._send_message(frame)
+
+@allow(primitive_api)  # reason: a configured byte limit
+pub class WsEndpoint:
+    """The callbacks run on the worker's thread, one after another, and hold it
+    for that long: no other client of the worker is served meanwhile."""
+    # Asked before the 101, after the check of the Origin. For a login.
+    admit: fn(HttpRequestData) -> WsAnswer
+    # An Err closes the client with 1011.
+    opened: fn(WsPeer) -> Result<(), text>
+    message: fn(WsPeer, WsMessage) -> Result<(), text>
+    # Once, however the connection ended.
+    closed: fn(WsPeer)
+    # About once a second, also without clients. An Err is printed.
+    tick: fn() -> Result<(), text>
+    # Origins ("https://example.org") whose pages may connect. Empty: only pages
+    # of the host that the client asked for.
+    allowed_origins: [text]
+    max_message_bytes: i64
+
+pub fn ws_endpoint(message: fn(WsPeer, WsMessage) -> Result<(), text>) -> WsEndpoint:
+    """An endpoint that takes every client of its own host."""
+    WsEndpoint(admit: \request: WsAnswer.Accept(""), opened: \peer: Ok(()), message: message, closed: \peer: (), tick: \: Ok(()),
+        allowed_origins: [], max_message_bytes: WS_DEFAULT_MESSAGE_BYTES)
+
+fn ws_endpoint_fault(endpoint: WsEndpoint) -> text:
+    """Why the endpoint cannot be registered, or ""."""
+    if endpoint.max_message_bytes < 1 or endpoint.max_message_bytes > WS_MAX_MESSAGE_BYTES:
+        return "max_message_bytes must be 1 to {WS_MAX_MESSAGE_BYTES}, not {endpoint.max_message_bytes}"
+    for origin in endpoint.allowed_origins:
+        val parts = origin.split("://")
+        if parts.len() != 2 or parts[0] == "" or parts[1] == "" or parts[1].contains("/") or parts[1].contains("*"):
+            return "allowed_origins: '{origin}' is no origin like https://example.org"
+    ""
+
+class WsConnection:
+    """What the worker keeps for a client."""
+    peer: WsPeer
+    endpoint: WsEndpoint
+    reader: WsMessageReader
+    heard_at: i64
+    # 0: no ping waits for an answer.
+    pinged_at: i64
+    # Since when a message is unfinished, 0 for none, and its bytes.
+    unfinished_since: i64
+    unfinished_bytes: i64
+    # Since when our Close waits for the client's, or 0.
+    closing_since: i64
+    discarded: i64
+    # Both sides have closed: end when everything is sent.
+    finished: bool
+
+    static fn new(peer: WsPeer, endpoint: WsEndpoint, now: i64) -> WsConnection:
+        WsConnection(peer: peer, endpoint: endpoint, reader: WsMessageReader.new(endpoint.max_message_bytes), heard_at: now,
+            pinged_at: 0, unfinished_since: 0, unfinished_bytes: 0, closing_since: 0, discarded: 0, finished: false)
+
+# ============================================================================
+# Handshake (RFC 6455 §4.2)
+# ============================================================================
+
+enum WsHandshake:
+    Open(head: text)
+    Refused(response: HttpResponseData)
+
+fn _values(request: HttpRequestData, name: text) -> [text]:
+    var found: [text] = []
+    for header in request.headers:
+        if header.0.lower() == name:
+            found.push(header.1.trim())
+    found
+
+fn _names(request: HttpRequestData, name: text) -> [text]:
+    """The values of a header that is a list."""
+    var found: [text] = []
+    for value in _values(request, name):
+        for part in value.split(","):
+            found.push(part.trim())
+    found
+
+fn _is_key(value: text) -> bool:
+    """16 bytes in base64."""
+    if value.byte_len() != 24 or not value.ends_with("=="):
+        return false
+    var at = 0
+    for byte in value.bytes():
+        val b = byte.to_i64()
+        val is_letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if at < 22 and not is_letter and not (b >= 47 and b <= 57) and b != 43:
+            return false
+        at = at + 1
+    true
+
+fn _is_origin_allowed(request: HttpRequestData, allowed: [text]) -> bool:
+    """A browser names the page that connects. Another client may name none."""
+    val origins = _values(request, "origin")
+    if origins.len() == 0:
+        return true
+    if origins.len() > 1:
+        return false
+    val origin = origins[0].lower()
+    if allowed.len() > 0:
+        for entry in allowed:
+            if entry.lower() == origin:
+                return true
+        return false
+    val hosts = _values(request, "host")
+    val parts = origin.split("://")
+    hosts.len() == 1 and parts.len() == 2 and parts[1] != "" and parts[1] == hosts[0].lower()
+
+fn ws_handshake(request: HttpRequestData, endpoint: WsEndpoint, sent_more: bool) -> WsHandshake:
+    """`sent_more`: bytes came behind the request, though the client has to wait."""
+    var asks = false
+    for name in _names(request, "upgrade"):
+        asks = asks or name.lower() == "websocket"
+    var names_upgrade = false
+    for option in _names(request, "connection"):
+        names_upgrade = names_upgrade or option.lower() == "upgrade"
+    if not asks or not names_upgrade or request.version != "HTTP/1.1":
+        var wanted = build_error(426, "This address is for WebSocket clients")
+        wanted.headers.push(("Upgrade", "websocket"))
+        return WsHandshake.Refused(wanted)
+    val versions = _values(request, "sec-websocket-version")
+    if versions.len() != 1 or versions[0] != "13":
+        var wanted = build_error(426, "Only version 13 of WebSocket")
+        wanted.headers.push(("Upgrade", "websocket"))
+        wanted.headers.push(("Sec-WebSocket-Version", "13"))
+        return WsHandshake.Refused(wanted)
+    val keys = _values(request, "sec-websocket-key")
+    if request.method != "GET" or keys.len() != 1 or not _is_key(keys[0]) or request.body_byte_len() > 0 or sent_more:
+        return WsHandshake.Refused(build_error(400, "Not a WebSocket handshake"))
+    if not _is_origin_allowed(request, endpoint.allowed_origins):
+        return WsHandshake.Refused(build_error(403, "Origin not allowed"))
+    val admit = endpoint.admit
+    match admit(request):
+        WsAnswer.Refuse(response): WsHandshake.Refused(response)
+        WsAnswer.Accept(protocol):
+            var head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {compute_websocket_accept(keys[0])}\r\n"
+            if protocol != "":
+                if not _names(request, "sec-websocket-protocol").contains(protocol):
+                    return WsHandshake.Refused(build_error(500, "The client did not offer this protocol"))
+                head = "{head}Sec-WebSocket-Protocol: {protocol}\r\n"
+            WsHandshake.Open("{head}\r\n")
+
+export WsOutbox, WsConnection, WsHandshake, ws_handshake, ws_endpoint_fault
+export WS_PING_AFTER_MS, WS_PONG_WITHIN_MS, WS_CLOSE_WITHIN_MS, WS_MAX_DISCARDED_BYTES, WS_MAX_MESSAGE_BYTES
