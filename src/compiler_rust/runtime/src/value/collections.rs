@@ -9518,6 +9518,30 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
     }
 }
 
+/// `left.concat(right)` where the compiler does not know that `right` is an
+/// array, or knows that the result is a list of floats (`floats != 0`). Another
+/// argument, or a non-float for a list of floats, is a runtime type error;
+/// `rt_array_concat` answers nil for the one and a mixed list for the other.
+#[no_mangle]
+pub extern "C" fn rt_array_concat_checked(left: RuntimeValue, right: RuntimeValue, floats: i64) -> RuntimeValue {
+    let (Some(a), Some(b)) = (
+        get_typed_ptr_packed::<RuntimeArray>(left, HeapObjectType::Array),
+        get_typed_ptr_packed::<RuntimeArray>(right, HeapObjectType::Array),
+    ) else {
+        eprintln!("Runtime error: array concat expects an array argument.");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(70);
+    };
+    unsafe {
+        if (floats != 0 || (*a).is_f64_packed()) && !(*b).is_f64_packed() {
+            for i in 0..(*b).len as usize {
+                f64_store_bits((*b).element_at(i));
+            }
+        }
+    }
+    rt_array_concat(left, right)
+}
+
 /// Create a shallow copy of an array
 #[no_mangle]
 pub extern "C" fn rt_array_copy(array: RuntimeValue) -> RuntimeValue {

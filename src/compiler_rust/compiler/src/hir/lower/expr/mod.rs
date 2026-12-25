@@ -3892,6 +3892,22 @@ impl Lowerer {
             }
         }
 
+        // `[1, 2].concat("ab")`: an argument whose type is known to be a scalar
+        // or text joins nothing. An unknown one is checked when it runs.
+        if element_ty.is_some() && method == "concat" && hir_args.len() == 1 {
+            let scalar = matches!(
+                self.module.types.get(hir_args[0].ty),
+                Some(HirType::Bool | HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
+            );
+            if scalar && !self.suffix_guessed_return_types.contains(&hir_args[0].ty) {
+                self.locate_in_function(Err(LowerError::Unsupported(format!(
+                    "{}: concat expects an array argument, got {}",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    self.get_type_name(hir_args[0].ty)
+                ))))?;
+            }
+        }
+
         if matches!((method, hir_args.len()), ("push" | "append", 1) | ("insert", 2)) {
             if let Some(HirType::Array { element, .. }) = self.module.types.get(receiver.ty).cloned() {
                 let item = hir_args.remove(hir_args.len() - 1);
