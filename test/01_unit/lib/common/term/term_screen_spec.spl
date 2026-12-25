@@ -1,0 +1,213 @@
+"""
+Single features of the terminal emulator that real programs need. Expected
+results follow the xterm control sequence documentation, with one exception
+that follows tmux: erasing to the right with a wrap due keeps the last column.
+
+Widths come from the library's East Asian Width table (codepoint_cells), not
+from tmux. Zero-width and direction controls are dropped, where tmux keeps
+them. At most two combining marks are kept per character. True colour is kept
+exactly, not reduced to the palette.
+"""
+use std.spec
+use std.common.term.cell.{CELL_ATTR_BOLD, CELL_ATTR_UNDERLINE, CELL_RGB, style_attrs, style_bg, style_fg}
+use std.common.term.painter.{TerminalPainter}
+use std.common.term.screen.{TerminalScreen}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+
+fn _screen(cols: i64, rows: i64, input: text) -> TerminalScreen:
+    var made = TerminalScreen.sized(cols, rows, 10)
+    made.feed_text(input)
+    made
+
+fn _rows(screen: TerminalScreen) -> text:
+    var out: [text] = []
+    var i = 0
+    while i < screen.grid.rows:
+        out.push(screen.grid.row_text(i))
+        i = i + 1
+    out.join("|")
+
+fn _shown(cols: i64, rows: i64, input: text) -> text:
+    _rows(_screen(cols, rows, input))
+
+fn _cursor(screen: TerminalScreen) -> text:
+    "{screen.cursor_row},{screen.cursor_col}"
+
+fn _reply(screen: TerminalScreen) -> text:
+    bytes_to_text(screen.reply[0:screen.reply_len])
+
+describe "Terminal cursor and scrolling":
+    it "wraps only when the next character comes":
+        expect(_shown(4, 2, "abcd\r\nx")).to_equal("abcd|x")
+        expect(_shown(4, 2, "abcde")).to_equal("abcd|e")
+    it "does not wrap when autowrap is off":
+        expect(_shown(4, 2, "\x1b[?7labcdef")).to_equal("abcf|")
+    it "stops cursor movement at the edges":
+        expect(_cursor(_screen(9, 5, "\x1b[3;3H\x1b[99A\x1b[99D"))).to_equal("0,0")
+        expect(_cursor(_screen(9, 5, "\x1b[99B\x1b[99C"))).to_equal("4,8")
+        expect(_cursor(_screen(9, 5, "\x1b[2;3H\x1b[2d\x1b[5G"))).to_equal("1,4")
+    it "scrolls only the region":
+        expect(_shown(4, 5, "1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[4;1H\n")).to_equal("1|3|4||5")
+        expect(_shown(4, 5, "1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[2;1H\x1bM")).to_equal("1||2|3|5")
+    it "inserts and deletes lines and characters":
+        expect(_shown(4, 4, "1\r\n2\r\n3\r\n4\x1b[2;1H\x1b[L")).to_equal("1||2|3")
+        expect(_shown(4, 4, "1\r\n2\r\n3\r\n4\x1b[2;1H\x1b[2M")).to_equal("1|4||")
+        expect(_shown(6, 1, "abcdef\x1b[1;2H\x1b[2@")).to_equal("a  bcd")
+        expect(_shown(6, 1, "abcdef\x1b[1;2H\x1b[2P")).to_equal("adef")
+        expect(_shown(6, 1, "abcdef\x1b[1;2H\x1b[2X")).to_equal("a  def")
+        expect(_shown(6, 1, "abc\x1b[1;1H\x1b[4hX\x1b[4lY")).to_equal("XYbc")
+    it "erases parts of a line and of the screen":
+        expect(_shown(4, 3, "abcd\r\nefgh\r\nijkl\x1b[2;2H\x1b[K")).to_equal("abcd|e|ijkl")
+        expect(_shown(4, 3, "abcd\r\nefgh\r\nijkl\x1b[2;2H\x1b[1K")).to_equal("abcd|  gh|ijkl")
+        expect(_shown(4, 3, "abcd\r\nefgh\r\nijkl\x1b[2;2H\x1b[J")).to_equal("abcd|e|")
+        expect(_shown(4, 3, "abcd\r\nefgh\r\nijkl\x1b[2;2H\x1b[1J")).to_equal("|  gh|ijkl")
+    it "keeps the last column when erasing right with a wrap due":
+        expect(_shown(4, 2, "abcd\x1b[Kx")).to_equal("abcd|x")
+    it "keeps tab stops":
+        expect(_cursor(_screen(40, 1, "\tx\t"))).to_equal("0,16")
+        expect(_cursor(_screen(40, 1, "\x1b[3g\x1b[1;5H\x1bH\r\t"))).to_equal("0,4")
+        expect(_cursor(_screen(40, 1, "\x1b[1;20H\x1b[2Z"))).to_equal("0,8")
+    it "counts rows from the region in origin mode":
+        expect(_cursor(_screen(9, 6, "\x1b[3;5r\x1b[?6h\x1b[2;2H"))).to_equal("3,1")
+
+describe "Terminal alternate screen and scrollback":
+    it "brings the main screen and its cursor back":
+        val screen = _screen(5, 3, "one\x1b[?1049h\x1b[2;2Htwo")
+        expect(_rows(screen)).to_equal("| two|")
+        screen.feed_text("\x1b[?1049l")
+        expect(_rows(screen)).to_equal("one||")
+        expect(_cursor(screen)).to_equal("0,3")
+    it "keeps lines of the main screen only":
+        val screen = _screen(5, 2, "a\r\nb\r\nc\r\nd")
+        expect(screen.grid.history_len).to_equal(2)
+        expect(screen.grid.history_text(0)).to_equal("a")
+        screen.feed_text("\x1b[?1049h1\r\n2\r\n3\r\n4\x1b[?1049l")
+        expect(screen.grid.history_len).to_equal(2)
+    it "keeps the last lines when the scrollback is full":
+        var screen = TerminalScreen.sized(8, 2, 3)
+        var i = 0
+        while i < 20:
+            screen.feed_text("line{i}\r\n")
+            i = i + 1
+        expect(screen.grid.history_len).to_equal(3)
+        expect(screen.grid.history_text(0)).to_equal("line16")
+        expect(screen.grid.history_text(2)).to_equal("line18")
+        expect(screen.grid.slot_end.len() <= 6).to_equal(true)
+    it "keeps showing the same lines while the user looks back":
+        val screen = _screen(5, 2, "a\r\nb\r\nc\r\nd")
+        screen.grid.scroll_view(2)
+        screen.feed_text("\r\ne")
+        expect(screen.grid.slot_text(screen.grid.view_slot(0), 0, 1)).to_equal("a")
+
+describe "Terminal characters":
+    it "joins a character that was split between two reads":
+        val data = text_to_bytes("漢é")
+        var screen = TerminalScreen.sized(9, 1, 0)
+        for i in 0..data.len():
+            screen.feed(data, i, 1)
+        expect(screen.grid.row_text(0)).to_equal("漢é")
+        expect(_cursor(screen)).to_equal("0,3")
+    it "marks broken UTF-8 and goes on":
+        val data: [u8] = [97u8, 0xE6u8, 0xBCu8, 98u8, 0xC0u8, 0xAFu8, 0xEDu8, 0xA0u8, 0x80u8, 99u8]
+        var screen = TerminalScreen.sized(12, 1, 0)
+        screen.feed(data, 0, data.len())
+        val bad = "\u{FFFD}"
+        expect(screen.grid.row_text(0)).to_equal("a{bad}b{bad}{bad}{bad}c")
+    it "moves a wide character to the next line as a whole":
+        expect(_shown(4, 2, "abc漢")).to_equal("abc|漢")
+    it "removes both halves when one is overwritten":
+        expect(_shown(6, 1, "漢字\x1b[1;2Hx")).to_equal(" x字")
+        expect(_shown(6, 1, "漢字\x1b[1;1Hx")).to_equal("x 字")
+        expect(_shown(6, 1, "漢字\x1b[1;3H\x1b[1P")).to_equal("漢")
+    it "puts a combining mark on the character before it":
+        expect(_shown(6, 1, "e\u{301}x")).to_equal("e\u{301}x")
+        expect(_shown(2, 1, "ae\u{301}")).to_equal("ae\u{301}")
+    it "draws lines with the special character set":
+        expect(_shown(6, 1, "\x1b(0lqk\x1b(Bq")).to_equal("┌─┐q")
+        expect(_shown(6, 1, "\x1b)0\x0ex\x0fx")).to_equal("│x")
+
+describe "Terminal colours":
+    it "reads 16, 256 and true colours":
+        val screen = _screen(9, 1, "\x1b[31;1ma\x1b[0;95mb\x1b[38;5;208mc\x1b[48;2;1;2;3md\x1b[38:2::9:8:7me\x1b[39;49mf")
+        expect(style_fg(screen.grid.style_at(0, 0))).to_equal(2)
+        expect(style_attrs(screen.grid.style_at(0, 0))).to_equal(CELL_ATTR_BOLD)
+        expect(style_fg(screen.grid.style_at(0, 1))).to_equal(14)
+        expect(style_fg(screen.grid.style_at(0, 2))).to_equal(209)
+        expect(style_bg(screen.grid.style_at(0, 3))).to_equal(CELL_RGB + 0x010203)
+        expect(style_fg(screen.grid.style_at(0, 4))).to_equal(CELL_RGB + 0x090807)
+        expect(screen.grid.style_at(0, 5)).to_equal(0)
+    it "tells curly underline from italic":
+        val screen = _screen(9, 1, "\x1b[4:3ma\x1b[4:0mb")
+        expect(style_attrs(screen.grid.style_at(0, 0))).to_equal(CELL_ATTR_UNDERLINE)
+        expect(style_attrs(screen.grid.style_at(0, 1))).to_equal(0)
+    it "erases with the current background":
+        val screen = _screen(4, 2, "\x1b[44m\x1b[2J")
+        expect(style_bg(screen.grid.style_at(1, 3))).to_equal(5)
+
+describe "Terminal modes, title and replies":
+    it "tracks modes that change the input":
+        val screen = _screen(9, 2, "\x1b[?1h\x1b[?2004h\x1b[?25l")
+        expect(screen.application_cursor and screen.bracketed_paste and not screen.cursor_visible).to_equal(true)
+        screen.feed_text("\x1b[?1;2004l\x1b[?25h")
+        expect(screen.application_cursor or screen.bracketed_paste or not screen.cursor_visible).to_equal(false)
+    it "takes the title with both terminators":
+        expect(_screen(9, 1, "\x1b]0;one\x07x").title()).to_equal("one")
+        expect(_screen(9, 1, "\x1b]2;deux é\x1b\\x").title()).to_equal("deux é")
+    it "answers status questions":
+        expect(_reply(_screen(9, 3, "\x1b[2;4H\x1b[6n"))).to_equal("\x1b[2;4R")
+        expect(_reply(_screen(9, 3, "\x1b[5n\x1b[c"))).to_equal("\x1b[0n\x1b[?62;22c")
+
+describe "Terminal resize":
+    it "keeps the line of the cursor when the screen gets lower":
+        val screen = _screen(5, 4, "1\r\n2\r\n3\r\n4")
+        screen.resize(5, 2)
+        expect(_rows(screen)).to_equal("3|4")
+        expect(_cursor(screen)).to_equal("1,1")
+        expect(screen.grid.history_len).to_equal(2)
+    it "drops empty lines below the cursor first":
+        val screen = _screen(5, 4, "1\r\n2")
+        screen.resize(5, 2)
+        expect(_rows(screen)).to_equal("1|2")
+        expect(screen.grid.history_len).to_equal(0)
+    it "does not bring cut columns back":
+        val screen = _screen(6, 1, "abcdef")
+        screen.resize(3, 1)
+        screen.resize(200, 1)
+        expect(_rows(screen)).to_equal("abc")
+        screen.feed_text("\x1b[1;200Hz")
+        expect(_cursor(screen)).to_equal("0,199")
+    it "resizes both screens while the alternate one is shown":
+        val screen = _screen(5, 4, "1\r\n2\r\n3\r\n4\x1b[?1049hx")
+        screen.resize(5, 2)
+        screen.feed_text("\x1b[?1049l")
+        expect(_rows(screen)).to_equal("3|4")
+        expect(_cursor(screen)).to_equal("1,1")
+
+fn _runs(mut painter: TerminalPainter, mut screen: TerminalScreen) -> text:
+    var out: [text] = []
+    while painter.next(screen):
+        out.push("{painter.run_row}:{painter.run_from}<{painter.run_text(screen)}>")
+    out.join(" ")
+
+describe "Terminal painter":
+    it "draws only cells that changed":
+        val screen = _screen(5, 2, "abc")
+        var painter = TerminalPainter.new()
+        expect(_runs(painter, screen)).to_equal("0:0<abc  > 1:0<     >")
+        expect(_runs(painter, screen)).to_equal("")
+        screen.feed_text("\rabX")
+        expect(_runs(painter, screen)).to_equal("0:2<X>")
+        screen.feed_text("\x1b[2;1H\x1b[31mhi\x1b[0m!")
+        expect(_runs(painter, screen)).to_equal("1:0<hi> 1:2<!>")
+    it "draws nothing for a scroll that shows the same":
+        val screen = _screen(5, 2, "a\r\na")
+        var painter = TerminalPainter.new()
+        _runs(painter, screen)
+        screen.feed_text("\r\na")
+        expect(_runs(painter, screen)).to_equal("")
+    it "draws a wide character as a whole":
+        val screen = _screen(5, 1, "漢字")
+        var painter = TerminalPainter.new()
+        _runs(painter, screen)
+        screen.feed_text("\r漢語")
+        expect(_runs(painter, screen)).to_equal("0:2<語>")
