@@ -8,7 +8,7 @@ use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.nogc_async_mut.io.tcp_backend.{tcp_backend_close}
 use std.common.net.tls_application_record_stream_v1.{tls_application_record_sequence_can_advance_v1}
-use std.http_server.h2_async_dispatch.{H2AsyncDispatch}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
 use std.http_server.response.{build_error}
 use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig}
 use std.http_server.worker_wire.{tls_seal_alert_record}
@@ -74,8 +74,18 @@ impl Worker:
         The completion signal on the inbox channel is scalar (job_id only),
         so the response payload crosses through this store; the delivering
         loop claims it with the job identity that announced it.
+        Park before the signal: an answer parked after it is never claimed.
         """
         self.async_response_by_job[job_id] = response
+
+    me _start_async_job(job_id: i64, location: LocationConfig, request: HttpRequestData) -> bool:
+        if not self.async_running.start(job_id, request):
+            return false
+        val accepted = self.handler_registry.submit_async(
+            location.handler_type, job_id, self.async_inbox.id(), request, location)
+        if not accepted:
+            self.async_running.end(job_id)
+        accepted
 
     pub(package) me submit_async_location(fd: i64, location: LocationConfig,
                                           request: HttpRequestData, now: i64):
@@ -92,13 +102,11 @@ impl Worker:
             return
         self.async_job_seq = self.async_job_seq + 1
         val job_id = self.async_job_seq
-        val inbox_id = self.async_inbox.id()
-        val accepted = self.handler_registry.submit_async(
-            location.handler_type, job_id, inbox_id, request, location)
+        val accepted = self._start_async_job(job_id, location, request)
         if not accepted:
             self.send_error(fd, 503, "Async handler service unavailable", now)
             return
-        self.submit_async_handler(fd, job_id, inbox_id)
+        self.submit_async_handler(fd, job_id, self.async_inbox.id())
 
     @allow(primitive_api)  # reason: package-internal Worker H2 socket fd and stream_id matching H1 sibling methods
     pub(package) me submit_h2_async_location(fd: i64, stream_id: i64,
@@ -108,15 +116,14 @@ impl Worker:
 
         Binds (fd, stream_id) in h2_async_dispatch so multiplexed streams
         deliver their answers independently. Rejects duplicate stream
-        submissions or submitter refusal cleanly.
+        submissions, too many jobs of the connection and
+        submitter refusal cleanly.
         """
         self.async_job_seq = self.async_job_seq + 1
         val job_id = self.async_job_seq
         if not self.h2_async_dispatch.register(job_id, fd, stream_id, request):
             return false
-        val inbox_id = self.async_inbox.id()
-        val accepted = self.handler_registry.submit_async(
-            location.handler_type, job_id, inbox_id, request, location)
+        val accepted = self._start_async_job(job_id, location, request)
         if not accepted:
             self.h2_async_dispatch.remove(job_id)
             self.async_response_by_job.remove(job_id)
@@ -138,14 +145,16 @@ impl Worker:
         and their stale signals are dropped. A completed job without a
         parked response fails closed on the still-open connection.
         """
+        self.async_running.end(job_id)
+        # Taken out first: the answer of a job whose client is gone is dropped.
+        val parked = self.async_response_by_job.contains_key(job_id)
+        val response = if parked:
+            self.async_response_by_job[job_id]
+        else:
+            build_error(503, "Async handler service unavailable")
+        self.async_response_by_job.remove(job_id)
         if self.h2_async_dispatch.contains(job_id):
             val entry_opt = self.h2_async_dispatch.remove(job_id)
-            val response = if self.async_response_by_job.contains_key(job_id):
-                val parked = self.async_response_by_job[job_id]
-                self.async_response_by_job.remove(job_id)
-                parked
-            else:
-                build_error(503, "Async handler service unavailable")
             if val entry = entry_opt:
                 self.deliver_h2_async_response(entry.connection_id, entry.stream_id, entry.request, response, now)
             return
@@ -154,9 +163,7 @@ impl Worker:
         val fd = self.async_fd_by_job[job_id]
         if not self.complete_async_handler(fd, job_id):
             return
-        if self.async_response_by_job.contains_key(job_id):
-            val response = self.async_response_by_job[job_id]
-            self.async_response_by_job.remove(job_id)
+        if parked:
             self.send_response(fd, response, now)
         else:
             self.send_error(fd, 503, "Async handler service unavailable", now)
@@ -240,6 +247,7 @@ impl Worker:
         self.tls_sessions = {}
         self.tls_rx_streams = {}
         self.async_job_by_fd = {}
+        self.async_running = RunningAsyncJobs.none()
         self.async_channel_by_fd = {}
         self.async_fd_by_job = {}
         self.async_response_by_job = {}

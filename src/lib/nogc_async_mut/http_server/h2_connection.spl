@@ -61,6 +61,8 @@ val H2_HPACK_TABLE_BYTES: i64 = 4096
 val H2_MAX_CONTINUATIONS: i64 = 64
 # Frames that cost the client nothing, see H2IdleFrames.
 val H2_MAX_IDLE_FRAMES: i64 = 1000
+# Requests that the client resets before they are answered, in the period of H2IdleFrames.
+val H2_MAX_RESETS: i64 = 500
 val H2_MAX_WINDOW: i64 = 2147483647
 
 # ============================================================================
@@ -101,6 +103,9 @@ class H2Connection:
     # ignored, not answered again.
     quiet_stream_id: i64
     idle: H2IdleFrames
+    resets: H2IdleFrames
+    # The worker waits for bytes of the client.
+    reading: bool
 
     # Body bytes of one request, and of all that are not answered yet
     max_body: i64
@@ -159,6 +164,8 @@ class H2Connection:
             continuations: 0,
             quiet_stream_id: 0,
             idle: H2IdleFrames.of(H2_MAX_IDLE_FRAMES, now),
+            resets: H2IdleFrames.of(H2_MAX_RESETS, now),
+            reading: false,
             max_body: MAX_BODY_SIZE as i64,
             max_connection_body: 2 * (MAX_BODY_SIZE as i64),
             peer_max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
@@ -823,6 +830,10 @@ class H2Connection:
 
     me handle_rst_stream(rf: H2RstStreamFrame):
         """Process a RST_STREAM — forget the stream and its request."""
+        if self.streams.contains_key(rf.stream_id):
+            self.resets.count(self.last_activity)
+            if self.resets.too_many():
+                self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
         self._forget_stream(rf.stream_id)
         self.quiet_stream_id = rf.stream_id
 
