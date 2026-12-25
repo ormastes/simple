@@ -641,9 +641,16 @@ impl HirLowering:
                         found_type = None
                     if bound_name == name:
                         val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
                         if val declared_bound = bound_type_opt:
-                            found_type = Some(self.lower_type(declared_bound))
-                        else:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
                             val init_expr: Expr = init
                             found_type = self.tuple_element_hir_type_v1(init_expr, stmts, si, params, depth + 1)
                 case StmtKind.Var(bound_name, bound_type, init):
@@ -652,9 +659,16 @@ impl HirLowering:
                         found_type = None
                     if bound_name == name:
                         val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
                         if val declared_bound = bound_type_opt:
-                            found_type = Some(self.lower_type(declared_bound))
-                        else:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
                             val init_opt: Expr? = init
                             if val init_e = init_opt:
                                 found_type = self.tuple_element_hir_type_v1(init_e, stmts, si, params, depth + 1)
@@ -1723,12 +1737,10 @@ impl HirLowering:
             case ExprKind.MatchCase(scrutinee, arms):
                 val scrut_expr: Expr = scrutinee
                 var acc = self.scan_ast_expr_for_returns(scrut_expr, params)
-                # An arm pattern can bind any name; no parameter keeps its type there.
-                val arm_params: [Param] = tuple_scan_shadow_v1(params, "*")
                 for raw_arm in arms:
                     val arm: MatchArm = raw_arm
                     # ANY-transport: rebind scan results before the by-value merge (cycle-62).
-                    val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(arm.body, arm_params)
+                    val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(arm.body, tuple_scan_arm_params_v1(params, arm.pattern))
                     val merge_result: ReturnScan = merge_return_scan(acc, merge_arg_1)
                     acc = merge_result
                     if arm.has_guard:
@@ -1985,3 +1997,18 @@ fn tuple_scan_block_params_v1(b: Block, params: [Param]) -> [Param]:
         if bound != "":
             scoped = tuple_scan_shadow_binder_v1(scoped, bound)
     scoped
+
+fn tuple_scan_arm_params_v1(params: [Param], pattern: Pattern) -> [Param]:
+    """`params` for the body of a match arm with this pattern.
+
+    A wildcard, a literal and a range bind nothing; a plain name binds
+    itself. The names of any other pattern are not listed here, so such an
+    arm hides every parameter.
+    """
+    match pattern.kind:
+        case PatternKind.Wildcard: return params
+        case PatternKind.Literal(_): return params
+        case PatternKind.Range(_, _, _): return params
+        case PatternKind.Binding(name, _): return tuple_scan_shadow_binder_v1(params, name)
+        case _: ()
+    tuple_scan_shadow_v1(params, "*")
