@@ -1958,7 +1958,7 @@ impl MirLowering:
                     val right_is_read = match right.kind:
                         case HirExprKind.MethodCall(_, _, _, _): true
                         case _: false
-                    left_is_scalar = not right_is_read and self.presence_word_bit(left_local.id) < 0 and not self.current_fn_is_class_erased_container_method_v1()
+                    left_is_scalar = not right_is_read and self.presence_word_bit(left_local.id) < 0
                 case _: ()
             if left_is_scalar:
                 if self.enum_payload_is_builtin_none(right):
@@ -4762,14 +4762,17 @@ impl MirLowering:
             if val erased_value_hir = dict_value_hir_type:
                 # A value of type `Any` keeps its tag too, in every function.
                 val any_value = erased_value_hir.kind == HirTypeKind.Any and _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64)
-                # So does a `T` in a free generic body: the caller decodes the payload of
-                # its `T?`.
-                if as_option and (any_value or (not self.current_fn_is_method and self.hir_type_is_bare_type_param(erased_value_hir))):
+                # So does a `T` in a free generic body or an `#erased-dict-class`
+                # method: the caller decodes the bare `-> T` or `-> T?` result
+                # once `T` is concrete, avoiding integer-shift corruption of
+                # records, floats, u64, and text handles.
+                val keep_erased_dict_word = self.current_fn_uses_tagged_type_param_v1() and self.hir_type_is_bare_type_param(erased_value_hir)
+                if as_option and (any_value or keep_erased_dict_word):
                     # A miss is the nil word, which no tagged value equals.
                     self.mark_runtime_value_local(get_local.id)
                     self.remember_local_hir_type(get_local.id, HirType(kind: HirTypeKind.Optional(erased_value_hir), span: base.span), 0, 0)
                     return get_local
-                if not as_option and (any_value or (not self.current_fn_is_method and self.hir_type_is_bare_type_param(erased_value_hir))):
+                if not as_option and (any_value or keep_erased_dict_word):
                     self.mark_runtime_value_local(get_local.id)
                     self.remember_local_hir_type(get_local.id, erased_value_hir, 0, 0)
                     return get_local
@@ -6481,6 +6484,19 @@ impl MirLowering:
                     candidates.push(bare_owner)
         candidates
 
+    fn hir_field_fn_mentions_type_param_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Function(params, ret, _):
+                for p in params:
+                    if self.hir_type_mentions_type_param(p, self.symbols) or self.hir_field_fn_mentions_type_param_v1(p):
+                        return true
+                return self.hir_type_mentions_type_param(ret, self.symbols) or self.hir_field_fn_mentions_type_param_v1(ret)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                return self.hir_field_fn_mentions_type_param_v1(inner)
+            case HirTypeKind.Dict(k, v) | HirTypeKind.Result(k, v):
+                return self.hir_field_fn_mentions_type_param_v1(k) or self.hir_field_fn_mentions_type_param_v1(v)
+            case _: return false
+
     fn owner_is_erased_dict_class_v1(owner: text) -> bool:
         if owner == "":
             return false
@@ -6491,6 +6507,9 @@ impl MirLowering:
                 var has_dict_t = false
                 var has_other_t = false
                 for f in fields:
+                    if self.hir_field_fn_mentions_type_param_v1(f):
+                        has_other_t = true
+                        continue
                     val kv = self.hir_dict_key_value_types_v1(f)
                     if kv.len() == 2:
                         val dk = kv[0]
@@ -6658,6 +6677,22 @@ impl MirLowering:
             case None: ()
         self.is_class_erased_container_fn_v1(self.current_fn_is_method, active_sym)
 
+    fn current_fn_is_erased_dict_class_method_v1() -> bool:
+        if not self.current_fn_is_method:
+            return false
+        var active_sym: SymbolId = SymbolId(id: -1)
+        val b_cur = self.builder
+        match b_cur.current_function:
+            case Some(cf): active_sym = cf.symbol
+            case None: ()
+        self.method_owner_is_erased_dict_class_v1(active_sym)
+
+    fn current_fn_uses_tagged_type_param_v1() -> bool:
+        """True when bare `T` values in the current function use the tagged
+        RuntimeValue ABI (free generic functions, static generic functions, and
+        methods of `#erased-dict-class` generic classes)."""
+        not self.current_fn_is_method or self.current_fn_is_erased_dict_class_method_v1()
+
     me decode_class_erased_raw_value_v1(raw: LocalId, concrete_type: HirType) -> LocalId:
         """Inverse of adapt_class_erased_raw_operands_v1 for class-erased bare `T`
         method/field results: bitcast f64/f32 bits, decode bool/text handles,
@@ -6744,7 +6779,13 @@ impl MirLowering:
                 var types: [HirType] = []
                 var index = 0
                 while index < flags.byte_len():
-                    val kind = if flags.substring(index, index + 1) == "1": HirTypeKind.TypeParam("__erased_scalar_slot__", []) else: HirTypeKind.Error
+                    val ch = flags.substring(index, index + 1)
+                    val kind = if ch == "1":
+                        HirTypeKind.TypeParam("__erased_scalar_slot__", [])
+                    elif ch == "2":
+                        HirTypeKind.Optional(HirType(kind: HirTypeKind.TypeParam("__erased_scalar_slot__", []), span: found_sym.span))
+                    else:
+                        HirTypeKind.Error
                     types.push(HirType(kind: kind, span: found_sym.span))
                     index = index + 1
                 return types
@@ -6788,17 +6829,9 @@ impl MirLowering:
         []
 
     me box_erased_scalar_arg_v1(local: LocalId) -> LocalId:
-        """Encode an i64/u64 argument bound to an erased `T` slot; every other
-        kind (text, records, bool, narrower ints, already tagged words) keeps
-        its existing representation."""
-        if self.local_is_str(local) or self.box_runtime_value_local_is_record(local):
-            return local
-        val slot_type = self.local_mir_type_of(local)
-        if val present_type = slot_type:
-            match present_type.kind:
-                case MirTypeKind.I64 | MirTypeKind.U64: return self.box_runtime_value(local)
-                case _: ()
-        local
+        """Encode any argument bound to an erased `#erased-dict-class` `T` slot
+        into the tagged RuntimeValue ABI shared with free generic calls."""
+        self.box_runtime_generic_argument_v1(local)
 
     me resolved_call_hir_param_types(symbol: SymbolId) -> [HirType]:
         val sym = self.symbols.get_symbol_raw(symbol.id)
@@ -7067,6 +7100,17 @@ impl MirLowering:
                     fallback = Some(expr_ty)
         fallback
 
+    me decode_erased_tagged_bare_result_v1(local: LocalId, inst_return: HirType) -> LocalId:
+        """Decode a tagged RuntimeValue returned from an erased bare `-> T`
+        method or static function into its instantiated concrete type."""
+        match inst_return.kind:
+            case HirTypeKind.Named(sym, _):
+                if val present = self.symbols.get_symbol_raw(sym.id):
+                    if present.kind == SymbolKind.Struct or present.kind == SymbolKind.Class:
+                        return self.decode_class_erased_raw_value_v1(local, inst_return)
+            case _: ()
+        self.decode_runtime_value(local, self.lower_type(inst_return))
+
     me coerce_erased_bare_method_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
         var was_bare_param = false
         match raw_return.kind:
@@ -7078,9 +7122,9 @@ impl MirLowering:
             return local
         if self.method_owner_is_erased_dict_class_v1(method_id):
             # Dict-backed `#erased-dict-class` bare `-> T` methods (e.g.
-            # `Bag<T>.take -> T`) return a tagged RuntimeValue word; decode
-            # once at the concrete call site.
-            return self.decode_runtime_value(local, self.lower_type(inst_return))
+            # `Bag<T>.take -> T`, `Opt<T>.at -> T`) return a tagged RuntimeValue
+            # word; decode once at the concrete call site.
+            return self.decode_erased_tagged_bare_result_v1(local, inst_return)
         if self.is_runtime_value_local(local.id):
             return local
         val mir_ty = self.local_mir_type_of(local) ?? MirType.unit()
@@ -7090,39 +7134,171 @@ impl MirLowering:
             return self.decode_runtime_value(local, self.lower_type(inst_return))
         self.decode_class_erased_raw_value_v1(local, inst_return)
 
-    me decode_erased_dict_float_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
-        """`T?` of a method over `Dict<K, T>` with `T` = f64 or f32: the payload is the
-        word the dict stored (a boxed float), because the erased body does not know `T`.
-        Decode it here, where `T` is known. A method with `T` in a parameter is left alone:
-        a float argument arrives there as plain bits, so its `T?` may hold them too.
+    me decode_erased_tagged_opt_result_v1(local: LocalId, inst_return: HirType) -> LocalId:
+        """Decode an Option handle whose Some payload is a tagged RuntimeValue
+        into the canonical concrete Option layout for `inst_return`."""
+        var payload = inst_return
+        match inst_return.kind:
+            case HirTypeKind.Optional(inner): payload = inner
+            case _: return local
+        if self.hir_type_mentions_type_param(payload, self.symbols):
+            return local
+        var decode_type = MirType.i64()
+        var is_float = false
+        var is_bool = false
+        match payload.kind:
+            case HirTypeKind.Int(64, false):
+                # Canonical Option<u64> keeps its boxed HeapUInt RuntimeValue.
+                self.option_value_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+                return local
+            case HirTypeKind.Str:
+                self.option_value_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+                return local
+            case HirTypeKind.Named(named_sym, _):
+                val rec_layout = self.optional_payload_struct_name(payload)
+                if not self.bitfield_map.has(named_sym.id) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, named_sym.id) < 0 and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
+                    if rec_layout != "" and not self.struct_value_syms.contains(local.id):
+                        self.struct_value_syms[local.id] = rec_layout
+                    self.option_value_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
+                    return local
+                return local
+            case HirTypeKind.Int(_, _):
+                decode_type = self.lower_type(payload)
+            case HirTypeKind.Float(_):
+                decode_type = MirType.f64()
+                is_float = true
+            case HirTypeKind.Bool:
+                decode_type = MirType.bool()
+                is_bool = true
+            case HirTypeKind.Char:
+                decode_type = MirType(kind: MirTypeKind.Char)
+            case _:
+                return local
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val ctor_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_alloc(MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(local))
+        val is_some_res = b.emit_call(is_some_op, [mir_operand_copy(local)], MirType.bool())
+        if is_some_res == None:
+            self.builder = b
+            return local
+        val some_block = b.new_block(Some("erased_dict_opt_decode_some"))
+        val merge_block = b.new_block(Some("erased_dict_opt_decode_merge"))
+        b.terminate_if(mir_operand_copy(is_some_res.unwrap()), some_block, merge_block)
+        b.switch_to_block(some_block)
+        val tagged_res = b.emit_call(unwrap_op, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        if tagged_res == None:
+            var b_abort = self.builder
+            b_abort.terminate_goto(merge_block)
+            b_abort.switch_to_block(merge_block)
+            self.builder = b_abort
+            return local
+        var decoded = if is_bool:
+            self.enum_payload_value(tagged_res.unwrap(), decode_type)
+        else:
+            self.decode_runtime_value(tagged_res.unwrap(), decode_type)
+        var d = self.builder
+        if is_float:
+            decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
+        elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
+            decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
+        val enum_id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(enum_id_i32, MirConstValue.Int(1), MirType(kind: MirTypeKind.I32))
+        val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+        d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+        val rebuilt = d.emit_call(ctor_op, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded)], MirType.i64())
+        if val rebuilt_local = rebuilt:
+            d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_local))
+        d.terminate_goto(merge_block)
+        d.switch_to_block(merge_block)
+        val merged = d.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = d
+        self.option_value_locals[merged.id] = true
+        self.mark_runtime_value_local(merged.id)
+        merged
+
+    me decode_erased_dict_opt_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
+        """`T?` of an `#erased-dict-class` method: its Some payload is a tagged
+        RuntimeValue word (from dict.get, dict[k], dict.values(), or a tagged
+        `T`/`T?` parameter). Decode it here once `T` is concrete.
+        native_generic_class_method_some_of_local_times_eight_2026-12-25,
         native_generic_class_dict_get_float_or_record_2026-12-25"""
         match raw_return.kind:
             case HirTypeKind.Optional(raw_inner):
                 if not self.hir_type_is_bare_type_param(raw_inner): return local
-            case _: return local
-        var payload = raw_return
-        match inst_return.kind:
-            case HirTypeKind.Optional(inner): payload = inner
-            case _: return local
-        match payload.kind:
-            case HirTypeKind.Float(_): ()
             case _: return local
         var stored_word = false
         if val method_sym = self.symbols.get_symbol_raw(method_id.id):
             val sym_name = method_sym.name
             stored_word = (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name)) ?? "") == "1" or (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name.replace("::", "."))) ?? "") == "1"
         if not stored_word: return local
-        val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_unwrap_or_self"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        var b = self.builder
-        # The stored word, or the nil word 3 for a miss.
-        val stored = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
-        self.builder = b
-        if val word = stored:
-            val at = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: payload, span: payload.span)
-            return self.dict_get_f64_option_handle(at, word, self.lower_type(payload), Some(payload))
+        self.decode_erased_tagged_opt_result_v1(local, inst_return)
+
+    me remember_static_method_call_hir_return_v1(local: LocalId, method_id: SymbolId, args: [HirCallArg], param_types: [HirType], arg_operands: [MirOperand]) -> LocalId:
+        val raw_ret_opt = self.resolved_call_hir_return_type(method_id)
+        if val raw_ret = raw_ret_opt:
+            var is_bare_tp = false
+            var is_opt_tp = false
+            match raw_ret.kind:
+                case HirTypeKind.TypeParam(_, _): is_bare_tp = true
+                case HirTypeKind.Optional(opt_inner):
+                    is_opt_tp = self.hir_type_is_bare_type_param(opt_inner)
+                case _: ()
+            if (is_bare_tp or is_opt_tp) and param_types.len() > 0:
+                val tp_names = self.hir_type_param_names_into(raw_ret, self.symbols, [])
+                if tp_names.len() > 0:
+                    var bindings: Dict<text, HirType> = {}
+                    var idx = 0
+                    while idx < args.len() and idx < param_types.len():
+                        val call_arg: HirCallArg = args[idx]
+                        var actual_opt = self.enum_match_expr_type(call_arg.value)
+                        if actual_opt == None and call_arg.value.has_type_ and call_arg.value.type_ != None:
+                            match call_arg.value.type_.kind:
+                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                case _: actual_opt = Some(call_arg.value.type_)
+                        if actual_opt == None and idx < arg_operands.len():
+                            match arg_operands[idx].kind:
+                                case MirOperandKind.Copy(al) | MirOperandKind.Move(al):
+                                    val from_local = self.construct_field_source_hir_type(call_arg.value, al, call_arg.value.span)
+                                    match from_local.kind:
+                                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                        case _: actual_opt = Some(from_local)
+                                case _: ()
+                        if val actual_ty = actual_opt:
+                            bindings = self.bind_struct_type_params(param_types[idx], actual_ty, tp_names, bindings)
+                        idx = idx + 1
+                    var bound_args: [HirType] = []
+                    var all_bound = true
+                    for tp_name in tp_names:
+                        if bindings.has(tp_name):
+                            bound_args.push(bindings[tp_name])
+                        else:
+                            all_bound = false
+                    if all_bound:
+                        val inst_ret = self.substitute_struct_type_params(raw_ret, tp_names, bound_args)
+                        if not self.hir_type_mentions_type_param(inst_ret, self.symbols):
+                            val decoded = if is_bare_tp:
+                                self.decode_erased_tagged_bare_result_v1(local, inst_ret)
+                            else:
+                                self.decode_erased_tagged_opt_result_v1(local, inst_ret)
+                            self.remember_call_hir_return_with_override_v1(decoded, method_id, Some(inst_ret), false)
+                            return decoded
+        self.remember_call_hir_return(local, method_id)
         local
 
     me remember_method_call_hir_return_operands_v1(local: LocalId, symbol: SymbolId, operands: [MirOperand], receiver_expr: HirExpr?) -> LocalId:
@@ -7140,7 +7316,7 @@ impl MirLowering:
         if val ret_ty = raw_ret:
             val inst_ty = self.instantiate_method_return_hir_v1(symbol, ret_ty, recv_ty)
             val bare = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
-            val coerced = self.decode_erased_dict_float_result_v1(bare, symbol, ret_ty, inst_ty)
+            val coerced = self.decode_erased_dict_opt_result_v1(bare, symbol, ret_ty, inst_ty)
             var suppress_raw_tp_override = false
             match ret_ty.kind:
                 case HirTypeKind.TypeParam(_, _):
@@ -12549,7 +12725,7 @@ impl MirLowering:
                         ()
                     elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
-                    elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
+                    elif not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
                     else:
                         left_value = self.enum_payload_value(left_value, result_type)
@@ -12797,7 +12973,7 @@ impl MirLowering:
                     match expr_type.kind:
                         case HirTypeKind.Optional(exists_scalar_inner):
                             match exists_scalar_inner.kind:
-                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.TypeParam(_, _):
                                     result_type = MirType.i64()
                                 case _: ()
                         case _: ()
@@ -12832,7 +13008,7 @@ impl MirLowering:
                 if val exists_inner_type = self.option_inner_hir_type_for_local(base, base_local):
                     if self.native_trait_owner_for_type(exists_inner_type) != "":
                         exists_nominal_payload = true
-                    if not self.current_fn_is_method and not self.native_trait_concrete_option_locals.contains(base_local.id) and self.hir_type_is_bare_type_param(exists_inner_type):
+                    if self.current_fn_uses_tagged_type_param_v1() and not self.native_trait_concrete_option_locals.contains(base_local.id) and self.hir_type_is_bare_type_param(exists_inner_type):
                         exists_inner_is_erased_tp = true
                     if exists_inner_type.kind == HirTypeKind.Any:
                         exists_inner_is_erased_tp = true
@@ -13196,7 +13372,7 @@ impl MirLowering:
                 if uw_inner_type == None:
                     uw_inner_type = self.unwrap_concrete_fallback_hir_type_v1(base, uw_base_local)
                 val bang_of_any = self.option_payload_is_any_v1(uw_inner_type)
-                val is_erased_type_param_bang = bang_of_any or (not self.current_fn_is_method and
+                val is_erased_type_param_bang = bang_of_any or (self.current_fn_uses_tagged_type_param_v1() and
                     not self.native_trait_concrete_option_locals.contains(uw_base_local.id) and
                     uw_inner_type != None and
                     self.hir_type_is_bare_type_param(uw_inner_type ?? HirType(kind: HirTypeKind.Error, span: base.span)))
