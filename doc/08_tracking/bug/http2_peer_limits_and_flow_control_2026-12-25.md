@@ -14,6 +14,7 @@ Follows `http_streams_limits_and_whole_requests_2026-12-25`. All results were me
 | INITIAL_WINDOW_SIZE of the client | ignored | applies to new and open streams |
 | a window above 2147483647 | ignored | FLOW_CONTROL_ERROR: RST_STREAM for a stream, GOAWAY for the connection |
 | SETTINGS, PING, PRIORITY, RST_STREAM, WINDOW_UPDATE or GOAWAY of a wrong length | GOAWAY PROTOCOL_ERROR | GOAWAY FRAME_SIZE_ERROR |
+| GOAWAY of a client while an answer waits for its window | the connection is closed at once | closed when each request has its answer |
 | asynchronous worker: answers and GOAWAY queued in one batch, then the end | the connection is closed first, nothing arrives | sent, then closed; a client that takes nothing is closed after the write timeout |
 | asynchronous worker: a request in the same segment as the preface | waits until the client sends more | handled at once |
 
