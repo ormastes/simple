@@ -10502,6 +10502,7 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
  * Twin: Rust runtime value/collections.rs. */
 #define RT_MUT_PARAM_MAX 64
 static _Thread_local int64_t rt_mut_param_values[RT_MUT_PARAM_MAX];
+static _Thread_local unsigned char rt_mut_param_left[RT_MUT_PARAM_MAX];
 
 static int64_t* rt_mut_param_slot(int64_t index) {
     if (index < 0 || index >= RT_MUT_PARAM_MAX) {
@@ -10511,9 +10512,23 @@ static int64_t* rt_mut_param_slot(int64_t index) {
     return &rt_mut_param_values[index];
 }
 
-void rt_mut_param_set(int64_t index, int64_t value) { *rt_mut_param_slot(index) = value; }
+void rt_mut_param_set(int64_t index, int64_t value) {
+    *rt_mut_param_slot(index) = value;
+    rt_mut_param_left[index] = 1;
+}
 
-int64_t rt_mut_param_take(int64_t index) { return *rt_mut_param_slot(index); }
+/* Once per value. None means that the callee wrote in the caller's own block
+ * and the caller did not know it: the value of an earlier call must never be
+ * stored. */
+int64_t rt_mut_param_take(int64_t index) {
+    int64_t value = *rt_mut_param_slot(index);
+    if (!rt_mut_param_left[index]) {
+        fprintf(stderr, "Runtime error: the called function left no new value for `&mut` parameter %lld.\n", (long long)index + 1);
+        exit(70);
+    }
+    rt_mut_param_left[index] = 0;
+    return value;
+}
 
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR
  * lowering (switch_operators_calls.spl). rt_string_to_int above requires an
