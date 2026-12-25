@@ -7,6 +7,8 @@
 #
 # Env: OUT (default build/verify/llvm-32bit-slots), CLANG, LLD, QEMU_ARM,
 #      QEMU_RISCV32, SIMPLE_LLVM_PATH, LANES (default: all six).
+# LANES="x86 v-x86" runs x86_32; it needs QEMU_I386, and
+# QEMU_I386_ARGS="-L <dir>" when SeaBIOS is not where QEMU looks for it.
 # A run counts only with every check of its case file: 58 (slot_cases), 21 (value_cases).
 # Last stdout line:
 #   PASS - <n> run(s) executed, 0 failed     exit 0
@@ -46,8 +48,12 @@ for lane in $LANES; do
                qemu="$QEMU_ARM -machine virt -cpu cortex-a15" ;;
         rv32)  triple=riscv32-unknown-none; cflags="--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32"; base=0x80000000
                qemu="$QEMU_RISCV32 -machine virt -bios none" ;;
+        x86)  [ -x "${QEMU_I386:=$(command -v qemu-system-i386)}" ] || err "qemu-system-i386 is missing"
+               triple=i686-unknown-none; cflags="--target=i686-unknown-none-elf"; base=0x100000
+               qemu="$QEMU_I386 -machine pc -cpu qemu32,+sse2 -vga none ${QEMU_I386_ARGS:-}" ;;
         *) err "unknown lane $lane" ;;
     esac
+    io="-serial none -semihosting-config enable=on,target=native"; [ "$kind" = x86 ] && io="-serial stdio -no-reboot"
     obj=$OUT/$lane.o
     rm -f "$obj"
     SIMPLE_LIB="$ROOT/src" "$SIMPLE_BIN" native-build --backend llvm $sources --entry-closure \
@@ -74,7 +80,7 @@ for lane in $LANES; do
         if [ "$kind" = host ]; then
             timeout 20 "$exe" >"$log" 2>&1; rc=$?
         else
-            timeout 20 $qemu -m 128M -nic none -nographic -monitor none -serial none -semihosting-config enable=on,target=native \
+            timeout 20 $qemu -m 128M -nic none -nographic -monitor none $io \
                 -kernel "$exe" >"$log" 2>&1 </dev/null; rc=$?
         fi
         runs=$((runs + 1))
