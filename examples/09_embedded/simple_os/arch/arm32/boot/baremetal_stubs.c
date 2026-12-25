@@ -127,6 +127,7 @@ typedef struct {
 } RuntimeString;
 
 #define HEAP_STRING 1
+#include "../../common/boot/baremetal_text_letters.h"
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
@@ -405,6 +406,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
        len_val is the raw byte count, data is a raw pointer. */
     int32_t len = len_val;
     if (len < 0 || len > 0x100000) return NIL_VALUE;
+    if (len_val == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -854,12 +856,14 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
     return e->payload;
 }
 
-#define S0(n) RuntimeValue n(void) { return 0; }
-#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; return 0; }
-#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return 0; }
-#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return 0; }
-#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; return 0; }
-#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+/* A function that has no body here must not answer: 0 would be taken for a result. */
+static __attribute__((noreturn, cold)) void not_written(const char *name);
+#define S0(n) RuntimeValue n(void) { not_written(#n); }
+#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; not_written(#n); }
+#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; not_written(#n); }
+#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; not_written(#n); }
+#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; not_written(#n); }
+#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; not_written(#n); }
 
 #define V0(n) void n(void) {}
 #define V1(n) void n(RuntimeValue a) { (void)a; }
@@ -963,7 +967,7 @@ S2(rt_map_remove) S1(rt_map_keys) S1(rt_map_values)
 S1(rt_map_entries) S1(rt_map_len) S1(rt_map_clear)
 S1(rt_map_clone) S2(rt_map_merge) S2(rt_map_for_each)
 
-S1(rt_file_read) S2(rt_file_write) S1(rt_file_exists) S1(rt_file_delete)
+S1(rt_file_read) S2(rt_file_write) S1(rt_file_delete)
 S2(rt_file_append) S1(rt_file_size) S2(rt_file_copy) S2(rt_file_move)
 S2(rt_file_rename) S1(rt_file_is_dir) S1(rt_file_is_file)
 S1(rt_file_read_bytes) S2(rt_file_write_bytes) S1(rt_file_stat) S1(rt_file_realpath)
@@ -975,7 +979,7 @@ S0(rt_dir_cwd) S1(rt_dir_chdir) S0(rt_dir_home) S0(rt_dir_temp)
 S2(rt_process_run) S3(rt_process_run_timeout) S1(rt_process_spawn)
 S1(rt_process_kill) S1(rt_process_wait) S0(rt_process_pid)
 S1(rt_cli_get_args) S0(rt_cli_args) S0(rt_exit_code)
-S1(rt_exit) S1(rt_env_get) S2(rt_env_set) S0(rt_env_all)
+S1(rt_exit) S2(rt_env_set) S0(rt_env_all)
 
 S1(rt_math_sqrt) S1(rt_math_sin) S1(rt_math_cos) S1(rt_math_tan)
 S1(rt_math_asin) S1(rt_math_acos) S1(rt_math_atan) S2(rt_math_atan2)
@@ -1023,8 +1027,23 @@ S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
 #include "../../common/boot/baremetal_panic.h"
+
+static void not_written(const char *name)
+{
+    panic_begin("[PANIC] this kernel has no ");
+    serial_puts(name);
+    panic_halt();
+}
+
+/* These answer rightly without a body: nothing collects garbage, no file system of a host
+ * is there, and no environment. */
+RuntimeValue rt_gc_collect(void) { return 0; }
+RuntimeValue rt_gc_disable(void) { return 0; }
+RuntimeValue rt_gc_enable(void) { return 0; }
+RuntimeValue rt_file_exists(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_env_get(RuntimeValue name) { (void)name; return NIL_VALUE; }
 S0(rt_debug_break)
-S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
+S0(rt_gc_stats)
 S1(rt_typeof)
 
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
