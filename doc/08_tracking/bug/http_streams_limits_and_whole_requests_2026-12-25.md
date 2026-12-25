@@ -6,9 +6,8 @@ Follows `http_streams_served_again_and_length_readers_2026-12-24`. All results w
 
 ## Both HTTP/2 servers
 
-- **Header list.** A block may name a stored field many times, so a small block can stand for a very long list.
-  The limit of the list applied only after the whole list had been built. `hpack_decode_bounded` counts while it
-  decodes: above the limit it keeps no field, but it reads the block to its end, so that the header table stays the
+- **Header list.** The limit of the list applied only after the whole list had been built. `hpack_decode_bounded`
+  counts while it decodes: above the limit it keeps no field, but it reads the block to its end, so that the header table stays the
   client's and the connection can go on.
 - **CONTINUATION frames** without content did not count for any limit. More than 64 for one block, empty or not, end the
   connection with ENHANCE_YOUR_CALM; four full ones hold the largest block.
@@ -33,14 +32,15 @@ Follows `http_streams_served_again_and_length_readers_2026-12-24`. All results w
   too late, and the window of a stream was never given back: a body above 65535 bytes stopped at this server. Now it
   gives both back.
 - An empty DATA frame was answered with a WINDOW_UPDATE of 0, which is an error. A frame above the window and data
-  on a stream that was never opened end the connection. Padding is no longer taken for a part of the body.
+  on a stream that was never opened end the connection. A protocol error is reported as PROTOCOL_ERROR, not as
+  INTERNAL_ERROR. Padding is no longer taken for a part of the body.
 
 ## QUIC and HTTP/3 (`nogc_async_mut/quic`, `nogc_async_mut/io/quic`)
 
 - Data that the client sent again was appended again, and data behind a gap was taken as if nothing were missing.
   Now a stream takes each byte once and in order.
 - The server reported a request with its first piece and never reported the rest of the body. Now it reports the
-  request when the stream has ended, with the whole body. A stream that ends inside a frame gives no request.
+  request when the stream has ended, with its whole text body. A stream that ends inside a frame gives no request.
 
 ## Synchronous proxy (`nogc_sync_mut/http_server/proxy.spl`)
 
