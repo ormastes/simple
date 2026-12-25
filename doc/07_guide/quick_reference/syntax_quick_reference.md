@@ -1695,7 +1695,8 @@ x + a ?? b      # error: write x + (a ?? b) or (x + a) ?? b
 ```
 
 An operator expression (arithmetic, bit operator, range, unary operator)
-directly left of `??` needs parentheses. The Rust seed still reads these forms
+directly left of `??` needs parentheses, also in a chain: `a ?? b + c ?? d` is
+an error. A dereference may stand there: `*p ?? b` is `(*p) ?? b`. The Rust seed still reads these forms
 in another way (`seed_reads_coalesce_with_other_precedence_2026-12-25`), so
 write parentheses in code that the seed also runs.
 
