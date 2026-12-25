@@ -1,0 +1,111 @@
+#!/bin/sh
+# x86_64 baremetal block-copy contract: simpleos_array_append_block,
+# rt_array_slice, rt_slice (stride 1), and rt_array_concat for BYTE_PACKED,
+# WORDS_PACKED, and tagged slot arrays (including self-concat, mixed kinds,
+# write isolation, overflow aborts, and zero-push verification).
+#   x86_64_block_copy_contract_test.shs [root of the sources to test]
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "${1:-$root}"
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-block-copy.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+boot=examples/09_embedded/simple_os/arch/x86_64/boot
+common=examples/09_embedded/simple_os/arch/common
+S=$boot/baremetal_stubs.c
+X=$boot/rt_extras.c
+
+need() {
+    awk -v n="$1" '
+        !on && ($0 ~ ("^(static )?(inline )?[A-Za-z_].*[ *]" n "\\(") || $0 ~ ("^#define " n "[ (]")) && $0 !~ /;[ \t]*(\/\*.*)?$/ { on = 1 }
+        on { print }
+        on && (/^}/ || (/^#define/ && !/\\$/)) { exit }
+    ' "$2" > "$work/b"
+    if [ ! -s "$work/b" ]; then
+        echo "FAIL $1 has no definition in $2" >&2
+        exit 1
+    fi
+    cat "$work/b"
+}
+
+body() {
+    awk -v n="$1" '
+        !on && $0 ~ ("^(static )?(inline )?[A-Za-z_].*[ *]" n "\\(") && $0 !~ /;[ \t]*(\/\*.*)?$/ { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$2" > "$work/b"
+    if [ ! -s "$work/b" ]; then
+        echo "FAIL $1 has no definition in $2" >&2
+        exit 1
+    fi
+    cat "$work/b"
+}
+
+{
+    printf '#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
+    printf '#include "x86_64_array_layout.h"\n'
+    printf 'typedef int64_t RuntimeValue;\n'
+    printf 'void *rt_object_alloc(size_t n);\nvoid serial_puts(const char *s);\nvoid serial_putchar(char c);\nvoid serial_put_hex(uint64_t v);\n'
+    printf '__attribute__((noreturn)) void rt_array_range_fail(void);\nextern int pushes;\n'
+    printf 'extern char _heap[0x10000000];\n#define rt_heap_exhausted(n) abort()\n'
+    printf '#define simpleos_heap_realloc_last(p, old, new) realloc(p, new)\n'
+    printf '#define _is_valid_raw_cstr_val(v) 0\n'
+    printf 'extern RuntimeValue rt_value_u64(RuntimeValue bits);\nextern RuntimeValue simpleos_wide_int(int64_t value);\n'
+    printf 'extern int simpleos_is_wide_int(RuntimeValue v);\nextern RuntimeValue rt_value_as_u64(RuntimeValue v);\n'
+    printf 'extern RuntimeValue rt_value_as_int(RuntimeValue v);\n'
+    printf 'static RuntimeValue rt_string_char_at(RuntimeValue s, RuntimeValue i) { (void)s; (void)i; return 3; }\n'
+    printf 'static RuntimeValue rt_map_get(RuntimeValue m, RuntimeValue k) { (void)m; (void)k; return 3; }\n'
+    awk '/^#define TAG_MASK/ { on = 1 } /^void \*malloc\(size_t sz\);/ { exit } on { print }' "$S"
+    awk '/^typedef struct/ { buf = "" } { buf = buf $0 "\n" } $0 == "} RuntimeEnum;" { printf "%s", buf; on = 1; buf = "" } on && $0 == "} RuntimeMap;" { printf "%s", buf; exit }' "$S"
+    all="simpleos_raw_or_encoded_int _rt_bytes_new _rt_bytes_get _rv_byte rt_bytes_alloc_packed_cap
+        _array_get _array_put _array_like _array_append simpleos_array_append_block
+        rt_text_eq_heap_vs_raw rt_native_eq_mixed_text _array_word _elements_equal rt_native_eq
+        rt_string_new rt_string_from_cstr rt_is_int
+        rt_array_new rt_array_new_with_cap rt_array_new_with_cap_u64
+        _rt_array_push_grow_failed rt_array_push_handle rt_array_push rt_typed_words_u64_push
+        rt_array_get rt_array_set rt_index_get rt_array_slice rt_array_concat"
+    for f in $all; do
+        awk -v n="$f" '
+            !on && $0 ~ ("^(static )?(inline )?[A-Za-z_].*[ *]" n "\\(") && $0 !~ /;[ \t]*(\/\*.*)?$/ { on = 1 }
+            on { print }
+            on && /^}/ { exit }
+        ' "$S" > "$work/b"
+        [ ! -s "$work/b" ] || sed '/{/q' "$work/b" | tr '\n' ' ' | sed 's/{.*//; s/$/;\n/'
+    done
+    # Instrument rt_array_push_handle so packed block copies can be asserted to make zero pushes.
+    for f in $all; do body "$f" "$S"; done | awk '
+        on && /^\{/ { $0 = $0 " pushes++;"; on = 0 }
+        /^static RuntimeValue rt_array_push_handle\(/ { on = 1 }
+        { print }
+    '
+} > "$work/owner.c"
+
+{
+    printf '#include <stddef.h>\n#include <stdint.h>\n#include "baremetal_runtime.h"\n'
+    need _decode_arr "$X"
+    need _decode_str "$X"
+    need _rv_to_index "$X"
+    printf 'extern RuntimeValue rt_array_new(RuntimeValue cap);\n'
+    printf 'extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);\n'
+    printf 'extern RuntimeValue rt_string_new(RuntimeValue ptr, RuntimeValue len);\n'
+    printf 'extern RuntimeValue rt_string_from_cstr(const char *s);\n'
+    printf 'extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap);\n'
+    printf 'extern int8_t rt_typed_words_u64_push(RuntimeValue arr, int64_t val);\n'
+    printf 'extern RuntimeValue rt_array_new_with_cap_u64(int64_t cap);\n'
+    printf 'extern int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count);\n'
+    printf 'extern RuntimeValue simpleos_wide_int(int64_t value);\n'
+    printf 'extern int simpleos_is_wide_int(RuntimeValue v);\n'
+    printf 'extern RuntimeValue rt_value_as_u64(RuntimeValue v);\n'
+    printf 'RuntimeValue rt_slice_text_bytes(RuntimeValue, int64_t, int64_t, int64_t);\n'
+    for f in rt_value_int rt_value_as_int rt_slice rt_slice_text_bytes; do need "$f" "$X"; done
+} > "$work/extras.c"
+
+printf '#include <stdlib.h>\n#include "baremetal_runtime.h"\n#define SIMPLEOS_FV_ALLOC(n) malloc(n)\n#define SIMPLEOS_FV_PANIC(m) abort()\n#include "boot/freestanding_value_registry_impl.h"\n' > "$work/values.c"
+
+printf 'char _heap[0x10000000];\n' > "$work/heap.c"
+
+CC=${CC:-clang}
+flags="-std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wno-everything -Werror=implicit-function-declaration -Werror=int-conversion -DSIMPLEOS_TEST_X86_64_LAYOUT -I$common -I$boot"
+$CC $flags "$root/test/01_unit/os/kernel/boot/x86_64_block_copy_contract_test.c" "$work/owner.c" "$work/extras.c" "$work/values.c" "$work/heap.c" -o "$work/test"
+ASAN_OPTIONS=detect_leaks=0 "$work/test"
