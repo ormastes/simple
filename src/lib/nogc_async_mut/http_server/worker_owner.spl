@@ -83,6 +83,7 @@ use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
 use std.http_server.send_queue.{SendQueue}
 use std.http_server.ws_endpoint.{WsConnection, WsOutbox}
+use std.http_server.worker_reports.{SocketReports}
 use std.http_server.worker_wire.{
     TlsSessionState,
     is_dynamic_handler,
@@ -180,6 +181,8 @@ pub class Worker:
     async_job_seq: i64
     last_reap_ms: Timestamp
     h1_evidence_reported_at: Timestamp
+    # What the server knows of the sockets
+    reports: SocketReports
 
     pub static fn create(worker_id: i64, config: ServerConfig,
                      router: AsyncRouter, pipeline: MiddlewarePipeline,
@@ -256,7 +259,8 @@ pub class Worker:
             async_inbox: channel_new(),
             async_job_seq: 0,
             last_reap_ms: Timestamp(value: 0),
-            h1_evidence_reported_at: Timestamp(value: 0)
+            h1_evidence_reported_at: Timestamp(value: 0),
+            reports: SocketReports.new(config.max_connections)
         ))
 
     pub(package) me run():
@@ -268,12 +272,11 @@ pub class Worker:
         self.accept_op_id = self.driver.submit_accept(self.listener_fd)
         self.driver.flush()
         if self.accept_op_id < 0:
-            if val status = self.status:
-                status.send("failed")
+            self.report("failed")
             self.shutdown_requested = true
         else:
-            if val status = self.status:
-                status.send("ready")
+            self.report("loop {self.driver.event_loop()}")
+            self.report("ready")
 
         while not self.shutdown_requested:
             val msg: text? = self.control.try_recv()
@@ -283,6 +286,10 @@ pub class Worker:
                     break
                 elif cmd == "drain":
                     self.draining = true
+                elif cmd.starts_with("read ") and self.reports.were_read(cmd):
+                    self.report("reset")
+                    for fd in self.connections.keys() + self.h2_connections.keys() + self.ws_connections.keys():
+                        self.report("open {fd}")
 
             # Typed async handler completions: the submitter signals a scalar
             # job_id on the worker inbox once the response is parked. Drained
@@ -313,8 +320,7 @@ pub class Worker:
                         # Its connections are served to their end.
                         self.draining = true
                         print "[SimpleServer] a worker takes no new connections: the event loop refuses its listener"
-                        if val status = self.status:
-                            status.send("listener refused")
+                        self.report("listener refused")
                     else:
                         self.handle_accept(result, now)
                 else:
@@ -331,14 +337,36 @@ pub class Worker:
                 self.last_reap_ms = Timestamp(value: now)
 
             if self.draining and self.active_count == 0:
-                if val status = self.status:
-                    status.send("drained")
+                self.report("drained")
                 self.shutdown_requested = true
 
         self.close_all_connections()
-        tcp_backend_close(self.listener_fd)
+        # Said before each close: in the other order the server could close the
+        # number a second time.
+        self.report("loop -1")
         self.driver.close()
         self.last_driver.close()
+        self.report("ended")
+        tcp_backend_close(self.listener_fd)
+
+    pub(package) me report(line: text):
+        """Tells the server. A line about a socket waits only up to a bound."""
+        self.reports.sent = self.reports.sent + 1
+        if val status = self.status:
+            status.send(line)
+
+    pub(package) me report_socket(line: text):
+        val told = self.reports.about_socket(line)
+        if told != "":
+            if val status = self.status:
+                status.send(told)
+
+    @allow(primitive_api)  # reason: a socket number, as in the other methods of the worker
+    pub(package) me close_client(fd: i64):
+        """The only close of a socket that was reported. The server must not
+        have its number any more when another worker gets the number again."""
+        self.report_socket("shut {fd}")
+        tcp_backend_close(fd)
 
     pub me abort_start():
         self.shutdown_requested = true
@@ -366,6 +394,7 @@ pub class Worker:
             tcp_backend_close(client_fd)
             return
 
+        self.report_socket("open {client_fd}")
         tcp_backend_set_nonblocking(client_fd, true)
         tcp_backend_set_nodelay(client_fd, true)
 
@@ -416,7 +445,7 @@ pub class Worker:
                     Some(session_keys):
                         session_keys
                     nil:
-                        tcp_backend_close(client_fd)
+                        self.close_client(client_fd)
                         return
                 # Store TLS session keys for this connection so recv/send
                 # paths can decrypt/encrypt TLS application data records.
@@ -431,7 +460,7 @@ pub class Worker:
                 self.tls_rx_streams[client_fd] = tls_application_record_stream_new_v1(state.client_seq)
                 self.dispatch_by_alpn(state.alpn, client_fd, now)
             Err(e):
-                tcp_backend_close(client_fd)
+                self.close_client(client_fd)
 
     # ========================================================================
     # I/O Completions
@@ -735,7 +764,7 @@ pub class Worker:
             ProtocolKind.Unsupported:
                 # Unknown ALPN must not downgrade to H1. H3 is unsupported on
                 # this TCP/TLS owner and must arrive through a future QUIC owner.
-                tcp_backend_close(fd)
+                self.close_client(fd)
             ProtocolKind.Http1:
                 # Not handle_accept: that would start a second TLS handshake.
                 self.start_h1_connection(fd, now)
