@@ -17,6 +17,7 @@ stream.
 use std.http_server.client_share.{ClientShare}
 use std.http_server.h2_connection.{DEFAULT_MAX_CONCURRENT_STREAMS}
 use std.http_server.types.{HttpRequestData}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 
 
 # ============================================================================
@@ -113,10 +114,14 @@ class H2AsyncDispatch:
 
 val MAX_RUNNING_ASYNC_JOBS: i64 = 1024
 val MAX_ASYNC_BODY_BYTES: i64 = 268435456
+# After this time a handler is taken for one that never announces its end.
+val MAX_ASYNC_JOB_MS: i64 = 600000
+val OVERDUE_CHECK_MS: i64 = 10000
 
 class RunningAsyncJob:
     peer_addr: text
     body_bytes: i64
+    started_at: i64
 
 class RunningAsyncJobs:
     """Every job that a handler has taken and not ended yet, also when its
@@ -124,16 +129,20 @@ class RunningAsyncJobs:
     jobs: Dict<i64, RunningAsyncJob>
     places: ClientShare
     body_bytes: ClientShare
+    checked_at: i64
+    # Jobs that gave their place back because their time was over
+    overdue: i64
 
     static fn none() -> RunningAsyncJobs:
-        RunningAsyncJobs(jobs: {}, places: ClientShare.of(MAX_RUNNING_ASYNC_JOBS), body_bytes: ClientShare.of(MAX_ASYNC_BODY_BYTES))
+        RunningAsyncJobs(jobs: {}, places: ClientShare.of(MAX_RUNNING_ASYNC_JOBS), body_bytes: ClientShare.of(MAX_ASYNC_BODY_BYTES),
+            checked_at: 0, overdue: 0)
 
     me start(job_id: i64, request: HttpRequestData) -> bool:
         """False: too many jobs, or too many bytes in them."""
         val added = request.body_byte_len()
         if not self.places.admits(request.peer_addr, 1) or not self.body_bytes.admits(request.peer_addr, added):
             return false
-        self.jobs[job_id] = RunningAsyncJob(peer_addr: request.peer_addr, body_bytes: added)
+        self.jobs[job_id] = RunningAsyncJob(peer_addr: request.peer_addr, body_bytes: added, started_at: current_time_ms())
         self.places.change(request.peer_addr, 1)
         self.body_bytes.change(request.peer_addr, added)
         true
@@ -144,5 +153,21 @@ class RunningAsyncJobs:
             self.jobs.remove(job_id)
             self.places.change(job.peer_addr, -1)
             self.body_bytes.change(job.peer_addr, 0 - job.body_bytes)
+
+    me take_overdue(now: i64) -> [i64]:
+        """The jobs that run longer than MAX_ASYNC_JOB_MS. They are counted and
+        logged here; the caller has to end() them, or they are counted again.
+        Looks once in OVERDUE_CHECK_MS."""
+        var found: [i64] = []
+        if now - self.checked_at < OVERDUE_CHECK_MS:
+            return found
+        self.checked_at = now
+        for job_id in self.jobs.keys():
+            if now - self.jobs[job_id].started_at > MAX_ASYNC_JOB_MS:
+                found.push(job_id)
+        if found.len() > 0:
+            self.overdue = self.overdue + found.len()
+            print "[SimpleServer] {found.len()} async handlers have not ended after {MAX_ASYNC_JOB_MS / 1000} s, their places are given back ({self.overdue} since the start)"
+        found
 
 export H2AsyncDispatch, H2DispatchEntry, RunningAsyncJobs
