@@ -159,9 +159,23 @@ is_sha() {
     [ "${#1}" -eq 40 ] || [ "${#1}" -eq 64 ]
 }
 
+# remote_git <seconds> <git arguments>: a git command that talks to the remote.
+# With a file:// remote the server writes to the same stderr and can outlive
+# git. It gets a file of its own, printed here, so a refusal is the last line.
+remote_git() {
+    rg_secs=$1
+    shift
+    rg_err=$(mktemp "$WORK/remote.XXXXXX") || return 1
+    # No maintenance after a fetch: it would prune the worktree made next.
+    timeout "$rg_secs" git -c maintenance.auto=false "$@" 2>"$rg_err"
+    rg_rc=$?
+    cat "$rg_err" >&2
+    return "$rg_rc"
+}
+
 # ls_remote_tip <branch>: the live tip of refs/heads/<branch>, exactly one sha.
 ls_remote_tip() {
-    lt_out=$(timeout 60 git ls-remote --exit-code --refs "$REMOTE" "refs/heads/$1") || return 1
+    lt_out=$(remote_git 60 ls-remote --exit-code --refs "$REMOTE" "refs/heads/$1") || return 1
     [ "$(printf '%s\n' "$lt_out" | wc -l | tr -d ' ')" = 1 ] || return 1
     lt_sha=$(printf '%s\n' "$lt_out" | cut -f1)
     is_sha "$lt_sha" || return 1
@@ -180,10 +194,10 @@ fetch_history() {
     fh_shallow=$(git rev-parse --is-shallow-repository) || return 1
     case "$fh_shallow" in
         true)
-            timeout 120 git fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
+            remote_git 120 fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
                 --filter=tree:0 --unshallow "$REMOTE" "$1" "$2" "$3" || return 1 ;;
         false)
-            timeout 120 git fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
+            remote_git 120 fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
                 --filter=blob:none "$REMOTE" "$1" || return 1 ;;
         *) return 1 ;;
     esac
@@ -200,7 +214,7 @@ fetch_objects() {
     sort -u "$1" > "$1.want"
     comm -23 "$1.want" "$1.have" > "$1.missing"
     [ -s "$1.missing" ] || return 0
-    timeout 120 git -c fetch.negotiationAlgorithm=noop fetch "$REMOTE" --no-tags --no-write-fetch-head \
+    remote_git 120 -c fetch.negotiationAlgorithm=noop fetch "$REMOTE" --no-tags --no-write-fetch-head \
         --recurse-submodules=no --filter=blob:none --quiet --stdin < "$1.missing"
 }
 
@@ -891,7 +905,13 @@ st_expect() {
 }
 
 selftest() {
-    command -v timeout >/dev/null 2>&1 || { echo "FAIL — selftest needs timeout(1)"; return 1; }
+    command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no timeout(1))"; return 2; }
+    # The seal cases run the real seal checker in a fixture repository: name
+    # the hasher of this checkout.
+    . "$(dirname -- "$0")/sdn-seal-lib.shs"
+    SIMPLE_BIN=$(csm_simple_bin || :)
+    export SIMPLE_BIN
+    csm_hasher_kat xxh3 >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no xxh3 hasher: neither xxhsum on PATH nor a bin/simple that runs)"; return 2; }
     st_root=$(mktemp -d "${TMPDIR:-/tmp}/release-base-revalidate-st.XXXXXX") || return 1
     st_root=$(CDPATH= cd -- "$st_root" && pwd -P)
     trap 'rm -rf "$st_root"' EXIT

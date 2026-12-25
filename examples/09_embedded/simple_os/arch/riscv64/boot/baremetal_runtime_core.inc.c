@@ -72,6 +72,7 @@ typedef struct {
     uint64_t len;   /* MUST be uint64_t: codegen inlines .len() as an i64 load at offset 8 and places data at offset 16 (see doc/08_tracking/bug/x64_rt_extras_runtime_string_layout_mismatch.md) */
     char data[];
 } RuntimeString;
+#include "../../common/boot/baremetal_text_letters.h"
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8: codegen inlines .len() as an i64 load there");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16 to match compiler-emitted string objects");
 
@@ -135,6 +136,14 @@ static void rv_report_heap_exhausted(void)
     if (g_rv_heap_exhausted_reported) return;
     g_rv_heap_exhausted_reported = 1;
     serial_puts("[rv64] FATAL bump heap exhausted (high half) - rv_alloc returned NULL\r\n");
+}
+/* The one place where this kernel ends for want of memory; never NULL. Weak:
+ * the runtimes of one kernel each have a heap and all bring this function. */
+__attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("wfi");
 }
 #define RV_HEAP_EXHAUSTED_REPORT() rv_report_heap_exhausted()
 #define BAREMETAL_ENABLE_ALIGNED_ALLOC 1
@@ -344,6 +353,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
     if (len > 4096U) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1036,18 +1046,12 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start_v, RuntimeValue end
     return out;
 }
 
+#define TEXT_JOIN_PART(array, i) runtime_array_items(array)[i]
+#define TEXT_JOIN_ALLOC(size) rv_alloc(size)
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_string_join(RuntimeValue array_value, RuntimeValue separator)
 {
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)"", 0);
-    if (!IS_HEAP(array_value)) return out;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(array_value);
-    if (!a || a->hdr.type != HEAP_ARRAY) return out;
-    RuntimeValue *items = runtime_array_items(a);
-    for (uint64_t i = 0; i < a->len; i++) {
-        if (i != 0) out = rt_string_concat(out, separator);
-        out = rt_string_concat(out, items[i]);
-    }
-    return out;
+    return text_join(array_value, separator);
 }
 
 /* `for x in <text>` must bind one 1-char text per CODEPOINT, not per byte.
@@ -3107,17 +3111,6 @@ int8_t rt_array_set_text(int64_t a, int64_t idx, int64_t val) { return rt_array_
 int64_t rt_array_new_with_cap_u64(int64_t cap) { return (int64_t)rt_array_new_with_cap(cap); }
 
 int64_t rt_array_is_byte_packed(int64_t a) { (void)a; return 0; }
-
-int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
-{
-    RuntimeArray *a = simpleos_as_array(dst);
-    if (!a || off < 0 || count < 0) return -1;
-    if (count == 0) return 0;
-    if ((uint64_t)off + (uint64_t)count > a->len) return -1;
-    RuntimeValue *items = runtime_array_items(a);
-    for (int64_t i = 0; i < count; i++) items[off + i] = value;
-    return 0;
-}
 
 int8_t rt_typed_words_u32_set(int64_t a, int64_t idx, int64_t value)
 {

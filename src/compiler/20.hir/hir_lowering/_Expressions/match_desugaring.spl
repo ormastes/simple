@@ -1111,7 +1111,23 @@ impl HirLowering:
             val range_scrut = self.symbols.define("__mp_scrutinee", SymbolKind.Variable, scrutinee_type, span, Visibility.Private, false, nil)
             val range_let = HirStmt(kind: HirStmtKind.Let(range_scrut, scrutinee_type, hir_scrutinee), span: span)
             val range_var = HirExpr(kind: HirExprKind.Var(range_scrut), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
-            val ranged_arms = self.lower_range_payload_arms(range_var, flat_arms, 0, span)
+            # The arms after a range become a match of their own; over a `T?`, `case nil`
+            # with only literals beside it would no longer be an enum match there.
+            val range_over_optional = match self.declared_match_subject_type(hir_scrutinee):
+                case Some(HirType(kind: HirTypeKind.Optional(_), span: _)): true
+                case _: false
+            var none_arms: [HirMatchArm] = []
+            for a in flat_arms:
+                val nil_arm: HirMatchArm = a
+                val takes_nil = match nil_arm.pattern.kind:
+                    case HirPatternKind.Literal(lit): range_over_optional and lit.kind == HirExprKind.NilLit
+                    case _: false
+                if takes_nil:
+                    val none_pattern = HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: nil_arm.pattern.span), "None", None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: nil_arm.pattern.span), span: nil_arm.pattern.span)
+                    none_arms.push(HirMatchArm(pattern: none_pattern, has_guard: nil_arm.has_guard, guard: nil_arm.guard, body: nil_arm.body, span: nil_arm.span))
+                else:
+                    none_arms.push(nil_arm)
+            val ranged_arms = self.lower_range_payload_arms(range_var, none_arms, 0, span)
             val ranged_match = HirExpr(kind: HirExprKind.MatchCase(range_var, ranged_arms), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
             return HirExprKind.Block(HirBlock(stmts: [range_let], has: true, value: ranged_match, span: span))
 

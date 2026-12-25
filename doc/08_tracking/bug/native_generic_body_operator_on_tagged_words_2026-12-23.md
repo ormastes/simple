@@ -1,6 +1,6 @@
 # An operator inside a generic body computes on the boxes
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** FIXED (2026-12-26; evidence: doc/08_tracking/evidence/bootstrap_verification_x86_64_2026-12-26.md)
 **Date:** 2026-12-23
 
 A generic function has one erased body; its `T` values are tagged words. Native code applied `+ - * %`, unary `-` and `< <= > >=` to the words themselves and boxed the result a second time. The program is `test/fixtures/repro/rel100_value_gaps/generic_body_operators.spl`.
@@ -56,7 +56,7 @@ The same cause in a caller, found in the review of `native_generic_result_pair_a
 
 The items listed above as not fixed have their own records now:
 
-- `+` outside the 61 bit payload: `native_generic_add_past_60_bits_2026-12-23` (fixed).
+- `+` outside the 61 bit payload: `native_generic_add_past_60_bits_2026-12-23` (open).
 - `match` joins of `T` arms, `~` and `**`: `native_generic_match_join_and_complement_2026-12-23` (fixed; `**` is refused).
 - `sum(200u8, 100u8)`: `native_generic_narrow_result_not_wrapped_2026-12-23` (fixed in native code; the HIR interpreter still gives 300).
 - A bare `T` field of a generic struct: `native_generic_struct_getter_int_field_zero_2026-12-23` (fixed); of a generic class: `native_generic_class_field_raw_word_in_generic_code_2026-12-23` (open).

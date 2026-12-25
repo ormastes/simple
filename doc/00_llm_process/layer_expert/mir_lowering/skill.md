@@ -2314,6 +2314,17 @@ address without an error. Pass `visiting` on: an enum that holds a list of itsel
 generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
 and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.
 
+## A list literal must not retype a struct field (2026-12-25)
+
+`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from every `val x = S(...)` of a
+struct. It may type a field `[i64]` from a list literal only when the declared type is not fully known: overwriting a known
+one made each element of a `[i64?]` field an `i64`, and `case None` was refused.
+Row: `native_match_none_on_optional_field_element_refused_2026-12-24`.
+
+`xs[a..b]` has the type of a list of the same elements when the type of `xs` is known (`expression_core.spl`). Untyped, a text list slice was taken for a
+text: `contains`, `index_of` and `len` gave wrong values. A changing method on a slice stores nothing back
+(`receiver_is_range_slice`): the slice is a new list. Test: `list_field_literal_element_type_native_spec`.
+
 ## An `if` or `match` with an absent arm is a `T?`, made by each arm (2026-12-24)
 
 A bare 3 and nil are the same word, so a join of bare words cannot be repaired after the merge. HIR types the node
@@ -2340,3 +2351,9 @@ One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot ho
 where the type of a local is known only after the statements (`late_slot`). A written `T??`, an untyped binding and the `T?`
 of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
 Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.
+
+## A `char` slot holds a cut text handle (2026-12-26)
+
+`'b'` is a text until the lexer switch, but a `char` parameter or field is an `i32`: the handle is cut, not converted. Equal
+one-byte literals compare equal only because they share a handle. A wrong `char` answer is this row before it is a new one: test
+it with a plain parameter against a literal first. Row: `native_char_value_is_text_handle_2026-12-23`.

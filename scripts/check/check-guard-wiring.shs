@@ -424,13 +424,14 @@ scan_wiring() {
     #     manifest row reads as an orphan no matter how honestly the tier runs
     #     it -- the exact false debt the 2026-11-09 guard-wiring triage hit
     #     (36 green local-tier guards reported unwired until this credit).
+    #     tier=job rows are run the same way, by the same job and land.shs.
     _tierunner="$_root/scripts/check/run-gate-tier.shs"
     if [ -f "$_tierunner" ] && [ -f "$_manifest_file" ]; then
         awk -F, -v R="$_tierunner" '
             /^[[:space:]]+[a-z0-9][a-z0-9-]*,/ {
                 tier=$2; cmd=$5
                 gsub(/[ \t]/, "", tier)
-                if (tier != "local") next
+                if (tier != "local" && tier != "job") next
                 while (match(cmd, /[A-Za-z0-9_.-]+\.shs/)) {
                     printf "%s\t%s\n", R, substr(cmd, RSTART, RLENGTH)
                     cmd = substr(cmd, RSTART + RLENGTH)
@@ -844,18 +845,27 @@ FIXTURE
     printf '#!/bin/sh\n' > "$_tm/scripts/check/check-bootstrap-must-pass.shs"
     printf '#!/bin/sh\n' > "$_tm/scripts/check/st-boot.shs"
     printf '#!/bin/sh\n' > "$_tm/scripts/check/st-ext.shs"
-    printf 'run: sh scripts/check/check-bootstrap-must-pass.shs\n' \
+    printf '#!/bin/sh\n' > "$_tm/scripts/check/run-gate-tier.shs"
+    printf '#!/bin/sh\n' > "$_tm/scripts/check/st-job.shs"
+    printf '#!/bin/sh\n' > "$_tm/scripts/check/st-ci.shs"
+    printf 'run: sh scripts/check/check-bootstrap-must-pass.shs\nrun: sh scripts/check/run-gate-tier.shs --tier job\n' \
         > "$_tm/.github/workflows/w.yml"
     {
         echo 'must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|'
         echo '    st-boot, bootstrap, false, automated, "sh scripts/check/st-boot.shs", -, -, "executed"'
         echo '    st-ext, bootstrap, false, external-receipt, "sh scripts/check/st-ext.shs", -, -, "validated only"'
+        echo '    st-job, job, false, tree, "sh scripts/check/st-job.shs", -, -, "run by the job tier"'
+        echo '    st-ci, ci, false, tree, "sh scripts/check/st-ci.shs", -, -, "not run from the manifest"'
     } > "$_tm/config/check/must_check_gates.sdn"
     printf '# fixture\n' > "$_tm/optout.txt"
     _wm=$(mktemp -d) || return 1
     scan_wiring "$_tm" "$_tm/optout.txt" "$_wm"
     _assert "manifest automated row wires its guard" yes \
         "$($GREP -qx 'st-boot.shs' "$_wm/reached" && echo yes || echo no)"
+    _assert "manifest job row wires its guard" yes \
+        "$($GREP -qx 'st-job.shs' "$_wm/reached" && echo yes || echo no)"
+    _assert "manifest ci row does NOT wire its guard" yes \
+        "$($GREP -qx 'st-ci.shs' "$_wm/orphans" && echo yes || echo no)"
     _assert "manifest external-receipt row does NOT wire its guard" yes \
         "$($GREP -qx 'st-ext.shs' "$_wm/orphans" && echo yes || echo no)"
 

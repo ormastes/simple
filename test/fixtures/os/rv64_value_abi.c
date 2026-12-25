@@ -14,6 +14,7 @@ extern int64_t rt_string_len(int64_t), rt_string_data(int64_t), rt_string_bytes(
 extern int64_t rt_string_char_count(int64_t), rt_string_char_code_at(int64_t, int64_t), __simple_rt_string_char_code_at(int64_t, int64_t);
 extern int64_t rt_enum_id(int64_t), rt_enum_discriminant(int64_t);
 extern int64_t rt_array_new(int64_t), rt_array_repeat(int64_t, int64_t), rt_array_len(int64_t), rt_array_get(int64_t, int64_t);
+extern int64_t rt_array_write_span(int64_t, int64_t, int64_t, int64_t, int64_t), rt_array_fill_span(int64_t, int64_t, int64_t, int64_t);
 extern int64_t rt_bytes_u8_at(int64_t, int64_t), rt_typed_words_u64_at(int64_t, int64_t);
 extern int8_t rt_array_push(int64_t, int64_t);
 extern void rt_free(void *);
@@ -97,6 +98,37 @@ int64_t spl_start(void)
     int64_t after_free = rt_array_repeat(1 << 3, 3);
     if (after_free == rep || rt_array_len(after_free) != 3 || rt_array_get(after_free, 2) != (1 << 3))
         return 13;
+    /* PR #241: shared rt_array_fill_span and rt_array_write_span. */
+    int64_t dst = rt_array_repeat(100 << 3, 8);
+    int64_t src = rt_array_repeat(0, 4);
+    if (rt_array_fill_span(src, 0, 4, 1) != 4 ||
+        rt_array_fill_span(src, 1, 2, 7) != 2 ||
+        rt_array_fill_span(src, 0, 0, 99) != 0 ||
+        rt_array_fill_span(src, 0, -1, 99) != 0 ||
+        rt_array_fill_span(nil, 0, 1, 1) != -1 ||
+        rt_array_get(src, 0) != (1 << 3) ||
+        rt_array_get(src, 1) != (7 << 3) ||
+        rt_array_get(src, 3) != (1 << 3))
+        return 14;
+    if (rt_array_write_span(dst, src, 3, 1, 3) != 3 ||
+        rt_array_get(dst, 2) != (100 << 3) ||
+        rt_array_get(dst, 3) != (7 << 3) ||
+        rt_array_get(dst, 4) != (7 << 3) ||
+        rt_array_get(dst, 5) != (1 << 3) ||
+        rt_array_get(dst, 6) != (100 << 3) ||
+        rt_array_write_span(dst, src, 100, 100, 0) != 0 ||
+        rt_array_write_span(dst, src, 5, 0, 4) != -1 ||
+        rt_array_write_span(dst, src, 1, 0, INT64_MAX) != -1 ||
+        rt_array_write_span(nil, src, 0, 0, 1) != -1 ||
+        rt_array_write_span(dst, nil, 0, 0, 1) != -1)
+        return 15;
+    if (rt_array_write_span(dst, dst, 2, 3, 3) != 3 ||
+        rt_array_get(dst, 2) != (7 << 3) ||
+        rt_array_get(dst, 4) != (1 << 3) ||
+        rt_array_write_span(dst, dst, 3, 2, 3) != 3 ||
+        rt_array_get(dst, 3) != (7 << 3) ||
+        rt_array_get(dst, 5) != (1 << 3))
+        return 16;
     say("RV64_VALUE_ABI_OK\n");
     __simple_intrinsic_bounds_check(-1, 1);
     say("RV64_BOUNDS_RETURNED\n");

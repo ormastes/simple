@@ -1,0 +1,89 @@
+"""
+Reproducer for simpleos_font_library_copies_whole_font_per_glyph_2026-12-24.
+
+Under compiled code (JIT / native / SimpleOS), per-glyph lookups and renders
+in `sfnt_glyf.spl`, `sfnt_cmap.spl`, and `font_renderer.spl` used to emit
+`rt_array_copy` of the entire font blob:
+  - `_sfnt_outline_memo` passed `font.blob` to `_sfnt_memo_holds` (+1x font)
+  - `_parse_glyph` passed `font.blob` to `_parse_simple_slice` (+1x font)
+  - `parse_cmap_format4` / `parse_cmap_format12` bound `val blob = font.blob`
+  - `_sfnt_font_memo` duplicated the blob into a module global `_sfnt_memo_blob`
+  - `_registered_selected_font_bytes` / `_browser_default_font_*` copied `[[u8]]`
+
+On the 1.7 MB bundled NotoSansMono face, 20 glyph measurements grew JIT RSS by
+~3,405 KB/call (68 MB total) before the fix. With the fix, steady-state growth
+is O(glyph_size) (< 256 KB/call, zero whole-font copies) and JIT glyph output
+matches the interpreter byte-for-byte.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.io.{process_run, env_get, env_set}
+
+fn _simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+val _FIXTURE: text = "test/fixtures/font_blob_copy/glyf_glyph_rss_loop.spl"
+
+fn _run_fixture(mode: text) -> (text, text, i64):
+    val previous = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_EXECUTION_MODE", mode)
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val result = process_run(_simple_binary(), ["run", _FIXTURE])
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_mode_pin_restore(previous)
+    result
+
+fn _field(stdout: text, key: text) -> text:
+    for line in stdout.split("\n"):
+        if line.starts_with("REPORT "):
+            for part in line.split(" "):
+                if part.starts_with(key + "="):
+                    return part.substring(key.len() + 1, part.len())
+    ""
+
+describe "font library eliminates whole-font copies per glyph (repro)":
+    it "keeps JIT per-glyph RSS growth far below one font copy on a 1.7 MB face":
+        val (stdout, _stderr, code) = _run_fixture("jit")
+        expect(code).to_equal(0)
+        expect(_field(stdout, "jit")).to_equal("true")
+        val blob_len = _field(stdout, "blob_len").to_int() ?? 0
+        expect(blob_len > 1000000).to_equal(true)
+        expect((_field(stdout, "gid").to_int() ?? 0) > 0).to_equal(true)
+        expect((_field(stdout, "pxsum").to_int() ?? 0) > 0).to_equal(true)
+        expect(_field(stdout, "ink")).to_equal("20")
+        expect(_field(stdout, "reg_ok")).to_equal("true")
+        expect(_field(stdout, "reg_hits")).to_equal("20")
+
+        # One whole-font copy of NotoSansMono is ~1,668 KB; pre-fix
+        # measure_cp grew ~3,405 KB/call and measure_idx/gray/outline grew
+        # ~1,730 KB/call. Budget (< 256 KB/call) sits > 6x below a single copy.
+        val measure_cp_kb = _field(stdout, "measure_cp_kb").to_int() ?? 999999
+        val measure_idx_kb = _field(stdout, "measure_idx_kb").to_int() ?? 999999
+        val gray_kb = _field(stdout, "gray_kb").to_int() ?? 999999
+        val outline_kb = _field(stdout, "outline_kb").to_int() ?? 999999
+        val cmap_kb = _field(stdout, "cmap_kb").to_int() ?? 999999
+        val reg_kb = _field(stdout, "reg_kb").to_int() ?? 999999
+
+        expect(measure_cp_kb < 256).to_equal(true)
+        expect(measure_idx_kb < 256).to_equal(true)
+        expect(gray_kb < 256).to_equal(true)
+        expect(outline_kb < 256).to_equal(true)
+        expect(cmap_kb < 256).to_equal(true)
+        expect(reg_kb < 256).to_equal(true)
+
+    it "produces identical glyph metrics and raster pixels between JIT and interpreter":
+        val (jit_out, _jit_err, jit_code) = _run_fixture("jit")
+        val (int_out, _int_err, int_code) = _run_fixture("interpreter")
+        expect(jit_code).to_equal(0)
+        expect(int_code).to_equal(0)
+        expect(_field(jit_out, "gid")).to_equal(_field(int_out, "gid"))
+        expect(_field(jit_out, "w")).to_equal(_field(int_out, "w"))
+        expect(_field(jit_out, "h")).to_equal(_field(int_out, "h"))
+        expect(_field(jit_out, "adv")).to_equal(_field(int_out, "adv"))
+        expect(_field(jit_out, "pxsum")).to_equal(_field(int_out, "pxsum"))
