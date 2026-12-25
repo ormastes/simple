@@ -2313,3 +2313,47 @@ typed comparison and `enum_eq_slot_compare_v1` writes it; a new kind of type nee
 address without an error. Pass `visiting` on: an enum that holds a list of itself never ends otherwise. The function of a
 generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
 and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.
+
+## A list literal must not retype a struct field (2026-12-25)
+
+`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from every `val x = S(...)` of a
+struct. It may type a field `[i64]` from a list literal only when the declared type is not fully known: overwriting a known
+one made each element of a `[i64?]` field an `i64`, and `case None` was refused.
+Row: `native_match_none_on_optional_field_element_refused_2026-12-24`.
+
+`xs[a..b]` has the type of a list of the same elements when the type of `xs` is known (`expression_core.spl`). Untyped, a text list slice was taken for a
+text: `contains`, `index_of` and `len` gave wrong values. A changing method on a slice stores nothing back
+(`receiver_is_range_slice`): the slice is a new list. Test: `list_field_literal_element_type_native_spec`.
+
+## An `if` or `match` with an absent arm is a `T?`, made by each arm (2026-12-24)
+
+A bare 3 and nil are the same word, so a join of bare words cannot be repaired after the merge. HIR types the node
+(`optional_join_type_v1`, numbers, bool, char) and `lower_block_expected` hands the type to every arm. A `match` on a bool
+or tuple is a `Block` around the `if` chain: every place that passes an expected type to `If`/`MatchCase` needs the `Block`
+case too, and `hir_block_tail_value` drops the type of a block tail unless it is named there. `x.?` in a bool place is
+the presence (`hir_exists_places_v1.spl`); a binder `if val v = b.?` over a `bool?` looks the same in MIR, the node type
+bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24`.
+
+## A join of unequal arms: refuse, never convert a word (2026-12-25)
+
+An i64 slot can hold a number, an option handle or a tagged word, and `mir_merge_arm_types` sees only MIR types.
+`check_float_join_words_v1` looks at the HIR type of each arm: option, `T` and `any` beside a float are refused, a word
+without a type is converted and counted (`W-JOIN-UNTYPED-WORD`). Do not refuse "unknown": `d.len()` was such a word.
+Beside nil `join_untyped_optional_arms` gives the same warning. The one classifier of arm types is HIR `join_arm_value_type_v1`; add a missing form there, not a second classifier in MIR.
+A declared f64 place puts its type on the join node (`hir_float_slot_part_v1`), so MIR sees it as declared.
+A builtin that returns an integer needs its type in two places: HIR `builtin_call_int_type_v1`, and MIR
+`remember_local_hir_type` on the result, else its 3 is read as nil in an `i64?` place (`val n: i64? = s.len()` gave nil).
+Row: `native_undeclared_optional_arm_beside_other_number_is_garbage_2026-12-25`.
+
+## `Some(p)` with a `p: T?` in a `T?` place stores `p` (2026-12-25)
+
+One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot hook, the wrapper slots and the function tail,
+where the type of a local is known only after the statements (`late_slot`). A written `T??`, an untyped binding and the `T?`
+of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
+Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.
+
+## A `char` slot holds a cut text handle (2026-12-26)
+
+`'b'` is a text until the lexer switch, but a `char` parameter or field is an `i32`: the handle is cut, not converted. Equal
+one-byte literals compare equal only because they share a handle. A wrong `char` answer is this row before it is a new one: test
+it with a plain parameter against a literal first. Row: `native_char_value_is_text_handle_2026-12-23`.

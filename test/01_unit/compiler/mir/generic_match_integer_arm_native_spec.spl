@@ -1,0 +1,234 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A `match` in a generic function finds its integer arm in a native program
+
+`native_generic_match_integer_arm_never_taken_2026-12-26`: a `T` is a tagged
+word, and `match x: case 7` with `x: T` compared that word with the plain
+number, so the default arm ran without an error. An item of an enum payload
+may be the plain number and was right; it must stay right.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM =
+    "struct Box<T>:\n" +
+    "    v: T\n" +
+    "enum Cell<T>:\n" +
+    "    Full(T)\n" +
+    "    Empty\n" +
+    "fn is_seven<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn two<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case 8: \"eight\"\n" +
+    "        case _: \"other\"\n" +
+    "fn word<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case \"a\": \"a\"\n" +
+    "        case _: \"other\"\n" +
+    "fn truth<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case true: \"true\"\n" +
+    "        case _: \"other\"\n" +
+    "fn frac<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 1.5: \"1.5\"\n" +
+    "        case _: \"other\"\n" +
+    "fn many<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 1 | 7: \"1or7\"\n" +
+    "        case _: \"other\"\n" +
+    "fn unbox<T>(b: Box<T>) -> text:\n" +
+    "    match b.v:\n" +
+    "        case 7: \"hit\"\n" +
+    "        case _: \"miss\"\n" +
+    "fn payload<T>(c: Cell<T>) -> text:\n" +
+    "    match c:\n" +
+    "        case Cell.Full(x):\n" +
+    "            match x:\n" +
+    "                case 7: \"hit\"\n" +
+    "                case _: \"miss\"\n" +
+    "        case Cell.Empty: \"empty\"\n" +
+    "fn item<T>(xs: [T]) -> text:\n" +
+    "    match xs[0]:\n" +
+    "        case 7: \"hit\"\n" +
+    "        case _: \"miss\"\n" +
+    "fn opt<T>(o: T?) -> text:\n" +
+    "    if val x = o:\n" +
+    "        match x:\n" +
+    "            case 7: return \"hit\"\n" +
+    "            case _: return \"miss\"\n" +
+    "    \"none\"\n" +
+    "fn copy<T>(x: T) -> text:\n" +
+    "    val y = x\n" +
+    "    match y:\n" +
+    "        case 7: \"hit\"\n" +
+    "        case _: \"miss\"\n" +
+    "fn main() -> i64:\n" +
+    "    print(\"\{is_seven(7)\} \{is_seven(56)\} \{is_seven(8)\} \{is_seven(\"a\")\} \{is_seven(true)\} | \{two(7)\} \{two(8)\} \{two(64)\} \{two(-7)\} | \{word(\"a\")\} \{word(\"b\")\} | \{truth(true)\} \{truth(false)\} | \{frac(1.5)\} \{frac(2.5)\} | \{many(7)\} \{many(2)\}\")\n" +
+    "    val seven: i64? = 7\n" +
+    "    val eights: i64? = 56\n" +
+    "    print(\"\{unbox(Box(v: 7))\} \{unbox(Box(v: 56))\} \{payload(Cell.Full(7))\} \{payload(Cell.Full(56))\} \{item([7])\} \{item([56])\} \{opt(seven)\} \{opt(eights)\} \{copy(7)\} \{copy(56)\}\")\n" +
+    "    0\n"
+
+val PLACES =
+    "struct Box<T>:\n" +
+    "    v: T\n" +
+    "    fn get() -> T: self.v\n" +
+    "fn id<T>(x: T) -> T: x\n" +
+    "fn seven<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn looped<T>(xs: [T]) -> text:\n" +
+    "    var out = \"\"\n" +
+    "    for x in xs:\n" +
+    "        match x:\n" +
+    "            case 7: out = out + \"seven \"\n" +
+    "            case _: out = out + \"other \"\n" +
+    "    out\n" +
+    "fn called<T>(x: T) -> text:\n" +
+    "    match id(x):\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn bound<T>(opt: T?) -> text:\n" +
+    "    if val v = opt:\n" +
+    "        match v:\n" +
+    "            case 7: return \"seven\"\n" +
+    "            case _: return \"other\"\n" +
+    "    \"none\"\n" +
+    "fn empty<T>(opt: T?) -> text:\n" +
+    "    match opt:\n" +
+    "        case nil: \"nil\"\n" +
+    "        case Some(v):\n" +
+    "            match v:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "fn copied<T>(x: T) -> text:\n" +
+    "    val y = x\n" +
+    "    match y:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn boxed<T>(b: Box<T>) -> text:\n" +
+    "    match b.get():\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn field<T>(b: Box<T>) -> text:\n" +
+    "    match b.v:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn first<T>(xs: [T]) -> text:\n" +
+    "    match xs[0]:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn wide<T>(x: T) -> text:\n" +
+    "    match x:\n" +
+    "        case 1152921504606846976: \"wide\"\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\"\n" +
+    "fn some_of(n: i64) -> i64?:\n" +
+    "    if n > 0: return n\n" +
+    "    nil\n" +
+    "fn names<T>(xs: [T]) -> [text]:\n" +
+    "    xs.map(\\v: match v:\n" +
+    "        case 7: \"seven\"\n" +
+    "        case _: \"other\")\n" +
+    "fn main() -> i64:\n" +
+    "    print(\"plain \{seven(7)\} \{seven(8)\} \{seven(\"7\")\} \{seven(7.0)\}\")\n" +
+    "    print(\"loop \{looped([7, 8])\}\{looped([\"7\"])\}\")\n" +
+    "    print(\"call \{called(7)\} \{called(8)\}\")\n" +
+    "    print(\"bound \{bound(some_of(7))\} \{bound(some_of(8))\} \{bound(some_of(0))\}\")\n" +
+    "    val a: i64? = nil\n" +
+    "    val b: i64? = None\n" +
+    "    print(\"empty \{empty(a)\} \{empty(b)\} \{bound(a)\} \{bound(b)\} \{empty(some_of(3))\} \{empty(some_of(7))\}\")\n" +
+    "    print(\"copy \{copied(7)\} \{copied(8)\}\")\n" +
+    "    print(\"box \{boxed(Box(v: 7))\} \{boxed(Box(v: 8))\} \{field(Box(v: 7))\} \{field(Box(v: 8))\}\")\n" +
+    "    print(\"first \{first([7])\} \{first([8])\}\")\n" +
+    "    print(\"wide \{wide(1152921504606846976)\} \{wide(7)\} \{wide(1152921504606846977)\} \{wide(0)\}\")\n" +
+    "    print(\"names \{names([7, 8])\}\")\n" +
+    "    0\n"
+
+# A payload item has no mark; it may hold the plain number.
+val PAYLOADS =
+    "enum Cell<T>:\n" +
+    "    Full(T)\n" +
+    "    Pair(T, T)\n" +
+    "    Empty\n" +
+    "fn one<T>(c: Cell<T>) -> text:\n" +
+    "    match c:\n" +
+    "        case Cell.Full(x):\n" +
+    "            match x:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "        case _: \"empty\"\n" +
+    "fn both<T>(c: Cell<T>) -> text:\n" +
+    "    match c:\n" +
+    "        case Cell.Pair(a, b):\n" +
+    "            val first = match a:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "            val second = match b:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "            \"\{first\}/\{second\}\"\n" +
+    "        case _: \"empty\"\n" +
+    "fn ok<T>(r: Result<T, text>) -> text:\n" +
+    "    match r:\n" +
+    "        case Ok(v):\n" +
+    "            match v:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "        case Err(e): e\n" +
+    "fn err<E>(r: Result<text, E>) -> text:\n" +
+    "    match r:\n" +
+    "        case Ok(v): v\n" +
+    "        case Err(e):\n" +
+    "            match e:\n" +
+    "                case 7: \"seven\"\n" +
+    "                case _: \"other\"\n" +
+    "fn main() -> i64:\n" +
+    "    val o7: Result<i64, text> = Ok(7)\n" +
+    "    val o56: Result<i64, text> = Ok(56)\n" +
+    "    val e7: Result<text, i64> = Err(7)\n" +
+    "    val e56: Result<text, i64> = Err(56)\n" +
+    "    print(\"one \{one(Cell.Full(7))\} \{one(Cell.Full(56))\}\")\n" +
+    "    print(\"both \{both(Cell.Pair(7, 56))\} \{both(Cell.Pair(56, 7))\}\")\n" +
+    "    print(\"ok \{ok(o7)\} \{ok(o56)\}\")\n" +
+    "    print(\"err \{err(e7)\} \{err(e56)\}\")\n" +
+    "    0\n"
+
+describe "a match on a type parameter":
+    if host_os() != "linux":
+        skip("takes the arm of its value", "the link line uses Linux linker flags")
+    else:
+        it "takes the arm of its value":
+            expect(native_program_output(PROGRAM, "generic_match")).to_equal(
+                "seven other other other other | seven eight other other | a other | true other | 1.5 other | 1or7 other\n" +
+                "hit miss hit miss hit miss hit miss hit miss\n")
+
+        it "takes it from a loop, a call, a method, a closure and a bound value":
+            expect(native_program_output(PLACES, "generic_match_places")).to_equal(
+                "plain seven other other other\n" +
+                "loop seven other other \n" +
+                "call seven other\n" +
+                "bound seven other none\n" +
+                "empty nil nil none none other seven\n" +
+                "copy seven other\n" +
+                "box seven other seven other\n" +
+                "first seven other\n" +
+                "wide wide seven other other\n" +
+                "names [seven, other]\n")
+
+        it "takes it from the items of an enum payload":
+            expect(native_program_output(PAYLOADS, "generic_match_payloads")).to_equal(
+                "one seven other\n" +
+                "both seven/other other/seven\n" +
+                "ok seven other\n" +
+                "err seven other\n")

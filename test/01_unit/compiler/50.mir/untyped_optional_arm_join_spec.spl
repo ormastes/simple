@@ -94,12 +94,15 @@ fn void_word_defs(body: text) -> i64:
 fn merge_normalizes(body: text) -> bool:
     val errors = lower_consumer_errors(body)
     errors == "" and last_merge_callees.contains("rt_enum_id,")
-fn robust_errors(body: text) -> text:
+fn errors_under(profile: text, body: text) -> text:
     val previous = env_get("SIMPLE_SAFETY_PROFILE")
-    env_set("SIMPLE_SAFETY_PROFILE", "robust")
+    env_set("SIMPLE_SAFETY_PROFILE", profile)
     val out = lower_consumer_errors(body)
     env_set("SIMPLE_SAFETY_PROFILE", previous)
     out
+
+fn robust_errors(body: text) -> text:
+    errors_under("robust", body)
 
 describe "untyped optional arm join":
     it "a Some-or-nil match value in safe code is a T? slot":
@@ -130,6 +133,43 @@ describe "untyped optional arm join":
 
     it "an unambiguous join is not a robust-mode error":
         expect(robust_errors("fn a(x: i64) -> OS:\n    val r = if x > 0: mk_node(x) else: nil\n    OS.V(r)\n")).to_equal("")
+
+    # HIR types a number-or-nil join as `i64?`; these profiles still ask for the
+    # written type (decision 52). Default accepts the same joins.
+    it "every plain value beside an absent or optional arm needs a written type":
+        val joins = [
+            "fn a(x: i64) -> i64:\n    val r = if x > 0: 3 else: nil\n    0\n",
+            "fn a(x: i64) -> i64:\n    val r = if x > 0: x else: None\n    0\n",
+            "fn a(x: i64, o: i64?) -> i64:\n    val r = if x > 0: x else: o\n    0\n",
+            "fn idg<T>(v: T) -> T:\n    v\n\n" + "fn a(x: i64) -> i64:\n    val r = if x > 0: idg(x) else: nil\n    0\n",
+            "fn a(x: i64) -> i64:\n    val r = match x:\n        1 => x\n        _ => nil\n    0\n"]
+        for join_source in joins:
+            expect(errors_under("robust", join_source).contains("E-OPT-JOIN")).to_equal(true)
+            expect(errors_under("critical", join_source).contains("E-OPT-JOIN")).to_equal(true)
+            expect(lower_consumer_errors(join_source)).to_equal("")
+
+    # The values are right without it (mir/any_beside_nil_native_spec); safe code
+    # still has to write the type.
+    it "an any arm beside nil needs a written type, whatever the third arm is":
+        for join_source in [
+            "fn a(l: [any], x: i64) -> i64:\n    val r = if x > 0: l[0] else: nil\n    0\n",
+            "fn a(l: [any], x: i64) -> i64:\n    val r = match x:\n        0 => l[0]\n        1 => x\n        _ => nil\n    0\n",
+            "fn a<T>(l: [any], v: T, x: i64) -> i64:\n    val r = match x:\n        0 => l[0]\n        1 => v\n        _ => nil\n    0\n"]:
+            expect(robust_errors(join_source)).to_contain("E-OPT-JOIN")
+        expect(robust_errors("fn a(l: [any], x: i64) -> i64:\n    val r = if x > 0: l[0] else: l[1]\n    0\n").contains("E-OPT-JOIN")).to_equal(false)
+
+    it "unsafe does not lift the written type; a declared place is accepted there":
+        expect(robust_errors("fn a(l: [any], x: i64) -> i64:\n    unsafe:\n        val r = match x:\n            0 => l[0]\n            1 => x\n            _ => nil\n    0\n")).to_contain("E-OPT-JOIN")
+        expect(robust_errors("fn a(x: i64) -> i64:\n    unsafe:\n        val r: i64? = if x > 0: x else: nil\n    0\n")).to_equal("")
+
+    it "a written type or an option in every value arm is accepted":
+        val joins = [
+            "fn a(x: i64) -> i64:\n    val r: i64? = if x > 0: x else: nil\n    0\n",
+            "fn a(x: i64) -> i64:\n    val r = if x > 0: Some(x) else: nil\n    0\n",
+            "fn a(x: i64, o: i64?) -> i64:\n    val r = if x > 0: o.? else: nil\n    0\n"]
+        for join_source in joins:
+            expect(errors_under("robust", join_source)).to_equal("")
+            expect(errors_under("critical", join_source)).to_equal("")
 
 describe "untyped optional arm join: Some(ctor) / nil arms keep a word slot":
     # s3 oj_* fixtures (2026-11-06): `Some(Node(..))` arm + `nil` arm with no

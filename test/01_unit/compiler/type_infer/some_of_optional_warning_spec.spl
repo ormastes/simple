@@ -1,0 +1,50 @@
+# @req REQ-SSPEC-UNIT
+"""
+# W-SOME-OF-OPTIONAL: `Some(x)` with an optional x in an optional place
+
+Ruling of 2026-12-25: the value is already optional, write `x`. It is a counted
+warning until the places in the tree are repaired, then an error. A written
+`T??`, a binding without a type, the `T?` of a generic and `Some(nil)` are right.
+Bug: native_some_of_optional_into_optional_slot_is_address_2026-12-25
+"""
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+use std.spec.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val DECLARATIONS = "struct Sp:\n    s: i64?\n\nclass C:\n    n: i64\n    me put(o: i64?):\n        self.n = 1\n\nfn g(o: i64?) -> i64: 1\nfn two(o: i64??) -> i64: 1\nfn mk(k: i64) -> i64?: Some(k)\nfn wrap<T>(x: T) -> T?: Some(x)\n\n"
+
+fn places(result: text, body: text) -> text:
+    """The place of every [W-SOME-OF-OPTIONAL] in a function with a `p: i64?`."""
+    val source = DECLARATIONS + "fn f(p: i64?, c: bool, x: C, k: i64) -> " + result + ":\n" + body + "\n"
+    var lowering = HirLowering.with_filename("so.spl")
+    val receipt = collect_module_fn_value_receipt_v1("so", lowering.lower_module(parse_and_build_module(source, "so.spl")))
+    var out: [text] = []
+    for line in receipt.warnings:
+        val parts = line.split("[W-SOME-OF-OPTIONAL] (")
+        if parts.len() > 1: out.push(parts[1].split(")")[0])
+    if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: out.join(", ")
+
+describe "[W-SOME-OF-OPTIONAL]":
+    it "counts each place that gets an optional in `Some`":
+        for (body, place) in [
+            ("    val a: i64? = Some(p)\n    k", "declaration"),
+            ("    var a: i64? = None\n    a = Some(p)\n    k", "assignment"),
+            ("    val a = Sp(s: Some(p))\n    k", "field"),
+            ("    g(Some(p))", "argument"),
+            ("    x.put(Some(p))\n    k", "method argument"),
+            ("    val a: [i64?] = [Some(p)]\n    k", "element"),
+            ("    val a: i64? = Some(mk(k))\n    k", "declaration"),
+            ("    val u = if c: nil else: k + 0\n    val a: i64? = Some(u)\n    k", "declaration")]:
+            expect(body + " -> " + places("i64", body)).to_equal(body + " -> " + place)
+        # An inner place is counted once, though its argument is looked at twice.
+        expect(places("i64", "    val a: i64? = Some(mk(g(Some(p))))\n    k").split("argument").len()).to_equal(2)
+        expect(places("i64?", "    return Some(p)")).to_equal("return")
+        expect(places("i64?", "    Some(p)")).to_equal("return")
+
+    it "leaves two written levels, a generic and an absent literal alone":
+        for body in ["    val a: i64?? = Some(p)\n    k", "    two(Some(p))", "    val a = Some(p)\n    k",
+            "    val a = wrap(p)\n    k", "    val a: i64? = Some(nil)\n    k", "    val a: i64? = Some(k)\n    k", "    val a: i64? = p\n    k"]:
+            expect(body + " -> " + places("i64", body)).to_equal(body + " -> ")

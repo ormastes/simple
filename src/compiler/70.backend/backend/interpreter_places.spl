@@ -17,13 +17,16 @@ use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use compiler.backend.interpreter_optional.{interp_absent, interp_declared_variant, hir_type_is_unsigned_v1, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_into, interp_open_present, interp_present_inner, interp_type_is_any, interp_type_keeps_option}
+use compiler.backend.interpreter_optional.{interp_absent, interp_declared_variant, interp_hir_type_identity, hir_type_is_unsigned_v1, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_into, interp_open_present, interp_present_inner, interp_type_is_any, interp_type_keeps_option}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
     resolve_sym_name,
+    interp_block_expr_discriminant,
+    interp_block_tail_expr,
     interp_enum_discriminant_raw,
     interp_hir_expr_unsigned_ctx,
+    interp_is_uninit_marker_init,
     interp_u64_to_text
 }
 
@@ -205,7 +208,7 @@ fn interp_method_gives_temporary(base: HirExpr, method: text) -> bool:
     if interp_method_hands_back_receiver(method):
         return interp_receiver_is_temporary(base.kind)
     match method:
-        case "expect" | "at" | "get" | "first" | "last": false
+        case "expect" | "at" | "get" | "first" | "last" | "min" | "max": false
         case _: not method.starts_with("unwrap")
 
 fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
@@ -415,6 +418,95 @@ fn interp_int_meets_float(value: Value, slot: HirType) -> bool:
                 case _: false
         case _: false
 
+fn interp_type_is_concrete(t: HirType) -> bool:
+    if not rt_heap_ref_wellformed(t):
+        return false
+    match t.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Unit: false
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): interp_type_is_concrete(elem)
+        case HirTypeKind.Optional(inner): interp_type_is_concrete(inner)
+        case _: true
+
+fn interp_type_has_unsigned_int(t: HirType) -> bool:
+    if not rt_heap_ref_wellformed(t):
+        return false
+    match t.kind:
+        case HirTypeKind.Int(_, signed): not signed
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): interp_type_has_unsigned_int(elem)
+        case HirTypeKind.Optional(inner): interp_type_has_unsigned_int(inner)
+        case HirTypeKind.Dict(kt, vt): interp_type_has_unsigned_int(kt) or interp_type_has_unsigned_int(vt)
+        case _: false
+
+fn interp_type_is_built_in(t: HirType) -> bool:
+    """Whether `t` names no declared type. The symbol of a declared type counts
+    only in the module that wrote it."""
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): interp_type_is_built_in(elem)
+        case HirTypeKind.Optional(inner): interp_type_is_built_in(inner)
+        case HirTypeKind.Dict(kt, vt): interp_type_is_built_in(kt) and interp_type_is_built_in(vt)
+        case _: false
+
+fn interp_unsigned_conversion_type(method: text, span: Span) -> HirType?:
+    match method:
+        case "to_u64" | "to_usize": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+        case "to_u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+        case "to_u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+        case "to_u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case _: None
+
+fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?:
+    """The type a built-in method gives on a receiver of type `rt`."""
+    match rt.kind:
+        case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+            match method:
+                case "sorted" | "sort" | "sort_by" | "reversed" | "reverse" | "copy" | "slice" | "take" | "drop" | "filter" | "unique" | "push" | "append" | "concat" | "extend" | "clear" | "fill": Some(rt)
+                case "first" | "last" | "pop": Some(HirType(kind: HirTypeKind.Optional(el), span: span))
+                case "min" | "max": Some(el)
+                case "flatten":
+                    match el.kind:
+                        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): Some(HirType(kind: HirTypeKind.Array(inner, None), span: span))
+                        case _: None
+                case _: None
+        case HirTypeKind.Dict(kt, vt):
+            match method:
+                case "copy" | "filter" | "clear" | "extend": Some(rt)
+                case "keys": Some(HirType(kind: HirTypeKind.Array(kt, None), span: span))
+                case "values": Some(HirType(kind: HirTypeKind.Array(vt, None), span: span))
+                case _: None
+        case HirTypeKind.Int(_, _):
+            match method:
+                case "min" | "max": Some(rt)
+                case _: None
+        case HirTypeKind.Optional(inner):
+            match method:
+                case "unwrap" | "expect": Some(inner)
+                case _: None
+        case _: None
+
+fn interp_int_suffix_type(suffix: text, span: Span) -> HirType?:
+    match suffix:
+        case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+        case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+        case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+        case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+        case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+        case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+        case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+        case _: None
+
+fn interp_value_needs_type_for_format(v: Value) -> bool:
+    """Whether the text of `v` depends on its static type. A number below 2^63
+    has the same text signed and unsigned: no type is looked up for it."""
+    match v:
+        case Value.Int(n): n < 0
+        case Value.Option(inner):
+            if val payload = inner: interp_value_needs_type_for_format(payload)
+            else: false
+        case Value.Array(_) | Value.Dict(_): true
+        case _: false
+
 impl InterpreterBackendImpl:
     fn copyout_computed_index(e: HirExpr) -> bool:
         match e.kind:
@@ -504,9 +596,14 @@ impl InterpreterBackendImpl:
                 case _: self.eval_expr(item0.expr, ctx)?
             val mid = match part0:
                 case Value.Int(bits):
-                    if interp_hir_expr_unsigned_ctx(item0.expr, ctx): interp_u64_to_text(bits)
-                    else: self.interp_value_to_string(part0, dbg0)
-                case _: self.interp_value_to_string(part0, dbg0)
+                    if bits >= 0: "{bits}"
+                    elif interp_hir_expr_unsigned_ctx(item0.expr, ctx): interp_u64_to_text(bits)
+                    else: self.value_to_string_typed(part0, self.resolve_expr_hir_type(item0.expr, ctx), not dbg0)
+                case _:
+                    if interp_value_needs_type_for_format(part0):
+                        self.value_to_string_typed(part0, self.resolve_expr_hir_type(item0.expr, ctx), not dbg0)
+                    else:
+                        self.interp_value_to_string(part0, dbg0)
             val s0 = segments[0]
             val s1 = segments[1]
             val out1 = if s0 == "":
@@ -530,9 +627,14 @@ impl InterpreterBackendImpl:
                 case _: self.eval_expr(item.expr, ctx)?
             val part_s = match part:
                 case Value.Int(bits):
-                    if interp_hir_expr_unsigned_ctx(item.expr, ctx): interp_u64_to_text(bits)
-                    else: self.interp_value_to_string(part, dbg)
-                case _: self.interp_value_to_string(part, dbg)
+                    if bits >= 0: "{bits}"
+                    elif interp_hir_expr_unsigned_ctx(item.expr, ctx): interp_u64_to_text(bits)
+                    else: self.value_to_string_typed(part, self.resolve_expr_hir_type(item.expr, ctx), not dbg)
+                case _:
+                    if interp_value_needs_type_for_format(part):
+                        self.value_to_string_typed(part, self.resolve_expr_hir_type(item.expr, ctx), not dbg)
+                    else:
+                        self.interp_value_to_string(part, dbg)
             parts.push(part_s)
             val seg_next = segments[k + 1]
             if seg_next != "":
@@ -806,6 +908,10 @@ impl InterpreterBackendImpl:
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_
                     if df_chk.name == fname:
+                        if interp_is_option(held) or interp_absent(held):
+                            match interp_open_into(held, df_chk.type_, ctx, arg_t.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): held = opened
                         match self.check_narrow_slot(arg_t.value, df_chk.type_, ctx):
                             case Err(e): return Some(Err(e))
                             case Ok(narrow):
@@ -835,7 +941,12 @@ impl InterpreterBackendImpl:
                 ctx.env.leave_module()
                 match default_value:
                     case Ok(dv):
-                        val stopped = interp_float_place(dv, dfield.type_)
+                        var raw_dv = dv
+                        if (interp_is_option(raw_dv) or interp_absent(raw_dv)) and not interp_is_uninit_marker_init(dfield.default):
+                            match interp_open_into(raw_dv, dfield.type_, ctx, dfield.default.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): raw_dv = opened
+                        val stopped = interp_float_place(raw_dv, dfield.type_)
                         if stopped.is_err(): return Some(stopped)
                         fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), dfield.type_)
                     case Err(e): return Some(Err(e))
@@ -1467,6 +1578,197 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn resolve_expr_hir_type(expr: HirExpr, ctx: EvalContext) -> HirType?:
+        """Resolve the static HIR type of an expression for unsigned integer
+        ordering and typed container formatting (`[u64]`, `[[u64]]`, `u64?`, etc.)."""
+        self.resolve_expr_hir_type_depth(expr, ctx, 0)
+
+    fn resolve_expr_hir_type_depth(expr: HirExpr, ctx: EvalContext, depth: i64) -> HirType?:
+        if depth > 12 or not rt_heap_ref_wellformed(expr):
+            return None
+        val disc: i64 = interp_enum_discriminant_raw(expr.kind)
+        if disc == 21232742 or disc == 14:  # hash("Field") | native index
+            match expr.kind:
+                case HirExprKind.Field(fbase, ffield, _):
+                    val fb: HirExpr = fbase
+                    val fnm: text = ffield
+                    if val fty = self.resolve_field_declared_type(fb, fnm, ctx):
+                        if interp_type_is_concrete(fty):
+                            return Some(fty)
+                case _: ()
+            if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
+                return Some(expr.type_)
+            return None
+        if disc == 1138084884 or disc == interp_block_expr_discriminant():
+            match expr.kind:
+                case HirExprKind.Block(blk):
+                    if val tail = interp_block_tail_expr(blk):
+                        if val tty = self.resolve_expr_hir_type_depth(tail, ctx, depth + 1):
+                            return Some(tty)
+                case _: ()
+            if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
+                return Some(expr.type_)
+            return None
+        match expr.kind:
+            case HirExprKind.NamedVar(sym, name):
+                if val env_ty = ctx.env.lookup_declared_type(name):
+                    if interp_type_is_concrete(env_ty):
+                        return Some(env_ty)
+                if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
+                    return Some(expr.type_)
+                if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                    if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                        if interp_type_is_concrete(sym_ty):
+                            return Some(sym_ty)
+                return self.resolve_untyped_symbol_type_depth(sym.id, ctx, depth + 1)
+            case HirExprKind.Var(sym):
+                val vname = resolve_sym_name(sym, ctx)
+                if vname != "":
+                    if val env_ty = ctx.env.lookup_declared_type(vname):
+                        if interp_type_is_concrete(env_ty):
+                            return Some(env_ty)
+                if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
+                    return Some(expr.type_)
+                if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                    if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                        if interp_type_is_concrete(sym_ty):
+                            return Some(sym_ty)
+                return self.resolve_untyped_symbol_type_depth(sym.id, ctx, depth + 1)
+            case HirExprKind.Index(ibase, iexpr):
+                val ib: HirExpr = ibase
+                val ix: HirExpr = iexpr
+                if val base_ty = self.resolve_expr_hir_type_depth(ib, ctx, depth + 1):
+                    match base_ty.kind:
+                        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                            val is_range = match ix.kind:
+                                case HirExprKind.Range(_, _, _, _): true
+                                case _: false
+                            if is_range:
+                                return Some(HirType(kind: HirTypeKind.Slice(elem), span: expr.span))
+                            return Some(elem)
+                        case HirTypeKind.Dict(_, vt):
+                            return Some(vt)
+                        case HirTypeKind.Tuple(slots):
+                            match ix.kind:
+                                case HirExprKind.IntLit(ti, _):
+                                    if ti >= 0 and ti < slots.len():
+                                        return Some(slots[ti])
+                                case _: ()
+                        case _: ()
+            case HirExprKind.MethodCall(recv, method_name, _, resolution):
+                # A declared method first: a built-in's name on a user type
+                # says nothing about the result.
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, mid) | MethodResolution.TraitMethod(_, mid) | MethodResolution.StaticMethod(_, mid) | MethodResolution.FreeFunction(mid):
+                        if ctx.has_fn_index:
+                            if val mf = ctx.fn_by_id.get(mid.id): return self.declared_result_type(mf, true)
+                        if val msym = ctx.module.symbols.get_symbol_raw(mid.id):
+                            if val mf = self.method_of_key(interp_method_key(msym.name), ctx): return self.declared_result_type(mf, false)
+                    case _: ()
+                if val rt = self.resolve_expr_hir_type_depth(recv, ctx, depth + 1):
+                    match rt.kind:
+                        case HirTypeKind.Named(_, _):
+                            val key = "{interp_hir_type_identity(rt, ctx)}::{method_name}"
+                            if val mf = self.method_of_key(key, ctx): return self.declared_result_type(mf, ctx.method_by_key.has(key))
+                            return None
+                        case _: ()
+                    if val built_in = interp_builtin_method_type(rt, method_name, expr.span): return Some(built_in)
+                    if interp_type_is_built_in(rt):
+                        if val converted = interp_unsigned_conversion_type(method_name, expr.span): return Some(converted)
+                if val converted = interp_unsigned_conversion_type(method_name, expr.span):
+                    # A receiver of an unknown type, or of a type parameter, may
+                    # have such a method. The names are noted again when another
+                    # module is registered.
+                    self.note_members(ctx)
+                    if not ctx.env.method_names.contains(method_name): return Some(converted)
+            case _: ()
+        if expr.has_type_ and rt_heap_ref_wellformed(expr.type_):
+            if interp_type_is_concrete(expr.type_):
+                return Some(expr.type_)
+        match expr.kind:
+            case HirExprKind.ArrayLit(elements, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if interp_type_is_concrete(et):
+                        return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                var first_concrete: HirType? = None
+                for el in elements:
+                    if val el_ty = self.resolve_expr_hir_type_depth(el, ctx, depth + 1):
+                        if interp_type_has_unsigned_int(el_ty):
+                            return Some(HirType(kind: HirTypeKind.Array(el_ty, None), span: expr.span))
+                        if first_concrete.is_none():
+                            first_concrete = Some(el_ty)
+                if val fc = first_concrete:
+                    return Some(HirType(kind: HirTypeKind.Array(fc, None), span: expr.span))
+                None
+            case HirExprKind.ArrayRepeat(val_e, _, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if interp_type_is_concrete(et):
+                        return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                if val vt = self.resolve_expr_hir_type_depth(val_e, ctx, depth + 1):
+                    return Some(HirType(kind: HirTypeKind.Array(vt, None), span: expr.span))
+                None
+            case HirExprKind.DictLit(_, kt, vt_opt):
+                if val vt = vt_opt:
+                    if interp_type_is_concrete(vt):
+                        return Some(HirType(kind: HirTypeKind.Dict(kt, vt), span: expr.span))
+                None
+            case HirExprKind.Call(callee, call_args, _):
+                var cname = ""
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, n): cname = n
+                    case HirExprKind.Var(s): cname = resolve_sym_name(s, ctx)
+                    case _: ()
+                if cname == "Some" and call_args.len() == 1:
+                    if val inner_ty = self.resolve_expr_hir_type_depth(call_args[0].value, ctx, depth + 1):
+                        return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: expr.span))
+                if cname != "":
+                    if val cf = self.resolve_function_by_name(cname, ctx): return self.declared_result_type(cf, true)
+                    val csym = match callee.kind:
+                        case HirExprKind.NamedVar(id, _) | HirExprKind.Var(id): id.id
+                        case _: -1
+                    if val owner = self.function_value_owner(cname, csym, ctx):
+                        if val cf = self.resolve_function_by_name(cname, self.module_context(owner, ctx)): return self.declared_result_type(cf, false)
+                None
+            case HirExprKind.Cast(_, target_type):
+                if interp_type_is_concrete(target_type):
+                    return Some(target_type)
+                None
+            case HirExprKind.Unwrap(inner):
+                if val rt = self.resolve_expr_hir_type_depth(inner, ctx, depth + 1):
+                    match rt.kind:
+                        case HirTypeKind.Optional(payload): return Some(payload)
+                        case _: ()
+                None
+            case HirExprKind.IntLit(_, suffix_opt):
+                if val suf = suffix_opt:
+                    return interp_int_suffix_type(suf, expr.span)
+                None
+            case _: None
+
+    fn declared_result_type(fn_: HirFunction, own: bool) -> HirType?:
+        """The result `fn_` declares; of a function of another module only a
+        type that needs no symbol of that module."""
+        if interp_type_is_concrete(fn_.return_type) and (own or interp_type_is_built_in(fn_.return_type)): return Some(fn_.return_type)
+        None
+
+    fn resolve_untyped_symbol_type_depth(id: i64, ctx: EvalContext, depth: i64) -> HirType?:
+        if depth > 12 or id < 0:
+            return None
+        if not ctx.env.untyped_sources.contains(ctx.module.name):
+            ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+        val sources = ctx.env.untyped_sources[ctx.module.name]
+        if val source = sources.values.get(id):
+            return self.resolve_expr_hir_type_depth(source, ctx, depth + 1)
+        if val iterated = sources.lists.get(id):
+            if val list_ty = self.resolve_expr_hir_type_depth(iterated, ctx, depth + 1):
+                match list_ty.kind:
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        return Some(el)
+                    case HirTypeKind.Dict(kt, _):
+                        return Some(kt)
+                    case _: ()
+        None
+
     fn expr_is_any(e: HirExpr, ctx: EvalContext) -> bool:
         """Whether the static type of `e` is `any`. Lowering leaves many nodes
         without a type; a node that nothing marks as `any` answers false."""
@@ -1530,8 +1832,10 @@ impl InterpreterBackendImpl:
     fn checked_element(value: Value, init: HirExpr, from_any: bool, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         match element.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
-            case _: return Ok(if interp_may_need_narrowing(init, value): interp_narrow_init(init, value, element) else: value)
-        val plain = interp_open_into(value, element, ctx, span)?
+            case _:
+                val opened_elem = if interp_is_option(value) or interp_absent(value): interp_open_into(value, element, ctx, span)? else: value
+                return Ok(if interp_may_need_narrowing(init, opened_elem): interp_narrow_init(init, opened_elem, element) else: opened_elem)
+        val plain = if interp_is_option(value): interp_open_into(value, element, ctx, span)? else: value
         val widens = match plain:
             case Value.Int(_): interp_int_meets_float(plain, element)
             case _: false
@@ -1620,6 +1924,7 @@ impl InterpreterBackendImpl:
                 if interp_holds_float(f.type_):
                     ctx.env.note_float_name(c.name)
         for f in module.functions.values():
+            if f.is_method: ctx.env.note_method_name(f.name.split("::").last() ?? f.name)
             for p in f.params:
                 if interp_holds_float(p.type_):
                     ctx.env.note_float_name(f.name.split("::").last() ?? f.name)
@@ -1824,6 +2129,12 @@ impl InterpreterBackendImpl:
         var new_value = self.eval_expr(value, ctx)?
         if interp_is_option(new_value) and interp_is_array_accessor(value, ctx) and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
             new_value = interp_open_element(value, new_value)?
+        if interp_is_option(new_value) or interp_absent(new_value):
+            if val open_slot = self.assigned_place(target, ctx):
+                new_value = interp_open_into(new_value, open_slot, ctx, value.span)?
+            elif op.is_some() and interp_is_option(new_value):
+                if val open_slot2 = self.resolve_assign_slot_type(target, ctx):
+                    new_value = interp_open_into(new_value, open_slot2, ctx, value.span)?
         match op:
             case None:
                 # Runs at every assignment, so the usual cases are told without a

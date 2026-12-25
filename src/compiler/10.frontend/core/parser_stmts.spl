@@ -116,7 +116,7 @@ use compiler.frontend.trace_policy.{frontend_trace_suppressed, frontend_compiler
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 # Import expression parsing
-use compiler.frontend.core.parser_expr.{parse_expr, parse_or, parse_postfix_on, parse_binary_from, arrow_suppress_set, arrow_note_val, arrow_note_var, arrow_scope_enter, arrow_scope_leave, arrow_note_tuple, parser_pattern_depth_enter, parser_pattern_depth_leave}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_or, parse_postfix_on, parse_binary_from, arrow_suppress_set, brace_struct_suppress_set, arrow_note_val, arrow_note_var, arrow_scope_enter, arrow_scope_leave, arrow_note_tuple, parser_pattern_depth_enter, parser_pattern_depth_leave}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.ast.{expr_assign, expr_compound_assign}
@@ -2283,6 +2283,74 @@ fn parser_owned_stmt_list(values: [i64]) -> [i64]:
         i = i + 1
     owned
 
+# Parse an `if`/`elif`/`while` condition with struct-literal `{` postfix
+# suppressed so `if flag { ... }`, `if a {} else {}`, and `while cond { ... }`
+# treat `{` as the branch body rather than a struct literal on the trailing name.
+fn parse_cond_expr() -> i64:
+    val prev = brace_struct_suppress_set(true)
+    val cond = parse_expr()
+    brace_struct_suppress_set(prev)
+    cond
+
+fn parse_brace_block_stmts() -> [i64]:
+    parser_expect(TOK_LBRACE)
+    var stmts: [i64] = []
+    while true:
+        parser_skip_newlines_and_semicolons()
+        val k = par_kind_get()
+        if k == TOK_INDENT or k == TOK_DEDENT:
+            parser_advance()
+            continue
+        if k == TOK_RBRACE or k == TOK_EOF:
+            break
+        val before_pos = lex_token_start_get()
+        val stmt = parse_statement()
+        if stmt >= 0:
+            stmts.push(stmt)
+        if par_kind_get() == TOK_SEMICOLON:
+            parser_advance()
+        if lex_token_start_get() == before_pos and par_kind_get() != TOK_RBRACE and par_kind_get() != TOK_EOF:
+            parser_advance()
+    parser_expect(TOK_RBRACE)
+    stmts
+
+fn parse_brace_block_expr() -> i64:
+    parser_expect(TOK_LBRACE)
+    parser_skip_newlines_and_semicolons()
+    while par_kind_get() == TOK_INDENT or par_kind_get() == TOK_DEDENT:
+        parser_advance()
+        parser_skip_newlines_and_semicolons()
+    if par_kind_get() == TOK_RBRACE:
+        parser_advance()
+        return expr_block([], -1, 0)
+    val expr = parse_expr()
+    parser_skip_newlines_and_semicolons()
+    while par_kind_get() == TOK_INDENT or par_kind_get() == TOK_DEDENT:
+        parser_advance()
+        parser_skip_newlines_and_semicolons()
+    if par_kind_get() != TOK_RBRACE and par_kind_get() != TOK_EOF:
+        var stmts: [i64] = [stmt_expr_stmt(expr, 0)]
+        while true:
+            parser_skip_newlines_and_semicolons()
+            val k = par_kind_get()
+            if k == TOK_INDENT or k == TOK_DEDENT:
+                parser_advance()
+                continue
+            if k == TOK_RBRACE or k == TOK_EOF:
+                break
+            val before_pos = lex_token_start_get()
+            val stmt = parse_statement()
+            if stmt >= 0:
+                stmts.push(stmt)
+            if par_kind_get() == TOK_SEMICOLON:
+                parser_advance()
+            if lex_token_start_get() == before_pos and par_kind_get() != TOK_RBRACE and par_kind_get() != TOK_EOF:
+                parser_advance()
+        parser_expect(TOK_RBRACE)
+        return expr_block(stmts, -1, 0)
+    parser_expect(TOK_RBRACE)
+    expr
+
 fn parse_if_stmt() -> i64:
     # Parse every arm in one forward pass.  The former implementation called
     # parse_if_stmt recursively for each `elif` / `else if`, making parser
@@ -2320,8 +2388,11 @@ fn parse_if_stmt() -> i64:
                 parser_error("expected identifier or constructor pattern after if val/var")
             parser_expect(TOK_ASSIGN)
             val init_expr = parse_bound_value()
-            parser_expect(TOK_COLON)
-            val then_body = parse_block()
+            val then_body = if par_kind_get() == TOK_LBRACE:
+                parse_brace_block_stmts()
+            else:
+                parser_expect(TOK_COLON)
+                parse_block()
             if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
                 arm_kind.push(2)
             else:
@@ -2336,9 +2407,12 @@ fn parse_if_stmt() -> i64:
             for body_stmt in then_body:
                 arm_body_stmt_buf.push(body_stmt)
         else:
-            val cond = parse_expr()
-            parser_expect(TOK_COLON)
-            val then_body = parse_block()
+            val cond = parse_cond_expr()
+            val then_body = if par_kind_get() == TOK_LBRACE:
+                parse_brace_block_stmts()
+            else:
+                parser_expect(TOK_COLON)
+                parse_block()
             arm_kind.push(0)
             arm_head.push(cond)
             arm_init.push(-1)
@@ -2357,8 +2431,11 @@ fn parse_if_stmt() -> i64:
                 # G47: `else if` is another arm in the same collected chain.
                 collecting = true
             else:
-                parser_expect(TOK_COLON)
-                terminal_else = parser_owned_stmt_list(parse_block())
+                if par_kind_get() == TOK_LBRACE:
+                    terminal_else = parser_owned_stmt_list(parse_brace_block_stmts())
+                else:
+                    parser_expect(TOK_COLON)
+                    terminal_else = parser_owned_stmt_list(parse_block())
                 collecting = false
         else:
             collecting = false
@@ -2419,7 +2496,7 @@ fn parse_if_stmt() -> i64:
 # The span of the right operand ends at the token after it; that is the current
 # token unless parentheses close the value, and those say it is meant.
 fn parse_bound_value() -> i64:
-    val value = parse_expr()
+    val value = parse_cond_expr()
     if expr_get_tag(value) == EXPR_BINARY and (expr_get_int(value) == TOK_KW_AND or expr_get_int(value) == TOK_KW_OR):
         if span_end(expr_get_span(expr_get_right(value))) == lex_token_start_get():
             val at = expr_get_span(value)
@@ -2545,8 +2622,11 @@ fn parse_while_stmt() -> i64:
             parser_error("expected identifier or constructor pattern after while val/var")
         parser_expect(100)  # consume =
         val init_expr = parse_bound_value()
-        parser_expect(161)  # consume :
-        val body = parse_block()
+        val body = if par_kind_get() == TOK_LBRACE:
+            parse_brace_block_stmts()
+        else:
+            parser_expect(161)  # consume :
+            parse_block()
 
         if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
             # while true:
@@ -2593,9 +2673,12 @@ fn parse_while_stmt() -> i64:
         expr_set_span(true_expr, flat_span_new(decision_start, decision_start + 1, decision_line, decision_col))
         return stmt_while_stmt(true_expr, loop_body, flat_span_new(decision_start, lex_token_start_get(), decision_line, decision_col))
 
-    val cond = parse_expr()
-    parser_expect(161)
-    val body = parse_block()
+    val cond = parse_cond_expr()
+    val body = if par_kind_get() == TOK_LBRACE:
+        parse_brace_block_stmts()
+    else:
+        parser_expect(161)
+        parse_block()
     stmt_while_stmt(cond, body, flat_span_new(decision_start, lex_token_start_get(), decision_line, decision_col))
 
 # Statement-form `loop: <body>` -- desugar to the exact AST shape that
@@ -3231,12 +3314,10 @@ fn parse_if_expr() -> i64:
                 parser_advance()
                 continued_indent = 1
         else:
-            cond = parse_expr()
+            cond = parse_cond_expr()
             if par_kind_get() == 142:
                 form = 1
-                parser_advance()
-                then_expr = parse_expr()
-                parser_expect(143)
+                then_expr = parse_brace_block_expr()
             elif par_kind_get() == 6:
                 form = 2
                 parser_advance()
@@ -3280,9 +3361,7 @@ fn parse_if_expr() -> i64:
                 parsing_arms = true
             else:
                 if form == 1 and par_kind_get() == 142:
-                    parser_advance()
-                    terminal_else = parse_expr()
-                    parser_expect(143)
+                    terminal_else = parse_brace_block_expr()
                 elif form == 3 and par_kind_get() == 161:
                     parser_advance()
                     val else_body = parse_block()
@@ -3370,9 +3449,12 @@ fn parse_while_expr() -> i64:
     val decision_line = par_line_get()
     val decision_col = par_col_get()
     parser_advance()
-    val cond = parse_expr()
-    parser_expect(161)
-    val body = parse_block()
+    val cond = parse_cond_expr()
+    val body = if par_kind_get() == TOK_LBRACE:
+        parse_brace_block_stmts()
+    else:
+        parser_expect(161)
+        parse_block()
     expr_while_expr(cond, body, flat_span_new(decision_start, lex_token_start_get(), decision_line, decision_col))
 
 # ===== Tuple Destructuring =====

@@ -198,7 +198,7 @@ pub(crate) use interpreter_call::{
 };
 pub use interpreter_call::{clear_bdd_state, clear_class_instantiation_state, get_blocked_test_count, get_ignored_tests, get_test_results, record_external_test_result};
 use interpreter_call::{
-    bind_args, bind_args_with_injected, evaluate_call, exec_function, exec_function_with_bound_args,
+    bind_args, bind_args_with_injected, evaluate_call, exec_function,
     exec_function_with_captured_env, exec_function_with_values, exec_lambda, instantiate_class, instantiate_class_with_def, BDD_AFTER_ALL,
     BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
 };

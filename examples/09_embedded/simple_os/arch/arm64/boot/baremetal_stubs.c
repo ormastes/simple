@@ -268,6 +268,21 @@ static LargeFreeNode *g_frame_free_head = (LargeFreeNode *)0;
 static size_t g_heap_reused_bytes = 0;
 static size_t g_heap_freed_bytes = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    serial_puts("[PANIC] heap exhausted requested=");
+    serial_put_dec((int64_t)bytes);
+    serial_puts(" used=");
+    serial_put_dec((int64_t)_heap_off);
+    serial_puts(" total=");
+    serial_put_dec((int64_t)sizeof(_heap));
+    serial_puts(" init_lr=0x");
+    serial_puthex((uint64_t)g_array_ctor_caller_lr);
+    serial_puts("\r\n");
+    for(;;) __asm__ volatile("wfe");
+}
+
 static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
 {
     if (sz > sizeof(_heap) || sz > (size_t)-16) return (void *)0;
@@ -355,8 +370,11 @@ static void *_heap_alloc(size_t sz)
     return _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 static int arm64_heap_contains(const void *p, size_t min_size)
 {
+    if (is_text_letter(p)) return min_size <= sizeof(TextLetter);
     uintptr_t addr = (uintptr_t)p;
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t used_end = base + _heap_off;
@@ -616,6 +634,7 @@ char *strcat(char *dst, const char *src)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     int64_t len = len_val;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     if (len < 0 || len > 0x100000) return NIL_VALUE;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
     RuntimeString *s = arm_string_alloc(sizeof(RuntimeString) + (size_t)len + 1);
@@ -2073,6 +2092,7 @@ static RuntimeString *decode_string(RuntimeValue v) {
     uintptr_t addr = (uintptr_t)DECODE_PTR(v);
     uintptr_t heap_lo = (uintptr_t)_heap;
     uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (is_text_letter((const void *)addr)) return (RuntimeString *)addr;
     if (addr < heap_lo || addr + sizeof(RuntimeString) > heap_hi) return (RuntimeString *)0;
     RuntimeString *s = (RuntimeString *)addr;
     if (s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
@@ -2543,14 +2563,11 @@ RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
 }
 
-RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep) {
-    if (!IS_HEAP(arr)) return rt_string_from_cstr(""); RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(a->items[i]));
-    } return result;
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
+RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
+{
+    return text_join(arr, sep);
 }
 
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
@@ -6056,8 +6073,11 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
  * not a runtime probe of installed RAM. */
 extern char _kernel_end[];
 extern char __arm64_ram_end[];
-#define ARM64_UAS_REGION_SIZE 0x00200000ULL
+#define ARM64_UAS_REGION_SIZE 0x00800000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
+/* What a program can fill: the rest of its region, without the last page, which
+ * the start check can use as a stack. The next region starts with page tables. */
+#define ARM64_UAS_IMAGE_BYTES (ARM64_UAS_REGION_SIZE - ARM64_UAS_TABLE_BYTES - 4096ULL)
 #define ARM64_UAS_MAX_SPACES 16U
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
@@ -6120,13 +6140,18 @@ static uint32_t arm64_user_stdout_len = 0;
 #define ARM64_USER_PAGE_POOL_BASE \
     (ARM64_UAS_REGION_BASE + ARM64_UAS_REGION_SIZE * ARM64_UAS_MAX_SPACES)
 
+/* Pages handed to Simple code, from the end of the pool downwards: a launch
+ * starts the pool over at its beginning and must not hand these out again. */
+static uint64_t arm64_user_frame_bytes = 0;
+
 static uint64_t arm64_user_pool_capacity(void)
 {
     uint64_t base = ARM64_USER_PAGE_POOL_BASE;
     uint64_t limit = (uintptr_t)__arm64_ram_end;
     if (base >= limit) return 0;
     uint64_t available = (limit - base) & ~4095ULL;
-    return available < ARM64_USER_PAGE_POOL_BYTES ? available : ARM64_USER_PAGE_POOL_BYTES;
+    if (available > ARM64_USER_PAGE_POOL_BYTES) available = ARM64_USER_PAGE_POOL_BYTES;
+    return available - arm64_user_frame_bytes;
 }
 
 static uint64_t arm64_user_page_pool_off = 0;
@@ -6141,6 +6166,15 @@ static uint64_t arm64_user_page_alloc(void)
     uint64_t page = ARM64_USER_PAGE_POOL_BASE + arm64_user_page_pool_off;
     arm64_user_page_pool_off += 4096ULL;
     return page;
+}
+
+/* A page for a program's stack, or 0. The caller clears it. Never given back. */
+uint64_t rt_arm64_user_frame_alloc(void)
+{
+    uint64_t capacity = arm64_user_pool_capacity();
+    if (capacity < 4096ULL || arm64_user_page_pool_off > capacity - 4096ULL) return 0;
+    arm64_user_frame_bytes += 4096ULL;
+    return ARM64_USER_PAGE_POOL_BASE + capacity - 4096ULL;
 }
 
 
@@ -6317,8 +6351,11 @@ static int arm64_user_as_virtual_entry_preflight(uint64_t root, uint64_t entry, 
 
 RuntimeValue rt_arm64_user_as_create(void)
 {
-    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES ||
-        ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) return 0;
+    if (ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) {
+        serial_puts("[user-as] the kernel leaves no memory for programs\r\n");
+        return 0;
+    }
+    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES) return 0;
     uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)arm64_user_as_count * ARM64_UAS_REGION_SIZE);
     Arm64UserAsArena *arena = &arm64_user_as_arenas[arm64_user_as_count++];
     arena->root = root;
@@ -7819,14 +7856,33 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
     uint64_t count = (uint64_t)rt_arm_elf64_pt_load_count(bytes_val);
     if (count == 0) return 0;
 
-    uint64_t min_vaddr = UINT64_MAX;
+    uint64_t len = arm64_elf_len(bytes_val);
+    uint64_t min_vaddr = UINT64_MAX, max_end = 0;
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
+        /* Every segment is checked before the first byte is copied. */
+        uint64_t file_off = arm64_elf_u64(bytes_val, ph + 8ULL);
+        uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
+        uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
+        if (filesz > memsz) return 0;
+        if (filesz > len || file_off > len - filesz) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
+        if (memsz == 0) continue;
+        if (memsz > UINT64_MAX - vaddr) return 0;
         if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (vaddr + memsz > max_end) max_end = vaddr + memsz;
     }
+    if (max_end == 0) return 0;
     min_vaddr &= ~4095ULL;
+    if (max_end - min_vaddr > ARM64_UAS_IMAGE_BYTES) {
+        serial_puts("[arm64-user] program refused: it needs ");
+        serial_put_dec((int64_t)(max_end - min_vaddr));
+        serial_puts(" bytes of memory, the limit is ");
+        serial_put_dec((int64_t)ARM64_UAS_IMAGE_BYTES);
+        serial_puts("\r\n");
+        return 0;
+    }
 
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
@@ -7835,9 +7891,7 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
         uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
-        if (filesz > memsz) return 0;
-        if (file_off + filesz > arm64_elf_len(bytes_val)) return 0;
-        if (vaddr < min_vaddr) return 0;
+        if (memsz == 0) continue;
         volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)(dst_phys + (vaddr - min_vaddr));
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
@@ -7887,7 +7941,7 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
     }
     min_vaddr &= ~4095ULL;
 
@@ -7900,6 +7954,7 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
         }
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
+        if (memsz == 0) continue;
         uint32_t pf = arm64_elf_u32(bytes_val, ph + 4ULL);
         uint64_t va = vaddr & ~4095ULL;
         uint64_t end = (vaddr + memsz + 4095ULL) & ~4095ULL;
@@ -7912,8 +7967,10 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
             uint64_t phys = dst_phys + (va - min_vaddr);
             int64_t map_result = (int64_t)rt_arm64_user_as_map_page(root, va, phys,
                 (RuntimeValue)vm_flags);
-            arm64_image_map_receipt(8U, root, va, phys, vm_flags, map_result);
-            if (!map_result) return 0;
+            if (!map_result) {
+                arm64_image_map_receipt(8U, root, va, phys, vm_flags, map_result);
+                return 0;
+            }
             mapped++;
             va += 4096ULL;
         }
@@ -7937,7 +7994,7 @@ RuntimeValue rt_arm_elf64_direct_entry(RuntimeValue dst_phys_val, RuntimeValue b
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
     }
     min_vaddr &= ~4095ULL;
     if (entry < min_vaddr) return 0;
@@ -7966,7 +8023,7 @@ RuntimeValue rt_arm_elf64_direct_entry_bytes_ok(RuntimeValue dst_phys_val, Runti
         uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
         if (filesz > memsz) return 0;
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
         if (entry >= vaddr && entry < vaddr + filesz) entry_ph = ph;
     }
     if (entry_ph == UINT64_MAX) return 0;
@@ -8025,22 +8082,6 @@ RuntimeValue rt_arm64_context_switch(RuntimeValue from_ptr_val, RuntimeValue to_
     rt_arm64_context_save(from_ptr_val);
     rt_arm64_context_restore(to_ptr_val);
     return NIL_VALUE;
-}
-
-RuntimeValue rt_arm_stage_raw_image(RuntimeValue dst_phys_val, RuntimeValue bytes_val)
-{
-    uint64_t dst_phys = (uint64_t)dst_phys_val;
-    RuntimeArray *bytes = (RuntimeArray *)(IS_HEAP(bytes_val) ? DECODE_PTR(bytes_val) : (void *)(uintptr_t)(uint64_t)bytes_val);
-    if (!dst_phys || !bytes || bytes->hdr.type != HEAP_ARRAY || bytes->len > bytes->cap) return 0;
-    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)dst_phys;
-    for (uint64_t i = 0; i < bytes->len; i++) {
-        dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, i);
-    }
-    uint64_t padded = (bytes->len + 4095ULL) & ~4095ULL;
-    for (uint64_t i = bytes->len; i < padded; i++) {
-        dst[i] = 0;
-    }
-    return (RuntimeValue)((bytes->len + 4095ULL) / 4096ULL);
 }
 
 RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)
@@ -8190,11 +8231,11 @@ RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'A' && s->data[i] <= 'Z') s->data[i] = (char)(s->data[i] + 32);
+            s->data[i] = (char)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
         }
     }
     return out;
@@ -8204,11 +8245,11 @@ RuntimeValue rt_text_to_upper_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'a' && s->data[i] <= 'z') s->data[i] = (char)(s->data[i] - 32);
+            s->data[i] = (char)(p[i] >= 'a' && p[i] <= 'z' ? p[i] - 32 : p[i]);
         }
     }
     return out;
@@ -8429,7 +8470,7 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
     return rt_string_new(data, len_val);
 }
 
-/* rt_any_lt, rt_any_gt, and rt_raw_i64_to_string are owned by value_runtime_owner.c. */
+/* rt_any_lt and rt_any_gt are owned by value_runtime_owner.c. */
 
 /* Enum identity for the unwrap trap below. Heap enums only; anything else is
  * not an enum (hosted twin: rt_enum_id). */
@@ -9286,9 +9327,14 @@ int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
     return rt_string_byte_at(str, index); /* tagged or raw C string */
 }
 
+#include "../../common/boot/text_code_at.h"
+
+/* Counts characters, as len() of a text does in code that calls this. */
 int64_t __simple_rt_string_char_code_at(int64_t str, int64_t index)
 {
-    return __simple_rt_string_byte_at(str, index);
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    return _rt_str_view(str, &p, &len) ? simpleos_text_code_at(p, len, index) : 0;
 }
 
 int64_t spl_str_ptr(const char *s) { return (int64_t)(uintptr_t)s; }
@@ -9627,6 +9673,49 @@ int64_t rt_atomic_int_compare_exchange(int64_t h, int64_t expected, int64_t desi
     int64_t *p = (int64_t *)(uintptr_t)h;
     if (*p == expected) { *p = desired; return 1; }
     return 0;
+}
+
+void rt_atomic_int_free(int64_t h) { free((void *)(uintptr_t)h); }
+
+/* The kernel is compiled code: nothing in it runs from a JIT. */
+_Bool rt_is_jit_runtime(void) { return 0; }
+
+/* Raw position, or -1. An array compares its elements as `==` does; anything
+ * else is a text, and -1 when it is no text either. */
+RuntimeValue rt_index_of(RuntimeValue receiver, RuntimeValue needle)
+{
+    if (!rt_is_array(receiver)) return rt_string_find(receiver, needle);
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(receiver);
+    for (uint64_t i = 0; i < a->len; i++)
+        if (rt_native_eq(a->items[i], needle)) return (RuntimeValue)i;
+    return -1;
+}
+
+RuntimeValue rt_value_is_array(RuntimeValue v) { return rt_is_array(v); }
+
+/* -1 for a value that is no tuple, as in runtime_native.c. */
+int64_t rt_tuple_len(int64_t tuple)
+{
+    if (!IS_HEAP(tuple)) return -1;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return -1;
+    return (int64_t)a->len;
+}
+
+int64_t rt_value_not_callable(RuntimeValue callee)
+{
+    (void)callee;
+    rt_panic(rt_string_from_cstr("call of a value that is not a function"));
+    return 0;
+}
+
+/* value_runtime_owner.c has the same function. A minimal image is linked
+ * without that file, so this one is weak. */
+__attribute__((weak)) RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
+{
+    if (raw >= 0) return rt_raw_u64_to_string(raw);
+    RuntimeValue digits = rt_raw_u64_to_string((RuntimeValue)(0 - (uint64_t)raw));
+    return rt_string_concat(rt_string_from_cstr("-"), digits);
 }
 
 /* --- ARM64 NEON SIMD & Framebuffer Fast Paths --- */

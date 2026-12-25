@@ -1,0 +1,86 @@
+"""Prevention for simple_core_typed_word_calls_on_a_byte_list_answer_zero_2026-12-25:
+keeps word-backed [u32]/[u64] operations intact, verifies negative-index and
+boundary byte reads, and guards C/simple-core trap message parity."""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+fn extract_fn_body(src: text, fn_name: text) -> text:
+    val marker = "pub fn " + fn_name + "("
+    val start = src.find(marker) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.substring(start + marker.len())
+    val next_pub = rest.find("\npub fn ") ?? -1
+    val next_fn = rest.find("\nfn ") ?? -1
+    var end_idx = rest.len()
+    if next_pub >= 0 and next_pub < end_idx:
+        end_idx = next_pub
+    if next_fn >= 0 and next_fn < end_idx:
+        end_idx = next_fn
+    rest.substring(0, end_idx)
+
+describe "simple-core typed words byte-list parity prevention":
+    it "preserves full-width [u32] and [u64] reads, writes, and growth":
+        step("Verify u32 and u64 arrays keep exact values across push and set")
+        var w32: [u32] = [0u32, 2147483648u32, 4294967295u32]
+        w32[1] = 123456789u32
+        w32 = w32.push(3000000000u32)
+        expect(w32.len()).to_equal(4)
+        expect(w32[0].to_i64()).to_equal(0)
+        expect(w32[1].to_i64()).to_equal(123456789)
+        expect(w32[2].to_i64()).to_equal(4294967295)
+        expect(w32[3].to_i64()).to_equal(3000000000)
+
+        var w64: [u64] = [0u64, 4294967296u64, 9223372036854775808u64]
+        w64[0] = 42u64
+        w64 = w64.push(1099511627776u64)
+        expect(w64.len()).to_equal(4)
+        expect(w64[0]).to_equal(42u64)
+        expect(w64[1]).to_equal(4294967296u64)
+        expect(w64[2]).to_equal(9223372036854775808u64)
+        expect(w64[3]).to_equal(1099511627776u64)
+
+    it "keeps C runtime and simple-core byte-write trap diagnostics aligned":
+        step("Check both C runtime and simple-core use the same trap name and message")
+        val core_src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        val c_src = file_read("src/runtime/runtime_native.c")
+        val shared_msg = "typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])"
+        expect(c_src).to_contain("void rt_typed_words_byte_write_trap(void)")
+        expect(c_src).to_contain(shared_msg)
+        expect(core_src).to_contain("pub fn rt_typed_words_byte_write_trap():")
+        expect(core_src).to_contain("PANIC: " + shared_msg)
+
+    it "never silently returns 0 on a byte-list flag check in any rt_typed_words_u32/u64 entry":
+        step("Scan every rt_typed_words_u32_* and rt_typed_words_u64_* function in core_array_ops.spl")
+        val src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        val all_fns = [
+            "rt_typed_words_u32_at",
+            "rt_typed_words_u32_unchecked",
+            "rt_typed_words_u32_push",
+            "rt_typed_words_u32_push_known_at",
+            "rt_typed_words_u32_push_known_data_at",
+            "rt_typed_words_u32_store_known_data_at",
+            "rt_typed_words_u32_set",
+            "rt_typed_words_u64_at",
+            "rt_typed_words_u64_unchecked",
+            "rt_typed_words_u64_data_at_checked",
+            "rt_typed_words_u64_push",
+            "rt_typed_words_u64_push_known_at",
+            "rt_typed_words_u64_push_known_data_at",
+            "rt_typed_words_u64_store_known_data_at",
+            "rt_typed_words_u64_set"
+        ]
+        val silent_zero = "if (_sffi_core_array_ops_array_flags(array) & 8) != 0:\n        return 0"
+        for name in all_fns:
+            val body = extract_fn_body(src, name)
+            expect(body.contains(silent_zero)).to_equal(false)
+
+    it "handles negative indices on byte-list reads in rt_typed_words_u32_at and rt_typed_words_u64_at":
+        step("Verify bounds normalization runs before byte load so negative indices read from the end")
+        val src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        for name in ["rt_typed_words_u32_at", "rt_typed_words_u64_at", "rt_typed_words_u64_data_at_checked"]:
+            val body = extract_fn_body(src, name)
+            val norm_pos = body.find("val actual_idx = if idx < 0:") ?? -1
+            val byte_pos = body.find("_sffi_core_array_ops_load_u8(") ?? -1
+            expect(norm_pos >= 0).to_equal(true)
+            expect(byte_pos > norm_pos).to_equal(true)

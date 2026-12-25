@@ -1,0 +1,254 @@
+# @req REQ-SSPEC-COMPILER
+"""
+`rows = []` followed by `rows.push(7)` in one function leaves `[7]`.
+
+The seed's interpreter kept the assigned value in the running function and
+fetched the older one from the module's store for the next push, pop, insert,
+extend, `x += y` or `x = x + y`. The value before the assignment came back.
+Every case first fills the variable with other values, so that an older value
+shows. Bug:
+doc/08_tracking/bug/db/seed_module_variable_assignment_undone_by_next_change_2026-12-26.sdn
+"""
+use std.spec.*
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn}
+use test.fixtures.module_assignment_then_change.shared_rows.{shared_store, shared_reset, shared_text}
+
+struct AssignedBox:
+    items: [i64]
+    count: i64
+
+var rows: [i64] = []
+var number: i64 = 0
+var words = ""
+var box = AssignedBox(items: [], count: 0)
+var lists_by_name: Dict<text, [i64]> = {}
+
+fn store_first(value: i64):
+    rows[0] = value
+
+fn fill_with_old_values():
+    rows = [8, 8]
+    store_first(9)
+    number = 50
+    words = "old"
+    box = AssignedBox(items: [9, 9], count: 9)
+    lists_by_name = {"a": [9, 9]}
+
+fn assign_push():
+    rows = []
+    rows.push(7)
+
+fn assign_push_in_loop():
+    rows = []
+    for i in 0..3:
+        if i != 1:
+            rows.push(i)
+
+fn assign_pop() -> i64:
+    rows = [1, 2]
+    rows.pop()
+
+fn assign_insert():
+    rows = [1, 2]
+    rows.insert(0, 5)
+
+fn assign_sort():
+    rows = [2, 1]
+    rows.sort()
+
+fn assign_clear():
+    rows = [2, 1]
+    rows.clear()
+    rows.push(3)
+
+fn assign_extend():
+    rows = [1]
+    rows.extend([2, 3])
+
+fn assign_concat():
+    rows = [1]
+    rows = rows + [2]
+
+fn assign_add_list():
+    rows = [1]
+    rows += [2]
+
+fn assign_numbers():
+    number = 5
+    number += 1
+    words = "a"
+    words = words + "b"
+
+fn assign_numbers_other_way():
+    number = 5
+    number = number + 1
+    words = "a"
+    words += "b"
+
+fn assign_record_and_dict():
+    box = AssignedBox(items: [], count: 1)
+    box.items.push(7)
+    box.count += 1
+    lists_by_name = {}
+    lists_by_name["a"] = []
+    lists_by_name["a"].push(7)
+
+fn add_row(value: i64) -> bool:
+    rows.push(value)
+    true
+
+fn change_by_callee():
+    rows = [1]
+    add_row(5)
+    rows.push(3)
+
+fn change_by_filter():
+    rows = [1]
+    val kept = [5].filter(\x: add_row(x))
+    rows += [3]
+
+fn change_by_older_lambda():
+    val append = \x: rows.push(x)
+    rows = [1]
+    val done = [5].map(append)
+    rows.push(3)
+
+fn change_by_named_function():
+    rows = [1]
+    val done = [5].map(add_row)
+    rows.push(3)
+
+fn change_by_own_call(level: i64):
+    rows = [level]
+    if level > 0:
+        change_by_own_call(level - 1)
+    rows.push(level)
+
+fn add_twice():
+    number += 1
+    number += 1
+    words = words + "a"
+    words = words + "b"
+    rows += [1]
+    rows = rows + [2]
+
+fn add_in_loops():
+    for i in 0..3:
+        number += 1
+    for i in 0..3:
+        if i != 1:
+            words = words + "c"
+    var step = 0
+    while step < 3:
+        step = step + 1
+        rows += [step]
+
+class Adder:
+    count: i64
+    me add_twice_plain():
+        number = number + 1
+        number = number + 1
+
+fn assign_push_count() -> i64:
+    rows = [4]
+    rows.push(5)
+    rows.len()
+
+fn change_beside_a_thread() -> i64:
+    rows = [1]
+    val worker = thread_spawn(assign_push_count)
+    val counted = worker.join() ?? 0
+    rows.push(3)
+    counted
+
+describe "a module variable assigned and then changed in one function":
+    before_each:
+        fill_with_old_values()
+
+    it "keeps the assigned list for push":
+        assign_push()
+        expect(rows).to_equal([7])
+        store_first(9)
+        assign_push()
+        expect(rows).to_equal([7])
+        assign_push_in_loop()
+        expect(rows).to_equal([0, 2])
+
+    it "keeps the assigned list for pop, insert, sort, clear and extend":
+        val last = assign_pop()
+        expect(last).to_equal(2)
+        expect(rows).to_equal([1])
+        assign_insert()
+        expect(rows).to_equal([5, 1, 2])
+        assign_sort()
+        expect(rows).to_equal([1, 2])
+        assign_clear()
+        expect(rows).to_equal([3])
+        assign_extend()
+        expect(rows).to_equal([1, 2, 3])
+
+    it "keeps the assigned list for both ways to add a list":
+        assign_concat()
+        expect(rows).to_equal([1, 2])
+        fill_with_old_values()
+        assign_add_list()
+        expect(rows).to_equal([1, 2])
+
+    it "keeps an assigned number and an assigned text":
+        assign_numbers()
+        expect(number).to_equal(6)
+        expect(words).to_equal("ab")
+        fill_with_old_values()
+        assign_numbers_other_way()
+        expect(number).to_equal(6)
+        expect(words).to_equal("ab")
+
+    it "keeps an assigned record and an assigned dict":
+        assign_record_and_dict()
+        expect(box.items).to_equal([7])
+        expect(box.count).to_equal(2)
+        expect(lists_by_name["a"]).to_equal([7])
+
+    it "keeps the assigned list in the body of an example":
+        rows = [5]
+        rows.push(6)
+        expect(rows).to_equal([5, 6])
+
+    it "keeps what a called function or a lambda added after the assignment":
+        change_by_callee()
+        expect(rows).to_equal([1, 5, 3])
+        change_by_filter()
+        expect(rows).to_equal([1, 5, 3])
+        change_by_older_lambda()
+        expect(rows).to_equal([1, 5, 3])
+        change_by_named_function()
+        expect(rows).to_equal([1, 5, 3])
+        change_by_own_call(2)
+        expect(rows).to_equal([0, 0, 1, 2])
+
+    it "counts every addition in one function":
+        add_twice()
+        expect(number).to_equal(52)
+        expect(words).to_equal("oldab")
+        expect(rows).to_equal([9, 8, 1, 2])
+        fill_with_old_values()
+        add_in_loops()
+        expect(number).to_equal(53)
+        expect(words).to_equal("oldcc")
+        expect(rows).to_equal([9, 8, 1, 2, 3])
+
+    it "counts every addition in a method":
+        var adder = Adder(count: 0)
+        adder.add_twice_plain()
+        expect(number).to_equal(52)
+
+    it "keeps the assigned list of an imported module":
+        shared_store(9)
+        shared_reset(6)
+        shared_store(9)
+        shared_reset(4)
+        expect(shared_text()).to_equal("[4]")
+
+    it "keeps the assigned list beside a thread that assigns its own":
+        expect(change_beside_a_thread()).to_equal(2)
+        expect(rows).to_equal([1, 3])

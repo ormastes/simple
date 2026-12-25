@@ -1,6 +1,6 @@
 # Interpreter: `sort()` and `sorted()` on a `[u64]` put values from 2^63 up in the wrong order
 
-**Status:** open
+**Status:** fixed
 **Severity:** P2, silent wrong order
 **Found:** 2026-12-24, review 127 (probe b, case 0), on release d55e108d5c0 as well
 

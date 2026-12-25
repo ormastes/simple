@@ -443,8 +443,20 @@ pub fn module_bind_exports_for_caller(module_name: text, caller_file: text):
     if module_parts.len() > 0:
         func_module_namespace_register(
             caller_file, module_parts[module_parts.len() - 1], owner_file)
+    _bind_module_exports(owner_index, owner_file, caller_file, [])
+
+fn _bind_module_exports(owner_index: i64, owner_file: text, caller_file: text, path: [i64]):
+    # Facades may re-export each other in a cycle.
+    if path.contains(owner_index):
+        return
     for name in loaded_module_exports[owner_index]:
-        if name != "" and name != "*" and not name.ends_with(".*"):
+        if name.ends_with(".*"):
+            # `export use m.*`: bind what `m` exports to `m` itself.
+            val source_file = resolve_module_path(name[0:name.len() - 2], owner_file)
+            val source_index = module_find_by_file_path(source_file)
+            if source_index >= 0:
+                _bind_module_exports(source_index, source_file, caller_file, path + [owner_index])
+        elif name != "" and name != "*":
             # A broad import must not replace a caller's explicit item binding.
             if func_import_binding_lookup(caller_file, name) == "":
                 func_import_binding_register(caller_file, name, owner_file)
@@ -505,7 +517,13 @@ fn extract_module_exports(decls: [i64]) -> [text]:
             # Get exported names from decl_imports field
             val names = decl_get_imports(did)
             for name in names:
-                exports.push(name)
+                # A re-export is recorded as `m.A` or `m.B:C`; importers write
+                # `A` and `C`, and this module's own binding leads to `m`.
+                if name.contains(".") and not name.ends_with(".*"):
+                    val public_name = name.substring(name.last_index_of(":") + 1)
+                    exports.push(public_name.substring(public_name.last_index_of(".") + 1))
+                else:
+                    exports.push(name)
 
     # If no explicit exports found, export all functions
     if exports.len() == 0:
