@@ -90,16 +90,17 @@ The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.
 
-Limit: 21 stdlib modules import `compiler.*` themselves. The 10 that need only
+Limit: 17 stdlib modules import `compiler.*` themselves. The 10 that need only
 `compiler.common` work (`std.spec`, the diagnostics formatters, the structural
-parse providers, the RISC-V ISA database). These 11 need layers that are not
+parse providers, the RISC-V ISA database). These 7 need layers that are not
 admitted, so a native build that reaches one is refused:
-- `compiler.core` (`src/compiler/10.frontend/core`): `failsafe` (sync and async),
-  `nogc_async_mut/mcp/session`, `nogc_async_mut/debug/coordinator`
 - `compiler.mdsoc`: `security/aspects/{deny,auth,audit,validation}_advice`
 - `compiler.backend`: `script_cache/packed_lib_builder`
 - `compiler.loader`: `gc_async_mut/processing/processing_sdn_selection`
 - `compiler.mir_opt`: `compiler/mir_opt/optimizer_manifest`
+
+Three more reach such layers through `export use`: `compiler/mir_opt/__init__`,
+`compiler/mir_opt/optimization_passes`, `gc_async_mut/gpu/browser_simple_parser_host`.
 
 ## Workaround
 
