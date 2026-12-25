@@ -26,6 +26,9 @@ use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
 use test.helpers.native_program_run.{native_program_build, native_program_run_case}
 use test.helpers.native_modules_run.{native_modules_output}
 
@@ -55,6 +58,18 @@ val EXPECTED: [text] = [
     "10",
     "10 5 1 9",
     "true true true"]
+
+val MORE: text = "test/fixtures/compiler/unit_values/more_places.spl"
+
+val MORE_EXPECTED: [text] = [
+    "1 3 3 0.5 1.5 2",
+    "3 absent",
+    "4 absent 0.5",
+    "6 2.5",
+    "-5 300 65535 4000000000 4000000000 300 true true false",
+    "false true",
+    "0 1",
+    "five"]
 
 val UNITS: text = "unit Dist: i64\nunit Wide: i64\nunit Ratio: f64\nnewtype Mark = i64\nnewtype Name = text\n"
 
@@ -103,6 +118,11 @@ fn interpreted(source: text) -> text:
         case Ok(_): "other"
         case Err(e): "error: " + e.message
 
+fn core_interpreted(source: text) -> text:
+    val result = core_interpret(source, "unit_values_core.spl")
+    val problem = eval_get_error()
+    if problem != "": problem else: val_get_int(result).to_text()
+
 fn ordered_with(operands: text) -> text:
     UNITS + "\nfn main() -> i64:\n    val a = Mark(5)\n    val w = Wide(value: 5)\n    val r = Ratio(value: 1.5)\n    print \"\{" + operands + "\}\"\n    0\n"
 
@@ -118,6 +138,10 @@ describe "a unit or newtype compared with another type":
     it "counts nothing for two values of one unit, an optional or nil":
         expect(mixed_sites(UNITS + "\nfn same(a: Dist, b: Dist, o: Dist?) -> bool:\n    a == b or a != b or o == nil or o == Some(a) or o != None\n").len()).to_equal(0)
 
+    it "counts no site whose operand type is only known when the program runs":
+        # `x == 5` in `fn is_five<T>(x: T)` and `d == 5` in an untyped lambda
+        expect(mixed_sites(file_read(MORE)).len()).to_equal(0)
+
     it "refuses the order of a unit and a number, and of two units":
         expect(refusal(ordered_with("a < 6"))).to_contain("a unit has no `__lt__` with this operand; use `.value`")
         expect(refusal(ordered_with("6 >= a"))).to_contain("a unit has no `__ge__` with this operand; use `.value`")
@@ -131,6 +155,9 @@ describe "a unit or newtype compared with another type":
     it "refuses the order in the interpreter as well":
         expect(interpreted(UNITS + "\nfn main() -> text:\n    val a = Mark(5)\n    \"\{a < 6\}\"\n")).to_start_with("error: ")
 
+    it "is false in the core interpreter as well":
+        expect(core_interpreted("newtype Mark = i64\nunit Wide: i64\nval a = Mark(5)\nvar hits = 0\nif a == 5:\n    hits = hits + 1\nif a != 5:\n    hits = hits + 10\nif a == Wide(value: 5):\n    hits = hits + 100\nhits\n")).to_equal("10")
+
 describe "a unit or newtype value in native code":
     if host_os() != "linux":
         skip("is a record in every place", "the link line uses Linux linker flags")
@@ -141,6 +168,13 @@ describe "a unit or newtype value in native code":
         it "is a record in every place and never equal to another type":
             for case_ in 0..EXPECTED.len():
                 expect("{case_}: " + native_program_run_case("unit_values", case_)).to_equal("{case_}: " + EXPECTED[case_] + "\n")
+
+        it "builds the fixture of further places":
+            expect(native_program_build(file_read(MORE), "unit_values_more")).to_equal("")
+
+        it "is a record at list ends, in optional values, generics, narrow widths and match":
+            for case_ in 0..MORE_EXPECTED.len():
+                expect("{case_}: " + native_program_run_case("unit_values_more", case_)).to_equal("{case_}: " + MORE_EXPECTED[case_] + "\n")
 
         it "is the same for a unit of another module":
             expect(native_modules_output(["distances", "mixed_user"], [UNITS,
