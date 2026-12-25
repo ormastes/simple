@@ -671,6 +671,7 @@ class PureDatabase:
             return self._do_rollback()
         if kind == SqlStmtKind.Select:
             return Ok(0)
+        self._store.watch.stopped = false
         val mark = self._store.undo.len()
         val had_image = self._needs_image
         val outcome = if kind == SqlStmtKind.Insert: self._do_insert(prepared.stmt.insert!, params)
@@ -682,6 +683,16 @@ class PureDatabase:
             elif kind == SqlStmtKind.DropTable: self._do_drop_table(prepared.stmt.ddl!)
             else: self._do_add_column(prepared.stmt.ddl!)
         self._finish(mark, had_image, outcome)
+
+    # A long SELECT, UPDATE or DELETE asks `poll` every 1024 rows. When it
+    # answers true the statement fails and nothing it changed is kept.
+    me stop_statements_when(poll: fn() -> bool):
+        self._store.watch.poll = poll
+
+    # Asks now; for a caller that runs many short statements.
+    fn stop_requested() -> bool:
+        val ask = self._store.watch.poll
+        ask()
 
     me exec_sql(sql: text) -> Result<i64, DbError>:
         var total: i64 = 0
@@ -738,12 +749,14 @@ class PureDatabase:
         val conditions = _compile_conditions(upd.where_expr, scope)
         if scope.error != "":
             return Err(_refused("UPDATE", scope.error))
-        val positions = _matching_positions(table, conditions)
+        val positions = _matching_positions(table, conditions, self._store.watch)
         for pos in positions:
+            if self._store.watch.due(): return Err(_stopped_error())
             val old = table.rows[pos]
             var row = old
             for i in 0..targets.len(): row[targets[i]] = _px_eval(sources[i], old)
             _store_update(self._store, table, pos, row)?
+        if self._store.watch.stopped: return Err(_stopped_error())
         Ok(positions.len())
 
     me _do_delete(del: SqlDelete, params: [DbValue]) -> Result<i64, DbError>:
@@ -752,8 +765,12 @@ class PureDatabase:
         val conditions = _compile_conditions(del.where_expr, scope)
         if scope.error != "":
             return Err(_refused("DELETE", scope.error))
-        val positions = _matching_positions(table, conditions)
-        for pos in positions: _row_delete(self._store, table, pos)
+        val positions = _matching_positions(table, conditions, self._store.watch)
+        for pos in positions:
+            if self._store.watch.due(): return Err(_stopped_error())
+            _row_delete(self._store, table, pos)
+        # The search for them may have ended early.
+        if self._store.watch.stopped: return Err(_stopped_error())
         Ok(positions.len())
 
     # ── Schema statements ────────────────────────────────────────────────
@@ -933,6 +950,7 @@ class PureDatabase:
                 run.column_types = table.cached_types
                 self._observed = Some(run)
                 return Ok(_rows_out(table.cached_rows))
+        self._store.watch.stopped = false
         val rows = _run_select(self._store, sel, params, run)?
         self._observed = Some(run)
         if params.len() == 0 and at >= 0:
@@ -1030,7 +1048,7 @@ class PureDatabase:
         Ok(ci)
 
     fn _positions_where(table: _PureTable, ci: i32, op: i32, value: DbValue) -> [i32]:
-        _matching_positions(table, [_px_compare(op, _px_slot(ci, table.affinity[ci]), _px_const(value))])
+        _matching_positions(table, [_px_compare(op, _px_slot(ci, table.affinity[ci]), _px_const(value))], _watch_new())
 
     me count_by_key(table: text, key_col: text, key_val: DbValue) -> Result<DbValue, DbError>:
         val found = self._open_table(table, "COUNT_BY_KEY")?
@@ -1121,7 +1139,7 @@ class PureDatabase:
         val conditions = [_px_compare(_PX_GE, slot, _px_const(low)), _px_compare(_PX_LT, slot, _px_const(high))]
         var rows: [DbRow] = []
         var names = found.cols
-        for pos in _matching_positions(found, conditions): rows.push(_row_out(names, found.rows[pos]))
+        for pos in _matching_positions(found, conditions, _watch_new()): rows.push(_row_out(names, found.rows[pos]))
         Ok(rows)
 
     # ── Introspection ────────────────────────────────────────────────────

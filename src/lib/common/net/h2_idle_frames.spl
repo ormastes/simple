@@ -1,0 +1,62 @@
+# Count of the HTTP/2 frames of one client that cost it nothing: PING, SETTINGS,
+# resets, refused or empty ones. Both servers end a connection that sends more
+# than `max_frames` of them in 10 seconds without a request answered or a part
+# of an answer taken between them.
+
+val H2_IDLE_PERIOD_MS: i64 = 10000
+
+class H2IdleFrames:
+    max_frames: i64
+    frames: i64
+    period_start: i64
+    # Answer bytes sent that the client has not given back yet with
+    # WINDOW_UPDATE: every byte is given back twice, for the connection and
+    # for its stream.
+    connection_bytes: i64
+    stream_bytes: i64
+
+    static fn of(max_frames: i64, now: i64) -> H2IdleFrames:
+        H2IdleFrames(max_frames: max_frames, frames: 0, period_start: now, connection_bytes: 0, stream_bytes: 0)
+
+    me count(now: i64):
+        # A clock that steps back does not forget the frames.
+        if now < self.period_start:
+            self.period_start = now
+        if now - self.period_start >= H2_IDLE_PERIOD_MS:
+            self.period_start = now
+            self.frames = 0
+        self.frames = self.frames + 1
+
+    me take_back():
+        """The frame counted last was not idle."""
+        self.frames = self.frames - 1
+
+    me restart():
+        """A request was answered."""
+        self.frames = 0
+
+    me sent(count: i64):
+        """`count` bytes of an answer went out. A real part of it is work, a few bytes are not."""
+        self.connection_bytes = self.connection_bytes + count
+        self.stream_bytes = self.stream_bytes + count
+        if count >= 1024:
+            self.frames = 0
+
+    me gives_back(stream_id: i64, increment: i64) -> bool:
+        """True for a WINDOW_UPDATE that is covered by answer bytes sent: not idle."""
+        if increment <= 0:
+            return false
+        if stream_id == 0:
+            if increment > self.connection_bytes:
+                return false
+            self.connection_bytes = self.connection_bytes - increment
+        else:
+            if increment > self.stream_bytes:
+                return false
+            self.stream_bytes = self.stream_bytes - increment
+        true
+
+    fn too_many() -> bool:
+        self.frames > self.max_frames
+
+export H2IdleFrames

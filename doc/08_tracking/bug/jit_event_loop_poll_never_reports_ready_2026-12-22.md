@@ -38,4 +38,6 @@ Fix: keep handles and `pollfd`s in two vectors. Not tried; needs a seed rebuild.
 The async `HttpServer` accepts nothing under plain `simple run`. It now refuses
 to start and names `SIMPLE_EXECUTION_MODE=interpret`
 (`_event_loop_reports_ready` in `nogc_async_mut/http_server/server.spl`; delete
-it once a fixed seed is deployed). Other `IoDriver` users have no such check.
+it once a fixed seed is deployed). Other `IoDriver` users have no such
+check: the service pump (`ftpd`), UDP and QUIC. `SimpleHttpServer` does not use
+the loop and answers under `simple run` (tried 2026-12-25).
