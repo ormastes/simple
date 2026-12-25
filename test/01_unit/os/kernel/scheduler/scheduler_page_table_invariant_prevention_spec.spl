@@ -2,8 +2,11 @@
 # Every published program has a page table
 
 Starts one program after the other with a falling number of free page frames, by
-image and by exec. However far a start comes before memory ends, no task of a program
+image, by exec and by a fork of a running program. However far a start comes before memory ends, no task of a program
 may be left without a page table of its own, and a refused start keeps no kernel stack.
+With enough frames a start and a fork must succeed, so refusing everything does not pass.
+An exec that succeeds is not covered: on an ARM64 host it calls a boot function that the
+interpreter does not have (rt_arm64_record_user_handoff).
 
 Prevention for simpleos_process_without_page_table_is_published_2026-12-24.
 """
@@ -17,7 +20,7 @@ use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.scheduler.kernel_stack_pool.{kstack_active_count, kstack_reset_for_test}
 use os.kernel.types.capability_types.{CapabilitySet}
 use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
-use os.kernel.types.task_types.{TaskPriority, UserProcessImage, UserLoadSegment}
+use os.kernel.types.task_types.{TaskId, TaskPriority, UserProcessImage, UserLoadSegment}
 
 fn _image() -> UserProcessImage:
     UserProcessImage(
@@ -73,3 +76,28 @@ describe "a program that starts while memory ends":
         expect(sched.exec_image(id, _image())).to_equal(-12)
         expect(_programs_without_table(sched)).to_equal(0)
         expect(sched.get_task(id).unwrap().is_user).to_equal(false)
+
+    it "starts and forks with a table of its own when memory is there":
+        val sched = _with_free_frames(200u64)
+        val pid = sched.create_user_task_pid(_image(), TaskPriority.Normal, CapabilitySet.empty())
+        expect(pid > 0u64).to_equal(true)
+        val parent = sched.get_task(TaskId(id: pid)).unwrap()
+        expect(parent.is_user).to_equal(true)
+        expect(parent.address_space > 1u64).to_equal(true)
+        val child_id = sched.clone_task(parent.id)
+        expect(child_id.id > 0u64).to_equal(true)
+        val child = sched.get_task(child_id).unwrap()
+        expect(child.is_user).to_equal(true)
+        expect(child.address_space > 1u64 and child.address_space != parent.address_space).to_equal(true)
+        expect(_programs_without_table(sched)).to_equal(0)
+
+    it "refuses a fork when no frame is left":
+        val sched = _with_free_frames(200u64)
+        val pid = sched.create_user_task_pid(_image(), TaskPriority.Normal, CapabilitySet.empty())
+        expect(pid > 0u64).to_equal(true)
+        while pmm_free_pages() > 0u64:
+            val _taken = pmm_alloc_page()
+        val stacks = kstack_active_count()
+        expect(sched.clone_task(TaskId(id: pid)).id).to_equal(0u64)
+        expect(kstack_active_count()).to_equal(stacks)
+        expect(_programs_without_table(sched)).to_equal(0)
