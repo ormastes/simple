@@ -62,7 +62,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Node, ParseError> {
         // Each fn starts with only its own bindings; the outer list is restored.
         let saved_bound = std::mem::take(&mut self.bound_value_names);
-        let result = self.parse_function_with_attrs_inner(decorators, attributes);
+        let result = self.in_name_scope(|p| p.parse_function_with_attrs_inner(decorators, attributes));
         self.bound_value_names = saved_bound;
         result
     }
@@ -109,6 +109,7 @@ impl<'a> Parser<'a> {
         let (generic_params, inline_where_bounds) = self.parse_generic_params_with_where_bounds()?;
         let params = self.parse_parameters()?;
         self.bound_value_names.extend(params.iter().map(|p| p.name.clone()));
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
 
         // Skip newlines/indents for multi-line function signatures:
         //   fn name(params)
