@@ -5252,6 +5252,39 @@ mod packed_f64_tests {
         assert_eq!(got, [255, 5]);
     }
 
+    /// Every way one value gets into a byte list: push, push without growing,
+    /// index store, and insert at the front and at the end.
+    fn stored_bytes(value: RuntimeValue) -> [i64; 5] {
+        let bytes = rt_byte_array_new(8);
+        assert!(rt_array_push(bytes, value));
+        assert!(rt_array_push_no_grow(bytes, value));
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(1)));
+        assert!(rt_array_set(bytes, 2, value));
+        assert!(rt_array_insert(bytes, 0, value));
+        assert!(rt_array_insert(bytes, 4, value));
+        assert_eq!(rt_array_len(bytes), 5);
+        std::array::from_fn(|i| rt_array_get(bytes, i as i64).as_int())
+    }
+
+    #[test]
+    fn byte_list_stores_the_low_byte_of_every_integer() {
+        for v in [0i64, 7, 255, 300, -1, (1 << 61) + 3, i64::MIN + 4] {
+            assert_eq!(stored_bytes(RuntimeValue::from_int(v)), [v & 0xff; 5], "{v}");
+        }
+        for v in [u64::MAX, (1u64 << 63) + 5, 1u64 << 63] {
+            assert_eq!(stored_bytes(RuntimeValue::from_u64(v)), [(v & 0xff) as i64; 5], "{v}");
+        }
+    }
+
+    /// Values that are no integer are stored as before the boxed u64 repair.
+    #[test]
+    fn byte_list_store_of_a_non_integer_is_unchanged() {
+        let text = rt_string_new(b"a".as_ptr(), 1);
+        for v in [text, RuntimeValue::from_float(1.5), RuntimeValue::from_bool(true), RuntimeValue::NIL] {
+            assert_eq!(stored_bytes(v), [((v.to_raw() as i64) >> 3) & 0xff; 5]);
+        }
+    }
+
     const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
 
     /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
