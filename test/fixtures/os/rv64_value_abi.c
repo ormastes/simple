@@ -6,6 +6,12 @@ extern int8_t rt_is_none(int64_t), rt_is_none_variant(int64_t), rt_is_some(int64
 extern int64_t rt_unwrap_or_self(int64_t);
 extern int64_t rt_value_int_wide(int64_t), rt_value_as_int_wide(int64_t);
 extern int64_t __simple_intrinsic_bounds_check(int64_t, int64_t);
+extern int64_t rt_dict_new(int64_t), rt_dict_get(int64_t, int64_t), rt_dict_len(int64_t);
+extern int8_t rt_dict_set(int64_t, int64_t, int64_t);
+extern int64_t rt_len(int64_t), rt_raw_i64_to_string(int64_t), rt_strcat_tagged(int64_t, int64_t);
+extern int64_t rt_string_new(int64_t, int64_t), rt_string_eq(int64_t, int64_t), rt_string_to_int(int64_t);
+extern int64_t rt_array_new(int64_t), rt_bytes_u8_at(int64_t, int64_t), rt_typed_words_u64_at(int64_t, int64_t);
+extern int8_t rt_array_push(int64_t, int64_t);
 
 static void say(const char *p)
 {
@@ -40,6 +46,15 @@ int64_t spl_start(void)
         if ((tagged & 7) != (cases[i] < -limit || cases[i] >= limit)) return 3;
     }
     if (__simple_intrinsic_bounds_check(0, 1)) return 4;
+    int64_t text = rt_raw_i64_to_string(INT64_MIN);
+    int64_t same = rt_strcat_tagged((int64_t)(uintptr_t)"-9223372036", rt_string_new((int64_t)(uintptr_t)"854775808", 9));
+    if (!rt_string_eq(text, same) || rt_len(text) != 20 || rt_string_to_int(rt_raw_i64_to_string(-71)) != -71) return 6;
+    int64_t dict = rt_dict_new(0);
+    if (!rt_dict_set(dict, text, value) || !rt_dict_set(dict, same, 43 << 3) || rt_dict_len(dict) != 1 ||
+        rt_len(dict) != 1 || rt_dict_get(dict, text) != 43 << 3 || rt_dict_get(dict, value) != nil) return 7;
+    int64_t words = rt_array_new(4 << 3);
+    rt_array_push(words, 300 << 3);
+    if (rt_typed_words_u64_at(words, 0) != 300 || rt_bytes_u8_at(words, 0) != (300 & 255) || rt_bytes_u8_at(words, 1)) return 8;
     say("RV64_VALUE_ABI_OK\n");
     __simple_intrinsic_bounds_check(-1, 1);
     say("RV64_BOUNDS_RETURNED\n");
