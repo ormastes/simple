@@ -1,0 +1,38 @@
+# The first steps of one native-build process, run inside a small checkout: the
+# early lookup for a finished artifact, then the source admission of the
+# coordinator (run_native_build_worker). Prints one line per step.
+# WARM_STEPS=parent  : a parent admitted the sources before the lookup.
+use app.cli.native_build_main.{native_build_try_preclosure_warm_v1}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_open_published_v1}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute}
+
+val ROOTS = ["src/prog", "src/prog/main.spl"]
+val ARGS = ["--entry-closure", "--source", "src/prog", "--entry", "src/prog/main.spl",
+    "--cache-dir", "build/cache", "-o", "build/out"]
+
+fn bound() -> text:
+    var rows: [text] = []
+    for name in ["SNAPSHOT_ROOT", "REVISION_ID", "COMMIT_ID", "TREE_ID", "INVENTORY_DIGEST",
+            "SOURCE_INVENTORY_DIGEST", "INVENTORY_GENERATION", "SOURCE_DRIFTED"]:
+        val value = env_get("SIMPLE_SCV_" + name) ?? ""
+        if value != "": rows.push(name + "=" + value)
+    rows.join(" ")
+
+fn admit():
+    match compiler_entrypoint_admit_source_authority_v1(ROOTS):
+        case Ok(_): print "ADMITTED"
+        case Err(reason): print "ADMISSION {reason}"
+
+fn main() -> i64:
+    if (env_get("WARM_STEPS") ?? "") == "parent": admit()
+    val before = bound()
+    print "LOOKUP {native_build_try_preclosure_warm_v1(ARGS)}"
+    print "UNTOUCHED {bound() == before}"
+    val inherited = (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") != ""
+    print "INHERITED {inherited}"
+    if not inherited: admit()
+    val opened = compiler_source_authority_open_published_v1(path_absolute("."))
+    print "SOURCES {opened.valid} {opened.reason}"
+    0
