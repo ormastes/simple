@@ -9,7 +9,7 @@ Bug: native_sum_rewrite_changes_other_holder_2026-12-24
 use std.spec
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
-use compiler.frontend.desugar.collection_desugar.{collection_desugar_rewrite_count}
+use compiler.frontend.desugar.collection_desugar.{collection_desugar_rewrite_count, list_sum_copy_warnings, list_sum_copy_warnings_printed, list_sum_copy_warnings_rest}
 
 fn pushes(source: text) -> i64:
     """How many sums of the source became a push."""
@@ -140,3 +140,39 @@ describe "a sum on a list that somebody else may hold":
     it "stays a sum when the name is declared twice":
         expect(body(["var b = [1]", "b = b + [2]", "if n > 1:", "    var b = [3]", "    b = b + [4]"])).to_equal(0)
         expect(body(["var b = [1]", "if n > 1:", "    var b = other", "    b = b + [2]"])).to_equal(0)
+
+fn warned(source: text) -> text:
+    pushes(source)
+    list_sum_copy_warnings().join("\n")
+
+describe "the warning about a copy in every round":
+    it "names line and list and does not promise that a push is right":
+        expect(warned("fn keep(q: [i64]) -> i64: q.len()\n\nfn f(n: i64) -> [i64]:\n    var b: [i64] = []\n    for i in 0..n:\n        b = b + [i]\n        keep(b)\n    b\n")).to_equal("warning[W-LIST-SUM-COPY]: line 6, col 13: this sum copies the list `b` in every round of the loop; if nobody else uses the old list, `b.push(..)` avoids that")
+    it "covers += and a list of the module":
+        expect(warned("var all: [i64] = []\n\nfn seen(i: i64) -> i64: i\n\nfn f(n: i64):\n    for i in 0..n: all = all + [seen(i)]\n    while all.len() < n:\n        all += [1]\n").split("\n").len()).to_equal(2)
+    it "is silent where only the first sum of a loop copies":
+        expect(warned("fn f(p: [i64], n: i64) -> [i64]:\n    for i in 0..n: p = p + [i]\n    p\n")).to_equal("")
+        expect(warned("var all: [i64] = []\n\nfn f(n: i64):\n    for i in 0..n: all = all + [i]\n")).to_equal("")
+    it "is silent for a push, outside a loop, and for a list made anew in every round":
+        expect(warned("fn f(n: i64) -> [i64]:\n    var b: [i64] = []\n    for i in 0..n: b = b + [i]\n    b\n")).to_equal("")
+        expect(warned("fn f(p: [i64]) -> [i64]: p + [1]\n\nfn g(p: [i64]) -> [i64]:\n    p = p + [1]\n    p\n")).to_equal("")
+        expect(warned("fn keep(q: [i64]) -> i64: q.len()\n\nfn f(n: i64):\n    for i in 0..n:\n        var b = [i]\n        keep(b)\n        b = b + [2]\n")).to_equal("")
+    it "is silent for numbers and text":
+        expect(warned("fn f(n: i64, t: text):\n    var k = 0\n    for i in 0..n:\n        k += 1\n        t = t + \"a\"\n")).to_equal("")
+    it "is silent where nothing shows that the name is a list":
+        val used = "    for i in 0..n:\n        k = k + step(i)\n        k += step(k)\n        k -= 1\n        other(k)\n"
+        expect(warned("fn step(i: i64) -> i64: i\n\nfn f(n: i64):\n    var k = step(1)\n" + used)).to_equal("")
+        expect(warned("fn step(i: i64) -> i64: i\n\nfn f(n: i64):\n    var k: i64 = step(1)\n" + used)).to_equal("")
+        expect(warned("fn step(i: i64) -> i64: i\n\nfn f(n: i64, k: i64):\n" + used)).to_equal("")
+    it "speaks for `+= other` on a list declared with its type":
+        expect(warned("fn keep(q: [i64]) -> i64: q.len()\n\nfn f(n: i64, more: [i64]):\n    var b: [i64] = []\n    for i in 0..n:\n        b += more\n        keep(b)\n")).to_contain("line 6, col 9: this sum copies the list `b`")
+    it "prints ten lines per run and says how many are left out":
+        # The parses of the cases above count too; this ends their run.
+        list_sum_copy_warnings_rest()
+        val lines = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
+        expect(list_sum_copy_warnings_printed("a.spl", lines).len()).to_equal(10)
+        expect(list_sum_copy_warnings_printed("a.spl", ["one more"]).len()).to_equal(0)
+        # The same file parsed again.
+        expect(list_sum_copy_warnings_printed("a.spl", lines).len()).to_equal(0)
+        expect(list_sum_copy_warnings_rest()).to_equal("[W-LIST-SUM-COPY] 3 more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit")
+        expect(list_sum_copy_warnings_rest()).to_equal("")

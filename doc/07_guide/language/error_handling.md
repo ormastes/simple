@@ -68,6 +68,18 @@ On a plain value the test is always true, so the `else` branch never runs and
 the `while` never ends. This is `warning[SPL-PAT-001]` now and becomes an
 error.
 
+A condition cannot be joined to the bound value. In `if val x = a and b:` the
+value is the whole `a and b`, a truth value, so `x` would not be the payload of
+`a`. The compiler refuses `and` / `or` there, also after `elif val` and
+`while val`. Test the condition inside:
+
+```simple
+if val x = opt(i):
+    if i > 0: use(x)
+```
+
+If the truth value is what you want, bind it with `val hit = a and b`.
+
 ## The ? Operator
 
 The `?` operator propagates errors up the call stack. If the value is `Err` or `nil`, it returns early from the current function:

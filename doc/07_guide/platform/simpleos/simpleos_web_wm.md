@@ -38,7 +38,7 @@ The HTML shell embeds:
 
 - theme CSS from `generate_css(theme)`
 - the WM implementation from `src/app/ui.web/wm.js`
-- a generated boot script from `generate_wm_js(ws_port)`
+- a generated boot script from `generate_wm_js()`
 
 The server upgrades `/ws` to a WebSocket and pushes WM messages such as
 `openWindow` into the browser.
@@ -49,24 +49,17 @@ The server upgrades `/ws` to a WebSocket and pushes WM messages such as
 
 The WM is expected to render on the first page load from a clean server start.
 
-The current boot script explicitly handles two failure modes:
-
-- the page script running after `DOMContentLoaded` has already fired
-- a socket stuck in `CONNECTING` without ever reaching `OPEN`
-
-`generate_wm_js()` now:
-
-- boots immediately when `document.readyState` is already past `loading`
-- adds an `onerror` path
-- adds a connect timeout for sockets stuck in `readyState === 0`
-- schedules reconnects without opening duplicate live sockets
+The boot script only creates the `SimpleWindowManager`, also when the page has
+already loaded. `wm.js` logs in, opens the WebSocket and reconnects. The server
+answers one connection at a time, so the page must not open a second WebSocket:
+no other request of the page is answered while one is open.
 
 Expected runtime truth for a healthy first load:
 
 - title `SimpleOS Web WM`
 - 4 windows visible
 - 4 taskbar items visible
-- console contains `WM WebSocket connected`
+- `simpleWM.ws.readyState` is `1` in the browser console
 
 ---
 
@@ -136,7 +129,7 @@ Use this when checking the live browser runtime:
 4. Confirm the desktop shows 4 windows.
 5. Confirm the taskbar shows 4 entries.
 6. Confirm taskbar click/focus/minimize/restore behavior.
-7. Check the browser console for `WM WebSocket connected`.
+7. Check that `simpleWM.ws.readyState` is `1` in the browser console.
 
 Expected non-fatal noise:
 
