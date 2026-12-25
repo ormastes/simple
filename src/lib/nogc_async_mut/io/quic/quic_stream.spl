@@ -192,19 +192,35 @@ class QuicStream:
             self.send_buffer.push(data[i])
             i = i + 1
 
-    me receive_data(data: [u8], offset: i64):
-        """Accept received data at the given stream offset.
+    me receive_data(data: [u8], offset: i64) -> [u8]:
+        """Take the data at this stream offset and return the part that is new.
 
-        For this skeleton, data is appended to recv_buffer. A full
-        implementation would handle out-of-order and overlapping segments.
+        Data behind a gap is not taken; it is taken when it comes again in order.
         """
-        var i = 0
-        loop:
-            if i >= data.len():
-                break
-            self.recv_buffer.push(data[i])
-            i = i + 1
-        self.recv_offset = offset + data.len()
+        var fresh: [u8] = []
+        if offset <= self.recv_offset and not self.remote_finished():
+            var i = self.recv_offset - offset
+            while i < data.len():
+                fresh.push(data[i])
+                self.recv_buffer.push(data[i])
+                i = i + 1
+            self.recv_offset = self.recv_offset + fresh.len()
+        fresh
+
+    me receive_fin(final_size: i64) -> bool:
+        """The peer ends the stream at this offset. True once: when everything
+        before it is here."""
+        if self.recv_offset != final_size or self.remote_finished():
+            return false
+        self.apply_event(StreamEvent.RemoteFinished)
+        true
+
+    fn remote_finished() -> bool:
+        """True once the peer has ended its side."""
+        match self.state:
+            case HalfClosedRemote: true
+            case Closed: true
+            case _: false
 
     me drain_send(max_bytes: i64) -> [u8]:
         """Remove up to max_bytes from the front of the send buffer.
