@@ -15,19 +15,31 @@
 # Usage:
 #   sh scripts/check/check-package-sibling-import-ratchet.shs [--root DIR]
 #        [--baseline FILE] [--generate-baseline] [--selftest]
+#   sh scripts/check/check-package-sibling-import-ratchet.shs --rev SHA --base SHA
+#        A pair depends on the files of its own directory only, so this reads
+#        the committed directories with a changed .spl file. A pair that the
+#        merge base has too is not charged to the range.
+#
+# The selftest runs before every scan.
 #
 # Verdict (last stdout line): PASS / FAIL / ERROR, exit 0 / 1 / 2.
 set -u
+# Byte-wise matching: half the time, and the same order as the baseline.
+export LC_ALL=C
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT_DIR="src"
 BASELINE="$HERE/package_sibling_import_baseline.txt"
 GEN=0
+REV=""
+BASE=""
 SELFTEST_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) ROOT_DIR=$2; shift 2 ;;
+    --rev) REV=$2; shift 2 ;;
+    --base) BASE=$2; shift 2 ;;
     --baseline) BASELINE=$2; shift 2 ;;
     --generate-baseline) GEN=1; shift ;;
     --selftest) SELFTEST_ONLY=1; shift ;;
@@ -42,7 +54,7 @@ scan_dir() {
   dir=$1
   [ -d "$dir" ] || return 2
   find "$dir" -name '*.spl' -type f | LC_ALL=C sort > "$TMPD/files.txt"
-  [ -s "$TMPD/files.txt" ] || return 0
+  [ -s "$TMPD/files.txt" ] || return 2
   # Group files by parent directory; only directories with >= 2 .spl files can
   # have sibling references. Invoking awk per directory avoids ARG_MAX and
   # keeps memory tiny across the full src/ tree.
@@ -312,7 +324,7 @@ scan_dir() {
 run_check() {
   root=$1
   base=$2
-  scan_dir "$root" > "$TMPD/current.txt" || { echo "ERROR — scan failed on $root"; return 2; }
+  scan_dir "$root" > "$TMPD/current.txt" || { echo "ERROR — nothing was checked (no .spl file under $root)"; return 2; }
   if [ "$GEN" -eq 1 ]; then
     cp "$TMPD/current.txt" "$base" || { echo "ERROR — failed to write baseline $base"; return 2; }
     cnt=$(wc -l < "$base" | tr -d ' ')
@@ -336,6 +348,63 @@ run_check() {
   fi
   echo "PASS — $cur_n package-sibling pair(s) checked, 0 added vs baseline $base_n ($rem_n removable)"
   return 0
+}
+
+# export_dirs <rev> <dest> : the .spl files of the directories in dirs.changed.
+export_dirs() {
+  mkdir -p "$2/src" || return 1
+  while IFS= read -r d; do
+    git ls-tree "$1" -- "$d/" || return 1
+  done < "$TMPD/dirs.changed" > "$2.tree"
+  awk -F '\t' '$1 ~ / blob / && $2 ~ /\.spl$/ { split($1, m, " "); print m[3] "\t" $2 }' "$2.tree" > "$2.list"
+  # One fetch for a blob-filtered clone (CI), not one for each file.
+  promisor=$(git config --get-regexp '^remote\..*\.promisor$' | awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
+  if [ -n "$promisor" ] && [ -s "$2.list" ]; then
+    cut -f 1 "$2.list" | sort -u | git -c fetch.negotiationAlgorithm=noop fetch "$promisor" --no-tags \
+      --no-write-fetch-head --recurse-submodules=no --filter=blob:none --quiet --stdin >&2 || return 1
+  fi
+  while IFS="$(printf '\t')" read -r oid path; do
+    mkdir -p "$2/${path%/*}" && git cat-file blob "$oid" > "$2/$path" || return 1
+  done < "$2.list"
+}
+
+run_range() {
+  rev=$(git rev-parse --verify --quiet "$1^{commit}") && base=$(git rev-parse --verify --quiet "$2^{commit}") ||
+    { echo "ERROR — nothing was checked (--rev and --base must both name a commit)"; return 2; }
+  mb=$(git merge-base "$base" "$rev") || mb=$base
+  git diff --no-renames --name-only "$mb" "$rev" -- 'src/*.spl' > "$TMPD/changed.txt" ||
+    { echo "ERROR — nothing was checked (git diff failed)"; return 2; }
+  sed 's,/[^/]*$,,' "$TMPD/changed.txt" | sort -u > "$TMPD/dirs.changed"
+  n=$(wc -l < "$TMPD/dirs.changed" | tr -d ' ')
+  if [ "$n" -eq 0 ]; then
+    echo "PASS — no .spl file under src/ differs from $mb, so no pair can be new"
+    return 0
+  fi
+  # The base is read only for a pair that the baseline does not know.
+  sort -u "$BASELINE" > "$TMPD/known.txt" || { echo "ERROR — nothing was checked (no baseline)"; return 2; }
+  for side in "$rev" "$mb"; do
+    export_dirs "$side" "$TMPD/$side" ||
+      { echo "ERROR — nothing was checked (could not read $side)"; return 2; }
+    : > "$TMPD/$side.pairs"
+    if [ -s "$TMPD/$side.list" ]; then
+      ( cd "$TMPD/$side" && scan_dir src ) > "$TMPD/$side.pairs" ||
+        { echo "ERROR — nothing was checked (scan of $side failed)"; return 2; }
+    fi
+    if [ "$side" = "$rev" ]; then
+      comm -13 "$TMPD/known.txt" "$TMPD/$rev.pairs" > "$TMPD/added.txt"
+      [ -s "$TMPD/added.txt" ] || break
+    else
+      comm -13 "$TMPD/$mb.pairs" "$TMPD/added.txt" > "$TMPD/new.txt"
+      mv "$TMPD/new.txt" "$TMPD/added.txt"
+    fi
+  done
+  if [ -s "$TMPD/added.txt" ]; then
+    echo "NEW package-sibling implicit uses (add explicit use imports instead):"
+    sed 's/^/  /' "$TMPD/added.txt"
+    echo "FAIL — $(wc -l < "$TMPD/added.txt" | tr -d ' ') new package-sibling pair(s) in $n changed directories"
+    return 1
+  fi
+  echo "PASS — $(wc -l < "$TMPD/$rev.list" | tr -d ' ') file(s) in $n changed directories checked, 0 new package-sibling pair(s)"
 }
 
 run_selftest() {
@@ -413,12 +482,45 @@ EOF
   rm -f "$st/pkg/implicit_bad2.spl"
   rm -f "$st/pkg/implicit_bad.spl"
   run_check "$st" "$TMPD/st_base.txt" > /dev/null || { echo "FAIL — selftest shrunk PASS failed"; return 1; }
-  echo "PASS — selftest 7 fixtures passed"
+  # Range mode: committed content, only what the range adds.
+  (
+    mkdir -p "$st/repo/src/pkg" && cd "$st/repo" || exit 1
+    unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+    commit() { git add src && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m t && git rev-parse HEAD; }
+    git init -q . && cp "$st/pkg/defs.spl" src/pkg/ || exit 1
+    printf 'fn run() -> i64:\n    shared_helper()\n' > src/pkg/old.spl
+    c1=$(commit) || exit 1
+    printf '# note\n' >> src/pkg/old.spl
+    c2=$(commit) || exit 1
+    cp src/pkg/old.spl src/pkg/new.spl
+    c3=$(commit) || exit 1
+    rm src/pkg/new.spl
+    run_range "$c2" "$c1" > /dev/null || { echo "FAIL — selftest: an inherited pair was charged to the range"; exit 1; }
+    out=$(run_range "$c3" "$c2")
+    [ "$?" -eq 1 ] || { echo "FAIL — selftest: a new committed pair was accepted"; exit 1; }
+    case $out in *"src/pkg/new.spl|shared_helper"*) ;; *) echo "FAIL — selftest: the new pair is not named"; exit 1 ;; esac
+    run_range "$c3" no-such-commit > /dev/null
+    [ "$?" -eq 2 ] || { echo "FAIL — selftest: an unknown base was accepted"; exit 1; }
+  ) || return 1
+  mkdir -p "$st/empty"
+  run_check "$st/empty" "$TMPD/st_base.txt" > /dev/null
+  [ "$?" -eq 2 ] || { echo "FAIL — selftest: an empty tree was accepted"; return 1; }
+  echo "PASS — selftest 11 fixtures passed"
   return 0
 }
 
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
   run_selftest
+  exit $?
+fi
+
+SELFTEST_GEN=$GEN; GEN=0
+run_selftest > "$TMPD/selftest.out" || { cat "$TMPD/selftest.out"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+GEN=$SELFTEST_GEN
+
+if [ -n "$REV$BASE" ]; then
+  cd "$HERE/../.." || exit 2
+  run_range "$REV" "$BASE"
   exit $?
 fi
 
