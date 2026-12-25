@@ -5605,31 +5605,52 @@ impl MirLowering:
             val is_option = b_nil_end.emit_binop(MirBinOp.Eq, mir_operand_copy(form_id), mir_operand_copy(option_id), MirType.bool())
             val option_block = b_nil_end.new_block(Some("enum_array_opt_option"))
             val bare_block = b_nil_end.new_block(Some("enum_array_opt_bare"))
+            # A char is stored as a one-char text: it is read as text, which copies it.
+            var bare_type = element
+            var opt_type = element
+            match element.kind:
+                case HirTypeKind.Optional(inner):
+                    bare_type = inner
+                    match inner.kind:
+                        case HirTypeKind.Char:
+                            bare_type = HirType(kind: HirTypeKind.Str, span: inner.span)
+                            opt_type = HirType(kind: HirTypeKind.Optional(bare_type), span: element.span)
+                        case _: ()
+                case _: ()
             b_nil_end.terminate_if(mir_operand_copy(is_option), option_block, bare_block)
             b_nil_end.switch_to_block(option_block)
             self.builder = b_nil_end
-            val opt_text = self.render_enum_payload_slot_text(item, element, true)
+            val opt_text = self.render_enum_payload_slot_text(item, opt_type, true)
             self.fresh_text_temps[opt_text.id] = false
             var b_some_end = self.builder
             b_some_end.emit_copy(nil_slot, opt_text)
             b_some_end.terminate_goto(join_block)
             b_some_end.switch_to_block(bare_block)
             self.builder = b_some_end
-            var bare_type = element
-            match element.kind:
-                case HirTypeKind.Optional(inner): bare_type = inner
-                case _: ()
-            # A dictionary prints its contents, as the plain list does. A
-            # char or a nested option has no bare renderer here and keeps the
-            # text it had before the split.
-            var bare_text = LocalId(id: -1)
+            # What slot_text knows no text for, but the option form did, prints
+            # through the runtime. rt_to_string of a text is that same text, so
+            # an `Any` is copied: the loop frees what it appended.
+            var by_runtime = false
+            var is_any = false
+            var is_option_again = false
             match bare_type.kind:
-                case HirTypeKind.Dict(_, _):
-                    bare_text = self.emit_interp_raw_render(item, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<dict>")
-                case HirTypeKind.Char | HirTypeKind.Optional(_):
-                    bare_text = self.render_enum_payload_slot_text(item, element, true)
-                case _:
-                    bare_text = self.render_enum_payload_slot_text(item, bare_type, true)
+                case HirTypeKind.Any: is_any = true
+                case HirTypeKind.Dict(_, _): by_runtime = true
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): by_runtime = not self.enum_payload_element_renderable_v1(bare_type)
+                case HirTypeKind.Optional(_): is_option_again = true
+                case _: ()
+            var bare_text = LocalId(id: -1)
+            if by_runtime or is_any:
+                bare_text = self.emit_interp_raw_render(item, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                if is_any:
+                    self.fresh_text_temps[bare_text.id] = false
+                    val empty = self.emit_interpolation_segment("")
+                    bare_text = self.emit_interpolation_concat(empty, mir_operand_copy(bare_text))
+                    self.emit_text_temp_free(empty.id)
+            elif is_option_again:
+                bare_text = self.emit_interpolation_segment("<?>")
+            else:
+                bare_text = self.render_enum_payload_slot_text(item, bare_type, true)
             self.fresh_text_temps[bare_text.id] = false
             var b_bare_end = self.builder
             b_bare_end.emit_copy(nil_slot, bare_text)
