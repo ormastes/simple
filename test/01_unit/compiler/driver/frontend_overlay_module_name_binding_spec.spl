@@ -8,12 +8,31 @@
 # fallback and HIR owner matching (`parsed_module_matches_owner_v1`).
 
 use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{write_file, dir_create_all, dir_remove_all, env_set_process, process_run}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_target_receipted_v1}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+
+extern fn rt_getpid() -> i64
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+val LINKED_SRC = "pub fn linked_probe() -> i64:\n    1\n"
+
+# Registers `real` as module `logical`, lowers that module under `owner`:
+# (the owner is accepted, number of lowering errors).
+fn owner_probe(real: text, logical: text, owner: text) -> (bool, i64):
+    var modules: Dict<text, ParserModule> = {}
+    modules[logical] = parse_full_frontend(LINKED_SRC, real, logical, Logger(level: 0))
+    val surf = module_surfaces_from_modules(
+        modules, [SourceFile(path: real, content: LINKED_SRC, module_name: logical)]).unwrap()
+    var lowering = hirlowering_for_module(owner, surf)
+    val accepted = lowering.parsed_module_matches_owner_v1(logical)
+    val _hir = lowering.lower_module(modules[logical])
+    (accepted, lowering.errors.len())
 
 describe "frontend overlay module_name binding":
     it "binds logical module_name on parse_full_frontend and target-receipted parse":
@@ -90,3 +109,37 @@ describe "frontend overlay module_name binding":
         val hl_no_surf = hirlowering_for_module(path, empty_surf)
         expect(hl_no_surf.parsed_module_matches_owner_v1(logical)).to_equal(true)
         expect(hl_no_surf.parsed_module_matches_owner_v1("compiler.backend.env")).to_equal(false)
+
+    # src/app/t32_cli is a link to a directory below examples/. The loader names
+    # the module after the real directory, but lowers it under the link's path.
+    it "accepts a module reached through a linked directory":
+        val real = "examples/10_tooling/trace32_tools/t32_cli/access_error.spl"
+        val logical = "examples.10_tooling.trace32_tools.t32_cli.access_error"
+        for owner in ["src/app/t32_cli/access_error.spl", real]:
+            val probe = owner_probe(real, logical, owner)
+            expect(probe.0).to_equal(true)
+            expect(probe.1).to_equal(0)
+
+    it "decides by the resolved file, not by the spelling":
+        val root = "build/test_tmp/linked-owner-{rt_getpid()}"
+        val (_, _, made) = process_run("mkdir", ["-p", root + "/examples/one", root + "/examples/two", root + "/src/app"])
+        expect(made).to_equal(0)
+        val real = root + "/examples/one/part.spl"
+        expect(rt_file_write_text(real, LINKED_SRC)).to_equal(true)
+        # Same last name and same text, another file.
+        expect(rt_file_write_text(root + "/examples/two/part.spl", LINKED_SRC)).to_equal(true)
+        for (target, link) in [("../../examples/one", "one_link"), ("one_link", "one_link_link"),
+                ("../../examples/two", "two_link"), ("../../examples/none", "none_link")]:
+            val (_, _, linked) = process_run("ln", ["-s", target, root + "/src/app/" + link])
+            expect(linked).to_equal(0)
+        val logical = "examples.one.part"
+        for same in ["one_link", "one_link_link"]:
+            val probe = owner_probe(real, logical, root + "/src/app/" + same + "/part.spl")
+            expect(probe.0).to_equal(true)
+            expect(probe.1).to_equal(0)
+        for foreign in ["src/app/two_link/part.spl", "examples/two/part.spl", "src/app/none_link/part.spl"]:
+            val probe = owner_probe(real, logical, root + "/" + foreign)
+            expect(probe.0).to_equal(false)
+            expect(probe.1).to_equal(1)
+        val (_, _, removed) = process_run("rm", ["-r", root])
+        expect(removed).to_equal(0)
