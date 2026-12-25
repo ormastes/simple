@@ -341,6 +341,32 @@ fn flattened_same_named_global_arrays_remain_owner_isolated() {
     assert_eq!(evaluate_loaded(&main_path), 1122);
 }
 
+/// `insert` and `pop` take the same receiver re-seed path as `push`; each must
+/// act on the owning module's list, not the last-written same-named one.
+/// seed_same_named_module_lists_share_a_push_2026-12-24
+#[test]
+fn flattened_same_named_global_arrays_insert_pop_remain_owner_isolated() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for side in ["left", "right"] {
+        fs::write(
+            dir.path().join(format!("{side}.spl")),
+            format!(
+                "var values: [i32] = []\n\nfn {side}_push(value: i32):\n    values.push(value)\n\nfn {side}_insert(value: i32):\n    values.insert(0, value)\n\nfn {side}_pop() -> i32:\n    return values.pop()\n\nfn {side}_len() -> i32:\n    return values.len()\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &main_path,
+        "use left.{left_push, left_insert, left_pop, left_len}\nuse right.{right_push, right_insert, right_pop, right_len}\n\nfn main() -> i32:\n    left_push(1)\n    right_push(2)\n    left_insert(3)\n    right_insert(4)\n    val rp = right_pop()\n    val lp = left_pop()\n    return lp * 1000 + rp * 100 + left_len() * 10 + right_len()\n",
+    )
+    .unwrap();
+
+    // left = [3, 1] -> pop 1; right = [4, 2] -> pop 2; each keeps one element.
+    assert_eq!(evaluate_loaded(&main_path), 1211);
+}
+
 #[test]
 fn nested_local_shadow_reveals_latest_owner_global() {
     let dir = tempdir().unwrap();
