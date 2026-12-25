@@ -2498,7 +2498,7 @@ pub fn reject_captured_local_writes(module: &Module, path: &Path) -> Result<(), 
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(path, None);
     // W-CAPTURE-MUTATION (staged warning): a receiver-mutating call on a
     // captured local is dropped with the by-value snapshot.
-    // W-MUT-PARAM-REPLACE: the self-hosted compiler loses `r = v` on a `mut` parameter.
+    // W-MUT-PARAM-REPLACE: the self-hosted compiler loses `r = v` on a `mut` parameter of some types.
     for line in simple_parser::capture_write_check::warnings(module) {
         eprintln!("{}: {line}", crate::display_path::display_path(path));
     }
