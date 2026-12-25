@@ -528,11 +528,19 @@ fieldmap_awk() {
 # Restricted to the files in $scope_files when that is non-empty (diff mode).
 # Sets cmp_new / cmp_stale and prints the offending rows.
 cmp_set() {
-  touch "$2" 2>/dev/null
-  if [ -n "$scope_files" ]; then
-    awk 'NR==FNR{s[$0]=1; next} ($1 in s)' "$scope_files" "$2"
+  if [ -n "$scope_tip" ] && [ "${2#/}" = "$2" ]; then
+    if [ -n "$scope_files" ]; then
+      git show "$scope_tip:$2" 2>/dev/null | awk 'NR==FNR{s[$0]=1; next} ($1 in s)' "$scope_files" -
+    else
+      git show "$scope_tip:$2" 2>/dev/null
+    fi
   else
-    cat "$2"
+    touch "$2" 2>/dev/null
+    if [ -n "$scope_files" ]; then
+      awk 'NR==FNR{s[$0]=1; next} ($1 in s)' "$scope_files" "$2"
+    else
+      cat "$2"
+    fi
   fi | grep . | sort -u > "$tmp_base" || true
   cmp_new=$(comm -23 "$1" "$tmp_base")
   cmp_stale=$(comm -13 "$1" "$tmp_base")
@@ -598,7 +606,10 @@ baseline="${TEXT_LEN_BASELINE:-scripts/check/text_len_bounded_byte_scan_baseline
 mix_baseline="${TEXT_LEN_MIX_BASELINE:-scripts/check/text_len_unit_mix_baseline.txt}"
 gen_baseline=0
 
-# diff_scope RANGE ROOTS... — touched .spl files of BASE..TIP, one per line.
+# diff_scope RANGE ROOTS... — touched .spl files of BASE..TIP, one per line,
+# plus any .spl file under ROOTS whose row was removed from either baseline in
+# BASE..TIP (so removing a baseline row without touching its file cannot slip
+# past `--changed` while the site still exists).
 # Scoped from the merge-base, not the base tip: a PR head behind its base
 # would otherwise pull every base-side change into scope and report the
 # base's newer rows as "new" against the head's older content (PR #10981:
@@ -607,7 +618,31 @@ gen_baseline=0
 diff_scope() {
   ds_range="$1"; shift; ds_tip="${ds_range##*..}"
   ds_mb=$(git merge-base "${ds_range%%..*}" "$ds_tip" 2>/dev/null) && ds_range="$ds_mb..$ds_tip"
-  git diff --name-only "$ds_range" -- "$@" 2>/dev/null | grep "[.]spl$" | sort -u
+  {
+    git diff --name-only "$ds_range" -- "$@" 2>/dev/null
+    for ds_b in "$baseline" "$mix_baseline"; do
+      [ -n "$ds_b" ] || continue
+      git diff -U0 "$ds_range" -- "$ds_b" 2>/dev/null
+    done | awk -v ROOTS="$*" '
+      BEGIN {
+        nr = split(ROOTS, rs, /[ \t]+/)
+        for (i = 1; i <= nr; i++) sub(/\/+$/, "", rs[i])
+      }
+      /^--- / { next }
+      /^-/ {
+        line = substr($0, 2)
+        sub(/\r$/, "", line)
+        sub(/^[ \t]+/, "", line)
+        f = line
+        sub(/[ \t].*$/, "", f)
+        if (f !~ /[.]spl$/) next
+        if (nr == 0) { print f; next }
+        for (i = 1; i <= nr; i++) {
+          if (f == rs[i] || index(f, rs[i] "/") == 1) { print f; break }
+        }
+      }
+    '
+  } | grep "[.]spl$" | sort -u
 }
 
 selftest() {
@@ -936,7 +971,46 @@ FIXTURE
   done
   printf 'src/lib/crlf_bad.spl\n' > "$fx/scope_crlf"
   v=$(cd "$gr" && use_base="$gr"; scope_tip=HEAD; scope_files="$fx/scope_crlf"; run_scan); rc=$?; [ $rc -eq 1 ] || { echo "selftest: CRLF import of a text field must FAIL despite a local [u8] twin, got rc=$rc: $v"; exit 2; }
-  echo "selftest: existing ratchets, 20 unsafe typed-binding fixtures, 17 struct-field receiver fixtures, 4 named-field pattern fixtures, 2 empty-segment import orders and 3 CRLF import fixtures OK"
+  # Baseline row removed without touching its .spl file must still scan that
+  # file in --changed mode: FAIL when the site still exists (for both rule-4
+  # and unit-mix baselines), PASS when the site is already gone.
+  rb="$fx/removed_row"; mkdir -p "$rb/src/lib" "$rb/scripts/check" && git init -q "$rb"
+  printf 'fn quote_end(s: text, p: i64) -> i64:\n    val n = s.len()\n    s.substring(p, n)\n' > "$rb/src/lib/r4.spl"
+  printf 'fn mixed(s: text) -> text:\n    var i = 0\n    while i < s.byte_len():\n        if s[i:i + 1] == " ": return s[0:i]\n        i = i + 1\n    s\n' > "$rb/src/lib/mix.spl"
+  printf 'fn clean(s: text) -> i64:\n    s.byte_len()\n' > "$rb/src/lib/clean.spl"
+  printf 'src/lib/r4.spl quote_end s\nsrc/lib/clean.spl old_fn s\n' > "$rb/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+  printf 'src/lib/mix.spl s\n' > "$rb/scripts/check/text_len_unit_mix_baseline.txt"
+  (cd "$rb" && git add -A && git -c user.name=t -c user.email=t@t commit -qm base)
+  # 1. Remove rule-4 row for untouched r4.spl -> must FAIL as new.
+  printf 'src/lib/clean.spl old_fn s\n' > "$rb/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+  (cd "$rb" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-r4)
+  v=$(cd "$rb" && baseline="scripts/check/text_len_bounded_byte_scan_baseline.txt" \
+    mix_baseline="scripts/check/text_len_unit_mix_baseline.txt" \
+    use_base="$rb" scope_tip=HEAD; \
+    diff_scope HEAD~1..HEAD src/lib > "$fx/scope_rb"; \
+    scope_files="$fx/scope_rb"; run_scan); rc=$?
+  [ $rc -eq 1 ] || { echo "selftest: removed rule-4 baseline row of untouched file must FAIL, got rc=$rc: $v"; exit 2; }
+  printf '%s\n' "$v" | grep -Fq 'src/lib/r4.spl quote_end s (NEW' || { echo "selftest: removed rule-4 row must report r4.spl as NEW: $v"; exit 2; }
+  # 2. Remove unit-mix row for untouched mix.spl -> must FAIL as new.
+  : > "$rb/scripts/check/text_len_unit_mix_baseline.txt"
+  (cd "$rb" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-mix)
+  v=$(cd "$rb" && baseline="scripts/check/text_len_bounded_byte_scan_baseline.txt" \
+    mix_baseline="scripts/check/text_len_unit_mix_baseline.txt" \
+    use_base="$rb" scope_tip=HEAD; \
+    diff_scope HEAD~1..HEAD src/lib > "$fx/scope_rb"; \
+    scope_files="$fx/scope_rb"; run_scan); rc=$?
+  [ $rc -eq 1 ] || { echo "selftest: removed unit-mix baseline row of untouched file must FAIL, got rc=$rc: $v"; exit 2; }
+  printf '%s\n' "$v" | grep -Fq 'src/lib/mix.spl s (NEW' || { echo "selftest: removed unit-mix row must report mix.spl as NEW: $v"; exit 2; }
+  # 3. Remove stale rule-4 row for untouched already-clean file -> must PASS.
+  : > "$rb/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+  (cd "$rb" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-stale)
+  v=$(cd "$rb" && baseline="scripts/check/text_len_bounded_byte_scan_baseline.txt" \
+    mix_baseline="scripts/check/text_len_unit_mix_baseline.txt" \
+    use_base="$rb" scope_tip=HEAD; \
+    diff_scope HEAD~1..HEAD src/lib > "$fx/scope_rb"; \
+    scope_files="$fx/scope_rb"; run_scan); rc=$?
+  [ $rc -eq 0 ] || { echo "selftest: removed stale baseline row of untouched clean file must PASS, got rc=$rc: $v"; exit 2; }
+  echo "selftest: existing ratchets, 20 unsafe typed-binding fixtures, 17 struct-field receiver fixtures, 4 named-field pattern fixtures, 2 empty-segment import orders, 3 CRLF import fixtures and 3 removed-baseline-row fixtures OK"
 }
 
 do_selftest=0

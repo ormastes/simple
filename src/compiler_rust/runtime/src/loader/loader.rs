@@ -7,6 +7,7 @@ use thiserror::Error;
 use tracing::{debug, error, instrument, trace, warn};
 
 use simple_common::smf::apply_relocations_with_symbol_resolver;
+use simple_common::target::TargetArch;
 use simple_common::DynLoader;
 
 use super::memory::*;
@@ -100,7 +101,11 @@ impl ModuleLoader {
             "Header read successfully"
         );
 
-        self.validate_header(&header).map_err(|e| {
+        let refuse = |reason: String| {
+            let file = path.as_deref().map_or("SMF in memory".to_string(), |p| p.display().to_string());
+            LoadError::InvalidFormat(format!("{file}: {reason}"))
+        };
+        self.validate_header(&header, &refuse).map_err(|e| {
             error!(error = %e, "Header validation failed");
             e
         })?;
@@ -129,7 +134,7 @@ impl ModuleLoader {
             error!(offset = section_table_offset, error = %e, "Failed to seek to section table");
             LoadError::Io(e)
         })?;
-        let sections = self.read_sections(reader, header.section_count)?;
+        let sections = self.read_sections(reader, &header, &refuse)?;
         trace!(sections = sections.len(), "Section table read successfully");
 
         // Calculate total memory needed
@@ -347,7 +352,7 @@ impl ModuleLoader {
 
         // Read relocations
         debug!("Reading relocations");
-        let relocs = self.read_relocations(reader, &sections).map_err(|e| {
+        let relocs = self.read_relocations(reader, &sections, &refuse).map_err(|e| {
             error!(error = %e, "Failed to read relocations");
             e
         })?;
@@ -463,8 +468,8 @@ impl ModuleLoader {
         })
     }
 
-    #[instrument(skip(self, header))]
-    fn validate_header(&self, header: &SmfHeader) -> Result<(), LoadError> {
+    #[instrument(skip_all)]
+    fn validate_header(&self, header: &SmfHeader, refuse: &dyn Fn(String) -> LoadError) -> Result<(), LoadError> {
         trace!(
             platform = header.platform,
             arch = header.arch,
@@ -493,22 +498,28 @@ impl ModuleLoader {
         }
 
         // Check architecture
-        #[cfg(target_arch = "x86_64")]
-        if header.arch != Arch::X86_64 as u8 {
-            error!(
-                expected = Arch::X86_64 as u8,
-                got = header.arch,
-                "Architecture mismatch"
-            );
-            return Err(LoadError::IncompatibleArch);
+        let expected = Arch::from_target_arch(TargetArch::host());
+        match Arch::from_u8(header.arch) {
+            None => return Err(refuse(format!("unknown machine {}", header.arch))),
+            Some(arch) if arch != expected => {
+                error!(?expected, got = ?arch, "Architecture mismatch");
+                return Err(LoadError::IncompatibleArch);
+            }
+            Some(_) => {}
         }
 
         trace!("Header validation passed");
         Ok(())
     }
 
-    #[instrument(skip(self, reader))]
-    fn read_sections<R: Read>(&self, reader: &mut R, count: u32) -> Result<Vec<SmfSection>, LoadError> {
+    #[instrument(skip_all)]
+    fn read_sections<R: Read>(
+        &self,
+        reader: &mut R,
+        header: &SmfHeader,
+        refuse: &dyn Fn(String) -> LoadError,
+    ) -> Result<Vec<SmfSection>, LoadError> {
+        let count = header.section_count;
         trace!(count, "Reading section table entries");
         let mut sections = Vec::with_capacity(count as usize);
 
@@ -518,7 +529,14 @@ impl ModuleLoader {
                 error!(section_idx = i, error = %e, "Failed to read section entry");
                 LoadError::Io(e)
             })?;
-            let section: SmfSection = unsafe { std::ptr::read(buf.as_ptr() as *const SmfSection) };
+            let section = SmfSection::decode(
+                &buf,
+                i,
+                count,
+                header.section_table_offset,
+                header.symbol_table_offset,
+            )
+            .map_err(refuse)?;
             trace!(
                 section_idx = i,
                 section_type = ?section.section_type,
@@ -607,11 +625,12 @@ impl ModuleLoader {
         Ok(SymbolTable::new(symbols, string_table))
     }
 
-    #[instrument(skip(self, reader, sections))]
+    #[instrument(skip_all)]
     fn read_relocations<R: Read + Seek>(
         &self,
         reader: &mut R,
         sections: &[SmfSection],
+        refuse: &dyn Fn(String) -> LoadError,
     ) -> Result<Vec<SmfRelocation>, LoadError> {
         let mut relocs = Vec::new();
 
@@ -633,7 +652,14 @@ impl ModuleLoader {
                     LoadError::Io(e)
                 })?;
 
-                let count = section.size as usize / std::mem::size_of::<SmfRelocation>();
+                let entry_size = std::mem::size_of::<SmfRelocation>();
+                if section.size as usize % entry_size != 0 {
+                    return Err(refuse(format!(
+                        "relocation section {section_idx} has {} bytes, no multiple of {entry_size}",
+                        section.size
+                    )));
+                }
+                let count = section.size as usize / entry_size;
                 trace!(count, "Reading relocation entries");
 
                 for i in 0..count {
@@ -642,7 +668,7 @@ impl ModuleLoader {
                         error!(reloc_idx = i, error = %e, "Failed to read relocation entry");
                         LoadError::Io(e)
                     })?;
-                    let reloc: SmfRelocation = unsafe { std::ptr::read(buf.as_ptr() as *const SmfRelocation) };
+                    let reloc = SmfRelocation::decode(&buf, i).map_err(refuse)?;
                     trace!(
                         reloc_idx = i,
                         offset = reloc.offset,

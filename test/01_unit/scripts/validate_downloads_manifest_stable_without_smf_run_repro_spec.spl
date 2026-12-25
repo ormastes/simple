@@ -1,0 +1,43 @@
+# @cover scripts/release/validate-downloads-manifest.shs
+# @req REQ-SSPEC-UNIT
+"""
+# Downloads manifest validator rejects RC-only -without-smf-run on stable channel
+
+Reproducer for `sdk_validate_downloads_manifest_allows_without_smf_run_on_stable_2026-12-25`:
+`scripts/release/validate-downloads-manifest.shs` must reject a `channel: stable`
+manifest whose qualified SDK receipt uses the RC-only `-without-smf-run` waiver route.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val FIXTURE_PATH = "test/fixtures/release/downloads_v1/qualified_linux_sdk.sdn"
+val WORK_DIR = "build/test/validate_downloads_manifest_repro"
+
+describe "validate-downloads-manifest stable -without-smf-run reproducer":
+    it "rejects a stable manifest carrying self-hosted-native-and-interp-without-smf-run":
+        step("Create a stable-channel manifest using the RC-only -without-smf-run receipt route")
+        dir_create_all(WORK_DIR)
+        val base = file_read(FIXTURE_PATH) ?? ""
+        expect(base != "").to_equal(true)
+        val stable_waived = base
+            .replace("channel: rc\n", "channel: stable\n")
+            .replace("route: self-hosted-native-and-interp\n", "route: self-hosted-native-and-interp-without-smf-run\n")
+        val manifest_path = WORK_DIR + "/stable_without_smf_run.sdn"
+        expect(file_write(manifest_path, stable_waived)).to_equal(true)
+
+        step("Validate the manifest and assert fail-closed rejection naming -without-smf-run and stable")
+        val (stdout, stderr, code) = process_run("sh", ["scripts/release/validate-downloads-manifest.shs", manifest_path])
+        file_remove(manifest_path)
+        expect(code != 0).to_equal(true)
+        val diag = stdout + stderr
+        expect(diag).to_contain("-without-smf-run")
+        expect(diag).to_contain("stable")
+
+    it "passes scripts/release/validate-downloads-manifest.shs --selftest":
+        step("Run the script's built-in selftest including the stable -without-smf-run case")
+        val (stdout, stderr, code) = process_run("sh", ["scripts/release/validate-downloads-manifest.shs", "--selftest"])
+        expect(code).to_equal(0)
+        expect(stdout + stderr).to_contain("PASS")

@@ -1,0 +1,193 @@
+# @cover src/compiler/50.mir/_MirLowering/declaration_default_bindings_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for `&mut` default-binding load elision
+
+Verifies both halves of `mir_named_call_loads_mut_reference_for_defaults_nobody_reads_2026-12-25`:
+- when an omitted later default reads the `&mut` parameter (directly or through
+  an omitted chain), the caller emits the pre-call load and computes the right
+  native value;
+- when the parameter whose default reads `&mut` is explicitly supplied, or when
+  another `&mut` parameter is unread by omitted defaults, no redundant pre-call
+  load is emitted;
+- cross-module declaration-repository defaults (`complete_declaration_call_args_v1`)
+  follow the same rule.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, dir_create_all, env_get_opt}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{SymbolId, SymbolKind, SymbolTable, HirType, HirTypeKind}
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_verify.{mir_verify_module}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir.hir_declaration_types_v1.{MirHirDeclarationRepositoryV1, MirHirModuleDeclarationsV1, MirHirCallableDefaultsV1}
+use compiler.mir.hir_declaration_summary_v1.{mir_hir_project_module_in_owned_scope_v1, mir_hir_declaration_repository_digest_v1, mir_hir_declaration_repository_valid_v1}
+use compiler.common.cache_contract.hir_owned_artifact_cache_v1.{HirOwnedArtifactContextV1}
+use compiler.mir._MirLowering.transient_owner_sffi.{transient_scope_begin}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC =
+    "fn add_from_x(x: mut i64, delta: i64 = x + 1):\n" +
+    "    x = x + delta\n\n" +
+    "fn chain_from_x(x: mut i64, y: i64 = x * 2, z: i64 = y + 3):\n" +
+    "    x = x + y + z\n\n" +
+    "fn two_mut(a: mut i64, b: mut i64, d: i64 = a + 1):\n" +
+    "    a = a + d\n" +
+    "    b = b + d\n\n" +
+    "fn case_default_reads_x() -> i64:\n" +
+    "    var n = 10\n" +
+    "    add_from_x(x: n)\n" +
+    "    n\n\n" +
+    "fn case_default_overridden() -> i64:\n" +
+    "    var n = 10\n" +
+    "    add_from_x(x: n, delta: 5)\n" +
+    "    n\n\n" +
+    "fn case_chain_reads_x() -> i64:\n" +
+    "    var n = 10\n" +
+    "    chain_from_x(x: n)\n" +
+    "    n\n\n" +
+    "fn case_two_mut_one_read() -> i64:\n" +
+    "    var a = 10\n" +
+    "    var b = 100\n" +
+    "    two_mut(a: a, b: b)\n" +
+    "    a * 1000 + b\n\n" +
+    "fn main() -> i64:\n" +
+    "    val r1 = case_default_reads_x()\n" +
+    "    val r2 = case_default_overridden()\n" +
+    "    val r3 = case_chain_reads_x()\n" +
+    "    val r4 = case_two_mut_one_read()\n" +
+    "    print \"\{r1}|\{r2}|\{r3}|\{r4}\"\n" +
+    "    0\n"
+
+fn lower_prev(src: text) -> MirModule:
+    val parsed = parse_full_frontend(src, "mut_ref_unread_prev.spl", "mut_ref_unread_prev", Logger(level: 0))
+    var hl = HirLowering.with_filename("mut_ref_unread_prev.spl")
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    ml.trait_impl_closure_complete = true
+    ml.lower_module(hir)
+
+fn find_fn_prev(module: MirModule, name: text) -> MirFunction?:
+    for entry in module.functions.values():
+        val f: MirFunction = entry
+        if f.name == name or f.name.ends_with("." + name):
+            return Some(f)
+    None
+
+fn count_loads_prev(f: MirFunction) -> i64:
+    var count = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Load(_, _): count = count + 1
+                case _: ()
+    count
+
+describe "MIR &mut default-binding load elision (prevention)":
+    it "loads &mut before call iff an omitted later default references it":
+        val mod = lower_prev(PREV_SRC)
+        expect(mir_verify_module(mod).findings.len()).to_equal(0)
+
+        # add_from_x(x: n): delta = x + 1 is omitted and reads x -> 1 pre-call + 1 write-back = 2 loads.
+        val f1 = find_fn_prev(mod, "case_default_reads_x").unwrap()
+        expect(count_loads_prev(f1)).to_equal(2)
+
+        # add_from_x(x: n, delta: 5): delta is supplied -> 0 pre-call + 1 write-back = 1 load.
+        val f2 = find_fn_prev(mod, "case_default_overridden").unwrap()
+        expect(count_loads_prev(f2)).to_equal(1)
+
+        # chain_from_x(x: n): omitted y = x * 2 reads x -> 1 pre-call + 1 write-back = 2 loads.
+        val f3 = find_fn_prev(mod, "case_chain_reads_x").unwrap()
+        expect(count_loads_prev(f3)).to_equal(2)
+
+        # two_mut(a: a, b: b): omitted d = a + 1 reads a only -> 1 pre-call (a) + 2 write-backs (a, b) = 3 loads.
+        val f4 = find_fn_prev(mod, "case_two_mut_one_read").unwrap()
+        expect(count_loads_prev(f4)).to_equal(3)
+
+    if host_os() != "linux":
+        skip("executes all four default-reading and elision cases natively", "the link line uses Linux linker flags")
+    else:
+        it "executes all four default-reading and elision cases natively":
+            # r1 = 10 + (10 + 1) = 21
+            # r2 = 10 + 5 = 15
+            # r3 = 10 + 20 + 23 = 53
+            # r4: d = 11, a = 21, b = 111 -> 21111
+            expect(native_program_output(PREV_SRC, "mut_ref_unread_default_prev")).to_equal("21|15|53|21111\n")
+
+    it "elides unused &mut loads and retains needed ones in cross-module declaration defaults":
+        val prov_src =
+            "fn decl_unread(x: mut i64, delta: i64 = 7):\n" +
+            "    x = x + delta\n\n" +
+            "fn decl_read(x: mut i64, delta: i64 = x + 3):\n" +
+            "    x = x + delta\n"
+        val prov_ast = parse_full_frontend(prov_src, "mrdp/prov.spl", "mrdp.prov", Logger(level: 0))
+        var prov_modules: Dict<text, ParserModule> = {}
+        prov_modules["mrdp.prov"] = prov_ast
+        val prov_sources = [SourceFile(path: "mrdp/prov.spl", content: prov_src, module_name: "mrdp.prov")]
+        val prov_surfaces = module_surfaces_from_modules(prov_modules, prov_sources).unwrap()
+        var prov_hl = hirlowering_for_module("mrdp.prov", prov_surfaces)
+        val prov_hir = prov_hl.lower_module(prov_ast)
+        expect(prov_hl.errors.len()).to_equal(0)
+
+        val cache_root = (env_get_opt("TMPDIR") ?? "/tmp") + "/mrdp_decl_load_cache"
+        dir_create_all(cache_root)
+        val artifact_ctx = HirOwnedArtifactContextV1(directory: cache_root, producer_header: "mrdp-probe", enabled: true)
+        val body = hir_module_encode(prov_hir)
+        val body_digest = sha256_text(body)
+        val diag_id = sha256_text("MIR-mrdp-decl-v1\n" + body)
+        expect(transient_scope_begin()).to_equal(true)
+        val projected = mir_hir_project_module_in_owned_scope_v1(artifact_ctx, prov_hir, diag_id, body_digest, body_digest)
+        expect(projected.is_ok()).to_equal(true)
+        val prov_decl: MirHirModuleDeclarationsV1 = projected.unwrap()
+        var repo = MirHirDeclarationRepositoryV1(artifact_context: artifact_ctx,
+            final_repository_authority: diag_id, ordered_modules: [prov_hir.name],
+            modules: {prov_hir.name: prov_decl}, authority: "")
+        repo.authority = mir_hir_declaration_repository_digest_v1(repo)
+        expect(mir_hir_declaration_repository_valid_v1(repo)).to_equal(true)
+
+        var cons_syms = SymbolTable.new()
+        val caller_unread = cons_syms.define("caller_unread", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("mrdp.cons"))
+        val caller_read = cons_syms.define("caller_read", SymbolKind.Function, None, Span.empty(), Visibility.Public, false, Some("mrdp.cons"))
+        var ml = MirLowering.new_for_target(cons_syms, driver_mir_target_context(driver_core_compile_options_default()))
+        ml.current_module_id = "mrdp.cons"
+        ml.declaration_repository = Some(repo)
+        for fn_decl in prov_decl.functions:
+            ml.declaration_parameter_defaults["mrdp.prov." + fn_decl.name] = MirHirCallableDefaultsV1(module_name: "mrdp.prov", function: fn_decl)
+
+        var b1 = ml.builder
+        b1.begin_function(caller_unread, "caller_unread", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+        val slot1 = b1.emit_alloc(MirType.i64())
+        ml.builder = b1
+        val res1 = ml.complete_declaration_call_args_v1("mrdp.prov.decl_unread", [mir_operand_copy(slot1)], [0])
+        var b1_end = ml.builder
+        val fn1 = b1_end.end_function()
+        ml.builder = b1_end
+        expect(res1.is_ok()).to_equal(true)
+        expect(count_loads_prev(fn1)).to_equal(0)
+
+        var b2 = ml.builder
+        b2.begin_function(caller_read, "caller_read", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+        val slot2 = b2.emit_alloc(MirType.i64())
+        ml.builder = b2
+        val res2 = ml.complete_declaration_call_args_v1("mrdp.prov.decl_read", [mir_operand_copy(slot2)], [0])
+        var b2_end = ml.builder
+        val fn2 = b2_end.end_function()
+        ml.builder = b2_end
+        expect(res2.is_ok()).to_equal(true)
+        expect(count_loads_prev(fn2)).to_equal(1)

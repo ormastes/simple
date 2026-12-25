@@ -1,0 +1,38 @@
+# @req REQ-SSPEC-APP
+# How many connections the TLS server of ui.web serves at one time, and what it does with
+# a request whose body does not arrive. The handler runs over TCP here.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.http_server.server.{DEFAULT_MAX_CONNECTIONS}
+use app.ui.web.tls_serve_loop.{TlsWebServer, ConnStream}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, request_text}
+use ui_web_connection_end_fixture.{access_here, ending, ending_for_half_a_body}
+
+fn server() -> TlsWebServer:
+    TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access_here()).unwrap()
+
+fn answer(tls: TlsWebServer) -> text:
+    ending(request_text("GET", "/", "", ""), false, \far: tls.admit(ConnStream.from_tcp(far)))
+
+describe "a connection to the TLS server":
+    it "gives its place back when it is over":
+        val tls = server()
+        for _ in 0..3:
+            expect(answer(tls)).to_equal("403 closed")
+        expect(tls.admission.count()).to_equal(0)
+
+    it "is closed without an answer while all places are taken":
+        val tls = server()
+        for _ in 0..DEFAULT_MAX_CONNECTIONS:
+            expect(tls.admission.try_acquire()).to_equal(true)
+        expect(answer(tls)).to_equal("none closed")
+        expect(tls.admission.count()).to_equal(DEFAULT_MAX_CONNECTIONS)
+        tls.admission.release()
+        expect(answer(tls)).to_equal("403 closed")
+
+describe "a request to the TLS server whose body does not arrive":
+    it "is answered with 408":
+        val tls = server()
+        for path in ["/ui/login", "/api/state"]:
+            expect(ending_for_half_a_body(path, \far:
+                TlsWebServer.handle_connection_thread(tls, ConnStream.from_tcp(far))
+            )).to_equal("408 closed")

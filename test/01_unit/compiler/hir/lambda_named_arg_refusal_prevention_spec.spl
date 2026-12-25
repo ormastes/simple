@@ -1,0 +1,90 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""Prevention spec for `lambda_call_ignores_argument_names_2026-12-24`.
+
+Verifies every function-value callee shape (module-level lambda, field, list
+element, call result, alias of nested fn) refuses named arguments at compile time,
+while positional calls on function values and named calls on declared functions,
+methods, and nested `fn`s continue to succeed and produce exact results.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_errors(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "lambda_named_prev.spl", "lambda_named_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("lambda_named_prev.spl")
+    val _hir = lowering.lower_module(ast)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+fn run_hir(source: text) -> text:
+    val ast = parse_full_frontend(source, "lambda_named_prev_run.spl", "lambda_named_prev_run", Logger(level: 0))
+    var lowering = HirLowering.with_filename("lambda_named_prev_run.spl")
+    val hir = lowering.lower_module(ast)
+    if lowering.errors.len() > 0:
+        return "HIR:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+val TOTAL_FN: text = "fn total(k: i64, n: i64) -> i64:\n    k * 10 + n\n"
+
+describe "lambda and function-value named-argument refusal (prevention)":
+    it "refuses named arguments on module-level lambdas, fields, list elements, call results, and nested-fn aliases":
+        val e_mod = lower_errors("val gf = \\a, b: a * 10 + b\nfn main() -> i64:\n    gf(b: 1, a: 2)\n")
+        expect(e_mod.len()).to_equal(1)
+        expect(e_mod[0]).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+        val e_field = lower_errors(TOTAL_FN + "struct H:\n    f: fn(i64, i64) -> i64\nfn main() -> i64:\n    val h = H(f: total)\n    h.f(n: 1, k: 2)\n")
+        expect(e_field.len()).to_equal(1)
+        expect(e_field[0]).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+        val e_idx = lower_errors(TOTAL_FN + "fn main() -> i64:\n    val fs = [total]\n    fs[0](n: 1, k: 2)\n")
+        expect(e_idx.len()).to_equal(1)
+        expect(e_idx[0]).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+        val e_call = lower_errors(TOTAL_FN + "fn pick() -> fn(i64, i64) -> i64:\n    total\nfn main() -> i64:\n    pick()(n: 1, k: 2)\n")
+        expect(e_call.len()).to_equal(1)
+        expect(e_call[0]).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+        val e_alias = lower_errors("fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val g = inner\n    g(b: 1, a: 2)\n")
+        expect(e_alias.len()).to_equal(1)
+        expect(e_alias[0]).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+    it "continues to execute positional calls on lambdas and function values cleanly":
+        val ok_src = TOTAL_FN +
+            "struct H:\n" +
+            "    f: fn(i64, i64) -> i64\n" +
+            "fn ap(g: fn(i64, i64) -> i64) -> i64:\n" +
+            "    g(2, 1)\n" +
+            "fn main() -> i64:\n" +
+            "    val lam = \\a, b: a * 10 + b\n" +
+            "    val fv = total\n" +
+            "    val h = H(f: total)\n" +
+            "    val fs = [total]\n" +
+            "    lam(2, 1) + fv(2, 1) + ap(total) + h.f(2, 1) + fs[0](2, 1)\n"
+        expect(run_hir(ok_src)).to_equal("105")
+
+    it "continues to allow named arguments on declared functions, methods, and nested fns (both reordered and in-order)":
+        val ok_named = TOTAL_FN +
+            "struct S:\n" +
+            "    k: i64\n" +
+            "impl S:\n" +
+            "    fn m(a: i64, b: i64) -> i64:\n" +
+            "        self.k * 100 + a * 10 + b\n" +
+            "fn main() -> i64:\n" +
+            "    fn inner(a: i64, b: i64) -> i64:\n" +
+            "        a * 10 + b\n" +
+            "    val s = S(k: 1)\n" +
+            "    total(n: 1, k: 2) + s.m(b: 3, a: 2) + inner(b: 1, a: 2) + inner(a: 2, b: 1)\n"
+        expect(run_hir(ok_named)).to_equal("186")

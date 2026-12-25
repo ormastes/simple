@@ -35,7 +35,7 @@ while not shutdown:
 use std.nogc_async_mut.http_server.worker
 use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.common.types.{Timestamp}
-use std.io.driver.{IoDriver}
+use std.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
@@ -76,7 +76,8 @@ use std.http_server.range.{
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2HeldAnswers}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
 use std.http_server.send_queue.{SendQueue}
@@ -129,6 +130,8 @@ pub class Worker:
     """
     worker_id: i64
     driver: IoDriver
+    # For the last bytes of a connection only; see send_last_bytes
+    last_driver: IoDriver
     net_capabilities: NetBackendCapabilities
     net_backend_summary: text
     listener_fd: i64
@@ -160,9 +163,13 @@ pub class Worker:
     # worker-owned response mailbox keyed by job_id. The worker stays the
     # sole socket reader while a job is pending.
     async_job_by_fd: Dict<i64, i64>
+    async_running: RunningAsyncJobs
+    # Answer bytes that wait for HTTP/2 clients
+    h2_held: H2HeldAnswers
     async_channel_by_fd: Dict<i64, i64>
     async_fd_by_job: Dict<i64, i64>
     async_response_by_job: Dict<i64, HttpResponseData>
+    h2_async_dispatch: H2AsyncDispatch
     async_inbox: Channel
     async_job_seq: i64
     last_reap_ms: Timestamp
@@ -204,6 +211,7 @@ pub class Worker:
         Ok(Worker(
             worker_id: worker_id,
             driver: driver,
+            last_driver: IoDriver.new(),
             net_capabilities: caps,
             net_backend_summary: backend_summary,
             listener_fd: listen_fd,
@@ -230,9 +238,12 @@ pub class Worker:
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
+            async_running: RunningAsyncJobs.none(),
+            h2_held: H2HeldAnswers.none(),
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
+            h2_async_dispatch: H2AsyncDispatch.create(),
             async_inbox: channel_new(),
             async_job_seq: 0,
             last_reap_ms: Timestamp(value: 0),
@@ -289,6 +300,12 @@ pub class Worker:
                     if self.draining:
                         if result >= 0:
                             tcp_backend_close(result)
+                    elif self.driver.poll_flags(completion_index) == IO_LISTENER_OVER:
+                        # Its connections are served to their end.
+                        self.draining = true
+                        print "[SimpleServer] a worker takes no new connections: the event loop refuses its listener"
+                        if val status = self.status:
+                            status.send("listener refused")
                     else:
                         self.handle_accept(result, now)
                 else:
@@ -308,12 +325,14 @@ pub class Worker:
         self.close_all_connections()
         tcp_backend_close(self.listener_fd)
         self.driver.close()
+        self.last_driver.close()
 
     pub me abort_start():
         self.shutdown_requested = true
         self.close_all_connections()
         tcp_backend_close(self.listener_fd)
         self.driver.close()
+        self.last_driver.close()
 
     # ========================================================================
     # Accept
@@ -705,8 +724,8 @@ pub class Worker:
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
         # While a response is sent, the client is judged by what it takes.
+        val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
         if self.send_queues.len() > 0:
-            val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
             for fd in self.send_queues.keys():
                 if self.send_queues[fd].is_stalled(now, write_timeout_ms):
                     self.close_wire_connection(fd)
@@ -726,16 +745,29 @@ pub class Worker:
             for fd in to_close:
                 self.close_connection(fd)
 
-        # Reap idle H2 connections
+        # Reap idle H2 connections, and those that do not take their answers
         if self.h2_connections.len() > 0:
             var h2_to_close: [i64] = []
             for fd in self.h2_connections.keys():
-                val h2conn = self.h2_connections[fd]
-                if not self.send_queues.contains_key(fd) and h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                var h2conn = self.h2_connections[fd]
+                val slow = h2conn.is_slow_and_large(now, write_timeout_ms, self.h2_held.share.is_scarce_and_large(h2conn.peer_addr))
+                self.h2_connections[fd] = h2conn
+                if slow:
+                    self.h2_held.stalled = self.h2_held.stalled + 1
                     h2_to_close.push(fd)
+                elif not self.send_queues.contains_key(fd):
+                    if h2conn.is_stalled(now, write_timeout_ms):
+                        self.h2_held.stalled = self.h2_held.stalled + 1
+                        h2_to_close.push(fd)
+                    elif h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                        h2_to_close.push(fd)
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)
+
+        # Without an answer of its handler the client gets a 503.
+        for job_id in self.async_running.take_overdue(now):
+            self.deliver_async_completion(job_id, now)
 
 # Strict cross-file surface. The facade re-exports only Worker and its
 # read-only snapshot; completion tags stay package-visible to the extension.

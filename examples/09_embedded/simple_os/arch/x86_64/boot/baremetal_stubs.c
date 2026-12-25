@@ -407,7 +407,8 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    if (buf) __builtin_memcpy(dst, buf, (size_t)len);
+    else __builtin_memset(dst, 0, (size_t)len);
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -952,13 +953,17 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const uint8_t    *s = (const uint8_t *)src;
-    if (n >= 8 && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+    /* The destination is aligned, the source need not be. Every word is read before
+     * the next one is written, so an overlap with the source above is right too:
+     * memmove relies on it. */
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if (n >= 8U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         while (n >= 32U) {
-            const uint64_t *ws = (const uint64_t *)s;
+            const word *ws = (const word *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
             wd[0] = ws[0];
             wd[1] = ws[1];
@@ -969,7 +974,7 @@ void *memcpy(void *dst, const void *src, size_t n)
             n -= 32U;
         }
         while (n >= 8U) {
-            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            *(volatile uint64_t *)d = *(const word *)s;
             d += 8;
             s += 8;
             n -= 8U;
@@ -1016,12 +1021,37 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if ((uintptr_t)dst <= (uintptr_t)src) return memcpy(dst, src, n);
+    /* From the end down, for the same reason. */
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const word *ws = (const word *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const word *)s;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
@@ -1147,7 +1177,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    if (i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
     return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
@@ -1725,7 +1755,7 @@ void rt_fb_blit_array32(RuntimeValue dst_addr, RuntimeValue dst_stride_pixels,
         if (src_row >= src->len) break;
 
         uint64_t row_count = w;
-        if (src_row + row_count > src->len) {
+        if (row_count > src->len - src_row) {
             row_count = src->len - src_row;
         }
 
@@ -5691,7 +5721,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 1) {
         /* Mode 1: fill DeviceInfoBuf at buf_addr for device[index] */
-        if ((int)index >= _pci_cache_count) return -22; /* EINVAL */
+        if (index >= (uint64_t)_pci_cache_count) return -22; /* EINVAL */
         uint8_t *buf = (uint8_t *)(uintptr_t)buf_addr;
         int i = (int)index;
         buf[0] = _pci_cache[i].bus;
@@ -5722,7 +5752,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          *   bits [23:16] = prog_if
          *   bits [31:24] = irq_line
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].bus) |
@@ -5735,7 +5765,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 3) {
         /* Mode 3: return device_id + extras for device[index] */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].devid) |
@@ -5748,7 +5778,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          * buf_addr = field selector:
          *   0=bus, 1=device, 2=func, 3=class, 4=subclass, 5=vendor, 6=devid, 7=irq
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         switch ((int)buf_addr) {
             case 0: return (int64_t)_pci_cache[i].bus;
@@ -5765,7 +5795,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     if (mode == 5) {
         /* Mode 5: Read PCI BAR0 for device at index.
          * Returns physical base address of BAR0 (type bits masked off). */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         uint32_t addr = 0x80000000 | ((uint32_t)_pci_cache[i].bus << 16)
                       | ((uint32_t)_pci_cache[i].dev << 11) | 0x10;
@@ -8097,12 +8127,10 @@ RuntimeValue rt_net_last_ssh_plain_payload_slice(int64_t start_i64, int64_t leng
     serial_puts("[tcp-ssh-plain] last-payload-slice start\r\n");
     if (start_i64 < 0) start_i64 = 0;
     if (length_i64 < 0) length_i64 = 0;
+    if (start_i64 > (int64_t)_ssh_last_plain_payload_len) start_i64 = _ssh_last_plain_payload_len;
     uint32_t start = (uint32_t)start_i64;
+    if (length_i64 > (int64_t)(_ssh_last_plain_payload_len - start)) length_i64 = _ssh_last_plain_payload_len - start;
     uint32_t length = (uint32_t)length_i64;
-    if (start > _ssh_last_plain_payload_len) start = _ssh_last_plain_payload_len;
-    if (length > _ssh_last_plain_payload_len - start) {
-        length = _ssh_last_plain_payload_len - start;
-    }
     serial_puts("[tcp-ssh-plain] last-payload-slice len=");
     serial_put_dec(length);
     serial_puts("\r\n");
@@ -9566,7 +9594,7 @@ RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start)
     if (!s) return NIL_VALUE;
     int64_t a = rt_value_as_int(start);
     if (a < 0) a = 0;
-    if ((uint32_t)a >= s->len) {
+    if ((uint64_t)a >= s->len) {
         return rt_string_from_cstr("");
     }
     return rt_string_slice(str, a, s->len);
@@ -13700,6 +13728,26 @@ int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
     return 1;
 }
 
+/* Elements start..start + count of `src` behind those of `dst`, as one block.
+ * 1 when done. 0, with nothing written, when they must go one by one: slots
+ * hold values, and storage of different kinds needs conversion. Also 0 when
+ * `dst` has no room for them or is `src` itself. */
+int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s || d == s) return 0;
+    uint8_t kind = s->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED);
+    if (!kind || kind != (d->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
+    /* Against what is left, so that no sum can wrap. */
+    if (start > s->len || count > s->len - start || d->len > d->cap || count > d->cap - d->len) return 0;
+    size_t width = kind & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    __builtin_memcpy((uint8_t *)runtime_array_items(d) + d->len * width,
+                     (const uint8_t *)runtime_array_items(s) + start * width, (size_t)count * width);
+    d->len += count;
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13708,6 +13756,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
+    if (end <= start || simpleos_array_append_block(result, arr, (uint64_t)start, (uint64_t)(end - start))) return result;
     for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
@@ -13955,9 +14004,13 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     RuntimeArray *b = runtime_array_from_abi(arr_b);
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
+    /* No heap holds that many; the sum or its size in bytes would wrap. */
+    if (a->len > SIZE_MAX / 32 || b->len > SIZE_MAX / 32) rt_heap_exhausted(SIZE_MAX);
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
-    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
+    if (!simpleos_array_append_block(result, arr_a, 0, a->len))
+        for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    if (!simpleos_array_append_block(result, arr_b, 0, b->len))
+        for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
@@ -15913,6 +15966,8 @@ __attribute__((weak)) int64_t spl_handle_get_parent_pid(uint64_t, uint64_t, uint
 __attribute__((weak)) int64_t spl_handle_mmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_munmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_mprotect(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_sys_mmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_sys_munmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_spawn_binary(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_enter_user_blocking(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_brk(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -17160,6 +17215,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 10: return spl_handle_mmap(a0, a1, a2, a3, a4, a5);
         case 11: return spl_handle_munmap(a0, a1, a2, a3, a4, a5);
         case 12: return spl_handle_mprotect(a0, a1, a2, a3, a4, a5);
+        case 103: return spl_handle_sys_mmap(a0, a1, a2, a3, a4, a5);
+        case 104: return spl_handle_sys_munmap(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
         /* Only kernel code starts a program and waits for it. A program that did
          * so would lose its own call: both would use the system call stack. */
@@ -17356,6 +17413,18 @@ __attribute__((weak)) int64_t spl_handle_munmap(uint64_t a0, uint64_t a1, uint64
 
 __attribute__((weak)) int64_t spl_handle_mprotect(uint64_t a0, uint64_t a1, uint64_t a2,
                                                    uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_sys_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                  uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_sys_munmap(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                    uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
 }

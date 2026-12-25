@@ -1,0 +1,68 @@
+"""Prevention spec for short_grammar_fix_puts_placeholder_into_inner_argument_2026-12-24.
+
+Pins both the safe rewrite shapes (bare `_1` in ordinary inner calls, compound
+inner call args inside higher-order callees, param-free inner call args) and
+runtime execution of the rewritten placeholder expressions.
+"""
+
+use std.spec
+use compiler.tools.fix.rules.{check_short_grammar_refactor}
+use std.tooling.easy_fix.{easyfix_replacements}
+
+fn _sg_dbl(x: i64) -> i64:
+    x * 2
+
+fn _sg_read_reg(r: i64) -> text:
+    "reg={r}"
+
+fn _sg_take_cb(f: fn(i64) -> text, x: i64) -> text:
+    f(x)
+
+fn _sg_is_big(n: i64) -> bool:
+    n > 5
+
+describe "short grammar inner-argument placeholder prevention":
+    it "still rewrites bare parameter forwarding inside ordinary outer calls":
+        val source = "fn sample():\n    Ok(RemoteExecutionManager.new(read_register_fn: \\reg: self.read_register(reg)))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(1)
+        val reps = easyfix_replacements(fixes[0])
+        expect(reps[0].new_text).to_equal("self.read_register(_1)")
+        # Execute the rewritten bare-placeholder shape at runtime.
+        expect(_sg_take_cb(_sg_read_reg(_1), 9)).to_equal("reg=9")
+
+    it "still rewrites compound inner arguments inside higher-order calls and executes them":
+        val source = "fn sample():\n    val regs = ids.map(\\reg: self.read_register(reg as i64))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(1)
+        val reps = easyfix_replacements(fixes[0])
+        expect(reps[0].new_text).to_equal("self.read_register(_1 as i64)")
+        # Execute compound inner arguments inside higher-order calls at runtime.
+        val mapped = [1, 2, 3].map(_sg_dbl(_1 as i64))
+        expect(mapped).to_equal([2, 4, 6])
+        val filtered = [[1], [10]].filter(_sg_is_big(_1[0]))
+        expect(filtered.len()).to_equal(1)
+        expect(filtered[0][0]).to_equal(10)
+
+    it "still rewrites param-free inner call arguments inside ordinary outer calls":
+        val source = "fn sample():\n    take_cb(\\row: row[self.table.column_index(\"status\")] == status)\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(1)
+        val reps = easyfix_replacements(fixes[0])
+        expect(reps[0].new_text).to_equal("_1[self.table.column_index(\"status\")] == status")
+
+    it "only rewrites bare identity lambda for higher-order callees":
+        val ho_source = "fn sample():\n    val same = values.map(\\x: x)\n"
+        val ho_fixes = check_short_grammar_refactor(ho_source, "sample.spl")
+        expect(ho_fixes.len()).to_equal(1)
+        expect(easyfix_replacements(ho_fixes[0])[0].new_text).to_equal("_1")
+
+        val ord_source = "fn sample():\n    val same = custom_fn(\\x: x)\n"
+        val ord_fixes = check_short_grammar_refactor(ord_source, "sample.spl")
+        expect(ord_fixes.len()).to_equal(0)
+
+    it "keeps bare inner args safe when combined with boolean operators in ordinary outer calls":
+        val source = "fn sample(m1: Matcher, m2: Matcher):\n    Matcher(matches_fn: \\arg: m1.matches(arg) and m2.matches(arg))\n"
+        val fixes = check_short_grammar_refactor(source, "sample.spl")
+        expect(fixes.len()).to_equal(1)
+        expect(easyfix_replacements(fixes[0])[0].new_text).to_equal("m1.matches(_1) and m2.matches(_1)")

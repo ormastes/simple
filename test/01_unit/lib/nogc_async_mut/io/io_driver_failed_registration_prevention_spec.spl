@@ -1,0 +1,118 @@
+# @cover src/lib/nogc_async_mut/io/driver.spl
+# @req REQ-NET-SERVICE-BASE-001
+"""
+# IoDriver failed event-loop registration prevention
+
+Prevention spec for `io_driver_failed_registration_reported_by_nobody_2026-12-24`:
+Verifies listener accept failures, all fd-waiting submit operations, cleanup of
+pending byte buffers, non-blocking `wait_ready`, bounded `max` pagination across
+polls, and unchanged healthy socket I/O.
+"""
+
+# @tag: unit, lib, io, driver
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+
+fn poll_first_result(driver: IoDriver) -> i64:
+    if driver.poll_count(8, 1000) > 0: driver.poll_result(0) else: -1
+
+fn closed_socket_fd() -> i64:
+    val fd = tcp_backend_bind("127.0.0.1:0")
+    tcp_backend_close(fd)
+    fd
+
+describe "Prevention: IoDriver failed event-loop registration handling":
+    it "reports an error for unpaused submit_accept, submit_recv_raw, submit_send, submit_send_span, and submit_udp_recv":
+        var driver = IoDriver.new()
+        val bad_fd = closed_socket_fd()
+        val op_accept = driver.submit_accept(bad_fd)
+        val op_recv_raw = driver.submit_recv_raw(bad_fd, 32)
+        val op_send = driver.submit_send(bad_fd, "hi")
+        val op_span = driver.submit_send_span(bad_fd, [10u8, 20u8, 30u8], 1, 2)
+        val op_udp = driver.submit_udp_recv(bad_fd, 64)
+
+        val count = driver.poll_count(16, 20)
+        expect(count).to_equal(5)
+        var got_ids: [i64] = []
+        var i = 0
+        while i < count:
+            got_ids.push(driver.poll_id(i))
+            expect(driver.poll_result(i)).to_be_less_than(0)
+            expect(driver.poll_fd(i)).to_equal(bad_fd)
+            i = i + 1
+        expect(got_ids.contains(op_accept)).to_equal(true)
+        expect(got_ids.contains(op_recv_raw)).to_equal(true)
+        expect(got_ids.contains(op_send)).to_equal(true)
+        expect(got_ids.contains(op_span)).to_equal(true)
+        expect(got_ids.contains(op_udp)).to_equal(true)
+        expect(driver.flush()).to_equal(0)
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+        expect(driver.poll_count(8, 0)).to_equal(0)
+        driver.close()
+
+    it "does not block in wait_ready when a failed-registration op is pending and paginates by max":
+        var driver = IoDriver.new()
+        val bad_fd = closed_socket_fd()
+        val op1 = driver.submit_recv(bad_fd, 16)
+        val op2 = driver.submit_send_bytes(bad_fd, [9u8])
+
+        val before_ms = time_now_nanos() / 1000000
+        driver.wait_ready(5000)
+        val elapsed_ms = time_now_nanos() / 1000000 - before_ms
+        expect(elapsed_ms).to_be_less_than(1000)
+
+        # Drain one completion per poll via max=1.
+        expect(driver.poll_count(1, 0)).to_equal(1)
+        val first_id = driver.poll_id(0)
+        expect(driver.poll_result(0)).to_be_less_than(0)
+        expect(driver.flush()).to_equal(1)
+
+        expect(driver.poll_count(1, 0)).to_equal(1)
+        val second_id = driver.poll_id(0)
+        expect(driver.poll_result(0)).to_be_less_than(0)
+        expect(first_id != second_id).to_equal(true)
+        expect(first_id == op1 or first_id == op2).to_equal(true)
+        expect(second_id == op1 or second_id == op2).to_equal(true)
+        expect(driver.flush()).to_equal(0)
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+        expect(driver.poll_count(4, 0)).to_equal(0)
+        driver.close()
+
+    it "keeps healthy connected TCP send and recv working alongside failed descriptors":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_first_result(driver)
+        driver.submit_accept(listener)
+        val peer = poll_first_result(driver)
+        expect(client >= 0 and peer >= 0).to_equal(true)
+
+        val bad_fd = closed_socket_fd()
+        val bad_op = driver.submit_recv(bad_fd, 16)
+        val send_op = driver.submit_send_bytes(client, [65u8, 66u8])
+        expect(driver.poll_count(8, 1000)).to_equal(2)
+
+        var saw_bad_err = false
+        var saw_send_ok = false
+        var i = 0
+        while i < 2:
+            if driver.poll_id(i) == bad_op and driver.poll_result(i) < 0:
+                saw_bad_err = true
+            if driver.poll_id(i) == send_op and driver.poll_result(i) == 2:
+                saw_send_ok = true
+            i = i + 1
+        expect(saw_bad_err).to_equal(true)
+        expect(saw_send_ok).to_equal(true)
+
+        driver.submit_recv(peer, 16)
+        expect(poll_first_result(driver)).to_equal(2)
+        expect(driver.poll_data(0)).to_equal("AB")
+        expect(driver.flush()).to_equal(0)
+
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()

@@ -6,6 +6,7 @@
 # close_connection and cancel_async_handler live in worker.spl.
 use std.nogc_async_mut.http_server.worker
 use std.common.types.{Timestamp}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_close,
     tcp_backend_peer_addr,
@@ -14,17 +15,18 @@ use std.nogc_async_mut.io.tcp_backend.{
 }
 
 use std.http_server.types.{
-    ConnectionAction, PhaseResult, default_response_data
+    ConnectionAction, HttpRequestData, HttpResponseData, PhaseResult, default_response_data
 }
+use std.http_server.compression.{compress_response}
+use std.http_server.error.{HttpServerError}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2_MAX_ANSWER_BYTES}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
-    worker_static_file_fallback_response,
     worker_sendfile_open_path_for_pending,
     tls_decrypt_record,
     tls_encrypt_record
@@ -39,6 +41,15 @@ use std.http_server.worker_owner.{
     Worker, WorkerResourceSnapshot, OP_RECV, OP_SEND, OP_SENDFILE, OP_OPEN_SENDFILE,
     OP_CLOSE_SENDFILE
 }
+use std.tls.types.{
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_DESC_CLOSE_NOTIFY,
+    ALERT_LEVEL_FATAL,
+    ALERT_LEVEL_WARNING
+}
+
+# Answers of one HTTP/2 connection before the others have their turn.
+val H2_ANSWERS_PER_TURN: i64 = 8
 
 impl Worker:
     pub(package) me handle_completion(op_id: i64, result: i64, completion_index: i64, now: i64):
@@ -192,6 +203,8 @@ impl Worker:
             var ingest = stream.ingest(raw_bytes)
             if (ingest.is_malformed() or ingest.is_overflow() or
                 ingest.is_sequence_exhausted() or ingest.is_proposal_pending()):
+                val alert_desc: u8 = if ingest.is_overflow(): 22u8 else: ALERT_DESC_BAD_RECORD_MAC.to_u8()
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), alert_desc)
                 self.close_wire_connection(fd)
                 return
             var plaintext_all: [u8] = []
@@ -216,6 +229,7 @@ impl Worker:
             if malformed:
                 if ingest.requires_commit():
                     stream.reject_authentication(ingest.proposal_token())
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), ALERT_DESC_BAD_RECORD_MAC.to_u8())
                 self.close_wire_connection(fd)
                 return
 
@@ -317,9 +331,8 @@ impl Worker:
         if self.h2_connections.contains_key(fd):
             var conn = self.h2_connections[fd]
             self.h2_connections.remove(fd)
-            conn.last_activity = now
-            self.h2_connections[fd] = conn
-            self._receive_h2(fd)
+            conn.on_sent(now)
+            self._answer_h2(fd, conn, now)
             return
         if not self.connections.contains_key(fd):
             return
@@ -367,7 +380,7 @@ impl Worker:
                 return
         if self.send_queues.contains_key(fd):
             var waiting = self.send_queues[fd]
-            if waiting.file_left > 0:
+            if waiting.file.left > 0:
                 # A response with a file is alone on its connection.
                 self.close_wire_connection(fd)
                 return
@@ -529,7 +542,14 @@ impl Worker:
     # Reading goes on when all of it is sent (handle_send_complete): a client
     # that only asks cannot pile up answers.
     me _receive_h2(fd: i64):
-        """Read client preface + frames."""
+        """Read client preface + frames, unless a read is already under way: the
+        answer of an async handler is sent while the worker reads."""
+        var conn = self.h2_connections[fd]
+        if conn.reading:
+            return
+        self.h2_connections.remove(fd)
+        conn.reading = true
+        self.h2_connections[fd] = conn
         val recv_op = self.driver.submit_recv_raw(fd, 8192)
         self.op_to_fd[recv_op] = fd
         self.op_type[recv_op] = OP_RECV
@@ -547,51 +567,120 @@ impl Worker:
         # every receive and turn linear frame assembly quadratic.
         var conn = self.h2_connections[fd]
         self.h2_connections.remove(fd)
+        conn.reading = false
         conn.h2_on_data_received(data, now)
-        val keep_going = conn.consume_frames()
+        conn.consume_frames()
+        self._answer_h2(fd, conn, now)
 
-        # Process fully decoded H2 requests through the pipeline
-        val decoded = conn.take_decoded_requests()
-        for pair in decoded:
-            val stream_id = pair.0
-            val request = pair.1
-            var resp = build_not_found()
-            match self.pipeline.run_all_phases(request, self.config):
-                PhaseResult.Respond(status, reason, headers, body):
-                    resp = build_phase_response(status, reason, headers, body)
-                PhaseResult.Error(status, msg):
-                    resp = build_error(status, msg)
-                _:
-                    match self.router.route(request):
-                        Ok((location, params)):
-                            resp = self.inline_static_handler(location, request)
-                        Err(e):
-                            resp = build_not_found()
-            if resp.body_file.len() > 0:
-                resp = worker_static_file_fallback_response(resp)
-            conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
-            self.pipeline.run_log_phase(request, self.config)
+    me _answer_h2(fd: i64, owned: H2Connection, now: i64):
+        """Answer the next decoded requests of an unpublished H2 connection, send
+        what is ready, and publish it again. What is left follows when all of
+        that is sent (handle_send_complete), so other connections have their turn.
+        A connection that ends still gets the answers that its window takes."""
+        var conn = owned
+        if self.send_queues.contains_key(fd):
+            self.h2_connections[fd] = conn
+            return
+        var answered = 0
+        while answered < H2_ANSWERS_PER_TURN and conn.takes_request(self.h2_held.connection_limit()):
+            for pair in conn.take_decoded_requests(1):
+                val request = pair.1
+                if val resp = self._h2_answer_for(fd, pair.0, request, conn.held_answer_bytes()):
+                    conn.queue_h2_response(pair.0, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+                    self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
+                    answered = answered + 1
+                self.pipeline.run_log_phase(request, self.config)
+        conn.send_answers()
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
         val out_bytes = conn.take_pending_writes()
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
         self.h2_connections[fd] = conn
 
-        val closing = not keep_going or conn.is_finished()
         if out_bytes.len() > 0:
-            self._send_bytes(fd, out_bytes, closing, now)
-        elif not closing:
-            self._receive_h2(fd)
-        else:
+            self._send_bytes(fd, out_bytes, false, now)
+        elif conn.is_finished():
             self.close_h2_connection(fd)
+        else:
+            self._receive_h2(fd)
+
+    me _h2_answer_for(fd: i64, stream_id: i64, request: HttpRequestData, held: i64) -> HttpResponseData?:
+        """The answer of the phases or of the handler. None: an async handler
+        has taken the request and answers later."""
+        # Without room for one byte the handler is not started.
+        if not self.h2_held.share.admits(request.peer_addr, 1):
+            return Some(self._refuse_h2_answer())
+        match self.pipeline.run_all_phases(request, self.config):
+            PhaseResult.Respond(status, reason, headers, body):
+                return Some(compress_response(request, build_phase_response(status, reason, headers, body)))
+            PhaseResult.Error(status, msg):
+                return Some(compress_response(request, build_error(status, msg)))
+            _:
+                pass_dn
+        match self.router.route(request):
+            Ok((location, params)):
+                if is_dynamic_handler(location.handler_type) and self.handler_registry.has_async(location.handler_type):
+                    if self.submit_h2_async_location(fd, stream_id, location, request):
+                        return None
+                    return Some(build_error(503, "Async handler service unavailable"))
+                val resp = if is_dynamic_handler(location.handler_type):
+                    self.execute_handler_with_remote_security_context(location, request)
+                else:
+                    self.inline_static_handler(location, request)
+                Some(self._bounded_h2_answer(held, request, resp))
+            Err(e):
+                match e:
+                    HttpServerError.ParseError(msg):
+                        Some(build_error(400, msg))
+                    _:
+                        Some(build_not_found())
+
+    me _bounded_h2_answer(held: i64, request: HttpRequestData, response: HttpResponseData) -> HttpResponseData:
+        """The answer of a handler, compressed, or an error in place of one that is
+        too large by itself or with what the connection and its client hold.
+        The size counts before compression."""
+        var size = response.body.byte_len()
+        if response.body == "":
+            size = response.body_bytes.len()
+        if size > H2_MAX_ANSWER_BYTES:
+            self.h2_held.note_too_large(size, current_time_ms())
+            return build_error(500, "The answer is too large")
+        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(request.peer_addr, size):
+            return self._refuse_h2_answer()
+        compress_response(request, response)
+
+    me _refuse_h2_answer() -> HttpResponseData:
+        """Too many answers wait for clients that do not take them."""
+        self.h2_held.refused = self.h2_held.refused + 1
+        build_error(503, "Too many answers wait")
+
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd, stream_id, and epoch-ms matching handle_h2_recv
+    pub(package) me deliver_h2_async_response(fd: i64, stream_id: i64,
+                                              request: HttpRequestData,
+                                              response: HttpResponseData,
+                                              now: i64):
+        """Queue and flush a completed async handler response on its HTTP/2 stream."""
+        if not self.h2_connections.contains_key(fd):
+            return
+        var conn = self.h2_connections[fd]
+        val resp = self._bounded_h2_answer(conn.held_answer_bytes(), request, response)
+        self.h2_connections.remove(fd)
+        conn.last_activity = now
+        conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
+        self._answer_h2(fd, conn, now)
 
     pub(package) me close_h2_connection(fd: i64):
         """Close an H2 connection and clean up tracking state."""
         if not self.h2_connections.contains_key(fd):
             return
         self.cancel_async_handler(fd)
+        self.cancel_h2_async_handlers(fd)
+        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
         tcp_backend_close(fd)
+        self.h2_held.hold(fd, self.h2_connections[fd].peer_addr, 0)
         self.h2_connections.remove(fd)
         if self.active_count > 0:
             self.active_count = self.active_count - 1

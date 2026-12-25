@@ -1,6 +1,6 @@
 # Interpreter: `(xs.get(1) as i64)` stops, though the element is present
 
-**Status:** open
+**Status:** closed (2026-12-25; fixed in `src/compiler/70.backend/backend/interpreter_optional.spl` via `interp_open_cast_option`, verified by `test/01_unit/compiler/95.interp/cast_of_get_option_repro_spec.spl` and `cast_of_get_option_prevention_spec.spl`)
 **Severity:** P2, a valid program is refused
 **Found:** 2026-12-24 in review 146, self-hosted (HIR) interpreter
 

@@ -191,6 +191,21 @@ fn count_in_fn(f: MirFunction, kind: text) -> i64:
                 case _: ()
     count
 
+# Loads between a call and the next alloc: the write-backs. The load for the
+# defaults comes before its call.
+fn write_back_loads(f: MirFunction) -> i64:
+    var count = 0
+    var called = false
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, _, _): called = true
+                case MirInstKind.Alloc(_, _): called = false
+                case MirInstKind.Load(_, _):
+                    if called: count = count + 1
+                case _: ()
+    count
+
 fn emit_llvm_ir(src: text) -> text:
     val mir = lower_src(src)
     MirToLlvm.create("mut_prim_llvm_probe", CodegenTarget.X86_64, None).translate_module(mir).to_string()
@@ -370,7 +385,9 @@ describe "MIR by-reference calling convention for `mut` primitive params":
         val main_fn = main_opt.unwrap()
         expect(count_in_fn(main_fn, "alloc")).to_equal(3)
         expect(count_in_fn(main_fn, "store")).to_equal(3)
+        # Per call: only the write-back load (no omitted default reads `x`).
         expect(count_in_fn(main_fn, "load")).to_equal(3)
+        expect(write_back_loads(main_fn)).to_equal(3)
         expect(call_has_arg_types(main_fn, "OptWorker.add_opt", [1], 3)).to_equal(true)
         expect(call_has_arg_types(main_fn, "OptWorker.add_reordered", [2], 3)).to_equal(true)
         expect(call_has_arg_types(main_fn, "free_opt", [0], 2)).to_equal(true)
@@ -663,7 +680,9 @@ describe "MIR by-reference calling convention for `mut` primitive params":
         val main_fn = main_opt.unwrap()
         expect(count_in_fn(main_fn, "alloc")).to_equal(2)
         expect(count_in_fn(main_fn, "store")).to_equal(2)
+        # Per call: only the write-back load (no omitted default reads `x`).
         expect(count_in_fn(main_fn, "load")).to_equal(2)
+        expect(write_back_loads(main_fn)).to_equal(2)
         expect(call_has_arg_types(main_fn, "free_nonlit", [0], 2)).to_equal(true)
         expect(call_has_arg_types(main_fn, "NonLitWorker.add_nonlit", [1], 3)).to_equal(true)
         expect(mir_verify_module(mod).findings.len()).to_equal(0)

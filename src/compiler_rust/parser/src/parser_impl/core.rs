@@ -160,6 +160,12 @@ pub struct Parser<'a> {
     /// delimiter to close the cell rather than consuming it as a continuing
     /// BitOr operand. See `grid_literal_remains_contextual`.
     pub(crate) grid_row_depth: u32,
+    /// Set when `parse_and` / `parse_or` constructs an unparenthesized
+    /// `BinOp::And` / `BinOp::Or` expression, and cleared when a grouping
+    /// parenthesis `(expr)` closes around it. Used by
+    /// `parse_optional_let_pattern` to allow `(a and b)` while refusing
+    /// top-level `if val x = a and b`.
+    pub(crate) unparenthesized_logic_op: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -230,6 +236,7 @@ impl<'a> Parser<'a> {
             next_args_higher_order: false,
             parse_recursion_depth: 0,
             grid_row_depth: 0,
+            unparenthesized_logic_op: false,
         };
 
         parser.cond_structural_error = cond_structural_error;
@@ -325,6 +332,7 @@ impl<'a> Parser<'a> {
             next_args_higher_order: false,
             parse_recursion_depth: 0,
             grid_row_depth: 0,
+            unparenthesized_logic_op: false,
         }
     }
 

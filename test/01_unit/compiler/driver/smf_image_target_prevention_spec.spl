@@ -1,0 +1,44 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/smf_group_object_adapter.spl
+# @cover src/compiler/80.driver/smf_writer.spl
+"""
+# The SMF writer describes the machine the objects were made for
+
+Prevention for smf_image_uses_host_not_build_target_2026-12-25: `--target` decides
+the platform in the file, not the host, and only marks are left out: any other name in
+code without a type is still refused.
+"""
+use std.spec.*
+use std.platform.{host_os, host_arch}
+use compiler.driver.smf_writer.{Target}
+use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, SmfObjectImageNotesV1}
+use compiler.backend.linker.elf_writer.{ElfWriterSection, ElfWriterSymbol, ElfWriterReloc, elf_write_object, elf_writer_config_aarch64}
+
+fn _with(symbol: ElfWriterSymbol) -> Result<[u8], text>:
+    val no_relocs: [ElfWriterReloc] = []
+    var bytes: [u8] = []
+    for byte in elf_write_object(elf_writer_config_aarch64(),
+            [ElfWriterSection(".text", 1, 6, [0xc0, 0x03, 0x5f, 0xd6], 0, 0)],
+            [symbol, ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, 4)], no_relocs):
+        bytes.push(byte as u8)
+    smf_object_image_from_bytes_v1("app", bytes, "linux", "aarch64",
+        SmfObjectImageNotesV1(source_hash: 7, deps_bytes: [], meta_bytes: [], driver_manifest_bytes: [], launch_metadata_bytes: []))
+
+fn _platform(triple: text) -> text:
+    val target = Target.of_build(triple)
+    target.os + " " + target.arch
+
+describe "the SMF writer":
+    it "takes the platform from the build target":
+        expect(_platform("x86_64-unknown-linux-gnu")).to_equal("linux x86_64")
+        expect(_platform("aarch64-unknown-linux-gnu")).to_equal("linux aarch64")
+        expect(_platform("x86_64-pc-windows-msvc")).to_equal("windows x86_64")
+
+    it "takes the host when there is no build target":
+        expect(_platform("")).to_equal(host_os() + " " + host_arch())
+
+    it "still refuses code that has a name but no type":
+        expect(_with(ElfWriterSymbol("lost_label", 0, 0, 1, 0, 0)).unwrap_err()).to_contain("not a function")
+
+    it "still refuses a global name that only looks like a mark":
+        expect(_with(ElfWriterSymbol("$x", 0x10, 0, 1, 0, 0)).unwrap_err()).to_contain("not a function")

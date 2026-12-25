@@ -1,0 +1,148 @@
+# @cover src/compiler/10.frontend/core/parser.spl
+# @cover src/compiler/10.frontend/core/parser_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: dedented multi-line block expressions do not glue following statements
+
+Prevention spec for `hir_val_from_multiline_if_blocks_is_unresolved_2026-12-24`:
+verifies that statements starting with `(`, `[`, or unary `-` immediately after
+dedented multi-line `if`, `if`/`elif`/`else`, `if val`, and `match` value
+initialisers stay separate statements rather than gluing as postfix or binary
+continuations, while explicitly parenthesised `(if ...)(args)` and
+`(if ...) + k` continuations remain intact.
+"""
+
+# @tag: unit, compiler, parser, hir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn check_stmts_and_lower(source: text, target_fn: text) -> text:
+    val ast = parse_full_frontend(source, "multiline_prev.spl", "multiline_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var stmt_count = 0
+    for fk in ast.functions.keys():
+        if ast.functions[fk].name == target_fn:
+            stmt_count = ast.functions[fk].body.stmts.len()
+    var lowering = HirLowering.with_filename("multiline_prev.spl")
+    val _hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    "stmts={stmt_count}"
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "multiline_prev.spl", "multiline_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("multiline_prev.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn both(source: text, name: text, expected: text):
+    expect(interpreted(source)).to_equal(expected)
+    if host_os() == "linux":
+        expect(ae_run(source + "fn main():\n    print \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\}\"\n", "multiline_prev_" + name)).to_equal(expected + "\n")
+
+describe "Prevention: dedent statement boundaries after multi-line value blocks":
+    it "separates `(`, `[`, and `-` statements after multi-line if, elif, if-val, and match":
+        val if_elif_paren = "fn f(a: bool, b: bool, n: i64, d: f64) -> i64:\n" +
+            "    val x = if a:\n" +
+            "        val t = n + 1\n" +
+            "        t\n" +
+            "    elif b:\n" +
+            "        val u = n + 2\n" +
+            "        u\n" +
+            "    else:\n" +
+            "        d\n" +
+            "    ((x / 2) * 4.0) as i64\n"
+        expect(check_stmts_and_lower(if_elif_paren, "f")).to_equal("stmts=2")
+
+        val if_val_paren = "fn opt(n: i64) -> i64?: Some(n)\n" +
+            "fn f(n: i64, d: f64) -> i64:\n" +
+            "    val x = if val v = opt(n):\n" +
+            "        val t = v + 1\n" +
+            "        t\n" +
+            "    else:\n" +
+            "        d\n" +
+            "    ((x / 2) * 4.0) as i64\n"
+        expect(check_stmts_and_lower(if_val_paren, "f")).to_equal("stmts=2")
+
+        val if_bracket = "fn f(c: bool, n: i64) -> [i64]:\n" +
+            "    val x = if c:\n" +
+            "        val t = n + 1\n" +
+            "        t\n" +
+            "    else:\n" +
+            "        n\n" +
+            "    [x, x + 1]\n"
+        expect(check_stmts_and_lower(if_bracket, "f")).to_equal("stmts=2")
+
+        val if_neg = "fn f(c: bool, n: i64) -> i64:\n" +
+            "    val x = if c:\n" +
+            "        val t = n + 1\n" +
+            "        t\n" +
+            "    else:\n" +
+            "        n\n" +
+            "    -x\n"
+        expect(check_stmts_and_lower(if_neg, "f")).to_equal("stmts=2")
+
+        val match_neg = "fn f(c: bool, n: i64) -> i64:\n" +
+            "    val x = match c:\n" +
+            "        case true:\n" +
+            "            val t = n + 1\n" +
+            "            t\n" +
+            "        case false:\n" +
+            "            n\n" +
+            "    -x\n"
+        expect(check_stmts_and_lower(match_neg, "f")).to_equal("stmts=2")
+
+    it "evaluates multi-line if/match followed by unary minus and parenthesised continuations in both lanes":
+        val neg_prog = "fn f(k: i64) -> i64:\n" +
+            "    val x = if k % 2 == 0:\n" +
+            "        val t = k + 1\n" +
+            "        t\n" +
+            "    else:\n" +
+            "        k + 10\n" +
+            "    -x\n" +
+            "pub fn answer(k: i64) -> i64: f(k)\n"
+        both(neg_prog, "if_neg", "-1 -11 -3 -13")
+
+        val match_neg_prog = "fn f(k: i64) -> i64:\n" +
+            "    val x = match k % 2:\n" +
+            "        case 0:\n" +
+            "            val t = k + 2\n" +
+            "            t\n" +
+            "        case _:\n" +
+            "            k + 20\n" +
+            "    -x\n" +
+            "pub fn answer(k: i64) -> i64: f(k)\n"
+        both(match_neg_prog, "match_neg", "-2 -21 -4 -23")
+
+        val paren_ctrl = "fn f(k: i64) -> i64:\n" +
+            "    val x = (if k % 2 == 0:\n" +
+            "        k + 1\n" +
+            "    else:\n" +
+            "        k + 10) + 100\n" +
+            "    x\n" +
+            "pub fn answer(k: i64) -> i64: f(k)\n"
+        both(paren_ctrl, "paren_add", "101 111 103 113")
+
+        val paren_call = "fn g(v: i64) -> i64: v + 10\n" +
+            "fn h(v: i64) -> i64: v + 20\n" +
+            "fn f(k: i64) -> i64:\n" +
+            "    (if k % 2 == 0: g else: h)(k)\n" +
+            "pub fn answer(k: i64) -> i64: f(k)\n"
+        expect(interpreted(paren_call)).to_equal("10 21 12 23")

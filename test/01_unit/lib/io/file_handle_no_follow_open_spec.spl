@@ -1,0 +1,75 @@
+# @cover src/lib/nogc_sync_mut/io/file.spl
+# @cover src/lib/common/io/types.spl
+# @cover src/lib/nogc_sync_mut/fs_driver/file_block_device.spl
+# @req REQ-SSPEC-UNIT
+"""
+# FileHandle no-follow, no-create open modes
+
+Reproducer and prevention for file_handle_no_follow_writable_open_missing_2026-12-22:
+FileHandle.open supports FileMode.ReadWriteExistingNoFollow and
+FileMode.ReadOnlyExistingNoFollow to open an existing regular file in one call
+without following a symlink and without creating a missing file.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io.types.{FileMode, SeekFrom}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io_runtime.{getpid, host_os, process_run, time_now_unix_micros}
+use test.helpers.native_program_run.{native_program_output}
+
+fn _make_dir(tag: text) -> text:
+    "/tmp/simple_fh_nofollow_{getpid()}_{time_now_unix_micros()}_{tag}"
+
+describe "FileHandle no-follow existing open modes":
+    it "opens an existing regular file read-write and refuses symlinks, missing files, directories and FIFOs":
+        if host_os() != "linux":
+            skip("no-follow regular file tests", "POSIX symlink and mkfifo fixture runs on Linux")
+            return
+        val dir = _make_dir("rw")
+        val (_o, _e, made) = process_run("sh", ["-c", "mkdir -p {dir} && printf 'hello' > {dir}/real && ln -s {dir}/real {dir}/link && ln -s {dir}/ghost {dir}/dangling && mkfifo {dir}/fifo && mkdir {dir}/sub"])
+        expect(made).to_equal(0)
+
+        # Symlink, dangling symlink, missing path, directory, FIFO and trailing slash must all be refused.
+        for bad in ["link", "dangling", "missing", "sub", "fifo", "real/"]:
+            expect(FileHandle.open("{dir}/{bad}", FileMode.ReadWriteExistingNoFollow).is_err()).to_equal(true)
+            expect(FileHandle.open("{dir}/{bad}", FileMode.ReadOnlyExistingNoFollow).is_err()).to_equal(true)
+
+        # Neither missing nor dangling target was created.
+        val (_a, _b, missing_rc) = process_run("test", ["-e", "{dir}/missing"])
+        val (_c, _d, ghost_rc) = process_run("test", ["-e", "{dir}/ghost"])
+        expect(missing_rc).to_equal(1)
+        expect(ghost_rc).to_equal(1)
+
+        # Regular file opens read-write without following links and updates in place.
+        var fh = FileHandle.open("{dir}/real", FileMode.ReadWriteExistingNoFollow).unwrap()
+        val before = fh.read_exact(5).unwrap()
+        expect(before.len()).to_equal(5)
+        expect(before[0]).to_equal(104u8)
+        fh.seek(SeekFrom.Start(0)).unwrap()
+        fh.write_all([72u8, 69u8, 76u8, 76u8, 79u8]).unwrap()
+        fh.flush().unwrap()
+        fh.close().unwrap()
+
+        # Read-only no-follow reads the updated bytes.
+        var ro = FileHandle.open("{dir}/real", FileMode.ReadOnlyExistingNoFollow).unwrap()
+        val after = ro.read_exact(5).unwrap()
+        expect(after[0]).to_equal(72u8)
+        expect(after[4]).to_equal(79u8)
+        ro.close().unwrap()
+
+        val _ = process_run("rm", ["-rf", dir])
+
+    it "enforces modes 4 and 5 in the native C runtime rt_io_file_open":
+        if host_os() != "linux":
+            skip("native C runtime rt_io_file_open modes 4 and 5", "the link line uses Linux linker flags")
+            return
+        val dir = _make_dir("native_c")
+        val (_o, _e, made) = process_run("sh", ["-c", "mkdir -p {dir} && printf 'abc' > {dir}/real && ln -s {dir}/real {dir}/link && mkfifo {dir}/fifo && mkdir {dir}/sub"])
+        expect(made).to_equal(0)
+
+        val src = "extern fn rt_io_file_open(path: text, mode: i64) -> i64\nextern fn rt_io_file_close(fd: i64) -> bool\nfn main() -> i64:\n    val link_rw = rt_io_file_open(\"{dir}/link\", 4)\n    val link_ro = rt_io_file_open(\"{dir}/link\", 5)\n    val miss_rw = rt_io_file_open(\"{dir}/missing\", 4)\n    val dir_rw = rt_io_file_open(\"{dir}/sub\", 4)\n    val fifo_rw = rt_io_file_open(\"{dir}/fifo\", 4)\n    val slash_rw = rt_io_file_open(\"{dir}/real/\", 4)\n    val ok_rw = rt_io_file_open(\"{dir}/real\", 4)\n    val ok_ro = rt_io_file_open(\"{dir}/real\", 5)\n    val closed_rw = if ok_rw >= 0: rt_io_file_close(ok_rw) else: false\n    val closed_ro = if ok_ro >= 0: rt_io_file_close(ok_ro) else: false\n    print \"\{link_rw < 0\} \{link_ro < 0\} \{miss_rw < 0\} \{dir_rw < 0\} \{fifo_rw < 0\} \{slash_rw < 0\} \{ok_rw >= 0\} \{ok_ro >= 0\} \{closed_rw\} \{closed_ro\}\"\n    0\n"
+        expect(native_program_output(src, "rt_io_file_open_nofollow")).to_equal("true true true true true true true true true true\n")
+        val (_a, _b, missing_rc) = process_run("test", ["-e", "{dir}/missing"])
+        expect(missing_rc).to_equal(1)
+        val _ = process_run("rm", ["-rf", dir])

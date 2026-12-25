@@ -1,6 +1,6 @@
 # `/ui/resume` echoes a non-ASCII session id as replacement characters
 
-- **Status:** open (P3)
+- **Status:** closed (P3, fixed 2026-12-25)
 - **Found:** 2026-12-25, while testing the Content-Length of the same answer
 
 ## What is wrong
