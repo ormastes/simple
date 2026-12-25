@@ -15,10 +15,22 @@ use std.io_runtime.{file_read_text_at_nullable}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_lock, file_unlock}
 use std.database.sql.types.{DbValue, DbError}
 use std.common.crypto.sha256.{sha256_text}
-use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.{_encode_cells, _image_load, _wal_header, _wal_line}
+use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.{_AFF_TEXT, _cell_apply}
+use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.{_encode_cells, _has_constraints, _image_framed, _image_lines, _image_load, _row_prefix, _wal_header, _wal_line}
 use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{_pdb_v2_escape}
 use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.{_store_new}
-use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _file_bytes, _file_text, _image_identity, _lock_files, _refused, _wal_append, _wal_image_named, _wal_torn_at}
+use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _file_bytes, _file_text, _image_identity, _image_put, _lock_files, _refused, _wal_append, _wal_image_named, _wal_torn_at}
+
+# Where a writer keeps the line of each row, see hold_lines. The program makes
+# it before its first event: the lines outlive the events that change them.
+pub class PureImageLinesV1:
+    # The line of a key, new or in the place of the old one. False when it was
+    # not kept, for want of room.
+    put: fn(text, text) -> bool
+    remove: fn(text) -> ()
+    # Every line that is kept, in any order.
+    all: fn() -> [text]
+    clear: fn() -> ()
 
 pub class PureLogWriterV1:
     _path: text
@@ -32,9 +44,18 @@ pub class PureLogWriterV1:
     # Those bytes belong to the image; false for the log of another image, which
     # the first commit puts aside.
     _in_use: bool
+    # For fold_held: what stands before the rows in the image, or empty with
+    # the reason why the rows alone do not make one; and the type of each column.
+    _head: [text]
+    _no_head: text
+    _affinity: [i32]
+    _row_start: text
     # A write to a log in use failed. After a sync that failed, a later one can
     # succeed although the system has dropped what the first did not write.
     _failed: bool
+    # The lines of all rows, except those that they leave out; None when nobody
+    # keeps them. They change only with a confirmed commit.
+    _held: PureImageLinesV1?
 
     # `key_at` is the column of the primary key, else it is refused. So is a log
     # that is damaged or ends with half a line: open the database and
@@ -75,7 +96,12 @@ pub class PureLogWriterV1:
         if bytes > 0 and (named == "" or (named == sha and
                 ((file_read_text_at_nullable(wal_path, 0, header.byte_len()) ?? "") != header or _wal_torn_at(wal_path) != -1 or (file_read_text_at_nullable(wal_path, bytes - 1, 1) ?? "") != "\n"))):
             return Err(_refused("LOG", "the log is damaged or cut short; open the database and checkpoint it"))
-        Ok(PureLogWriterV1(_path: path, _table: _pdb_v2_escape(table), _key_at: key_at, _width: found.cols.len(), _image_identity: _image_identity(path), _image_sha256: sha, _bytes: bytes, _in_use: named == sha, _failed: false))
+        # An image has more than rows then, or more to check about them.
+        var no_head = ""
+        if store.tables.len() != 1: no_head = "the database has other tables"
+        elif _has_constraints(found) or found.indexes.len() != 1: no_head = "table {table} has constraints or indexes beside its key"
+        elif found.affinity[key_at] != _AFF_TEXT: no_head = "the key of table {table} is no text"
+        Ok(PureLogWriterV1(_head: if no_head == "": _image_lines(store, false) else: [], _no_head: no_head, _affinity: found.affinity, _row_start: _row_prefix(table), _path: path, _table: _pdb_v2_escape(table), _key_at: key_at, _width: found.cols.len(), _image_identity: _image_identity(path), _image_sha256: sha, _bytes: bytes, _in_use: named == sha, _failed: false, _held: None))
 
     # What the log holds, to decide when to fold it.
     @allow(primitive_api)  # Bytes.
@@ -112,6 +138,7 @@ pub class PureLogWriterV1:
             self._failed = self._in_use
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to append to the log"))
         self._in_use = true
+        self._follow(rows, gone)
         Ok(())
 
     # Folds the log into a new image. Holds all rows for that time. After Err
@@ -131,7 +158,117 @@ pub class PureLogWriterV1:
             self._in_use = false
         folded
 
+    # ── Fold without reading the files ───────────────────────────────────
+    #
+    # For a program that cannot stop for a whole fold(): the writer keeps the
+    # line that every row has in the image, and each commit replaces the lines
+    # of its rows. So the image is made from what the image before and the
+    # confirmed commits said, by the writer alone. fold() is the judge of it.
+
+    # Reads the image once; from then on commit keeps `lines` up to date. For a
+    # writer whose log is folded, so right after a checkpoint.
+    pub me hold_lines(lines: PureImageLinesV1) -> Result<(), DbError>:
+        self._held = None
+        if self._failed or self._in_use:
+            return Err(_refused("LOG", "the log is in use; open the database, checkpoint it and open the log again"))
+        if self._no_head != "":
+            return Err(_refused("LOG", self._no_head + "; use fold()"))
+        val image = _file_text(self._path, _file_bytes(self._path)) ?? ""
+        if sha256_text(image) != self._image_sha256:
+            return Err(_refused("LOG", "stale: the image was changed by another handle"))
+        val store = _store_new()
+        match _image_load(store, image, true):
+            Ok(_): pass
+            Err(problem): return Err(_refused("LOG", problem))
+        val clear = lines.clear
+        clear()
+        self._held = Some(lines)
+        var rows = 0
+        for table in store.tables:
+            for pos in 0..table.rows.len():
+                if table.live[pos]:
+                    rows = rows + 1
+                    self._hold(table.rows[pos])
+        if self._held.is_none():
+            return Err(_refused("LOG", "the rows of the table have no room"))
+        val all = lines.all
+        if all().len() != rows:
+            self._held = None
+            return Err(_refused("LOG", "the image has two rows with one key"))
+        Ok(())
+
+    # False when fold_held cannot work, now or later: a line had no room, or the
+    # number of rows was wrong. Then only fold() is left.
+    @allow(primitive_api)  # A yes or no.
+    pub fn holds_lines() -> bool:
+        self._held.is_some()
+
+    # Folds the log into a new image made of the lines. `expected` is how many
+    # rows the table has, as far as the caller knows without the lines: a row
+    # that is missing here would be lost. When the number differs nothing is
+    # written, the lines are held no longer and fold() is left. Any other Err as
+    # for fold(), and the lines are still held.
+    @allow(primitive_api)  # A number of rows.
+    pub me fold_held(expected: i64) -> Result<(), DbError>:
+        val lines = match self._held:
+            Some(found): found
+            None: return Err(_refused("LOG", "no lines are held; use fold()"))
+        if self._failed:
+            return Err(_refused("LOG", "an earlier write to the log failed; open the database, checkpoint it and open the log again"))
+        var image_lines: [text] = []
+        for line in self._head: image_lines.push(line)
+        val all = lines.all
+        for line in all(): image_lines.push(line)
+        val found = image_lines.len() - self._head.len()
+        if found != expected:
+            self._held = None
+            return Err(_refused("LOG", "{found} rows are held and the table has {expected}"))
+        val image = _image_framed(image_lines)
+        val lock = _lock_files(self._path, self._image_identity, self._bytes, "LOG")?
+        val put = _image_put(self._path, image, self._image_sha256, self._in_use)
+        file_unlock(lock)
+        if put.renamed:
+            self._image_sha256 = put.sha256
+            self._image_identity = put.identity
+            self._bytes = put.wal_bytes
+            self._in_use = false
+        if not put.durable:
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
+        Ok(())
+
+    # Keeps the line of a row. One that has no room, or whose key is no text in
+    # the type of its column, ends the holding; its commit stands.
+    me _hold(row: [DbValue]):
+        if val Some(lines) = self._held:
+            if val Some(key) = self._key_of(row):
+                val put = lines.put
+                if put(key, self._line_of(row)): return
+            self._held = None
+
+    # What a confirmed commit did, in its order: removals first.
+    me _follow(rows: [[DbValue]], gone: [DbValue]):
+        if val Some(lines) = self._held:
+            val remove = lines.remove
+            for key in gone:
+                if val Some(name) = self._key_text(key): remove(name)
+            for row in rows: self._hold(row)
+
+    # None for a row that the table cannot hold.
+    fn _key_of(row: [DbValue]) -> text?:
+        if row.len() != self._width: None else: self._key_text(row[self._key_at])
+
+    fn _key_text(key: DbValue) -> text?:
+        match _cell_apply(self._affinity[self._key_at], key):
+            DbValue.Text(value): Some(value)
+            _: None
+
+    # As the image has it: every cell in the type of its column.
+    fn _line_of(row: [DbValue]) -> text:
+        var cells: [DbValue] = []
+        for ci in 0..row.len(): cells.push(_cell_apply(self._affinity[ci], row[ci]))
+        self._row_start + _encode_cells(cells)
+
     fn _removal(key: DbValue) -> text:
         "D|" + self._table + "||" + _encode_cells([key])
 
-export PureLogWriterV1
+export PureLogWriterV1, PureImageLinesV1

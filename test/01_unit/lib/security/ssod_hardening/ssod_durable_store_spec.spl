@@ -1,0 +1,176 @@
+# Purpose and audience: ssod state survives a restart and a damaged store stops the server.
+# @req REQ-SSOD-HARDENING-DURABLE
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+
+use std.spec.{describe, it, expect}
+use std.common.contracts.security.authority_descriptor_v1.{EnrollmentStatusV1}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodHttpRequestV1, SsodServerV1}
+
+val _VERIFIER = "a123456789b123456789c123456789d123456789e1234"
+val _REDIRECT = "http://127.0.0.1:49152/cb"
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-durable-spec-").unwrap()
+
+fn _plain(oidc_seed: u8) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [oidc_seed; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: _REDIRECT, allowed_scopes: ["openid"], is_public_client: true))
+    srv
+
+fn _started(db: SsodAuthorityDbV1) -> SsodServerV1:
+    var srv = _plain(1u8)
+    srv.attach_db_v1(db).unwrap()
+    srv
+
+fn _reopened(path: text) -> SsodServerV1:
+    _started(SsodAuthorityDbV1.open(path).unwrap())
+
+fn _field(body: text, name: text) -> text:
+    val parts = body.split("\"" + name + "\":\"")
+    if parts.len() < 2: "" else: parts[1].split("\"")[0]
+
+fn _post(mut srv: SsodServerV1, path: text, body: text, login: text) -> (i64, text):
+    val r = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: path, body: body, login_principal: login, bearer_token: ""), 1800000000)
+    (r.status, r.body)
+
+fn _login(mut srv: SsodServerV1) -> text:
+    val challenge = create_pkce_pair(_VERIFIER).unwrap().code_challenge
+    val a = _post(srv, "/oauth2/authorize", "{\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"state\":\"s\",\"nonce\":\"n\",\"code_challenge\":\"" + challenge + "\",\"code_challenge_method\":\"S256\",\"scope\":\"openid\"}", "alice")
+    val t = _post(srv, "/oauth2/token", "{\"grant_type\":\"authorization_code\",\"client_id\":\"cli\",\"redirect_uri\":\"" + _REDIRECT + "\",\"code\":\"" + _field(a.1, "code") + "\",\"code_verifier\":\"" + _VERIFIER + "\"}", "")
+    t.1
+
+fn _refresh_body(tokens: text) -> text:
+    "{\"grant_type\":\"refresh_token\",\"client_id\":\"cli\",\"family_id\":\"" + _field(tokens, "refresh_family_id") + "\",\"refresh_token\":\"" + _field(tokens, "refresh_token") + "\"}"
+
+describe "ssod durable store":
+    it "keeps sessions, rotation and replay detection across a restart":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var first = _started(SsodAuthorityDbV1.create(path).unwrap())
+        first.store.register_principal("alice")
+        val one = _login(first)
+        val two = _post(first, "/oauth2/token", _refresh_body(one), "")
+        expect(two.0).to_equal(200)
+        var second = _reopened(path)
+        expect(second.store.principals.contains_key("alice")).to_equal(true)
+        expect(second.verify_access_session(_field(two.1, "access_token"), "cli", 1800000001).is_ok()).to_equal(true)
+        val three = _post(second, "/oauth2/token", _refresh_body(two.1), "")
+        expect(three.0).to_equal(200)
+        var third = _reopened(path)
+        expect(_post(third, "/oauth2/token", _refresh_body(one), "").0).to_equal(400)
+        var fourth = _reopened(path)
+        expect(_post(fourth, "/oauth2/token", _refresh_body(three.1), "").0).to_equal(400)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps a revocation and never writes a token to disk":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var first = _started(SsodAuthorityDbV1.create(path).unwrap())
+        first.store.register_principal("alice")
+        val tokens = _login(first)
+        expect(first.store.revoke_session(first.store.session_rows.keys()[0])).to_equal(true)
+        expect(first.save_v1().is_ok()).to_equal(true)
+        var second = _reopened(path)
+        expect(second.verify_access_session(_field(tokens, "access_token"), "cli", 1800000001).is_err()).to_equal(true)
+        var third = _reopened(path)
+        third.store.record_idempotent_op("op", "digest", "result")
+        third.save_v1().unwrap()
+        val image = file_read_regular_no_follow_bounded(path, 1048576).unwrap() + file_read_regular_no_follow_bounded(path + ".wal", 1048576).unwrap()
+        expect(image.contains("family/")).to_equal(true)
+        expect(image.contains(_field(tokens, "refresh_token"))).to_equal(false)
+        expect(image.contains(_field(tokens, "access_token"))).to_equal(false)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "restores every kind of record":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var first = _started(SsodAuthorityDbV1.create(path).unwrap())
+        first.store.register_principal("al|ice\n")
+        first.store.link_external_identity("https://idp", "sub:1", "al|ice\n", 5).unwrap()
+        first.store.record_idempotent_op("op-1", "digest", "result")
+        first.store.consumed_challenges["enroll-tx-1"] = true
+        first.store.revoked_serials = [7, 9]
+        first.store.revoked_fingerprints = ["aa", "bb"]
+        first.store.next_serial = 12
+        # Fields set directly do not mark their rows.
+        for key in ["consumed/enroll-tx-1", "revoked-serials", "revoked-fingerprints", "meta"]:
+            first.store.mark_v1(key)
+        first.save_v1().unwrap()
+        var second = _reopened(path)
+        expect(second.store.resolve_external_identity("https://idp", "sub:1").unwrap().value).to_equal("al|ice\n")
+        expect(second.store.lookup_idempotent_op("op-1", "digest").unwrap().unwrap()).to_equal("result")
+        expect(second.store.consumed_challenges.contains_key("enroll-tx-1")).to_equal(true)
+        expect(second.store.revoked_serials[1]).to_equal(9)
+        expect(second.store.revoked_fingerprints.len()).to_equal(2)
+        expect(second.store.next_serial).to_equal(12)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses a missing, foreign or damaged store":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        expect(SsodAuthorityDbV1.open(path).is_err()).to_equal(true)
+        var first = _started(SsodAuthorityDbV1.create(path).unwrap())
+        first.store.register_principal("alice")
+        first.save_v1().unwrap()
+        # A start folds the log into the image.
+        _reopened(path)
+        expect(SsodAuthorityDbV1.create(path).is_err()).to_equal(true)
+        var foreign = SsodServerV1.new("other.realm", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+            "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+        expect(foreign.attach_db_v1(SsodAuthorityDbV1.open(path).unwrap()).is_err()).to_equal(true)
+        val image = file_read_regular_no_follow_bounded(path, 1048576).unwrap()
+        expect(image.contains("alice")).to_equal(true)
+        expect(file_atomic_write(path, image.replace("alice", "mallo"))).to_equal(true)
+        expect(SsodAuthorityDbV1.open(path).is_err()).to_equal(true)
+        expect(file_atomic_write(path, "")).to_equal(true)
+        expect(SsodAuthorityDbV1.open(path).is_err()).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "answers nothing more once a write has failed":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(SsodAuthorityDbV1.create(path).unwrap())
+        srv.store.register_principal("alice")
+        srv.save_v1().unwrap()
+        # Another writer changed the file: this server's view is no longer the truth.
+        expect(file_atomic_write(path, "changed")).to_equal(true)
+        val body = "{\"client_id\":\"cli\",\"scope\":\"openid\"}"
+        expect(_login(srv).contains("access_token")).to_equal(false)
+        expect(srv.store_failed_v1()).to_equal(true)
+        expect(_post(srv, "/oauth2/device_authorization", body, "").0).to_equal(503)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "forgets a session a day after it ended, not before":
+        var srv = _plain(1u8)
+        srv.store.register_principal("alice")
+        val tokens = _login(srv)
+        val end_ms = srv.store.session_rows.at(srv.store.session_rows.keys()[0]).expires_at_ms
+        srv.store.prune_expired_v1(end_ms + 86400000)
+        expect(srv.store.session_rows.keys().len()).to_equal(1)
+        expect(srv.store.refresh_families.keys().len()).to_equal(1)
+        srv.store.prune_expired_v1(end_ms + 86400001)
+        expect(srv.store.session_rows.keys().len()).to_equal(0)
+        expect(srv.store.refresh_families.keys().len()).to_equal(0)
+        expect(_post(srv, "/oauth2/token", _refresh_body(tokens), "").0).to_equal(400)
+
+    it "names the key by its thumbprint and publishes the previous one":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var first = _started(SsodAuthorityDbV1.create(path).unwrap())
+        val old_kid = first.oidc_key.key_id
+        expect(old_kid.byte_len()).to_equal(43)
+        expect(first.jwks_json().split("\"kid\"").len()).to_equal(2)
+        var next = _plain(9u8)
+        next.attach_db_v1(SsodAuthorityDbV1.open(path).unwrap()).unwrap()
+        expect(next.oidc_key.key_id == old_kid).to_equal(false)
+        expect(next.jwks_json().contains(old_kid)).to_equal(true)
+        expect(next.jwks_json().contains(next.oidc_key.key_id)).to_equal(true)
+        var again = _plain(9u8)
+        again.attach_db_v1(SsodAuthorityDbV1.open(path).unwrap()).unwrap()
+        expect(again.jwks_json()).to_equal(next.jwks_json())
+        expect(dir_remove_all(dir)).to_equal(true)
