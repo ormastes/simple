@@ -56,6 +56,15 @@ use std.io_runtime.{env_get_opt}
 use compiler.common.value_access.{compiler_value_discriminant}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_method_symbol}
 
+fn receiver_is_range_slice(receiver: HirExpr) -> bool:
+    """`xs[a..b]`: a new list, so a changing method has no slot to store it back to."""
+    match receiver.kind:
+        case HirExprKind.Index(_, index):
+            match index.kind:
+                case HirExprKind.Range(_, _, _, _): true
+                case _: false
+        case _: false
+
 # Raw tagged type-kind discriminant, routed through the canonical runtime
 # value-accessor owner (compiler.common.value_access); this module declares no
 # runtime extern of its own.
@@ -5360,7 +5369,7 @@ impl MirLowering:
                     val receiver_local = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
                     return self.lower_text_slice_v1(receiver_local, args, receiver.span, bracket_slice)
 
-        if self.is_mutating_method(method):
+        if self.is_mutating_method(method) and not receiver_is_range_slice(receiver):
             if mir_mc_trace_state == 1:
                 eprint("[mir-method-call] writeback-enter method={method}\n")
             match receiver.kind:
@@ -8813,7 +8822,7 @@ impl MirLowering:
         runtime_dict_locals so a later `d[k]` read routes to rt_dict_get (see
         expr_dispatch `case Index`). All keys/values use the flat i64 runtime
         ABI; string-literal keys are tagged via lower_dict_key.
-        `slot_value` is the declared value type when the values are trait objects.
+        `slot_value` is the declared value type when the values are trait objects or scalar optionals.
         """
         val new_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_dict_new"),
@@ -9010,7 +9019,12 @@ impl MirLowering:
                 self.collection_literal_operands[typed.id] = collection_operands
             self.mark_runtime_value_local(typed.id)
             val resolved_key_hir: HirType? = if key_context.?: key_context elif complete_key_hir and observed_key_hir: Some(inferred_key_hir) else: None
-            val resolved_val_hir: HirType? = if value_context.?: value_context elif complete_value_hir and observed_value_hir: Some(inferred_value_hir) else: None
+            var resolved_val_hir: HirType? = if value_context.?: value_context elif complete_value_hir and observed_value_hir: Some(inferred_value_hir) else: None
+            # `val d: Dict<text, f64?> = {"a": 1.5}` stays a dictionary of `f64?`: taken
+            # from its values it was one of f64, and `d.get(k)` read the tagged word as the number.
+            # Bug: native_dict_of_bare_floats_get_reads_bits_2026-12-25
+            if val declared_value = slot_value:
+                if self.is_scalar_optional_type(declared_value): resolved_val_hir = slot_value
             if val dk = resolved_key_hir:
                 if val dv = resolved_val_hir:
                     self.remember_local_hir_type(typed.id,

@@ -18,7 +18,8 @@ declared type. It never fired for these four builtin reads.
 Not repaired here: enum and text elements and casts to `text` or a unit type, see
 `native_cast_of_optional_read_other_kinds_wrong_2026-12-24`.
 
-A kept `x.?` cast to `bool` is its truth, "present and not 0": false for an absent
-`x` and for `Some(0)`.
+A kept `x.?` (`val found = number.?`) is the option, so `found as bool` is refused
+with `[E-OPT-CAST-001]` (ruling of 2026-12-26; before, it was "present and not 0").
+Write `number.is_some()` for presence, or `(number ?? 0) != 0` for the old meaning.
 
 Test: `test/01_unit/compiler/mir/optional_read_cast_native_spec.spl`.

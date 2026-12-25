@@ -1,6 +1,6 @@
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
-use compiler.hir.presence_tested_symbols_v1.{hir_operator_reads_value_v1, hir_option_method_name_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1}
 use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
@@ -1967,6 +1967,23 @@ impl MirLowering:
             case _: ()
         None
 
+    me null_coalesce_nominal_default_type_v1(right: HirExpr) -> HirType?:
+        """`T?` of the default beside a record or enum option. `l.first()` on a
+        `[T]` or `[T?]` has no expression type; the list's element says it."""
+        if val known = self.null_coalesce_expr_optional_type_v1(right): return Some(known)
+        if not hir_is_list_accessor_v1(right): return None
+        match right.kind:
+            case HirExprKind.MethodCall(list, _, _, _):
+                if val list_type = self.enum_match_expr_type(list):
+                    match list_type.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            match element.kind:
+                                case HirTypeKind.Optional(_): return Some(element)
+                                case _: return Some(HirType(kind: HirTypeKind.Optional(element), span: right.span))
+                        case _: ()
+            case _: ()
+        None
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -1981,7 +1998,7 @@ impl MirLowering:
         if val present_left = left_nominal:
             if self.enum_payload_is_builtin_none(right):
                 return Some(HirType(kind: HirTypeKind.Optional(present_left), span: right.span))
-            if val right_type = self.null_coalesce_expr_optional_type_v1(right):
+            if val right_type = self.null_coalesce_nominal_default_type_v1(right):
                 match right_type.kind:
                     case HirTypeKind.Optional(right_inner):
                         if enum_payload_types_alias_compatible(present_left, right_inner, self.symbols):
@@ -4026,6 +4043,12 @@ impl MirLowering:
                     case _: return false
         false
 
+    fn match_subject_is_word_v1(local: LocalId) -> bool:
+        """A `match` compares `local` as a tagged word: the element of a `list`,
+        or a `T` with the runtime-value mark. A `T` bound from an enum payload
+        has no mark and may hold the plain word."""
+        self.local_is_list_element_word_v1(local) or (self.is_runtime_value_local(local.id) and self.local_is_bare_type_param_v1(local))
+
     fn local_is_plain_int_v1(local: LocalId) -> bool:
         """A raw integer MIR local, not a tagged word."""
         if self.is_runtime_value_local(local.id):
@@ -4301,6 +4324,22 @@ impl MirLowering:
         if left_erased:
             return (self.decode_erased_word_v1(left, other_type), right)
         (left, self.decode_erased_word_v1(right, other_type))
+
+    fn is_optional_type_v1(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Optional(_): true
+            case _: false
+
+    fn payload_is_stored_address_v1(payload: HirType?) -> bool:
+        """Whether a collection stores this value as an untagged address."""
+        if val known = payload:
+            match known.kind:
+                case HirTypeKind.Function(_, _, _): return true
+                case HirTypeKind.Named(owner, _):
+                    if val symbol = self.symbols.get_symbol_raw(owner.id):
+                        return symbol.kind == SymbolKind.Class
+                case _: ()
+        false
 
     me decode_runtime_value(raw: LocalId, result_type: MirType) -> LocalId:
         # Each arm owns its own `var b = self.builder .. self.builder = b`
@@ -4785,6 +4824,9 @@ impl MirLowering:
             # `Some(v)` and treat both `None` and missing keys as `None`.
             if val opt_value_hir = dict_value_hir_type:
                 if self.is_scalar_optional_type(opt_value_hir):
+                    return self.optional_slot_value_v1(get_local, opt_value_hir)
+                # `d.get(k)` over `text?`, `R?` or `[T]?` is that option as well, not an option of it.
+                if as_option and self.is_optional_type_v1(opt_value_hir):
                     return self.optional_slot_value_v1(get_local, opt_value_hir)
             # A `Dict<K, T>` read inside a FREE erased generic body keeps the
             # stored word: concrete writers and the free body itself store `T`
@@ -12921,7 +12963,10 @@ impl MirLowering:
                         # instead of decoding as i64 (bug native_generic_array_option_of_text_reads_handle_2026-12-23).
                         ()
                     elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
-                        left_value = self.decode_runtime_value(left_local, result_type)
+                        # An object or function is stored as its address: decoded as an integer it lost three bits.
+                        # Bug: native_dict_get_coalesce_of_present_class_crashes_2026-12-25
+                        if not self.payload_is_stored_address_v1(nc_inner_opt):
+                            left_value = self.decode_runtime_value(left_local, result_type)
                     elif not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
                     else:
