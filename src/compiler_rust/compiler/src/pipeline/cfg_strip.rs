@@ -50,29 +50,14 @@ pub fn cfg_target() -> CfgTarget {
 /// before the Rust seed parses imports. Delegates to the parser's single
 /// owner (`simple_parser::cond_compile`) so this path accepts exactly what
 /// the lexer accepts. Inactive and directive lines are blanked, kept lines
-/// stay verbatim, line numbers are preserved. Unknown atoms evaluate false
-/// and are reported as warnings (as the parser does for the lexer path);
-/// unbalanced directives fail closed instead of compiling both branches.
+/// stay verbatim, line numbers are preserved. Unknown words and malformed
+/// directives fail closed instead of compiling one or both branches.
 pub(crate) fn strip_os_when_blocks(source: &str, target: &CfgTarget) -> Result<String, String> {
     let selection = simple_parser::cond_compile::select_branches(source, &target.os, &target.arch);
     if !selection.balanced {
         return Err(selection.diagnostics.join("; "));
     }
-    for diagnostic in &selection.diagnostics {
-        let line = format!("warning: conditional compilation ({}/{}): {diagnostic}", target.os, target.arch);
-        // One file is reached by several lanes (discovery, siblings, import
-        // loader, parsed-source cache): print each distinct warning once.
-        let first_time = WARNED.with(|cell| cell.borrow_mut().insert(line.clone()));
-        if first_time {
-            eprintln!("{line}");
-        }
-    }
     Ok(selection.source)
-}
-
-thread_local! {
-    /// Conditional-compilation warnings already printed on this thread.
-    static WARNED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// Resolve a `@cfg(...)` condition name to an architecture, if it names one.
@@ -1221,9 +1206,10 @@ mod tests {
         let (kept, dropped) = if TargetOS::host() == TargetOS::Windows { ("11", "22") } else { ("22", "11") };
         assert!(filtered.contains(kept) && !filtered.contains(dropped));
         assert!(simple_parser::Parser::new(&filtered).parse().is_ok());
-        // Unknown atoms evaluate false (same as the lexer): the branch is dropped.
+        // An unknown word is an error, like an unbalanced block below.
         let unknown = "@when(os=\"unknown\"):\nval A = 1\n@end\n";
-        assert_eq!(strip_inactive_cfg_arch_globals(unknown, TargetArch::host()), "\n\n\n");
+        assert_eq!(strip_inactive_cfg_arch_globals(unknown, TargetArch::host()), unknown);
+        assert!(simple_parser::Parser::new(unknown).parse().is_err());
         // Unbalanced blocks are left untouched; the parser's own lexer-side
         // mask then fails closed on them (`cond_compile` `balanced == false`
         // is a syntax error), so neither branch is ever compiled.
@@ -1265,10 +1251,9 @@ mod tests {
             assert!(!filtered.contains(excluded));
             assert!(simple_parser::Parser::new(&filtered).parse().is_ok());
         }
-        // Unknown atoms evaluate false, like the lexer: the block is dropped.
-        let unknown = super::strip_os_when_blocks("@when(os=\"unknown\"):\nfn u() -> i64: 1\n@end\n", &linux_host())
-            .expect("unknown atom is false, not an error");
-        assert!(!unknown.contains("fn u"));
+        // An unknown word is an error, like in the lexer.
+        let unknown = super::strip_os_when_blocks("@when(os=\"unknown\"):\nfn u() -> i64: 1\n@end\n", &linux_host());
+        assert!(unknown.unwrap_err().contains("unsupported cfg OS `unknown`"));
         // @elif selects the first matching branch (previously rejected).
         let elif = "@when(os=\"windows\"):\nfn e() -> i64: 1\n@elif(os=\"linux\"):\nfn e() -> i64: 2\n@else:\nfn e() -> i64: 3\n@end\n";
         let linux = super::strip_os_when_blocks(elif, &linux_host()).expect("elif block");
@@ -1396,7 +1381,16 @@ payload
     }
 
     #[test]
-    fn compound_arch_cfg_evaluates_not_or_and_all_any_and_leaves_non_arch_ungated() {
+    fn a_condition_with_an_architecture_and_a_system_is_evaluated() {
+        let source = "@cfg(x86_64 or baremetal)\nfn mixed() -> i64: 6\n";
+        for (os, arch, kept) in [("linux", "x86_64", true), ("none", "riscv64", true), ("linux", "riscv64", false)] {
+            let selected = super::strip_os_when_blocks(source, &super::CfgTarget::new(os, arch)).unwrap();
+            assert_eq!(selected.contains("fn mixed"), kept, "{os}/{arch}");
+        }
+    }
+
+    #[test]
+    fn compound_arch_cfg_evaluates_not_or_and_all_any() {
         let source = "\
 @cfg(x86_64)
 fn pick() -> i64:
@@ -1413,9 +1407,6 @@ fn wide_arm_or_rv() -> i64:
 @cfg(all(not(x86_64), not(x86)))
 fn non_x86_all() -> i64:
     5
-@cfg(x86_64 or baremetal)
-fn mixed_stays_ungated() -> i64:
-    6
 ";
         let surviving_fns = |arch: TargetArch| -> Vec<(String, i64)> {
             let mut module = parse_cfg_filtered_module(source, arch).expect("parse compound cfg");
@@ -1437,11 +1428,11 @@ fn mixed_stays_ungated() -> i64:
 
         assert_eq!(
             surviving_fns(TargetArch::X86_64),
-            vec![("pick".into(), 1), ("mixed_stays_ungated".into(), 6)]
+            vec![("pick".into(), 1)]
         );
         assert_eq!(
             surviving_fns(TargetArch::X86),
-            vec![("pick".into(), 2), ("mixed_stays_ungated".into(), 6)]
+            vec![("pick".into(), 2)]
         );
         assert_eq!(
             surviving_fns(TargetArch::Riscv64),
@@ -1449,7 +1440,6 @@ fn mixed_stays_ungated() -> i64:
                 ("pick".into(), 3),
                 ("wide_arm_or_rv".into(), 4),
                 ("non_x86_all".into(), 5),
-                ("mixed_stays_ungated".into(), 6),
             ]
         );
         assert_eq!(
@@ -1457,7 +1447,6 @@ fn mixed_stays_ungated() -> i64:
             vec![
                 ("pick".into(), 3),
                 ("non_x86_all".into(), 5),
-                ("mixed_stays_ungated".into(), 6),
             ]
         );
     }

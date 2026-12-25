@@ -71,7 +71,7 @@ struct Row {
     os: String,
     arch: String,
     expected: BTreeSet<String>,
-    warn: bool,
+    error: bool,
 }
 
 fn rows() -> Vec<Row> {
@@ -82,7 +82,7 @@ fn rows() -> Vec<Row> {
             os: c[1].clone(),
             arch: c[2].clone(),
             expected: if c[3] == "-" { BTreeSet::new() } else { c[3].split(',').map(str::to_string).collect() },
-            warn: match c[4].as_str() {
+            error: match c[4].as_str() {
                 "-" => false,
                 "error" => true,
                 other => panic!("expectations.tsv: unknown diag class {other:?}"),
@@ -106,16 +106,22 @@ fn corpus_selects_expected_branches_and_keeps_line_count() {
             }
         }
         let sel = select_branches(&source, &row.os, &row.arch);
-        if !sel.balanced {
-            failures.push(format!("{label}: unbalanced {:?}", sel.diagnostics));
-        }
-        if sel.diagnostics.is_empty() == row.warn {
-            failures.push(format!("{label}: expected warn={} but diagnostics {:?}", row.warn, sel.diagnostics));
+        if sel.balanced == row.error || sel.diagnostics.is_empty() == row.error {
+            failures.push(format!("{label}: expected error={} but diagnostics {:?}", row.error, sel.diagnostics));
         }
         if sel.source.split('\n').count() != source.split('\n').count() {
             failures.push(format!("{label}: line count changed"));
         }
-        let got = tags(&sel.source);
+        let mut got = tags(&sel.source);
+        // The seed selects a function by a bare architecture name later, in
+        // `pipeline::cfg_strip`. Here it must still have its condition.
+        if row.fixture == "cfg.spl"
+            && !row.expected.contains("TAG_BOTH")
+            && sel.source.contains("@cfg(x86_64 or aarch64)\nfn third(")
+            && !got.remove("TAG_BOTH")
+        {
+            failures.push(format!("{label}: a condition is left without its function"));
+        }
         if got != row.expected {
             failures.push(format!("{label}: expected {:?}, got {:?}", row.expected, got));
         }
@@ -127,8 +133,12 @@ fn corpus_selects_expected_branches_and_keeps_line_count() {
 fn corpus_fixtures_parse_through_the_lexer_mask_for_every_row() {
     for row in rows() {
         let source = read(&row.fixture);
-        let module = Parser::new_for_target(&source, &row.os, &row.arch)
-            .parse()
+        let parsed = Parser::new_for_target(&source, &row.os, &row.arch).parse();
+        if row.error {
+            assert!(parsed.is_err(), "{}: must be a parse error", row.fixture);
+            continue;
+        }
+        let module = parsed
             .unwrap_or_else(|e| panic!("{} {}/{}: {e:?}", row.fixture, row.os, row.arch));
         assert!(!module.items.is_empty() || row.expected.is_empty(), "{}: nothing parsed", row.fixture);
     }
@@ -144,7 +154,7 @@ fn malformed_corpus_fails_closed_for_every_target() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect();
-    assert_eq!(files.len(), 7, "malformed_files.txt must list every malformed fixture");
+    assert_eq!(files.len(), 12, "malformed_files.txt must list every malformed fixture");
     for file in &files {
         let source = read(file);
         for os in TARGET_OS {
@@ -154,7 +164,7 @@ fn malformed_corpus_fails_closed_for_every_target() {
                 let error = Parser::new_for_target(&source, os, arch)
                     .parse()
                     .expect_err(&format!("{file} {os}/{arch}: must be a parse error"));
-                assert!(error.to_string().contains("unbalanced conditional compilation"), "{file}: {error}");
+                assert!(error.to_string().contains("invalid conditional compilation"), "{file}: {error}");
             }
         }
     }
@@ -167,7 +177,7 @@ fn unbalanced_directives_fail_closed_on_the_lexer_path() {
             let error = Parser::new_for_target(source, os, "x86_64")
                 .parse()
                 .expect_err("unbalanced block must be a parse error, never both branches");
-            assert!(error.to_string().contains("unbalanced conditional compilation"), "{os}: {error}");
+            assert!(error.to_string().contains("invalid conditional compilation"), "{os}: {error}");
         }
     }
 }
