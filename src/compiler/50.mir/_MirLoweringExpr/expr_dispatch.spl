@@ -5554,14 +5554,42 @@ impl MirLowering:
             b_nil_end.emit_copy(nil_slot, nil_text)
             b_nil_end.terminate_goto(join_block)
             b_nil_end.switch_to_block(some_block)
+            # The slot holds an option (`Some(3)` in a literal) or the bare
+            # value (`3` in a `[i64?]` literal, or after `xs.push(3)`). The
+            # option keeps its Option form; the bare value is the boxed value
+            # of the inner type and prints as that. Read as an option, a bare
+            # 3 printed `Option::Some(24)` and a bare 1.5 a wrong float.
+            # Bug: native_optional_list_print_eightfold_2026-12-24
+            val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val form_id = b_nil_end.emit_call(enum_id_fn, [mir_operand_copy(item)], MirType.i64()) ?? item
+            val option_id = b_nil_end.emit_const_int(1)
+            val is_option = b_nil_end.emit_binop(MirBinOp.Eq, mir_operand_copy(form_id), mir_operand_copy(option_id), MirType.bool())
+            val option_block = b_nil_end.new_block(Some("enum_array_opt_option"))
+            val bare_block = b_nil_end.new_block(Some("enum_array_opt_bare"))
+            b_nil_end.terminate_if(mir_operand_copy(is_option), option_block, bare_block)
+            b_nil_end.switch_to_block(option_block)
             self.builder = b_nil_end
             val opt_text = self.render_enum_payload_slot_text(item, element, true)
             self.fresh_text_temps[opt_text.id] = false
             var b_some_end = self.builder
             b_some_end.emit_copy(nil_slot, opt_text)
             b_some_end.terminate_goto(join_block)
-            b_some_end.switch_to_block(join_block)
+            b_some_end.switch_to_block(bare_block)
             self.builder = b_some_end
+            var bare_type = element
+            match element.kind:
+                case HirTypeKind.Optional(inner): bare_type = inner
+                case _: ()
+            val bare_text = self.render_enum_payload_slot_text(item, bare_type, true)
+            self.fresh_text_temps[bare_text.id] = false
+            var b_bare_end = self.builder
+            b_bare_end.emit_copy(nil_slot, bare_text)
+            b_bare_end.terminate_goto(join_block)
+            b_bare_end.switch_to_block(join_block)
+            self.builder = b_bare_end
             self.mark_tagged_text_local(nil_slot.id)
             self.fresh_text_temps[nil_slot.id] = true
             item_text = nil_slot
