@@ -7422,8 +7422,10 @@ int64_t rt_value_eq(int64_t left, int64_t right) {
 
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
+    if (!a) return 0;
+    if (left == right) return 1;
     RtCoreString* b = rt_core_as_string(right);
-    if (!a || !b || a->len != b->len) return 0;
+    if (!b || a->len != b->len) return 0;
     return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
 }
 
