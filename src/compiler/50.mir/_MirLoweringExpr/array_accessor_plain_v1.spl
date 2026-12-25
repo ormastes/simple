@@ -184,31 +184,59 @@ impl MirLowering:
 
     me option_element_of_v1(elements: [HirExpr]) -> HirType?:
         """`T?` for `[x, 1]` with an `x: T?` of a scalar or text `T`: beside it a plain `T`
-        and nil are options too (decision 37). None where another type is written
-        or no element is known to be a `T?`."""
+        and nil are options too (decision 37). None where no element is known to be a
+        `T?`. An element known to be of another kind is refused: its word would be
+        read as a `T`."""
         var option: HirType? = None
         for element in elements:
             if self.is_array_accessor_call_v1(element): return None
-            if val payload = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element):
-                if val known = option:
-                    if not hir_types_equal(known, payload): return None
-                option = Some(payload)
+            if option.is_none():
+                option = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element)
         if val payload = option:
             for element in elements:
-                val fits = match element.kind:
-                    case HirExprKind.IntLit(_, _): (match payload.kind:
-                        case HirTypeKind.Int(_, _): true
-                        case _: false)
-                    case HirExprKind.FloatLit(_, _): (match payload.kind:
-                        case HirTypeKind.Float(_): true
-                        case _: false)
-                    case HirExprKind.BoolLit(_): payload.kind == HirTypeKind.Bool
-                    case HirExprKind.StringLit(_, _): payload.kind == HirTypeKind.Str
-                    case HirExprKind.CharLit(_): payload.kind == HirTypeKind.Char
-                    case _: true
-                if not fits: return None
+                if val given = self.list_element_payload_v1(element):
+                    val fits = match (payload.kind, given.kind):
+                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)) | (HirTypeKind.Float(_), HirTypeKind.Float(_)): true
+                        case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): self.scalar_option_payload_v1(element).is_none()
+                        case _: hir_types_equal(payload, given)
+                    if not fits:
+                        self.error_fatal("array literal mixes an optional value with an element of another type; write a value of the same type, or unwrap the optional first (`??`, `if val`)", Some(element.span))
+                        return None
             return Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
         None
+
+    me list_element_payload_v1(element: HirExpr) -> HirType?:
+        """The scalar or text type of an element, without its option; None when it is not known."""
+        if val payload = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element):
+            return Some(payload)
+        match element.kind:
+            case HirExprKind.Unary(_, operand): return self.list_element_payload_v1(operand)
+            case HirExprKind.CharLit(_): return Some(HirType(kind: HirTypeKind.Char, span: element.span))
+            case _: ()
+        if val known = self.generic_spec_static_type_v1(element):
+            if hir_type_is_plain_scalar(known) or known.kind == HirTypeKind.Str: return Some(known)
+        None
+
+    me elements_for_option_slot_v1(elements: [HirExpr], slot: HirType?) -> [HirExpr]:
+        """`[f, 1]` with an `f: f64?`: an integer beside a float is a float (decision 37)."""
+        if val declared = slot:
+            match declared.kind:
+                case HirTypeKind.Optional(payload):
+                    match payload.kind:
+                        case HirTypeKind.Float(_):
+                            var converted: [HirExpr] = []
+                            for element in elements:
+                                var stored = element
+                                if val given = self.list_element_payload_v1(element):
+                                    match given.kind:
+                                        case HirTypeKind.Int(_, _):
+                                            stored = HirExpr(kind: HirExprKind.Cast(element, payload), has_type_: true, type_: payload, span: element.span)
+                                        case _: ()
+                                converted.push(stored)
+                            return converted
+                        case _: ()
+                case _: ()
+        elements
 
     me open_operand_v1(operand: HirExpr, local: LocalId) -> LocalId:
         """An operand of an arithmetic or ordering operator, or the right side

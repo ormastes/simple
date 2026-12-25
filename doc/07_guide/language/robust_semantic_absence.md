@@ -233,6 +233,7 @@ element, and an empty array stops at the binding.
 The same holds where a number is needed: a range bound (`0..o`), `-o`, `~o` and a method of the number
 (`o.to_string()`); `W-OPTION-OPERAND` names the operators and the bounds, not the methods. Beside a plain value in a
 list without a declared type, `[o, 1]`, the option stays: the list is a `[i64?]`, and an absent `o` is an absent element.
+Beside an optional float an integer is a float. An element of another kind, `[o, "a"]`, is refused in native code.
 
 `xs.min()` and `xs.max()` follow the same rule: `?? d`, `.?` and `if val` work, an untested binding, an operand or
 a method of the element (`xs.min().floor()`) stops with "min on empty array". The elements are integers, floats or texts.
