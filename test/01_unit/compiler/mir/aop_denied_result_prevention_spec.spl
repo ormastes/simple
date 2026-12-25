@@ -1,0 +1,131 @@
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# Prevention: stored Err from denying advice stays alive under same-module rules, field get, and after advice
+
+Prevention spec for `denied_result_of_stored_err_is_freed_by_caller_2026-12-24`:
+- With an aspect rule in the SAME module (where returned-result freeing is now active),
+  a stored Err returned by denying before-advice is renewed via `ReturnNewErr` and stays
+  readable after callers drop the denied results past the 4096-box interning window.
+- Denying `get(Safe.key)` and `after_success` advices returning a stored Err also renew
+  their Err box so callers freeing dropped Results never corrupt the stored Err.
+- `aop_denials_v1` maps `makes_result: false` to `AdviceDenial.ReturnNewErr` across all
+  advice forms (Before, AfterSuccess, AfterError, FieldGet, FieldSet).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    apply_weaving_result_checked_v1,
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    aop_denials_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.driver.driver_aop_advice_targets.{aop_advice_targets_v1}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.array_element_program.{ae_link_run}
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn compile_and_run_stored(source: text, name: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>, Dict<text, AopAdviceErrorV1>) -> MirModule) -> text:
+    val ast = parse_full_frontend(source, "sd_prev.spl", "sd_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("sd_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    val facts = aop_function_facts_v1(hir)
+    val targets = aop_advice_targets_v1({"sd_prev": hir}, "sd_prev")
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.mark_field_access = mark_fields
+    mir_lowering.prescan_module_struct_names({"sd_prev": hir}, "sd_prev")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    val mir = weave(lowered, facts, targets.error_types)
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("sd_prev", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ae_link_run(ir, name)
+
+fn same_module_rule_program(rule_line: text) -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar DENIED: Result<i64, text> = Err(\"unset\")\n\nfn reason(n: i64) -> text: \"no \{n\}\"\n\nfn deny() -> Result<i64, text>:\n    DENIED\n\n" + rule_line + "\n\nfn stored() -> text:\n    match DENIED:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n\nfn guarded(s: Safe, i: i64) -> Result<Row, text>:\n    if i < 0:\n        return Err(\"neg\")\n    val k = s.key\n    Ok(Row(a: k + i, b: i))\n\nfn number(i: i64) -> Result<i64, text>:\n    if i < 0:\n        return Err(\"neg\")\n    Ok(i)\n\nfn once(s: Safe, i: i64) -> i64:\n    val r = guarded(s, i)\n    if r.is_err(): 1 else: 0\n\nfn main():\n    var used = 0\n    for i in 1000..7000:\n        if number(i).is_ok(): used = used + 1\n    DENIED = Err(reason(7))\n    val s = Safe(key: 5)\n    print \"\{used\} \{stored()\}\"\n    for i in 0..4:\n        print \"\{once(s, i)\} \{stored()\}\"\n"
+
+describe "Prevention: stored Err denial safety across same-module rules, field get, and after advice":
+    if host_os() != "linux":
+        skip("native stored-Err prevention checks", "the link line uses Linux linker flags")
+    else:
+        it "preserves stored Err when the rule is in the same module as guarded and its caller":
+            step("Compile same-module rule with free_returned_structs=true and weave via aop_denials_v1")
+            val src = same_module_rule_program("on pc\{ execution(* guarded(..)) \} use deny before priority 50")
+            val out = compile_and_run_stored(src, "stored_err_same_mod", false, \mir, facts, errors:
+                val advice = find_fn_name(mir, "deny")
+                expect(errors.contains_key(advice)).to_equal(true)
+                expect(errors[advice].makes_result).to_equal(false)
+                var woven = mir
+                for key in mir.functions.keys():
+                    val func: MirFunction = mir.functions[key]
+                    if is_fn(func.name, "guarded"):
+                        val raw = [AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: advice, form: AdviceForm.Before, block_id: func.entry_block.id, instruction_index: 0)]
+                        val resolved = aop_denials_v1(raw, func, "sd_prev", errors, {"sd_prev": facts})
+                        expect(resolved[0].on_error == AdviceDenial.ReturnNewErr).to_equal(true)
+                        woven.functions[key] = apply_weaving_result_checked_v1(func,
+                            WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: resolved, diagnostics: [])).unwrap()
+                woven)
+            expect(out).to_equal("6000 err no 7\n" + "1 err no 7\n".repeat(4))
+
+        it "preserves stored Err on a denied field get(Safe.key) via weave_mir_field_markers_v1":
+            step("Weave get(Safe.key) stored-Err denial and verify stored Err survives caller drops")
+            val src = same_module_rule_program("on pc\{ get(Safe.key) \} use deny before priority 50")
+            val out = compile_and_run_stored(src, "stored_err_field_get", true, \mir, facts, errors:
+                val advice = find_fn_name(mir, "deny")
+                val rule = WeavingRule(predicate_text: "get(Safe.key)", advice_function: advice, form: AdviceForm.Before, priority: 50)
+                weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([rule]), "sd_prev", errors, {"sd_prev": facts}).0)
+            expect(out).to_equal("6000 err no 7\n" + "1 err no 7\n".repeat(4))
+
+        it "preserves stored Err on a denied after_success advice":
+            step("Weave after_success stored-Err denial via aop_denials_v1 and verify stored Err survives")
+            val src = same_module_rule_program("on pc\{ execution(* guarded(..)) \} use deny after_success priority 50")
+            val out = compile_and_run_stored(src, "stored_err_after_ok", false, \mir, facts, errors:
+                val advice = find_fn_name(mir, "deny")
+                var woven = mir
+                for key in mir.functions.keys():
+                    val func: MirFunction = mir.functions[key]
+                    if is_fn(func.name, "guarded"):
+                        val raw = [AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: advice, form: AdviceForm.AfterSuccess, block_id: 0, instruction_index: 0)]
+                        val resolved = aop_denials_v1(raw, func, "sd_prev", errors, {"sd_prev": facts})
+                        expect(resolved[0].on_error == AdviceDenial.ReturnNewErr).to_equal(true)
+                        woven.functions[key] = apply_weaving_result_checked_v1(func,
+                            WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: resolved, diagnostics: [])).unwrap()
+                woven)
+            expect(out).to_equal("6000 err no 7\n" + "1 err no 7\n".repeat(4))
