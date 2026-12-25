@@ -39,6 +39,7 @@ use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.common.hpack.encoder.{HpackHeader, HpackDecoderState, hpack_decoder_new}
 use std.common.hpack.decoder.{hpack_decode_bounded}
 use std.common.net.http_core.{MAX_BODY_SIZE}
+use std.common.net.h2_idle_frames.{H2IdleFrames}
 use std.http_server.h2_request_headers.{H2_MAX_HEADER_LIST_BYTES, h2_validate_request_headers}
 use std.http_server.h2_stream.{H2Stream, H2StreamState}
 use std.http_server.response.{refuse_unfinal_status}
@@ -58,8 +59,7 @@ val H2_MAX_HEADER_BLOCK_BYTES: i64 = 65536
 val H2_HPACK_TABLE_BYTES: i64 = 4096
 # CONTINUATION frames for one header block; four full ones hold the largest.
 val H2_MAX_CONTINUATIONS: i64 = 64
-# Frames that cost the client nothing (PING, SETTINGS, resets, refused or
-# empty ones) between two answers.
+# Frames that cost the client nothing, see H2IdleFrames.
 val H2_MAX_IDLE_FRAMES: i64 = 1000
 val H2_MAX_WINDOW: i64 = 2147483647
 
@@ -98,8 +98,7 @@ class H2Connection:
     # The stream refused or reset last: what is still on its way for it is
     # ignored, not answered again.
     quiet_stream_id: i64
-    idle_frames: i64
-    max_idle_frames: i64
+    idle: H2IdleFrames
 
     # Body bytes of one request, and of all that are not answered yet
     max_body: i64
@@ -156,8 +155,7 @@ class H2Connection:
             pending_continuation_stream_id: 0,
             continuations: 0,
             quiet_stream_id: 0,
-            idle_frames: 0,
-            max_idle_frames: H2_MAX_IDLE_FRAMES,
+            idle: H2IdleFrames.of(H2_MAX_IDLE_FRAMES, now),
             max_body: MAX_BODY_SIZE as i64,
             max_connection_body: 2 * (MAX_BODY_SIZE as i64),
             peer_max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
@@ -261,7 +259,7 @@ class H2Connection:
             return
         var stream = self.streams[stream_id]
         self.streams.remove(stream_id)
-        self.idle_frames = 0
+        self.idle.restart()
         val resp = refuse_unfinal_status(answer, false)
         # Build HPACK-encoded header block inline
         var hpack: [u8] = []
@@ -331,9 +329,7 @@ class H2Connection:
                     stream.answer_at = end
                     stream.send_window = stream.send_window - count
                     self.send_window = self.send_window - count
-                # A window that lets a real part through is work, a few bytes are not.
-                if stream.answer_at - before >= 1024:
-                    self.idle_frames = 0
+                self.idle.sent(stream.answer_at - before)
                 if stream.answer_at < stream.answer.len():
                     self.streams[sid] = stream
 
@@ -373,6 +369,7 @@ class H2Connection:
                         offset = self.recv_buf.len()
                     else:
                         offset = offset + consumed
+                        self.idle.count(self.last_activity)
                         if self._too_many_idle_frames():
                             keep_going = false
                             parsing = false
@@ -406,10 +403,7 @@ class H2Connection:
     # ========================================================================
 
     me _too_many_idle_frames() -> bool:
-        """Count a frame. Those that open or continue a request, or carry a
-        part of its body, are taken back by their handlers."""
-        self.idle_frames = self.idle_frames + 1
-        if self.idle_frames <= self.max_idle_frames:
+        if self.goaway_sent or not self.idle.too_many():
             return false
         self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
         true
@@ -417,8 +411,14 @@ class H2Connection:
     me dispatch_frame(frame: H2Frame) -> bool:
         """Route a parsed frame to the appropriate handler.
 
-        Returns true to continue, false to close.
+        Returns true to continue, false to close. Every frame is counted as
+        idle; those that open or continue a request, carry a part of its body
+        or give back answer bytes are taken back by their handlers.
         """
+        self.idle.count(self.last_activity)
+        self._handle_frame(frame) and not self._too_many_idle_frames()
+
+    me _handle_frame(frame: H2Frame) -> bool:
         # Header-block fragments are a connection-wide serialization envelope,
         # not merely per-stream state. No frame of any other type may be
         # interleaved before END_HEADERS (RFC 9113 sections 4.3 and 6.10).
@@ -431,9 +431,6 @@ class H2Connection:
                 _:
                     self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
                     return false
-
-        if self._too_many_idle_frames():
-            return false
 
         match frame:
             H2Frame.Settings(sf):
@@ -488,7 +485,7 @@ class H2Connection:
                     if cf.header_block.len() > H2_MAX_HEADER_BLOCK_BYTES - cs.recv_header_bytes:
                         self.queue_goaway(self.last_stream_id, H2_ERR_COMPRESSION_ERROR)
                         return false
-                    self.idle_frames = self.idle_frames - 1
+                    self.idle.take_back()
                     self.continuations = self.continuations + 1
                     if self.continuations > H2_MAX_CONTINUATIONS:
                         self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
@@ -595,6 +592,8 @@ class H2Connection:
 
     me handle_window_update(wf: H2WindowUpdateFrame):
         """Process a WINDOW_UPDATE frame (connection or stream level)."""
+        if self.idle.gives_back(wf.stream_id, wf.increment):
+            self.idle.take_back()
         if wf.stream_id == 0:
             # Connection-level window update
             self.send_window = self.send_window + wf.increment
@@ -643,7 +642,7 @@ class H2Connection:
             return
         self.streams.remove(sid)
         if stream.state != H2StreamState.Closed:
-            self.idle_frames = self.idle_frames - 1
+            self.idle.take_back()
         stream.on_headers(hf.header_block, hf.flags)
         self.streams[sid] = stream
         self.continuations = 0
@@ -800,7 +799,7 @@ class H2Connection:
         self.streams.remove(sid)
         s.on_data(df.data, df.flags)
         if data_len > 0 or s.recv_end_stream:
-            self.idle_frames = self.idle_frames - 1
+            self.idle.take_back()
         # A frame is smaller than half a window, so the window never runs out.
         s.adjust_recv_window(0 - data_len)
         if not s.recv_end_stream and s.recv_window < DEFAULT_CONNECTION_WINDOW / 2:

@@ -303,7 +303,7 @@ describe "frames that cost the client of the asynchronous server nothing":
             conn.dispatch_frame(headers(3, OPEN, REQUEST))
             conn.dispatch_frame(headers(5, OPEN, REQUEST))
             conn.queue_h2_response(1, default_response_data(200, "OK", ""))
-            conn.max_idle_frames = 10
+            conn.idle.max_frames = 10
             for index in 0..10:
                 conn.dispatch_frame(frame)
             expect(conn.is_goaway_sent()).to_equal(false)
@@ -314,7 +314,7 @@ describe "frames that cost the client of the asynchronous server nothing":
 
     it "count unknown frames, and are counted from the last answer":
         var conn = H2Connection.new(1, "peer", 1)
-        conn.max_idle_frames = 10
+        conn.idle.max_frames = 10
         var wire = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
         for index in 0..8:
             wire = wire + [0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8]
@@ -327,10 +327,56 @@ describe "frames that cost the client of the asynchronous server nothing":
         conn.h2_on_data_received(wire.slice(24, wire.len()), 4)
         expect(conn.consume_frames()).to_equal(false)
 
+describe "an ordinary client of the asynchronous server":
+    it "stays with one PING every 10 seconds for a day":
+        var ping = [0u8, 0u8, 8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for index in 0..8:
+            ping.push(0u8)
+        var conn = H2Connection.new(1, "peer", 0)
+        conn.h2_on_data_received("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes(), 0)
+        var pings = 0
+        for index in 1..8641:
+            conn.h2_on_data_received(ping, index * 10000)
+            if conn.consume_frames():
+                pings = pings + 1
+            conn.take_pending_writes()
+        expect(pings).to_equal(8640)
+
+    it "stays when it gives back an answer of 300000 bytes in steps of 256":
+        var conn = H2Connection.new(1, "peer", 1)
+        conn.dispatch_frame(first_window(1000000))
+        conn.dispatch_frame(window(0, 1000000))
+        conn.dispatch_frame(headers(1, WHOLE, REQUEST))
+        conn.queue_h2_response(1, default_response_data(200, "OK", "x".repeat(300000)))
+        for index in 0..1171:
+            conn.dispatch_frame(window(0, 256))
+            conn.dispatch_frame(window(1, 256))
+        expect(conn.is_goaway_sent()).to_equal(false)
+        # Nothing was sent for these.
+        for index in 0..1001:
+            conn.dispatch_frame(window(0, 256))
+        expect(conn.is_goaway_sent()).to_equal(true)
+
+    it "is not taken for one that sends 1001 PING at once":
+        for count in [1000, 1001]:
+            var conn = H2Connection.new(1, "peer", 1)
+            for index in 0..count:
+                conn.dispatch_frame(H2Frame.Ping(H2PingFrame(flags: 0, opaque_data: [0, 0, 0, 0, 0, 0, 0, 0])))
+            expect(conn.is_goaway_sent()).to_equal(count == 1001)
+
+    it "has its request handled after 1000 PING":
+        var conn = H2Connection.new(1, "peer", 1)
+        conn.idle.max_frames = 10
+        for index in 0..10:
+            conn.dispatch_frame(H2Frame.Ping(H2PingFrame(flags: 0, opaque_data: [0, 0, 0, 0, 0, 0, 0, 0])))
+        conn.dispatch_frame(headers(1, WHOLE, REQUEST))
+        expect(conn.is_goaway_sent()).to_equal(false)
+        expect(conn.take_decoded_requests().len()).to_equal(1)
+
 describe "frames of a wrong length at the asynchronous server":
     it "end the connection with FRAME_SIZE_ERROR, other malformed ones with PROTOCOL_ERROR":
-        # Type, flags, stream, length. SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY; then a wrong stream, an increment of 0.
-        for shape in [[4, 0, 0, 5, 6], [4, 1, 0, 6, 6], [6, 0, 0, 7, 6], [3, 0, 1, 3, 6], [8, 0, 0, 3, 6], [7, 0, 0, 7, 6], [6, 0, 1, 8, 1], [8, 0, 0, 4, 1]]:
+        # Type, flags, stream, length. SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY, PRIORITY; then a wrong stream, an increment of 0.
+        for shape in [[4, 0, 0, 5, 6], [4, 1, 0, 6, 6], [6, 0, 0, 7, 6], [3, 0, 1, 3, 6], [8, 0, 0, 3, 6], [7, 0, 0, 7, 6], [2, 0, 1, 4, 6], [6, 0, 1, 8, 1], [8, 0, 0, 4, 1]]:
             var conn = H2Connection.new(1, "peer", 1)
             var wire = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
             for value in [0, 0, shape[3], shape[0], shape[1], 0, 0, 0, shape[2]]:

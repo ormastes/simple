@@ -233,20 +233,37 @@ describe "the client's window at the synchronous HTTP/2 server":
         expect(of_type(frames, "0:1").len()).to_equal(3)
         expect(of_type(frames, "0:3").len()).to_equal(2)
 
+# WINDOW_UPDATE of 256 for the connection.
+val GIVE_BACK_256 = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+
 describe "frames that cost the client nothing":
     it "end the connection of the synchronous server when too many come without a request: ENHANCE_YOUR_CALM":
         var policy = H2ServerPolicy.production()
         policy.max_idle_frames = 10
-        # Stream 1 has ended, 3 is open. PING, SETTINGS, its ACK, WINDOW_UPDATE, PRIORITY, an unknown type, RST_STREAM, empty
+        # Stream 1 has ended, 3 is open. PING, SETTINGS, its ACK, WINDOW_UPDATE of more than the answer, PRIORITY, an unknown type, RST_STREAM, empty
         # DATA, a request and data on the ended stream.
         for frame in [[0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 4, 0, 0, 0, 0, 0], [0, 0, 0, 4, 1, 0, 0, 0, 0],
-            window_update(0, 0, 1), [0, 0, 5, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0], [0, 0, 0, 20, 0, 0, 0, 0, 3], reset_frame(1),
+            GIVE_BACK_256, [0, 0, 5, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0], [0, 0, 0, 20, 0, 0, 0, 0, 3], reset_frame(1),
             data_frame(3, 0, []), headers_frame(1, GOOD), data_frame(1, 0, [97])]:
             var wire = headers_frame(1, GOOD) + headers_frame_with(4, 3, GOOD)
             for index in 0..10:
                 wire = wire + frame
             expect("{frame}: {of_type(frames_with(wire, policy), "7")}").to_equal("{frame}: []")
             expect("{frame}: {of_type(frames_with(wire + frame, policy), "7")}").to_equal("{frame}: [7:0:0 0 0 3 0 0 0 11]")
+
+    it "are not those that give back the bytes of an answer":
+        var policy = H2ServerPolicy.production()
+        policy.max_idle_frames = 10
+        var router = Router.new()
+        router.get("/", \req: HttpResponse.bytes(HttpStatus.Ok, "text/plain", "x".repeat(5120).bytes()))
+        var wire = headers_frame(1, GOOD)
+        for index in 0..20:
+            wire = wire + GIVE_BACK_256 + GIVE_BACK_256.slice(0, 8) + [1] + GIVE_BACK_256.slice(9, 13)
+        expect(of_type(frames_of(router, wire, policy), "7").len()).to_equal(0)
+        # Nothing was sent for these.
+        for index in 0..11:
+            wire = wire + GIVE_BACK_256
+        expect(of_type(frames_of(router, wire, policy), "7")).to_equal(["7:0:0 0 0 1 0 0 0 11"])
 
     it "are counted from the last request":
         var policy = H2ServerPolicy.production()
@@ -260,9 +277,10 @@ describe "frames that cost the client nothing":
 
 describe "frames of a wrong length":
     it "end the connection with FRAME_SIZE_ERROR, and those on a wrong stream with PROTOCOL_ERROR":
-        # SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY.
+        # SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY, PRIORITY.
         for frame in [[0, 0, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 6, 4, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0], [0, 0, 7, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 3, 8, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]:
+            [0, 0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 3, 8, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0]]:
             expect("{frame}: {of_type(frames_for(frame), "7")}").to_equal("{frame}: [7:0:0 0 0 0 0 0 0 6]")
         for frame in [[0, 0, 0, 4, 0, 0, 0, 0, 1], [0, 0, 8, 6, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]]:
             expect("{frame}: {of_type(frames_for(frame), "7")}").to_equal("{frame}: [7:0:0 0 0 0 0 0 0 1]")
