@@ -23,8 +23,7 @@ fn register_rate_limit_example() -> MiddlewarePipeline:
         requests_per_window: 100,
         window_ms: 60000,
         burst_size: 20,
-        exempt_paths: ["/health", "/ready"],
-        trusted_proxies: []
+        exempt_paths: ["/health", "/ready"]
     )
     val store = RateLimitStore.new()
     var pipeline = MiddlewarePipeline.new()
@@ -37,6 +36,8 @@ fn register_rate_limit_example() -> MiddlewarePipeline:
 use std.http_server.types.{
     Phase, PhaseResult, HttpRequestData, ServerConfig
 }
+use std.http_server.trusted_proxies.{is_trusted_proxy}
+use std.common.net.peer_address.{peer_limit_key}
 use std.security.types.{SecurityEvent, AuditEntry, AuditConfig}
 use std.security.audit_log.{log_security_event}
 use std.nogc_async_mut.redis.client.{RedisClient}
@@ -56,20 +57,14 @@ class RateLimitConfig:
     window_ms: i64
     burst_size: i64
     exempt_paths: [text]
-    # Direct socket-peer addresses whose X-Forwarded-For header may be trusted.
-    # Empty by default: with no trusted proxies, rate limiting always keys on the
-    # direct peer_addr, so a client cannot spoof XFF to evade limits or frame
-    # another address.
-    trusted_proxies: [text]
 
     static fn default() -> RateLimitConfig:
-        """Sensible defaults: 100 req/min, burst of 20, no trusted proxies."""
+        """Sensible defaults: 100 req/min, burst of 20."""
         RateLimitConfig(
             requests_per_window: 100,
             window_ms: 60000,
             burst_size: 20,
-            exempt_paths: [],
-            trusted_proxies: []
+            exempt_paths: []
         )
 
 # ============================================================================
@@ -132,13 +127,6 @@ class RateLimitStore:
 # Client Identity (trusted-proxy aware)
 # ============================================================================
 
-fn _rl_contains(list: [text], x: text) -> bool:
-    """True if x appears in list (exact match)."""
-    for item in list:
-        if item == x:
-            return true
-    false
-
 fn _rl_header_value(headers: [(text, text)], name: text) -> text:
     """Case-insensitive header lookup; empty string if absent."""
     val lower = name.lower()
@@ -147,32 +135,19 @@ fn _rl_header_value(headers: [(text, text)], name: text) -> text:
             return h.1
     ""
 
-fn _peer_host(peer_addr: text) -> text:
-    """Host part of an "ip:port" or "[ipv6]:port" socket address.
-
-    The port is the client's ephemeral one: keying on it would hand every
-    new connection a fresh bucket. A value without a port is returned as is.
-    """
-    val close = peer_addr.index_of("]")
-    if peer_addr.starts_with("[") and close > 0:
-        return peer_addr.slice(1, close)
-    val colon = peer_addr.index_of(":")
-    if colon > 0 and colon == peer_addr.last_index_of(":"):
-        return peer_addr.slice(0, colon)
-    peer_addr
-
 fn _rate_limit_client_key(peer_addr: text, headers: [(text, text)], trusted: [text]) -> text:
     """Derive the rate-limit identity for a request.
 
-    Default-safe: only consult X-Forwarded-For when the direct socket peer is a
-    configured trusted proxy. When the peer is untrusted, the client controls
+    Default-safe: only consult X-Forwarded-For when the direct socket peer is one
+    of ServerConfig.trusted_proxies. When the peer is untrusted, the client controls
     XFF and could spoof it to evade limits or frame another address — so we key
     on the socket peer. When the peer IS a trusted proxy, walk the XFF chain
     right-to-left (rightmost = nearest hop) and return the first hop that is not
-    itself a trusted proxy: the real client as far as we can attest.
+    itself a trusted proxy: the real client as far as we can attest. The key is
+    peer_limit_key, as for the shares of a worker.
     """
-    val peer = _peer_host(peer_addr)
-    if not _rl_contains(trusted, peer):
+    val peer = peer_limit_key(peer_addr)
+    if not is_trusted_proxy(trusted, peer_addr):
         return peer
     val xff = _rl_header_value(headers, "X-Forwarded-For")
     if xff == "":
@@ -181,8 +156,8 @@ fn _rate_limit_client_key(peer_addr: text, headers: [(text, text)], trusted: [te
     var i = parts.len() - 1
     while i >= 0:
         val hop = parts[i].trim()
-        if hop != "" and not _rl_contains(trusted, hop):
-            return hop
+        if hop != "" and not is_trusted_proxy(trusted, hop):
+            return peer_limit_key(hop)
         i = i - 1
     peer
 
@@ -210,7 +185,7 @@ pub fn rate_limit_handler(request: HttpRequestData,
         if request.path == exempt:
             return PhaseResult.Continue
 
-    val peer = _rate_limit_client_key(request.peer_addr, request.headers, config.trusted_proxies)
+    val peer = _rate_limit_client_key(request.peer_addr, request.headers, server_config.trusted_proxies)
     val now_ms = _http_time_now_ms()
     val max_tokens = config.requests_per_window + config.burst_size
 

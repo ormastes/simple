@@ -2040,7 +2040,13 @@ fn handle_method_call_with_self_update_inner(
             // `[after_all]`. Re-seeding the receiver from the store first makes
             // the mutation path agree with the read path.
             // doc/08_tracking/bug/after_all_hook_module_global_write_lost_after_in_group_mutation_2026-08-31.md
-            if !env.is_local(obj_name) && ARRAY_MUTATING_METHODS.contains(&method.as_str()) {
+            // A list this frame assigned itself (`rows = []` and then
+            // `rows.push(x)`) is newer than the store and stays.
+            // seed_module_variable_assignment_undone_by_next_change_2026-12-26
+            if !env.is_local(obj_name)
+                && ARRAY_MUTATING_METHODS.contains(&method.as_str())
+                && !env.holds_unpublished_global(obj_name)
+            {
                 // The owner's store comes first: the flat map holds one entry per
                 // bare name, so it can hold another module's list
                 // (seed_same_named_module_lists_share_a_push_2026-12-24).

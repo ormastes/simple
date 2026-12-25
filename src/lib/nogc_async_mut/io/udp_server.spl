@@ -15,7 +15,7 @@
 #
 # Reference: IoDriver at std.io.driver
 
-use std.io.driver.{IoDriver, IoCompletion}
+use std.io.driver.{IoDriver, IoCompletion, IO_LISTENER_OVER}
 use std.io.event_loop.{EventLoop}
 
 @unsafe(reason: "raw UDP descriptor; negative sentinel means bind failed", capabilities: [ffi])
@@ -94,6 +94,8 @@ class AsyncUdpServer:
     running: bool
     pending_recv_ops: [i64]
     local_addr: text
+    # Why the server ended by itself, "" when it did not
+    end_reason: text
     stats_recv: i64
     stats_sent: i64
     stats_bytes_recv: i64
@@ -108,6 +110,7 @@ class AsyncUdpServer:
             running: false,
             pending_recv_ops: [],
             local_addr: "",
+            end_reason: "",
             stats_recv: 0,
             stats_sent: 0,
             stats_bytes_recv: 0,
@@ -134,6 +137,7 @@ class AsyncUdpServer:
         self.udp_fd = fd
         self.local_addr = addr
         self.running = true
+        self.end_reason = ""
 
         # Arm initial recv operations
         self._arm_recv_ops()
@@ -151,6 +155,7 @@ class AsyncUdpServer:
         self.udp_fd = fd
         self.local_addr = addr
         self.running = true
+        self.end_reason = ""
         self._arm_recv_ops()
         return true
 
@@ -191,6 +196,10 @@ class AsyncUdpServer:
             if i >= completions.len():
                 break
             val c = completions[i]
+            if c.flags == IO_LISTENER_OVER:
+                self.stop()
+                self.end_reason = "the event loop refuses the UDP socket"
+                break
             if c.result > 0:
                 # Binary-safe: raw bytes via poll_recv_bytes, addr via poll_data
                 val data = self.driver.poll_recv_bytes(i)

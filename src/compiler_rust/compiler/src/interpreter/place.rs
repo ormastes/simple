@@ -553,25 +553,27 @@ pub(crate) fn write_place(env: &mut Env, place: &Place, value: Value) -> bool {
 /// Mirror a mutated root back into MODULE_GLOBALS when it is a module-level
 /// binding, matching what the identifier and two-level paths already do.
 pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
+    // A parameter or local that only shares the name of a module global.
+    if env.is_local(root) {
+        return;
+    }
     // A global with owner provenance publishes to its defining owner's store,
     // which is what reads resolve through. The flat map's entry under this
     // bare name may be an unrelated module's, so an import never writes it.
-    if !env.is_local(root) {
-        if let Some((owner, source_name)) = env.global_binding(root) {
-            let foreign = env.scope().map_or(true, |scope| *scope.owner() != owner);
-            if let Some(value) = env.get(root).cloned() {
-                let scoped = env.scope().is_some();
-                if scoped {
-                    env.release_scope();
-                }
-                crate::interpreter::set_owned_global(&owner, &source_name, value, false);
-                if scoped {
-                    env.refresh_scope(crate::interpreter::owned_globals_snapshot());
-                }
+    if let Some((owner, source_name)) = env.global_binding(root) {
+        let foreign = env.scope().map_or(true, |scope| *scope.owner() != owner);
+        if let Some(value) = env.get(root).cloned() {
+            let scoped = env.scope().is_some();
+            if scoped {
+                env.release_scope();
             }
-            if foreign {
-                return;
+            crate::interpreter::set_owned_global(&owner, &source_name, value, false);
+            if scoped {
+                env.refresh_scope(crate::interpreter::owned_globals_snapshot());
             }
+        }
+        if foreign {
+            return;
         }
     }
     if let Some(updated) = env.get(root).cloned() {
@@ -625,7 +627,9 @@ pub(crate) fn place_slot_mut<'a>(env: &'a mut Env, place: &Place) -> Option<&'a 
 /// authoritative for non-local bindings, so a write cannot publish a stale
 /// env snapshot over the user code's update.
 pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
-    if env.is_local(root) {
+    // `n = 5` followed by `n += 1` in one frame: the store still holds the
+    // value from before the assignment.
+    if env.is_local(root) || env.holds_unpublished_global(root) {
         return;
     }
     // A global with owner provenance reads through its owner's store, the

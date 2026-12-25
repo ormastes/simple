@@ -5,23 +5,34 @@
 # deliberately excluded so unrelated edits do not churn the baseline.
 # New identities fail, and identities that disappear or become tagged fail as
 # stale so reviewed debt reduction must update the baseline explicitly.
+#
+# --base BASE --rev REV compares REV with its merge base with BASE and does not
+# read the baseline: only what the range adds counts. It reads the changed .spl
+# files of both commits, never the working copy. A declaration that moves to
+# another file with the same signature is no new one. New ones under src/ fail;
+# those under test/ are counted in a note. The extended CI job runs this form.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 ROOT=$repo_root
 BASELINE="$repo_root/scripts/check/raw_sffi_unsafe_baseline.tsv"
 MODE=scan
+BASE_REV=
+TIP_REV=
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT INT TERM
 
 usage() {
     echo "usage: $0 [--root DIR] [--baseline FILE] [--generate-baseline|--selftest]"
+    echo "       $0 [--root DIR] --base BASE --rev REV"
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --root) shift; ROOT=${1:-} ;;
         --baseline) shift; BASELINE=${1:-} ;;
+        --base) shift; BASE_REV=${1:-}; MODE=delta ;;
+        --rev) shift; TIP_REV=${1:-}; MODE=delta ;;
         --generate-baseline) MODE=generate ;;
         --selftest) MODE=selftest ;;
         -h|--help) usage; exit 0 ;;
@@ -84,6 +95,154 @@ scan_tree() {
     compare_sets "$W/current.tsv" "$W/baseline.tsv"
 }
 
+# The changed .spl files of one commit, as a tree of their own. A path that the
+# commit does not have is left out.
+changed_tree() {
+    tree_rev=$1
+    tree_dir=$2
+    rm -rf "$tree_dir"
+    mkdir -p "$tree_dir/src"
+    GIT_INDEX_FILE="$W/index" git -C "$ROOT" read-tree "$tree_rev" || return 2
+    GIT_INDEX_FILE="$W/index" git -C "$ROOT" -c core.quotePath=false \
+        ls-files -- src test | LC_ALL=C sort >"$W/tree-all.txt"
+    LC_ALL=C comm -12 "$W/tree-all.txt" "$W/changed-spl.txt" >"$W/tree-files.txt"
+    GIT_INDEX_FILE="$W/index" git -C "$ROOT" checkout-index -f \
+        --prefix="$tree_dir/" --stdin <"$W/tree-files.txt" || return 2
+    test "$(find "$tree_dir" -type f -o -type l | wc -l)" -eq "$(wc -l <"$W/tree-files.txt")"
+}
+
+# The marker is a tagged declaration. The inventory refuses a tree without any
+# declaration, which is normal for a change; and when the marker is not in the
+# result, the inventory did not read the tree.
+changed_missing() {
+    printf '@unsafe(reason: "marker", capabilities: [ffi])\nextern fn rt_ratchet_marker() -> i64\n' \
+        >"$1/src/zz_ratchet_marker.spl"
+    inventory "$1" "$W/changed-inventory.tsv" 2>"$W/inventory.err" || {
+        cat "$W/inventory.err" >&2
+        return 2
+    }
+    extract_missing "$W/changed-inventory.tsv" "$2"
+    awk -F '\t' 'NR > 1 { print $6 "\t" $1 }' "$W/changed-inventory.tsv" >"$2.declared"
+    grep -q '^src/zz_ratchet_marker.spl' "$2.declared"
+}
+
+delta() {
+    tip=$(git -C "$ROOT" rev-parse --verify --quiet "$TIP_REV^{commit}") &&
+        base=$(git -C "$ROOT" rev-parse --verify --quiet "$BASE_REV^{commit}") &&
+        base=$(git -C "$ROOT" merge-base "$base" "$tip") || {
+        echo "ERROR — nothing was checked (no merge base of '$BASE_REV' and '$TIP_REV')"
+        return 2
+    }
+    git -C "$ROOT" -c core.quotePath=false diff --name-only --no-renames \
+        "$base" "$tip" >"$W/changed.txt" || return 2
+    changed=$(wc -l <"$W/changed.txt" | tr -d ' ')
+    test "$changed" -gt 0 || {
+        echo 'ERROR — nothing was checked (the range changes no file)'
+        return 2
+    }
+    grep -E '^(src|test)/.*\.spl$' "$W/changed.txt" | grep -v '/vendor/' \
+        | LC_ALL=C sort >"$W/changed-spl.txt" || :
+    { changed_tree "$base" "$W/at-base" && changed_tree "$tip" "$W/at-tip" &&
+        changed_missing "$W/at-base" "$W/base-missing.tsv" &&
+        changed_missing "$W/at-tip" "$W/tip-missing.tsv"; } || {
+        echo 'ERROR — nothing was checked (the changed files could not be read)'
+        return 2
+    }
+    LC_ALL=C comm -23 "$W/base-missing.tsv" "$W/tip-missing.tsv" >"$W/gone.tsv"
+    LC_ALL=C comm -13 "$W/base-missing.tsv" "$W/tip-missing.tsv" >"$W/come.tsv"
+    # One that left its file pays for one that came to another: it moved. One
+    # that its file still declares, now with a tag, pays for nothing.
+    awk -F '\t' -v gone="$W/gone.tsv" -v declared="$W/tip-missing.tsv.declared" '
+        BEGIN {
+            while ((getline line < declared) > 0) stays[line] = 1
+            while ((getline line < gone) > 0) {
+                split(line, f, "\t")
+                if (!((f[1] "\t" f[2]) in stays)) left[f[2] "\t" f[3]]++
+            }
+        }
+        left[$2 "\t" $3] > 0 { left[$2 "\t" $3]--; next }
+        { print }' "$W/come.tsv" >"$W/added.tsv"
+    grep '^src/' "$W/added.tsv" >"$W/added-src.tsv" || :
+    grep '^test/' "$W/added.tsv" >"$W/added-test.tsv" || :
+    in_src=$(wc -l <"$W/added-src.tsv" | tr -d ' ')
+    in_test=$(wc -l <"$W/added-test.tsv" | tr -d ' ')
+    files=$(wc -l <"$W/changed-spl.txt" | tr -d ' ')
+    test "$in_test" -eq 0 || {
+        echo "NOTE — $in_test new untagged raw declaration(s) under test/:"
+        cut -f1,2 "$W/added-test.tsv" | sed -n '1,40p'
+    }
+    if test "$in_src" -gt 0; then
+        cut -f1,2 "$W/added-src.tsv"
+        echo "FAIL — $in_src new untagged raw SFFI declaration(s) under src/ in $files changed .spl file(s); use the typed function of the library, or tag the declaration with @unsafe(reason: ..., capabilities: [ffi]). A changed signature counts as new: tag the declaration when you change it. In a frozen folder only the owner decides."
+        return 1
+    fi
+    echo "PASS — $changed changed file(s) checked, $files of them .spl under src/ or test/, 0 new untagged raw declarations under src/"
+}
+
+selftest_delta() {
+    ROOT="$W/delta"
+    mkdir -p "$ROOT/src/a" "$ROOT/test"
+    git -C "$ROOT" init -q
+    st_commit() {
+        git -C "$ROOT" add -A . && git -C "$ROOT" -c user.name=st -c user.email=st@invalid \
+            -c core.hooksPath=/dev/null commit -q -m st && git -C "$ROOT" rev-parse HEAD
+    }
+    # st_expect NAME BASE REV EXIT TEXT
+    st_expect() {
+        BASE_REV=$2 TIP_REV=$3
+        st_rc=0
+        delta >"$W/st.out" 2>&1 || st_rc=$?
+        test "$st_rc" -eq "$4" && grep -q -- "$5" "$W/st.out" || {
+            echo "ERROR — delta selftest '$1': exit $st_rc, expected $4 with '$5'" >&2
+            cat "$W/st.out" >&2
+            return 2
+        }
+    }
+    printf 'extern fn rt_old(value: i64) -> i64\n@unsafe(reason: "r", capabilities: [ffi])\nextern fn rt_tagged() -> i64\n' >"$ROOT/src/a/one.spl"
+    c0=$(st_commit)
+    echo 'fn none() -> i64: 1' >"$ROOT/src/a/plain.spl"
+    c_plain=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    echo 'fn more() -> i64: 1' >>"$ROOT/src/a/one.spl"
+    c_old=$(st_commit)
+    echo 'extern fn rt_fresh() -> i64' >>"$ROOT/src/a/one.spl"
+    c_new=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    mv "$ROOT/src/a/one.spl" "$ROOT/src/a/día two.spl"
+    c_moved=$(st_commit)
+    echo 'extern fn rt_old(value: i64) -> i64' >"$ROOT/src/a/three.spl"
+    c_copied=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    printf '@unsafe(reason: "r", capabilities: [ffi])\nextern fn rt_old(value: i64) -> i64\n' >"$ROOT/src/a/one.spl"
+    echo 'extern fn rt_old(value: i64) -> i64' >"$ROOT/src/a/four.spl"
+    c_swapped=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    printf 'extern fn rt_old(value: i64, more: i64) -> i64\n' >"$ROOT/src/a/one.spl"
+    c_changed=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    printf 'extern fn rt_old(value: i64) -> i64\nextern fn rt_tagged() -> i64\n' >"$ROOT/src/a/one.spl"
+    c_untag=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    echo 'extern fn rt_probe() -> i64' >"$ROOT/test/probe.spl"
+    c_test=$(st_commit)
+    git -C "$ROOT" checkout -q "$c0"
+    echo text >"$ROOT/notes.txt"
+    c_notes=$(st_commit)
+    st_expect 'a file without a declaration' "$c0" "$c_plain" 0 '^PASS — 1 changed' &&
+        st_expect 'old debt in a changed file' "$c0" "$c_old" 0 '^PASS' &&
+        st_expect 'a new declaration' "$c0" "$c_new" 1 'one.spl.rt_fresh' &&
+        st_expect 'only the own commits count' "$c_new" "$c_notes" 0 '^PASS' &&
+        st_expect 'a moved file' "$c0" "$c_moved" 0 '^PASS' &&
+        st_expect 'a copy' "$c_moved" "$c_copied" 1 'three.spl.rt_old' &&
+        st_expect 'a tag here, the same without one there' "$c0" "$c_swapped" 1 'four.spl.rt_old' &&
+        st_expect 'a changed signature' "$c0" "$c_changed" 1 'one.spl.rt_old' &&
+        st_expect 'a tag that is taken away' "$c0" "$c_untag" 1 'one.spl.rt_tagged' &&
+        st_expect 'a declaration in a test' "$c0" "$c_test" 0 '^NOTE — 1 new' &&
+        st_expect 'no .spl file' "$c0" "$c_notes" 0 '^PASS — 1 changed' &&
+        st_expect 'an empty range' "$c0" "$c0" 2 '^ERROR — nothing' &&
+        st_expect 'an unknown commit' "$c0" no-such-rev 2 '^ERROR — nothing'
+}
+
 selftest() {
     fixture="$W/fixture"
     mkdir -p "$fixture/src"
@@ -130,12 +289,19 @@ EOF
         echo 'ERROR — selftest accepted an empty source tree' >&2
         return 2
     fi
-    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/new/stale/multiline/empty cases checked'
+    selftest_delta || return 2
+    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/new/stale/multiline/empty cases and 13 delta cases checked'
 }
 
 if test "$MODE" = selftest; then
     selftest
     exit 0
+fi
+
+if test "$MODE" = delta; then
+    delta_rc=0
+    delta || delta_rc=$?
+    exit "$delta_rc"
 fi
 
 inventory "$ROOT" "$W/inventory.tsv" || {

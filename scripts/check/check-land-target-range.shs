@@ -28,9 +28,20 @@ printf 'fix\n' >> history
 git commit -qam fix
 TIP=$(git rev-parse HEAD)
 
-for gate in check-rules-sdl.shs check-rules-sdl-integrity.shs; do
+for gate in check-rules-sdl.shs check-rules-sdl-integrity.shs check-use-target-resolves.shs; do
     printf 'echo PASS\n' > "scripts/check/$gate"
 done
+# Import gate double: right only for the pinned range; $USES_RC is its verdict.
+cat > scripts/check/check-use-target-resolves.shs <<'SH'
+set -eu
+[ "$1" = "--base=$EXPECTED_BASE" ] && [ "$2" = "--rev=$EXPECTED_TIP" ] || exit 3
+case "${USES_RC:-0}" in
+    0) echo 'PASS — fixture' ;;
+    1) echo 'FAIL — fixture' ;;
+    *) echo 'ERROR — nothing was checked (fixture)' ;;
+esac
+exit "${USES_RC:-0}"
+SH
 cat > scripts/check/sign-local-ci-receipt.shs <<'SH'
 touch signed
 echo PASS
@@ -97,6 +108,19 @@ run_case failed-local-gate 1
 echo 'PASS: local gate failure prevents receipt signing'
 unset FAIL_ROW
 
+for USES_RC in 1 2; do
+    export USES_RC
+    run_case "import-gate-exit-$USES_RC" 1
+    grep -q "REFUSING TO PUSH — check-use-target-resolves.shs exited $USES_RC" out || {
+        echo "FAIL: import-gate-exit-$USES_RC was refused for another reason" >&2
+        exit 1
+    }
+    [ ! -f ran ]
+    [ ! -f signed ]
+done
+unset USES_RC
+echo 'PASS: FAIL and ERROR of the import gate refuse before dispatch or signing'
+
 LAND_TARGET_REF=release/missing
 export LAND_TARGET_REF
 run_case missing-target 2
@@ -155,4 +179,4 @@ git --git-dir=origin-repo.git rev-parse --verify --quiet refs/heads/work/fixture
     exit 1
 }
 echo 'PASS: successful git push still lands with exit 0'
-echo 'PASS: land target range, 7 cases'
+echo 'PASS: land target range, 9 cases'

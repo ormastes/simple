@@ -60,6 +60,274 @@ class MirHirDefaultBindingFrameV1:
     declaration_ids: Dict<i64, i64>
     failed: bool
 
+fn hir_pattern_references_symbol_v1(pattern: HirPattern, target_id: i64, target_name: text) -> bool:
+    if pattern == None: return false
+    match pattern.kind:
+        case HirPatternKind.Binding(_, _) | HirPatternKind.Wildcard | HirPatternKind.Error | HirPatternKind.CompleteRegion(_) | HirPatternKind.DynRegion(_) | HirPatternKind.TypeTest(_, _):
+            false
+        case HirPatternKind.Literal(value):
+            val vt: HirExpr = value
+            hir_expr_references_symbol_v1(vt, target_id, target_name)
+        case HirPatternKind.Range(start, end, _):
+            val s: HirExpr = start
+            val e: HirExpr = end
+            hir_expr_references_symbol_v1(s, target_id, target_name) or hir_expr_references_symbol_v1(e, target_id, target_name)
+        case HirPatternKind.Tuple(elements) | HirPatternKind.Array(elements, _) | HirPatternKind.Or(elements):
+            for raw_p in elements:
+                val p: HirPattern = raw_p
+                if hir_pattern_references_symbol_v1(p, target_id, target_name): return true
+            false
+        case HirPatternKind.Struct(_, fields):
+            for raw_f in fields:
+                val (_, fpat) = raw_f
+                val fp: HirPattern = fpat
+                if hir_pattern_references_symbol_v1(fp, target_id, target_name): return true
+            false
+        case HirPatternKind.Enum(_, _, payload):
+            if val present = payload:
+                match present:
+                    case Tuple(pats):
+                        for raw_p in pats:
+                            val p: HirPattern = raw_p
+                            if hir_pattern_references_symbol_v1(p, target_id, target_name): return true
+                    case Struct(fields):
+                        for raw_f in fields:
+                            val (_, fpat) = raw_f
+                            val fp: HirPattern = fpat
+                            if hir_pattern_references_symbol_v1(fp, target_id, target_name): return true
+            false
+        case _: true
+
+fn hir_stmt_references_symbol_v1(stmt: HirStmt, target_id: i64, target_name: text) -> bool:
+    if stmt == None: return false
+    match stmt.kind:
+        case HirStmtKind.Let(_, _, init):
+            val li: HirExpr = init
+            hir_expr_references_symbol_v1(li, target_id, target_name)
+        case HirStmtKind.Assign(target, _, value):
+            val at: HirExpr = target
+            val av: HirExpr = value
+            hir_expr_references_symbol_v1(at, target_id, target_name) or hir_expr_references_symbol_v1(av, target_id, target_name)
+        case HirStmtKind.Expr(e):
+            val et: HirExpr = e
+            hir_expr_references_symbol_v1(et, target_id, target_name)
+        case HirStmtKind.Block(b):
+            val bt: HirBlock = b
+            hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirStmtKind.AsmAssert(_): false
+        case _: true
+
+fn hir_block_references_symbol_v1(block: HirBlock, target_id: i64, target_name: text) -> bool:
+    if block == None: return false
+    for raw_stmt in block.stmts:
+        val stmt: HirStmt = raw_stmt
+        if hir_stmt_references_symbol_v1(stmt, target_id, target_name): return true
+    if block.has:
+        val bv: HirExpr = block.value
+        return hir_expr_references_symbol_v1(bv, target_id, target_name)
+    false
+
+fn hir_asm_references_symbol_v1(asm_node: HirAsm, target_id: i64, target_name: text) -> bool:
+    for raw_c in asm_node.constraints:
+        val c: HirAsmConstraint = raw_c
+        if hir_expr_references_symbol_v1(c.value, target_id, target_name): return true
+        if val out_e = c.output_value:
+            val oe: HirExpr = out_e
+            if hir_expr_references_symbol_v1(oe, target_id, target_name): return true
+    false
+
+fn hir_expr_references_symbol_v1(expr: HirExpr, target_id: i64, target_name: text) -> bool:
+    """True if `expr` may read parameter `(target_id, target_name)`.
+    Unknown variants conservatively return true so a needed load is never dropped."""
+    if expr == None: return false
+    if target_id < 0: return true
+    match expr.kind:
+        case HirExprKind.Var(symbol):
+            symbol.id == target_id
+        case HirExprKind.NamedVar(symbol, name):
+            symbol.id == target_id or (symbol.id < 0 and target_name != "" and name == target_name)
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit | HirExprKind.Continue(_) | HirExprKind.Error:
+            false
+        case HirExprKind.StringLit(_, interps):
+            if val items = interps:
+                for raw_item in items:
+                    val item: HirInterpolation = raw_item
+                    if hir_expr_references_symbol_v1(item.expr, target_id, target_name): return true
+            false
+        case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements) | HirExprKind.SetLit(elements, _):
+            for raw_e in elements:
+                val e: HirExpr = raw_e
+                if hir_expr_references_symbol_v1(e, target_id, target_name): return true
+            false
+        case HirExprKind.ArrayRepeat(value, count, _):
+            val v: HirExpr = value
+            val c: HirExpr = count
+            hir_expr_references_symbol_v1(v, target_id, target_name) or hir_expr_references_symbol_v1(c, target_id, target_name)
+        case HirExprKind.DictLit(entries, _, _):
+            for raw_entry in entries:
+                val (k, v) = raw_entry
+                val kt: HirExpr = k
+                val vt: HirExpr = v
+                if hir_expr_references_symbol_v1(kt, target_id, target_name) or hir_expr_references_symbol_v1(vt, target_id, target_name): return true
+            false
+        case HirExprKind.Field(base, _, _) | HirExprKind.TupleIndex(base, _) | HirExprKind.OptionalChain(base, _) | HirExprKind.ExistsCheck(base) | HirExprKind.Unwrap(base) | HirExprKind.Unary(_, base) | HirExprKind.Try(base) | HirExprKind.Await(base) | HirExprKind.Cast(base, _) | HirExprKind.As(base, _) | HirExprKind.ConvertCall(base, _) | HirExprKind.TypeTest(base, _):
+            val bt: HirExpr = base
+            hir_expr_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.Index(left, right) | HirExprKind.NullCoalesce(left, right) | HirExprKind.Binary(_, left, right):
+            val lt: HirExpr = left
+            val rt: HirExpr = right
+            hir_expr_references_symbol_v1(lt, target_id, target_name) or hir_expr_references_symbol_v1(rt, target_id, target_name)
+        case HirExprKind.Call(callee, args, _):
+            val ce: HirExpr = callee
+            if hir_expr_references_symbol_v1(ce, target_id, target_name): return true
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                if hir_expr_references_symbol_v1(arg.value, target_id, target_name): return true
+            false
+        case HirExprKind.MethodCall(receiver, _, args, _):
+            val rc: HirExpr = receiver
+            if hir_expr_references_symbol_v1(rc, target_id, target_name): return true
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                if hir_expr_references_symbol_v1(arg.value, target_id, target_name): return true
+            false
+        case HirExprKind.StaticCall(_, _, args, _):
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                if hir_expr_references_symbol_v1(arg.value, target_id, target_name): return true
+            false
+        case HirExprKind.If(cond, then_, else_):
+            val cd: HirExpr = cond
+            val th: HirBlock = then_
+            if hir_expr_references_symbol_v1(cd, target_id, target_name) or hir_block_references_symbol_v1(th, target_id, target_name): return true
+            if val eb = else_:
+                val ebt: HirBlock = eb
+                return hir_block_references_symbol_v1(ebt, target_id, target_name)
+            false
+        case HirExprKind.IfChain(arms, else_):
+            for raw_arm in arms:
+                val arm: HirIfArm = raw_arm
+                if hir_expr_references_symbol_v1(arm.cond, target_id, target_name) or hir_block_references_symbol_v1(arm.then_, target_id, target_name): return true
+            if val eb = else_:
+                val ebt: HirBlock = eb
+                return hir_block_references_symbol_v1(ebt, target_id, target_name)
+            false
+        case HirExprKind.MatchCase(scrutinee, arms):
+            val sc: HirExpr = scrutinee
+            if hir_expr_references_symbol_v1(sc, target_id, target_name): return true
+            for raw_arm in arms:
+                val arm: HirMatchArm = raw_arm
+                if hir_pattern_references_symbol_v1(arm.pattern, target_id, target_name): return true
+                if arm.has_guard and hir_expr_references_symbol_v1(arm.guard, target_id, target_name): return true
+                if hir_block_references_symbol_v1(arm.body, target_id, target_name): return true
+            false
+        case HirExprKind.Loop(body, _) | HirExprKind.Block(body) | HirExprKind.LossBlock(body) | HirExprKind.NogradBlock(body) | HirExprKind.UnsafeBlock(body):
+            val bt: HirBlock = body
+            hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.While(cond, body, _):
+            val cd: HirExpr = cond
+            val bt: HirBlock = body
+            hir_expr_references_symbol_v1(cd, target_id, target_name) or hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.For(_, iter, body, _):
+            val it: HirExpr = iter
+            val bt: HirBlock = body
+            hir_expr_references_symbol_v1(it, target_id, target_name) or hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.With(items, body):
+            for raw_item in items:
+                val item: HirWithItem = raw_item
+                if hir_expr_references_symbol_v1(item.context_expr, target_id, target_name): return true
+            val bt: HirBlock = body
+            hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.Lambda(lparams, body, captures):
+            for raw_cap in captures:
+                val cap: SymbolId = raw_cap
+                if cap.id == target_id: return true
+            for raw_lp in lparams:
+                val lp: HirParam = raw_lp
+                if lp.has_default and hir_expr_references_symbol_v1(lp.default, target_id, target_name): return true
+            val lb: HirExpr = body
+            hir_expr_references_symbol_v1(lb, target_id, target_name)
+        case HirExprKind.HostGpuLane(_, _, marker, body):
+            val mk: HirExpr = marker
+            val bt: HirBlock = body
+            hir_expr_references_symbol_v1(mk, target_id, target_name) or hir_block_references_symbol_v1(bt, target_id, target_name)
+        case HirExprKind.Return(value) | HirExprKind.Break(_, value) | HirExprKind.Yield(value):
+            if val v = value:
+                val vt: HirExpr = v
+                return hir_expr_references_symbol_v1(vt, target_id, target_name)
+            false
+        case HirExprKind.StructLit(_, fields):
+            for raw_f in fields:
+                val (_, fexpr) = raw_f
+                val fe: HirExpr = fexpr
+                if hir_expr_references_symbol_v1(fe, target_id, target_name): return true
+            false
+        case HirExprKind.EnumLit(_, _, payload):
+            if val present = payload:
+                match present:
+                    case Tuple(values):
+                        for raw_v in values:
+                            val v: HirExpr = raw_v
+                            if hir_expr_references_symbol_v1(v, target_id, target_name): return true
+                    case Struct(fields):
+                        for raw_f in fields:
+                            val (_, fexpr) = raw_f
+                            val fe: HirExpr = fexpr
+                            if hir_expr_references_symbol_v1(fe, target_id, target_name): return true
+            false
+        case HirExprKind.Range(start, end, _, step):
+            if val s = start:
+                val st: HirExpr = s
+                if hir_expr_references_symbol_v1(st, target_id, target_name): return true
+            if val e = end:
+                val et: HirExpr = e
+                if hir_expr_references_symbol_v1(et, target_id, target_name): return true
+            if val stp = step:
+                val stpt: HirExpr = stp
+                if hir_expr_references_symbol_v1(stpt, target_id, target_name): return true
+            false
+        case HirExprKind.Comprehension(_, inner, clauses):
+            val ie: HirExpr = inner
+            if hir_expr_references_symbol_v1(ie, target_id, target_name): return true
+            for raw_cl in clauses:
+                val cl: HirCompClause = raw_cl
+                match cl.kind:
+                    case HirCompClauseKind.For(_, iter):
+                        val it: HirExpr = iter
+                        if hir_expr_references_symbol_v1(it, target_id, target_name): return true
+                    case HirCompClauseKind.If(cond):
+                        val cd: HirExpr = cond
+                        if hir_expr_references_symbol_v1(cd, target_id, target_name): return true
+            false
+        case HirExprKind.CfgSelect(_, arms, else_):
+            for raw_arm in arms:
+                val ab: HirBlock = raw_arm
+                if hir_block_references_symbol_v1(ab, target_id, target_name): return true
+            if val eb = else_:
+                val ebt: HirBlock = eb
+                return hir_block_references_symbol_v1(ebt, target_id, target_name)
+            false
+        case HirExprKind.InlineAsm(asm_node):
+            val an: HirAsm = asm_node
+            hir_asm_references_symbol_v1(an, target_id, target_name)
+        case HirExprKind.InlineAsmMatch(arms):
+            for raw_arm in arms:
+                val aa: HirAsmMatchArm = raw_arm
+                if aa.has_asm_body and hir_asm_references_symbol_v1(aa.asm_body, target_id, target_name): return true
+            false
+        case _: true
+
+fn _later_omitted_default_reads_param_v1(params: [HirParam], supplied_by_slot: Dict<i64, MirOperand>,
+        index: i64, param: HirParam) -> bool:
+    var later = index + 1
+    while later < params.len():
+        if not supplied_by_slot.has(later):
+            val later_param: HirParam = params[later]
+            if later_param.has_default and hir_expr_references_symbol_v1(later_param.default, param.symbol.id, param.name):
+                return true
+        later = later + 1
+    false
+
 fn declaration_default_callable_records_v1(provider: MirHirModuleDeclarationsV1) -> [MirHirFunctionDeclarationV1]:
     var records: [MirHirFunctionDeclarationV1] = []
     for raw_function in provider.functions:
@@ -191,8 +459,11 @@ impl MirLowering:
         # does not reinterpret a raw word or overwrite its HIR metadata.
         self.bind_local(target.id, local)
 
+    fn declaration_default_expr_references_param_v1(expr: HirExpr, param: MirHirParamDeclarationV1) -> bool:
+        hir_expr_references_symbol_v1(expr, param.symbol.id, param.name)
+
     me declaration_default_bind_parameter_v1(param: MirHirParamDeclarationV1, operand: MirOperand,
-            frame: MirHirDefaultBindingFrameV1):
+            frame: MirHirDefaultBindingFrameV1, load_mut_ref: bool = true):
         val remapped_type = self.remap_declaration_default_type_v1(param.type_, frame)
         if frame.failed: return
         val mut_ref_inner_opt = mir_mut_ref_primitive_inner_v1(remapped_type)
@@ -201,6 +472,8 @@ impl MirLowering:
         if val ref_inner = mut_ref_inner_opt:
             effective_type = ref_inner
             is_mut_ref_param = true
+        if is_mut_ref_param and not load_mut_ref:
+            return
         val kind: MirOperandKind = operand.kind
         match kind:
             case MirOperandKind.Const(value, const_type):
@@ -548,7 +821,7 @@ impl MirLowering:
         self.presence_word_locals = next_presence
 
     me _bind_named_default_param_v1(param: HirParam, param_type: HirType, operand: MirOperand,
-            need_param_remap: bool, param_remap: Dict<i64, i64>) -> Dict<i64, i64>:
+            need_param_remap: bool, param_remap: Dict<i64, i64>, load_mut_ref: bool = true) -> Dict<i64, i64>:
         var next_remap = param_remap
         var target_symbol_id = param.symbol.id
         val mut_ref_inner_opt = mir_mut_ref_primitive_inner_v1(param_type)
@@ -557,6 +830,8 @@ impl MirLowering:
         if val ref_inner = mut_ref_inner_opt:
             effective_type = ref_inner
             is_mut_ref_param = true
+        if is_mut_ref_param and not load_mut_ref:
+            return next_remap
         var allocated_fresh_symbol = false
         if need_param_remap and param.symbol.id >= 0:
             val expected_id = self.symbols.next_symbol_id
@@ -652,7 +927,11 @@ impl MirLowering:
                     case _: ()
                 operand = mir_operand_copy(local)
             result.push(operand)
-            param_remap = self._bind_named_default_param_v1(param, param_type, operand, need_param_remap, param_remap)
+            val load_mut_ref = if mir_mut_ref_primitive_inner_v1(param_type) != None:
+                _later_omitted_default_reads_param_v1(params, supplied_by_slot, index, param)
+            else:
+                true
+            param_remap = self._bind_named_default_param_v1(param, param_type, operand, need_param_remap, param_remap, load_mut_ref)
             index = index + 1
         self._end_named_default_scope_v1(scope, true)
         result
