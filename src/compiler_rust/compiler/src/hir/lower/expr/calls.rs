@@ -2132,7 +2132,11 @@ impl Lowerer {
                     }
                     return row;
                 }
-                Vec::new()
+                self.global_fn_param_borrowed
+                    .as_ref()
+                    .and_then(|rows| rows.get(symbol))
+                    .cloned()
+                    .unwrap_or_default()
             }
             HirExprKind::MethodCall { receiver, method, .. } => {
                 let mut owner = receiver.ty;

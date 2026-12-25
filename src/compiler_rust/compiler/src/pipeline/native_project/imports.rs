@@ -97,6 +97,9 @@ pub(crate) struct ImportMapResult {
     /// to receive nil in its first register instead of the real argument.
     pub fn_arities: std::collections::HashMap<String, usize>,
     pub fn_return_types: std::collections::HashMap<String, simple_parser::Type>,
+    /// Mangled function name -> which parameters are `&mut`, for functions that
+    /// have one (`Lowerer::fn_param_borrowed`).
+    pub fn_param_borrowed: std::collections::HashMap<String, Vec<Option<bool>>>,
     /// Defaults for uniquely resolved Owner.method symbols, excluding self.
     pub method_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
     /// Every declared parameter default in the closure, keyed by the
@@ -939,6 +942,7 @@ pub(crate) fn build_import_map(
     // returns: losing `u64` here turns native comparisons into mixed ANY/scalar
     // operations whose tagged ABI differs from raw machine integers.
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
+    let mut fn_param_borrowed: HashMap<String, Vec<Option<bool>>> = HashMap::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_decls: Vec<InterfaceDeclRow> = Vec::new();
@@ -974,6 +978,7 @@ pub(crate) fn build_import_map(
             arity: usize,
             interface_defaults: Option<(String, Vec<Option<simple_parser::ast::Expr>>)>,
             return_type: Option<simple_parser::Type>,
+            borrowed: Vec<Option<bool>>,
         },
         Class {
             name: String,
@@ -1185,6 +1190,7 @@ pub(crate) fn build_import_map(
                                 arity: f.params.len(),
                                 interface_defaults,
                                 return_type: f.return_type.clone(),
+                                borrowed: crate::hir::Lowerer::borrowed_param_row(&f.params, &f.generic_params),
                             });
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
@@ -1194,6 +1200,7 @@ pub(crate) fn build_import_map(
                                 arity: 0,
                                 interface_defaults: Some((k, v)),
                                 return_type: None,
+                                borrowed: Vec::new(),
                             });
                         }
                     }
@@ -1525,6 +1532,7 @@ pub(crate) fn build_import_map(
                     arity,
                     interface_defaults,
                     return_type,
+                    borrowed,
                 } => {
                     if bodied_runtime {
                         // A bare C symbol has no module segment. Preserve the
@@ -1538,6 +1546,9 @@ pub(crate) fn build_import_map(
                     if !mangled.is_empty() {
                         fn_arities.insert(mangled.clone(), arity);
                         raw_to_mangled.entry(name.clone()).or_default().push(mangled.clone());
+                        if borrowed.iter().any(Option::is_some) {
+                            fn_param_borrowed.insert(mangled.clone(), borrowed);
+                        }
                         if let Some(cap) = return_type {
                             fn_return_types.insert(mangled, cap.clone());
                             merge_return_type(&mut fn_return_types, name, Some(cap));
@@ -2185,6 +2196,7 @@ pub(crate) fn build_import_map(
         data_literals,
         fn_arities,
         fn_return_types,
+        fn_param_borrowed,
     }
 }
 

@@ -654,6 +654,8 @@ pub(crate) struct ModuleImports {
     /// calls (see `ImportMapResult::fn_arities`).
     pub fn_arities: std::sync::Arc<std::collections::HashMap<String, usize>>,
     pub fn_return_types: std::sync::Arc<std::collections::HashMap<String, simple_parser::Type>>,
+    /// See `ImportMapResult::fn_param_borrowed`.
+    pub fn_param_borrowed: std::sync::Arc<std::collections::HashMap<String, Vec<Option<bool>>>>,
     pub method_param_defaults: std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>,
     /// When true, pass `struct_defs` to the HIR lowerer so cross-module field
     /// accesses (e.g. `fb_info.addr.addr`) can resolve to real FieldGet instructions
@@ -1284,6 +1286,7 @@ impl NativeProjectBuilder {
                 data_exports: std::sync::Arc::new(result.data_exports),
                 fn_arities: std::sync::Arc::new(result.fn_arities),
                 fn_return_types: std::sync::Arc::new(result.fn_return_types),
+                fn_param_borrowed: std::sync::Arc::new(result.fn_param_borrowed),
                 method_param_defaults: std::sync::Arc::new(result.method_param_defaults),
                 struct_field_defaults: std::sync::Arc::new(result.struct_field_defaults),
                 populate_global_struct_defs: true,
@@ -1312,6 +1315,7 @@ impl NativeProjectBuilder {
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+                fn_param_borrowed: std::sync::Arc::new(std::collections::HashMap::new()),
                 method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 populate_global_struct_defs: false,
@@ -2179,6 +2183,9 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
     }
     for (k, v) in result.fn_return_types.iter() {
         fp = fold_unordered(fp, hash_one(&(k, format!("{v:?}"))));
+    }
+    for (k, v) in result.fn_param_borrowed.iter() {
+        fp = fold_unordered(fp, hash_one(&("borrowed", k, v)));
     }
     fp
 }

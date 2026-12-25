@@ -2005,7 +2005,7 @@ impl Lowerer {
 
     /// One entry per parameter: `Some(generic)` for `&mut T` and `mut T`
     /// types, `generic` when `T` is one of `generics`.
-    pub(in crate::hir::lower) fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
+    pub(crate) fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
         use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
         if params.iter().any(|p| p.variadic) {
             return Vec::new();

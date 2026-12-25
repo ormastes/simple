@@ -367,6 +367,9 @@ pub struct Lowerer {
     /// their call results become ANY and field access on them fails. Resolved
     /// into `method_return_types` in Pass 0.5c (additive: upgrade-only).
     pub(super) global_fn_return_types: Option<std::sync::Arc<HashMap<String, Type>>>,
+    /// Native project: `fn_param_borrowed` of every function, by its mangled
+    /// name. A call through a module's name (`m.f(x)`) finds its row only here.
+    pub(super) global_fn_param_borrowed: Option<std::sync::Arc<HashMap<String, Vec<Option<bool>>>>>,
     pub(super) global_method_param_defaults: Option<std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>>,
     /// Module-qualified source call (`variables.env_get`) to its exact native
     /// owner. Native-project builds populate this before expression lowering
@@ -779,6 +782,7 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            global_fn_param_borrowed: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -934,6 +938,7 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            global_fn_param_borrowed: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -1112,6 +1117,7 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            global_fn_param_borrowed: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -1243,6 +1249,10 @@ impl Lowerer {
 
     pub fn set_global_fn_return_types(&mut self, defs: std::sync::Arc<HashMap<String, Type>>) {
         self.global_fn_return_types = Some(defs);
+    }
+
+    pub(crate) fn set_global_fn_param_borrowed(&mut self, rows: std::sync::Arc<HashMap<String, Vec<Option<bool>>>>) {
+        self.global_fn_param_borrowed = Some(rows);
     }
 
     pub(crate) fn set_qualified_import_functions(&mut self, functions: QualifiedImportFunctions) {
