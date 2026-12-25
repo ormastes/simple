@@ -20,7 +20,7 @@ use std.http_server.types.{
 use std.http_server.compression.{compress_response}
 use std.http_server.error.{HttpServerError}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
-use std.http_server.h2_connection.{H2Connection, H2_MAX_ANSWER_BYTES}
+use std.http_server.h2_connection.{H2Connection, H1_COUNTED_FROM_BYTES, H2_MAX_ANSWER_BYTES}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
@@ -415,10 +415,32 @@ impl Worker:
             self.send_queues[fd] = queue
             self._submit_queued(fd)
             return false
+        self._count_h1_answer(fd)
         if queue.close_after:
             self.close_wire_connection(fd)
             return false
         true
+
+    me _count_h1_answer(fd: i64):
+        """Counts what waits on an HTTP/1.1 connection, or nothing any more. Small
+        answers are left out: max_connections bounds them."""
+        if not self.connections.contains_key(fd):
+            return
+        var held = 0
+        if self.send_queues.contains_key(fd):
+            held = self.send_queues[fd].held_bytes()
+        if held < H1_COUNTED_FROM_BYTES:
+            held = 0
+        if held > 0 or self.h2_held.by_connection.contains_key(fd):
+            self.h2_held.hold(fd, self.connections[fd].peer_addr, held)
+
+    me _h1_takes_too_slowly(fd: i64, now: i64, timeout_ms: i64) -> bool:
+        if not self.connections.contains_key(fd) or not self.h2_held.by_connection.contains_key(fd):
+            return false
+        var queue = self.send_queues[fd]
+        val slow = queue.is_slow(now, timeout_ms, self.h2_held.share.is_scarce_and_large(self.connections[fd].peer_addr))
+        self.send_queues[fd] = queue
+        slow
 
     me _seal_records(fd: i64, bytes: [u8], record_limit: i64) -> [u8]:
         """`bytes` in TLS records of at most `record_limit` bytes, in one block.
@@ -609,7 +631,7 @@ impl Worker:
         has taken the request and answers later."""
         # Without room for one byte the handler is not started.
         if not self.h2_held.share.admits(request.peer_addr, 1):
-            return Some(self._refuse_h2_answer())
+            return Some(self._refuse_answer())
         match self.pipeline.run_all_phases(request, self.config):
             PhaseResult.Respond(status, reason, headers, body):
                 return Some(compress_response(request, build_phase_response(status, reason, headers, body)))
@@ -627,7 +649,7 @@ impl Worker:
                     self.execute_handler_with_remote_security_context(location, request)
                 else:
                     self.inline_static_handler(location, request)
-                Some(self._bounded_h2_answer(held, request, resp))
+                Some(compress_response(request, self._bounded_answer(held, request.peer_addr, resp)))
             Err(e):
                 match e:
                     HttpServerError.ParseError(msg):
@@ -635,21 +657,21 @@ impl Worker:
                     _:
                         Some(build_not_found())
 
-    me _bounded_h2_answer(held: i64, request: HttpRequestData, response: HttpResponseData) -> HttpResponseData:
-        """The answer of a handler, compressed, or an error in place of one that is
-        too large by itself or with what the connection and its client hold.
-        The size counts before compression."""
+    me _bounded_answer(held: i64, peer_addr: text, response: HttpResponseData) -> HttpResponseData:
+        """The answer of a handler, or an error in place of one that is too large
+        by itself or with what the connection and its client hold. The size
+        counts before compression."""
         var size = response.body.byte_len()
         if response.body == "":
             size = response.body_bytes.len()
         if size > H2_MAX_ANSWER_BYTES:
             self.h2_held.note_too_large(size, current_time_ms())
             return build_error(500, "The answer is too large")
-        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(request.peer_addr, size):
-            return self._refuse_h2_answer()
-        compress_response(request, response)
+        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(peer_addr, size):
+            return self._refuse_answer()
+        response
 
-    me _refuse_h2_answer() -> HttpResponseData:
+    me _refuse_answer() -> HttpResponseData:
         """Too many answers wait for clients that do not take them."""
         self.h2_held.refused = self.h2_held.refused + 1
         build_error(503, "Too many answers wait")
@@ -663,7 +685,7 @@ impl Worker:
         if not self.h2_connections.contains_key(fd):
             return
         var conn = self.h2_connections[fd]
-        val resp = self._bounded_h2_answer(conn.held_answer_bytes(), request, response)
+        val resp = compress_response(request, self._bounded_answer(conn.held_answer_bytes(), request.peer_addr, response))
         self.h2_connections.remove(fd)
         conn.last_activity = now
         conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))

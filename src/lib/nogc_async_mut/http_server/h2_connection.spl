@@ -41,7 +41,7 @@ use std.common.hpack.decoder.{hpack_decode_bounded}
 use std.common.net.http_core.{MAX_BODY_SIZE, request_path_form}
 use std.common.net.h2_idle_frames.{H2IdleFrames}
 use std.http_server.h2_request_headers.{H2_MAX_HEADER_LIST_BYTES, h2_validate_request_headers}
-use std.http_server.client_share.{ClientShare}
+use std.http_server.client_share.{ClientShare, takes_too_slowly}
 use std.http_server.h2_stream.{H2Stream, H2StreamState}
 use std.http_server.response.{build_error, refuse_unfinal_status}
 use std.http_server.send_queue.{FileRest, SEND_PIECE_BYTES}
@@ -75,11 +75,13 @@ val H2_MAX_HELD_ANSWER_BYTES: i64 = 8388608
 val H2_MAX_ANSWER_BYTES: i64 = 33554432
 # What waits on all connections of a worker. Beyond it the answer is 503.
 val H2_MAX_WORKER_HELD_BYTES: i64 = 268435456
+# A smaller answer on an HTTP/1.1 connection is not counted.
+val H1_COUNTED_FROM_BYTES: i64 = 16384
 # One send of a connection. The rest follows when the socket has taken it.
 val H2_SEND_BYTES: i64 = 1048576
 
 class H2HeldAnswers:
-    """The answer bytes that all HTTP/2 connections of a worker hold."""
+    """The answer bytes that all connections of a worker hold, HTTP/1.1 too."""
     share: ClientShare
     by_connection: Dict<i64, i64>
     # Answers refused for the limit, and connections closed because the client
@@ -331,7 +333,7 @@ class H2Connection:
         if self.hurried_since == 0:
             self.hurried_since = now
             self.hurried_from = self.taken_bytes
-        now - self.hurried_since > 2 * timeout_ms + (self.taken_bytes - self.hurried_from) / 10
+        takes_too_slowly(now - self.hurried_since, self.taken_bytes - self.hurried_from, timeout_ms)
 
     @allow(primitive_api)  # reason: package-internal epoch ms, as h2_on_data_received
     pub(package) me on_sent(now: i64):
