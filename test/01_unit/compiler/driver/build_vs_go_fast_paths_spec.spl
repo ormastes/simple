@@ -10,6 +10,7 @@ use std.io_runtime.{
 }
 use std.common.crypto.sha256.{sha256_text}
 use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
+use compiler.driver.driver_build.incremental.{native_build_bin_fp_cache_dir_v1}
 use compiler.backend.llvm_capability.{
     find_llc_portable, get_llvm_capabilities, get_llvm_llc_version_major, reset_capability_cache
 }
@@ -27,6 +28,7 @@ use compiler.backend.linker.linker_wrapper.{NativeLinkConfig}
 use compiler.backend.linker.msvc.{find_link_exe, find_msvc_crt_paths_for_arch}
 
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.io_runtime.{host_os}
 
 fn _fake_sha256_tag(tag: text) -> text:
     sha256_text("build-vs-go-spec|" + tag)
@@ -86,6 +88,41 @@ describe "Build vs Go fast paths":
         expect(src).to_contain("spl_fp_memo_distrust_v1")
         expect(src).to_contain("val hash = _native_build_cached_binary_sha256_v1(candidate)")
         expect(src).to_contain("val image_hash = _native_build_cached_binary_sha256_v1(image_path)")
+
+    it "keeps the digests of unchanged binaries in the user's own cache directory":
+        if host_os() != "windows":
+            val names = ["HOME", "XDG_CACHE_HOME", "SIMPLE_BIN_FP_CACHE_DIR"]
+            var saved: [text] = []
+            for name in names: saved.push(env_get_nullable(name) ?? "")
+            val root = secure_temp_dir("/tmp", "bvg-binfp-").unwrap()
+            expect(env_set("HOME", root)).to_equal(true)
+            expect(env_set("XDG_CACHE_HOME", "")).to_equal(true)
+            expect(env_set("SIMPLE_BIN_FP_CACHE_DIR", "")).to_equal(true)
+            val own = "{root}/.cache/simple-bin-fp-v1"
+            expect(native_build_bin_fp_cache_dir_v1()).to_equal(own)
+            expect(env_set("XDG_CACHE_HOME", root + "/xdg")).to_equal(true)
+            expect(native_build_bin_fp_cache_dir_v1()).to_equal(root + "/xdg/simple-bin-fp-v1")
+            expect(env_set("XDG_CACHE_HOME", "")).to_equal(true)
+            # The check of owner and mode exists on Linux only.
+            if host_os() == "linux":
+                expect(dir_list_optional(own).is_some()).to_equal(true)
+                for shared in [own, root + "/.cache"]:
+                    val (_out, _err, opened) = process_run("chmod", ["777", shared])
+                    expect(opened).to_equal(0)
+                    expect(native_build_bin_fp_cache_dir_v1()).to_equal("")
+                    val (_out2, _err2, shut) = process_run("chmod", ["700", shared])
+                    expect(shut).to_equal(0)
+                    expect(native_build_bin_fp_cache_dir_v1()).to_equal(own)
+                expect(env_set("SIMPLE_BIN_FP_CACHE_DIR", "/tmp")).to_equal(true)
+                expect(native_build_bin_fp_cache_dir_v1()).to_equal("")
+                expect(env_set("SIMPLE_BIN_FP_CACHE_DIR", "")).to_equal(true)
+            expect(env_set("HOME", "")).to_equal(true)
+            expect(native_build_bin_fp_cache_dir_v1()).to_equal("")
+            var index = 0
+            while index < names.len():
+                expect(env_set(names[index], saved[index])).to_equal(true)
+                index = index + 1
+            expect(dir_remove_all(root)).to_equal(true)
 
     it "caches llc version probes on disk while honoring NOCACHE and matching capabilities":
         val cache_dir = _bvg_temp_dir("llc-cache")
