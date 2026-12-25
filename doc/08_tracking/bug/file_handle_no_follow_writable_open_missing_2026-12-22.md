@@ -1,6 +1,6 @@
 # `FileHandle` has no no-follow open for writing
 
-**Status:** OPEN (P3)
+**Status:** CLOSED (P3) — fixed 2026-12-25 (`FileMode.ReadWriteExistingNoFollow` / `FileMode.ReadOnlyExistingNoFollow`, modes 4 & 5 in C/Rust/interpreter runtimes, and `FileBlockDevice._file_bd_open`)
 **Date:** 2026-12-22
 
 `FileBlockDevice.open` checks that the path is a regular file and then opens it with

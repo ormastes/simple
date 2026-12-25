@@ -1,0 +1,135 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention tests for PureDatabase WAL folding across restarts and ratios
+
+Prevents regressions of ui_access_store_log_is_replayed_at_every_start_2026-12-25:
+- Repeated unclosed runs keep WAL size bounded and compact on restart.
+- Larger images (>16 KiB) do not trigger premature image rewrites on a tiny WAL append.
+- A read-only directory still opens a database cleanly when best-effort fold cannot write.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, file_size_signed, getpid, time_now_unix_micros, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write}
+
+fn _temp_path(tag: text) -> text:
+    "/tmp/pure_db_wal_prev_{getpid()}_{time_now_unix_micros()}_{tag}.sdb"
+
+fn _cleanup(path: text):
+    for f in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(f):
+            file_delete(f)
+
+fn _wal_size(path: text) -> i64:
+    val wal = path + ".wal"
+    if not file_exists(wal):
+        return 0
+    val sz = file_size_signed(wal)
+    if sz < 0: 0 else: sz
+
+describe "PureDatabase WAL folding prevention invariants":
+    it "keeps WAL bounded across repeated unclosed process cycles":
+        val path = _temp_path("unclosed_cycles")
+        _cleanup(path)
+
+        var init = PureDatabase.open(path).unwrap()
+        init.exec_sql("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)").unwrap()
+        init.put("kv", [DbValue.Text(value: "a"), DbValue.Text(value: "0")]).unwrap()
+        init.close().unwrap()
+
+        val pad = "p".repeat(300)
+        var cycle: i64 = 0
+        var max_wal_after_cycle: i64 = 0
+        while cycle < 6:
+            var db = PureDatabase.open(path).unwrap()
+            var step_i: i64 = 0
+            while step_i < 25:
+                db.update_value_by_key("kv", "k", DbValue.Text(value: "a"), "v", DbValue.Text(value: "{cycle}_{step_i}_{pad}")).unwrap()
+                step_i = step_i + 1
+            # Simulate kill without close().
+            val cur = _wal_size(path)
+            if cur > max_wal_after_cycle:
+                max_wal_after_cycle = cur
+            cycle = cycle + 1
+
+        # Across 150 total updates (~55 KiB of WAL traffic) without close(), WAL never grew past 32 KiB.
+        expect(max_wal_after_cycle).to_be_less_than(32768)
+        var verify = PureDatabase.open(path).unwrap()
+        val got = verify.get("kv", "k", DbValue.Text(value: "a")).unwrap()
+        expect(got.is_some()).to_equal(true)
+        expect(got.unwrap().get("v").unwrap().to_text().starts_with("5_24_")).to_equal(true)
+        verify.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+        _cleanup(path)
+
+    it "does not fold prematurely during writes when WAL is smaller than a large image":
+        val path = _temp_path("large_image_ratio")
+        _cleanup(path)
+
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.exec_sql("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)").unwrap()
+        val big_row = "m".repeat(4000)
+        var r: i64 = 0
+        while r < 10:
+            db.put("blobs", [DbValue.Integer(value: r), DbValue.Text(value: "{r}_{big_row}")]).unwrap()
+            r = r + 1
+        db.checkpoint().unwrap()
+        val image_size = file_size_signed(path)
+        expect(image_size).to_be_greater_than(40000)
+        db.close().unwrap()
+
+        # Reopen in auto-checkpoint mode and append ~20 KiB (>16 KiB floor, but < image_size).
+        var writer = PureDatabase.open(path).unwrap()
+        var w: i64 = 0
+        while w < 5:
+            writer.update_value_by_key("blobs", "id", DbValue.Integer(value: 0), "body", DbValue.Text(value: "u_{w}_{big_row}")).unwrap()
+            w = w + 1
+        val wal_mid = _wal_size(path)
+        expect(wal_mid).to_be_greater_than(16384)
+        expect(wal_mid).to_be_less_than(image_size)
+        writer.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+        _cleanup(path)
+
+    it "still opens cleanly when a database with a >16 KiB WAL sits in a read-only directory":
+        val dir = "/tmp/pure_db_ro_dir_{getpid()}_{time_now_unix_micros()}"
+        val path = dir + "/ro.sdb"
+        val (_o1, _e1, mk) = process_run("mkdir", ["-p", dir])
+        expect(mk).to_equal(0)
+
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.exec_sql("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)").unwrap()
+        db.put("t", [DbValue.Text(value: "k1"), DbValue.Text(value: "v0")]).unwrap()
+        db.checkpoint().unwrap()
+        val pad = "r".repeat(220)
+        var i: i64 = 0
+        while i < 10:
+            db.update_value_by_key("t", "k", DbValue.Text(value: "k1"), "v", DbValue.Text(value: "{pad}_{i}")).unwrap()
+            db.commit_wal().unwrap()
+            i = i + 1
+        val raw = file_read(path + ".wal")
+        val lines = raw.split("\n")
+        var out: [text] = [lines[0]]
+        var n: i64 = 0
+        while n < 70:
+            val body_idx = 1 + (n % 10)
+            if body_idx < lines.len() and lines[body_idx].starts_with("TX|"):
+                out.push(lines[body_idx])
+            n = n + 1
+        expect(file_atomic_write(path + ".wal", out.join("\n") + "\n")).to_equal(true)
+        expect(_wal_size(path)).to_be_greater_than(16384)
+
+        # Make directory read-only so open()'s best-effort fold cannot write/lock.
+        val (_o2, _e2, ch1) = process_run("chmod", ["555", dir])
+        expect(ch1).to_equal(0)
+        var opened = PureDatabase.open(path).unwrap()
+        val got = opened.get("t", "k", DbValue.Text(value: "k1")).unwrap()
+        expect(got.is_some()).to_equal(true)
+        expect(got.unwrap().get("v").unwrap().to_text().ends_with("_9")).to_equal(true)
+
+        val (_o3, _e3, ch2) = process_run("chmod", ["755", dir])
+        expect(ch2).to_equal(0)
+        val _ = process_run("rm", ["-rf", dir])
