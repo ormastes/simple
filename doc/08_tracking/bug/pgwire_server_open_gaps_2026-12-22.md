@@ -28,9 +28,15 @@ acknowledged commits survived `kill -9` in three of three rounds).
 ## 2. Missing protocol features
 
 - TLS: SSLRequest is answered with `N`. Statements and data are plaintext.
+  A trial on 2026-12-23 put the pure-Simple TLS 1.3 server behind a native test
+  program (not in the repository): Node and Go completed the handshake with
+  X25519, but the echoed data arrived as zeros, and a client that offers only
+  P-256 was refused. So it cannot carry the protocol yet.
 - `SET`, `SHOW` (except `SHOW server_stats`), `pg_catalog` and COPY.
-- CancelRequest is counted but not acted on: one loop runs each statement to its
-  end, so a request is not seen before then.
+- Cancelling (done on 2026-12-24) works between rows of a SELECT, UPDATE or
+  DELETE and between statements. CREATE INDEX, writing a commit to disk and
+  sending a result run to their end. When all connections are in use, a cancel
+  sent after an SSLRequest is refused; a plain CancelRequest works.
 - Per-user permissions are all or read-only; none per table.
 - A decimal value can be announced as int8: `sum` over an INTEGER column that
   also holds decimals, and arithmetic on parameters alone (`SELECT $1 + 1`).
@@ -69,7 +75,7 @@ completely for that reason: `database_owner` (1), `dispatch_gate` (2),
 `scalar_frontend_contract` (8), `scalar_parallel_admission_contract` (4),
 `scalar_runtime_abi` (1), `scalar_worker_config_contract` (2). Also
 `daemon_entry_contract` (6), which demands source text for that server,
-including a `0.0.0.0:5432` listener. In `secure_pgwire_server_spec`, 5 of 11
+including a `0.0.0.0:5432` listener. In `secure_pgwire_server_spec`, 4 of 11
 cases still fail: 2 need `PgDatabaseOwner`, 1 needs an independent client in
-the test environment and 2 state missing features (cancellation, TLS).
+the test environment and 1 states a missing feature (TLS).
 An owner has to decide between implementing that design and removing the specs.
