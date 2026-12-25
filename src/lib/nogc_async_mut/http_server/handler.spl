@@ -28,6 +28,7 @@ use std.http_server.types.{
 }
 use std.http_server.response.{build_error}
 use std.http_server.static_file.{StaticFileHandler}
+use std.http_server.ws_endpoint.{WsEndpoint, ws_endpoint_fault}
 
 # ============================================================================
 # Content Handler Trait
@@ -54,13 +55,15 @@ class HandlerRegistry:
     static_handler: StaticFileHandler?
     custom_handlers: Dict<text, fn(HttpRequestData, LocationConfig) -> HttpResponseData>
     async_handlers: Dict<text, fn(i64, i64, HttpRequestData, LocationConfig) -> bool>
+    websockets: Dict<text, WsEndpoint>
 
     static fn new() -> HandlerRegistry:
         """Create an empty registry."""
         HandlerRegistry(
             static_handler: None,
             custom_handlers: {},
-            async_handlers: {}
+            async_handlers: {},
+            websockets: {}
         )
 
     me set_static_handler(handler: StaticFileHandler):
@@ -86,6 +89,17 @@ class HandlerRegistry:
         is delivered later on the completion channel, not returned here.
         """
         self.async_handlers[name] = submit
+
+    pub me register_websocket(name: text, endpoint: WsEndpoint) -> Result<(), text>:
+        """Serve the locations of handler_type `name` to WebSocket clients. Each
+        worker has its own clients and its own ticks. Err: not registered."""
+        val fault = ws_endpoint_fault(endpoint)
+        if fault != "":
+            return Err(fault)
+        if name == "" or name == "static" or self.custom_handlers.contains_key(name) or self.async_handlers.contains_key(name):
+            return Err("the name '{name}' is taken")
+        self.websockets[name] = endpoint
+        Ok(())
 
     fn has_async(name: text) -> bool:
         """True when `name` is registered as an async handler."""
@@ -127,6 +141,9 @@ class HandlerRegistry:
                 if self.custom_handlers.contains_key(handler_type):
                     val h = self.custom_handlers[handler_type]
                     return h(request, location)
+                if self.websockets.contains_key(handler_type):
+                    # HTTP/1.1 does not come here for them.
+                    return build_error(501, "WebSocket needs HTTP/1.1")
                 return build_error(501, "No handler registered for type: {handler_type}")
 
 # ============================================================================

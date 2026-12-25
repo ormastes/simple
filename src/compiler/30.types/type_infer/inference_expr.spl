@@ -19,6 +19,7 @@ use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
 use compiler.hir.hir_definitions.{HirExpr, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction}
 use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
 use compiler.traits.traits.*
@@ -80,6 +81,14 @@ impl HmInferContext:
             check(42, text)                  => Err (type mismatch)
         """
         val span = expr.span
+        if hir_kind_has_arms_v1(expr.kind):
+            match self.resolve(expected).kind:
+                case HirTypeKind.Bool:
+                    # Each arm in a bool place is a bool place: `x.?` asks there
+                    # whether x is present, whatever its payload.
+                    if val read_arms = exists_arms_typed_v1(expr, HirType(kind: HirTypeKind.Bool, span: span)):
+                        return self.check_expr(read_arms, expected)
+                case _: pass
 
         # Special case: Lambda with expected function type
         # Propagate parameter types from expected into lambda
@@ -139,9 +148,7 @@ impl HmInferContext:
                             i = i + 1
 
                         # Check body against expected return type
-                        self.lambda_depth = self.lambda_depth + 1
-                        val body_result = self.check_expr(body, return_type)
-                        self.lambda_depth = self.lambda_depth - 1
+                        val body_result = self.infer_lambda_body_v1(body, Some(return_type))
                         match body_result:
                             case Ok(_):
                                 self.exit_level()
@@ -787,6 +794,46 @@ impl HmInferContext:
                 self.report_optional_key_declaration("{fn_.name}({param.name})", param.type_, param.span)
             self.report_optional_key_declaration("{fn_.name} ->", fn_.return_type, fn_.span)
 
+    me note_some_of_optional_v1(site: text, value: HirExpr, declared: HirType):
+        """`Some(x)` with an `x: U?` in a place of type `U?`: the value is already
+        optional. `[W-SOME-OF-OPTIONAL]` counts the places before that is an
+        error; until then `x` is stored. A written `U??` and the `T?` of a
+        generic that gets a `T` keep both levels, `Some(nil)` is absence."""
+        match value.kind:
+            case Call(callee, args, _):
+                val is_some = match callee.kind:
+                    case NamedVar(_, name): name == "Some"
+                    case _: false
+                if not is_some or args.len() != 1: return
+                val slot = self.optional_key_inner(declared)
+                if slot.is_none(): return
+                val payload: HirType = slot.unwrap()
+                match payload.kind:
+                    case Optional(_) | Any | Infer(_, _) | Error: return
+                    case _: ()
+                val given: HirExpr = args[0].value
+                if self.narrowing.is_present(local_symbol_id_v1(given)): return
+                # A second look at the argument: its other messages are there already.
+                val mark = self.errors.len()
+                val found = self.synthesize_expr(given)
+                self.keep_census_since_v1(mark)
+                match found:
+                    case Ok(given_type):
+                        val held = self.optional_key_inner(given_type)
+                        if held.is_none(): return
+                        val inner: HirType = held.unwrap()
+                        match inner.kind:
+                            case Optional(_) | Infer(_, _) | Error: return
+                            case _: ()
+                        if not self.option_payload_fits_v1(inner, payload): return
+                        var at = value.span
+                        if at.line <= 0:
+                            if val statement = self.statement_span: at = statement
+                        val place = if site == "": "value" elif site.starts_with("element"): "element" else: site
+                        self.report_array_elem_message("[W-SOME-OF-OPTIONAL] ({place}) the value given to `Some` is already optional, of type `{self.nil_compare_type_name(inner)}?`, in function `{self.current_fn_name}`: write it without `Some`; this becomes an error", at)
+                    case Err(_): ()
+            case _: ()
+
     me note_option_into_plain_v1(site: text, value: HirExpr, given: HirType, declared: HirType):
         """Decision 34 (2026-12-24): a value declared `T?` does not go into a
         place of type `T` unopened. `[W-OPTION-INTO-PLAIN]` counts the places
@@ -795,6 +842,7 @@ impl HmInferContext:
         here; a `var`, a field and an index never do. Not reported: the direct
         result of `pop`/`first`/`last`/`get` (decision 21) and a number, text
         or name of another type, which the generic mismatch covers."""
+        self.note_some_of_optional_v1(site, value, declared)
         # Every value that enters a place comes here: leave at once for a type
         # that is plainly not optional.
         match given.kind:
@@ -842,6 +890,51 @@ impl HmInferContext:
             self.note_option_into_plain_v1("branch", branch.value, given, declared)
             if self.branch_return: self.note_return_type_v1(branch.value, given, declared)
 
+    me note_option_operand_v1(op: HirBinOp, value: HirExpr, given: HirType):
+        """`o + 1` with `o: T?` reads the `T` and stops the program when it is
+        absent (decision 34). `[W-OPTION-OPERAND]` counts these places before
+        that is an error. Not reported: an operand proven present, and an
+        accessor of an array, whose untested result is the element (decision
+        21); `d.get(k)` is a `T?` like any other."""
+        val sign = match op:
+            case Add: "+"
+            case Sub: "-"
+            case Mul: "*"
+            case Div: "/"
+            case Mod: "%"
+            case Pow: "**"
+            case Lt: "<"
+            case LtEq: "<="
+            case Gt: ">"
+            case GtEq: ">="
+            case BitAnd: "&"
+            case BitOr: "|"
+            case BitXor: "^"
+            case Shl: "<<"
+            case Shr: ">>"
+            case _: ""
+        if sign != "": self.note_option_read_v1(sign, value, given)
+
+    me note_option_read_v1(sign: text, value: HirExpr, given: HirType):
+        """The same for `-o`, `~o` and a bound of `a..b`."""
+        match given.kind:
+            case Optional(_) | Infer(_, _): pass
+            case Named(_, type_args):
+                if type_args.len() != 1: return
+            case _: return
+        val inner = self.optional_key_inner(given)
+        if inner.is_none(): return
+        if self.narrowing.is_present(local_symbol_id_v1(value)): return
+        if val container = self.container_read_type_v1(value):
+            match container.kind:
+                case Dict(_, _): pass
+                case _: return
+        var at = value.span
+        if at.line <= 0:
+            if val statement = self.statement_span: at = statement
+        val payload: HirType = inner.unwrap()
+        self.report_array_elem_message("[W-OPTION-OPERAND] an operand of `{sign}` has the type `{self.nil_compare_type_name(payload)}?` in function `{self.current_fn_name}`: the program stops here when it is absent, and this becomes an error; open it (`if val v = x`, `x ?? default`, `x.unwrap()`)", at)
+
     fn option_payload_fits_v1(payload: HirType, target: HirType) -> bool:
         match payload.kind:
             case HirTypeKind.Int(_, _):
@@ -853,21 +946,26 @@ impl HmInferContext:
         tag != "" and tag == self.option_arg_kind_tag(target)
 
     me option_from_container_v1(value: HirExpr) -> bool:
+        self.container_read_type_v1(value).is_some()
+
+    me container_read_type_v1(value: HirExpr) -> HirType?:
+        """The container whose `pop`/`first`/`last`/`get` gave `value`."""
         match value.kind:
-            case Var(symbol): self.container_read_locals.contains_key(symbol.id)
-            case NamedVar(symbol, _): self.container_read_locals.contains_key(symbol.id)
+            case Var(symbol): self.container_read_locals.get(symbol.id)
+            case NamedVar(symbol, _): self.container_read_locals.get(symbol.id)
             case MethodCall(receiver, method, _, _):
-                if not (method == "pop" or method == "first" or method == "last" or method == "get"): return false
+                if not ["pop", "first", "last", "get", "min", "max"].contains(method): return None
                 val mark = self.errors.len()
                 val receiver_ty = self.synthesize_expr(receiver)
                 self.keep_census_since_v1(mark)
                 match receiver_ty:
                     case Ok(ty):
-                        match self.resolve(ty).kind:
-                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: true
-                            case _: false
-                    case Err(_): false
-            case _: false
+                        val held: HirType = self.resolve(ty)
+                        match held.kind:
+                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: Some(held)
+                            case _: None
+                    case Err(_): None
+            case _: None
 
     fn imported_record_type_v1(value: HirExpr) -> HirType?:
         """The type of `P(..)` for an imported struct or class `P`, whose check
@@ -894,7 +992,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -1351,6 +1449,7 @@ impl HmInferContext:
         does not leave the function."""
         if self.lambda_depth > 0: return
         val written: HirType = self.written_return_type ?? declared
+        self.note_some_of_optional_v1("return", value, written)
         if not self.return_type_differs_v1(given, written): return
         val plain = ["int", "float", "bool", "text"]
         val is_plain = plain.contains(self.return_type_tag_v1(self.resolve(given))) and plain.contains(self.return_type_tag_v1(self.resolve(written)))
@@ -1388,6 +1487,60 @@ impl HmInferContext:
             case Err(_): pass
         self.keep_census_since_v1(mark)
 
+    fn optional_return_text_v1(given: HirType, declared: HirType) -> text:
+        val where_ = if self.lambda_depth > 0: "a lambda in function" else: "function"
+        "optional value of type '{given.kind}' cannot satisfy the non-optional return type '{declared.kind}' of {where_} '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead"
+
+    me infer_lambda_body_v1(body: HirExpr, expected: HirType?) -> Result<HirType, TypeInferError>:
+        """The body of a lambda. A `return` in it leaves the lambda, so it is
+        held against the result the place of the lambda expects, not against
+        that of the function around it. A result nobody has given yet is
+        inferred from the body; the returned values are compared with it
+        afterwards."""
+        val outer_return = self.current_return_type
+        val outer_returns = self.lambda_returns
+        self.current_return_type = expected
+        self.lambda_returns = []
+        self.lambda_depth = self.lambda_depth + 1
+        var known = false
+        var outcome: Result<HirType, TypeInferError> = Ok(HirType(kind: HirTypeKind.Unit, span: body.span))
+        if val wanted = expected:
+            known = self._option_assign_is_non_optional_target(self.resolve(wanted))
+            match self.check_expr(body, wanted):
+                case Ok(_): outcome = Ok(wanted)
+                case Err(e): outcome = Err(e)
+        else:
+            outcome = self.synthesize_expr(body)
+        # With a known result each `return` was checked on the way.
+        if not known:
+            match outcome:
+                case Ok(result): self.check_lambda_returns_v1(body, self.resolve(result))
+                case Err(_): pass
+        self.lambda_depth = self.lambda_depth - 1
+        self.lambda_returns = outer_returns
+        self.current_return_type = outer_return
+        outcome
+
+    me check_lambda_returns_v1(body: HirExpr, result: HirType):
+        """Refuse a returned `T?` where the lambda gives a plain value: its last
+        value, or without one another `return`."""
+        val ends_in_return = match body.kind:
+            case Return(_): true
+            case Block(block): definitely_terminates(block)
+            case _: false
+        var plain: HirType? = None
+        if not ends_in_return and self._option_assign_is_non_optional_target(result):
+            plain = Some(result)
+        elif ends_in_return:
+            for given in self.lambda_returns:
+                val other = self.resolve(given)
+                if self._option_assign_is_non_optional_target(other): plain = Some(other)
+        if val declared = plain:
+            for given in self.lambda_returns:
+                val returned = self.resolve(given)
+                if self._option_assign_unwrap_inner(returned).is_some():
+                    self.error(TypeInferError.Other(self.optional_return_text_v1(returned, declared), given.span))
+
     me infer_return_expr(value: HirExpr?, span: Span) -> Result<HirType, TypeInferError>:
         """Infer a `return` statement and check it against the enclosing
         function's declared return type.
@@ -1403,6 +1556,7 @@ impl HmInferContext:
             case Some(v):
                 match self.synthesize_expr(v):
                     case Ok(value_ty):
+                        if self.lambda_depth > 0: self.lambda_returns.push(HirType(kind: value_ty.kind, span: v.span))
                         val declared_opt = self.current_return_type
                         if declared_opt.is_some():
                             val declared = self.resolve(declared_opt.unwrap())
@@ -1418,7 +1572,7 @@ impl HmInferContext:
                                     val is_non_opt_declared = self._option_assign_is_non_optional_target(declared)
                                     if is_opt_ret and is_non_opt_declared:
                                         self.error(TypeInferError.Other(
-                                            "optional value of type '{resolved_value.kind}' cannot satisfy the non-optional return type '{declared.kind}' of function '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead",
+                                            self.optional_return_text_v1(resolved_value, declared),
                                             v.span))
                                         # Yield the declared type so the
                                         # enclosing body-vs-return-type
@@ -1705,6 +1859,8 @@ impl HmInferContext:
                                 # Report it here with the declared type and a span;
                                 # the generic unification mismatch that used to fire
                                 # carried span 0:0 and named neither rule nor type.
+                                self.note_option_operand_v1(op, left, left_ty)
+                                self.note_option_operand_v1(op, right, right_ty)
                                 val mixed_sign_code = match op:
                                     case Div: 1
                                     case Mod: 2
@@ -1746,7 +1902,10 @@ impl HmInferContext:
                     case Ok(operand_ty):
                         if op == HirUnaryOp.Not:
                             self.reject_optional_bool_condition_v1(operand, operand_ty)
-                        self.infer_unary_op(op, operand_ty, span)
+                        val sign = if op == HirUnaryOp.Neg: "-" elif op == HirUnaryOp.BitNot: "~" else: ""
+                        if sign == "": return self.infer_unary_op(op, operand_ty, span)
+                        self.note_option_read_v1(sign, operand, operand_ty)
+                        self.infer_unary_op(op, self.optional_key_inner(operand_ty) ?? operand_ty, span)
                     case Err(e): Err(e)
 
             # Function calls (with bidirectional type checking for all arguments)
@@ -1790,6 +1949,13 @@ impl HmInferContext:
                         val _ = self.errors.pop()
                         if self.error_fn_names.len() > self.errors.len():
                             val _ = self.error_fn_names.pop()
+                    if method == "__plus_merge__" and args.len() == 1:
+                        # The parser's spelling of `x = x + y`.
+                        val merge_mark = self.errors.len()
+                        val sides = (self.synthesize_expr(receiver), self.synthesize_expr(args[0].value))
+                        self.keep_census_since_v1(merge_mark)
+                        if val receiver_ty = sides.0.ok(): self.note_option_operand_v1(HirBinOp.Add, receiver, receiver_ty)
+                        if val added_ty = sides.1.ok(): self.note_option_operand_v1(HirBinOp.Add, args[0].value, added_ty)
                     self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access
@@ -2047,9 +2213,7 @@ impl HmInferContext:
                     param_types = param_types.push(param_ty)
                     self.bind_mono(p.name, param_ty)
 
-                self.lambda_depth = self.lambda_depth + 1
-                val body_result = self.synthesize_expr(body)
-                self.lambda_depth = self.lambda_depth - 1
+                val body_result = self.infer_lambda_body_v1(body, None)
                 match body_result:
                     case Ok(body_ty):
                         self.exit_level()
@@ -2114,11 +2278,11 @@ impl HmInferContext:
                 if start.?:
                     match self.synthesize_expr(start.unwrap()):
                         case Err(e): return Err(e)
-                        case _: pass
+                        case Ok(start_ty): self.note_option_read_v1("..", start.unwrap(), start_ty)
                 if end.?:
                     match self.synthesize_expr(end.unwrap()):
                         case Err(e): return Err(e)
-                        case _: pass
+                        case Ok(end_ty): self.note_option_read_v1("..", end.unwrap(), end_ty)
                 val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: span)
                 Ok(HirType(kind: HirTypeKind.Slice(int_ty), span: span))
 
@@ -2133,7 +2297,10 @@ impl HmInferContext:
                         val resolved_base = self.resolve(base_ty)
                         if expr.implicit_option_binding and self.if_val_type_is_never_absent(resolved_base):
                             self.report_array_elem_message("warning[SPL-PAT-001]: `if val x = e` / `while val x = e` expects Option<T>, found '{self.nil_compare_type_name(resolved_base)}' in function '{self.current_fn_name}': the value is never nil, so the test is always true; bind it directly (`val x = e`), or make the value `T?` if absence is intended", base.span)
-                        if self._option_assign_unwrap_inner(resolved_base).is_some():
+                        if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool:
+                            # In a bool place it is the presence.
+                            Ok(expr.type_)
+                        elif self._option_assign_unwrap_inner(resolved_base).is_some():
                             Ok(resolved_base)
                         else:
                             Ok(HirType(kind: HirTypeKind.Optional(resolved_base), span: span))

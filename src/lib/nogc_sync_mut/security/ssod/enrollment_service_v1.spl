@@ -25,7 +25,28 @@ use std.common.contracts.security.provider_v1.{KeyPurpose}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
 use std.nogc_sync_mut.security.providers.registry_v1.{verify_purpose_signature}
-use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_MAX_DEVICES_V1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_random_bytes_v1}
+
+# Live enrolments are bounded per principal and in total; each one expires.
+val _MAX_PER_PRINCIPAL: i64 = 16
+val _MAX_TOTAL: i64 = 1024
+val _MAX_CHALLENGE_SEC: i64 = 86400
+
+fn _room(owners: [text], principal: text) -> Result<(), text>:
+    var own: i64 = 0
+    for owner in owners:
+        if owner == principal:
+            own = own + 1
+    if own >= _MAX_PER_PRINCIPAL or owners.len() as i64 >= _MAX_TOTAL:
+        return Err("temporarily_unavailable: too many open enrollments")
+    Ok(())
+
+# An approved device has no end, so their number needs one.
+fn _device_room(store: AuthorityStoreV1) -> Result<(), text>:
+    if store.devices.len() as i64 >= SSOD_MAX_DEVICES_V1:
+        return Err("too many approved devices: {SSOD_MAX_DEVICES_V1} is the maximum")
+    Ok(())
 
 pub fn device_key_fingerprint(pubkey_bytes: [u8]) -> text:
     sha256_text(bytes_to_hex(pubkey_bytes))
@@ -55,10 +76,18 @@ pub fn begin_device_enrollment(
     if requested_role == "":
         return Err("requested_role is required")
 
+    if challenge_ttl_sec <= 0 or challenge_ttl_sec > _MAX_CHALLENGE_SEC or now_sec < 0 or now_sec > 9223372036854775807 - challenge_ttl_sec:
+        return Err("enrollment expiry is out of range")
+    store.drop_ended_enrollments_v1(now_sec)
+    var owners: [text] = []
+    for open_tx in store.challenges.keys():
+        if not store.consumed_challenges.contains_key(open_tx):
+            owners.push(store.challenges[open_tx].principal.value)
+    _room(owners, session.principal.value)?
     val tx_id = store.next_id("enroll-tx")
     val pub_hex = bytes_to_hex(device_pubkey)
     val fp = device_key_fingerprint(device_pubkey)
-    val nonce_hex = sha256_text("{tx_id}|{fp}|{now_sec}")
+    val nonce_hex = bytes_to_hex(ssod_random_bytes_v1(32)?)
     val challenge = EnrollmentChallengeV1(
         tx_id: tx_id,
         realm: RealmId(value: store.realm),
@@ -70,6 +99,7 @@ pub fn begin_device_enrollment(
         expires_at_sec: now_sec + challenge_ttl_sec
     )
     store.challenges[tx_id] = challenge
+    store.mark_v1("challenge/" + tx_id)
     Ok(challenge)
 
 pub fn complete_device_enrollment(
@@ -102,10 +132,21 @@ pub fn complete_device_enrollment(
     if not verify_purpose_signature(presented_pubkey, KeyPurpose.DeviceEnrollment, payload, challenge_signature):
         return Err("enrollment possession signature invalid")
 
+    if not auto_approve:
+        store.drop_ended_enrollments_v1(now_sec)
+        var owners: [text] = []
+        for waiting in store.pending_devices.keys():
+            owners.push(store.pending_devices[waiting].principal.value)
+        _room(owners, ch.principal.value)?
+    else:
+        _device_room(store)?
+
     # Single-use consumption
     store.consumed_challenges[tx_id] = true
+    store.mark_v1("consumed/" + tx_id)
 
     val dev_id = store.next_id("dev")
+    # Ends every live session: a session is bound to the policy revision.
     store.policy_revision = store.policy_revision + 1
     val status = if auto_approve: EnrollmentStatusV1.Approved else: EnrollmentStatusV1.PendingApproval
     val receipt = EnrollmentReceiptV1(
@@ -121,18 +162,33 @@ pub fn complete_device_enrollment(
     )
     if auto_approve:
         store.devices[dev_id] = receipt
+        store.mark_v1("device/" + dev_id)
+    else:
+        store.pending_devices[dev_id] = receipt
+        store.mark_v1("pending/" + dev_id)
     Ok(receipt)
 
 pub fn approve_pending_enrollment(
     mut store: AuthorityStoreV1,
-    pending: EnrollmentReceiptV1,
+    presented: EnrollmentReceiptV1,
     approver_principal: PrincipalId,
     now_sec: i64
 ) -> Result<EnrollmentReceiptV1, text>:
+    store.drop_ended_enrollments_v1(now_sec)
+    # The authority's own record decides. A presented receipt only names it.
+    val device_key = presented.device_id.value
+    if not store.pending_devices.contains_key(device_key):
+        return Err("no pending enrollment is recorded for this device")
+    val pending = store.pending_devices[device_key]
+    if presented.principal.value != pending.principal.value or presented.role != pending.role or
+            presented.device_pubkey_hex != pending.device_pubkey_hex or presented.realm.value != pending.realm.value:
+        return Err("presented enrollment does not match the recorded one")
     # Separate approver role check: self-approval of pending registration is forbidden.
     if approver_principal.value == "" or approver_principal.value == pending.principal.value:
         return Err("separate approver principal required (self-approval forbidden)")
+    _device_room(store)?
     store.policy_revision = store.policy_revision + 1
+    store.mark_v1("meta")
     val approved = EnrollmentReceiptV1(
         device_id: pending.device_id,
         realm: pending.realm,
@@ -144,5 +200,8 @@ pub fn approve_pending_enrollment(
         trust_revision: store.policy_revision,
         issued_at_sec: now_sec
     )
-    store.devices[approved.device_id.value] = approved
+    store.devices[device_key] = approved
+    store.pending_devices.remove(device_key)
+    store.mark_v1("device/" + device_key)
+    store.mark_v1("pending/" + device_key)
     Ok(approved)

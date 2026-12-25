@@ -118,7 +118,7 @@ fn _cb_payload_available(data: [u8], offset: i64, hdr_consumed: i64, blen: i64) 
     val payload_start = offset + hdr_consumed
     if payload_start < 0 or payload_start > data.len():
         return false
-    payload_start + blen <= data.len()
+    blen <= data.len() - payload_start
 
 # ============================================================================
 # Internal big-endian integer helpers
@@ -491,7 +491,7 @@ fn cbor_decode_int(data: [u8], offset: i64) -> list:
     val major = r[0]
     val raw = r[2]
     val consumed = r[3]
-    if consumed == 0:
+    if consumed == 0 or raw < 0:  # an i64 cannot hold 2^63 or more
         return [-1, 0]
     if major == 0:
         return [raw, consumed]
@@ -590,14 +590,26 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
     and tagged values.
 
     On error (e.g., truncated data), returns (CborValue.Null, offset) —
-    i.e., no progress is made.
+    i.e., no progress is made. More than 128 levels of arrays, maps and tags
+    are an error.
     """
+    _cb_decode_within(data, offset, 128)
+
+fn _cb_decode_within(data: [u8], offset: i64, levels: i64) -> (CborValue, i64):
     val r = cbor_decode_type(data, offset)
     val major = r[0]
     val raw_val = r[2]
     val hdr_consumed = r[3]
 
     if hdr_consumed == 0:
+        return (CborValue.Null, offset)
+    # An i64 cannot hold 2^63 or more. Major type 7 has the bits of a float.
+    if major != 7 and raw_val < 0:
+        return (CborValue.Null, offset)
+    if major >= 4 and major <= 6 and levels <= 0:
+        return (CborValue.Null, offset)
+    # An item has at least one byte.
+    if (major == 4 or major == 5) and raw_val > data.len():
         return (CborValue.Null, offset)
 
     # Major type 0: unsigned integer
@@ -630,7 +642,7 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
         var pos = offset + hdr_consumed
         var idx = 0
         while idx < count:
-            val item_result = cbor_decode(data, pos)
+            val item_result = _cb_decode_within(data, pos, levels - 1)
             val item_val = item_result.0
             val item_end = item_result.1
             if item_end == pos:
@@ -648,12 +660,12 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
         var pos = offset + hdr_consumed
         var idx = 0
         while idx < pair_count:
-            val key_result = cbor_decode(data, pos)
+            val key_result = _cb_decode_within(data, pos, levels - 1)
             val key_val = key_result.0
             val key_end = key_result.1
             if key_end == pos:
                 return (CborValue.Null, offset)
-            val val_result = cbor_decode(data, key_end)
+            val val_result = _cb_decode_within(data, key_end, levels - 1)
             val val_val = val_result.0
             val val_end = val_result.1
             if val_end == key_end:
@@ -666,7 +678,7 @@ fn cbor_decode(data: [u8], offset: i64) -> (CborValue, i64):
     # Major type 6: tag
     if major == 6:
         val tag_number = raw_val
-        val tagged_result = cbor_decode(data, offset + hdr_consumed)
+        val tagged_result = _cb_decode_within(data, offset + hdr_consumed, levels - 1)
         val tagged_val = tagged_result.0
         val tagged_end = tagged_result.1
         if tagged_end == offset + hdr_consumed:

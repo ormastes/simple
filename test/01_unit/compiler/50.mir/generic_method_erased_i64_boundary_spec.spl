@@ -12,8 +12,8 @@
 # native_generic_payload_encoding_2026-11-15.md M2 "known_wrong" rows).
 #
 # A `Dict<K, T>` holds TAGGED words: concrete code boxes on write
-# (rt_value_int_wide) and an erased method body decodes on read
-# (rt_value_as_int_wide). The method's own write `self.hash[k] = value`
+# (rt_value_int_wide); an erased method body hands the word on
+# and the caller, which knows T, decodes it (rt_value_as_int_wide; since #20767). The method's own write `self.hash[k] = value`
 # must therefore store the same tagged word, otherwise the read divides the
 # raw value by 8 (9000000000 -> 1125000000, 7 -> 0).
 #
@@ -107,7 +107,8 @@ describe "generic-class method: erased <-> concrete i64 Dict<K, T> boundary":
 
     it "the erased read decodes the stored word exactly once":
         val s = shape(PROBE)
-        expect(count_calls(function_body(s.ir, "Store.get"), "rt_value_as_int_wide")).to_equal(1)
+        expect(count_calls(function_body(s.ir, "Store.get"), "rt_value_as_int_wide")).to_equal(0)
+        expect(count_calls(function_body(s.ir, "probe"), "rt_value_as_int_wide")).to_equal(1)
 
     it "the write path encodes the KEY and the VALUE (method body or its caller)":
         # Measured 2026-11-17 (bin/simple.exe 11-17 07:54): Store.set emits ONE
@@ -119,7 +120,7 @@ describe "generic-class method: erased <-> concrete i64 Dict<K, T> boundary":
             count_calls(function_body(s.ir, "probe"), "rt_value_int_wide")
         expect(encodes).to_equal(2)
 
-    it "caller does not double-decode Result<T, text> Ok payload on Store<i64>":
+    it "the caller decodes the Result<T, text> Ok payload of Store<i64> once":
         val typed_probe = "fn probe(v: i64) -> i64:\n" +
             "    val h: Dict<i64, i64> = {}\n" +
             "    var s = Store(hash: h)\n" +
@@ -132,7 +133,7 @@ describe "generic-class method: erased <-> concrete i64 Dict<K, T> boundary":
         val s = shape(typed_probe)
         expect(s.errors.len()).to_equal(0)
         expect(count_calls(function_body(s.ir, "probe"), "rt_value_int_wide")).to_equal(1)
-        expect(count_calls(function_body(s.ir, "probe"), "rt_value_as_int_wide")).to_equal(0)
+        expect(count_calls(function_body(s.ir, "probe"), "rt_value_as_int_wide")).to_equal(1)
 
     it "a T? Optional return (Store.get_opt) keeps caller encode and single decode":
         val opt_src = "class OptStore<T>:\n" +
@@ -157,7 +158,8 @@ describe "generic-class method: erased <-> concrete i64 Dict<K, T> boundary":
         val s = shape_src(opt_src, MODULE + ".spl")
         expect(s.errors.len()).to_equal(0)
         expect(count_calls(function_body(s.ir, "probe_opt"), "rt_value_int_wide")).to_equal(1)
-        expect(count_calls(function_body(s.ir, "probe_opt"), "rt_value_as_int_wide")).to_equal(0)
+        expect(count_calls(function_body(s.ir, "probe_opt"), "rt_value_as_int_wide")).to_equal(1)
+        expect(count_calls(function_body(s.ir, "OptStore.get_opt"), "rt_value_as_int_wide")).to_equal(0)
 
     it "a non-Dict Box<i64>.get() -> T caller keeps raw field word without rt_value_as_int_wide":
         val box_src = "class Box<T>:\n" +

@@ -1,0 +1,67 @@
+# @cover src/compiler/00.common/diagnostics/span_intern_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: `span_intern_v1` transient-scope safety and boundary invariants
+
+Covers active and paused transient scope refusal, pre-interned path lookup
+stability during active and paused scopes, empty/out-of-range id handling,
+and post-scope interning recovery for bug
+`span_intern_path_freed_with_transient_scope_2026-12-24`.
+"""
+
+# @tag: unit, compiler, diagnostics
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span_intern_v1.{
+    span_intern_file_v1,
+    span_file_text_v1,
+    span_intern_file_str_v1,
+    span_intern_count_v1,
+    span_intern_reset_v1
+}
+use std.nogc_async_mut.sffi.transient.{
+    transient_scope_begin,
+    transient_scope_pause,
+    transient_scope_end,
+    transient_array_scope_state_v1
+}
+
+describe "Prevention: span_intern_v1 transient-scope invariants":
+    it "refuses new entries while a transient scope is active but keeps existing lookups":
+        span_intern_reset_v1()
+        val existing_id = span_intern_file_v1("src/compiler/existing.spl")
+        expect(existing_id > 0).to_equal(true)
+        val count_before = span_intern_count_v1()
+
+        expect(transient_scope_begin()).to_equal(true)
+        val active_state = transient_array_scope_state_v1()
+        val new_id = span_intern_file_v1("src/compiler/active_scoped.spl")
+        val new_str = span_intern_file_str_v1("src/compiler/active_scoped.spl")
+        val existing_hit = span_intern_file_v1("src/compiler/existing.spl")
+        val existing_str = span_intern_file_str_v1("src/compiler/existing.spl")
+        val count_during = span_intern_count_v1()
+        expect(transient_scope_pause()).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+
+        expect(active_state != 0).to_equal(true)
+        expect(new_id).to_equal(0)
+        expect(new_str).to_equal("src/compiler/active_scoped.spl")
+        expect(existing_hit).to_equal(existing_id)
+        expect(existing_str).to_equal("src/compiler/existing.spl")
+        expect(count_during).to_equal(count_before)
+
+        # Once the scope closes, the same path can be interned permanently.
+        val after_id = span_intern_file_v1("src/compiler/active_scoped.spl")
+        expect(after_id > existing_id).to_equal(true)
+        expect(span_file_text_v1(after_id)).to_equal("src/compiler/active_scoped.spl")
+        span_intern_reset_v1()
+
+    it "handles empty paths and out-of-range ids safely":
+        span_intern_reset_v1()
+        expect(span_intern_file_v1("")).to_equal(0)
+        expect(span_intern_file_str_v1("")).to_equal("")
+        expect(span_file_text_v1(0)).to_equal("")
+        expect(span_file_text_v1(-1)).to_equal("")
+        expect(span_file_text_v1(9999)).to_equal("")
+        expect(span_intern_count_v1()).to_equal(1)
+        span_intern_reset_v1()

@@ -1,8 +1,8 @@
 """Prevention spec for async_tls_listener_accept_ignores_operation_id_2026-12-25.
 
 Checks repeated timed-out accepts do not accumulate leaked accept ops on the
-shared IoDriver, and that an accept still completes on its own operation id
-even when unrelated completions fire ahead of it on the same driver.
+shared IoDriver, and that an accept leaves the operations of others on the
+same driver alone: their owner still gets the result.
 """
 
 use std.spec
@@ -30,13 +30,13 @@ describe "AsyncTlsListener.accept operation id prevention":
         listener.close()
         driver.close()
 
-    it "matches its own accept op even when an unrelated completion completes first":
+    it "leaves an unrelated completion on the same driver to its owner":
         var driver = IoDriver.new()
         var listener = AsyncTlsListener.bind(driver, "127.0.0.1:0", dummy_config()).unwrap()
         listener.accept_timeout_ms = 500
         listener.handshake_timeout_ms = 200
         val addr = tcp_backend_local_addr(listener.listener_fd).unwrap()
-        val _timer_op = driver.submit_timeout(0)
+        val timer_op = driver.submit_timeout(0)
         val client = TcpStream.connect(addr).unwrap()
         # Close client immediately so server_handshake fails fast after accept succeeds.
         client.close()
@@ -46,6 +46,8 @@ describe "AsyncTlsListener.accept operation id prevention":
             Err(e):
                 # Must fail in handshake (not TimedOut and not reading stdin fd 0).
                 expect(e.kind.to_string() != IoErrorKind.TimedOut.to_string()).to_equal(true)
+        expect(driver.poll_count(8, 1000)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(timer_op)
         expect(driver.flush()).to_equal(0)
         listener.close()
         driver.close()

@@ -1,0 +1,31 @@
+# @cover src/lib/common/net/http_core.spl
+# Builds the fixture with a self-hosted compiler and runs the binary.
+# Set SIMPLE_NATIVE_COMPILER to that compiler; without it the native case is skipped.
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.common.net.http_core.{request_path_form}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val FORM = "/secret/~a%2Fb-%E2%82%AC"
+
+describe "the normal form of a request path":
+    it "is the one the native program has to print":
+        expect(request_path_form("/%73ecret/%7Ea%2fb%2D%e2%82%ac")).to_equal(FORM)
+        expect(request_path_form("/plain/a%zz")).to_equal("/plain/a%zz")
+
+    it "builds and works in a native program":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        if compiler == "":
+            skip("builds and works in a native program", "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
+            return
+        val directory = "build/test/http_path_form_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(directory)).to_equal(true)
+        # The test runner exports itself; a build refuses another producer.
+        val (_out, _err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, "SIMPLE_BIN=" + compiler, compiler, "native-build", "--backend", "llvm",
+            "--threads", "2", "--low-memory", "--entry-closure", "--entry", "test/fixtures/lib/http_path_form/main.spl",
+            "-o", directory + "/probe"], 600000)
+        expect(build_code).to_equal(0)
+        val (native_out, _native_err, native_code) = process_run_timeout("./" + directory + "/probe", [], 20000)
+        expect(dir_remove_all(directory)).to_equal(true)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal(FORM + "\n/plain/a%zz\n")

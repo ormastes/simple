@@ -8,7 +8,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_operators.{narrow_int_wrap}
-use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.hir_definitions.{hir_narrow_int_code, hir_type_is_u64}
 use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
 use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
@@ -29,9 +29,10 @@ use compiler.backend.env.{
     ClassByNameMap,
     ModuleIndexMap,
     ModuleByNameMap,
+    env_is_float,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr, interp_u64_to_text}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -40,7 +41,7 @@ use compiler.backend.spy_hir_interp_hook_v1.{
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_present_inner}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_open_operand, interp_present_inner}
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use compiler.backend.interpreter_places.{interp_opened_base}
@@ -1514,7 +1515,8 @@ pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Va
 # of a `list` has no static kind, so only the value can tell. A kind that is not
 # listed passes: Unit from a body without a value, a char, an opaque pointer.
 # Runs at every call, so it allocates nothing.
-fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
     if not rt_heap_ref_wellformed(declared):
         return false
     match declared.kind:
@@ -1525,8 +1527,9 @@ fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
                 case _: interp_is_no_scalar_v1(value)
         case HirTypeKind.Float(_):
             match value:
-                case Value.Float(_) | Value.Int(_): false
-                case Value.Bool(_): true
+                case Value.Float(_): false
+                # Only an integer from an `any` gets here: it needs a conversion.
+                case Value.Int(_) | Value.Bool(_): true
                 case _: interp_is_no_scalar_v1(value)
         case HirTypeKind.Bool:
             match value:
@@ -1540,11 +1543,34 @@ fn interp_is_no_scalar_v1(value: Value) -> bool:
         case Value.Nil | Value.String(_) | Value.Array(_) | Value.Tuple(_) | Value.Dict(_) | Value.Struct(_, _): true
         case _: false
 
-fn interp_scalar_type_name_v1(declared: HirType) -> text:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_scalar_type_name_v1(declared: HirType) -> text:
     match declared.kind:
         case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
         case HirTypeKind.Float(bits): "f{bits}"
         case _: "bool"
+
+# `value` for a place declared f64 or f32: a text, a bool, nil or a collection
+# ends the program with the line and the status of compiled code. Any other place
+# takes it as it is. An integer that lowering did not cast comes from an `any`; it
+# still converts, until the compiler asks for `as f64` (Fable 2026-12-25).
+pub fn interp_float_place(value: Value, slot: HirType) -> Result<Value, BackendError>:
+    match slot.kind:
+        case HirTypeKind.Float(bits):
+            match value:
+                case Value.Int(held): return Ok(interp_narrow_to_slot(Value.Float(held.to_f64()), slot))
+                case _: ()
+            if interp_scalar_result_mismatch_v1(value, slot):
+                eprint("Runtime error: f{bits} value: text, bool and nil do not convert to f{bits}. Write the value as a float.")
+                return Err(BackendError.control_flow("exit", Some(Value.Int(70))))
+        case _: ()
+    Ok(value)
+
+fn interp_holds_float(slot: HirType) -> bool:
+    match slot.kind:
+        case HirTypeKind.Float(_): true
+        case HirTypeKind.Dict(_, element): env_is_float(element)
+        case _: false
 
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
 pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
@@ -1562,9 +1588,10 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
 
 # True when `init` builds an array whose elements were never stored in a narrow
 # slot. Every other array was narrowed when its elements were stored.
-fn interp_builds_wide_elements(init: HirExpr) -> bool:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_builds_wide_elements(init: HirExpr) -> bool:
     match init.kind:
-        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _): true
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _) | HirExprKind.DictLit(_, _, _): true
         case HirExprKind.MethodCall(_, method, _, _): method == "map"
         case _: false
 
@@ -1576,7 +1603,64 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
         case Value.Float(_): true
         case Value.Array(_): interp_builds_wide_elements(init)
         case Value.Tuple(_): true
+        case Value.Option(present):
+            if val held = present:
+                match held:
+                    case Value.Option(_) | Value.Nil: true
+                    case _: false
+            else:
+                false
         case _: false
+
+# True for a `U?` that is no `U??`, and for a type that holds one. A type
+# parameter can stand for an option: `Some(x)` with an `x: T` keeps its level.
+@allow(primitive_api)  # reason: a yes-or-no question about a type
+pub fn interp_takes_one_level_v1(slot: HirType) -> bool:
+    match slot.kind:
+        case HirTypeKind.Optional(payload):
+            match payload.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: interp_takes_one_level_v1(payload)
+                case HirTypeKind.Named(_, type_args): type_args.len() == 0
+                case _: true
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): interp_takes_one_level_v1(element)
+        case HirTypeKind.Result(ok_slot, err_slot): interp_takes_one_level_v1(ok_slot) or interp_takes_one_level_v1(err_slot)
+        case HirTypeKind.Tuple(slots):
+            for part in slots:
+                if interp_takes_one_level_v1(part): return true
+            false
+        case _: false
+
+# `Some(p)` with a `p: U?` in a place of type `U?` is `p`, so an absent `p` stays
+# absent; `Some(nil)` is absence too (decision 25). Interim, until the type
+# checker refuses it (W-SOME-OF-OPTIONAL). Native: some_of_optional_v1.
+pub fn interp_one_level_v1(value: Value, slot: HirType) -> Value:
+    match slot.kind:
+        case HirTypeKind.Optional(payload):
+            match value:
+                case Value.Option(present):
+                    if val held = present:
+                        match payload.kind:
+                            case HirTypeKind.Optional(_): return backend_value_option_v1(Some(interp_one_level_v1(held, payload)))
+                            case _: ()
+                        match held:
+                            case Value.Option(_) | Value.Nil:
+                                if interp_takes_one_level_v1(slot):
+                                    if held == Value.Nil:
+                                        val absent: Value? = None
+                                        return backend_value_option_v1(absent)
+                                    return held
+                            case _: ()
+                case _: ()
+        case HirTypeKind.Result(ok_slot, err_slot):
+            match value:
+                case Value.Result(ok_value, err_value):
+                    if val held_ok = ok_value:
+                        return backend_value_result_v1(Some(interp_one_level_v1(held_ok, ok_slot)), err_value)
+                    if val held_err = err_value:
+                        return backend_value_result_v1(ok_value, Some(interp_one_level_v1(held_err, err_slot)))
+                case _: ()
+        case _: ()
+    value
 
 # `interp_narrow_to_slot` for an initializer, also inside the array or tuple it
 # builds. An optional slot is left alone: native code keeps the wide value there.
@@ -1584,7 +1668,7 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-            if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
+            if not interp_builds_wide_elements(init) or not (interp_admits_narrow_int_slot(element) or interp_takes_one_level_v1(element)):
                 return value
             match value:
                 case Value.Array(items):
@@ -1607,15 +1691,22 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
         # f32 values only: a narrow integer in a dict or an optional keeps its
         # wide value here, as before.
         case HirTypeKind.Dict(_, dict_value):
+            val one_level = interp_takes_one_level_v1(dict_value)
+            val is_literal = match init.kind:
+                case HirExprKind.DictLit(_, _, _): true
+                case _: false
+            # Every other dictionary took its values one by one.
+            if one_level and not is_literal: return value
             match value:
                 case Value.Dict(entries):
                     val wide: Dict<text, Value> = entries
                     var rounded: Dict<text, Value> = {}
                     for key in wide.keys():
-                        rounded[key] = interp_round_f32_slot(wide[key], dict_value)
+                        rounded[key] = if one_level: interp_narrow_init(init, wide[key], dict_value) else: interp_round_f32_slot(wide[key], dict_value)
                     Value.Dict(rounded)
                 case _: value
-        case HirTypeKind.Optional(payload): interp_round_f32_slot(value, payload)
+        case HirTypeKind.Optional(payload): interp_round_f32_slot(interp_one_level_v1(value, slot), payload)
+        case HirTypeKind.Result(_, _): interp_one_level_v1(value, slot)
         case _: value
 
 # `value` rounded when `slot` is f32; every other slot keeps it.
@@ -1639,6 +1730,30 @@ fn interp_part_init(init: HirExpr, at: i64) -> HirExpr:
         case HirExprKind.ArrayRepeat(part, _, _): part
         case _: init
 
+fn _interp_type_unwrap_optional(ty_opt: HirType?) -> HirType?:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Optional(inner): return Some(inner)
+                case _: ()
+    ty_opt
+
+fn _interp_type_is_unsigned_int(ty_opt: HirType?) -> bool:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Int(_, signed): return not signed
+                case _: ()
+    false
+
+fn _interp_type_array_elem(ty_opt: HirType?) -> HirType?:
+    if val t = ty_opt:
+        if rt_heap_ref_wellformed(t):
+            match t.kind:
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): return Some(elem)
+                case _: ()
+    None
+
 impl InterpreterBackendImpl:
     fn narrow_array_literal_args(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, args: [Value]) -> [Value]:
         """Arguments with each array or tuple built in the call narrowed to its
@@ -1651,7 +1766,7 @@ impl InterpreterBackendImpl:
             if arg.has_name:
                 break
             val builds = match args[i]:
-                case Value.Array(_) | Value.Tuple(_): interp_may_need_narrowing(arg.value, args[i])
+                case Value.Array(_) | Value.Tuple(_) | Value.Option(_): interp_may_need_narrowing(arg.value, args[i])
                 case _: false
             if builds:
                 if not copied:
@@ -2078,7 +2193,11 @@ impl InterpreterBackendImpl:
                     if bcode == 17:
                         return self.call_spec_catch_panic(args, ctx, span)
                     if bcode <= 16:
-                        val builtin_result = self.try_call_builtin(f_t.name, args)
+                        val builtin_arg0_ty: HirType? = if (bcode == 3 or bcode == 4 or bcode == 5) and has_hir_args and hir_args.len() > 0:
+                            self.resolve_expr_hir_type(hir_args[0].value, ctx)
+                        else:
+                            None
+                        val builtin_result = self.try_call_builtin_typed(f_t.name, args, builtin_arg0_ty)
                         if builtin_result.?:
                             return builtin_result.unwrap()
 
@@ -2279,17 +2398,38 @@ impl InterpreterBackendImpl:
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
+            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             var bound = value
+            if param_has_decl and rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+                val opened_param = interp_open_into(bound, param.type_, ctx, fn_.span)
+                if opened_param.is_err():
+                    interp_vs_frame_pop(frame_depth)
+                    ctx.env.spy_active_fn = prev_spy_fn
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    decrement_recursion_depth()
+                    return opened_param
+                bound = opened_param.unwrap()
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
                     if bits < 64:
-                        bound = interp_narrow_to_slot(value, param.type_)
+                        bound = interp_narrow_to_slot(bound, param.type_)
                 case HirTypeKind.Float(bits):
+                    val is_float = match bound:
+                        case Value.Float(_): true
+                        case _: false
+                    if not is_float:
+                        val stopped = interp_float_place(bound, param.type_)
+                        if stopped.is_err():
+                            interp_vs_frame_pop(frame_depth)
+                            ctx.env.spy_active_fn = prev_spy_fn
+                            ctx.env.leave_frame(frame_depth, caller_base)
+                            decrement_recursion_depth()
+                            return stopped
+                        bound = stopped.unwrap()
                     if bits == 32:
-                        bound = interp_narrow_to_slot(value, param.type_)
+                        bound = interp_narrow_to_slot(bound, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
-            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             ctx.env.set_declared_type(param.name, tracked_param_ty)
             # Same answer as interp_copyout_param_eligible, read inline (no
@@ -2643,7 +2783,7 @@ impl InterpreterBackendImpl:
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
         val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
-        val active_ret_ty: HirType? = if has_return_type and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
+        val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(fn_.return_type) or interp_takes_one_level_v1(fn_.return_type)): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -2661,12 +2801,17 @@ impl InterpreterBackendImpl:
 
         ctx.env.pop_return_type()
 
-        if interp_scalar_result_mismatch_v1(result, fn_.return_type):
+        var is_mistyped = interp_scalar_result_mismatch_v1(result, fn_.return_type)
+        if is_mistyped and result.is_int() and env_is_float(fn_.return_type):
+            result = interp_float_place(result, fn_.return_type)?
+            is_mistyped = false
+        if is_mistyped:
             if vs_slots.len() > 0:
                 interp_vs_frame_pop(frame_depth)
             ctx.env.spy_active_fn = prev_spy_fn
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
+            interp_float_place(result, fn_.return_type)?
             val wanted_result = interp_scalar_type_name_v1(fn_.return_type)
             return Err(BackendError.type_error("'{fn_.name}' is declared to return {wanted_result}, but its result is of another kind", Some(fn_.span)))
 
@@ -3642,8 +3787,21 @@ impl InterpreterBackendImpl:
         var i = 0
         while i < n_params:
             val param = closure.params[i]
-            ctx.env.define(param.name, args[i])
             val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            var bound = args[i]
+            if rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+                val opened_cparam = interp_open_into(bound, param.type_, ctx, closure.body.span)
+                if opened_cparam.is_err():
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    return opened_cparam
+                bound = opened_cparam.unwrap()
+            if rt_heap_ref_wellformed(param.type_) and interp_holds_float(param.type_):
+                val stopped = interp_float_place(bound, param.type_)
+                if stopped.is_err():
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    return stopped
+                bound = stopped.unwrap()
+            ctx.env.define(param.name, bound)
             ctx.env.set_declared_type(param.name, tracked_param_ty)
             i = i + 1
 
@@ -3686,6 +3844,10 @@ impl InterpreterBackendImpl:
                 Err(e)
 
     fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, target: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+        # `x += v` with a `T?` on a side reads its `T`; the place stays a `T?`.
+        if interp_is_option(left) or interp_is_option(right):
+            val opened = self.apply_assign_op(op, interp_open_operand(left, span)?, interp_open_operand(right, span)?, target, span, ctx)?
+            return Ok(if interp_is_option(left): backend_value_option_v1(Some(opened)) else: opened)
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
         # pre-existing behavior. Mixed u64/float compound assignment is not part
@@ -3711,12 +3873,23 @@ impl InterpreterBackendImpl:
                     return on_units
                 if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
                     return dunder_res
+        # As `x / y`: a narrower unsigned value fits in the word, so only a u64
+        # divides unsigned.
+        var unsigned_div_mod = false
+        match op:
+            case HirAssignOp.Div | HirAssignOp.Mod:
+                if left.is_int() and right.is_int():
+                    unsigned_div_mod = target.has_type_ and hir_type_is_u64(target.type_)
+                    if not unsigned_div_mod:
+                        if val slot_ty = self.resolve_assign_slot_type(target, ctx):
+                            unsigned_div_mod = hir_type_is_u64(slot_ty)
+            case _: ()
         val combined = match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
             case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)
             case HirAssignOp.Mul: self.eval_binop(HirBinOp.Mul, left, right, span, false, false)
-            case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
-            case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
+            case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, unsigned_div_mod, unsigned_div_mod)
+            case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, unsigned_div_mod, unsigned_div_mod)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
         if not target.has_type_:
             # `a += 1.0` on a declared f32 variable: the target carries no
@@ -3748,7 +3921,11 @@ impl InterpreterBackendImpl:
                     return Err(e)
                 result = e.ctl_value ?? Value.Nil
                 returned = true
-        if not has_return_type or not interp_is_option(result):
+        if not has_return_type:
+            return Ok(result)
+        if not interp_is_option(result):
+            if interp_absent(result) and not env_is_float(fn_.return_type) and not interp_scalar_result_mismatch_v1(result, fn_.return_type):
+                return interp_open_into(result, fn_.return_type, ctx, fn_.span)
             return Ok(result)
         val accessor = ctx.env.take_array_accessor()
         if accessor != "":
@@ -3765,6 +3942,10 @@ impl InterpreterBackendImpl:
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
+        self.try_call_builtin_typed(name, args, None)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin_typed", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn try_call_builtin_typed(name: text, args: [Value], arg0_ty: HirType?) -> Result<Value, BackendError>?:
         """Try to call a builtin function. Returns None if not a builtin.
         Optimization D-6: resolves name to BuiltinTag via lookup_builtin_tag (one linear
         scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
@@ -3806,7 +3987,10 @@ impl InterpreterBackendImpl:
                         case Value.Int(iv):
                             if tracing:
                                 itrace("[BUILTIN] Print Int case")
-                            print "{iv}"
+                            if _interp_type_is_unsigned_int(_interp_type_unwrap_optional(arg0_ty)):
+                                print interp_u64_to_text(iv)
+                            else:
+                                print "{iv}"
                         case Value.Float(fv):
                             print "{fv}"
                         case Value.Bool(bv):
@@ -3820,7 +4004,7 @@ impl InterpreterBackendImpl:
                         case Value.Nil:
                             print "nil"
                         case _:
-                            val msg = self.value_to_string(arg)
+                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
@@ -3863,14 +4047,14 @@ impl InterpreterBackendImpl:
                             val sv_t: text = sv
                             print sv_t
                         case _:
-                            val msg = self.value_to_string(arg)
+                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
                 Some(Ok(Value.Nil))
             case BuiltinTag.ToString:
                 if args.len() > 0:
-                    Some(Ok(Value.String(self.value_to_string(args[0]))))
+                    Some(Ok(Value.String(self.value_to_string_typed(args[0], arg0_ty, false))))
                 else:
                     Some(Ok(Value.String("")))
 
@@ -4046,6 +4230,50 @@ impl InterpreterBackendImpl:
     # SFFI RuntimeValue Conversion Helpers
     # ========================================================================
 
+    fn value_to_string_typed(value: Value, ty_opt: HirType?, bare_option: bool) -> text:
+        """Convert a Value to text using its static HIR type when available so
+        unsigned integer scalars and containers (`[u64]`, `[[u64]]`, `Dict<_, u64>`,
+        `u64?`) render values >= 2^63 as unsigned decimals."""
+        val eff_ty: HirType? = _interp_type_unwrap_optional(ty_opt)
+        match value:
+            case Value.Option(inner):
+                if bare_option:
+                    if val payload = inner:
+                        return self.value_to_string_typed(payload, eff_ty, true)
+                    return "nil"
+                if val payload = inner:
+                    return "Option::Some(" + self.value_to_string_typed(payload, eff_ty, false) + ")"
+                return "Option::None"
+            case Value.Int(i):
+                if _interp_type_is_unsigned_int(eff_ty):
+                    return interp_u64_to_text(i)
+                return "{i}"
+            case Value.Array(elements):
+                val elem_ty: HirType? = _interp_type_array_elem(eff_ty)
+                if elem_ty.is_none():
+                    return self.value_to_string(value)
+                var parts: [text] = []
+                for elem in elements:
+                    parts.push(self.value_to_string_typed(elem, elem_ty, false))
+                return "[{parts.join(\", \")}]"
+            case Value.Dict(entries):
+                if val dt = eff_ty:
+                    if rt_heap_ref_wellformed(dt):
+                        match dt.kind:
+                            case HirTypeKind.Dict(kt, vt):
+                                val de: Dict<text, Value> = entries
+                                var parts: [text] = []
+                                for k in de.keys():
+                                    val decoded_key = backend_dict_key_decode_v1(k)
+                                    val entry_opt: Value? = de.get(k)
+                                    val val_text = if val entry_val = entry_opt: self.value_to_string_typed(entry_val, Some(vt), false) else: "nil"
+                                    parts.push(self.value_to_string_typed(decoded_key, Some(kt), false) + ": " + val_text)
+                                return "{" + parts.join(", ") + "}"
+                            case _: ()
+                return self.value_to_string(value)
+            case _:
+                return self.value_to_string(value)
+
     fn value_to_string(value: Value) -> text:
         """Convert a Value to its string representation."""
         match value:
@@ -4061,6 +4289,17 @@ impl InterpreterBackendImpl:
                 for elem in elements:
                     parts.push(self.value_to_string(elem))
                 "[{parts.join(\", \")}]"
+            # Insertion-order entries matching native rt_core_format_dict
+            # (bug interpreter_prints_every_dictionary_as_dict_2026-12-24).
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                var parts: [text] = []
+                for k in de.keys():
+                    val decoded_key = backend_dict_key_decode_v1(k)
+                    val entry_opt: Value? = de.get(k)
+                    val val_text = if val entry_val = entry_opt: self.value_to_string(entry_val) else: "nil"
+                    parts.push(self.value_to_string(decoded_key) + ": " + val_text)
+                "{" + parts.join(", ") + "}"
             # Same text as the compiled lanes (rt_opt_value_to_string, owner
             # rule 2026-11-06): `Option::Some(v)` / `Option::None`.
             case Value.Option(inner):

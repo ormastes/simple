@@ -34,7 +34,6 @@ use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, M
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name, mir_lower_env_get}
-use compiler.mir.mir_aop_injection.{aop_advices_requested}
 use compiler.mir.array_move.mir_array_move.{am_call_name_intercepted}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_export_attr_v1, cold_has_driver_manifest_attr_v1}
@@ -719,6 +718,50 @@ fn rsf_block_may_change_place_v1(blk: HirBlock, place: HirExpr, root: i64, captu
     if blk.has:
         return rsf_expr_may_change_place_v1(blk.value, place, root, captured, print_callees)
     false
+
+fn rsf_block_hands_out_place_v1(body: HirBlock, place: HirExpr) -> bool:
+    """`place` or an owner of it gets another name in `body`: `val o = owner`, `[owner]`, `Row(owner)`."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        # These read a part of the place, or rsf_expr_may_change_place_v1 has judged them.
+        val judged = match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.Call(_, _, _) | HirExprKind.For(_, _, _, _): true
+                    case _: false
+            case _: false
+        for child in hir_children_of(node):
+            work.push(child)
+            if not judged:
+                match child:
+                    case HirNode.Expr(part):
+                        if rsf_is_place_prefix_v1(part, place):
+                            return true
+                    case _: ()
+    false
+
+fn rsf_mentioned_in_block_v1(body: HirBlock, sym_id: i64) -> bool:
+    for node in hir_children_of_block(body):
+        if rsf_mentioned_v1(node, sym_id):
+            return true
+    false
+
+fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
+    """The variable that a looped-over place starts from, also through an index or an unwrap; else -1."""
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+        case HirExprKind.Field(owner, _, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.Index(owner, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.TupleIndex(owner, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.Unwrap(owner): rsf_loop_list_root_v1(owner)
+        case HirExprKind.NullCoalesce(owner, other):
+            match other.kind:
+                case HirExprKind.ArrayLit(_, _): rsf_loop_list_root_v1(owner)
+                case _: -1
+        case _: -1
 
 fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, bound_sym: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     """True when statements after `stmt_index` in `blk` may change `place` or `bound_sym`."""
@@ -1974,7 +2017,7 @@ impl MirLowering:
         borrows found in pass 1."""
         if not self.free_returned_structs or self.free_literal_object_locals or self.verification_capture_enabled:
             return
-        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3" or aop_advices_requested() > 0:
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
             return
         val saved_symbols = self.symbols
         val saved_module_id = self.current_module_id
@@ -2020,7 +2063,7 @@ impl MirLowering:
                             mod_links.push(link_name)
                         if pass_idx == 0 and seen_links.has(link_name):
                             self.xmod_literal_lend_bad[link_name] = true
-                if xmod.aop_advices.len() > 0 or xmod.mock_decls.len() > 0:
+                if xmod.mock_decls.len() > 0:
                     for link_name in mod_links:
                         self.xmod_literal_lend_bad[link_name] = true
                 else:
@@ -2094,13 +2137,13 @@ impl MirLowering:
         stand-downs; any failure poisons the link name for every module."""
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
-        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3" or aop_advices_requested() > 0:
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
             return
         if not modules.has(module_key):
             return
         val xmod_module: HirModule = modules[module_key]
         val fn_values: [HirFunction] = xmod_module.functions.values()
-        val stand_down = xmod_module.aop_advices.len() > 0 or xmod_module.mock_decls.len() > 0
+        val stand_down = xmod_module.mock_decls.len() > 0
         val saved_symbols = self.symbols
         val saved_module_id = self.current_module_id
         self.symbols = xmod_module.symbols
@@ -2179,13 +2222,16 @@ impl MirLowering:
         self.entry_copy_params = {}
         self.literal_struct_releases = false
         self.literal_lend_params = {}
-        # The literal-object release (todo 611) stands down for the same
-        # late-use producers as the returned-struct pass below.
-        self.literal_object_release_blocked = self.verification_capture_enabled or module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0
+        # Aspect rules no longer block release: advice takes zero arguments,
+        # `around` is rejected by checked placement, denying Result advices
+        # renew stored Err via AdviceDenial.ReturnNewErr, non-Result denials
+        # abort via AdviceDenial.Stop, and mid-body denial exits release live
+        # owned locals (module_with_aspect_rule_never_frees_records_2026-12-24).
+        self.literal_object_release_blocked = self.verification_capture_enabled or module.mock_decls.len() > 0
         self.compute_object_borrow_summaries_v1(module)
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
-        if module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0:
+        if module.mock_decls.len() > 0:
             return
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}
@@ -3547,6 +3593,27 @@ impl MirLowering:
             for child in hir_children_of(node):
                 work = work.push(child)
         rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
+
+    me for_body_may_change_list_v1(body: HirBlock, list: HirExpr) -> bool:
+        """`for x in list`: may one round of `body` change or replace the list? Then the
+        loop runs over a copy. A `me` call on an owner of the list, an owner handed to a
+        call or bound to another name, and a call when the owner is global, captured by a
+        lambda or handed in as `mut` count as a change. Not seen: a change through another
+        name that existed before the loop."""
+        val root = rsf_loop_list_root_v1(list)
+        if root < 0:
+            return true
+        var reached_by_calls = self.global_symbol_ids.contains(root)
+        if self.mut_param_syms.contains(root) and rsf_bare_symbol_v1(list) == root:
+            reached_by_calls = true
+        for lambda_captures in self.lambda_capture_snapshot.values():
+            if lambda_captures.has(root):
+                reached_by_calls = true
+        if reached_by_calls and self.rsf_body_has_calls_v1(body):
+            return true
+        if rsf_place_root_local_v1(list) != root:
+            return rsf_mentioned_in_block_v1(body, root)
+        rsf_block_may_change_place_v1(body, list, root, {}, {}) or rsf_block_hands_out_place_v1(body, list)
 
     me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
         """Return destructured value-struct binding symbol IDs from leading
@@ -6107,6 +6174,8 @@ impl MirLowering:
         self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me emit_pending_struct_releases_for_return_v1():
+        for copied_list in self.loop_list_copies:
+            self.emit_array_buffer_free_v1(LocalId(id: copied_list))
         if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:
             return
         var fi = 0

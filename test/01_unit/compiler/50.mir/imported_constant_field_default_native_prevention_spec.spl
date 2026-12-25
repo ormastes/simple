@@ -1,0 +1,67 @@
+# @cover src/compiler/50.mir/_MirLowering/provider_globals.spl
+# @cover src/compiler/50.mir/_MirLowering/bootstrap_globals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: imported constants and globals in class, struct, and expression field defaults
+
+Prevents regressions of `imported_constant_as_field_default_undefined_in_native_2026-12-25`
+across class and struct field defaults referencing imported `pub val` scalars
+(`i64`, `f64`, `bool`, `text`), expressions combining constants from multiple imported
+modules, explicit field overrides, and imported `pub var` module globals.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val MOD_A =
+    "pub val LIMIT: i64 = 10000\n" +
+    "pub val RATE: f64 = 2.5\n" +
+    "pub val ENABLED: bool = true\n" +
+    "pub val LABEL: text = \"std\"\n"
+
+val MOD_B =
+    "pub val BONUS: i64 = 250\n" +
+    "pub var DYNAMIC_CAP: i64 = 42\n" +
+    "pub fn bump_cap():\n" +
+    "    DYNAMIC_CAP = DYNAMIC_CAP + 8\n"
+
+val MOD_MAIN =
+    "use c8_prev.mod_a.{LIMIT, RATE, ENABLED, LABEL}\n" +
+    "use c8_prev.mod_b.{BONUS, DYNAMIC_CAP, bump_cap}\n" +
+    "class Config:\n" +
+    "    id: i64\n" +
+    "    limit: i64 = LIMIT\n" +
+    "    total: i64 = LIMIT + BONUS\n" +
+    "    rate: f64 = RATE\n" +
+    "    enabled: bool = ENABLED\n" +
+    "    label: text = LABEL\n" +
+    "    cap: i64 = DYNAMIC_CAP\n" +
+    "struct Spec:\n" +
+    "    code: i64\n" +
+    "    max_items: i64 = LIMIT - BONUS\n" +
+    "fn main() -> i64:\n" +
+    "    val c1 = Config(id: 1)\n" +
+    "    bump_cap()\n" +
+    "    val c2 = Config(id: 2, limit: 77)\n" +
+    "    val s = Spec(code: 9)\n" +
+    "    print(\"c1 \{c1.id\} \{c1.limit\} \{c1.total\} \{c1.rate\} \{c1.enabled\} \{c1.label\} \{c1.cap\}\")\n" +
+    "    print(\"c2 \{c2.id\} \{c2.limit\} \{c2.cap\}\")\n" +
+    "    print(\"s \{s.code\} \{s.max_items\}\")\n" +
+    "    0\n"
+
+describe "imported constants in class and struct field defaults prevention":
+    if host_os() != "linux":
+        skip("resolves imported val/var defaults across class and struct fields natively", "the link line uses Linux linker flags")
+    else:
+        it "resolves imported val/var defaults across class and struct fields natively":
+            val out = native_modules_output(
+                ["c8_prev.mod_a", "c8_prev.mod_b", "c8_prev.main"],
+                [MOD_A, MOD_B, MOD_MAIN],
+                "c8_imported_field_default_prev"
+            )
+            val expected =
+                "c1 1 10000 10250 2.5 true std 42\n" +
+                "c2 2 77 50\n" +
+                "s 9 9750\n"
+            expect(out).to_equal(expected)

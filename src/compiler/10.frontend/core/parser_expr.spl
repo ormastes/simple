@@ -70,7 +70,7 @@ use compiler.core.ast.{expr_get_tag, expr_get_int, expr_get_str, expr_get_left, 
 use compiler.core.ast.{expr_owner_int_set}
 use compiler.frontend.core.lexer.{lex_cur_suffix_get, lex_token_start_get, lex_token_end_get}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
-use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get}
+use compiler.core.parser.{par_kind_get, par_after_dedent, par_text_get, par_line_get, par_col_get}
 use compiler.core.types.{flat_span_new, span_is_valid, span_start, span_line, span_col}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_skip_newlines}
@@ -243,6 +243,12 @@ fn parse_query_projection(first: i64, row_start: i64, row: text) -> [i64]:
     fields
 
 fn parse_bracket_tail(base: i64, reject_unit_suffix: bool) -> i64:
+    val bs_prev = brace_struct_suppress_set(false)
+    val result = parse_bracket_tail_inner(base, reject_unit_suffix)
+    brace_struct_suppress_set(bs_prev)
+    result
+
+fn parse_bracket_tail_inner(base: i64, reject_unit_suffix: bool) -> i64:
     val row_start = lex_token_start_get()
     parser_advance()
     if par_kind_get() == 161:
@@ -308,7 +314,7 @@ fn parse_pipe() -> i64:
     parser_expr_trace_step("pipe")
     var left = parse_compose()
     while true:
-        if par_kind_get() != 175:
+        if par_kind_get() != 175 or par_after_dedent():
             break
         parser_advance()
         # Parse RHS: could be `f` or `f(a, b)` — use parse_postfix to get calls
@@ -348,7 +354,7 @@ fn parse_compose() -> i64:
     parser_expr_trace_step("compose")
     var left = parse_assignment()
     while true:
-        if par_kind_get() != 67:
+        if par_kind_get() != 67 or par_after_dedent():
             break
         parser_advance()
         val right = parse_assignment()
@@ -367,6 +373,9 @@ fn parse_assignment() -> i64:
     val assign_line = par_line_get()
     val assign_col = par_col_get()
     val left = parse_or()
+    val ak = par_kind_get()
+    if (ak >= 100 and ak <= 106) and par_after_dedent():
+        return left
     if par_kind_get() == 106:
         # Walrus is statement-level sugar for `val` only; inside an expression
         # it is a syntax error by design (use `val` instead). See
@@ -410,7 +419,7 @@ fn parse_or() -> i64:
     while true:
         val is_or = par_kind_get() == 56
         val is_or2 = par_kind_get() == 56
-        val match_or = is_or or is_or2
+        val match_or = (is_or or is_or2) and not par_after_dedent()
         if not match_or:
             break
         parser_advance()
@@ -432,7 +441,7 @@ fn parse_and() -> i64:
     while true:
         val is_and = par_kind_get() == 55
         val is_and2 = par_kind_get() == 55
-        val match_and = is_and or is_and2
+        val match_and = (is_and or is_and2) and not par_after_dedent()
         if not match_and:
             break
         parser_advance()
@@ -459,6 +468,9 @@ fn parse_comparison() -> i64:
     parser_expr_trace_step("comparison")
     var left = parse_null_coalesce()
     while true:
+        val ck = par_kind_get()
+        if (ck == 80 or ck == 81 or ck == 82 or ck == 83 or ck == 84 or ck == 85 or ck == 50 or ck == TOK_KW_IS or ck == 57) and par_after_dedent():
+            break
         if par_kind_get() == 80:
             parser_advance()
             val right = parse_null_coalesce()
@@ -530,15 +542,28 @@ fn parse_comparison() -> i64:
 
 fn parse_null_coalesce() -> i64:
     parser_expr_trace_step("null-coalesce")
-    var left = parse_range()
-    while true:
-        if par_kind_get() == 132:
-            parser_advance()
-            val right = parse_range()
-            left = expr_null_coalesce(left, right, 0)
-        else:
-            break
-    left
+    expr_nest_state.paren_expr = -1
+    val left = parse_range()
+    parse_coalesce_tail(left, left == expr_nest_state.paren_expr)
+
+# `left ?? right`, right-associative. An operator expression is never empty, so
+# without parentheses (`x + a ?? b`) the `??` was meant for its last operand;
+# the seed also read it that way. Such a left side is refused.
+fn parse_coalesce_tail(left: i64, left_is_operand: bool) -> i64:
+    if par_kind_get() != TOK_DOUBLE_QUESTION or par_after_dedent():
+        return left
+    if not left_is_operand:
+        val tag = expr_get_tag(left)
+        # `*p` can read an optional, so a dereference is a fine left side.
+        val operator_result = tag == EXPR_BINARY or tag == EXPR_RANGE or (tag == EXPR_UNARY and expr_get_int(left) != TOK_STAR)
+        if operator_result:
+            parser_error("the left side of `??` is an operator expression, which is never empty: write `x + (a ?? b)` or `(x + a) ?? b`")
+    parser_advance()
+    expr_null_coalesce(left, parse_null_coalesce(), 0)
+
+# @allow(primitive_api) Expression node index of the flat AST, as in every parser function here.
+pub fn parser_paren_expr_mark(node: i64) -> ():
+    expr_nest_state.paren_expr = node
 
 fn parser_range_endpoint_absent() -> bool:
     val kind = par_kind_get()
@@ -548,7 +573,7 @@ fn parser_range_endpoint_absent() -> bool:
 fn parse_range() -> i64:
     parser_expr_trace_step("range")
     val left = parse_bit_or()
-    if par_kind_get() == 165:
+    if par_kind_get() == 165 and not par_after_dedent():
         parser_advance()
         # G43: open-ended range `start..` (e.g. `arr[1..]`). If `..` is followed
         # by a token that cannot start an expression, there is no upper bound;
@@ -558,7 +583,7 @@ fn parse_range() -> i64:
             return expr_range(left, -1, 0, 0)
         val right = parse_bit_or()
         return expr_range(left, right, 0, 0)
-    if par_kind_get() == 166:
+    if par_kind_get() == 166 and not par_after_dedent():
         parser_advance()
         val right = parse_bit_or()
         return expr_range(left, right, 1, 0)
@@ -567,7 +592,7 @@ fn parse_range() -> i64:
 fn parse_bit_or() -> i64:
     parser_expr_trace_step("bit-or")
     var left = parse_bit_xor()
-    while par_kind_get() == 121:
+    while par_kind_get() == 121 and not par_after_dedent():
         parser_advance()
         val right = parse_bit_xor()
         left = expr_binary(121, left, right, 0)
@@ -576,7 +601,7 @@ fn parse_bit_or() -> i64:
 fn parse_bit_xor() -> i64:
     parser_expr_trace_step("bit-xor")
     var left = parse_bit_and()
-    while par_kind_get() == 122:
+    while par_kind_get() == 122 and not par_after_dedent():
         parser_advance()
         val right = parse_bit_and()
         left = expr_binary(122, left, right, 0)
@@ -585,7 +610,7 @@ fn parse_bit_xor() -> i64:
 fn parse_bit_and() -> i64:
     parser_expr_trace_step("bit-and")
     var left = parse_addition()
-    while par_kind_get() == 120:
+    while par_kind_get() == 120 and not par_after_dedent():
         parser_advance()
         val right = parse_addition()
         left = expr_binary(120, left, right, 0)
@@ -595,11 +620,11 @@ fn parse_addition() -> i64:
     parser_expr_trace_step("addition")
     var left = parse_multiplication()
     while true:
-        if par_kind_get() == 60:
+        if par_kind_get() == 60 and not par_after_dedent():
             parser_advance()
             val right = parse_multiplication()
             left = expr_binary(60, left, right, 0)
-        elif par_kind_get() == 61:
+        elif par_kind_get() == 61 and not par_after_dedent():
             parser_advance()
             val right = parse_multiplication()
             left = expr_binary(61, left, right, 0)
@@ -611,6 +636,9 @@ fn parse_multiplication() -> i64:
     parser_expr_trace_step("multiplication")
     var left = parse_unary()
     while true:
+        val mk = par_kind_get()
+        if (mk == 62 or mk == 63 or mk == 64 or mk == 65) and par_after_dedent():
+            break
         if par_kind_get() == 62:
             val op_start = lex_token_start_get()
             val op_line = par_line_get()
@@ -675,7 +703,7 @@ fn parse_unary() -> i64:
     var cast_base = parse_postfix()
     # `expr as Type` — as is TOK_KW_AS (221); cast can chain: x as T1 as T2
     for _ci in 0..20:
-        if par_kind_get() == TOK_KW_AS:
+        if par_kind_get() == TOK_KW_AS and not par_after_dedent():
             parser_advance()
             val cast_type = parser_parse_cast_type()
             parser_unit_literal_cast_check(cast_base, cast_type)
@@ -703,7 +731,7 @@ fn parse_binary_from(base: i64) -> i64:
     var left = base
     # G14: as-cast at unary level (tighter than mul) — apply before multiplication loop
     for _cas in 0..20:
-        if par_kind_get() == TOK_KW_AS:
+        if par_kind_get() == TOK_KW_AS and not par_after_dedent():
             parser_advance()
             val cast_type = parser_parse_cast_type()
             parser_unit_literal_cast_check(left, cast_type)
@@ -712,6 +740,9 @@ fn parse_binary_from(base: i64) -> i64:
             break
     # Multiplication level
     while true:
+        val bmk = par_kind_get()
+        if (bmk == 62 or bmk == 63 or bmk == 64 or bmk == 65) and par_after_dedent():
+            break
         if par_kind_get() == 62:
             val op_start = lex_token_start_get()
             val op_line = par_line_get()
@@ -745,14 +776,14 @@ fn parse_binary_from(base: i64) -> i64:
     # Addition level
     var add_left = left
     while true:
-        if par_kind_get() == 60:
+        if par_kind_get() == 60 and not par_after_dedent():
             val op_start = lex_token_start_get()
             val op_line = par_line_get()
             val op_col = par_col_get()
             parser_advance()
             val right = parse_multiplication()
             add_left = expr_binary(60, add_left, right, flat_span_new(op_start, lex_token_start_get(), op_line, op_col))
-        elif par_kind_get() == 61:
+        elif par_kind_get() == 61 and not par_after_dedent():
             val op_start = lex_token_start_get()
             val op_line = par_line_get()
             val op_col = par_col_get()
@@ -763,37 +794,34 @@ fn parse_binary_from(base: i64) -> i64:
             break
     left = add_left
     # Bitwise levels (looser than +/-, tighter than range/comparison): & then ^ then |
-    while par_kind_get() == 120:
+    while par_kind_get() == 120 and not par_after_dedent():
         parser_advance()
         val bit_and_right = parse_addition()
         left = expr_binary(120, left, bit_and_right, 0)
-    while par_kind_get() == 122:
+    while par_kind_get() == 122 and not par_after_dedent():
         parser_advance()
         val bit_xor_right = parse_bit_and()
         left = expr_binary(122, left, bit_xor_right, 0)
-    while par_kind_get() == 121:
+    while par_kind_get() == 121 and not par_after_dedent():
         parser_advance()
         val bit_or_right = parse_bit_xor()
         left = expr_binary(121, left, bit_or_right, 0)
     # Range
-    if par_kind_get() == 165:
+    if par_kind_get() == 165 and not par_after_dedent():
         parser_advance()
         val right = if parser_range_endpoint_absent(): -1 else: parse_bit_or()
         left = expr_range(left, right, 0, 0)
-    if par_kind_get() == 166:
+    if par_kind_get() == 166 and not par_after_dedent():
         parser_advance()
         val right = parse_bit_or()
         left = expr_range(left, right, 1, 0)
     # Null coalesce
-    while true:
-        if par_kind_get() == 132:
-            parser_advance()
-            val right = parse_range()
-            left = expr_null_coalesce(left, right, 0)
-        else:
-            break
+    left = parse_coalesce_tail(left, left == base)
     # Comparisons
     while true:
+        val bck = par_kind_get()
+        if (bck == 80 or bck == 81 or bck == 82 or bck == 83 or bck == 84 or bck == 85 or bck == 50 or bck == TOK_KW_IS or bck == 57) and par_after_dedent():
+            break
         if par_kind_get() == 80:
             parser_advance()
             val right = parse_null_coalesce()
@@ -858,7 +886,7 @@ fn parse_binary_from(base: i64) -> i64:
     while true:
         val is_and = par_kind_get() == 55
         val is_and2 = par_kind_get() == 55
-        val match_and = is_and or is_and2
+        val match_and = (is_and or is_and2) and not par_after_dedent()
         if not match_and:
             break
         parser_advance()
@@ -868,7 +896,7 @@ fn parse_binary_from(base: i64) -> i64:
     while true:
         val is_or = par_kind_get() == 56
         val is_or2 = par_kind_get() == 56
-        val match_or = is_or or is_or2
+        val match_or = (is_or or is_or2) and not par_after_dedent()
         if not match_or:
             break
         parser_advance()
@@ -876,7 +904,7 @@ fn parse_binary_from(base: i64) -> i64:
         left = expr_binary(56, left, right, 0)
     # Pipe forward (lowest precedence in binary context)
     while true:
-        if par_kind_get() != 175:
+        if par_kind_get() != 175 or par_after_dedent():
             break
         parser_advance()
         val pipe_right = parse_postfix()
@@ -916,7 +944,9 @@ fn parse_call_arg(callee_is_higher_order: bool) -> (i64, text):
     # `xs.map(self.f(_.1))` is `xs.map(\p: self.f(p.1))`, not
     # `xs.map(self.f(\p: p.1))`.
     val ph_prev_depth = placeholder_enter_call_arg(callee_is_higher_order)
+    val bs_prev = brace_struct_suppress_set(false)
     val (raw, name) = parse_call_arg_raw()
+    brace_struct_suppress_set(bs_prev)
     placeholder_exit_call_arg(ph_prev_depth)
     val transformed = transform_placeholder_call_arg(raw, callee_is_higher_order)
     # Anonymous expression-bodied functions enable forced indentation before
@@ -1254,8 +1284,12 @@ fn tuple_index_pair_split(t: text) -> [text]:
 
 
 # Whether the `{` after a name opens a struct literal: `{}` or `{ field:`. In
-# `if a < b { a } else { b }` it opens the branch of the condition instead.
+# `if a < b { a } else { b }` or `if a {} else {}` it opens the branch of the
+# condition instead (suppressed via `brace_struct_suppress_set` in condition
+# position, matching the seed's `no_brace_postfix`).
 fn brace_opens_struct_lit() -> bool:
+    if expr_nest_state.g_brace_struct_suppressed:
+        return false
     val sl_snap = lex_snapshot_save()
     val (sl_tok_nums, sl_tok_text) = parser_tok_save()
     parser_advance()
@@ -1358,6 +1392,15 @@ fn pe_is_typed_empty_array_ctor(base: i64, argc: i64) -> bool:
 pub fn arrow_suppress_set(on: bool) -> bool:
     val prev = expr_nest_state.g_arrow_suppressed
     expr_nest_state.g_arrow_suppressed = on
+    prev
+
+# Suppress `Ident { ... }` struct-literal postfix while parsing `if`/`elif`/
+# `while` conditions so brace-delimited branches (`if flag {}`, `if a { ... }`,
+# `while cond { ... }`) are never misread as struct literals.
+# @allow(primitive_api) parser-internal flag hook, same raw-scalar parser API surface as arrow_suppress_set
+pub fn brace_struct_suppress_set(on: bool) -> bool:
+    val prev = expr_nest_state.g_brace_struct_suppressed
+    expr_nest_state.g_brace_struct_suppressed = on
     prev
 
 # Lexically scoped `val` registry so `v->m()` on an immutable binding is a
@@ -1810,6 +1853,8 @@ fn parse_postfix_on(base_expr: i64) -> i64:
         if expr_get_tag(base) == EXPR_MATCH:
             break
         val kind = par_kind_get()
+        if (kind == 164 or kind == 162 or kind == 142 or kind == 144 or kind == 140 or kind == 82 or kind == 86 or kind == TOK_ARROW or kind == 131 or kind == 130 or kind == 133 or kind == 57) and par_after_dedent():
+            break
         if kind == 164 or kind == 162:
             # G34: kind 162 (::) is treated identically to kind 164 (.) for member/variant access
             parser_advance()
@@ -1975,6 +2020,9 @@ fn parse_postfix_on(base_expr: i64) -> i64:
         else:
             break
     # Continue with assignment operators
+    val pak = par_kind_get()
+    if (pak >= 100 and pak <= 105) and par_after_dedent():
+        return base
     if par_kind_get() == 100:
         val op_start = lex_token_start_get()
         val op_line = par_line_get()
@@ -2059,6 +2107,8 @@ fn parse_postfix() -> i64:
         if expr_get_tag(base) == EXPR_MATCH:
             break
         val kind = par_kind_get()
+        if (kind == 164 or kind == 162 or kind == 142 or kind == 144 or kind == 140 or kind == 82 or kind == 86 or kind == TOK_ARROW or kind == 131 or kind == 130 or kind == 133 or kind == 57) and par_after_dedent():
+            break
         if kind == 164 or kind == 162:
             # G34: kind 162 (::) is treated identically to kind 164 (.) for member/variant access
             parser_advance()
@@ -2266,13 +2316,16 @@ pub struct ExprNestState:
     # @allow(primitive_api) Parser-local marker that a bracket actually referenced its row.
     query_used_row: bool
     g_arrow_suppressed: bool
+    g_brace_struct_suppressed: bool
     g_arrow_names: [text]
     g_arrow_is_val: [bool]
     g_arrow_marks: [i64]
     par_pattern_depth: i64
+    # @allow(primitive_api) Node of the last `( expr )`, -1 when none in this operand.
+    paren_expr: i64
 
 fn expr_nest_state_fresh() -> ExprNestState:
-    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0)
+    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_brace_struct_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0, paren_expr: -1)
 
 var expr_nest_state: ExprNestState = expr_nest_state_fresh()
 
@@ -2298,7 +2351,8 @@ pub fn expr_nest_state_take() -> ExprNestState:
 pub fn expr_nest_state_install(s: ExprNestState) -> ():
     expr_nest_state = s
 
-export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
+export parser_paren_expr_mark
+export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, brace_struct_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
 export parser_pattern_depth_enter, parser_pattern_depth_leave, parser_in_pattern_context, parser_pattern_depth_reset
 
 # Arrow provenance: the METHOD_CALL that `x->m()` desugars to carries int 1

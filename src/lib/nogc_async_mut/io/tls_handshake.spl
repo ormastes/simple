@@ -546,7 +546,8 @@ fn check_renegotiation_info(cipher_suites: [i64], extensions: [i64]) -> i64:
          empty renegotiation_info extension (0xFF01 with body [0x00])
       0  if neither was offered (legacy client)
      -1  if a renegotiation_info extension (0xFF01) was present with a non-empty
-         or malformed body on an initial handshake (must abort with handshake_failure)
+         or malformed body on an initial handshake, or if the lengths of the
+         extensions block do not fit (must abort with handshake_failure)
     """
     var has_scsv = false
     var ci = 0
@@ -557,23 +558,25 @@ fn check_renegotiation_info(cipher_suites: [i64], extensions: [i64]) -> i64:
         ci = ci + 1
 
     var has_valid_ext = false
-    val ext_len = extensions.len()
-    if ext_len >= 4:
-        val total = (byte_at(extensions, 0) * 256) + byte_at(extensions, 1)
-        val end = 2 + total
-        if end <= ext_len:
-            var pos = 2
-            while pos + 4 <= end:
-                val ext_type = (byte_at(extensions, pos) * 256) + byte_at(extensions, pos + 1)
-                val ext_data_len = (byte_at(extensions, pos + 2) * 256) + byte_at(extensions, pos + 3)
-                pos = pos + 4
-                if pos + ext_data_len > end:
-                    break
-                if ext_type == EXTENSION_TYPE_RENEGOTIATION_INFO:
-                    if ext_data_len != 1 or byte_at(extensions, pos) != 0:
-                        return -1
-                    has_valid_ext = true
-                pos = pos + ext_data_len
+    val end = extensions.len()
+    if end > 0:
+        # RFC 5246 7.4.1.2: the block fills the rest of the message exactly.
+        if end < 2 or 2 + (byte_at(extensions, 0) * 256) + byte_at(extensions, 1) != end:
+            return -1
+        var pos = 2
+        while pos < end:
+            if pos + 4 > end:
+                return -1
+            val ext_type = (byte_at(extensions, pos) * 256) + byte_at(extensions, pos + 1)
+            val ext_data_len = (byte_at(extensions, pos + 2) * 256) + byte_at(extensions, pos + 3)
+            pos = pos + 4
+            if ext_data_len > end - pos:
+                return -1
+            if ext_type == EXTENSION_TYPE_RENEGOTIATION_INFO:
+                if ext_data_len != 1 or byte_at(extensions, pos) != 0:
+                    return -1
+                has_valid_ext = true
+            pos = pos + ext_data_len
 
     if has_valid_ext or has_scsv:
         return 1

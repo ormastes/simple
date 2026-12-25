@@ -6921,9 +6921,14 @@ pub extern "C" fn rt_string_ends_with(string: RuntimeValue, suffix: RuntimeValue
 #[no_mangle]
 pub extern "C" fn rt_string_eq(string1: RuntimeValue, string2: RuntimeValue) -> i64 {
     let len1 = rt_string_len(string1);
+    if len1 < 0 {
+        return 0;
+    }
+    if string1 == string2 {
+        return 1;
+    }
     let len2 = rt_string_len(string2);
-
-    if len1 < 0 || len2 < 0 {
+    if len2 < 0 {
         return 0;
     }
 
@@ -8026,6 +8031,63 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
         target.unsigned_abs()
     );
     std::process::exit(1);
+}
+
+thread_local! {
+    /// Final values of `&mut` parameters, by parameter position.
+    static MUT_PARAM_VALUES: std::cell::RefCell<Vec<Option<RuntimeValue>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The callee leaves the final value of its `&mut` parameter `index`, right
+/// before it returns. The caller takes it before any other call.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_set(index: i64, value: RuntimeValue) {
+    MUT_PARAM_VALUES.with(|cell| {
+        let mut values = cell.borrow_mut();
+        let index = index as usize;
+        if values.len() <= index {
+            values.resize(index + 1, None);
+        }
+        values[index] = Some(value);
+    });
+}
+
+/// The value left by `rt_mut_param_set`, once. No value means that the callee
+/// wrote in the caller's own block and the caller did not know it: stop, the
+/// value of an earlier call must never be stored.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_take(index: i64) -> RuntimeValue {
+    if let Some(value) = take_mut_param(index) {
+        return value;
+    }
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "Runtime error: the called function left no new value for `&mut` parameter {}.",
+        index + 1
+    );
+    std::process::exit(70);
+}
+
+fn take_mut_param(index: i64) -> Option<RuntimeValue> {
+    MUT_PARAM_VALUES.with(|cell| cell.borrow_mut().get_mut(index as usize).and_then(Option::take))
+}
+
+#[cfg(test)]
+mod mut_param_tests {
+    use super::{rt_mut_param_set, rt_mut_param_take, take_mut_param, RuntimeValue};
+
+    #[test]
+    fn a_value_is_taken_only_once() {
+        assert!(take_mut_param(2).is_none());
+        rt_mut_param_set(2, RuntimeValue::from_int(5));
+        rt_mut_param_set(0, RuntimeValue::NIL);
+        assert_eq!(rt_mut_param_take(2).as_int(), 5);
+        assert!(take_mut_param(2).is_none());
+        assert!(rt_mut_param_take(0).is_nil());
+        assert!(take_mut_param(0).is_none());
+    }
 }
 
 /// Task #118 canonical `int(text)` semantics: a TOTAL, non-erroring,

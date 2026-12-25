@@ -32,6 +32,19 @@ use std.nogc_async_mut.io.wait_rows.{WaitRows}
 
 val ERR_UNSUPPORTED: i64 = -38
 
+# Flags of a completion with the result -1. IO_REFUSED: the event loop does not
+# take the descriptor, the peer has done nothing. IO_LISTENER_OVER: it has
+# refused this listener or UDP socket too often; its owner ends it. Owners
+# compare with ==; with a third flag they must test the bit.
+@allow(primitive_api)  # reason: value of IoCompletion.flags
+pub val IO_REFUSED: i64 = 1
+@allow(primitive_api)  # reason: value of IoCompletion.flags
+pub val IO_LISTENER_OVER: i64 = 2
+
+# A refused listener is tried again after 100, 200, 400, 800 and 1600 ms.
+val _LISTENER_TRIES: i64 = 6
+val _LISTENER_PAUSES_MS: [i64] = [100, 200, 400, 800, 1600, 1600]
+
 # A row whose operation ended in the running poll; it is compacted at the end.
 val _OP_DONE: i64 = 0
 val _OP_ACCEPT: i64 = 1
@@ -147,6 +160,11 @@ pub fn probe_tcp_peer(fd: i64) -> TcpPeerProbe:
         code = rt_io_tcp_probe_peer(fd)
     tcp_peer_probe_from_code(code)
 
+@allow(primitive_api)  # reason: a raw loop number, as IoDriver.event_loop gives it
+pub fn close_event_loop(number: i64):
+    """Closes the loop of a driver whose thread failed and cannot do it."""
+    rt_event_loop_close(number)
+
 class IoDriver:
     _rows: WaitRows
     _c_id: [i64]
@@ -167,10 +185,22 @@ class IoDriver:
     _utf8_fds: [i64]
     _utf8_decoders: [ExternalTextDecoder]
     _ev_fd: i64
+    # Descriptors whose event-loop registration failed: their pending ops
+    # complete with an error (-1) on the next poll instead of waiting forever.
+    _ev_failed_fds: [i64]
     # Listeners whose accept failed (no free descriptor): not polled until
     # _accept_resume_ms, or the level-triggered readiness would spin.
     _accept_paused: [i64]
     _accept_resume_ms: i64
+    # Listeners and UDP sockets that the event loop refused: how often in a
+    # row, and when the next try may be. An owner that submits again at once
+    # waits here and not in its loop.
+    _refused_fds: [i64]
+    _refused_counts: [i64]
+    _refused_until_ms: [i64]
+    # Operations from this number on came after the refusal was reported and
+    # wait for the next try. 0: no part of it is reported yet.
+    _refused_before_id: [i64]
 
     static fn new() -> IoDriver:
         IoDriver(
@@ -185,7 +215,9 @@ class IoDriver:
             _utf8_fds: [],
             _utf8_decoders: [],
             _ev_fd: -2,
-            _accept_paused: [], _accept_resume_ms: 0
+            _ev_failed_fds: [],
+            _accept_paused: [], _accept_resume_ms: 0,
+            _refused_fds: [], _refused_counts: [], _refused_until_ms: [], _refused_before_id: []
         )
 
     static fn with_depth(depth: i64) -> IoDriver:
@@ -336,35 +368,141 @@ class IoDriver:
             row = self._rows.next_of(row)
         mode
 
-    me _ev_register_mode(fd: i64, mode: i64):
+    me _mark_ev_failed(fd: i64):
         if fd < 0:
             return
+        var i = 0
+        while i < self._ev_failed_fds.len():
+            if self._ev_failed_fds[i] == fd:
+                return
+            i = i + 1
+        self._ev_failed_fds.push(fd)
+
+    me _clear_ev_failed_at(idx: i64):
+        val last = self._ev_failed_fds.len() - 1
+        self._ev_failed_fds[idx] = self._ev_failed_fds[last]
+        self._ev_failed_fds.pop()
+
+    me _clear_ev_failed(fd: i64):
+        var i = 0
+        while i < self._ev_failed_fds.len():
+            if self._ev_failed_fds[i] == fd:
+                self._clear_ev_failed_at(i)
+                return
+            i = i + 1
+
+    @allow(primitive_api)  # reason: a raw loop number, as rt_event_loop_close takes it
+    pub fn event_loop() -> i64:
+        """The event loop that close() closes, negative while there is none."""
+        self._ev_fd
+
+    me _ev_register_mode_raw(fd: i64, mode: i64) -> bool:
+        if fd < 0:
+            return true
         if self._ev_fd == -2:
             self._ev_fd = rt_event_loop_create()
         if self._ev_fd < 0:
-            return
+            return true
         val current = self._rows.registered_mode(fd)
         if current >= 0:
             val next_mode = self._merge_interest_modes(current, mode)
             if current == next_mode:
-                return
+                return true
             rt_event_loop_deregister(self._ev_fd, fd)
             if rt_event_loop_register(self._ev_fd, fd, next_mode, fd, false):
                 self._rows.set_registered_mode(fd, next_mode)
-            else:
-                self._rows.set_registered_mode(fd, -1)
-            return
+                return true
+            self._rows.set_registered_mode(fd, -1)
+            return false
         if not rt_event_loop_register(self._ev_fd, fd, mode, fd, false):
             rt_event_loop_deregister(self._ev_fd, fd)
             if not rt_event_loop_register(self._ev_fd, fd, mode, fd, false):
-                return
+                return false
         self._rows.set_registered_mode(fd, mode)
+        true
+
+    me _ev_register_mode(fd: i64, mode: i64):
+        if self._ev_register_mode_raw(fd, mode):
+            self._clear_ev_failed(fd)
+        else:
+            self._mark_ev_failed(fd)
 
     me _ev_register_read(fd: i64):
         self._ev_register_mode(fd, 0)
 
     me _ev_register_write(fd: i64):
         self._ev_register_mode(fd, 1)
+
+    fn _refused_at(fd: i64) -> i64:
+        var i = 0
+        while i < self._refused_fds.len():
+            if self._refused_fds[i] == fd:
+                return i
+            i = i + 1
+        -1
+
+    me _forget_refusals(fd: i64):
+        val at = self._refused_at(fd)
+        if at >= 0:
+            val last = self._refused_fds.len() - 1
+            self._refused_fds[at] = self._refused_fds[last]
+            self._refused_counts[at] = self._refused_counts[last]
+            self._refused_until_ms[at] = self._refused_until_ms[last]
+            self._refused_before_id[at] = self._refused_before_id[last]
+            self._refused_fds.pop()
+            self._refused_counts.pop()
+            self._refused_until_ms.pop()
+            self._refused_before_id.pop()
+
+    # Milliseconds until the refused descriptor of row `at` may be tried.
+    fn _refused_pause(at: i64) -> i64:
+        val left = self._refused_until_ms[at] - self._now_ms()
+        # More than its pause is left only when the clock was set back.
+        if left > 0 and left <= self._pause_of(self._refused_counts[at]): left else: 0
+
+    fn _pause_of(count: i64) -> i64:
+        _LISTENER_PAUSES_MS[if count > _LISTENER_TRIES: _LISTENER_TRIES - 1 else: count - 1]
+
+    # Registers a listener or a UDP socket, whose owner submits again after
+    # each completion. While it pauses after a refusal, _retry_refused does it.
+    me _ev_register_listener(fd: i64):
+        val at = self._refused_at(fd)
+        if at < 0 or self._refused_pause(at) == 0:
+            self._try_listener(fd)
+
+    me _try_listener(fd: i64):
+        if self._ev_register_mode_raw(fd, 0):
+            self._clear_ev_failed(fd)
+            self._forget_refusals(fd)
+            return
+        self._mark_ev_failed(fd)
+        var at = self._refused_at(fd)
+        if at < 0:
+            at = self._refused_fds.len()
+            self._refused_fds.push(fd)
+            self._refused_counts.push(0)
+            self._refused_until_ms.push(0)
+            self._refused_before_id.push(0)
+        val count = self._refused_counts[at] + 1
+        self._refused_counts[at] = count
+        self._refused_before_id[at] = 0
+        self._refused_until_ms[at] = self._now_ms() + self._pause_of(count)
+
+    # Tries the refused listeners that have an operation waiting and whose
+    # pause is over. Returns the milliseconds until the next try, 0 for none.
+    me _retry_refused() -> i64:
+        var next: i64 = 0
+        var i = self._refused_fds.len() - 1
+        while i >= 0:
+            val fd = self._refused_fds[i]
+            if self._rows.first_of_fd(fd) >= 0 and not self._ev_failed_fds.contains(fd):
+                val left = self._refused_pause(i)
+                if left == 0:
+                    self._try_listener(fd)
+                elif next == 0 or left < next:
+                    next = left
+            i = i - 1
+        next
 
     me _ev_deregister(fd: i64):
         if self._ev_fd < 0:
@@ -379,6 +517,7 @@ class IoDriver:
 
     me _pause_accept(fd: i64):
         self._ev_deregister(fd)
+        self._clear_ev_failed(fd)
         self._accept_paused.push(fd)
         self._accept_resume_ms = self._now_ms() + _ACCEPT_RETRY_MS
 
@@ -399,7 +538,8 @@ class IoDriver:
             val fd = self._accept_paused[i]
             val mode = self._pending_interest_for_fd(fd, 0)
             if mode >= 0:
-                self._ev_register_mode(fd, mode)
+                if self._ev_register_mode_raw(fd, mode):
+                    self._clear_ev_failed(fd)
             if mode < 0 or self._rows.registered_mode(fd) >= 0:
                 self._accept_paused[i] = self._accept_paused[self._accept_paused.len() - 1]
                 self._accept_paused.pop()
@@ -413,12 +553,44 @@ class IoDriver:
         val next_mode = self._pending_interest_for_fd(fd, completed_op_id)
         self._ev_deregister(fd)
         if next_mode < 0:
+            self._clear_ev_failed(fd)
             return
         if self._ev_fd < 0:
             return
         if not rt_event_loop_register(self._ev_fd, fd, next_mode, fd, false):
+            self._mark_ev_failed(fd)
             return
         self._rows.set_registered_mode(fd, next_mode)
+        self._clear_ev_failed(fd)
+
+    me _drain_ev_failed(max: i64):
+        var fi = 0
+        while fi < self._ev_failed_fds.len() and self._c_id.len() < max:
+            val fd = self._ev_failed_fds[fi]
+            if self._rows.registered_mode(fd) >= 0:
+                self._clear_ev_failed_at(fi)
+                continue
+            val at = self._refused_at(fd)
+            val flags = if at >= 0 and self._refused_counts[at] >= _LISTENER_TRIES: IO_LISTENER_OVER else: IO_REFUSED
+            var before_id = self._next_id
+            if at >= 0:
+                if self._refused_before_id[at] == 0:
+                    self._refused_before_id[at] = before_id
+                before_id = self._refused_before_id[at]
+            var all_reported = true
+            for row in self._chain_rows(self._rows.first_of_fd(fd)):
+                if self._rows.is_live(row) and self._rows.id_of(row) < before_id:
+                    if self._c_id.len() >= max:
+                        all_reported = false
+                        break
+                    val oid = self._rows.id_of(row)
+                    self._drop_send_bytes(oid)
+                    self._rows.remove(row)
+                    self._complete_fd(oid, -1, flags, "", fd)
+            if all_reported:
+                self._clear_ev_failed_at(fi)
+            else:
+                fi = fi + 1
 
     me _ready_contains(ready_fds: [i64], fd: i64) -> bool:
         var i = 0
@@ -560,7 +732,7 @@ class IoDriver:
     # ---- Network Operations ----
 
     me submit_accept(listen_fd: i64) -> i64:
-        self._ev_register_read(listen_fd)
+        self._ev_register_listener(listen_fd)
         return self._push_op(_OP_ACCEPT, listen_fd, 0, "", 0, 0, 0, "", 0)
 
     me submit_connect(fd: i64, addr: text, port: i64) -> i64:
@@ -610,7 +782,7 @@ class IoDriver:
     # ---- UDP Operations ----
 
     me submit_udp_recv(fd: i64, buf_size: i64) -> i64:
-        self._ev_register_read(fd)
+        self._ev_register_listener(fd)
         return self._push_op(_OP_UDP_RECV, fd, 0, "", buf_size, 0, 0, "", 0)
 
     me submit_udp_send(fd: i64, data: text, addr: text) -> i64:
@@ -648,6 +820,8 @@ class IoDriver:
 
     me cancel_fd(fd: i64):
         self._ev_deregister(fd)
+        self._clear_ev_failed(fd)
+        self._forget_refusals(fd)
         # The caller closes the descriptor; its number may be reused.
         self._drop_recv_decoder(fd)
         for row in self._chain_rows(self._rows.first_of_fd(fd)):
@@ -669,6 +843,9 @@ class IoDriver:
     # poll_count(max, 0) sees the same readiness. A caller that frees memory
     # per event waits here, outside the event.
     me wait_ready(timeout_ms: i64):
+        val refused_pause_ms = self._retry_refused()
+        if self._ev_failed_fds.len() > 0:
+            return
         var wait = timeout_ms
         var now_ms: i64 = -1
         # Only timers and operations that need no readiness are in this chain.
@@ -687,6 +864,8 @@ class IoDriver:
         val accept_pause_ms = self._resume_accepts()
         if accept_pause_ms > 0 and (wait < 0 or wait > accept_pause_ms):
             wait = accept_pause_ms
+        if refused_pause_ms > 0 and (wait < 0 or wait > refused_pause_ms):
+            wait = refused_pause_ms
         if self._ev_fd >= 0:
             rt_event_loop_poll(self._ev_fd, 64, wait)
         elif wait > 0:
@@ -736,7 +915,8 @@ class IoDriver:
 
         # Compute effective epoll wait timeout: avoid blocking when non-epoll ops
         # can make immediate progress, and respect earliest pending timer.
-        var has_immediate = false
+        val refused_pause_ms = self._retry_refused()
+        var has_immediate = self._ev_failed_fds.len() > 0
         var has_timer = false
         var min_timer_ms: i64 = 0
         var min_timer_deadline_ms: i64 = 0
@@ -766,6 +946,8 @@ class IoDriver:
         val accept_pause_ms = self._resume_accepts()
         if accept_pause_ms > 0 and (ev_timeout < 0 or ev_timeout > accept_pause_ms):
             ev_timeout = accept_pause_ms
+        if refused_pause_ms > 0 and (ev_timeout < 0 or ev_timeout > refused_pause_ms):
+            ev_timeout = refused_pause_ms
 
         val has_ev = self._ev_fd >= 0
         var raw_count = 0
@@ -773,7 +955,7 @@ class IoDriver:
             raw_count = rt_event_loop_poll(self._ev_fd, 64, ev_timeout)
             # Nothing happened: allocate nothing. Native code never frees the
             # lists below, and an idle server comes here 100 times a second.
-            if raw_count <= 0 and self._rows.first_always() < 0:
+            if raw_count <= 0 and self._rows.first_always() < 0 and self._ev_failed_fds.len() == 0:
                 return 0
         var ready_fds: [i64] = []
         var ready_modes: [i64] = []
@@ -790,6 +972,8 @@ class IoDriver:
             # the existing host-time owner rather than busy-polling timers.
             sleep_ms(ev_timeout)
 
+        if self._ev_failed_fds.len() > 0:
+            self._drain_ev_failed(max)
         # The always chain first (timers, files, connects, in the order of
         # submission), then the rows of the ready descriptors: a poll does
         # not look at the connections that have nothing to do.
@@ -1131,6 +1315,12 @@ class IoDriver:
         self._recv_byte_data = []
         self._utf8_fds = []
         self._utf8_decoders = []
+        self._ev_failed_fds = []
+        self._accept_paused = []
+        self._refused_fds = []
+        self._refused_counts = []
+        self._refused_until_ms = []
+        self._refused_before_id = []
         if self._ev_fd >= 0:
             rt_event_loop_close(self._ev_fd)
             self._ev_fd = -2

@@ -3,6 +3,7 @@
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.types.{crypto_text_to_bytes}
 use std.common.jwt.encode.{base64url_encode_bytes}
+use std.common.net.peer_address.{addr_port_split}
 
 pub struct PkcePairV1:
     code_verifier: text
@@ -44,11 +45,29 @@ pub fn verify_pkce_s256(code_verifier: text, expected_challenge: text, method: t
         return Err("PKCE code_verifier does not match code_challenge")
     Ok(())
 
+# What stands between "//" and the path, the query or the fragment.
+fn _authority(uri: text, scheme: text) -> text:
+    uri.slice(scheme.byte_len(), uri.byte_len()).split("/")[0].split("?")[0].split("#")[0]
+
+# https with a host, or http to 127.0.0.1 or [::1] with a port. A user name ("@")
+# makes what looks like the host something else, and browsers read "\\" as "/".
+fn _redirect_target_ok(uri: text) -> bool:
+    if uri.contains("\\"):
+        return false
+    if uri.starts_with("https://"):
+        val host = _authority(uri, "https://")
+        return host != "" and not host.contains("@")
+    if not uri.starts_with("http://"):
+        return false
+    match addr_port_split(_authority(uri, "http://")):
+        case Ok(target): (target.host == "127.0.0.1" or target.host == "::1") and target.port > 0
+        case Err(_): false
+
 pub fn validate_loopback_redirect_uri(registered_uri: text, callback_uri: text) -> Result<(), text>:
     if registered_uri == "" or callback_uri == "":
         return Err("empty redirect URI")
     if registered_uri != callback_uri:
         return Err("redirect_uri mismatch: expected '{registered_uri}', got '{callback_uri}'")
-    if not (callback_uri.starts_with("http://127.0.0.1:") or callback_uri.starts_with("http://[::1]:") or callback_uri.starts_with("https://")):
+    if not _redirect_target_ok(callback_uri):
         return Err("redirect_uri must be HTTPS or explicit loopback IP")
     Ok(())

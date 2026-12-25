@@ -697,6 +697,7 @@ impl Lowerer {
                 type_name_hint: None,
                 trait_dispatch_owner: None,
                 mutability: ast::Mutability::Immutable,
+                borrowed_mut: false,
                 inject: false,
                 is_ghost: false,
             })
@@ -767,10 +768,7 @@ impl Lowerer {
                     let params: Vec<TypeId> = f
                         .params
                         .iter()
-                        .map(|p| match &p.ty {
-                            Some(t) => self.resolve_type(t).unwrap_or(TypeId::ANY),
-                            None => TypeId::ANY,
-                        })
+                        .map(|p| self.signature_param_type(p.ty.as_ref()))
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                     if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
@@ -1917,7 +1915,13 @@ impl Lowerer {
             Some(existing) if *existing != row => Vec::new(),
             _ => row,
         };
-        self.method_param_names.insert(key, row);
+        self.method_param_names.insert(key.clone(), row);
+        let borrowed = Self::borrowed_param_row(user_params, &[]);
+        let borrowed = match self.method_param_borrowed.get(&key) {
+            Some(existing) if *existing != borrowed => Vec::new(),
+            _ => borrowed,
+        };
+        self.method_param_borrowed.insert(key, borrowed);
     }
 
     pub(crate) fn record_method_param_type_names(
@@ -1999,6 +2003,37 @@ impl Lowerer {
         }
     }
 
+    /// One entry per parameter: `Some` for `&mut T` and `mut T` types.
+    pub(crate) fn borrowed_param_row(
+        params: &[simple_parser::ast::Parameter],
+        generics: &[String],
+    ) -> Vec<Option<crate::hir::lower::BorrowedParam>> {
+        use crate::hir::lower::BorrowedParam;
+        use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
+        if params.iter().any(|p| p.variadic) {
+            return Vec::new();
+        }
+        params
+            .iter()
+            .map(|p| match p.ty.as_ref()? {
+                Type::Pointer {
+                    kind: PointerKind::BorrowMut,
+                    inner,
+                }
+                | Type::Capability {
+                    capability: ReferenceCapability::Exclusive,
+                    inner,
+                } => Some(match inner.as_ref() {
+                    Type::Simple(name) if generics.contains(name) => BorrowedParam::Generic,
+                    Type::Simple(name) | Type::Generic { name, .. } => BorrowedParam::Named(name.clone()),
+                    Type::Array { .. } => BorrowedParam::List,
+                    _ => BorrowedParam::Other,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn merge_fn_param_signature_rows(
         &mut self,
         key: String,
@@ -2048,6 +2083,8 @@ impl Lowerer {
                 // `lower_call`'s static bool-argument admission.
                 let array_row = self.numeric_array_param_row(&f.params);
                 self.fn_param_array_elems.insert(symbol.clone(), array_row);
+                self.fn_param_borrowed
+                    .insert(symbol.clone(), Self::borrowed_param_row(&f.params, &f.generic_params));
                 self.fn_param_type_names.insert(
                     symbol.clone(),
                     if f.params.iter().any(|p| p.variadic) {

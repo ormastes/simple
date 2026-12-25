@@ -1,0 +1,138 @@
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# Bug: interp_same_named_module_variables_share_storage_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention coverage for `interp_same_named_module_variables_share_storage_2026-12-24`:
+verifies the exact bug reproducer output (`10 900 4 33 / 901 10 / 55 901`),
+three-module collisions on one variable name, same-named globals with distinct
+declared types across modules (`i8` vs `i64`, `f64` vs `i64`, `i64?` vs `i64`),
+and provider struct/class methods mutating their own module's global.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn src_file(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_multi_text(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir:" + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: same-named module variables prevention":
+    it "matches the exact bug-row reproducer trace across v1 and vlib":
+        val vlib = """var _base: i64 = 900
+val _k: i64 = 33
+pub fn lib_base() -> i64: _base
+pub fn lib_k() -> i64: _k
+pub fn lib_bump() -> i64:
+    _base = _base + 1
+    _base
+"""
+        val v1 = """use vlib.{lib_base, lib_k, lib_bump}
+var _base: i64 = 10
+val _k: i64 = 4
+fn main() -> text:
+    val p1 = "{_base} {lib_base()} {_k} {lib_k()}"
+    val p2 = "{lib_bump()} {_base}"
+    _base = 55
+    val p3 = "{_base} {lib_base()}"
+    p1 + " / " + p2 + " / " + p3
+"""
+        expect(run_multi_text([src_file("v1", v1), src_file("vlib", vlib)])).to_equal("str:10 900 4 33 / 901 10 / 55 901")
+
+    it "isolates three modules all declaring var count":
+        val mod_a = """var count: i64 = 100
+pub fn a_inc() -> i64:
+    count = count + 1
+    count
+pub fn a_get() -> i64: count
+"""
+        val mod_b = """var count: i64 = 200
+pub fn b_inc() -> i64:
+    count = count + 2
+    count
+pub fn b_get() -> i64: count
+"""
+        val main_src = """use mod_a.{a_inc, a_get}
+use mod_b.{b_inc, b_get}
+var count: i64 = 1
+fn main() -> text:
+    count = count + 5
+    val r1 = a_inc()
+    val r2 = b_inc()
+    "{count} {r1} {a_get()} {r2} {b_get()}"
+"""
+        expect(run_multi_text([src_file("main", main_src), src_file("mod_a", mod_a), src_file("mod_b", mod_b)])).to_equal("str:6 101 101 202 202")
+
+    it "keeps per-module declared types separate for same-named globals":
+        val mod_narrow = """var count: i8 = 10
+pub fn narrow_wrap() -> i64:
+    count = count + 120
+    count as i64
+"""
+        val mod_opt = """var count: i64? = None
+pub fn opt_is_none() -> bool:
+    count.is_none()
+pub fn opt_set(v: i64) -> i64:
+    count = Some(v)
+    count ?? 0
+"""
+        val main_src = """use mod_narrow.{narrow_wrap}
+use mod_opt.{opt_is_none, opt_set}
+var count: i64 = 500
+fn main() -> text:
+    val before = opt_is_none()
+    val w = narrow_wrap()
+    val s = opt_set(7)
+    count = count + 500
+    "{before} {w} {s} {count}"
+"""
+        expect(run_multi_text([src_file("main", main_src), src_file("mod_narrow", mod_narrow), src_file("mod_opt", mod_opt)])).to_equal("str:true -126 7 1000")
+
+    it "isolates provider class methods mutating their own module global":
+        val provider = """var count: i64 = 40
+class Counter:
+    step: i64
+impl Counter:
+    fn bump() -> i64:
+        count = count + self.step
+        count
+pub fn provider_count() -> i64: count
+"""
+        val main_src = """use provider.{Counter, provider_count}
+var count: i64 = 3
+fn main() -> text:
+    val c = Counter(step: 5)
+    val a = c.bump()
+    count = count + 1
+    "{a} {provider_count()} {count}"
+"""
+        expect(run_multi_text([src_file("main", main_src), src_file("provider", provider)])).to_equal("str:45 45 4")

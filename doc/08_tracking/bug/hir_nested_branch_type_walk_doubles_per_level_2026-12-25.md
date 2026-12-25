@@ -1,6 +1,6 @@
 # HIR lowering doubles its work at every nested value branch
 
-- Status: open (fix written; full compiler build not repeated yet)
+- Status: CLOSED (P1; fixed in `src/compiler/20.hir/hir_lowering/statements.spl` by commit `12945e27a9`, verified 2026-12-25 by `test/01_unit/compiler/20.hir/nested_branch_type_single_walk_spec.spl` (2/2 PASS) and `test/01_unit/compiler/20.hir/nested_branch_type_single_walk_prevention_spec.spl` (3/3 PASS))
 
 A value-position `if` nested in the `then` branch, or a `match` nested in an arm:
 

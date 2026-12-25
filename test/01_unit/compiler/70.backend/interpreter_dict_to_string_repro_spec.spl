@@ -1,0 +1,70 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# HIR interpreter formats dictionaries with their entries like native code
+
+Reproducer for `interpreter_prints_every_dictionary_as_dict_2026-12-24`:
+`InterpreterBackendImpl.value_to_string` had no arm for `Value.Dict`, so
+interpolating or printing any dictionary returned `"<dict>"` in the HIR
+interpreter while native code (`rt_core_format_dict`) printed `"{k: 9}"` /
+`"{}"`.
+"""
+
+# @tag: unit, compiler, backend, interpreter
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendError, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val OB = "{"
+val CB = "}"
+
+fn interp_run(src: text) -> text:
+    val module = parse_full_frontend(src, "dict_to_string_repro.spl", "dict_to_string_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("dict_to_string_repro.spl")
+    val hir = lowering.lower_module(module)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "Reproducer: HIR interpreter dictionary stringification":
+    it "formats a non-empty dictionary with entries in both interpreter and native":
+        val body = "fn render() -> text:\n" +
+            "    val d: Dict<text, i64> = " + OB + "\"k\": 9" + CB + "\n" +
+            "    \"" + OB + "d" + CB + "\"\n"
+        expect(interp_run(body + "fn main() -> text:\n    render()\n")).to_equal("{k: 9}")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print render()\n", "dict_to_string_repro_nonempty")).to_equal("{k: 9}\n")
+
+    it "formats an empty dictionary as {} in both interpreter and native":
+        val body = "fn render() -> text:\n" +
+            "    val d: Dict<text, i64> = " + OB + CB + "\n" +
+            "    \"" + OB + "d" + CB + "\"\n"
+        expect(interp_run(body + "fn main() -> text:\n    render()\n")).to_equal("{}")
+        if host_os() == "linux":
+            expect(ae_run(body + "fn main():\n    print render()\n", "dict_to_string_repro_empty")).to_equal("{}\n")
+
+    it "formats Value.Dict directly via value_to_string and to_string builtin":
+        val backend = InterpreterBackendImpl.new()
+        val empty_map: Dict<text, Value> = {}
+        expect(backend.value_to_string(Value.Dict(empty_map))).to_equal("{}")
+        var single_map: Dict<text, Value> = {}
+        single_map["k"] = Value.Int(9)
+        expect(backend.value_to_string(Value.Dict(single_map))).to_equal("{k: 9}")
+        val builtin_src = "fn main() -> text:\n" +
+            "    val d: Dict<text, i64> = " + OB + "\"k\": 9" + CB + "\n" +
+            "    to_string(d)\n"
+        expect(interp_run(builtin_src)).to_equal("{k: 9}")

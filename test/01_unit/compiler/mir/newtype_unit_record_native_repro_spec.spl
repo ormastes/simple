@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: native newtype/unit cast and consistent record representation
+
+Reproducer for `native_newtype_value_is_record_or_word_2026-12-24`:
+1. `newtype Dist = i64; print (5 as Dist) as i64` printed an address instead of `5`.
+2. `lower_type` mapped a bound `unit`/`newtype` to its scalar word (`Bool`/`I64`/`F64`)
+   while constructors and casts built a one-field record (`MirTypeKind.Struct`),
+   causing `newtype Flag = bool` parameters/returns/fields to truncate the heap
+   record pointer to `i1` and crash (`SIGSEGV`) on dereference, and `unit Ratio: f64`
+   to bitcast a heap pointer into `double`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC: text = r"""
+newtype Dist = i64
+unit Len: i64
+newtype Flag = bool
+unit Ratio: f64
+
+struct SF:
+    f: Flag
+
+fn take_dist(d: Dist) -> i64:
+    d as i64
+
+fn take_flag(f: Flag) -> bool:
+    f as bool
+
+fn make_flag(b: bool) -> Flag:
+    b as Flag
+
+fn take_ratio(r: Ratio) -> f64:
+    r as f64
+
+fn make_ratio(x: f64) -> Ratio:
+    x as Ratio
+
+fn main() -> i64:
+    val sf = SF(f: true as Flag)
+    print "{(5 as Dist) as i64} {take_dist(7 as Dist)} {(9 as Len) as i64} {take_flag(true as Flag)} {make_flag(false) as bool} {sf.f as bool} {take_ratio(2.5 as Ratio)} {make_ratio(3.5) as f64}"
+    0
+"""
+
+describe "native newtype and unit cast/record reproducer":
+    if host_os() != "linux":
+        skip("casts and passes i64/bool/f64 newtypes and units natively", "the link line uses Linux linker flags")
+    else:
+        it "casts and passes i64, bool, and f64 newtypes and units natively without address corruption or crash":
+            step("Compile and run the native newtype/unit reproducer via LLVM")
+            expect(native_program_output(REPRO_SRC, "newtype_unit_record_repro")).to_equal("5 7 9 true false true 2.5 3.5\n")
