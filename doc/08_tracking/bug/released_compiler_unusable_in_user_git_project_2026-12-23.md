@@ -81,6 +81,11 @@ inventory. As for project sources, that route has no visibility evidence, so the
 frozen visibility rules are not applied there. `compile` without `--source`
 resolves imports in the driver, like `run`, and does not verify the package.
 
+Imports of a packaged module are looked up only below `<root>/src/`, the tree
+the inventory covers. Files elsewhere under the package root (`examples/`, or a
+project below a root such as `$HOME`) are user sources: only the user's own
+command line or imports reach them.
+
 The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.
@@ -89,7 +94,7 @@ Limit: 21 stdlib modules import `compiler.*` themselves. The 10 that need only
 `compiler.common` work (`std.spec`, the diagnostics formatters, the structural
 parse providers, the RISC-V ISA database). These 11 need layers that are not
 admitted, so a native build that reaches one is refused:
-- `compiler.core`, which does not exist: `failsafe` (sync and async),
+- `compiler.core` (`src/compiler/10.frontend/core`): `failsafe` (sync and async),
   `nogc_async_mut/mcp/session`, `nogc_async_mut/debug/coordinator`
 - `compiler.mdsoc`: `security/aspects/{deny,auth,audit,validation}_advice`
 - `compiler.backend`: `script_cache/packed_lib_builder`
