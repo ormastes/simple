@@ -1752,6 +1752,253 @@ impl MirLowering:
             blocks.push(arm.body)
         self.join_exists_bool_expected_v1(blocks, span)
 
+    fn hir_type_is_non_bool_scalar_v1(t: HirType) -> bool:
+        """True for scalar payload types whose raw word can collide with RT_NIL (3):
+        integers, floats, and chars. Bool is excluded because bool/nil joins keep
+        the existing normalize_option_handle path."""
+        match t.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char: true
+            case _: false
+
+    fn hir_block_diverges_v1(block: HirBlock) -> bool:
+        if block.has or block.stmts.len() == 0:
+            return false
+        val last: HirStmt = block.stmts[block.stmts.len() - 1]
+        match last.kind:
+            case HirStmtKind.Return(_) | HirStmtKind.Break(_) | HirStmtKind.Continue: true
+            case _: false
+
+    me join_scalar_classify_hir_v1(found: HirType) -> (i64, HirType?):
+        match found.kind:
+            case HirTypeKind.Optional(inner):
+                if self.hir_type_is_non_bool_scalar_v1(inner):
+                    return (3, Some(inner))
+            case _:
+                if self.hir_type_is_non_bool_scalar_v1(found):
+                    return (2, Some(found))
+        (0, None)
+
+    me join_scalar_optional_arm_info_v1(block: HirBlock, expr: HirExpr, depth: i64) -> (i64, HirType?):
+        """Classify an arm expression for untyped scalar-or-nil join typing.
+        Returns (kind, payload):
+          0 = unknown / non-scalar
+          1 = absent (nil / None)
+          2 = concrete bare non-bool scalar (Int/Float/Char)
+          3 = optional non-bool scalar (T?)
+          4 = unsuffixed integer literal (compatible with any Int width)."""
+        if expr == None or depth > 4:
+            return (0, None)
+        match expr.kind:
+            case HirExprKind.NilLit:
+                return (1, None)
+            case HirExprKind.IntLit(_, suffix):
+                if val suffix_name = suffix:
+                    if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                        return (2, Some(HirType(kind: suffix_kind, span: expr.span)))
+                return (4, Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span)))
+            case HirExprKind.FloatLit(_, suffix):
+                if val suffix_name = suffix:
+                    if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                        return (2, Some(HirType(kind: suffix_kind, span: expr.span)))
+                return (2, Some(HirType(kind: HirTypeKind.Float(64), span: expr.span)))
+            case HirExprKind.FloatLexeme(_, suffix):
+                if val suffix_name = suffix:
+                    if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                        return (2, Some(HirType(kind: suffix_kind, span: expr.span)))
+                return (2, Some(HirType(kind: HirTypeKind.Float(64), span: expr.span)))
+            case HirExprKind.CharLit(_):
+                return (2, Some(HirType(kind: HirTypeKind.Char, span: expr.span)))
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot:
+                        return self.join_scalar_optional_arm_info_v1(block, operand, depth + 1)
+                    case _:
+                        return (0, None)
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr:
+                        val (lk, lt) = self.join_scalar_optional_arm_info_v1(block, left, depth + 1)
+                        val (rk, rt) = self.join_scalar_optional_arm_info_v1(block, right, depth + 1)
+                        if (lk == 2 or lk == 4) and (rk == 2 or rk == 4):
+                            if lk == 4 and rk == 4:
+                                return (4, lt)
+                            if lk == 2 and rk == 4:
+                                if val l_ty = lt:
+                                    match l_ty.kind:
+                                        case HirTypeKind.Int(_, _): return (2, lt)
+                                        case _: ()
+                            if lk == 4 and rk == 2:
+                                if val r_ty = rt:
+                                    match r_ty.kind:
+                                        case HirTypeKind.Int(_, _): return (2, rt)
+                                        case _: ()
+                            if lk == 2 and rk == 2:
+                                if val l_ty = lt:
+                                    if val r_ty = rt:
+                                        if hir_types_equal(l_ty, r_ty):
+                                            return (2, lt)
+                        return (0, None)
+                    case _:
+                        return (0, None)
+            case HirExprKind.Cast(_, target):
+                if self.hir_type_is_non_bool_scalar_v1(target):
+                    return (2, Some(target))
+                return (0, None)
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val sym_name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                if sym_name == "None":
+                    return (1, None)
+                val held = self.find_local(symbol.id)
+                if held.id >= 0:
+                    if val held_hir = self.find_local_hir_type(held.id):
+                        val res = self.join_scalar_classify_hir_v1(held_hir)
+                        if res.0 != 0:
+                            return res
+                    if self.static_scalar_locals.contains(held.id) and not self.local_is_bool(held):
+                        if val held_mir = self.local_mir_type_of(held):
+                            match held_mir.kind:
+                                case MirTypeKind.I8: return (2, Some(HirType(kind: HirTypeKind.Int(8, true), span: expr.span)))
+                                case MirTypeKind.I16: return (2, Some(HirType(kind: HirTypeKind.Int(16, true), span: expr.span)))
+                                case MirTypeKind.I32: return (2, Some(HirType(kind: HirTypeKind.Int(32, true), span: expr.span)))
+                                case MirTypeKind.I64: return (2, Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span)))
+                                case MirTypeKind.U8: return (2, Some(HirType(kind: HirTypeKind.Int(8, false), span: expr.span)))
+                                case MirTypeKind.U16: return (2, Some(HirType(kind: HirTypeKind.Int(16, false), span: expr.span)))
+                                case MirTypeKind.U32: return (2, Some(HirType(kind: HirTypeKind.Int(32, false), span: expr.span)))
+                                case MirTypeKind.U64: return (2, Some(HirType(kind: HirTypeKind.Int(64, false), span: expr.span)))
+                                case MirTypeKind.F32: return (2, Some(HirType(kind: HirTypeKind.Float(32), span: expr.span)))
+                                case MirTypeKind.F64: return (2, Some(HirType(kind: HirTypeKind.Float(64), span: expr.span)))
+                                case MirTypeKind.Char: return (2, Some(HirType(kind: HirTypeKind.Char, span: expr.span)))
+                                case _: ()
+                if val sym_ty = self.symbols.get_symbol_type_raw(symbol.id):
+                    val sym_res = self.join_scalar_classify_hir_v1(sym_ty)
+                    if sym_res.0 != 0:
+                        return sym_res
+                for stmt in block.stmts:
+                    match stmt.kind:
+                        case HirStmtKind.Let(let_sym, let_ty_opt, let_init):
+                            if let_sym.id == symbol.id:
+                                if val let_ty = let_ty_opt:
+                                    val let_res = self.join_scalar_classify_hir_v1(let_ty)
+                                    if let_res.0 != 0:
+                                        return let_res
+                                return self.join_scalar_optional_arm_info_v1(block, let_init, depth + 1)
+                        case _: ()
+            case HirExprKind.Call(callee, call_args, call_type_args):
+                var callee_name = ""
+                var callee_sym = SymbolId(id: -1)
+                match callee.kind:
+                    case HirExprKind.Var(sym):
+                        callee_sym = sym
+                        callee_name = self.symbols.symbol_name_scalar_raw(sym.id)
+                    case HirExprKind.NamedVar(sym, nm):
+                        callee_sym = sym
+                        callee_name = nm
+                    case _: ()
+                if callee_name == "Some" and call_args.len() == 1:
+                    val (ik, it) = self.join_scalar_optional_arm_info_v1(block, call_args[0].value, depth + 1)
+                    if ik == 2 or ik == 4:
+                        return (3, it)
+                if callee_sym.id >= 0:
+                    if val ret = self.resolved_call_hir_return_type(callee_sym):
+                        val ret_res = self.join_scalar_classify_hir_v1(ret)
+                        if ret_res.0 != 0:
+                            return ret_res
+                        if self.hir_type_is_bare_type_param(ret):
+                            val ret_tp = self.erased_type_param_name_v1(ret)
+                            val param_types = self.resolved_call_hir_param_types(callee_sym)
+                            var ai = 0
+                            while ai < param_types.len() and ai < call_args.len():
+                                if self.erased_type_param_name_v1(param_types[ai]) == ret_tp:
+                                    val arg_info = self.join_scalar_optional_arm_info_v1(block, call_args[ai].value, depth + 1)
+                                    if arg_info.0 == 2 or arg_info.0 == 4:
+                                        return arg_info
+                                ai = ai + 1
+                            if call_type_args.len() == 1:
+                                val cta_res = self.join_scalar_classify_hir_v1(call_type_args[0])
+                                if cta_res.0 == 2:
+                                    return cta_res
+            case HirExprKind.Block(inner_block):
+                if inner_block.has:
+                    return self.join_scalar_optional_arm_info_v1(inner_block, inner_block.value, depth + 1)
+                return (0, None)
+            case _: ()
+        if val inferred = self.enum_match_expr_type(expr):
+            val inf_res = self.join_scalar_classify_hir_v1(inferred)
+            if inf_res.0 != 0:
+                return inf_res
+        if expr.has_type_ and expr.type_ != None:
+            val ann_res = self.join_scalar_classify_hir_v1(expr.type_)
+            if ann_res.0 != 0:
+                return ann_res
+        if val cont_ty = self.declared_container_read_type(expr):
+            val cont_res = self.join_scalar_classify_hir_v1(cont_ty)
+            if cont_res.0 != 0:
+                return cont_res
+        (0, None)
+
+    me join_scalar_optional_expected_v1(blocks: [HirBlock], span: Span) -> HirType?:
+        """An untyped `if` / `elif` / `match` that joins a bare numeric/char
+        scalar arm with `nil` / `None` / `T?` must lower each arm with expected
+        type `T?` so every arm wraps into a canonical enum-id-1 Option handle
+        BEFORE the merge. Post-merge classification cannot tell raw scalar `3`
+        from `RT_NIL` (`3`), causing `3 ?? -1` to return `-1` and pushing an
+        absent join into `[i64?]` to box `3` as `Some(3)`.
+        Bug: native_untyped_if_with_nil_arm_reads_three_as_nil_2026-12-24"""
+        val safety_profile = mir_expr_env_get("SIMPLE_SAFETY_PROFILE") ?? ""
+        if safety_profile == "robust" or safety_profile == "critical":
+            return None
+        var saw_absent_or_opt = false
+        var saw_bare = false
+        var payload_known = false
+        var payload_is_unsuffixed_int = false
+        var payload_hir = HirType(kind: HirTypeKind.Error, span: span)
+        for block in blocks:
+            if not block.has:
+                if self.hir_block_diverges_v1(block):
+                    continue
+                return None
+            val (kind, arm_payload_opt) = self.join_scalar_optional_arm_info_v1(block, block.value, 0)
+            if kind == 0:
+                return None
+            if kind == 1:
+                saw_absent_or_opt = true
+                continue
+            if kind == 3:
+                saw_absent_or_opt = true
+            else:
+                saw_bare = true
+            if val arm_payload = arm_payload_opt:
+                if not payload_known:
+                    payload_known = true
+                    payload_hir = arm_payload
+                    payload_is_unsuffixed_int = kind == 4
+                elif not hir_types_equal(payload_hir, arm_payload):
+                    if payload_is_unsuffixed_int:
+                        match arm_payload.kind:
+                            case HirTypeKind.Int(_, _):
+                                payload_hir = arm_payload
+                                payload_is_unsuffixed_int = false
+                            case _:
+                                return None
+                    elif kind == 4:
+                        match payload_hir.kind:
+                            case HirTypeKind.Int(_, _): ()
+                            case _:
+                                return None
+                    else:
+                        return None
+        if not saw_absent_or_opt or not saw_bare or not payload_known:
+            return None
+        Some(HirType(kind: HirTypeKind.Optional(payload_hir), span: span))
+
+    me join_scalar_optional_expected_for_match_v1(arms: [HirMatchArm], span: Span) -> HirType?:
+        if self.enum_slot_extraction_arms(arms):
+            return None
+        var blocks: [HirBlock] = []
+        for arm in arms:
+            blocks.push(arm.body)
+        self.join_scalar_optional_expected_v1(blocks, span)
+
     me promote_presence_join_arm_v1(arm: LocalId, expected: HirType?) -> LocalId:
         """Promote a branch arm carrying a block-local `presence_word_locals`
         bit (`a.?`, `d.get(k)`) to a canonical Option handle BEFORE jumping to
@@ -8875,7 +9122,10 @@ impl MirLowering:
         is NOT a plain name: the operand is evaluated exactly once (by the
         construction) and its stored payload word is checked afterwards, so a
         side-effecting operand is never re-lowered."""
-        val constructed = self.lower_struct_construct_core(symbol, fallback_struct_name, args)
+        self.lower_struct_construct_with_type_args_v1(symbol, fallback_struct_name, args, [])
+
+    me lower_struct_construct_with_type_args_v1(symbol: SymbolId, fallback_struct_name: text, args: [HirCallArg], explicit_type_args: [HirType]) -> LocalId:
+        val constructed = self.lower_struct_construct_core_with_type_args_v1(symbol, fallback_struct_name, args, explicit_type_args)
         if args.len() == 1 and not self.hir_expr_is_pure_name_v1(args[0].value):
             val unit_decl_name = self.symbols.symbol_name_scalar_raw(symbol.id)
             if unit_decl_name != "" and unit_constraint_find(unit_decl_name) >= 0:
@@ -8895,6 +9145,9 @@ impl MirLowering:
         self.emit_unit_range_check_by_name_v1(word, unit_name)
 
     me lower_struct_construct_core(symbol: SymbolId, fallback_struct_name: text, args: [HirCallArg]) -> LocalId:
+        self.lower_struct_construct_core_with_type_args_v1(symbol, fallback_struct_name, args, [])
+
+    me lower_struct_construct_core_with_type_args_v1(symbol: SymbolId, fallback_struct_name: text, args: [HirCallArg], explicit_type_args: [HirType]) -> LocalId:
         """Lower `Point(x:3, y:4)` (or `Point{...}`) into an aggregate: one i64
         word per field, in declared field order. Named args are matched by name;
         otherwise falls back to positional order. Yields a pointer to the
@@ -9026,6 +9279,20 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        if construct_type_param_names.len() > 0 and explicit_type_args.len() > 0:
+            # Explicit constructor type arguments (`Cell<text>(item: nil)`):
+            # seed type-parameter bindings before inspecting field values so an
+            # absent `nil` / empty-container field still records `Cell<text>` on
+            # the constructed local (bug native_generic_field_text_default_prints_address_2026-12-24).
+            var explicit_i = 0
+            while explicit_i < construct_type_param_names.len() and explicit_i < explicit_type_args.len():
+                val explicit_arg: HirType = explicit_type_args[explicit_i]
+                if not self.hir_type_mentions_type_param(explicit_arg, self.symbols):
+                    match explicit_arg.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                        case _:
+                            construct_bindings[construct_type_param_names[explicit_i]] = explicit_arg
+                explicit_i = explicit_i + 1
         if construct_type_param_names.len() > 0:
             var pre_fi = 0
             var pre_pos_i = 0
@@ -13546,7 +13813,7 @@ impl MirLowering:
                     # Resolve Struct metadata in the shared constructor before
                     # any bare-name gate can borrow another provider's row.
                     if constructor_info.kind == SymbolKind.Struct:
-                        return self.lower_struct_construct(direct_symbol, direct_name, args)
+                        return self.lower_struct_construct_with_type_args_v1(direct_symbol, direct_name, args, call_type_args)
                     val candidate = mir_class_identity_raw(self.symbols, direct_symbol.id)
                     if constructor_info.kind == SymbolKind.Class:
                         self.provider_layout_demand_v1(constructor_info.name)
@@ -13567,7 +13834,7 @@ impl MirLowering:
                     else:
                         constructor_is_non_record = true
             if not constructor_is_non_record and self.struct_field_order.has(constructor_name):
-                return self.lower_struct_construct(direct_symbol, constructor_name, args)
+                return self.lower_struct_construct_with_type_args_v1(direct_symbol, constructor_name, args, call_type_args)
 
         # TODO(LANE ISO1, switch_operators_calls.spl:3105-3182): call arguments
         # are lowered straight to a `mir_operand_copy(arg_local)` MirOperand
