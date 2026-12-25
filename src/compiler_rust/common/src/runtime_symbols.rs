@@ -2405,6 +2405,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_server_close_connection",
     "rt_tls_server_create",
     "rt_tls_server_create_from_der",
+    "rt_tls_server_create_on",
     "rt_tls_server_read_checked",
     "rt_tls_server_shutdown",
     "rt_tls_server_upgrade_tcp",

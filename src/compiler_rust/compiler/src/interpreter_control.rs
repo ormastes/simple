@@ -2453,7 +2453,7 @@ fn try_exec_array_push_int_while_loop(
                 }
             };
             state_val = next_state;
-            vec.push(Value::Int(pushed));
+            vec.push(crate::interpreter::coerce_to_named_list_element(env, arr_name, false, Value::Int(pushed)));
             index_val = index_val.wrapping_add(1);
             iterations = iterations.wrapping_add(1);
         }

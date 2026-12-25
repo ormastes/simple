@@ -34,7 +34,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.hir_types.*
-use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD}
+use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal_constant_v1}
@@ -3949,6 +3949,10 @@ impl MirLowering:
         self.push_chain_copy_depth = 0
         if method == TRY_EXITS_METHOD:
             return self.lower_try_exits_v1(receiver)
+        if method == DEFER_CLEANUP_BEGIN_METHOD:
+            return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup")
+        if method == DEFER_CLEANUP_END_METHOD:
+            return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup_end")
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
         # bracket_slice (HirExpr flag, set only for the bracket form `x[a:b]`)
         # lowers exactly like `.slice` except that a TEXT receiver is cut by
@@ -8422,6 +8426,23 @@ impl MirLowering:
                 return false
         true
 
+    me same_optional_record_v1(left: HirType, right: HirType) -> bool:
+        """`T?` and `T?` of the same record, though two symbols name it. A record
+        with type arguments is not compared: its name leaves them out."""
+        match (left.kind, right.kind):
+            case (HirTypeKind.Optional(left_inner), HirTypeKind.Optional(right_inner)):
+                match (left_inner.kind, right_inner.kind):
+                    case (HirTypeKind.Named(_, left_args), HirTypeKind.Named(_, right_args)):
+                        if left_args.len() != 0 or right_args.len() != 0:
+                            return false
+                    case _: return false
+                val left_name = self.optional_payload_struct_name(left_inner)
+                # A bare name that two layouts claim does not identify a record.
+                if left_name == "" or self.struct_field_order_conflict_warned.contains(left_name):
+                    return false
+                left_name == self.optional_payload_struct_name(right_inner)
+            case _: false
+
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
         slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
@@ -8628,6 +8649,9 @@ impl MirLowering:
                                     ()
                                 elif inf_is_nil and cur_is_opt:
                                     inferred_element_hir = current_hir
+                                elif inf_is_opt and cur_is_opt and self.same_optional_record_v1(inferred_element_hir, current_hir):
+                                    # One record under two symbols (declared here and in a provider).
+                                    ()
                                 else:
                                     complete_element_hir = false
                                     match (inferred_element_hir.kind, current_hir.kind):

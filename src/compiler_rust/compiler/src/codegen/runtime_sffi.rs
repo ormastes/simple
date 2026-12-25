@@ -1727,6 +1727,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     ),
     RuntimeFuncSpec::new("rt_tls_client_close", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_tls_server_create", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_create_on", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_tls_server_accept", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_tls_server_upgrade_tcp", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_tls_server_write", &[I64, I64], &[I64]),
@@ -4955,7 +4956,7 @@ mod tests {
     fn wave3_reconciled_3way_runtime_abis_are_registered_exactly() {
         use RuntimeFuncTier::*;
         let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
-            // TLS client/server/info (22)
+            // TLS client/server/info (23)
             ("rt_tls_client_connect", &[I64, I64], &[I64], Core),
             ("rt_tls_client_connect_with_sni", &[I64, I64, I64], &[I64], Core),
             (
@@ -4977,6 +4978,7 @@ mod tests {
             ),
             ("rt_tls_client_close", &[I64], &[I8], Core),
             ("rt_tls_server_create", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls_server_create_on", &[I64, I64, I64, I64], &[I64], Core),
             ("rt_tls_server_accept", &[I64], &[I64], Core),
             ("rt_tls_server_upgrade_tcp", &[I64, I64], &[I64], Core),
             ("rt_tls_server_write", &[I64, I64], &[I64], Core),
@@ -5068,7 +5070,7 @@ mod tests {
             ("print_raw", &[I64], &[I64], Core),
             ("rt_stdout_write", &[I64], &[I64], Core),
         ];
-        assert_eq!(cases.len(), 55);
+        assert_eq!(cases.len(), 56);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);

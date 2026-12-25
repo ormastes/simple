@@ -3,7 +3,7 @@
 # Captures a real rendered frame from the running macOS host Simple Web WM
 # (`bin/simple run examples/06_io/ui/web_wm.spl` on localhost:3333) by:
 #
-#   1. curl-ing `http://localhost:3333/` to a temp HTML file
+#   1. logging in with the start URL and curl-ing the page to a temp HTML file
 #   2. invoking `tools/electron-shell/screenshot.js` (Electron headless) at
 #      160x120 (devicePixelRatio=2 yields 320x240 PPM directly — no resize)
 #   3. reading the resulting PPM bytes
@@ -17,12 +17,14 @@
 # The Web WM must already be running before this module is invoked.
 # Boot it with:
 #   SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl &
+# and pass the URL that it prints last in SIMPLE_WM_START_URL (it works once).
 #
 # Why 160x120 and not 320x240? Electron on a Retina display uses
 # devicePixelRatio=2, so a 160x120 BrowserWindow yields a 320x240 bitmap.
 # screenshot.js writes the PPM at the bitmap's actual size, so we get the
 # exact target resolution with no scaling step.
 
+use std.io_runtime.{env_get}
 use app.wm_compare_host.io_runtime.{process_run}
 use app.wm_compare_host.sffi_io.{file_read_bytes, file_write_bytes, dir_create_all, file_exists}
 
@@ -32,7 +34,6 @@ use app.wm_compare_host.sffi_io.{file_read_bytes, file_write_bytes, dir_create_a
 
 val LIVE_HTML_TMP = "/tmp/wm_compare_live.html"
 val LIVE_PPM_TMP = "/tmp/wm_compare_live.ppm"
-val LIVE_WM_HOST = "http://localhost:3333/"
 val ELECTRON_SHELL_DIR = "tools/electron-shell"
 val ELECTRON_SCREENSHOT_JS = "tools/electron-shell/screenshot.js"
 
@@ -63,21 +64,20 @@ fn _failure(msg: text) -> LiveCaptureResult:
 # Steps
 # ============================================================================
 
-fn _check_wm_alive() -> bool:
-    """Probe localhost:3333 with curl to confirm the WM is up.
+fn _fetch_live_html(start_url: text) -> bool:
+    """Log in with the start URL and save the page to LIVE_HTML_TMP.
 
-    Returns true on curl exit 0, false on connection refused.
-    Uses --fail so non-2xx HTTP responses also yield non-zero exit.
-    """
-    val r = process_run("curl", ["-sf", "-o", "/dev/null", LIVE_WM_HOST])
-    r.2 == 0
-
-fn _fetch_live_html() -> bool:
-    """curl the live WM HTML page to LIVE_HTML_TMP."""
-    val r = process_run("curl", ["-s", "-o", LIVE_HTML_TMP, LIVE_WM_HOST])
-    if r.2 != 0:
+    One curl process does both, so the session cookie stays in memory."""
+    val parts = start_url.trim().split("/#login=")
+    if parts.len() != 2:
         return false
-    file_exists(LIVE_HTML_TMP)
+    val origin = parts[0]
+    val r = process_run("curl", [
+        "-sf", "-b", "", "-o", "/dev/null", "-H", "Origin: {origin}",
+        "-d", "{\"capability_grant\":\"" + parts[1] + "\"}", origin + "/ui/login",
+        "--next", "-sf", "-b", "", "-o", LIVE_HTML_TMP, origin + "/"
+    ])
+    r.2 == 0 and file_exists(LIVE_HTML_TMP)
 
 fn _run_electron_screenshot(width: i32, height: i32) -> (bool, text):
     """Invoke `npx electron tools/electron-shell/screenshot.js <html> <out> <w> <h>`.
@@ -152,7 +152,7 @@ fn capture_live_source_b(target_width: i32, target_height: i32, out_path: text) 
     """Capture the running Simple Web WM at exactly target_width x target_height.
 
     Steps:
-      1. Verify WM is up on localhost:3333
+      1. Log in with SIMPLE_WM_START_URL
       2. curl live HTML to /tmp/wm_compare_live.html
       3. Run electron screenshot.js at half-size to produce a PPM at target size
          (Retina devicePixelRatio=2 doubles the bitmap)
@@ -161,11 +161,8 @@ fn capture_live_source_b(target_width: i32, target_height: i32, out_path: text) 
     Returns LiveCaptureResult with success=true if a PPM was written and the
     parsed dimensions match the target.
     """
-    if not _check_wm_alive():
-        return _failure("Web WM not reachable on " + LIVE_WM_HOST + " — boot it with: SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl &")
-
-    if not _fetch_live_html():
-        return _failure("curl failed to fetch " + LIVE_WM_HOST)
+    if not _fetch_live_html(env_get("SIMPLE_WM_START_URL") ?? ""):
+        return _failure("no page from the Web WM: boot it with: SIMPLE_TIMEOUT_SECONDS=600 bin/simple run examples/06_io/ui/web_wm.spl & and set SIMPLE_WM_START_URL to the URL that it prints last")
 
     # When invoked via process_run (no parent terminal/display context),
     # Electron uses devicePixelRatio=1, so we pass full target dims and the

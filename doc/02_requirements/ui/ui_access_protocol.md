@@ -51,6 +51,8 @@ surfaces. It is not an external OS accessibility integration in v1.
   style used by `/api/test/*`.
 - REQ-UAP-012: Existing `/api/test/element`, `/api/test/elements`,
   `/api/test/state`, and `/api/test/screenshot` routes shall remain available.
+  On ui.web they are available when the test API is enabled and the caller holds
+  the session bearer.
 
 ### F5: MCP/LLM tooling
 

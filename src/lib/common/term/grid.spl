@@ -1,0 +1,589 @@
+#![allow(primitive_api)] # Rows, columns and packed cells are integers and modes are flags, so that drawing allocates nothing
+# Cells of the main and the alternate screen and of the scrollback.
+#
+# All cells live in two flat arrays that are cut into slots of `stride` cells.
+# A screen row and a scrollback line are slot numbers. The rows of a screen are
+# a ring, so scrolling a whole screen moves its start and one number. The arrays grow until the scrollback is full and are then
+# reused in place: compiled code does not free a replaced array.
+#
+# Every slot has a blank tail: from slot_end on, all its cells are blanks of
+# style slot_fill. That makes clearing a row that is already blank free.
+
+use std.common.term.cell.{CELL_BLANK, CELL_CONTINUATION, STYLE_DEFAULT, glyph_push_utf8}
+use std.common.text_bytes.{bytes_to_text}
+
+val GRID_MAX_COLS: i64 = 256
+val GRID_MAX_ROWS: i64 = 128
+val _RING: i64 = GRID_MAX_ROWS - 1            # GRID_MAX_ROWS is a power of two
+# Lines of scrollback at most. A line costs 16 bytes per column (a glyph and
+# a style), so 10,000 lines are 13 MB at 80 columns and 41 MB at the 256 of
+# GRID_MAX_COLS. (100,000 would be 410 MB there.)
+val GRID_MAX_SCROLLBACK: i64 = 10000
+
+fn _filled(n: i64, value: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(value)
+        i = i + 1
+    out
+
+fn _clamp(value: i64, low: i64, high: i64) -> i64:
+    if value < low: low elif value > high: high else: value
+
+fn _stride_for(cols: i64) -> i64:
+    if cols <= 80: 80 elif cols <= 160: 160 else: GRID_MAX_COLS
+
+# Printable ASCII bytes at the start of data[from .. from + n].
+fn _ascii_length(data: [u8], from: i64, n: i64) -> i64:
+    var k = 0
+    while k < n:
+        val c = data[from + k].to_i64()
+        if c < 32 or c > 126:
+            return k
+        k = k + 1
+    k
+
+pub class CellGrid:
+    cols: i64
+    rows: i64
+    stride: i64
+    glyphs: [i64]
+    styles: [i64]
+    slot_end: [i64]
+    slot_fill: [i64]
+    slot_joined: [i64]                        # 1: the terminal broke the line here, it goes on in the next row
+    row_slot: [i64]                           # two rings: main screen, then alternate screen
+    ring_main: i64                            # place of row 0 in each ring
+    ring_alt: i64
+    alt: bool
+    free: [i64]
+    free_count: i64
+    history: [i64]                            # ring of slots, oldest at history_head
+    history_head: i64
+    history_len: i64
+    history_max: i64
+    view: i64                                 # lines the user has scrolled back
+    dirty_from: [i64]                         # first and last changed column per row
+    dirty_to: [i64]
+    all_dirty: bool                           # every column of every row changed
+    gone_main: i64                            # rows that left the top in the last resize
+    gone_alt: i64
+
+    static fn sized(cols: i64, rows: i64, history_max: i64) -> CellGrid:
+        val c = _clamp(cols, 1, GRID_MAX_COLS)
+        val r = _clamp(rows, 1, GRID_MAX_ROWS)
+        var made = CellGrid(
+            cols: c, rows: r, stride: _stride_for(c), glyphs: [], styles: [], slot_end: [], slot_fill: [], slot_joined: [],
+            row_slot: _filled(2 * GRID_MAX_ROWS, -1), ring_main: 0, ring_alt: 0, alt: false, free: [], free_count: 0,
+            history: [], history_head: 0, history_len: 0,
+            history_max: _clamp(history_max, 0, GRID_MAX_SCROLLBACK), view: 0,
+            dirty_from: _filled(GRID_MAX_ROWS, 0), dirty_to: _filled(GRID_MAX_ROWS, 0), all_dirty: false,
+            gone_main: 0, gone_alt: 0)
+        var i = 0
+        while i < r:
+            made.row_slot[i] = made._take_slot(STYLE_DEFAULT)
+            i = i + 1
+        made.touch_all()
+        made
+
+    # ------------------------------------------------------------------ slots
+
+    me _take_slot(fill: i64) -> i64:
+        if self.free_count > 0:
+            self.free_count = self.free_count - 1
+            val reused = self.free[self.free_count]
+            self._blank_slot(reused, fill)
+            return reused
+        val slot = self.slot_end.len()
+        var i = 0
+        while i < self.stride:
+            self.glyphs.push(CELL_BLANK)
+            self.styles.push(fill)
+            i = i + 1
+        self.slot_end.push(0)
+        self.slot_fill.push(fill)
+        self.slot_joined.push(0)
+        slot
+
+    me _give_slot(slot: i64):
+        if self.free_count < self.free.len():
+            self.free[self.free_count] = slot
+        else:
+            self.free.push(slot)
+        self.free_count = self.free_count + 1
+
+    # Library span calls: one per run instead of several per cell.
+    me _fill(at: i64, count: i64, style: i64):
+        if count > 0:
+            self.glyphs.fill_span(at, count, CELL_BLANK)
+            self.styles.fill_span(at, count, style)
+
+    me _blank_slot(slot: i64, fill: i64):
+        val base = slot * self.stride
+        val same = self.slot_fill[slot] == fill
+        val end = if same: self.slot_end[slot] else: self.stride
+        self._fill(base, end, fill)
+        self.slot_end[slot] = 0
+        self.slot_fill[slot] = fill
+        self.slot_joined[slot] = 0
+
+    fn _slot(row: i64) -> i64:
+        self.row_slot[self._place(self.alt, row)]
+
+    # Where a screen keeps the slot number of a row.
+    fn _place(alt: bool, row: i64) -> i64:
+        if alt: GRID_MAX_ROWS + ((self.ring_alt + row) & _RING) else: (self.ring_main + row) & _RING
+
+    # -------------------------------------------------------------- changes
+
+    me touch(row: i64, from: i64, to: i64):
+        if self.all_dirty:
+            return
+        if from < self.dirty_from[row]:
+            self.dirty_from[row] = from
+        if to > self.dirty_to[row]:
+            self.dirty_to[row] = to
+
+    me touch_rows(from: i64, to: i64):
+        var i = from
+        while i <= to:
+            self.dirty_from[i] = 0
+            self.dirty_to[i] = self.cols
+            i = i + 1
+
+    me touch_all():
+        self.all_dirty = true
+
+    # Before the ranges of the rows are read.
+    me spread_dirty():
+        if self.all_dirty:
+            self.all_dirty = false
+            self.touch_rows(0, self.rows - 1)
+
+    me clean(row: i64):
+        self.dirty_from[row] = self.cols
+        self.dirty_to[row] = 0
+
+    # -------------------------------------------------------------- reading
+
+    # Slot shown in a row, with the user's scrollback position applied.
+    fn view_slot(row: i64) -> i64:
+        if row < 0 or row >= self.rows:
+            return -1
+        if self.view == 0:
+            return self._slot(row)
+        if row >= self.view:
+            return self._slot(row - self.view)
+        self._history_slot(self.history_len - self.view + row)
+
+    # Line of the scrollback, 0 is the oldest; -1 for a line that is not there
+    # (so that an empty scrollback is never a modulo by 0).
+    fn _history_slot(index: i64) -> i64:
+        if index < 0 or index >= self.history_len:
+            return -1
+        self.history[(self.history_head + index) % self.history.len()]
+
+    # One cell of the screen; a blank of the default style for a row or a
+    # column that is not there.
+    fn glyph_at(row: i64, col: i64) -> i64:
+        if row < 0 or row >= self.rows or col < 0 or col >= self.cols:
+            return CELL_BLANK
+        self.glyphs[self._slot(row) * self.stride + col]
+
+    fn style_at(row: i64, col: i64) -> i64:
+        if row < 0 or row >= self.rows or col < 0 or col >= self.cols:
+            return STYLE_DEFAULT
+        self.styles[self._slot(row) * self.stride + col]
+
+    # Text of the cells [from, to) of a slot.
+    fn slot_text(slot: i64, from: i64, to: i64) -> text:
+        var out: [u8] = []
+        var i = from
+        while i < to:
+            glyph_push_utf8(out, self.glyphs[slot * self.stride + i])
+            i = i + 1
+        bytes_to_text(out)
+
+    # The row without the blanks at its end.
+    fn row_text(row: i64) -> text:
+        if row < 0 or row >= self.rows:
+            return ""
+        self._trimmed(self._slot(row))
+
+    fn history_text(index: i64) -> text:
+        if index < 0 or index >= self.history_len:
+            return ""
+        self._trimmed(self._history_slot(index))
+
+    # True when the terminal itself broke the line at the end of this row, so
+    # that the next row continues it. A newline of the program leaves it false.
+    fn row_joined(row: i64) -> bool:
+        if row < 0 or row >= self.rows:
+            return false
+        self.slot_joined[self._slot(row)] == 1
+
+    fn history_joined(index: i64) -> bool:
+        if index < 0 or index >= self.history_len:
+            return false
+        self.slot_joined[self._history_slot(index)] == 1
+
+    me mark_joined(row: i64):
+        if row >= 0 and row < self.rows:
+            self.slot_joined[self._slot(row)] = 1
+
+    # The mark holds while the row still ends where the terminal broke it:
+    # erasing or deleting at its end, or a line feed of the program, ends it.
+    me clear_joined(row: i64):
+        if row >= 0 and row < self.rows:
+            self.slot_joined[self._slot(row)] = 0
+
+    # The whole row as one glyph in one style, in two span calls.
+    me fill_row(row: i64, glyph: i64, style: i64):
+        if row < 0 or row >= self.rows:
+            return
+        val slot = self._slot(row)
+        self.glyphs.fill_span(slot * self.stride, self.cols, glyph)
+        self.styles.fill_span(slot * self.stride, self.cols, style)
+        self.slot_end[slot] = self.cols
+        self.slot_joined[slot] = 0
+        self.touch(row, 0, self.cols)
+
+    # One cell of a line of the scrollback; a blank of the default style for a
+    # line or a column that is not there.
+    fn history_glyph_at(index: i64, col: i64) -> i64:
+        if index < 0 or index >= self.history_len or col < 0 or col >= self.cols:
+            return CELL_BLANK
+        self.glyphs[self._history_slot(index) * self.stride + col]
+
+    fn history_style_at(index: i64, col: i64) -> i64:
+        if index < 0 or index >= self.history_len or col < 0 or col >= self.cols:
+            return STYLE_DEFAULT
+        self.styles[self._history_slot(index) * self.stride + col]
+
+    fn _trimmed(slot: i64) -> text:
+        var end = self.cols
+        while end > 0 and self.glyphs[slot * self.stride + end - 1] == CELL_BLANK:
+            end = end - 1
+        self.slot_text(slot, 0, end)
+
+    # -------------------------------------------------------------- writing
+
+    # A wide character that loses one half loses both.
+    me _split_wide(slot: i64, col: i64):
+        val at = slot * self.stride + col
+        if col > 0 and col < self.cols and self.glyphs[at] == CELL_CONTINUATION:
+            self.glyphs[at] = CELL_BLANK
+            self.glyphs[at - 1] = CELL_BLANK
+
+    me put(row: i64, col: i64, glyph: i64, style: i64):
+        val slot = self._slot(row)
+        val at = slot * self.stride + col
+        self.glyphs[at] = glyph
+        self.styles[at] = style
+        if col >= self.slot_end[slot]:
+            self.slot_end[slot] = col + 1
+        self.touch(row, col, col + 1)
+
+    # Place a character of one or two columns; the caller checked the room.
+    me put_wide_safe(row: i64, col: i64, glyph: i64, columns: i64, style: i64):
+        val slot = self._slot(row)
+        self._split_wide(slot, col)
+        self._split_wide(slot, col + columns)
+        self.touch(row, if col > 0: col - 1 else: 0, _clamp(col + columns + 1, 0, self.cols))
+        self.put(row, col, glyph, style)
+        if columns == 2:
+            self.put(row, col + 1, CELL_CONTINUATION, style)
+
+    # Write the printable ASCII at the start of data[from, end) into a row, at
+    # most to its last column. Returns how many bytes were written.
+    me put_ascii(row: i64, col: i64, data: [u8], from: i64, end: i64, style: i64) -> i64:
+        val slot = self._slot(row)
+        val base = slot * self.stride + col
+        val room = self.cols - col
+        val n = if end - from < room: end - from else: room
+        val k = _ascii_length(data, from, n)
+        if k == 0:
+            return 0
+        if col > 0 and self.glyphs[base] == CELL_CONTINUATION:
+            self.glyphs[base - 1] = CELL_BLANK
+            self.touch(row, col - 1, col)
+        self.glyphs.write_span(data, base, from, k)
+        self.styles.fill_span(base, k, style)
+        if col + k < self.cols and self.glyphs[base + k] == CELL_CONTINUATION:
+            self.glyphs[base + k] = CELL_BLANK
+            self.touch(row, col + k, col + k + 1)
+        if col + k > self.slot_end[slot]:
+            self.slot_end[slot] = col + k
+        self.touch(row, col, col + k)
+        k
+
+    # Blank the columns [from, to) of a row.
+    me erase(row: i64, from: i64, to: i64, style: i64):
+        if from >= to:
+            return
+        val slot = self._slot(row)
+        self.touch(row, if from > 0: from - 1 else: 0, _clamp(to + 1, 0, self.cols))
+        if from == 0 and to == self.cols:
+            self._blank_slot(slot, style)
+            return
+        if to == self.cols:
+            self.slot_joined[slot] = 0
+        self._split_wide(slot, from)
+        self._split_wide(slot, to)
+        val tail = to == self.cols and self.slot_fill[slot] == style
+        val end = if tail and self.slot_end[slot] < to: self.slot_end[slot] else: to
+        self._fill(slot * self.stride + from, end - from, style)
+        if tail:
+            if self.slot_end[slot] > from:
+                self.slot_end[slot] = from
+        elif to > self.slot_end[slot]:
+            self.slot_end[slot] = to
+
+    me insert_blanks(row: i64, col: i64, count: i64, style: i64):
+        val n = _clamp(count, 0, self.cols - col)
+        val slot = self._slot(row)
+        self.slot_joined[slot] = 0
+        val base = slot * self.stride
+        self._split_wide(slot, col)
+        self._split_wide(slot, self.cols - n)
+        var i = self.cols - 1
+        while i >= col + n:
+            self.glyphs[base + i] = self.glyphs[base + i - n]
+            self.styles[base + i] = self.styles[base + i - n]
+            i = i - 1
+        self._fill_moved(row, slot, col, col + n, col, style)
+
+    me delete_cells(row: i64, col: i64, count: i64, style: i64):
+        val n = _clamp(count, 0, self.cols - col)
+        val slot = self._slot(row)
+        self.slot_joined[slot] = 0
+        val base = slot * self.stride
+        self._split_wide(slot, col)
+        self._split_wide(slot, col + n)
+        var i = col
+        while i < self.cols - n:
+            self.glyphs[base + i] = self.glyphs[base + i + n]
+            self.styles[base + i] = self.styles[base + i + n]
+            i = i + 1
+        self._fill_moved(row, slot, self.cols - n, self.cols, col, style)
+
+    me _fill_moved(row: i64, slot: i64, from: i64, to: i64, changed: i64, style: i64):
+        self._fill(slot * self.stride + from, to - from, style)
+        if self.slot_end[slot] < self.cols:
+            self.slot_end[slot] = self.cols
+        self.touch(row, if changed > 0: changed - 1 else: 0, self.cols)
+
+    # ------------------------------------------------------------ scrolling
+
+    # Move the rows [top, bottom] up; lines leaving the top of the main screen
+    # are kept when `keep` is set.
+    me scroll_up(top: i64, bottom: i64, count: i64, style: i64, keep: bool):
+        val n = _clamp(count, 0, bottom - top + 1)
+        if n == 0:
+            return
+        # The row above the part: its next row becomes another line.
+        self.clear_joined(top - 1)
+        val whole = top == 0 and bottom == self.rows - 1
+        val archive = keep and top == 0 and not self.alt and self.history_max > 0
+        var turn = 0
+        while turn < n:
+            # The rows of a part leave their slots first and are moved after that.
+            val from = if whole: 0 else: top + turn
+            var slot = self._slot(from)
+            if archive:
+                slot = self._archive(slot, style)
+                if self.view > 0 and self.view < self.history_len:
+                    self.view = self.view + 1 # the user keeps seeing the same lines
+            else:
+                self._blank_slot(slot, style)
+            if whole:
+                self._turn_ring()
+                self.row_slot[self._place(self.alt, bottom)] = slot
+            else:
+                self.row_slot[self._place(self.alt, from)] = slot
+            turn = turn + 1
+        if whole:
+            self.touch_all()
+        else:
+            self._rotate(top, bottom, n)
+            self.touch_rows(top, bottom)
+
+    # Move the rows up by n places, the first n to the end. Each row moves
+    # twice, however large n is.
+    me _rotate(top: i64, bottom: i64, n: i64):
+        self._reverse(top, top + n - 1)
+        self._reverse(top + n, bottom)
+        self._reverse(top, bottom)
+
+    me _reverse(first: i64, last: i64):
+        var a = first
+        var b = last
+        while a < b:
+            val slot = self._slot(a)
+            self.row_slot[self._place(self.alt, a)] = self._slot(b)
+            self.row_slot[self._place(self.alt, b)] = slot
+            a = a + 1
+            b = b - 1
+
+    me _turn_ring():
+        if self.alt:
+            self.ring_alt = (self.ring_alt + 1) & _RING
+        else:
+            self.ring_main = (self.ring_main + 1) & _RING
+
+    me scroll_down(top: i64, bottom: i64, count: i64, style: i64):
+        val n = _clamp(count, 0, bottom - top + 1)
+        if n == 0:
+            return
+        self.clear_joined(top - 1)
+        var turn = 0
+        while turn < n:
+            self._blank_slot(self._slot(bottom - turn), style)
+            turn = turn + 1
+        self._rotate(top, bottom, bottom - top + 1 - n)
+        # The row that is last now lost the row it continued in.
+        self.clear_joined(bottom)
+        self.touch_rows(top, bottom)
+
+    # Keep a line in the scrollback; returns a blank slot to use instead.
+    me _archive(slot: i64, style: i64) -> i64:
+        if self.history_len >= self.history_max:
+            val oldest = self.history[self.history_head]
+            self.history[self.history_head] = slot
+            self.history_head = (self.history_head + 1) % self.history.len()
+            self._blank_slot(oldest, style)
+            return oldest
+        # Not full: the ring has not wrapped, so its end is the array's end.
+        if self.history_len < self.history.len():
+            self.history[(self.history_head + self.history_len) % self.history.len()] = slot
+        else:
+            self.history.push(slot)
+        self.history_len = self.history_len + 1
+        self._take_slot(style)
+
+    me set_history_max(lines: i64):
+        val limit = _clamp(lines, 0, GRID_MAX_SCROLLBACK)
+        # Unroll the ring, dropping the oldest lines that no longer fit.
+        val skip = if self.history_len > limit: self.history_len - limit else: 0
+        var kept: [i64] = []
+        var i = 0
+        while i < self.history_len:
+            if i < skip:
+                self._give_slot(self._history_slot(i))
+            else:
+                kept.push(self._history_slot(i))
+            i = i + 1
+        self.history = kept
+        self.history_head = 0
+        self.history_len = kept.len()
+        self.history_max = limit
+        self.scroll_view(0)
+
+    me clear_history():
+        var i = 0
+        while i < self.history_len:
+            self._give_slot(self._history_slot(i))
+            i = i + 1
+        self.history_head = 0
+        self.history_len = 0
+        self.scroll_view(0)
+
+    # Show older lines; 0 is the live screen.
+    me scroll_view(lines_back: i64):
+        val wanted = _clamp(lines_back, 0, self.history_len)
+        if wanted != self.view:
+            self.view = wanted
+            self.touch_all()
+
+    # ------------------------------------------------- alternate screen, size
+
+    me use_alternate(on: bool, style: i64):
+        if on == self.alt:
+            return
+        var i = 0
+        while i < self.rows:
+            if on:
+                self.row_slot[self._place(true, i)] = self._take_slot(style)
+            else:
+                self._give_slot(self.row_slot[self._place(true, i)])
+                self.row_slot[self._place(true, i)] = -1
+            i = i + 1
+        self.alt = on
+        self.view = 0
+        self.touch_all()
+
+    me _widen(cols: i64):
+        val stride = _stride_for(cols)
+        if stride <= self.stride:
+            return
+        var glyphs: [i64] = []
+        var styles: [i64] = []
+        var slot = 0
+        while slot < self.slot_end.len():
+            var i = 0
+            while i < stride:
+                if i < self.stride:
+                    glyphs.push(self.glyphs[slot * self.stride + i])
+                    styles.push(self.styles[slot * self.stride + i])
+                else:
+                    glyphs.push(CELL_BLANK)
+                    styles.push(self.slot_fill[slot])
+                i = i + 1
+            slot = slot + 1
+        self.glyphs = glyphs
+        self.styles = styles
+        self.stride = stride
+
+    # Rows above the cursor leave through the top when the screen gets lower.
+    # `main_row` and `alt_row` are the cursor rows of the two screens; gone_main
+    # and gone_alt tell afterwards how many rows left each of them.
+    me resize(cols: i64, rows: i64, main_row: i64, alt_row: i64):
+        val c = _clamp(cols, 1, GRID_MAX_COLS)
+        val r = _clamp(rows, 1, GRID_MAX_ROWS)
+        self.view = 0
+        self._widen(c)
+        val was_alt = self.alt
+        self.alt = false
+        self.gone_main = self._resize_rows(r, main_row, true)
+        self.gone_alt = 0
+        if was_alt:
+            self.alt = true
+            self.gone_alt = self._resize_rows(r, alt_row, false)
+        val narrower = c < self.cols
+        self.rows = r
+        if narrower:
+            self._cut_columns(c, false)
+            if was_alt:
+                self._cut_columns(c, true)
+        self.cols = c
+        self.touch_all()
+
+    me _resize_rows(rows: i64, cursor: i64, keep: bool) -> i64:
+        var count = self.rows
+        var gone = 0
+        while count > rows:
+            if cursor - gone > rows - 1:
+                self.scroll_up(0, count - 1, 1, STYLE_DEFAULT, keep)
+                gone = gone + 1
+            count = count - 1
+            self._give_slot(self.row_slot[self._place(self.alt, count)])
+            self.row_slot[self._place(self.alt, count)] = -1
+        while count < rows:
+            self.row_slot[self._place(self.alt, count)] = self._take_slot(STYLE_DEFAULT)
+            count = count + 1
+        gone
+
+    # Nothing hidden may come back when the screen gets wider again.
+    me _cut_columns(cols: i64, alt: bool):
+        var row = 0
+        while row < self.rows:
+            val slot = self.row_slot[self._place(alt, row)]
+            if self.glyphs[slot * self.stride + cols] == CELL_CONTINUATION:
+                self.glyphs[slot * self.stride + cols - 1] = CELL_BLANK
+            self._fill(slot * self.stride + cols, self.stride - cols, self.slot_fill[slot])
+            if self.slot_end[slot] > cols:
+                self.slot_end[slot] = cols
+            row = row + 1
+
+export CellGrid, GRID_MAX_COLS, GRID_MAX_ROWS, GRID_MAX_SCROLLBACK
