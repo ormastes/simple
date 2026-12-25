@@ -198,9 +198,11 @@ src/a.spl: [W-PARAM-WRITE-NO-MUT] (pass_mut) parameter `xs` of `f` is changed wi
 | Write, `p` a record | Today | Text |
 |---|---|---|
 | `p.n = v`, `p.n += v`, `p.c.n = v`, `p.items = v` | the caller sees it in no lane; adding `mut` changes the program | `and today every lane loses it` |
-| `p.items.push(v)`, `p.items.pop()`, `p.items[i] = v`, `p.items[i].n = v` | the caller sees it in every lane | `but today every lane shows it` |
-| `p.step()`, or `p` handed on to `g`, where the function writes it | a changed field is lost, a push into a list inside is seen, in every lane | `today every lane loses a changed field and shows a push into a list inside it` |
-| `p.items` or `p.rows[i]` handed on to `g`, or a `me` call on `p.rows[i]` | what `g` does decides | ``today that depends on `g` and on the lane`` |
+| `p.items.push(v)`, also `append`, `pop`, `extend`, `remove`, `sort`; `p.items[i] = v`, `p.items[i].n = v` | the caller sees it in every lane | `but today every lane shows it` |
+| `p.items.clear()`, `reverse`, `insert`, `fill`, `sort_by` and the other methods that change a list or dictionary | the interpreter of a Phase 3 binary loses `clear`, `reverse`, `fill` and `sort_by`, the JIT of the seed loses `insert`; the others were not measured in every lane | `today that depends on the lane` |
+| `p.step()`, where the record has only plain values | the caller sees it in no lane | `and today every lane loses it` |
+| `p` handed on to `g`, which writes it | a changed field is lost, a push into a list inside is seen, in every lane | `today every lane loses a changed field and shows a push into a list inside it` |
+| `p.items` or `p.rows[i]` handed on to `g`, a `me` call on `p.rows[i]`, or `p.step()` where the record has more than plain values | what `g` does decides; a whole list that a `me` stores is seen in the interpreter of a Phase 3 binary only | ``today that depends on `g` and on the lane`` |
 | `p.items += [v]`, `p.items = p.items + [v]`, and every write where `p` itself is a list or dictionary | the lanes differ | `today that depends on the lane` |
 
 **Compared between the compilers:** code, form, parameter, function, called function, file, line, column. The rest of the text may differ.

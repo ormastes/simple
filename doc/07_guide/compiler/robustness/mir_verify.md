@@ -126,11 +126,13 @@ tuple (`p.0.push(1)`).
 The line also says what the lanes do today. For a record parameter `mut` can change
 the program: a changed field (`p.n = v`) reaches the caller in no lane without it,
 while a push into a list inside the record (`p.items.push(v)`) does so in every lane.
+For `clear`, `reverse`, `insert`, `fill` and `sort_by` on such a list it depends on the lane.
 
 ### `W-LIST-SUM-COPY`: a sum that copies a list in every round of a loop
 
-Printed while a file is parsed, under the same limit, never an error:
-`warning[W-LIST-SUM-COPY]: line 6: this sum copies the list `b` in every round of the loop; ...`.
+Printed while a file is parsed, under the same limit, never an error; a place counts once
+in a run, also where `run` parses a module twice:
+`warning[W-LIST-SUM-COPY]: line 6, col 13: this sum copies the list `b` in every round of the loop; ...`.
 `b = b + [v]` and `b += [v]` make a new list when somebody else may hold the old one,
 for example because the loop hands `b` to a function. If nobody keeps the old list,
 write `b.push(v)`.
@@ -139,7 +141,8 @@ Only for a name that is known to be a list: by its declaration (`var b: [i64] = 
 `var b = [1]`, a parameter `b: [i64]`) or because `[..]` is added to it. Not reported:
 `b = b + other` where `b` came from a call, a field or an element without a written type
 (the parser has no types); a sum outside a loop in a function that a loop calls; a sum of
-which only the first round copies; a file that comes from the parse cache.
+which only the first round copies; `b = b + other`, even with a written type, in a file
+that has neither `+ [..]` nor `+=` anywhere (the file is not looked at); a file that comes from the parse cache.
 
 ## Level switch
 

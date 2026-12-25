@@ -20,6 +20,8 @@ use compiler.hir.generated.hir_children.{HirNode, hir_children_of_expr}
 val PW_LIST_METHODS = ["push", "append", "prepend", "insert", "push_all", "extend", "set", "fill", "swap",
     "write_span", "fill_span", "pop", "remove", "remove_at", "drain", "splice", "truncate", "resize",
     "retain", "dedup", "clear", "sort", "sort_by", "reverse"]
+# Of these, the ones that every lane shows to the caller for a list or dictionary inside a record.
+val PW_SEEN_METHODS = ["append", "pop", "extend", "remove", "sort"]
 val PW_DICT_METHODS = ["set", "insert", "remove", "delete", "merge", "extend", "clear"]
 
 # tag: list, dict, tuple, scalar, named or "" for a type that is not known.
@@ -188,6 +190,9 @@ class ParamWriteCensusV1:
         keys.sort()
         keys.map(\k: rows[k])
 
+    fn only_scalars(t: PwType) -> bool:
+        self.fields.keys().filter(\k: k.starts_with("{t.name}.")).all(\k: self.fields[k].tag == "scalar")
+
     fn shown_today(site: PwSite, form: text, through: text) -> text:
         """What the four lanes (native and interpreter of both compilers) do with this write, as measured on
         2026-12-25: a record is copied for the call, a list or dictionary inside it is not. For a list
@@ -196,13 +201,16 @@ class ParamWriteCensusV1:
         if not self.is_record(site.root): return by_lane
         val t = self.type_at(site)
         val inside = site.steps.contains("[]")
+        # One lane shows a whole list that a `me` stores, so only a record of plain values is sure to lose it.
+        if form == "me_call" and self.is_record(t) and not inside and self.only_scalars(t): return "and today every lane loses it"
         if form == "me_call" or form.starts_with("pass_"):
-            if self.is_record(t) and not inside: return "today every lane loses a changed field and shows a push into a list inside it"
+            if form != "me_call" and self.is_record(t) and not inside: return "today every lane loses a changed field and shows a push into a list inside it"
             val called = if through == "": site.method else: through
             return "today that depends on `{called}` and on the lane"
         if form == "compound" and self.is_record(t):
             val field: PwType = self.fields["{t.name}.{site.method}"] ?? pw_unknown()
             if field.tag != "scalar": return by_lane
+        elif form == "method" and not PW_SEEN_METHODS.contains(site.method): return by_lane
         elif site.sum or (form == "compound" and site.form == "extend"): return by_lane
         if inside or not self.is_record(t): "but today every lane shows it" else: "and today every lane loses it"
 
