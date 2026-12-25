@@ -1,0 +1,67 @@
+# One request over a real loopback socket against a ui.web handler.
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, Shutdown}
+use std.io_runtime.{env_set}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+pub val LOGIN_UI_FILE = "test/03_system/gui/ui_browser/fixtures/hello.ui.sdn"
+pub val LOGIN_PORT: i32 = 18999
+
+pub fn login_env():
+    env_set("SIMPLE_UI_WEB_TOKEN_SECRET", "spec-secret-0123456789abcdef")
+    env_set("SIMPLE_UI_WEB_ALLOWED_ORIGINS", "")
+
+pub fn request_text(method: text, path: text, extra: text, body: text) -> text:
+    var head = "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:18999\r\n{extra}"
+    if method == "POST":
+        head = "{head}Content-Type: application/json\r\nContent-Length: {body.byte_len()}\r\n"
+    "{head}\r\n{body}"
+
+pub fn ws_request(extra: text) -> text:
+    request_text("GET", "/ui/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}", "")
+
+fn ascii_start(chunk: [u8]) -> text:
+    var ascii: [u8] = []
+    for b in chunk:
+        if ascii.len() == 400: break
+        ascii.push(if b < 128u8: b else: 63u8)
+    bytes_to_text_checked(ascii) ?? "?"
+
+# Send `request`, let `serve` answer it, and return the whole answer.
+pub fn exchange(request: text, serve: fn(TcpStream)) -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    val client = TcpStream.connect(address).unwrap()
+    val sent = client.write_text(request)
+    val half = client.shutdown(Shutdown.Write)
+    val far = listener.accept().unwrap()
+    serve(far)
+    val closed = far.close()
+    var answer = ""
+    var reading = true
+    while reading:
+        match client.read(65536):
+            Ok(chunk):
+                if chunk.len() == 0: reading = false
+                else:
+                    match bytes_to_text_checked(chunk):
+                        Ok(part): answer = answer + part
+                        # WebSocket frames, or a character cut in two
+                        Err(_): answer = answer + ascii_start(chunk)
+            Err(_): reading = false
+    val done = client.close()
+    val stopped = listener.close()
+    answer
+
+# The value of the cookie that an answer sets, as "name=value".
+pub fn cookie_of(answer: text) -> text:
+    for line in answer.split("\n"):
+        if line.lower().starts_with("set-cookie:"):
+            return line.slice(11, line.byte_len()).split(";")[0].trim()
+    ""
+
+pub fn json_text(answer: text, field: text) -> text:
+    val key = "\"{field}\": \""
+    val at = answer.index_of(key)
+    if at < 0: return ""
+    val rest = answer.slice(at + key.byte_len(), answer.byte_len())
+    rest.split("\"")[0]

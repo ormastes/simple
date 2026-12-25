@@ -61,3 +61,22 @@ fix. Two overlays of different composition roots, both publication orders.
 - CI kept no ledger: `src/app/cli/native_build_main.spl` removes the queues
   unless `SIMPLE_KEEP_SHARD_LEDGERS=1`. Not changed here (that file is reserved,
   and the switch's effect on the next rung's resume was not checked).
+
+## Workaround for producers without the fix (2026-12-25)
+
+`rc-1.0.0-rc.83` and `rc-1.0.0-rc.84` carry the bug and no published compiler
+carries the fix. Tools run 51621775661 (attempt 3, linux-aarch64,
+`simple_test_runner`) stopped on it with 1559 of 1751 modules adopted.
+
+Reproduced with the published rc.84 linux-x86_64 compiler on an 8-module
+program with one overlay module, one module per unit. A rerun over the saved
+records does not end it: with every module recorded, the overlay's adopted row
+keeps its module name, the published inventory has its path, and the link stays
+blocked (7 reruns in a row).
+
+`scripts/release/tools-build-ledger-retry.shs` wraps the tools build. It
+restarts after the refusal, and when only overlay rows are left it drops the
+overlay's completion record once, so the overlay is compiled last by a unit
+that publishes the matching inventory. On the same program: refusal, restart,
+drop, restart, linked; the binary runs and uses the overlay. Not yet shown on a
+full tools build. Remove it when no supported producer predates the fix.

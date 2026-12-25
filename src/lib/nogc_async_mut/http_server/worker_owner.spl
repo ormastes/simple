@@ -62,12 +62,12 @@ use std.http_server.response.{
 }
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.error.{HttpServerError}
-use std.common.net.http_core.{path_is_safe}
+use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
 use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
-use std.nogc_async_mut.io.file_ops.{file_size}
+use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
 use std.http_server.range.{
@@ -79,11 +79,13 @@ use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
 use std.http_server.h2_connection.{H2Connection}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
+use std.http_server.send_queue.{SendQueue}
 use std.http_server.worker_wire.{
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
     worker_static_file_fallback_response,
+    worker_static_file_start_response,
     worker_sendfile_open_path_for_pending
 }
 use std.common.net.tls_application_record_stream_v1.{
@@ -136,6 +138,8 @@ pub class Worker:
     op_type: Dict<i64, i64>
     sendfile_pending: Dict<i64, (text, i64, i64)>
     sendfile_open_files: Dict<i64, i64>
+    # What the socket of a connection has still to take.
+    send_queues: Dict<i64, SendQueue>
     router: AsyncRouter
     pipeline: MiddlewarePipeline
     handler_registry: HandlerRegistry
@@ -209,6 +213,7 @@ pub class Worker:
             op_type: {},
             sendfile_pending: {},
             sendfile_open_files: {},
+            send_queues: {},
             router: router,
             pipeline: pipeline,
             handler_registry: handler_registry,
@@ -420,9 +425,11 @@ pub class Worker:
             PhaseResult.Respond(status, reason, headers, body):
                 val resp = build_phase_response(status, reason, headers, body)
                 self.send_response(fd, resp, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Error(status, msg):
                 self.send_error(fd, status, msg, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Continue:
                 val phase_allowed = true
@@ -471,7 +478,7 @@ pub class Worker:
         val path = request.path
         # AC-3 defence in depth: never build a filesystem path from an unsafe
         # request path, even if a caller bypassed the router guard.
-        if not path_is_safe(path):
+        if request_path_refusal(path) != "":
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad
@@ -597,6 +604,7 @@ pub class Worker:
         # First, so a bodyless answer never opens or sends its file either.
         val sendable = with_default_security_headers(self.connections[fd].response_for_request(resp), self.config.tls_enabled)
         var response = sendable
+        var file_modified = 0
 
         # TLS connections must use portable-read for file bodies (sendfile bypasses encryption)
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
@@ -608,7 +616,8 @@ pub class Worker:
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
         else:
             if worker_static_file_route(self.net_capabilities, sendable) == "portable-read":
-                response = worker_static_file_fallback_response(sendable)
+                file_modified = file_stat(sendable.body_file)
+                response = worker_static_file_start_response(sendable)
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
             elif worker_static_file_route(self.net_capabilities, sendable) == "sendfile":
                 self.static_file_sendfile_count = self.static_file_sendfile_count + 1
@@ -621,33 +630,33 @@ pub class Worker:
             # The byte serializer preserves compressed/binary bodies.
             c.set_response_bytes(response, keepalive_s)
             self.connections[fd] = c
-            self.submit_tls_send_bytes(fd, c.get_response_bytes_buf())
+            self._send_bytes(fd, c.get_response_bytes_buf(), false, now)
             return
 
         if worker_static_file_route(self.net_capabilities, response) == "sendfile":
             # Send headers first (text path), then chain sendfile on completion
             c.set_response(response, keepalive_s)
             self.connections[fd] = c
-            val bytes = c.get_response_bytes()
             self.sendfile_pending[fd] = (response.body_file, response.body_offset, response.body_length)
-            val op = self.driver.submit_send(fd, bytes)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            self._send_bytes(fd, c.get_response_bytes().bytes(), false, now)
         elif response.body_bytes.len() > 0:
             # Compressed or binary body — use bytes path to avoid text corruption
             c.set_response_bytes(response, keepalive_s)
             self.connections[fd] = c
-            val buf = c.get_response_bytes_buf()
-            val op = self.driver.submit_send_bytes(fd, buf)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            self._send_bytes(fd, c.get_response_bytes_buf(), false, now)
+            # A large file is read as the client takes it.
+            val start = response.body_bytes.len()
+            if sendable.body_file != "" and response.status == sendable.status and start < sendable.body_length:
+                var queue = self.send_queues[fd]
+                self.send_queues.remove(fd)
+                queue.add_file(sendable.body_file, sendable.body_offset + start, sendable.body_length - start, file_modified)
+                self.send_queues[fd] = queue
         else:
             c.set_response(response, keepalive_s)
             self.connections[fd] = c
-            val bytes = c.get_response_bytes()
-            val op = self.driver.submit_send(fd, bytes)
-            self.op_to_fd[op] = fd
-            self.op_type[op] = OP_SEND
+            # As bytes: only for them does every runtime tell how much a
+            # full socket took.
+            self._send_bytes(fd, c.get_response_bytes().bytes(), false, now)
 
     pub(package) me send_error(fd: i64, status: i64, msg: text, now: i64):
         """Send an error response and close."""
@@ -693,6 +702,13 @@ pub class Worker:
 
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
+        # While a response is sent, the client is judged by what it takes.
+        if self.send_queues.len() > 0:
+            val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
+            for fd in self.send_queues.keys():
+                if self.send_queues[fd].is_stalled(now, write_timeout_ms):
+                    self.close_wire_connection(fd)
+
         if self.connections.len() > 0:
             var to_close: [i64] = []
 
@@ -702,7 +718,7 @@ pub class Worker:
                     to_close.push(fd)
                 elif conn.is_read_timeout(now, self.config.read_timeout_ms):
                     to_close.push(fd)
-                elif conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                elif not self.send_queues.contains_key(fd) and conn.is_idle_timeout(now, self.config.idle_timeout_ms):
                     to_close.push(fd)
 
             for fd in to_close:
@@ -713,7 +729,7 @@ pub class Worker:
             var h2_to_close: [i64] = []
             for fd in self.h2_connections.keys():
                 val h2conn = self.h2_connections[fd]
-                if h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                if not self.send_queues.contains_key(fd) and h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
                     h2_to_close.push(fd)
 
             for fd in h2_to_close:

@@ -156,10 +156,6 @@ pub(super) struct FunctionContext {
     pub tested_accessor_locals: HashSet<usize>,
     /// The identifiers in the presence tests of those bindings, by address.
     pub tested_accessor_reads: HashSet<usize>,
-    /// Local slots explicitly declared via immutable `val` `Let` bindings
-    /// (excluding function parameters and compiler-synthesized temporaries).
-    /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
-    pub immutable_val_locals: std::collections::HashSet<usize>,
     /// The `val` slots whose declaration has a value: a later assignment is an
     /// error. `val x: T` without a value may be assigned.
     pub initialized_val_locals: std::collections::HashSet<usize>,
@@ -203,7 +199,6 @@ impl FunctionContext {
             tested_accessor_lets: HashSet::new(),
             tested_accessor_locals: HashSet::new(),
             tested_accessor_reads: HashSet::new(),
-            immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }
     }
@@ -246,7 +241,6 @@ impl FunctionContext {
             tested_accessor_lets: HashSet::new(),
             tested_accessor_locals: HashSet::new(),
             tested_accessor_reads: HashSet::new(),
-            immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }
     }

@@ -1,4 +1,3 @@
-use app.ui.web.login_grant_contract.{ui_web_with_login_grant}
 # HTML Page Generation
 #
 # Generates complete HTML pages for the web UI renderer,
@@ -45,7 +44,7 @@ fn generate_wm_html_page(theme: text, title: text, ws_port: i32) -> text:
     """Generate a WM desktop HTML page with wm.js embedded inline.
     Windows are created dynamically via WebSocket openWindow messages."""
     val css = build_modern_theme_css(theme)
-    val boot_js = generate_wm_js(ws_port)
+    val boot_js = generate_wm_js()
     # Embed wm.js inline to avoid extra HTTP request
     var wm_js = ""
     if file_exists("src/app/ui.web/wm.js"):
@@ -84,53 +83,14 @@ pub fn wm_modern_preview_browser_audit_command(html_path: text, output_path: tex
     """Return the repo-native Chromium capture command for WM preview audit."""
     preview_browser_audit_command(html_path, output_path, width, height)
 
-fn generate_wm_js(ws_port: i32) -> text:
-    """Generate the WM boot script that connects WebSocket to SimpleWindowManager."""
+fn generate_wm_js() -> text:
+    """Generate the WM boot script. It only creates the SimpleWindowManager:
+    wm.js logs in, opens the one WebSocket and reconnects. The server answers
+    one connection at a time, so a second socket of this page would stop it."""
     val lb = "\u{007b}"
     val rb = "\u{007d}"
-    var js = "let ws = null;\n"
-    js = js + "let authToken = null;\n"
-    js = js + "let reconnectTimer = null;\n"
-    js = js + "let connectDeadline = null;\n"
-    js = js + "const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';\n"
-    js = js + "const wsHost = location.host ? location.host : ('localhost:' + " + str(ws_port) + ");\n"
-    js = js + "function sendEvent(msg) " + lb + " if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); " + rb + "\n"
-    js = js + "function clearConnectDeadline() " + lb + "\n"
-    js = js + "  if (connectDeadline !== null) " + lb + " clearTimeout(connectDeadline); connectDeadline = null; " + rb + "\n"
-    js = js + rb + "\n"
-    js = js + "function scheduleReconnect() " + lb + "\n"
-    js = js + "  if (reconnectTimer !== null) return;\n"
-    js = js + "  reconnectTimer = setTimeout(function() " + lb + " reconnectTimer = null; connectWS(); " + rb + ", 1000);\n"
-    js = js + rb + "\n"
-    js = js + "function authenticateThenConnect() " + lb + "\n"
-    js = js + "  fetch('/ui/login', " + lb + " method: 'POST', headers: " + lb + " 'Content-Type': 'application/json' " + rb + ", body: JSON.stringify(" + lb + " capability_grant: 'wm' " + rb + ") " + rb + ")\n"
-    js = js + "    .then(function(resp) " + lb + " if (!resp.ok) throw new Error('login failed: ' + resp.status); return resp.json(); " + rb + ")\n"
-    js = js + "    .then(function(data) " + lb + " authToken = data.token; connectWS(); " + rb + ")\n"
-    js = js + "    .catch(function(err) " + lb + " console.error('WM auth error', err); scheduleReconnect(); " + rb + ");\n"
-    js = js + rb + "\n"
-    js = js + "function connectWS() " + lb + "\n"
-    js = js + "  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;\n"
-    js = js + "  clearConnectDeadline();\n"
-    js = js + "  ws = new WebSocket(wsProto + '://' + wsHost + '/ui/ws', ['simple-ui', 'bearer.' + encodeURIComponent(authToken)]);\n"
-    js = js + "  connectDeadline = setTimeout(function() " + lb + "\n"
-    js = js + "    if (ws && ws.readyState === 0) " + lb + "\n"
-    js = js + "      console.warn('WM WebSocket still connecting after startup grace period');\n"
-    js = js + "    " + rb + "\n"
-    js = js + "  " + rb + ", 5000);\n"
-    js = js + "  ws.onopen = function() " + lb + " clearConnectDeadline(); console.log('WM WebSocket connected'); " + rb + ";\n"
-    js = js + "  ws.onmessage = function(e) " + lb + "\n"
-    js = js + "    try " + lb + "\n"
-    js = js + "      var data = JSON.parse(e.data);\n"
-    js = js + "      if (simpleWM) simpleWM.handleMessage(data);\n"
-    js = js + "    " + rb + " catch(err) " + lb + " console.error('WM parse error', err); " + rb + "\n"
-    js = js + "  " + rb + ";\n"
-    js = js + "  ws.onerror = function(err) " + lb + " clearConnectDeadline(); console.error('WM socket error', err); try " + lb + " if (ws && ws.readyState !== 1) ws.close(); " + rb + " catch(closeErr) " + lb + " console.error('WM close error', closeErr); " + rb + " scheduleReconnect(); " + rb + ";\n"
-    js = js + "  ws.onclose = function() " + lb + " clearConnectDeadline(); ws = null; scheduleReconnect(); " + rb + ";\n"
-    js = js + rb + "\n"
-    js = js + "function bootWM() " + lb + "\n"
-    js = js + "  if (!simpleWM) simpleWM = new SimpleWindowManager();\n"
-    js = js + "  authenticateThenConnect();\n"
-    js = js + rb + "\n"
+    var js = "if (location.hash.startsWith('#login=')) history.replaceState(null, '', location.pathname);\n"
+    js = js + "function bootWM() " + lb + " if (!simpleWM) simpleWM = new SimpleWindowManager(); " + rb + "\n"
     js = js + "function bootWMAfterLoad() " + lb + " setTimeout(bootWM, 150); " + rb + "\n"
     js = js + "if (document.readyState === 'complete') " + lb + "\n"
     js = js + "  bootWMAfterLoad();\n"
@@ -174,14 +134,15 @@ fn generate_js(ws_port: i32) -> text:
     # Use lb/rb for JS object literal braces to avoid Simple interpolation
     val lb = "\u{007b}"
     val rb = "\u{007d}"
-    var js = "const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';\n"
+    var js = "if (location.hash.startsWith('#login=')) history.replaceState(null, '', location.pathname);\n"
+    js = "{js}const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';\n"
     js = "{js}const wsHost = location.host ? location.host : ('localhost:' + {ws_port} + '');\n"
     js = "{js}let authToken = null;\n"
     js = "{js}function browserWsUrl() {lb} return wsProto + '://' + wsHost + '/ui/ws'; {rb}\n"
     js = "{js}let ws = null;\n"
     js = "{js}let currentFocusId = '';\n"
     js = "{js}function authenticateAndConnect() {lb}\n"
-    js = "{js}  fetch('/ui/login', {lb} method: 'POST', headers: {lb} 'Content-Type': 'application/json' {rb}, body: JSON.stringify({lb} capability_grant: 'legacy' {rb}) {rb})\n"
+    js = "{js}  fetch('/ui/login', {lb} method: 'POST', headers: {lb} 'Content-Type': 'application/json' {rb}, body: JSON.stringify({lb}{rb}) {rb})\n"
     js = "{js}    .then(function(resp) {lb} if (!resp.ok) throw new Error('login failed: ' + resp.status); return resp.json(); {rb})\n"
     js = "{js}    .then(function(data) {lb} authToken = data.token; connect(); {rb})\n"
     js = "{js}    .catch(function() {lb} setTimeout(authenticateAndConnect, 2000); {rb});\n"
@@ -199,6 +160,7 @@ fn generate_js(ws_port: i32) -> text:
     js = "{js}    {rb}\n"
     js = "{js}  {rb};\n"
     js = "{js}  ws.onclose = function() {lb}\n"
+    js = "{js}    authToken = null;\n"
     js = "{js}    setTimeout(connect, 2000);\n"
     js = "{js}  {rb};\n"
     js = "{js}{rb}\n"
@@ -335,5 +297,3 @@ fn generate_js(ws_port: i32) -> text:
     js = "{js}{rb});\n"
 
     return js
-
-export ui_web_with_login_grant

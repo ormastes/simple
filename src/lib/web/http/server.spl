@@ -21,6 +21,8 @@ use std.nogc_async_mut.io.tcp_backend.{
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.connection.{Connection}
+use std.http_server.send_queue.{SendQueue}
+use std.common.net.http_core.{request_path_refusal}
 use std.http_server.shared.{parse_http_request, serialize_http_response}
 use std.http_server.types.{ConnectionAction, HttpRequestData, default_server_config}
 
@@ -107,21 +109,21 @@ impl HttpResponse:
         """Set body and Content-Type: application/json."""
         self.body = json_body
         self.headers["Content-Type"] = "application/json"
-        self.headers["Content-Length"] = "{json_body.len()}"
+        self.headers["Content-Length"] = "{json_body.byte_len()}"
         self
 
     me text_body(body: text) -> HttpResponse:
         """Set body and Content-Type: text/plain."""
         self.body = body
         self.headers["Content-Type"] = "text/plain; charset=utf-8"
-        self.headers["Content-Length"] = "{body.len()}"
+        self.headers["Content-Length"] = "{body.byte_len()}"
         self
 
     me html(body: text) -> HttpResponse:
         """Set body and Content-Type: text/html."""
         self.body = body
         self.headers["Content-Type"] = "text/html; charset=utf-8"
-        self.headers["Content-Length"] = "{body.len()}"
+        self.headers["Content-Length"] = "{body.byte_len()}"
         self
 
     me header(name: text, value: text) -> HttpResponse:
@@ -187,6 +189,8 @@ impl HttpServer:
 
     fn dispatch_request(request_data: HttpRequestData) -> text:
         """Run a parsed request through the handler and serialize the response."""
+        if request_path_refusal(request_data.path) != "":
+            return error_response_text(400, "Bad Request")
         var headers: Dict<text, text> = {}
         for pair in request_data.headers:
             headers[pair.0] = pair.1
@@ -230,7 +234,10 @@ impl HttpServer:
         var op_is_recv: Dict<i64, bool> = {}
         # Connections whose request has not arrived completely.
         var reading: Dict<i64, Connection> = {}
+        # Answers that the client has not taken completely.
+        var sending: Dict<i64, SendQueue> = {}
         val read_timeout_ms = default_server_config().read_timeout_ms
+        val write_timeout_ms = default_server_config().write_timeout_ms
 
         while running:
             driver.flush()
@@ -284,18 +291,30 @@ impl HttpServer:
                                 if answer == "":
                                     tcp_backend_close(fd)
                                 else:
-                                    val send_op = driver.submit_send(fd, answer)
+                                    val queue = SendQueue.of(answer.bytes(), current_time_ms())
+                                    val send_op = driver.submit_send_span(fd, queue.buffers[0], 0, queue.next_length())
+                                    sending[fd] = queue
                                     op_to_fd[send_op] = fd
                                     op_is_recv[send_op] = false
                         else:
-                            tcp_backend_close(fd)
+                            var queue = sending[fd]
+                            sending.remove(fd)
+                            if queue.took(result, current_time_ms()) and not queue.is_done():
+                                val rest_op = driver.submit_send_span(fd, queue.buffers[0], queue.sent, queue.next_length())
+                                sending[fd] = queue
+                                op_to_fd[rest_op] = fd
+                                op_is_recv[rest_op] = false
+                            else:
+                                tcp_backend_close(fd)
                 idx = idx + 1
 
             val now = current_time_ms()
             for op_id in op_to_fd.keys():
                 val fd = op_to_fd[op_id]
-                if reading.contains_key(fd) and reading[fd].is_read_timeout(now, read_timeout_ms):
+                if (reading.contains_key(fd) and reading[fd].is_read_timeout(now, read_timeout_ms) or
+                    sending.contains_key(fd) and sending[fd].is_stalled(now, write_timeout_ms)):
                     val _cancelled = driver.cancel(op_id)
+                    sending.remove(fd)
                     op_to_fd.remove(op_id)
                     op_is_recv.remove(op_id)
                     reading.remove(fd)

@@ -71,7 +71,7 @@ struct Row {
     os: String,
     arch: String,
     expected: BTreeSet<String>,
-    warn: bool,
+    error: bool,
 }
 
 fn rows() -> Vec<Row> {
@@ -82,9 +82,9 @@ fn rows() -> Vec<Row> {
             os: c[1].clone(),
             arch: c[2].clone(),
             expected: if c[3] == "-" { BTreeSet::new() } else { c[3].split(',').map(str::to_string).collect() },
-            warn: match c[4].as_str() {
+            error: match c[4].as_str() {
                 "-" => false,
-                "warn" => true,
+                "error" => true,
                 other => panic!("expectations.tsv: unknown diag class {other:?}"),
             },
         })
@@ -106,16 +106,22 @@ fn corpus_selects_expected_branches_and_keeps_line_count() {
             }
         }
         let sel = select_branches(&source, &row.os, &row.arch);
-        if !sel.balanced {
-            failures.push(format!("{label}: unbalanced {:?}", sel.diagnostics));
-        }
-        if sel.diagnostics.is_empty() == row.warn {
-            failures.push(format!("{label}: expected warn={} but diagnostics {:?}", row.warn, sel.diagnostics));
+        if sel.balanced == row.error || sel.diagnostics.is_empty() == row.error {
+            failures.push(format!("{label}: expected error={} but diagnostics {:?}", row.error, sel.diagnostics));
         }
         if sel.source.split('\n').count() != source.split('\n').count() {
             failures.push(format!("{label}: line count changed"));
         }
-        let got = tags(&sel.source);
+        let mut got = tags(&sel.source);
+        // The seed selects a function by a bare architecture name later, in
+        // `pipeline::cfg_strip`. Here it must still have its condition.
+        if row.fixture == "cfg.spl"
+            && !row.expected.contains("TAG_BOTH")
+            && sel.source.contains("@cfg(x86_64 or aarch64)\nfn third(")
+            && !got.remove("TAG_BOTH")
+        {
+            failures.push(format!("{label}: a condition is left without its function"));
+        }
         if got != row.expected {
             failures.push(format!("{label}: expected {:?}, got {:?}", row.expected, got));
         }
@@ -127,8 +133,12 @@ fn corpus_selects_expected_branches_and_keeps_line_count() {
 fn corpus_fixtures_parse_through_the_lexer_mask_for_every_row() {
     for row in rows() {
         let source = read(&row.fixture);
-        let module = Parser::new_for_target(&source, &row.os, &row.arch)
-            .parse()
+        let parsed = Parser::new_for_target(&source, &row.os, &row.arch).parse();
+        if row.error {
+            assert!(parsed.is_err(), "{}: must be a parse error", row.fixture);
+            continue;
+        }
+        let module = parsed
             .unwrap_or_else(|e| panic!("{} {}/{}: {e:?}", row.fixture, row.os, row.arch));
         assert!(!module.items.is_empty() || row.expected.is_empty(), "{}: nothing parsed", row.fixture);
     }
@@ -144,7 +154,7 @@ fn malformed_corpus_fails_closed_for_every_target() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect();
-    assert_eq!(files.len(), 7, "malformed_files.txt must list every malformed fixture");
+    assert_eq!(files.len(), 12, "malformed_files.txt must list every malformed fixture");
     for file in &files {
         let source = read(file);
         for os in TARGET_OS {
@@ -154,7 +164,7 @@ fn malformed_corpus_fails_closed_for_every_target() {
                 let error = Parser::new_for_target(&source, os, arch)
                     .parse()
                     .expect_err(&format!("{file} {os}/{arch}: must be a parse error"));
-                assert!(error.to_string().contains("unbalanced conditional compilation"), "{file}: {error}");
+                assert!(error.to_string().contains("invalid conditional compilation"), "{file}: {error}");
             }
         }
     }
@@ -167,7 +177,7 @@ fn unbalanced_directives_fail_closed_on_the_lexer_path() {
             let error = Parser::new_for_target(source, os, "x86_64")
                 .parse()
                 .expect_err("unbalanced block must be a parse error, never both branches");
-            assert!(error.to_string().contains("unbalanced conditional compilation"), "{os}: {error}");
+            assert!(error.to_string().contains("invalid conditional compilation"), "{os}: {error}");
         }
     }
 }
@@ -277,4 +287,42 @@ fn env_driven_target_selection_matches_the_corpus() {
         let expected = if row[3] == "windows" { "TAG_WINDOWS" } else { "TAG_OTHER" };
         assert_eq!(tags(&select_branches(&os_else, os, arch).source), BTreeSet::from([expected.to_string()]), "{label}");
     }
+}
+
+#[test]
+fn cfg_arch_pass_rejects_empty_and_handles_non_top_level_and_eof() {
+    for cond in ["", "not", "all", "any", "and", "or", "()"] {
+        let src = format!("@cfg({cond})\nfn gone() -> i64: 1\n");
+        let sel = select_branches(&src, "linux", "x86_64");
+        assert!(!sel.balanced && !sel.diagnostics.is_empty(), "@cfg({cond}) must error: {sel:?}");
+    }
+
+    // extern fn and indented methods are evaluated directly (not left to cfg_strip).
+    let ext = "@cfg(arm64)\nextern fn only_arm() -> i64\nfn kept() -> i64: 1\n";
+    let sel_ext = select_branches(ext, "linux", "x86_64");
+    assert!(sel_ext.balanced && sel_ext.diagnostics.is_empty(), "{sel_ext:?}");
+    assert!(!sel_ext.source.contains("only_arm") && sel_ext.source.contains("kept"));
+
+    let method = "class Box:\n    a: i64\n    @cfg(arm64)\n    fn only_arm() -> i64: 1\n    fn kept() -> i64: 2\n";
+    let sel_method = select_branches(method, "linux", "x86_64");
+    assert!(sel_method.balanced && sel_method.diagnostics.is_empty(), "{sel_method:?}");
+    assert!(!sel_method.source.contains("only_arm") && sel_method.source.contains("kept"));
+
+    // Blank line before any @cfg does not attach the earlier attribute to the false @cfg.
+    let separated = "@inline\n\n@cfg(false)\nfn gone() -> i64: 1\nfn kept() -> i64: 2\n";
+    let sel_sep = select_branches(separated, "linux", "x86_64");
+    assert!(sel_sep.balanced && sel_sep.diagnostics.is_empty(), "{sel_sep:?}");
+    assert!(sel_sep.source.contains("@inline") && !sel_sep.source.contains("gone") && sel_sep.source.contains("kept"));
+
+    // Dangling @cfg(false) + attribute at EOF removes both lines.
+    let eof = "fn kept() -> i64: 1\n@cfg(false)\n@export(\"x\")";
+    let sel_eof = select_branches(eof, "linux", "x86_64");
+    assert!(sel_eof.balanced && sel_eof.diagnostics.is_empty(), "{sel_eof:?}");
+    assert!(sel_eof.source.contains("kept") && !sel_eof.source.contains("@export"));
+
+    // Top-level bare `export foo` (without `from`) is evaluated directly.
+    let bare_exp = "@cfg(arm64)\nexport only_arm\nfn kept() -> i64: 1\n";
+    let sel_exp = select_branches(bare_exp, "linux", "x86_64");
+    assert!(sel_exp.balanced && sel_exp.diagnostics.is_empty(), "{sel_exp:?}");
+    assert!(!sel_exp.source.contains("only_arm") && sel_exp.source.contains("kept"));
 }

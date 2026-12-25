@@ -1,0 +1,60 @@
+# Text from stdin for line and Content-Length framed protocols (MCP, LSP, DAP).
+#
+# Reads bytes and decodes the finished line or body. `stdin_read_char` cannot
+# serve here: it returns one byte per call, and the seed's interpreter turns a
+# byte that is only part of a character into a replacement character.
+#
+# In a native program `rt_stdin_read_byte` reads ahead. Take all input of a
+# program from here, not partly from another stdin reader.
+
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text.utf8_decode.{utf8_seq_len}
+
+@unsafe(reason: "one byte of stdin; contract: 0..255, -1 at the end of the input or on an error", capabilities: [ffi])
+extern fn rt_stdin_read_byte() -> i64
+
+# Input that is not UTF-8 becomes one replacement character: no protocol accepts
+# it as a message, and "" would look like the end of the input.
+fn _stdin_text(bytes: [u8]) -> text:
+    match bytes_to_text_checked(bytes):
+        Ok(value): value
+        Err(_): "\u{FFFD}"
+
+# `head` and the next `count` bytes as text. The loop stays in one function with
+# the direct call: a wrapper per byte costs the interpreter three times as much.
+fn _stdin_append(head: [u8], count: i64) -> text:
+    var bytes = head
+    unsafe(capabilities: [ffi]):
+        for _ in 0..count:
+            val b = rt_stdin_read_byte()
+            if b < 0:
+                break
+            bytes.push(b as u8)
+    _stdin_text(bytes)
+
+# One line with its line end; "" at the end of the input.
+fn stdin_read_line_raw() -> text:
+    var bytes: [u8] = []
+    var b = 0
+    unsafe(capabilities: [ffi]):
+        while b != 10:
+            b = rt_stdin_read_byte()
+            if b < 0:
+                break
+            bytes.push(b as u8)
+    _stdin_text(bytes)
+
+# One character; "" at the end of the input.
+fn stdin_read_char_text() -> text:
+    val lead = unsafe(capabilities: [ffi]):
+        rt_stdin_read_byte()
+    if lead < 0:
+        return ""
+    var bytes: [u8] = [lead as u8]
+    _stdin_append(bytes, utf8_seq_len(lead) - 1)
+
+# The next `count` bytes; fewer only at the end of the input.
+fn stdin_read_text(count: i64) -> text:
+    _stdin_append([], count)
+
+export stdin_read_line_raw, stdin_read_char_text, stdin_read_text

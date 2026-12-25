@@ -3533,7 +3533,7 @@ impl<'a> MirLowerer<'a> {
             }
             let f = self.hir_functions_by_name.get(callee)?;
             let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos)?;
-            (!p.is_mutable()).then_some((f.body.as_slice(), idx))
+            (!is_alias_param(registry, p)).then_some((f.body.as_slice(), idx))
         };
         let mut_param = |callee: &str, pos: usize| {
             !self.private_dup_overloads.contains_key(callee)
@@ -3542,7 +3542,7 @@ impl<'a> MirLowerer<'a> {
                         .iter()
                         .filter(|p| p.name != "self")
                         .nth(pos)
-                        .is_some_and(|p| p.is_mutable())
+                        .is_some_and(|p| is_alias_param(registry, p))
                 })
         };
         // A free function bound through UFCS on a builtin receiver: `None` when
@@ -3558,7 +3558,7 @@ impl<'a> MirLowerer<'a> {
                 let Some((idx, p)) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(fn_pos) else {
                     return Some(None);
                 };
-                return Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)));
+                return Some((!is_alias_param(registry, p)).then_some((f.body.as_slice(), idx)));
             }
             self.imported_function_names.contains(method).then_some(None)
         };
@@ -3614,7 +3614,7 @@ impl<'a> MirLowerer<'a> {
             let Some((idx, p)) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos) else {
                 return Some(None);
             };
-            Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)))
+            Some((!is_alias_param(registry, p)).then_some((f.body.as_slice(), idx)))
         };
         let method_self = |recv: TypeId, method: &str| -> Option<(&[HirStmt], usize)> {
             if is_builtin(recv) {
@@ -3743,7 +3743,7 @@ impl<'a> MirLowerer<'a> {
                     }
                     let f = self.hir_functions_by_name.get(method)?;
                     let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos + 1)?;
-                    if p.is_mutable() {
+                    if is_alias_param(registry, p) {
                         return None;
                     }
                     return Some(Some((method.to_string(), f.body.as_slice(), idx)));
@@ -3762,7 +3762,7 @@ impl<'a> MirLowerer<'a> {
                     return Some(None);
                 };
                 let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos)?;
-                if p.is_mutable() {
+                if is_alias_param(registry, p) {
                     return None;
                 }
                 Some(Some((name, f.body.as_slice(), idx)))
@@ -5077,6 +5077,19 @@ fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> 
         }
     }
     None
+}
+
+/// `mut p` and `p: &mut T` are the caller's own value, so an argument for them is
+/// never copied: the callee's writes would go to the copy.
+fn is_alias_param(registry: &crate::hir::TypeRegistry, p: &crate::hir::LocalVar) -> bool {
+    p.is_mutable()
+        || matches!(
+            registry.get(p.ty),
+            Some(HirType::Pointer {
+                kind: crate::hir::PointerKind::BorrowMut,
+                ..
+            })
+        )
 }
 
 fn type_holds_mutable_container(

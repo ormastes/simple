@@ -13,6 +13,7 @@
 
 use common.ui.layout.{compute_pixel_layout, find_rect}
 use common.ui.widget.{WidgetNode, WidgetRect}
+use common.ui.widget_store_ops.{widget_layout_revision}
 use std.common.encoding.utf8.{text_codepoints}
 
 struct HitResult:
@@ -190,6 +191,9 @@ fn _scroll_max_offset(
 fn widget_scrollbar_pointer_down(
     root: WidgetNode, w: i32, h: i32, px: i32, py: i32, layout: [WidgetRect] = []
 ) -> text:
+    # Every rect belongs to a node of the tree: no scroll container, no hit.
+    if not _hit_scan(root).has_scroll:
+        return ""
     val rects = if layout.len() > 0: layout else: compute_pixel_layout(root, 0, 0, w, h)
     val target = widget_scroll_hit(root, w, h, px, py, rects)
     if target == "":
@@ -715,10 +719,11 @@ fn _hit_clear_capture(root: WidgetNode, drag_id: text, captured_id: text):
         root.set_prop("ui_captured_id", "")
 
 # One pre-order walk for pointer-down. Collects the visible outermost floating
-# nodes, and the ids the main (non-floating) hit scan must skip. Returns
+# nodes, the scroll containers, and the ids the main (non-floating) hit scan
+# must skip. Returns
 # whether the tree holds any context_menu/dropdown: without one the popup
 # walks cannot hit or write anything, so the caller skips them.
-fn _hit_scan_tree(node: WidgetNode, reachable: bool, inside_excluded: bool, mut floating: [WidgetNode], mut excluded: [text]) -> bool:
+fn _hit_scan_tree(node: WidgetNode, reachable: bool, inside_excluded: bool, mut floating: [WidgetNode], mut excluded: [text], mut scrolls: [text]) -> bool:
     val rec = node.record()
     val kind = rec.kind
     val is_floating = _hit_is_floating_kind(node, kind)
@@ -728,13 +733,45 @@ fn _hit_scan_tree(node: WidgetNode, reachable: bool, inside_excluded: bool, mut 
     val is_excl = inside_excluded or is_floating or kind == "context_menu"
     if is_excl:
         excluded.push(node.id)
+    if kind == "scroll":
+        scrolls.push(node.id)
     var has_popup = kind == "context_menu" or kind == "dropdown"
     val child_reachable = is_reachable and not is_floating
     val child_excl = is_excl or kind == "dropdown"
     for child in node.children():
-        if _hit_scan_tree(child, child_reachable, child_excl, floating, excluded):
+        if _hit_scan_tree(child, child_reachable, child_excl, floating, excluded, scrolls):
             has_popup = true
     has_popup
+
+struct _HitScan:
+    root_id: text
+    revision: i64
+    floating: [WidgetNode]   # ascending z_order
+    excluded: [text]
+    has_popup: bool
+    has_scroll: bool
+
+# The scan reads only kinds, visibility, children and the props `draggable`,
+# `internal_window`, `x` and `z_order`. Writing any of them bumps the layout
+# revision, so the last scan of the same root is exact until it moves.
+# Zero or one element (a struct global would not round-trip; see
+# wm_chrome_theme.spl).
+var _hit_scan_cache: [_HitScan] = []
+
+fn _hit_scan(root: WidgetNode) -> _HitScan:
+    val revision = widget_layout_revision()
+    if _hit_scan_cache.len() > 0:
+        val cached = _hit_scan_cache[0]
+        if cached.revision == revision and cached.root_id == root.id:
+            return cached
+    var floating: [WidgetNode] = []
+    var excluded: [text] = []
+    var scrolls: [text] = []
+    val has_popup = _hit_scan_tree(root, true, false, floating, excluded, scrolls)
+    _hit_sort_floating_asc(floating)
+    val scan = _HitScan(root_id: root.id, revision: revision, floating: floating, excluded: excluded, has_popup: has_popup, has_scroll: scrolls.len() > 0)
+    _hit_scan_cache = [scan]
+    scan
 
 fn _hit_in_list(list: [text], item: text) -> bool:
     for entry in list:
@@ -749,12 +786,9 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
     val stale = root.get_props(["ui_drag_node_id", "ui_captured_id"])
     _hit_clear_capture(root, stale[0], stale[1])
 
-    var floating: [WidgetNode] = []
-    var excluded: [text] = []
-    val has_popup = _hit_scan_tree(root, true, false, floating, excluded)
-
+    val scan = _hit_scan(root)
     var prev_open_drop = ""
-    if has_popup:
+    if scan.has_popup:
         val ctx_hit = _hit_dispatch_open_context_menus(root, rects, w, h, px, py, true)
         if ctx_hit != "":
             root.set_prop("ui_captured_id", ctx_hit)
@@ -767,8 +801,8 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
 
         prev_open_drop = _hit_close_open_popups(root)
 
-    _hit_sort_floating_asc(floating)
-
+    val floating = scan.floating
+    val excluded = scan.excluded
     var idx: i32 = (floating.len() as i32) - 1
     while idx >= 0:
         val fnode = floating[idx]
@@ -861,7 +895,11 @@ fn widget_dispatch_pointer_move(root: WidgetNode, w: i32, h: i32, px: i32, py: i
 
 # @allow(primitive_api): canvas pixel dimensions and pointer coordinates match sibling widget_hit API
 fn widget_dispatch_pointer_up(root: WidgetNode, w: i32, h: i32, px: i32, py: i32, layout: [WidgetRect] = []) -> text:
-    """Finish an active drag or press interaction on pointer-up."""
+    """Finish an active drag or press interaction on pointer-up.
+
+    A release ends every kind of press, so this also clears
+    `ui_scrollbar_dragging` on all scroll containers: a caller does not need
+    `widget_scrollbar_pointer_up` as well."""
     val drag_capture = root.get_props(["ui_drag_node_id", "ui_captured_id"])
     val drag_id = drag_capture[0]
     val captured_id = drag_capture[1]

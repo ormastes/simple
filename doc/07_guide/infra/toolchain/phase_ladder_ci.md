@@ -204,6 +204,8 @@ Registry: `config/ci/components.sdn`. Each component lists:
 
 `scripts/ci/plan-components.shs` maps `git diff --name-only base..head` to
 components. An unreachable base selects everything, never nothing.
+A run is green without a build only when it says `0 selected`. A selected component
+that is not built is red: no proven compiler, no output, or an unknown name.
 `--selftest` runs first in CI.
 
 Current components:
@@ -212,12 +214,24 @@ Current components:
 - provider: `provider-cli-native`
 - SIMD: `simd-x86_64-avx512` (`--cpu x86-64-v4`, i.e. AVX-512) and
   `simd-aarch64-cross`
+- programs on the shared service base: `ftpd`, `pump-echo`
+
+`ftpd` and `pump-echo` list their own sources, `net_service`, `common/net` and
+`nogc_async_mut/io`, not all of `src/lib/`: a build can take an hour, and nearly
+every push touches the library. No nightly run covers the rest. After another
+library change that they use, start them by hand:
+`gh workflow run component-build.yml --ref <branch> -f components=ftpd,pump-echo`.
+
+To build components by hand, from the repository root:
+`SIMPLE_BIN=<compiler> sh scripts/ci/plan-components.shs --build ftpd,pump-echo`.
+It stops at the first one that fails; `$SIMPLE_BIN` has to be the program itself
+(`bin/simple-runtime` of a release package), not its launcher.
 
 Building an AVX-512 variant does not need an AVX-512 CI host. Running it does:
 dispatch to a host that reports `avx512f` in `/proc/cpuinfo`.
 
-To add a component, add one `component <name>:` block. No workflow edit is
-needed.
+To add a component, add one `component <name>:` block. The workflow needs an
+edit only when its `paths` do not yet cover the component's own sources.
 
 ### Cache rules
 

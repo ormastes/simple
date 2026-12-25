@@ -580,6 +580,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_any_to_int",
     "rt_any_to_int_opt",
     "rt_any_cast_int",
+    "rt_any_cast_int_checked",
     // ANY+ANY dynamic add (tag-dispatched string-concat vs. integer add).
     // Emitted by MIR lowering (lowering_expr_ops.rs) whenever both operands are
     // ANY-typed (untyped params / erased receivers, e.g. inside the Simple Web
@@ -1733,6 +1734,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_all_truthy",
     "rt_array_any_truthy",
     "rt_array_concat",
+    "rt_array_concat_checked",
     "rt_array_copy",
     "rt_array_count",
     "rt_array_data_ptr",
@@ -2404,6 +2406,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_server_close_connection",
     "rt_tls_server_create",
     "rt_tls_server_create_from_der",
+    "rt_tls_server_create_on",
     "rt_tls_server_read_checked",
     "rt_tls_server_shutdown",
     "rt_tls_server_upgrade_tcp",

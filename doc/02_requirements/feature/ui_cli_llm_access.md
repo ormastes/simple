@@ -52,7 +52,7 @@ Extend the selected UI Access Protocol and WM Text Access contracts with live, T
 - REQ-UCLA-022: Architecture, GUI/TUI/CLI designs, detail design, system-test plan, executable SSpec, generated operator manual, agent task plan, and detailed LLM/operator guide shall remain traceable to these requirements.
 - REQ-UCLA-023: Agent sidecar results shall be merged by the lane owner and the final architecture, implementation, evidence, generated manual, exclusions, and done claim shall receive explicit highest-capability review.
 - REQ-UCLA-024: TRACE32 GUI access, Simple UI access, and WM access shall share one common architecture grammar for command descriptors, operation classes, structured results, stable errors, output modes, and safety metadata where semantics overlap; source-specific catalogs, captures, and action execution shall remain adapter-owned.
-- REQ-UCLA-025: A separate `simple ui` CLI process shall reach a live GUI/TUI session through the existing `/api/test/ui/*` service using the configured local endpoint; an attached UI-access database may provide read-only list/snapshot/surface/find/history fallback, but shall never be presented as a live action transport.
+- REQ-UCLA-025: A separate `simple ui` CLI process shall reach a live GUI/TUI session through the existing `/api/test/ui/*` service using the configured local endpoint, with the session token from SIMPLE_UI_TOKEN when the host requires one; an attached UI-access database may provide read-only list/snapshot/surface/find/history fallback, but shall never be presented as a live action transport.
 
 ## Acceptance Criteria
 

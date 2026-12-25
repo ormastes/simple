@@ -3416,6 +3416,7 @@ impl MirLowering:
             elif self.presence_word_bit(local.id) >= 0:
                 self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
+                self.check_result_var_payload_records(value_local, symbol_id, span)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, value_local, value_kind)
                 var assigned_value = value_local
                 # any_slot_holds_untagged_scalar_2026-08-05: a var whose
@@ -5006,7 +5007,9 @@ impl MirLowering:
         if self.lambda_capture_snapshot.has(symbol_id):
             match self.lambda_bindings[symbol_id].kind:
                 case HirExprKind.Lambda(params, body, _):
-                    self.bind_lambda_snapshot_v1(params, body, self.lambda_capture_snapshot[symbol_id])
+                    val snap: Dict<i64, LocalId> = self.lambda_capture_snapshot[symbol_id]
+                    if snap.len() > 0:
+                        self.bind_lambda_snapshot_v1(params, body, snap)
                 case _: ()
         val caller_outside_body = self.outside_function_body
         if not self.lambda_bindings.has(symbol_id): self.outside_function_body = true
@@ -6947,6 +6950,36 @@ impl MirLowering:
                 self.remember_all_untyped_result_ctor_join(dest, arm_locals)
             return
         self.copy_local_hir_type_metadata(arm_locals[first_typed].id, dest.id)
+
+    me check_result_var_payload_records(value: LocalId, symbol_id: i64, span: Span):
+        """`r = Err(B(..))` where `r` is declared with another record as its error:
+        a match reads the payload with the declared layout, so refuse it here. The type
+        is the one of the symbol (annotation or initializer). The type of the slot
+        follows each assignment and may name one of several classes behind a trait.
+        native_result_var_reads_an_err_of_another_record_2026-12-25"""
+        if val declared = self.symbols.get_symbol_type_raw(symbol_id):
+            match declared.kind:
+                case HirTypeKind.Result(ok_type, err_type):
+                    self.check_result_payload_record("Ok", ok_type, self.untyped_ok_ctor_payload_types.get(value.id), span)
+                    self.check_result_payload_record("Err", err_type, self.untyped_err_ctor_payload_types.get(value.id), span)
+                case _: ()
+
+    me check_result_payload_record(side: text, expected: HirType, actual: HirType?, span: Span):
+        val expected_name = self.payload_record_name(Some(expected))
+        val actual_name = self.payload_record_name(actual)
+        if expected_name != "" and actual_name != "" and expected_name != actual_name:
+            self.error_fatal("cannot assign {side}({actual_name}) to a Result variable whose {side} type is {expected_name}", Some(span))
+
+    fn payload_record_name(payload: HirType?) -> text:
+        """The name of a struct or class; "" for anything else (a trait, an enum, an alias)."""
+        if val found = payload:
+            match found.kind:
+                case HirTypeKind.Named(symbol_id, _):
+                    if val symbol = self.symbols.get_symbol_raw(symbol_id.id):
+                        if symbol.kind == SymbolKind.Struct or symbol.kind == SymbolKind.Class:
+                            return symbol.name
+                case _: ()
+        ""
 
     me copy_untyped_result_payload_type(source: i64, dest: i64):
         """`val r = Ok(n)`, `r = Err(e)`: `r` keeps the payload type its

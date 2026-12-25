@@ -1,9 +1,8 @@
 # Baked native producer cannot dispatch typed array concat
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED 2026-12-25: fixed. Native programs built with a Stage 2 from 52511d7e419 are right.
 
-Date: 2026-10-16. Status: source workaround prepared; DB reconciliation pending;
-native verification UNRUN. Recovery base: 1986eb71e4ad1d334d795a4706c2bd06e7a0722b.
+Date: 2026-10-16. Recovery base: 1986eb71e4ad1d334d795a4706c2bd06e7a0722b.
 
 The exact0CD6 producer's retained C1 MIR diagnostics contain 95 unresolved
 `concat` calls across eight modules. Source matching identifies 89 byte-array
