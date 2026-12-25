@@ -212,6 +212,27 @@ It judges nothing, and only this step ends: all other steps ran. The commit
 must be contained, an equal tree does not count. A failed fetch or a rewound
 line gives no NOTE, and an open PR is judged as before.
 
+## Two tiers of the required job: `local` and `job` (2026-12-26)
+
+Both are rows of `config/check/must_check_gates.sdn`, and both the job and the
+landing run read them there. The difference is whose scripts run:
+
+| tier | scripts | use it for |
+|------|---------|------------|
+| `local` | the base's copy | a check that a PR must not weaken for itself |
+| `job` | the PR's own copy | selftests and fixtures, to catch a checker that the PR breaks |
+
+The row list always comes from the base, so a PR cannot drop a row for itself.
+The limit of tier `job`: it catches a checker that the PR broke, not one that
+the PR weakened for itself. Choose the tier by that rule. A new row first runs
+on the PR after the one that adds it. Checks that need the data of the PR event
+(seals of the merge, size of the merged tree, traceability, changed guide
+links) are steps of the workflow and not rows.
+
+```bash
+sh scripts/check/run-gate-tier.shs --tier job --range BASE..HEAD --ref HEAD --base BASE --manifest-rev HEAD --jobs 8 --budget 600
+```
+
 ## Notes
 
 - Run the loop detached from anything slow. Every minute spent between step 3
