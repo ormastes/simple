@@ -50,14 +50,14 @@ fn nc_interpret(source: text) -> text:
         case Ok(_): "other"
         case Err(e): "error: " + e.message
 
-fn nc_function_value_warnings(source: text) -> i64:
-    """How often a default lowering reports W-NAMED-ARG-FUNCTION-VALUE."""
+fn nc_function_value_errors(source: text) -> i64:
+    """How often a default lowering refuses named arguments on a function value."""
     val ast = parse_full_frontend(source, "nc.spl", "nc", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("nc.spl")
     val hir = hir_lowering.lower_module(ast)
     var count = 0
-    for message in hir_lowering.diagnostic_messages:
-        if message.contains("[W-NAMED-ARG-FUNCTION-VALUE]"):
+    for error in hir_lowering.errors:
+        if error.message.contains("[E-NAMED-ARG-FUNCTION-VALUE]"):
             count = count + 1
     count
 
@@ -93,8 +93,8 @@ describe "Named call arguments":
         expect(nc_interpret_two(file_read(dir + "main.spl"), file_read(dir + "shapes.spl"))).to_equal("271921241")
 
     it "are refused in HIR when a method call names no parameter, names one twice or leaves one out":
-        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, z: 2)\}\"\n")).to_contain("requires argument(s) b")
-        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, a: 2)\}\"\n")).to_contain("requires argument(s) b")
+        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, z: 2)\}\"\n")).to_contain("unknown named argument: z")
+        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, a: 2)\}\"\n")).to_contain("duplicate named argument: a")
         expect(nc_interpret(NC_METHOD + "    \"\{s.m(b: 2)\}\"\n")).to_contain("requires argument(s) a")
 
     it "reach the parameter of a nested fn on the interpreter":
@@ -108,23 +108,23 @@ describe "Named call arguments":
         expect(nc_interpret(head + "    \"\{inner(a: 1, a: 2)\}\"\n")).to_contain("argument `a` is given twice")
         expect(nc_interpret(head + "    \"\{inner(b: 1)\}\"\n")).to_contain("nested function takes 2 argument(s) (a, b), but 1 were provided")
 
-    it "are reported for a lambda, a function-holding local and a function parameter (decision 35)":
+    it "are refused for a lambda, a function-holding local and a function parameter (decision 35)":
         val head = "fn total(k: i64, n: i64) -> i64:\n    k * 10 + n\n"
-        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    val f = \\a, b: a * 10 + b\n    f(b: 1, a: 2)\n")).to_equal(1)
-        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    val fv = total\n    fv(n: 1, k: 2)\n")).to_equal(1)
-        expect(nc_function_value_warnings(head + "fn ap(g: fn(i64, i64) -> i64) -> i64:\n    g(n: 1, k: 2)\nfn main() -> i64:\n    ap(total)\n")).to_equal(1)
-        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val g = inner\n    g(b: 1, a: 2)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "fn main() -> i64:\n    val f = \\a, b: a * 10 + b\n    f(b: 1, a: 2)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "fn main() -> i64:\n    val fv = total\n    fv(n: 1, k: 2)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "fn ap(g: fn(i64, i64) -> i64) -> i64:\n    g(n: 1, k: 2)\nfn main() -> i64:\n    ap(total)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val g = inner\n    g(b: 1, a: 2)\n")).to_equal(1)
         # Declared callees have names; calls without names are not touched.
-        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val f = \\a, b: a * 10 + b\n    total(n: 1, k: 2) + inner(b: 1, a: 2) + inner(a: 1, b: 2) + f(1, 2)\n")).to_equal(0)
+        expect(nc_function_value_errors(head + "fn main() -> i64:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n    val f = \\a, b: a * 10 + b\n    total(n: 1, k: 2) + inner(b: 1, a: 2) + inner(a: 1, b: 2) + f(1, 2)\n")).to_equal(0)
 
-    it "are reported for a module-level lambda, a function-typed field and a list element (decision 35)":
+    it "are refused for a module-level lambda, a function-typed field and a list element (decision 35)":
         val head = "fn total(k: i64, n: i64) -> i64:\n    k * 10 + n\n"
-        expect(nc_function_value_warnings(head + "val gf = \\a, b: a * 10 + b\nfn main() -> i64:\n    gf(b: 1, a: 2)\n")).to_equal(1)
-        expect(nc_function_value_warnings(head + "struct H:\n    f: fn(i64, i64) -> i64\nfn main() -> i64:\n    val h = H(f: total)\n    h.f(n: 1, k: 2)\n")).to_equal(1)
-        expect(nc_function_value_warnings(head + "fn main() -> i64:\n    val fs = [total]\n    fs[0](n: 1, k: 2)\n")).to_equal(1)
-        # A real method or module function has declared names: no warning.
-        expect(nc_function_value_warnings(NC_METHOD + "    \"\{s.m(b: 2, a: 1)\}\"\n")).to_equal(0)
-        expect(nc_function_value_warnings(head + "struct H:\n    f: fn(i64, i64) -> i64\nimpl H:\n    fn g(a: i64, b: i64) -> i64:\n        a * 10 + b\nfn main() -> i64:\n    val h = H(f: total)\n    h.g(b: 1, a: 2) + total(n: 1, k: 2) + h.f(1, 2)\n")).to_equal(0)
+        expect(nc_function_value_errors(head + "val gf = \\a, b: a * 10 + b\nfn main() -> i64:\n    gf(b: 1, a: 2)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "struct H:\n    f: fn(i64, i64) -> i64\nfn main() -> i64:\n    val h = H(f: total)\n    h.f(n: 1, k: 2)\n")).to_equal(1)
+        expect(nc_function_value_errors(head + "fn main() -> i64:\n    val fs = [total]\n    fs[0](n: 1, k: 2)\n")).to_equal(1)
+        # A real method or module function has declared names: no error.
+        expect(nc_function_value_errors(NC_METHOD + "    \"\{s.m(b: 2, a: 1)\}\"\n")).to_equal(0)
+        expect(nc_function_value_errors(head + "struct H:\n    f: fn(i64, i64) -> i64\nimpl H:\n    fn g(a: i64, b: i64) -> i64:\n        a * 10 + b\nfn main() -> i64:\n    val h = H(f: total)\n    h.g(b: 1, a: 2) + total(n: 1, k: 2) + h.f(1, 2)\n")).to_equal(0)
 
     if host_os() != "linux":
         skip("reach the parameter of a nested fn in native code", "the link line uses Linux linker flags")

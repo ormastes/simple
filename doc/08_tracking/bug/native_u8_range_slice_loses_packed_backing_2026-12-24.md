@@ -1,6 +1,6 @@
 # Native: a [u8] slice written x[a..b] returns 8-byte slots
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2)
 **Date:** 2026-12-24
 
 ```
@@ -22,4 +22,11 @@ asking for the layout. `src/compiler/99.loader/smf_segment_load.spl:75` produced
 - `src/os/userlib/ipc_endpoint.spl:58,80,102,124`, `src/os/userlib/fs.spl:232,533,540`, `src/os/services/vfs/vfs_service.spl:185`
 - `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:2217` (compiler-inserted for two cache host calls)
 
-The lowering of the range form has not been located.
+## Cause and repair
+
+The range slice itself was packed. The private copy that a binding makes (`val s = x[a..b]`) pushed one word per byte.
+9b3de1aad36 replaces that loop by one `rt_array_copy` on hosted targets. Freestanding and wasm targets keep the loop, so a
+bound `[u8]` is still unpacked there, and the raw users above still need their own layout check on those targets.
+
+Spec: `test/01_unit/compiler/mir/u8_slice_packed_native_repro_spec.spl`. Open: a measurement with a compiler binary whose
+`mir_lowering_stmts.spl` equals the release text.

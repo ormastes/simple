@@ -1,0 +1,42 @@
+# @cover src/compiler/80.driver/shb/shb_cache.spl 60%
+"""A `.shb` file of an older format version is not read: the cache writes it
+again. Version 1 files may hold string offset 0 for every name."""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read_bytes, file_write, file_write_bytes, file_delete, mkdir_p, getpid}
+use compiler.core.ast.{ast_reset}
+use compiler.core.types.{reset_all_pools}
+use compiler.driver.cache.cache_types.{CACHE_FRESH, CACHE_ERROR}
+use compiler.driver.cache.cache_validator.{validate_shb}
+use compiler.shb.shb_cache.{ShbCacheManager, ShbCacheConfig, SHB_CACHE_NEW, SHB_CACHE_UNCHANGED}
+use compiler.shb.shb_reader.{ShbReader}
+
+val MAJOR_AT = 4
+
+fn no_hash(path: text) -> i64: 0
+
+describe "a .shb file of format version 1":
+    it "is refused and written again in the current version":
+        val dir = "build/test/shb_old_version_{getpid()}"
+        expect(mkdir_p(dir)).to_equal(true)
+        val source = dir + "/hidden.spl"
+        expect(file_write(source, "val hidden_number = 1\n")).to_equal(true)
+        reset_all_pools()
+        ast_reset()
+        val cache = ShbCacheManager.create(ShbCacheConfig(cache_dir: dir, enabled: true))
+        step("Write the cache file, then give it version 1")
+        expect(cache.process_file(source).status).to_equal(SHB_CACHE_NEW)
+        val path = cache.source_to_shb_path(source)
+        expect(validate_shb(source, path, no_hash).status).to_equal(CACHE_FRESH)
+        var bytes = file_read_bytes(path) ?? []
+        val current = bytes[MAJOR_AT]
+        bytes[MAJOR_AT] = 1u8
+        expect(file_write_bytes(path, bytes)).to_equal(true)
+        step("No reader takes the old file")
+        expect(ShbReader.open(path).is_valid()).to_equal(false)
+        expect(validate_shb(source, path, no_hash).status).to_equal(CACHE_ERROR)
+        step("The unchanged source is extracted again")
+        expect(cache.process_file(source).status).to_equal(SHB_CACHE_NEW)
+        expect((file_read_bytes(path) ?? [])[MAJOR_AT]).to_equal(current)
+        expect(ShbReader.open(path).is_valid()).to_equal(true)
+        expect(cache.process_file(source).status).to_equal(SHB_CACHE_UNCHANGED)
+        expect(file_delete(path) and file_delete(source)).to_equal(true)

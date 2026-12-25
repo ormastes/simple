@@ -148,7 +148,6 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
     var c2 = 0
     var c3 = 0
     var chunk_len = 0
-    var pad_count = 0
     var i = 0
     while i < n:
         # Iterate BYTES, not codepoints. `n` is byte count, while char_at(i) is
@@ -161,38 +160,17 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
         # Skip whitespace (space, tab, LF, CR)
         if raw == 32 or raw == 9 or raw == 10 or raw == 13:
             pass_dn
-        else if raw == 61:  # '=' padding
-            if chunk_len < 2:
-                chunk_len = 0
-                c0 = 0
-                c1 = 0
-                c2 = 0
-                c3 = 0
-                pad_count = 0
-            else:
-                pad_count = pad_count + 1
-                chunk_len = chunk_len + 1
-                if chunk_len == 4:
-                    out_bytes.push(((c0 << 2) | (c1 >> 4)) as u8)
-                    if pad_count < 2:
-                        out_bytes.push((((c1 & 15) << 4) | (c2 >> 2)) as u8)
-                    chunk_len = 0
-                    c0 = 0
-                    c1 = 0
-                    c2 = 0
-                    c3 = 0
-                    pad_count = 0
+        else if raw == 61:  # '=' padding ends the base64 stream
+            if chunk_len >= 2:
+                out_bytes.push(((c0 << 2) | (c1 >> 4)) as u8)
+                if chunk_len >= 3:
+                    out_bytes.push((((c1 & 15) << 4) | (c2 >> 2)) as u8)
+            chunk_len = 0
+            break
         else:
             val v = _decode_char(raw, url_safe)
             if v != 255:
-                if pad_count > 0:
-                    chunk_len = 0
-                    c0 = 0
-                    c1 = 0
-                    c2 = 0
-                    c3 = 0
-                    pad_count = 0
-                else if chunk_len == 0:
+                if chunk_len == 0:
                     c0 = v
                 else if chunk_len == 1:
                     c1 = v
@@ -214,10 +192,64 @@ fn _base64_decode_bytes_impl(encoded: text, url_safe: bool) -> [u8]:
     # Handle incomplete final group (no explicit padding in stream)
     if chunk_len >= 2:
         out_bytes.push(((c0 << 2) | (c1 >> 4)) as u8)
-    if chunk_len >= 3 and pad_count == 0:
+    if chunk_len >= 3:
         out_bytes.push((((c1 & 15) << 4) | (c2 >> 2)) as u8)
 
     out_bytes
+
+pub fn base64_decode_bytes_strict(encoded: text) -> Result<[u8], text>:
+    """Decode standard padded base64 (RFC 4648 §4) to raw bytes, rejecting malformed input.
+
+    Rejects:
+      - any character outside [A-Za-z0-9+/=] (including whitespace)
+      - length not divisible by 4
+      - '=' padding before the final 2 positions or data following '='
+      - non-zero canonical padding bits
+    """
+    val enc_bytes = encoded.bytes()
+    val n = enc_bytes.len()
+    if n == 0:
+        return Ok([])
+    if n % 4 != 0:
+        return Err("invalid base64 length {n}: must be a multiple of 4")
+    var out_bytes: [u8] = []
+    var i = 0
+    while i < n:
+        val r0 = enc_bytes[i] as i64
+        val r1 = enc_bytes[i + 1] as i64
+        val r2 = enc_bytes[i + 2] as i64
+        val r3 = enc_bytes[i + 3] as i64
+        val v0 = _decode_char(r0, false)
+        val v1 = _decode_char(r1, false)
+        if v0 == 255 or v1 == 255:
+            return Err("invalid base64 character at offset {i}")
+        val is_last = (i + 4 == n)
+        if r2 == 61:
+            if not is_last or r3 != 61:
+                return Err("invalid base64 padding at offset {i + 2}")
+            if (v1 & 15) != 0:
+                return Err("non-canonical base64 padding bits at offset {i + 1}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+        elif r3 == 61:
+            if not is_last:
+                return Err("invalid base64 padding at offset {i + 3}")
+            val v2 = _decode_char(r2, false)
+            if v2 == 255:
+                return Err("invalid base64 character at offset {i + 2}")
+            if (v2 & 3) != 0:
+                return Err("non-canonical base64 padding bits at offset {i + 2}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+            out_bytes.push((((v1 & 15) << 4) | (v2 >> 2)) as u8)
+        else:
+            val v2 = _decode_char(r2, false)
+            val v3 = _decode_char(r3, false)
+            if v2 == 255 or v3 == 255:
+                return Err("invalid base64 character at offset {i + 2}")
+            out_bytes.push(((v0 << 2) | (v1 >> 4)) as u8)
+            out_bytes.push((((v1 & 15) << 4) | (v2 >> 2)) as u8)
+            out_bytes.push((((v2 & 3) << 6) | v3) as u8)
+        i = i + 4
+    Ok(out_bytes)
 
 # ============================================================================
 # Base64url variants (RFC 4648 §5): replaces +→-, /→_; no padding

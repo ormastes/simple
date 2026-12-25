@@ -1,0 +1,73 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for generic class `T?` field coalesce across scalar, text, and record types
+
+Prevents regressions of `native_generic_class_field_coalesce_takes_the_default_2026-12-24`:
+- `Slot<T>.or(d: T) -> T: self.held ?? d` across i64 (0, 3, 8, -5, wide), f64, bool, text, u64, and struct
+- Chained optional coalesce `self.held ?? other ?? d` keeping canonical Option handles (including stored 3)
+- `self.held.?` presence check followed by `.unwrap()` for 3, 0, 40
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "generic class field coalesce prevention":
+    if host_os() != "linux":
+        skip("preserves present and missing values across all T types natively", "the link line uses Linux linker flags")
+    else:
+        it "preserves present and missing values across all T types natively":
+            val src =
+                "struct Pair:\n" +
+                "    a: i64\n" +
+                "    b: text\n" +
+                "class Slot<T>:\n" +
+                "    held: T?\n" +
+                "impl Slot<T>:\n" +
+                "    fn or(d: T) -> T:\n" +
+                "        self.held ?? d\n" +
+                "    fn chain_or(other: T?, d: T) -> T:\n" +
+                "        self.held ?? other ?? d\n" +
+                "    fn checked_unwrap(d: T) -> T:\n" +
+                "        val ok = self.held.?\n" +
+                "        if ok:\n" +
+                "            self.held.unwrap()\n" +
+                "        else:\n" +
+                "            d\n" +
+                "fn main() -> i64:\n" +
+                "    val i0 = Slot(held: Some(0))\n" +
+                "    val i3 = Slot(held: Some(3))\n" +
+                "    val i8 = Slot(held: Some(8))\n" +
+                "    val ineg = Slot(held: Some(-5))\n" +
+                "    val iwide = Slot(held: Some(1099511627776))\n" +
+                "    val inone: Slot<i64> = Slot(held: None)\n" +
+                "    print(\"i:\{i0.or(9)}|\{i3.or(9)}|\{i8.or(1)}|\{ineg.or(9)}|\{iwide.or(9)}|\{inone.or(9)}\")\n" +
+                "    print(\"ch:\{i3.chain_or(None, 9)}|\{inone.chain_or(Some(3), 9)}|\{inone.chain_or(None, 9)}\")\n" +
+                "    print(\"uw:\{i3.checked_unwrap(9)}|\{i0.checked_unwrap(9)}|\{Slot(held: Some(40)).checked_unwrap(9)}|\{inone.checked_unwrap(9)}\")\n" +
+                "    val f1 = Slot(held: Some(1.5))\n" +
+                "    val f0 = Slot(held: Some(0.0))\n" +
+                "    val fn_none: Slot<f64> = Slot(held: None)\n" +
+                "    print(\"f:\{f1.or(2.5)}|\{f0.or(2.5)}|\{fn_none.or(2.5)}\")\n" +
+                "    val bt = Slot(held: Some(true))\n" +
+                "    val bf = Slot(held: Some(false))\n" +
+                "    val bn: Slot<bool> = Slot(held: None)\n" +
+                "    print(\"b:\{bt.or(false)}|\{bf.or(true)}|\{bn.or(true)}\")\n" +
+                "    val ts = Slot(held: Some(\"hi\"))\n" +
+                "    val te = Slot(held: Some(\"\"))\n" +
+                "    val tn: Slot<text> = Slot(held: None)\n" +
+                "    print(\"t:\{ts.or(\"no\")}|[\{te.or(\"no\")}]|\{tn.or(\"no\")}\")\n" +
+                "    val rp = Slot(held: Some(Pair(a: 7, b: \"ok\"))).or(Pair(a: 0, b: \"no\"))\n" +
+                "    val rn_slot: Slot<Pair> = Slot(held: None)\n" +
+                "    val rn = rn_slot.or(Pair(a: 9, b: \"def\"))\n" +
+                "    print(\"r:\{rp.a}:\{rp.b}|\{rn.a}:\{rn.b}\")\n" +
+                "    0\n"
+            val expected =
+                "i:0|3|8|-5|1099511627776|9\n" +
+                "ch:3|3|9\n" +
+                "uw:3|0|40|9\n" +
+                "f:1.5|0.0|2.5\n" +
+                "b:true|false|true\n" +
+                "t:hi|[]|no\n" +
+                "r:7:ok|9:def\n"
+            expect(native_program_output(src, "c7_slot_coalesce_prevention")).to_equal(expected)

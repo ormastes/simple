@@ -1,0 +1,86 @@
+# @cover src/compiler/10.frontend/core/interpreter/value.spl
+# @cover src/compiler/10.frontend/core/interpreter/ops.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `interpreters_do_not_compare_units_by_value_2026-12-24`.
+
+Guards unit/newtype isolation boundaries (different units, raw scalars, plain
+structs with a `value` field, constrained casts, dict keys, inexact division)
+in the core interpreter and unary/ordering parity in the HIR interpreter.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+
+fn core_eval_text(source: text) -> text:
+    val result = core_interpret(source + "\n", "unit_value_compare_prev.spl")
+    val err = eval_get_error()
+    if err != "":
+        return "ERR:" + err
+    val_to_text(result)
+
+fn hir_eval_text(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_value_compare_hir.spl", "unit_value_compare_hir", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_value_compare_hir.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "HIR:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+val PRELUDE: text =
+    "unit Dist: i64 as dd\n" +
+    "unit Secs: i64 as ss\n" +
+    "unit Port: u16 as pt in 1..=65535\n" +
+    "struct Plain:\n" +
+    "    value: i64\n"
+
+describe "core and HIR interpreter unit/newtype boundaries (prevention)":
+    it "never equates distinct units or a unit with a raw scalar":
+        expect(core_eval_text(PRELUDE + "Dist(5) == Secs(5)")).to_equal("false")
+        expect(core_eval_text(PRELUDE + "5_dd == 5_ss")).to_equal("false")
+        expect(core_eval_text(PRELUDE + "Dist(5) == 5")).to_equal("false")
+
+    it "refuses cross-unit, unit-plus-scalar, modulo, and plain-struct operations":
+        expect(core_eval_text(PRELUDE + "Dist(5) < Secs(6)")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Dist(5) < 6")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Dist(5) + Secs(6)")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Dist(5) + 6")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Dist(5) % Dist(2)")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Plain(value: 5) + Plain(value: 6)")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Plain(value: 5) < Plain(value: 6)")).to_contain("ERR:type error")
+        expect(core_eval_text(PRELUDE + "Plain(value: 5) == Plain(value: 5)")).to_equal("false")
+
+    it "enforces exactness on integer unit division and range checks on constrained unit casts":
+        expect(core_eval_text(PRELUDE + "Dist(10) / Dist(3)")).to_contain("SPL-UNIT-002")
+        expect(core_eval_text(PRELUDE + "Dist(10) / 3")).to_contain("SPL-UNIT-002")
+        expect(core_eval_text(PRELUDE + "Dist(10) / Dist(5)")).to_equal("2")
+        expect(core_eval_text(PRELUDE + "(Dist(80) as Port) as i64")).to_equal("80")
+        expect(core_eval_text(PRELUDE + "Dist(70000) as Port")).to_contain("SPL-UNIT-005")
+
+    it "uses unit value identity for dictionary keys":
+        val src = PRELUDE +
+            "var m = {Dist(5): 100, Dist(6): 200}\n" +
+            "m[Dist(5)] + m[5_dd] + m[Dist(6)]"
+        expect(core_eval_text(src)).to_equal("400")
+
+    it "maintains parity with the HIR interpreter for equality, ordering, and unary negation":
+        val hir_src = PRELUDE + r"""
+fn main() -> text:
+    val a = Dist(5)
+    val b = Dist(6)
+    val neg = -a
+    "{a == Dist(5)} {a < b} {neg == Dist(-5)} {neg as i64}"
+"""
+        expect(hir_eval_text(hir_src)).to_equal("true true true -5")

@@ -1,0 +1,64 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native `self.field ?? d` in a generic class method preserves present values
+
+Reproducer for `native_generic_class_field_coalesce_takes_the_default_2026-12-24`:
+`class Slot<T>` with `held: T?` and `fn or(d: T) -> T: self.held ?? d` must
+return `8` for `Slot(held: Some(8)).or(1)` instead of decoding the raw payload
+through `rt_value_as_int_wide` (`8 >> 3 == 1`).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC =
+    "class Slot<T>:\n" +
+    "    held: T?\n" +
+    "impl Slot<T>:\n" +
+    "    fn or(d: T) -> T:\n" +
+    "        self.held ?? d\n" +
+    "fn main() -> i64:\n" +
+    "    val a = Slot(held: Some(8))\n" +
+    "    val b: Slot<i64> = Slot(held: None)\n" +
+    "    val c = Slot(held: Some(3))\n" +
+    "    print(\"\{a.or(1)\} \{b.or(1)\} \{c.or(9)\}\")\n" +
+    "    0\n"
+
+describe "generic class field coalesce (self.held ?? d)":
+    it "does not call rt_value_as_int_wide on raw T? payload inside Slot.or":
+        val ast = parse_full_frontend(REPRO_SRC, "slot_or_mir.spl", "slot_or_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("slot_or_mir.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var unbox_calls = 0
+        for func in mir.functions.values():
+            if not func.name.ends_with(".Slot.or") and func.name != "Slot.or":
+                continue
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(sym_name), _):
+                                    if sym_name == "rt_value_as_int_wide":
+                                        unbox_calls = unbox_calls + 1
+                                case _: ()
+                        case _: ()
+        expect(unbox_calls).to_equal(0)
+
+    if host_os() != "linux":
+        skip("returns present value 8 and 3 natively instead of shifted word", "the link line uses Linux linker flags")
+    else:
+        it "returns present value 8 and 3 natively instead of shifted word":
+            expect(native_program_output(REPRO_SRC, "c7_slot_coalesce_repro")).to_equal("8 1 3\n")

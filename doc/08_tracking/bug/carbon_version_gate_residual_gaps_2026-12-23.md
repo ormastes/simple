@@ -1,6 +1,6 @@
 # Carbon version gate: gaps left after the fail-closed fix
 
-- **Status:** OPEN
+- **Status:** CLOSED (2026-12-25: all four residual gaps fixed in `scripts/build/build-carbon-libs.shs`; verified with `test/01_unit/scripts/carbon_gate_residual_gaps_repro_spec.spl`, `test/01_unit/scripts/carbon_gate_residual_gaps_prevention_spec.spl`, and `test/01_unit/scripts/build_carbon_libs_test.shs`)
 - **Source:** `scripts/build/build-carbon-libs.shs` (line numbers at the commit that files this)
 - **Found by:** review of `carbon_version_gate_pass_after_interrupt_2026-12-23`
 

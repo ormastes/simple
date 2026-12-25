@@ -1,0 +1,133 @@
+# @cover src/compiler/10.frontend/core/parser_preprocessor.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: false @cfg multi-line header comments, unreached @elif errors, any()/all() combinators, and @export isolation
+
+Prevention spec for `cfg_false_keeps_declaration_behind_attribute_2026-12-24`:
+Covers the review items that remained after the initial attribute-order fix:
+(a) multi-line declaration headers whose closing line has a trailing `#` comment,
+(b) unknown words in unreached `@elif(...)` branches,
+(c) `any(...)` and `all(...)` combinators in `@cfg`/`@when`, and
+(d) full frontend + HIR lowering verification that `@export` before a false `@cfg`
+    does not leak onto the following declaration.
+"""
+
+# @tag: unit, compiler, frontend
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
+use compiler.core.parser_preprocessor.{
+    pp_condition_error,
+    pp_target_condition_message,
+    _pp_preprocess_conditionals,
+    _pp_preprocess_conditionals_target_receipted_v1
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn non_empty_lines(source: text) -> [text]:
+    var out: [text] = []
+    for line in source.split("\n"):
+        if line.trim() != "":
+            out.push(line)
+    out
+
+describe "Prevention: @cfg false declaration skipping and condition parity":
+    it "removes the full body of a multi-line header whose closing line has a trailing comment":
+        val src = "@cfg(false)\n" +
+            "pub fn gone(\n" +
+            "    a: i64\n" +
+            ") -> i64:  # note\n" +
+            "    val x = a + 1\n" +
+            "    x\n" +
+            "fn kept() -> i64: 7\n"
+        val out = _pp_preprocess_conditionals(src)
+        expect(out.split("\n").len()).to_equal(src.split("\n").len())
+        expect(non_empty_lines(out)).to_equal(["fn kept() -> i64: 7"])
+        parse_module(src, "multiline_comment_header.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+        val receipted = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(receipted.is_ok()).to_equal(true)
+        val res = receipted.unwrap()
+        expect(non_empty_lines(res.source)).to_equal(["fn kept() -> i64: 7"])
+        expect(res.decisions[0].excluded_start_line).to_equal(2)
+        expect(res.decisions[0].excluded_end_line).to_equal(6)
+
+    it "rejects an unknown word in an unreached @elif branch in both ambient and target mode":
+        val src = "@when(true):\n" +
+            "fn kept() -> i64: 1\n" +
+            "@elif(no_such_word):\n" +
+            "fn skipped() -> i64: 2\n" +
+            "@end\n"
+        expect(_pp_preprocess_conditionals(src)).to_equal(src)
+        expect(pp_condition_error().0).to_equal(3)
+        expect(pp_condition_error().1).to_contain("no_such_word")
+
+        parse_module(src, "unreached_elif.spl")
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_get_errors()[0]).to_start_with("line 3:1: ")
+        expect(parser_get_errors()[0]).to_contain("no_such_word")
+
+        val receipted = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(receipted.is_err()).to_equal(true)
+        expect(pp_target_condition_message(receipted.unwrap_err())).to_contain("no_such_word")
+
+    it "evaluates any(...) and all(...) combinators on @cfg and still rejects unknown words inside them":
+        val src = "@cfg(any(arm64, riscv64))\n" +
+            "fn wide_only() -> i64: 1\n" +
+            "@cfg(all(not(x86_64), not(x86)))\n" +
+            "fn non_x86() -> i64: 2\n" +
+            "fn always() -> i64: 3\n"
+        val on_x86 = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(on_x86.is_ok()).to_equal(true)
+        expect(non_empty_lines(on_x86.unwrap().source)).to_equal(["fn always() -> i64: 3"])
+
+        val on_arm64 = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "aarch64")
+        expect(on_arm64.is_ok()).to_equal(true)
+        expect(non_empty_lines(on_arm64.unwrap().source)).to_equal([
+            "fn wide_only() -> i64: 1",
+            "fn non_x86() -> i64: 2",
+            "fn always() -> i64: 3"
+        ])
+
+        val bad_any = "@cfg(any(arm64, no_such_word))\nfn f() -> i64: 1\n"
+        expect(_pp_preprocess_conditionals(bad_any)).to_equal(bad_any)
+        expect(pp_condition_error().0).to_equal(1)
+        expect(pp_condition_error().1).to_contain("no_such_word")
+
+        val empty_any = "@cfg(any())\nfn f() -> i64: 1\n"
+        expect(_pp_preprocess_conditionals(empty_any)).to_equal(empty_any)
+        expect(pp_condition_error().1).to_contain("empty any()")
+
+    it "drops @export before a false @cfg through frontend, HIR lowering, and interpreter":
+        val src = "@export(\"dead_sym\")\n" +
+            "@cfg(false)\n" +
+            "fn dead() -> i64:\n" +
+            "    99\n" +
+            "fn main() -> i64:\n" +
+            "    42\n"
+        val module = parse_full_frontend(src, "export_cfg_false.spl", "export_cfg_false", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename("export_cfg_false.spl")
+        val hir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
+        var has_dead = false
+        var has_main = false
+        for f in hir.functions.values():
+            if f.name == "dead":
+                has_dead = true
+            if f.name == "main":
+                has_main = true
+        expect(has_dead).to_equal(false)
+        expect(has_main).to_equal(true)
+        var backend = InterpreterBackendImpl.new()
+        match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.Int(v))):
+                expect(v).to_equal(42)
+            case _:
+                expect(false).to_equal(true)

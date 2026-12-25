@@ -786,6 +786,10 @@ impl MirLowering:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 if not self.runtime_array_locals.contains(slot.id):
                     return self.decode_declared_enum_payload_slot(slot, instantiated)
+                match instantiated.kind:
+                    case HirTypeKind.Array(inst_elem, _) | HirTypeKind.Slice(inst_elem):
+                        self.note_enum_array_element_metadata_v1(slot.id, inst_elem)
+                    case _: ()
             case HirTypeKind.Dict(_, _):
                 if not self.runtime_dict_locals.contains(slot.id):
                     return self.decode_declared_enum_payload_slot(slot, instantiated)
@@ -814,7 +818,7 @@ impl MirLowering:
                 # A remembered HIR type alone does not admit native iteration.
                 self.runtime_array_locals[value.id] = true
                 self.mark_runtime_value_local(value.id)
-                self.runtime_elem_value_type[value.id] = self.lower_type(element)
+                self.note_enum_array_element_metadata_v1(value.id, element)
             case HirTypeKind.Dict(_, element):
                 self.runtime_dict_locals[value.id] = true
                 self.mark_runtime_value_local(value.id)
@@ -846,6 +850,20 @@ impl MirLowering:
             case _: ()
         self.remember_local_hir_type(value.id, expected, 0, 0)
         value
+
+    me note_enum_array_element_metadata_v1(local_id: i64, element: HirType):
+        """Record concrete element MIR type and record owner for an enum-payload
+        array local without clobbering it with an erased placeholder `I64`."""
+        match element.kind:
+            case HirTypeKind.Str:
+                self.runtime_elem_value_type[local_id] = self.bootstrap_text_type()
+            case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                ()
+            case _:
+                self.runtime_elem_value_type[local_id] = self.lower_type(element)
+        val elem_owner = self.optional_payload_struct_name(element)
+        if elem_owner != "":
+            self.array_element_struct_syms[local_id] = elem_owner
 
     fn sanitize_deep_slot_hir_type_v1(ty: HirType, span: Span) -> HirType:
         """Rebuild a pattern HirType with a fresh safe Span so stage3 native

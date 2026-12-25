@@ -1,0 +1,53 @@
+"""Prevention spec for async_tls_listener_accept_ignores_operation_id_2026-12-25.
+
+Checks repeated timed-out accepts do not accumulate leaked accept ops on the
+shared IoDriver, and that an accept leaves the operations of others on the
+same driver alone: their owner still gets the result.
+"""
+
+use std.spec
+use std.io.types.{IoErrorKind}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsListener}
+use std.nogc_async_mut.io.tls_common.{TlsConfig}
+use std.nogc_sync_mut.io.tcp.{TcpStream, tcp_backend_local_addr}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+fn dummy_config() -> TlsConfig:
+    TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+
+describe "AsyncTlsListener.accept operation id prevention":
+    it "cancels across repeated timeouts without accumulating pending ops":
+        var driver = IoDriver.new()
+        var listener = AsyncTlsListener.bind(driver, "127.0.0.1:0", dummy_config()).unwrap()
+        listener.accept_timeout_ms = 60
+        for _i in 0..3:
+            val res = listener.accept()
+            match res:
+                Ok(_): expect("accept").to_equal("timed out")
+                Err(e): expect(e.kind.to_string()).to_equal(IoErrorKind.TimedOut.to_string())
+            expect(driver.flush()).to_equal(0)
+        listener.close()
+        driver.close()
+
+    it "leaves an unrelated completion on the same driver to its owner":
+        var driver = IoDriver.new()
+        var listener = AsyncTlsListener.bind(driver, "127.0.0.1:0", dummy_config()).unwrap()
+        listener.accept_timeout_ms = 500
+        listener.handshake_timeout_ms = 200
+        val addr = tcp_backend_local_addr(listener.listener_fd).unwrap()
+        val timer_op = driver.submit_timeout(0)
+        val client = TcpStream.connect(addr).unwrap()
+        # Close client immediately so server_handshake fails fast after accept succeeds.
+        client.close()
+        val res = listener.accept()
+        match res:
+            Ok(_): expect("handshake").to_equal("closed by peer")
+            Err(e):
+                # Must fail in handshake (not TimedOut and not reading stdin fd 0).
+                expect(e.kind.to_string() != IoErrorKind.TimedOut.to_string()).to_equal(true)
+        expect(driver.poll_count(8, 1000)).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(timer_op)
+        expect(driver.flush()).to_equal(0)
+        listener.close()
+        driver.close()
