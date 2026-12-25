@@ -1,6 +1,6 @@
 # guard_wiring_optout.txt carries a family of FALSE exemptions, several hiding RED gates
 
-**Status:** OPEN, reopened 2026-12-25: 2 new guards are not wired, one of 31 wave 4 controls fails, and guards that are exempt because they are red have no owner.
+**Status:** OPEN, reopened 2026-12-25: one of 31 wave 4 controls fails, and guards that are exempt because they are red have no owner.
 
 - **Date:** 2026-08-06
 - Status re-verified 2026-08-17 by source inspection (triage shard 01).

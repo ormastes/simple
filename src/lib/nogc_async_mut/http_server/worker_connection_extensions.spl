@@ -14,9 +14,9 @@ use std.nogc_async_mut.io.tcp_backend.{
 }
 
 use std.http_server.types.{
-    ConnectionAction, default_response_data
+    ConnectionAction, PhaseResult, default_response_data
 }
-use std.http_server.response.{build_not_found, response_for_method, with_default_security_headers}
+use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
 use std.http_server.h2_connection.{H2Connection}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
@@ -162,19 +162,11 @@ impl Worker:
         if h2c_ok:
             self.connections.remove(fd)
             val peer = tcp_backend_peer_addr(fd) ?? "unknown"
+            # The first bytes may carry requests as well: handle them like all others.
             var h2conn = H2Connection.new(fd, peer, now)
-            # Send server SETTINGS (empty = use defaults)
-            var server_settings: [u8] = [0, 0, 0, 4, 0, 0, 0, 0, 0]
-            self._send_bytes(fd, server_settings, false, now)
-            h2conn.settings_sent = true
-            # Process initial bytes (preface + client SETTINGS)
-            h2conn.h2_on_data_received(raw_bytes, now)
-            h2conn.consume_frames()
-            # Flush pending writes (SETTINGS ACK from consume_frames)
-            val out = h2conn.take_pending_writes()
+            h2conn.limit_bodies(self.config)
             self.h2_connections[fd] = h2conn
-            if out.len() > 0:
-                self._send_bytes(fd, out, h2conn.is_goaway_sent(), now)
+            self.handle_h2_recv(fd, raw_bytes, now)
             return
 
         # TLS application data decryption path. Complete records are consumed
@@ -522,6 +514,7 @@ impl Worker:
 
         val peer = tcp_backend_peer_addr(fd) ?? "unknown"
         var h2conn = H2Connection.new(fd, peer, now)
+        h2conn.limit_bodies(self.config)
 
         # Publish ownership before sending so encryption failure can reclaim
         # the H2 transport through the same close path.
@@ -563,21 +556,27 @@ impl Worker:
             val stream_id = pair.0
             val request = pair.1
             var resp = build_not_found()
-            val route_result = self.router.route(request)
-            match route_result:
-                Ok((location, params)):
-                    resp = self.inline_static_handler(location, request)
-                Err(e):
-                    resp = build_not_found()
+            match self.pipeline.run_all_phases(request, self.config):
+                PhaseResult.Respond(status, reason, headers, body):
+                    resp = build_phase_response(status, reason, headers, body)
+                PhaseResult.Error(status, msg):
+                    resp = build_error(status, msg)
+                _:
+                    match self.router.route(request):
+                        Ok((location, params)):
+                            resp = self.inline_static_handler(location, request)
+                        Err(e):
+                            resp = build_not_found()
             if resp.body_file.len() > 0:
                 resp = worker_static_file_fallback_response(resp)
             conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+            self.pipeline.run_log_phase(request, self.config)
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
         val out_bytes = conn.take_pending_writes()
         self.h2_connections[fd] = conn
 
-        val closing = not keep_going or conn.is_goaway_sent()
+        val closing = not keep_going or conn.is_finished()
         if out_bytes.len() > 0:
             self._send_bytes(fd, out_bytes, closing, now)
         elif not closing:

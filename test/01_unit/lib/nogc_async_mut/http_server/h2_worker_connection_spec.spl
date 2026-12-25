@@ -1,0 +1,196 @@
+"""The asynchronous worker with an HTTP/2 client on a real socket: what is
+queued goes out before the connection is closed, and an ordinary client is
+served from its first bytes."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{LocationConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ROOT = "build/test-artifacts/h2_worker_connection"
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+val PING = [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+# The client opens no more streams: GOAWAY with NO_ERROR.
+val LEAVE = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+# An even stream belongs to the server: PROTOCOL_ERROR.
+val FAULT = [0, 0, 3, 1, 5, 0, 0, 0, 2, 130, 134, 132]
+
+fn request(stream_id: i64, name: text) -> [i64]:
+    """GET, http, the path /<name>, authority "a"."""
+    val path = "/" + name
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    [0, 0, block.len() + 3, 1, 5, 0, 0, 0, stream_id] + block + [1, 1, 97]
+
+fn upload(stream_id: i64, count: i64) -> [i64]:
+    """POST /small with a body in two DATA frames, the second with one byte."""
+    var wire = request(stream_id, "small")
+    wire[4] = 4
+    wire[9] = 131
+    wire = wire + [0, (count - 1) / 256, (count - 1) % 256, 0, 0, 0, 0, 0, stream_id]
+    for index in 0..count - 1:
+        wire.push(120)
+    wire + [0, 0, 1, 0, 1, 0, 0, 0, stream_id, 120]
+
+fn first_bytes(values: [i64]) -> [u8]:
+    PREFACE.bytes() + bytes_of(values)
+
+fn bytes_of(values: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes.push(value as u8)
+    bytes
+
+fn with_client(check: fn(Worker, TcpStream)):
+    """Runs `check` with a worker and a client that has connected."""
+    dir_create_all(ROOT)
+    file_write_bytes(ROOT + "/small", "small".bytes())
+    file_write_bytes(ROOT + "/medium", "x".repeat(70000).bytes())
+    file_write_bytes(ROOT + "/big", "x".repeat(6000000).bytes())
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.http2 = true
+    config.client_max_body_size = 1000
+    val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: ROOT, proxy_pass: "", middlewares: [])])
+    match Worker.create(0, config, router, build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+        Ok(created):
+            var worker = created
+            worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+            val client = TcpStream.connect(config.listen_addr).unwrap()
+            client.set_read_timeout(20)
+            check(worker, client)
+            client.close()
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn seen_by(worker: Worker, client: TcpStream) -> text:
+    """What the client gets apart from SETTINGS and PING."""
+    frames_for(worker, client).filter(\frame: not frame.starts_with("settings") and frame != "ping").join(" ")
+
+fn frames_for(worker: Worker, client: TcpStream) -> [text]:
+    """The frames the client gets as "type:stream", DATA with its length, SETTINGS with
+    its flags and GOAWAY with its code; "closed" at the end of the connection."""
+    var wire: [u8] = []
+    var open = true
+    for pass_index in 0..40:
+        turn(worker)
+        if open:
+            match client.read(65536):
+                Ok(chunk):
+                    open = chunk.len() > 0
+                    wire = wire + chunk
+                Err(_): pass_do_nothing("nothing to read yet")
+    var seen: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        if kind == 7:
+            seen.push("goaway {wire[at + 16]}")
+        elif kind == 0:
+            seen.push("0:{wire[at + 8]}:{length}")
+        elif kind == 4:
+            seen.push("settings {wire[at + 4]}")
+        elif kind == 6:
+            seen.push("ping")
+        else:
+            seen.push("{kind}:{wire[at + 8]}")
+        at = at + 9 + length
+    if not open:
+        seen.push("closed")
+    seen
+
+describe "the asynchronous worker with an HTTP/2 client":
+    it "answers a request that comes together with the preface":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + request(1, "small")))
+            expect(seen_by(worker, client)).to_equal("1:1 0:1:5")
+        )
+
+    it "sends its SETTINGS once and first, then acknowledges those of the client":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS))
+            expect(frames_for(worker, client)).to_equal(["settings 0", "settings 1"])
+        )
+
+    it "takes a body up to client_max_body_size and refuses a larger one while it arrives":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + upload(1, 1000) + upload(3, 1001) + request(5, "small")))
+            val seen = seen_by(worker, client).split(" ")
+            expect(seen.contains("3:1")).to_equal(false)
+            expect(seen.contains("1:1")).to_equal(true)
+            expect(seen.contains("3:3")).to_equal(true)
+            expect(seen.contains("1:3")).to_equal(false)
+            expect(seen.contains("0:5:5")).to_equal(true)
+        )
+
+    it "sends answers and GOAWAY of one batch before it closes":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS))
+            expect(seen_by(worker, client)).to_equal("")
+            client.write_all(bytes_of(request(1, "small") + request(3, "small") + FAULT))
+            expect(seen_by(worker, client)).to_equal("goaway 1 1:1 0:1:5 1:3 0:3:5 closed")
+            expect(worker.h2_connections.len()).to_equal(0)
+        )
+
+    it "tells the client why when a burst of PING ends the connection":
+        with_client(\worker, client:
+            var wire = SETTINGS
+            for index in 0..1001:
+                wire = wire + PING
+            client.write_all(first_bytes(wire))
+            expect(seen_by(worker, client)).to_equal("goaway 11 closed")
+        )
+
+    it "finishes the answer that waits for the window of a client that leaves":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + request(1, "medium") + LEAVE))
+            # 65535 bytes: what a client takes before it gives more.
+            expect(seen_by(worker, client)).to_equal("1:1 0:1:16384 0:1:16384 0:1:16384 0:1:16383")
+            client.write_all(bytes_of([0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 1, 0, 0]))
+            expect(seen_by(worker, client)).to_equal("0:1:4465 closed")
+        )
+
+    it "closes at once when a client leaves that waits for nothing":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + request(1, "small") + LEAVE))
+            expect(seen_by(worker, client)).to_equal("1:1 0:1:5 closed")
+        )
+
+    it "does not wait for ever for a client that does not read":
+        with_client(\worker, client:
+            # INITIAL_WINDOW_SIZE and WINDOW_UPDATE: 16 MiB more.
+            val windows = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+            client.write_all(first_bytes(windows + request(1, "big") + FAULT))
+            for pass_index in 0..40:
+                turn(worker)
+            expect(worker.send_queues.len()).to_equal(1)
+            var w = worker
+            w.reap_expired(current_time_ms() + 1000)
+            expect(w.h2_connections.len()).to_equal(1)
+            w.reap_expired(current_time_ms() + 10000000)
+            expect(w.h2_connections.len()).to_equal(0)
+        )

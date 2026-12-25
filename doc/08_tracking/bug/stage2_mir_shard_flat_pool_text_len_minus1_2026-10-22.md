@@ -1,6 +1,6 @@
 # Stage2 MIR shard: flat-pool encode of MIR artifact sees invalid text handle (rt_string_len == -1), worker stack-overflows
 
-**Status:** fix-implemented-verification-pending (2026-11-06 encode-boundary check; 2026-12-12 live parse-session port reset -- see "Fix 2026-12-12" at end; native Stage 2 rebuild pending)
+**Status:** OPEN, reopened 2026-12-25: the compiled check still accepts an invalid text in a list; see native_flat_pool_check_blind_for_list_elements_2026-12-24.
 
 Date: 2026-10-22
 Lane: bootstrap-from-scratch, stage2 gate (attempt 36)

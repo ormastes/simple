@@ -774,6 +774,17 @@ impl MirLowering:
             val element_owner = self.array_element_struct_syms.get(arr.id) ?? ""
             if element_owner != "" and element_owner != "__runtime_array__":
                 pair_element_type = MirType(kind: MirTypeKind.Opaque(element_owner))
+            # An element of a `[T?]` is an option handle, not the record that
+            # the owner names: typed as the record, `val k = pair.1` copied it.
+            val scalar_option = self.scalar_optional_element_type(arr)
+            var option_element: HirType? = None
+            if scalar_option.is_none():
+                if val element_hir = elem_hir:
+                    match element_hir.kind:
+                        case HirTypeKind.Optional(_):
+                            option_element = Some(element_hir)
+                            pair_element_type = self.lower_type(element_hir)
+                        case _: ()
             var b_enum = self.builder
             val enum_raw = b_enum.emit_call_value(
                 builtin_extra_rt_operand("rt_array_enumerate", [MirType.i64()], word_array),
@@ -782,8 +793,15 @@ impl MirLowering:
             # No HIR type is recorded on the result: `lower_type` of a declared
             # `(i64, text)` gives text its fat-pointer form, which is not the
             # field type the native tuples below are built with. The result's
-            # own MIR type is the authority for the loop.
-            return Some(self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, self.scalar_optional_element_type(arr)))
+            # own MIR type is the authority for the loop. The pair of an
+            # optional record is the exception: only the HIR type tells the
+            # loop that its second member is an option.
+            val pairs = self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, scalar_option)
+            if val option_hir = option_element:
+                val index_hir = HirType(kind: HirTypeKind.Int(64, true), span: option_hir.span)
+                val pair_hir = HirType(kind: HirTypeKind.Tuple([index_hir, option_hir]), span: option_hir.span)
+                self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: option_hir.span), 0, 0)
+            return Some(pairs)
 
         if not self.builtin_elem_mir_is_primitive(elem_type):
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
@@ -2314,6 +2332,12 @@ impl MirLowering:
                     self.option_value_locals[elem_var.id] = true
                     self.mark_runtime_value_local(elem_var.id)
                     self.remember_local_hir_type(elem_var.id, element, 2, 0)
+                elif val element_hir = self.builtin_array_elem_hir_type(iter_expr, collection_local):
+                    # An element of a `[T?]` is an option, not the record that
+                    # `struct_value_syms` names, as in lower_for_array_indexed.
+                    match element_hir.kind:
+                        case HirTypeKind.Optional(_): self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
+                        case _: ()
                 if has_struct_name:
                     self.struct_value_syms[elem_var.id] = elem_struct_name
 
