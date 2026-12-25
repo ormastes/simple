@@ -76,7 +76,7 @@ use std.http_server.range.{
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2HeldAnswers}
 use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
@@ -162,6 +162,8 @@ pub class Worker:
     # sole socket reader while a job is pending.
     async_job_by_fd: Dict<i64, i64>
     async_running: RunningAsyncJobs
+    # Answer bytes that wait for HTTP/2 clients
+    h2_held: H2HeldAnswers
     async_channel_by_fd: Dict<i64, i64>
     async_fd_by_job: Dict<i64, i64>
     async_response_by_job: Dict<i64, HttpResponseData>
@@ -234,6 +236,7 @@ pub class Worker:
             tls_rx_streams: {},
             async_job_by_fd: {},
             async_running: RunningAsyncJobs.none(),
+            h2_held: H2HeldAnswers.none(),
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
@@ -710,8 +713,8 @@ pub class Worker:
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
         # While a response is sent, the client is judged by what it takes.
+        val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
         if self.send_queues.len() > 0:
-            val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
             for fd in self.send_queues.keys():
                 if self.send_queues[fd].is_stalled(now, write_timeout_ms):
                     self.close_wire_connection(fd)
@@ -731,13 +734,17 @@ pub class Worker:
             for fd in to_close:
                 self.close_connection(fd)
 
-        # Reap idle H2 connections
+        # Reap idle H2 connections, and those that do not take their answers
         if self.h2_connections.len() > 0:
             var h2_to_close: [i64] = []
             for fd in self.h2_connections.keys():
                 val h2conn = self.h2_connections[fd]
-                if not self.send_queues.contains_key(fd) and h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
-                    h2_to_close.push(fd)
+                if not self.send_queues.contains_key(fd):
+                    if h2conn.is_stalled(now, write_timeout_ms):
+                        self.h2_held.stalled = self.h2_held.stalled + 1
+                        h2_to_close.push(fd)
+                    elif h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                        h2_to_close.push(fd)
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)
