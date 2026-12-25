@@ -46,11 +46,11 @@ from the executable.
 The package is a second source authority with the same checks, not an exemption
 (`src/compiler/80.driver/driver_build/package_stdlib_authority_v1.spl`):
 
-- The SDK ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
-  `simple.sdn` below `src/lib`. Its own sha256 is the package identity.
-- Only listed files below `<package>/src/lib/` are admitted, with content and
-  `__init__.spl` policy checks. Symlinks, `..`, `src/app` and `src/compiler`
-  are refused. Each directory below the package root must be a real one, which
+- Every package ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
+  `simple.sdn` below `src/lib` and `src/compiler/00.common`, and of
+  `src/compiler/__init__.spl` if it is shipped. Its own sha256 is the package identity.
+- Only listed files are admitted, with content and `__init__.spl` policy checks.
+  Symlinks, `..`, `src/app` and the rest of `src/compiler` are refused. Each directory below the package root must be a real one, which
   also refuses Windows junctions; that part has not run on Windows.
 - An installed package is not frozen, so the `__init__.spl` policies of every
   used module are compared with the inventory on disk: an edited, removed or
@@ -81,17 +81,29 @@ inventory. As for project sources, that route has no visibility evidence, so the
 frozen visibility rules are not applied there. `compile` without `--source`
 resolves imports in the driver, like `run`, and does not verify the package.
 
+Imports of a packaged module are looked up only below `<root>/src/`, the tree
+the inventory covers. Files elsewhere under the package root (`examples/`, or a
+project below a root such as `$HOME`) are user sources: only the user's own
+command line or imports reach them.
+
 The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.
 
-Limit: 31 of 9,566 stdlib modules import `compiler.*` or `app.*`. In a Git
-project a native build that reaches one of those imports is refused, because
-only `src/lib` is admitted.
+Limit: 21 stdlib modules import `compiler.*` themselves. The 10 that need only
+`compiler.common` work (`std.spec`, the diagnostics formatters, the structural
+parse providers, the RISC-V ISA database). These 11 need layers that are not
+admitted, so a native build that reaches one is refused:
+- `compiler.core` (`src/compiler/10.frontend/core`): `failsafe` (sync and async),
+  `nogc_async_mut/mcp/session`, `nogc_async_mut/debug/coordinator`
+- `compiler.mdsoc`: `security/aspects/{deny,auth,audit,validation}_advice`
+- `compiler.backend`: `script_cache/packed_lib_builder`
+- `compiler.loader`: `gc_async_mut/processing/processing_sdn_selection`
+- `compiler.mir_opt`: `compiler/mir_opt/optimizer_manifest`
 
 ## Workaround
 
-Copy the package's `src/lib` (and `src/compiler/00.common`) into the project.
+Copy the package's `src/lib` and `src/compiler/00.common` into the project.
 
 ## Done when
 
