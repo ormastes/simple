@@ -1,0 +1,238 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+"""
+# PureDatabase WAL folding on open and by image ratio
+
+Reproducer and prevention for ui_access_store_log_is_replayed_at_every_start_2026-12-25:
+a small database (such as UiAccessStore) whose log grows past _WAL_FOLD_MIN_BYTES
+and outgrows the image must fold during writes and on normal open() instead of
+replaying a multi-hundred-kilobyte log at every start until 4 MiB.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, file_size_signed, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write}
+use nogc_sync_mut.ui.access_store.{UiAccessStore}
+use common.ui.access.{UiAccessNode, UiAccessSurface, UiAccessEvent, UiAccessSnapshot, ui_access_canonical_id}
+
+fn _temp_path(tag: text) -> text:
+    "/tmp/pure_db_wal_fold_{getpid()}_{time_now_unix_micros()}_{tag}.sdb"
+
+fn _cleanup(path: text):
+    for f in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(f):
+            file_delete(f)
+
+fn _wal_size(path: text) -> i64:
+    val wal = path + ".wal"
+    if not file_exists(wal):
+        return 0
+    val sz = file_size_signed(wal)
+    if sz < 0: 0 else: sz
+
+fn _wal_tx_lines(path: text) -> i64:
+    val wal = path + ".wal"
+    if not file_exists(wal):
+        return 0
+    val content = file_read(wal)
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line.starts_with("TX|"):
+            count = count + 1
+    count
+
+fn _build_long_wal(path: text, tx_count: i64):
+    # Build a small checkpointed image plus a small batch of authentic WAL TX
+    # frames (below _WAL_FOLD_MIN_BYTES so commit_wal leaves them in .wal), then
+    # duplicate those valid checksummed TX frames to simulate a pre-existing
+    # multi-hundred-line WAL left on disk by an earlier run or killed server.
+    var writer = PureDatabase.open_deferred(path).unwrap()
+    writer.exec_sql("CREATE TABLE state (k TEXT PRIMARY KEY, payload TEXT)").unwrap()
+    writer.put("state", [DbValue.Text(value: "row"), DbValue.Text(value: "seed")]).unwrap()
+    writer.checkpoint().unwrap()
+    val payload_base = "x".repeat(220)
+    var i: i64 = 0
+    while i < 10:
+        writer.update_value_by_key("state", "k", DbValue.Text(value: "row"), "payload", DbValue.Text(value: "{payload_base}_{i}")).unwrap()
+        writer.commit_wal().unwrap()
+        i = i + 1
+    val raw = file_read(path + ".wal")
+    val lines = raw.split("\n")
+    val header = lines[0]
+    var body: [text] = []
+    for idx in 1..lines.len():
+        if lines[idx].starts_with("TX|"):
+            body.push(lines[idx])
+    var out: [text] = [header]
+    var emitted: i64 = 0
+    while emitted < tx_count:
+        out.push(body[emitted % body.len()])
+        emitted = emitted + 1
+    val final_wal = out.join("\n") + "\n"
+    expect(file_atomic_write(path + ".wal", final_wal)).to_equal(true)
+
+describe "PureDatabase WAL folding on open and by image ratio":
+    it "folds an accumulated WAL on open() so subsequent opens replay 0 WAL lines":
+        val path = _temp_path("fold_on_open")
+        _cleanup(path)
+
+        _build_long_wal(path, 120)
+        val wal_before = _wal_size(path)
+        val tx_before = _wal_tx_lines(path)
+        expect(wal_before).to_be_greater_than(30000)
+        expect(tx_before).to_equal(120)
+
+        val t0 = time_now_unix_micros()
+        var first_open = PureDatabase.open(path).unwrap()
+        val first_open_us = time_now_unix_micros() - t0
+        val got1 = first_open.get("state", "k", DbValue.Text(value: "row")).unwrap()
+        expect(got1.is_some()).to_equal(true)
+        expect(got1.unwrap().get("payload").unwrap().to_text().ends_with("_9")).to_equal(true)
+        # First open folded the accumulated WAL into the image and removed .wal.
+        expect(_wal_size(path)).to_equal(0)
+        expect(_wal_tx_lines(path)).to_equal(0)
+
+        # Second open sees 0 WAL bytes and replays 0 WAL frames.
+        val t1 = time_now_unix_micros()
+        var second_open = PureDatabase.open(path).unwrap()
+        val second_open_us = time_now_unix_micros() - t1
+        expect(_wal_size(path)).to_equal(0)
+        expect(_wal_tx_lines(path)).to_equal(0)
+        val got2 = second_open.get("state", "k", DbValue.Text(value: "row")).unwrap()
+        expect(got2.is_some()).to_equal(true)
+        expect(got2.unwrap().get("payload").unwrap().to_text().ends_with("_9")).to_equal(true)
+        expect(second_open_us).to_be_less_than(first_open_us)
+        print "wal_fold_on_open: before={wal_before}B ({tx_before} TX) after=0B first_us={first_open_us} second_us={second_open_us}"
+
+        second_open.close().unwrap()
+        first_open.close().unwrap()
+        _cleanup(path)
+
+    it "folds during auto-checkpoint writes once WAL exceeds 16 KiB and image size":
+        val path = _temp_path("fold_on_publish")
+        _cleanup(path)
+
+        var db = PureDatabase.open(path).unwrap()
+        db.exec_sql("CREATE TABLE state (k TEXT PRIMARY KEY, payload TEXT)").unwrap()
+        db.put("state", [DbValue.Text(value: "row"), DbValue.Text(value: "init")]).unwrap()
+        val payload_base = "y".repeat(250)
+        var max_wal: i64 = 0
+        var saw_compaction = false
+        var prev_wal: i64 = 0
+        var i: i64 = 0
+        while i < 90:
+            db.update_value_by_key("state", "k", DbValue.Text(value: "row"), "payload", DbValue.Text(value: "{payload_base}_{i}")).unwrap()
+            val cur = _wal_size(path)
+            if cur > max_wal:
+                max_wal = cur
+            if prev_wal > 0 and cur == 0:
+                saw_compaction = true
+            prev_wal = cur
+            i = i + 1
+
+        expect(saw_compaction).to_equal(true)
+        # WAL stays bounded far below the old 4 MiB floor.
+        expect(max_wal).to_be_less_than(65536)
+        db.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+
+        var reopened = PureDatabase.open(path).unwrap()
+        val got = reopened.get("state", "k", DbValue.Text(value: "row")).unwrap()
+        expect(got.is_some()).to_equal(true)
+        expect(got.unwrap().get("payload").unwrap().to_text().ends_with("_89")).to_equal(true)
+        reopened.close().unwrap()
+        _cleanup(path)
+
+    it "keeps UiAccessStore WAL bounded and folds on reopen without losing snapshots or events":
+        val path = _temp_path("ui_access_store_fold")
+        _cleanup(path)
+
+        var store = UiAccessStore.open(path).unwrap()
+        val surface = UiAccessSurface(
+            surface_id: "main",
+            title: "Main Window",
+            active: true,
+            window_id: "win1",
+            app_id: "app1",
+            root_canonical_id: ui_access_canonical_id("main", "root"),
+        )
+        val filler = "z".repeat(200)
+        var seq: i64 = 1
+        while seq <= 60:
+            val node = UiAccessNode(
+                canonical_id: ui_access_canonical_id("main", "root"),
+                surface_id: "main",
+                widget_id: "root",
+                kind: "root",
+                visible: true,
+                focused: true,
+                enabled: true,
+                selected: false,
+                text_value: "state_{seq}_{filler}",
+                props: [],
+                child_ids: [],
+                action_names: ["click"],
+            )
+            val snap = UiAccessSnapshot(
+                protocol_version: 1,
+                snapshot_revision: seq,
+                mode: "NORMAL",
+                active_surface: "main",
+                surfaces: [surface],
+                nodes: [node],
+                recent_events: [],
+            )
+            store.persist_snapshot(snap).unwrap()
+            val ev = UiAccessEvent(
+                surface_id: "main",
+                widget_id: "root",
+                canonical_id: ui_access_canonical_id("main", "root"),
+                event_kind: "action",
+                payload: "ev_{seq}_{filler}",
+                sequence: seq,
+            )
+            store.insert_event(ev).unwrap()
+            seq = seq + 1
+
+        # Even before close(), WAL stayed bounded well below 64 KiB.
+        expect(_wal_size(path)).to_be_less_than(65536)
+        store.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+
+        var reopened = UiAccessStore.open(path).unwrap()
+        val nodes = reopened.query_nodes("main", "root", "", 10).unwrap()
+        expect(nodes.len()).to_equal(1)
+        expect(nodes[0].text_value.starts_with("state_60_")).to_equal(true)
+        val events = reopened.list_events("main", 5).unwrap()
+        expect(events.len()).to_equal(5)
+        expect(events[0].sequence).to_equal(60)
+        reopened.close().unwrap()
+        _cleanup(path)
+
+    it "does not fold on open_deferred() and does not fold tiny WALs prematurely on open()":
+        val path = _temp_path("deferred_and_tiny")
+        _cleanup(path)
+
+        _build_long_wal(path, 90)
+        val wal_before = _wal_size(path)
+        expect(wal_before).to_be_greater_than(16384)
+        var deferred = PureDatabase.open_deferred(path).unwrap()
+        expect(_wal_size(path)).to_equal(wal_before)
+        deferred.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+        _cleanup(path)
+
+        # Tiny WAL (< 16 KiB) stays intact across open() until explicit checkpoint() / close().
+        var small = PureDatabase.open(path).unwrap()
+        small.exec_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap()
+        small.put("t", [DbValue.Integer(value: 1), DbValue.Text(value: "one")]).unwrap()
+        val small_wal = _wal_size(path)
+        expect(small_wal).to_be_greater_than(0)
+        expect(small_wal).to_be_less_than(16384)
+        var reader = PureDatabase.open(path).unwrap()
+        expect(_wal_size(path)).to_equal(small_wal)
+        reader.close().unwrap()
+        expect(_wal_size(path)).to_equal(0)
+        _cleanup(path)

@@ -117,6 +117,79 @@ pub fn hir_module_initializers_in_order(module: HirModule) -> [HirConst]:
         out.push(selected)
     out
 
+fn _method_bare_name(name: text) -> text:
+    val dot = name.rfind(".")
+    val after_dot = if dot >= 0: name.substring(dot + 1, name.byte_len()) else: name
+    val dunder = after_dot.rfind("__")
+    if dunder >= 0: after_dot.substring(dunder + 2, after_dot.byte_len()) else: after_dot
+
+fn _record_method_name(methods_by_name: Dict<text, [i64]>, name: text, symbol_id: i64):
+    if name == "":
+        return
+    if methods_by_name.has(name):
+        var ids = methods_by_name[name]
+        if not ids.contains(symbol_id):
+            ids.push(symbol_id)
+            methods_by_name[name] = ids
+    else:
+        methods_by_name[name] = [symbol_id]
+
+fn _build_methods_by_name(functions: [HirFunction]) -> Dict<text, [i64]>:
+    var methods_by_name: Dict<text, [i64]> = {}
+    for raw_function in functions:
+        val function: HirFunction = raw_function
+        # Index instance methods, static methods, and callable functions that can
+        # serve as UFCS receivers (`x.f(...)` requires at least one parameter).
+        if function.is_method or function.is_static or function.params.len() > 0:
+            _record_method_name(methods_by_name, function.name, function.symbol.id)
+            val bare = _method_bare_name(function.name)
+            if bare != function.name:
+                _record_method_name(methods_by_name, bare, function.symbol.id)
+    methods_by_name
+
+fn _referenced_symbols(start: [HirNode], in_lambdas: bool, methods_by_name: Dict<text, [i64]>) -> [i64]:
+    """The symbols that `start` names or calls (including methods and static
+    methods), with or without those that only the body of a lambda names."""
+    var pending = start
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    var at = 0
+    while at < pending.len():
+        val node: HirNode = pending[at]
+        at = at + 1
+        var children: [HirNode] = []
+        match node:
+            case HirNode.Expr(expression):
+                # The generated visitors take an absent expression for a leaf.
+                if expression == None:
+                    continue
+                match expression.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if not seen.has(symbol.id):
+                            seen[symbol.id] = true
+                            out.push(symbol.id)
+                    case HirExprKind.MethodCall(_, method, _, resolution) | HirExprKind.StaticCall(_, method, _, resolution):
+                        match resolution:
+                            case MethodResolution.InstanceMethod(_, method_id) | MethodResolution.TraitMethod(_, method_id) | MethodResolution.FreeFunction(method_id) | MethodResolution.StaticMethod(_, method_id):
+                                if not seen.has(method_id.id):
+                                    seen[method_id.id] = true
+                                    out.push(method_id.id)
+                            case MethodResolution.Unresolved:
+                                if methods_by_name.has(method):
+                                    for mid in methods_by_name[method]:
+                                        if not seen.has(mid):
+                                            seen[mid] = true
+                                            out.push(mid)
+                            case MethodResolution.BuiltinCollection(_): ()
+                    case HirExprKind.Lambda(_, _, _):
+                        if not in_lambdas: continue
+                    case _: ()
+                children = hir_children_of(node)
+            case _: children = hir_children_of(node)
+        for child in children:
+            pending.push(child)
+    out
+
 fn named_symbols(start: [HirNode], in_lambdas: bool) -> [i64]:
     """The symbols that `start` names, with or without those that only the body
     of a lambda names."""
@@ -215,6 +288,7 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
         val function: HirFunction = raw_function
         function_at[function.symbol.id] = function_count
         function_count = function_count + 1
+    val methods_by_name = _build_methods_by_name(functions)
     var function_names: Dict<i64, [i64]> = {}
     var statements: [bool] = []
     var direct: [[i64]] = []
@@ -224,7 +298,7 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
         statements.push(initializer_is_statement(item.name))
         var needs: [i64] = []
         var through_calls: [i64] = []
-        var names = named_symbols([HirNode.Expr(item.value)], true)
+        var names = _referenced_symbols([HirNode.Expr(item.value)], true, methods_by_name)
         val direct_count = names.len()
         var seen: Dict<i64, bool> = {}
         for id in names:
@@ -239,7 +313,7 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
             if callee >= 0:
                 if not function_names.has(id):
                     val body_of: HirFunction = functions[callee]
-                    function_names[id] = named_symbols(hir_children_of_block(body_of.body), true)
+                    function_names[id] = _referenced_symbols(hir_children_of_block(body_of.body), true, methods_by_name)
                 for inner in function_names[id]:
                     if not seen.has(inner):
                         seen[inner] = true
