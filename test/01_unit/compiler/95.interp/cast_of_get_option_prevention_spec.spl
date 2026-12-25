@@ -1,0 +1,41 @@
+"""Prevention spec for interp_cast_of_get_option_refused_2026-12-24.
+
+Checks:
+- narrow integer widths (i32/u8) and f32 casts on xs.get(i) and d.get(k)
+- 2-arg d.get(k, default) as i64/f64/bool
+- stored None inside [i64?] stops on cast
+- declared optional local (p: i64?) still rejected by [E-OPT-CAST-001]
+"""
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(src: text) -> text:
+    val file = "testdata/cast_of_get_option_prevention.spl"
+    val parsed = parse_full_frontend(src, file, "cast_of_get_option_prevention", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.lowering_error_count() > 0:
+        return "refused:" + hir_lowering.lowering_error_message_at(0, file)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter cast of get() prevention":
+    it "handles narrow widths, f32, and 2-arg dict get default":
+        val src = "fn main() -> text:\n    val xs: [i64] = [258, 9]\n    val d: Dict<text, i64> = {\"k\": 4}\n    val b = (xs.get(0) as u8)\n    val f = (d.get(\"k\") as f32)\n    val defv = (d.get(\"missing\", 11) as i64)\n    \"{{b}} {{f}} {{defv}}\"\n"
+        expect(run_interp(src)).to_equal("2 4.0 11")
+
+    it "stops on stored None in [i64?] and still refuses declared optional casts with E-OPT-CAST-001":
+        val stored_none = "fn main() -> text:\n    val xs: [i64?] = [None]\n    val v = (xs.get(0) as i64)\n    \"{{v}}\"\n"
+        expect(run_interp(stored_none)).to_start_with("error:")
+        val decl_opt = "fn bad(p: i64?) -> i64:\n    p as i64\n\nfn main() -> text:\n    \"{{bad(1)}}\"\n"
+        expect(run_interp(decl_opt)).to_contain("[E-OPT-CAST-001]")

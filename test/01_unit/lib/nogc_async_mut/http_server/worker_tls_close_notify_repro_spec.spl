@@ -1,0 +1,75 @@
+"""Reproducer for http_worker_closes_tls_without_close_notify_2026-12-25.
+
+Verifies that when the HTTP Worker closes a TLS connection (RFC 5246 7.2.1),
+it sends a sealed close_notify alert before closing the TCP socket so a client
+like OpenSSL 3 sees a clean TLS shutdown instead of unexpected EOF.
+"""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_alert, tls12_gcm_open_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+
+fn make_session() -> TlsSessionState:
+    TlsSessionState(
+        keys: TlsSessionKeys(
+            client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY,
+            client_write_iv: CLIENT_SALT, server_write_iv: SERVER_SALT,
+            client_write_mac_key: "", server_write_mac_key: ""
+        ),
+        cipher_suite: 156, client_seq: 1, server_seq: 1
+    )
+
+describe "HTTP worker TLS close_notify reproducer":
+    it "sends a sealed close_notify alert after the final response on close_connection":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:0"
+        var worker = Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None).unwrap()
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val accepted = listener.accept().unwrap()
+        val _to = peer.set_read_timeout(2000)
+
+        val fd = accepted.fd
+        worker.tls_sessions[fd] = make_session()
+        worker.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+        worker.active_count = 1
+
+        var resp = default_response_data(200, "OK", "bye")
+        worker.send_response(fd, resp, 0)
+        worker.driver.flush()
+        val count = worker.driver.poll_count(16, 200)
+        expect(count > 0).to_equal(true)
+        worker.handle_completion(worker.driver.poll_id(0), worker.driver.poll_result(0), 0, 1)
+
+        # Read the application data record first (seq 1).
+        val hdr = peer.read_exact(5).unwrap()
+        val body_len = hdr[3].to_i64() * 256 + hdr[4].to_i64()
+        val payload = peer.read_exact(body_len).unwrap()
+        val app_plain = tls12_gcm_open_record(hdr + payload, SERVER_KEY, SERVER_SALT, 1).unwrap()
+        expect(app_plain.len() > 0).to_equal(true)
+
+        # Now close the connection cleanly: peer must receive sealed close_notify (seq 2).
+        worker.close_connection(fd)
+        val alert_raw = peer.read_exact(31).unwrap()
+        val alert = tls12_gcm_open_alert(alert_raw, SERVER_KEY, SERVER_SALT, 2).unwrap()
+        expect(alert).to_equal([1u8, 0u8])
+        expect(peer.read(1).unwrap().len()).to_equal(0)
+        expect(worker.tls_sessions.contains_key(fd)).to_equal(false)
+
+        peer.close()
+        listener.close()
+        worker.abort_start()
