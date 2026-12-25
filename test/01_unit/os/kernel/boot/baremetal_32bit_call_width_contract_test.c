@@ -18,7 +18,7 @@ SAME_TYPE(rt_string_new, RuntimeValue (*)(uintptr_t, RuntimeValue));
 SAME_TYPE(rt_string_new_literal, RuntimeValue (*)(uintptr_t, RuntimeValue));
 SAME_TYPE(rt_interp_cstr, const char *(*)(RuntimeValue));
 SAME_TYPE(serial_println, RuntimeValue (*)(const char *));
-SAME_TYPE(rt_array_push, int8_t (*)(uintptr_t, RuntimeValue));
+SAME_TYPE(rt_array_push, RuntimeValue (*)(uintptr_t, RuntimeValue));
 SAME_TYPE(rt_array_get, RuntimeValue (*)(uintptr_t, RuntimeValue));
 SAME_TYPE(rt_array_set, int8_t (*)(uintptr_t, RuntimeValue, RuntimeValue));
 SAME_TYPE(rt_port_outb, RuntimeValue (*)(uint32_t, uint32_t));

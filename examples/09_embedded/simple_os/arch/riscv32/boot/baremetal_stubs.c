@@ -26,8 +26,11 @@ typedef int64_t RuntimeValue; /* 64-bit on every arch (PR #10816) */
 #define ENCODE_PTR(p) ((RuntimeValue)((uintptr_t)(p) | TAG_HEAP))
 #define DECODE_PTR(v) ((void *)((uintptr_t)(v) & ~TAG_MASK))
 #define IS_HEAP(v)    (((uintptr_t)(v) & TAG_MASK) == TAG_HEAP)
+#define IS_NIL(v)     ((v) == NIL_VALUE)
+#define FALSE_VALUE   ((RuntimeValue)19)
 
 #define HEAP_STRING 1U
+#define HEAP_ARRAY  2U
 
 typedef struct {
     uint32_t type;
@@ -56,12 +59,24 @@ static uint16_t g_last_used_idx = 0;
 extern RuntimeValue spl_start(void);
 extern char _stack_top[];
 
+__attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    __asm__ volatile("csrci sstatus, 2");
+    uart_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+
+#define RV_HEAP_EXHAUSTED_REPORT() rt_heap_exhausted(size)
 #include "../../common/baremetal_bump_heap.h"
 
 /* Width-independent helpers shared with riscv64 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
 #include "../../common/riscv_common.h"
+#define ARRAY_ALLOC(size) rv_alloc(size)
+#define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
+#include "../../common/boot/baremetal_arrays.h"
 
 static void uart_put_u32(uint32_t v)
 {
@@ -75,6 +90,40 @@ static void uart_put_u32(uint32_t v)
         uart_putc(buf[--pos]);
     }
 }
+
+#define serial_putchar uart_putc
+#define serial_puts uart_puts
+#include "../../common/boot/baremetal_print_text.h"
+
+static void serial_put_dec(int32_t v)
+{
+    if (v < 0) uart_putc('-');
+    uart_put_u32(v < 0 ? 0U - (uint32_t)v : (uint32_t)v);
+}
+
+static void serial_put_hex(uint32_t v)
+{
+    int shift = 28;
+    uart_puts("0x");
+    while (shift > 0 && (v >> shift) == 0U) shift -= 4;
+    for (; shift >= 0; shift -= 4) uart_putc("0123456789abcdef"[(v >> shift) & 15U]);
+}
+
+void rt_print_value(RuntimeValue value)
+{
+    if (value == 0 || IS_NIL(value)) uart_puts("nil");
+    else if (!((uintptr_t)value & TAG_MASK)) serial_put_dec((int32_t)(value >> 3));
+    else if (IS_HEAP(value) && ((HeapHeader *)DECODE_PTR(value))->type == HEAP_STRING) {
+        RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
+        rt_print_str(s->data, s->len);
+    } else uart_puts("<object>");
+}
+
+RuntimeValue rt_string_data(RuntimeValue text)
+{
+    return IS_HEAP(text) ? (RuntimeValue)(uintptr_t)((RuntimeString *)DECODE_PTR(text))->data : 0;
+}
+#include "../../common/boot/baremetal_panic.h"
 
 static uint32_t riscv32_harden_mix32(uint32_t value)
 {
@@ -126,7 +175,6 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
-#define serial_puts uart_puts
 #include "../../common/boot/baremetal_clock32.h"
 
 #include "../../common/boot/text_codepoint_runtime.h"
