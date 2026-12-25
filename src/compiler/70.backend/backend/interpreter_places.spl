@@ -24,6 +24,7 @@ use compiler.backend.interpreter.{
     resolve_sym_name,
     interp_enum_discriminant_raw,
     interp_hir_expr_unsigned_ctx,
+    interp_is_uninit_marker_init,
     interp_u64_to_text
 }
 
@@ -806,6 +807,10 @@ impl InterpreterBackendImpl:
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_
                     if df_chk.name == fname:
+                        if interp_is_option(held) or interp_absent(held):
+                            match interp_open_into(held, df_chk.type_, ctx, arg_t.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): held = opened
                         match self.check_narrow_slot(arg_t.value, df_chk.type_, ctx):
                             case Err(e): return Some(Err(e))
                             case Ok(narrow):
@@ -835,7 +840,12 @@ impl InterpreterBackendImpl:
                 ctx.env.leave_module()
                 match default_value:
                     case Ok(dv):
-                        val stopped = interp_float_place(dv, dfield.type_)
+                        var raw_dv = dv
+                        if (interp_is_option(raw_dv) or interp_absent(raw_dv)) and not interp_is_uninit_marker_init(dfield.default):
+                            match interp_open_into(raw_dv, dfield.type_, ctx, dfield.default.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): raw_dv = opened
+                        val stopped = interp_float_place(raw_dv, dfield.type_)
                         if stopped.is_err(): return Some(stopped)
                         fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), dfield.type_)
                     case Err(e): return Some(Err(e))
@@ -1530,8 +1540,10 @@ impl InterpreterBackendImpl:
     fn checked_element(value: Value, init: HirExpr, from_any: bool, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         match element.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
-            case _: return Ok(if interp_may_need_narrowing(init, value): interp_narrow_init(init, value, element) else: value)
-        val plain = interp_open_into(value, element, ctx, span)?
+            case _:
+                val opened_elem = if interp_is_option(value) or interp_absent(value): interp_open_into(value, element, ctx, span)? else: value
+                return Ok(if interp_may_need_narrowing(init, opened_elem): interp_narrow_init(init, opened_elem, element) else: opened_elem)
+        val plain = if interp_is_option(value): interp_open_into(value, element, ctx, span)? else: value
         val widens = match plain:
             case Value.Int(_): interp_int_meets_float(plain, element)
             case _: false
@@ -1824,6 +1836,12 @@ impl InterpreterBackendImpl:
         var new_value = self.eval_expr(value, ctx)?
         if interp_is_option(new_value) and interp_is_array_accessor(value, ctx) and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
             new_value = interp_open_element(value, new_value)?
+        if interp_is_option(new_value) or interp_absent(new_value):
+            if val open_slot = self.assigned_place(target, ctx):
+                new_value = interp_open_into(new_value, open_slot, ctx, value.span)?
+            elif op.is_some() and interp_is_option(new_value):
+                if val open_slot2 = self.resolve_assign_slot_type(target, ctx):
+                    new_value = interp_open_into(new_value, open_slot2, ctx, value.span)?
         match op:
             case None:
                 # Runs at every assignment, so the usual cases are told without a
