@@ -35,7 +35,7 @@ use std.thread_sffi.{
     spl_thread_sleep,
     mutex_raw_create, mutex_raw_lock, mutex_raw_unlock
 }
-use std.nogc_sync_mut.concurrent.thread.{ThreadHandle, thread_join_by_id, thread_spawn_with_i64_args_id}
+use std.nogc_sync_mut.concurrent.thread.{ThreadHandle, thread_spawn_with_i64_args_id}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 
 fn _http_time_now_ms() -> i64:
@@ -88,6 +88,7 @@ use std.http_server.config.{load_config}
 use std.http_server.trusted_proxies.{trusted_proxies_problem}
 use std.http_server.worker.{Worker}
 use std.http_server.worker_owner.{TLS_NOT_AVAILABLE}
+use std.http_server.worker_reports.{WorkerWatch}
 use std.http_server.router.{AsyncRouter}
 use std.http_server.middleware.{
     MiddlewarePipeline, connection_limit_handler, body_limit_handler
@@ -97,7 +98,7 @@ use std.http_server.access_log.{access_log_handler}
 use std.http_server.handler.{HandlerRegistry, create_default_registry}
 use std.http_server.error.{HttpServerError}
 use std.nogc_sync_mut.io.tcp.{TcpStream, tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr}
-use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.driver.{IoDriver, close_event_loop}
 use std.common.contracts.execution.simpleos_capability_v1.{ProtocolCapabilityManifestV1}
 use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simpleos_http_capability_manifests_configured, SimpleosHttpConfiguredBoundsV1}
 
@@ -119,8 +120,7 @@ val _worker_registry_mutex: i64 = mutex_raw_create()
 fn worker_thread_entry(slot_id: i64):
     """Thread entry point. Runs the worker stored at slot_id."""
     # The registry is the only state shared by parent and worker domains.
-    # Copy the independently-owned Worker while locked, run it unlocked, then
-    # return only the scalar slot result under the same lock.
+    # Copy the independently-owned Worker while locked, run it unlocked.
     if not mutex_raw_lock(_worker_registry_mutex):
         return
     if not _workers.contains_key(slot_id):
@@ -130,18 +130,21 @@ fn worker_thread_entry(slot_id: i64):
     var w = _workers[slot_id]
     mutex_raw_unlock(_worker_registry_mutex)
     w.run()
+
+fn release_worker_slot(slot: i64):
+    """Called by the owner when the thread is done. The thread cannot do it:
+    nothing of it runs after a runtime error."""
     if not mutex_raw_lock(_worker_registry_mutex):
         return
-    _workers.remove(slot_id)
-    if _free_worker_slots.len() < MAX_HTTP_SERVER_WORKERS:
-        _free_worker_slots.push(slot_id)
+    _workers.remove(slot)
+    _free_worker_slots.push(slot)
     mutex_raw_unlock(_worker_registry_mutex)
 
 fn _worker_thread_main(slot: i64, _unused: i64) -> i64:
     worker_thread_entry(slot)
     0
 
-fn spawn_worker(worker: Worker) -> Result<i64, HttpServerError>:
+fn spawn_worker(worker: Worker) -> Result<(i64, i64), HttpServerError>:
     """Spawn a worker in a new OS thread.
 
     Stores the worker in a module-level dict so the thread entry
@@ -151,7 +154,7 @@ fn spawn_worker(worker: Worker) -> Result<i64, HttpServerError>:
         worker: Initialized worker ready to run
 
     Returns:
-        Bounded thread handle or a typed startup failure.
+        Bounded thread handle and slot, or a typed startup failure.
     """
     if not mutex_raw_lock(_worker_registry_mutex):
         return Err(HttpServerError.Internal("worker registry lock unavailable"))
@@ -177,7 +180,7 @@ fn spawn_worker(worker: Worker) -> Result<i64, HttpServerError>:
             _free_worker_slots.push(slot)
             mutex_raw_unlock(_worker_registry_mutex)
         return Err(HttpServerError.Internal("worker thread creation failed; retry with SIMPLE_EXECUTION_MODE=interpret"))
-    Ok(handle)
+    Ok((handle, slot))
 
 fn _http_server_supervisor() -> Supervisor:
     val sup_config = SupervisorConfig(
@@ -231,6 +234,12 @@ class HttpServer:
     evidence_identity: text
     h2_live_evidence: bool
     h1_live_evidence: bool
+    # One for each worker: what is needed when it fails
+    watches: [WorkerWatch]
+    # When the last workers were started again, at most max_restarts of them
+    restarted_at: [i64]
+    restart_refusal_said: bool
+    left_open: i64
 
     static fn new(config: ServerConfig) -> HttpServer:
         """Create server from a ServerConfig."""
@@ -260,7 +269,11 @@ class HttpServer:
             probe_identity: "",
             evidence_identity: "",
             h2_live_evidence: false,
-            h1_live_evidence: false
+            h1_live_evidence: false,
+            watches: [],
+            restarted_at: [],
+            restart_refusal_said: false,
+            left_open: 0
         )
 
     static fn from_config_file(path: text) -> Result<HttpServer, HttpServerError>:
@@ -318,63 +331,32 @@ class HttpServer:
         self.status_channels = []
         self.listener_refused = false
         self.worker_started = []
+        self.watches = []
+        self.restarted_at = []
+        self.restart_refusal_said = false
         self.bind_identity = ""
         self.probe_identity = ""
         self.evidence_identity = ""
         self.h2_live_evidence = false
         self.h1_live_evidence = false
 
-        val router = AsyncRouter.new(self.config.locations)
-        val pipeline = build_default_pipeline()
-
-        var workers: [WorkerHandle] = []
-        var channels: [Channel] = []
-
         var i = 0
         while i < worker_count:
-            val control = channel_new()
-            val status = channel_new()
-            channels.push(control)
-            self.status_channels.push(status)
-            self.worker_started.push(false)
-
-            val worker_result = Worker.create(
-                i, self.config, router, pipeline,
-                self.handler_registry, control, Some(status)
-            )
-            match worker_result:
-                Ok(worker):
-                    val spawned = spawn_worker(worker)
-                    match spawned:
-                        Ok(handle):
-                            workers.push(WorkerHandle(
-                                worker_id: i,
-                                thread_handle: handle,
-                                is_alive: true
-                            ))
-                            self.workers = workers
-                            self.control_channels = channels
-
-                            val child = ChildSpec(
-                                id: "worker_{i}",
-                                restart: RESTART_PERMANENT,
-                                shutdown: SHUTDOWN_TIMEOUT,
-                                shutdown_ms: 5000
-                            )
-                            self.supervisor.add_child(child)
-                        Err(error):
-                            worker.abort_start()
-                            self.cleanup_failed_start(channels)
-                            return Err(error)
-
-                Err(e):
+            match self._start_worker(i):
+                Ok(_):
+                    val child = ChildSpec(
+                        id: "worker_{i}",
+                        restart: RESTART_PERMANENT,
+                        shutdown: SHUTDOWN_TIMEOUT,
+                        shutdown_ms: 5000
+                    )
+                    self.supervisor.add_child(child)
+                Err(error):
+                    val channels = self.control_channels
                     self.cleanup_failed_start(channels)
-                    return Err(e)
-
+                    return Err(error)
             i = i + 1
 
-        self.workers = workers
-        self.control_channels = channels
         self.drained_workers = []
         var drain_index = 0
         while drain_index < worker_count:
@@ -413,19 +395,54 @@ class HttpServer:
 
         Ok(())
 
+    me _start_worker(index: i64) -> Result<(), HttpServerError>:
+        """Starts the first worker of this number, or another one for it."""
+        val control = channel_new()
+        val status = channel_new()
+        val worker = Worker.create(
+            index, self.config, AsyncRouter.new(self.config.locations), build_default_pipeline(),
+            self.handler_registry, control, Some(status)
+        )?
+        val spawned = spawn_worker(worker)
+        match spawned:
+            Ok((handle, slot)):
+                val started = WorkerHandle(worker_id: index, thread_handle: handle, is_alive: true)
+                val watch = WorkerWatch.new(slot, worker.listener_fd)
+                if index < self.workers.len():
+                    self.control_channels[index].close()
+                    self.status_channels[index].close()
+                    self.workers[index] = started
+                    self.watches[index] = watch
+                    self.control_channels[index] = control
+                    self.status_channels[index] = status
+                    self.worker_started[index] = false
+                else:
+                    self.workers.push(started)
+                    self.watches.push(watch)
+                    self.control_channels.push(control)
+                    self.status_channels.push(status)
+                    self.worker_started.push(false)
+                Ok(())
+            Err(error):
+                worker.abort_start()
+                Err(error)
+
     me _await_workers() -> Result<(), HttpServerError>:
         """Waits until every worker has reported that it accepts connections."""
         val deadline = _http_time_now_ms() + WORKER_REPORT_LIMIT_MS
-        var waiting = self.worker_started.len()
+        var waiting = 0
+        for index in 0..self.worker_started.len():
+            if self.workers[index].is_alive and not self.worker_started[index]:
+                waiting = waiting + 1
         while waiting > 0:
             if _http_time_now_ms() >= deadline:
                 return Err(HttpServerError.Internal("worker readiness timeout"))
             var index = 0
             while index < self.worker_started.len():
-                if not self.worker_started[index]:
+                if self.workers[index].is_alive and not self.worker_started[index]:
                     # Asked before the report is read, so a last report is not missed.
                     val ended = ThreadHandle(handle: self.workers[index].thread_handle, joined: false, tagged_result: true).is_done()
-                    val status: text? = self.status_channels[index].try_recv()
+                    val status: text? = self._next_report(index)
                     if val status_text = status:
                         if status_text == "ready":
                             self.worker_started[index] = true
@@ -488,17 +505,12 @@ class HttpServer:
             return false
         var i = 0
         while i < self.status_channels.len():
-            if not self.drained_workers[i]:
-                val status: text? = self.status_channels[i].try_recv()
-                if val msg = status:
-                    if msg == "drained":
-                        self.drained_workers[i] = true
-                    elif msg == "listener refused":
-                        self.listener_refused = true
+            self._read_reports(i)
             i = i + 1
         var all_drained = true
-        for drained in self.drained_workers:
-            if not drained:
+        for index in 0..self.drained_workers.len():
+            # A worker that failed has nothing left to drain.
+            if self.workers[index].is_alive and not self.drained_workers[index]:
                 all_drained = false
         self.drain_complete = all_drained
         all_drained
@@ -541,6 +553,7 @@ class HttpServer:
         self.bound = false
         self.drain_complete = true
         self.workers = []
+        self.watches = []
         self.control_channels = []
         self.status_channels = []
         self.worker_started = []
@@ -549,20 +562,118 @@ class HttpServer:
 
     me wait():
         """Block until all workers exit. They do so without stop() only when
-        the event loop refuses their listener: then listener_error() says it."""
-        for wh in self.workers:
-            if wh.is_alive:
-                val _joined = thread_join_by_id(wh.thread_handle)
+        the event loop refuses their listener: then listener_error() says it.
+        A worker that fails is started again meanwhile."""
+        while self._has_work():
+            self.supervise(_http_time_now_ms())
+            unsafe(capabilities: [ffi]):
+                spl_thread_sleep(100)
         self.mark_workers_stopped()
-        for channel in self.status_channels:
-            var reading = true
-            while reading:
-                val status: text? = channel.try_recv()
-                if val message = status:
-                    if message == "listener refused":
-                        self.listener_refused = true
-                else:
-                    reading = false
+
+    fn _has_work() -> bool:
+        val restarts = self.running and not self.draining
+        for index in 0..self.workers.len():
+            if self.workers[index].is_alive or (restarts and self.watches[index].wanted):
+                return true
+        false
+
+    @allow(primitive_api)  # reason: a clock reading in ms, as everywhere in the server
+    pub me supervise(now_ms: i64):
+        """Cleans up after each worker that a runtime error ended, and starts
+        another one, at most 10 in 60 seconds: more does not stop the server, it
+        waits. wait() does it; a program that does not call wait() calls this
+        about once a second."""
+        var again = false
+        for index in 0..self.watches.len():
+            if self.workers[index].is_alive:
+                val ended = self._thread_of(index).is_done()
+                self._read_reports(index)
+                if ended:
+                    self._settle(index)
+            if self.watches[index].wanted and self.running and not self.draining and self._may_restart(now_ms):
+                self.restarted_at.push(now_ms)
+                match self._start_worker(index):
+                    Ok(_):
+                        again = true
+                    Err(error):
+                        print "[SimpleServer] worker {index} was not started again: {error}"
+        if again:
+            # One that fails before it is ready is found by the next call.
+            val _ready = self._await_workers()
+
+    me _may_restart(now_ms: i64) -> bool:
+        val limits = self.supervisor.config
+        val window_ms = limits.max_seconds * 1000
+        self.restarted_at = [for at in self.restarted_at if now_ms - at < window_ms: at]
+        if self.restarted_at.len() < limits.max_restarts:
+            self.restart_refusal_said = false
+            return true
+        if not self.restart_refusal_said:
+            self.restart_refusal_said = true
+            print "[SimpleServer] {limits.max_restarts} workers failed in {limits.max_seconds} seconds, the next one starts later"
+        false
+
+    fn _thread_of(index: i64) -> ThreadHandle:
+        ThreadHandle(handle: self.workers[index].thread_handle, joined: false, tagged_result: true)
+
+    me _settle(index: i64):
+        """The thread of this worker is done. Not joined: that would raise its
+        error here."""
+        var thread = self._thread_of(index)
+        thread.free()
+        self.workers[index].is_alive = false
+        self._read_reports(index)
+        val watch = self.watches[index]
+        release_worker_slot(watch.slot)
+        if watch.ended:
+            return
+        # Its sockets are open, and its listener still takes clients.
+        tcp_backend_close(watch.listener_fd)
+        if watch.event_loop >= 0:
+            close_event_loop(watch.event_loop)
+        var left = ""
+        if watch.incomplete:
+            self.left_open = self.left_open + watch.sockets.len()
+            left = "; at least {watch.sockets.len()} of its sockets were not closed: the server had not read its reports"
+        else:
+            for fd in watch.sockets.keys():
+                tcp_backend_close(fd)
+        self.watches[index].sockets = {}
+        self.watches[index].wanted = true
+        print "[SimpleServer] worker {index} ended with an error{left}"
+
+    fn sockets_left_open() -> i64:
+        """Sockets of failed workers that nobody closed, at least."""
+        self.left_open
+
+    me _next_report(index: i64) -> text?:
+        val i = index
+        val status: text? = self.status_channels[i].try_recv()
+        if val line = status:
+            if i < self.watches.len():
+                self.watches[i].take(line)
+            if line == "drained":
+                self.drained_workers[i] = true
+            elif line == "listener refused":
+                self.listener_refused = true
+            elif line == "protocol:http-h1" and not self.config.tls_enabled:
+                self.h1_live_evidence = true
+                self.evidence_identity = self.evidence_identity + ";h1-request-response-generation={self.generation};worker={i}"
+            elif line == "protocol:https-h1" and self.config.tls_enabled:
+                self.h1_live_evidence = true
+                self.evidence_identity = self.evidence_identity + ";tls12-aes-cert-h1-request-response-generation={self.generation};worker={i}"
+        status
+
+    me _read_reports(index: i64):
+        var reading = true
+        while reading:
+            reading = self._next_report(index).is_some()
+        if index >= self.watches.len():
+            return
+        val total = self.watches[index].lines_read
+        if total > self.watches[index].lines_acknowledged and self.workers[index].is_alive:
+            self.watches[index].lines_acknowledged = total
+            self.control_channels[index].send("read {total}")
 
     fn listener_error() -> text:
         """Why the server takes no new connections although nobody stopped it,
@@ -584,7 +695,14 @@ class HttpServer:
         self.workers.len() == self.config.worker_count and
         self.worker_reservations == self.workers.len() and
         self.worker_started.len() == self.workers.len() and
-        self._all_workers_started()
+        self._all_workers_started() and self._all_workers_run()
+
+    fn _all_workers_run() -> bool:
+        """Asks the threads: true also when nobody calls supervise()."""
+        for index in 0..self.workers.len():
+            if not self.workers[index].is_alive or self._thread_of(index).is_done():
+                return false
+        true
 
     fn _all_workers_started() -> bool:
         for started in self.worker_started:
@@ -607,16 +725,7 @@ class HttpServer:
             return []
         var i = 0
         while i < self.status_channels.len():
-            val evidence: text? = self.status_channels[i].try_recv()
-            if val message = evidence:
-                if message == "protocol:http-h1" and not self.config.tls_enabled:
-                    self.h1_live_evidence = true
-                    self.evidence_identity = self.evidence_identity + ";h1-request-response-generation={self.generation};worker={i}"
-                elif message == "listener refused":
-                    self.listener_refused = true
-                elif message == "protocol:https-h1" and self.config.tls_enabled:
-                    self.h1_live_evidence = true
-                    self.evidence_identity = self.evidence_identity + ";tls12-aes-cert-h1-request-response-generation={self.generation};worker={i}"
+            self._read_reports(i)
             i = i + 1
         simpleos_http_capability_manifests_configured(
             self.config.tls_enabled, self.h1_live_evidence, self.h2_live_evidence,
@@ -707,14 +816,18 @@ class HttpServer:
         for ch in channels:
             ch.send("shutdown")
 
-        for wh in self.workers:
-            if wh.is_alive:
-                val _joined = thread_join_by_id(wh.thread_handle)
+        for index in 0..self.workers.len():
+            if self.workers[index].is_alive:
+                while not self._thread_of(index).is_done():
+                    unsafe(capabilities: [ffi]):
+                        spl_thread_sleep(1)
+                self._settle(index)
 
     me cleanup_failed_start(channels: [Channel]):
         self.stop_workers(channels)
         self.mark_workers_stopped()
         self.workers = []
+        self.watches = []
         self.control_channels = []
         self.status_channels = []
         self.worker_started = []
