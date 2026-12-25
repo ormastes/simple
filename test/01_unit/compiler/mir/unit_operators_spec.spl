@@ -129,6 +129,12 @@ fn using_plain(expression: text) -> text:
 
 val REFUSED_PLAIN: [text] = ["a + b", "a / b", "a * 2", "2 * a", "a < b", "a >= b"]
 
+# A user method cannot make a unit of a struct, and the mark of a unit has no name in source.
+val FAKE: text = "struct Fake:\n    value: i64\n\nimpl Fake:\n    fn __unit_value__(self) -> i64:\n        self.value + 70\n"
+val FAKE_SUM: text = FAKE + "\nfn probe(a: Fake, b: Fake) -> text:\n    val r = a + b\n    \"done\"\n"
+val FAKE_CALL: text = "probe(Fake(value: 1), Fake(value: 2))"
+val MARK_CALL: text = "\nfn probe(a: Dist) -> i64:\n    a.__unit_value__()\n"
+
 val PLAIN_CALL: text = "probe(Plain(value: 10), Plain(value: 5))"
 
 val CALL: text = "probe(Dist(value: 10), Dist(value: 3), 2, Secs(value: 2), Count(value: 4))"
@@ -151,6 +157,11 @@ describe "operators on unit and newtype values":
 
     it "leave an operator that a type declares itself to the type in the interpreter":
         expect(interpreted(UNITS + PLAIN + "\nfn main() -> text:\n    " + OWN_CALL + "\n")).to_equal(OWNED)
+
+    it "keep the mark of a unit out of reach of source text in the interpreter":
+        expect(interpreted(UNITS + FAKE_SUM + "\nfn main() -> text:\n    " + FAKE_CALL + "\n")).to_contain("error: invalid operands for ")
+        expect(interpreted(UNITS + FAKE + "\nfn main() -> text:\n    val n = Fake(value: 5).__unit_value__()\n    \"\{n\}\"\n")).to_equal("75")
+        expect(interpreted(UNITS + MARK_CALL + "\nfn main() -> text:\n    val n = probe(Dist(value: 4))\n    \"\{n\}\"\n")).to_contain("unresolved method call: __unit_value__")
 
     if host_os() != "linux":
         skip("work on the field natively", "the link line uses Linux linker flags")
@@ -181,3 +192,8 @@ describe "operators on unit and newtype values":
             expect(native_modules_output(["measures", "roads", "traveller"], [UNITS,
                 "use measures.\{Dist\}\n\nfn road(n: i64) -> Dist:\n    Dist(value: n)\n",
                 "use roads.\{road\}\n\nfn main() -> i64:\n    val far = road(10) + road(4)\n    print \"\{far.value\} \{road(10) < road(4)\} \{road(10) as i64\}\"\n    0\n"], "unit_operators_unnamed")).to_equal("14 false 10\n")
+
+        it "keep the mark of a unit out of reach of source text natively":
+            expect(native_program_output(UNITS + FAKE_SUM + "\nfn main() -> i64:\n    print " + FAKE_CALL + "\n    0\n", "unit_mark_fake")).to_contain("operator overload for struct")
+            expect(native_program_output(UNITS + FAKE + "\nfn main() -> i64:\n    print Fake(value: 5).__unit_value__()\n    0\n", "unit_mark_own")).to_equal("75\n")
+            expect(native_program_output(UNITS + MARK_CALL + "\nfn main() -> i64:\n    print probe(Dist(value: 4))\n    0\n", "unit_mark_call")).to_contain("unresolved method call: __unit_value__")

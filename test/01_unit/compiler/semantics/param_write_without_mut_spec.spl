@@ -1,0 +1,153 @@
+"""
+# W-PARAM-WRITE-NO-MUT: a write through a parameter without `mut`
+
+Decision 43: a list or record parameter is the callee's own value, only `mut`
+writes back. Both compilers list the places that write without it. Form,
+parameter, function, called function and place are compared with the seed's.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_passes.{printed_param_writes}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+fn found(names: [text]) -> [text]:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var driver = compiler_driver_create(opts)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for name in names:
+        val path = "test/fixtures/compiler/param_write/{name}.spl"
+        val full = "test.fixtures.compiler.param_write.{name}"
+        val source = file_read_text(path)
+        modules[full] = parse_full_frontend(source, path, full, Logger(level: 0))
+        sources.push(SourceFile(path: path, content: source, module_name: full))
+    driver.ctx.sources = sources
+    driver.ctx.modules = modules
+    val (ctx, ok) = driver.lower_and_check_impl()
+    if not ok: print "errors: " + ctx.errors.join(" | ")
+    ctx.warnings.filter(\w: w.contains("[W-PARAM-WRITE-NO-MUT]"))
+
+fn found_streaming(names: [text]) -> [text]:
+    """The same modules through the per-file loop of native-build."""
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.low_memory = true
+    opts.backend = "llvm"
+    var driver = CompilerDriver.create(opts)
+    var paths: [text] = []
+    var authored: [text] = []
+    var texts: [text] = []
+    var modules: [text] = []
+    var sources: [SourceFile] = []
+    for name in names:
+        paths.push("test/fixtures/compiler/param_write/{name}.spl")
+        authored.push("")
+        texts.push(file_read_text(paths.last().unwrap()))
+        modules.push("test.fixtures.compiler.param_write.{name}")
+        sources.push(SourceFile(path: paths.last().unwrap(), content: texts.last().unwrap(), module_name: modules.last().unwrap()))
+    driver.ctx.sources = sources
+    driver.ctx.source_paths_owner = paths
+    driver.ctx.source_authored_paths_owner = authored
+    driver.ctx.source_contents_owner = texts
+    driver.ctx.source_module_names_owner = modules
+    # A count reads sources, never the HIR cache.
+    env_set("SIMPLE_HIR_CACHE", "0")
+    if not driver.parse_all_streaming_surfaces_impl(): print "errors: phase 2"
+    if not driver.lower_and_check_streaming_surfaces_impl(): print "errors: " + driver.ctx.errors.join(" | ")
+    driver.ctx.warnings.filter(\w: w.contains("[W-PARAM-WRITE-NO-MUT]"))
+
+fn short(line: text) -> text:
+    """`form parameter function [called] line:col` of one warning."""
+    val form = line.split("] (")[1].split(")")[0]
+    val names = line.split("`")
+    val through = if line.contains("` through `"): " > " + names[7] else: ""
+    val at = line.split("(line ")[1].replace(", col ", ":").replace(")", "")
+    "{form} {names[1]} {names[3]}{through} {at}"
+
+val ALL = found(["helper", "main"])
+val MAIN = ALL.filter(\l: l.contains("/main.spl:")).map(\l: short(l))
+
+fn of(prefix: text) -> text:
+    MAIN.filter(\l: l.split(" ")[2].starts_with(prefix)).join("; ")
+
+fn shown(place: text) -> text:
+    """What the line for `file line:col` says about the lanes of today."""
+    val line = ALL.filter(\l: l.contains("/main.spl:") and l.ends_with("(line {place})"))[0]
+    line.split("does not see this write, ")[1].split("; write ")[0]
+
+describe "a write through a parameter without mut":
+    it "names a store to an element":
+        expect(of("element")).to_equal("element p element_list 5:5; element p element_dict 8:5; element p element_deep 11:5")
+    it "names a store to a field":
+        expect(of("field")).to_equal("field p field_plain 14:5; field p field_deep 17:5")
+    it "names a compound assignment":
+        expect(of("compound")).to_equal("compound p compound_element 20:5; compound p compound_field 23:5")
+    it "names a push, with and without its result used":
+        expect(of("push")).to_equal("push p push_plain 25:26; push p push_deep 28:5; push_result p push_result_let 31:5; push_result p push_result_return 35:5; push_result p push_result_back 38:5")
+    it "names the other changing methods":
+        expect(of("method")).to_equal("method p method_list 42:5; method p method_list 43:5; method p method_value 46:5; method p method_dict 50:5; method p method_optional 53:5")
+    it "names a me method of a struct":
+        expect(of("me_")).to_equal("me_call p me_plain 56:5; me_call p me_deep 59:5")
+    it "names a value handed on to a function that writes it":
+        expect(of("pass_mut")).to_equal("pass_mut p pass_mut_far > far_mut 62:5")
+        expect(of("pass_on")).to_equal("pass_on p pass_on_far > far_push 65:5; pass_on p pass_on_twice > far_hand 68:5; pass_on p pass_on_named > pass_field 71:5")
+        expect(of("pass_field")).to_equal("element b pass_field 74:5")
+    it "places a condition at its if, elif or while":
+        expect(of("place_if")).to_equal("push_result p place_if 77:5; push_result p place_if 79:5; push_result p place_if 81:5; push p place_if 82:9")
+    it "names the type of a method":
+        expect(of("Box")).to_equal("push p Box.grow 89:9")
+    it "is silent for own values, class objects, mut, circles and unknown callees":
+        expect(of("no_")).to_equal("")
+    it "speaks after an assignment in a branch and for an object put into a list":
+        expect(of("branch")).to_equal("push p branch_assign 138:5")
+        expect(of("object")).to_equal("element p object_into_list 141:5")
+    it "names `+=` on the list itself, which does not make it an own value":
+        expect(of("plus")).to_equal("compound p plus 151:5; push p plus 152:5; compound r plus 153:5; compound p plus_loop 168:9; push p plus_loop 169:5")
+    it "tells a sum with a list of one element from a push":
+        expect(of("sum")).to_equal("compound p sum_places 156:5; field p sum_places 157:5; element q sum_places 158:5; field p sum_places 159:5; push_result p sum_places 159:5")
+    it "knows a struct that another module declares":
+        expect(of("type_far")).to_equal("push p type_far 162:5; element q type_far 163:5; pass_on p type_far > far_push 164:5")
+    it "names the last statement of a body like any other":
+        expect(of("last_")).to_equal("compound p last_compound 172:5; push_result p last_back 176:9; field p last_sum 179:30")
+    it "names the line where a statement has no position of its own: beside a defer and a last assert":
+        expect(of("defer")).to_equal("push p defer_expr 182:11; pass_on q defer_expr > far_push 183:11; element q defer_expr 184:5; push_result p defer_expr 185:12; element p defer_block 189:9; compound q defer_block 190:9; push q defer_block 191:5")
+        expect(of("assert")).to_equal("push_result p assert_last 196:16; method p assert_last_if 200:16; push p assert_last_if 201:5")
+        expect(ALL.filter(\l: l.contains("(line 0")).len()).to_equal(0)
+    it "prints file, code and advice":
+        expect(ALL.filter(\l: l.contains("`push_plain`"))[0]).to_equal("test/fixtures/compiler/param_write/main.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `p` of `push_plain` is changed without `mut`: by the rule the caller does not see this write, today that depends on the lane; write `mut p` if the caller should see it, else change a copy (line 25, col 26)")
+    it "says for each form what the lanes do today":
+        val lost = "and today every lane loses it"
+        val seen = "but today every lane shows it"
+        val lane = "today that depends on the lane"
+        # A field of the record itself, a scalar or a whole list.
+        expect([shown("14, col 5"), shown("23, col 5"), shown("206, col 5")]).to_equal([lost, lost, lost])
+        # A write inside a list or dictionary of the record.
+        expect([shown("11, col 5"), shown("28, col 5"), shown("46, col 5"), shown("74, col 5"), shown("204, col 5"), shown("205, col 5")]).to_equal([seen, seen, seen, seen, seen, seen])
+        # A method on such a list or dictionary: clear, reverse, insert and clear differ, pop and remove do not.
+        expect([shown("216, col 5"), shown("217, col 5"), shown("218, col 5"), shown("219, col 5")]).to_equal([lane, lane, lane, lane])
+        expect([shown("220, col 5"), shown("221, col 5")]).to_equal([seen, seen])
+        # The list itself, and a sum on a list field.
+        expect([shown("5, col 5"), shown("17, col 5"), shown("62, col 5"), shown("156, col 5"), shown("157, col 5")]).to_equal([lane, lane, lane, lane, lane])
+        val both = "today every lane loses a changed field and shows a push into a list inside it"
+        expect(shown("212, col 5")).to_equal(both)
+        # A `me` call: a record of plain values loses it, one with a list depends on what is stored.
+        expect(shown("56, col 5")).to_equal(lost)
+        expect(shown("224, col 5")).to_equal("today that depends on `refill` and on the lane")
+        expect(shown("213, col 5")).to_equal("today that depends on `far_push` and on the lane")
+    it "sorts the called module in as well":
+        expect(ALL.filter(\l: l.contains("/helper.spl:")).map(\l: short(l)).join("; ")).to_equal("push o far_push 27:5; pass_on o far_hand > far_push 30:5")
+    it "gives the same lines in the per-file loop, whatever module comes first":
+        expect(found_streaming(["helper", "main"]).join("\n")).to_equal(ALL.join("\n"))
+        expect(found_streaming(["main", "helper"]).join("\n")).to_equal(ALL.join("\n"))
+    it "prints ten lines per run and says how many are left out":
+        val printed = printed_param_writes(ALL, 10)
+        expect(printed.len()).to_equal(11)
+        expect(printed[10]).to_contain("{ALL.len() - 10} more not printed")
+        expect(printed_param_writes(ALL, ALL.len()).len()).to_equal(ALL.len())
