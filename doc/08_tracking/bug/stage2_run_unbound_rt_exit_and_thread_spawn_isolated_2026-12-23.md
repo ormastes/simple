@@ -26,3 +26,5 @@ Both probes also fail the empty-stderr check, because Stage 2 `run` writes progr
   the interpreter host.
 - `stage2_hls_loopback_unbound_externs_2026-12-22` covers the sibling `rt_thread_spawn_isolated_with_args`. Its blocker, making the
   interpreter's global state safe for threads, applies here too.
+- 2026-12-25: the `rt_exit` half is fixed in source, see `interpreter_program_args_and_exit_unbound_2026-12-25`. The
+  `rt_thread_spawn_isolated` half stays open.
