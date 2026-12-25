@@ -1,6 +1,6 @@
 # Self-hosted compiler: narrow integer arithmetic does not wrap at its width
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED 2026-12-25, see `doc/08_tracking/evidence/vpclean_r3b_2026-12-25.md`
 **Date:** 2026-12-22
 
 `x + y` with two `i32` operands kept 64 bits. A division, right shift, comparison or widening cast of the result then used a value that `i32` cannot hold. The program below is `test/fixtures/repro/llvm_i32_wrap/main.spl`.

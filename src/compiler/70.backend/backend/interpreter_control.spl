@@ -1932,7 +1932,7 @@ impl InterpreterBackendImpl:
                                     if idx < 0 or idx >= n_els:
                                         return Ok(backend_value_bool_v1(false))
                                     var updated = _interp_copy_values(elements)
-                                    updated[idx] = a[1]
+                                    updated[idx] = self.narrow_for_receiver(receiver, args[1].value, a[1], ctx)
                                     self.write_back(receiver, backend_value_array_v1(updated), ctx, span)?
                                     return Ok(backend_value_bool_v1(true))
                                 case _: ()
@@ -1957,6 +1957,10 @@ impl InterpreterBackendImpl:
                     case "sort_by":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("sort_by takes one comparator argument", Some(span)))
+                        # A call drops surplus arguments, so a key function would order by nothing.
+                        val sb_params = self.callback_param_count(a[0], ctx)
+                        if sb_params >= 0 and sb_params < 2:
+                            return Err(BackendError.type_error("sort_by takes a comparison with two parameters, such as `\\x, y: x - y`; for a key function use sort_by_key of std.nogc_sync_mut.collection_helpers", Some(span)))
                         var sorted: [Value] = []
                         for el in elements:
                             var j = sorted.len()
@@ -2015,7 +2019,7 @@ impl InterpreterBackendImpl:
                                 case Value.Int(dst_off):
                                     match a[1]:
                                         case Value.Int(cnt):
-                                            val next_elems = _interp_array_fill_span(elements, dst_off, cnt, a[2], span)?
+                                            val next_elems = _interp_array_fill_span(elements, dst_off, cnt, self.narrow_for_receiver(receiver, args[2].value, a[2], ctx), span)?
                                             if cnt > 0:
                                                 self.write_back(receiver, backend_value_array_v1(next_elems), ctx, span)?
                                                 return Ok(backend_value_int_v1(cnt))
@@ -2682,6 +2686,22 @@ impl InterpreterBackendImpl:
                     else:
                         return 0
         0
+
+    fn callback_param_count(callback: Value, ctx: EvalContext) -> i64:
+        """Parameters of a function value; -1 when its declaration is not found."""
+        match callback:
+            case Value.Closure(c):
+                val c_t: ClosureValue = c
+                return c_t.params.len()
+            case Value.Function(f):
+                val f_t: FunctionValue = f
+                var f_ctx = ctx
+                if val owner = f_t.owner:
+                    f_ctx = self.module_context(owner, ctx)
+                if val decl = self.resolve_function_by_name(f_t.name, f_ctx):
+                    return decl.params.len()
+            case _: ()
+        -1
 
     fn narrow_for_receiver(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Value:
         """`value` as an element of the array type `receiver` is declared with."""

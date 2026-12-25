@@ -71,6 +71,9 @@ On other platforms, written but not run there:
 The async `HttpServer` accepts nothing under plain `simple run`. It now refuses
 to start and names `SIMPLE_EXECUTION_MODE=interpret`
 (`_event_loop_reports_ready` in `nogc_async_mut/http_server/server.spl`; delete
-it once a fixed seed is deployed). Other `IoDriver` users have no such check:
+it once a fixed seed is deployed). Other `IoDriver` users (the service pump of
+`ftpd`, UDP and QUIC) have no such check:
 a driver-level TCP accept and a UDP receive each complete nothing under plain
 `simple run` and one event with `SIMPLE_EXECUTION_MODE=interpret` (2026-12-25).
+`SimpleHttpServer` does not use the loop and answers under `simple run` (tried
+2026-12-25).
