@@ -800,8 +800,8 @@ pub(crate) fn compile_file_to_object(
         return Err(format!("semantic: {}", write.located_message(&file_path.display().to_string())));
     }
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(file_path, None);
-    for m in simple_parser::capture_write_check::find_captured_local_mutations(&ast) {
-        eprintln!("{}: {}", file_path.display(), m.message());
+    for line in simple_parser::capture_write_check::warnings(&ast) {
+        eprintln!("{}: {line}", file_path.display());
     }
     let is_freestanding = matches!(
         target.os,
@@ -828,7 +828,6 @@ pub(crate) fn compile_file_to_object(
     let mut lowerer = Lowerer::with_module_resolver(resolver, file_path.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
-    lowerer.set_enforce_val_array_immutability(false);
     // Pass the global struct defs to the lowerer so cross-module field access
     // can resolve to a FieldGet instead of a dynamic method call.
     //
