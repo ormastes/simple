@@ -1197,20 +1197,20 @@ class SimpleWindowManager {
     return this.setFocusMode(this._focusMode === 'off' ? 'work' : 'off');
   }
 
-  async _authenticate() {
+  async _authenticate(next = () => this._connect()) {
     try {
       const resp = await fetch('/ui/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ capability_grant: 'dev' })
+        body: '{}'
       });
       if (!resp.ok) throw new Error('login failed: ' + resp.status);
       const data = await resp.json();
       this.token = data.token;
-      this._connect();
+      next();
     } catch (err) {
       console.error('[WM] auth error:', err);
-      setTimeout(() => this._authenticate(), this.reconnectDelay);
+      setTimeout(() => this._authenticate(next), this.reconnectDelay);
     }
   }
 
@@ -1256,7 +1256,7 @@ class SimpleWindowManager {
     this.reconnecting = true;
     setTimeout(() => {
       this.reconnecting = false;
-      this._reconnect();
+      this._authenticate(() => this._reconnect());
     }, this.reconnectDelay);
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, RECONNECT_MAX_MS);
   }
