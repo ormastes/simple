@@ -77,7 +77,9 @@ fn hir_type_accepts_absence(type_: HirType) -> bool:
         case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
         case _: false
 
-fn hir_element_accepts_absence(element: HirType) -> bool:
+# reason: a yes or no about one type.
+# @allow(primitive_api)
+pub fn hir_type_is_optional_v1(element: HirType) -> bool:
     """An element of a list or dictionary: only a written `T?` accepts it."""
     match element.kind:
         case HirTypeKind.Optional(_): true
@@ -96,9 +98,9 @@ fn element_parts(value: HirExpr, element: HirType) -> [HirExpr]:
 
 fn value_symbols(value: HirExpr) -> [i64]:
     """The variables whose value `value` hands on, through branches and blocks."""
-    handed_on(value).map(\v: presence_subject_symbol(v)).filter(\id: id >= 0)
+    hir_ends_of_v1(value).map(\v: presence_subject_symbol(v)).filter(\id: id >= 0)
 
-fn handed_on(value: HirExpr) -> [HirExpr]:
+pub fn hir_ends_of_v1(value: HirExpr) -> [HirExpr]:
     """The expressions that can be the value of `value`: the ends of its branches and blocks."""
     var found: [HirExpr] = []
     var work: [HirExpr] = [value]
@@ -143,7 +145,7 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
                 case _:
                     # `ys.push(p)`: the element type decides.
                     val plain = match place_type(receiver, symbols).kind:
-                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): not hir_element_accepts_absence(element)
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): not hir_type_is_optional_v1(element)
                         case HirTypeKind.Str | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
                         # `var out = []` has no type here.
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error: called == "push" or called == "append" or called == "insert"
@@ -175,11 +177,11 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
             parts
         case HirExprKind.ArrayLit(elements, declared):
             if val element = declared:
-                if hir_element_accepts_absence(element): return elements
+                if hir_type_is_optional_v1(element): return elements
             []
         case HirExprKind.DictLit(entries, _, declared):
             if val element = declared:
-                if hir_element_accepts_absence(element): return entries.map(\e: e.1)
+                if hir_type_is_optional_v1(element): return entries.map(\e: e.1)
             []
         case _: []
 
@@ -199,7 +201,7 @@ fn absent_parts(value: HirExpr, slot: HirType) -> [HirExpr]:
     val inner = match slot.kind:
         case HirTypeKind.Optional(present): present
         case _: slot
-    for end in handed_on(value):
+    for end in hir_ends_of_v1(value):
         match end.kind:
             case HirExprKind.ArrayLit(elements, _):
                 match inner.kind:
@@ -287,8 +289,8 @@ fn presence_test_subjects(expr: HirExpr) -> [HirExpr]:
                 case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Is: true
                 case _: false
             if not compares: []
-            elif presence_is_nil(right): [left]
-            elif presence_is_nil(left): [right]
+            elif hir_value_is_nil_v1(right): [left]
+            elif hir_value_is_nil_v1(left): [right]
             else: []
         case HirExprKind.MatchCase(scrutinee, arms):
             for arm in arms:
@@ -318,10 +320,69 @@ pub fn hir_option_method_name_v1(method: text) -> bool:
         "get_or_insert", "get_or_insert_with", "iter", "hash", "to_text"]
     names.contains(method)
 
+# reason: a yes or no about one expression.
+# @allow(primitive_api)
+pub fn hir_is_list_accessor_v1(value: HirExpr) -> bool:
+    """`xs.pop()`, `first`, `last`, `min` or `max` without an argument."""
+    match value.kind:
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and ["pop", "first", "last", "min", "max"].contains(method)
+        case _: false
+
+# reason: a yes or no about one expression.
+# @allow(primitive_api)
+pub fn hir_is_join_v1(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _) | HirExprKind.Block(_): true
+        case _: false
+
+fn accessor_arm(block: HirBlock, opens: bool, element: HirType) -> HirBlock:
+    if not block.has: return block
+    var arm = block
+    arm.value = hir_open_accessors_v1(block.value, opens, element)
+    arm
+
+# reason: one flag, the two readings of an accessor.
+# @allow(primitive_api)
+pub fn hir_open_accessors_v1(value: HirExpr, opens: bool, element: HirType) -> HirExpr:
+    """`value` with every accessor it can end in read as the element, which
+    stops on an empty list, or (`opens` false) as the `T?` again. `element` is
+    the type of the element, Error where it is not known."""
+    var marked = value
+    match value.kind:
+        case HirExprKind.If(cond, then_, else_):
+            val else_opt: HirBlock? = else_
+            var marked_else: HirBlock? = None
+            if val else_block = else_opt: marked_else = Some(accessor_arm(else_block, opens, element))
+            marked.kind = HirExprKind.If(cond, accessor_arm(then_, opens, element), marked_else)
+        case HirExprKind.IfChain(arms, else_):
+            var marked_arms: [HirIfArm] = []
+            for arm in arms:
+                val if_arm: HirIfArm = arm
+                marked_arms.push(HirIfArm(cond: if_arm.cond, then_: accessor_arm(if_arm.then_, opens, element), span: if_arm.span))
+            val else_opt: HirBlock? = else_
+            var marked_else: HirBlock? = None
+            if val else_block = else_opt: marked_else = Some(accessor_arm(else_block, opens, element))
+            marked.kind = HirExprKind.IfChain(marked_arms, marked_else)
+        case HirExprKind.MatchCase(scrutinee, arms):
+            var marked_arms: [HirMatchArm] = []
+            for arm in arms:
+                val match_arm: HirMatchArm = arm
+                marked_arms.push(HirMatchArm(pattern: match_arm.pattern, has_guard: match_arm.has_guard, guard: match_arm.guard, body: accessor_arm(match_arm.body, opens, element), span: match_arm.span))
+            marked.kind = HirExprKind.MatchCase(scrutinee, marked_arms)
+        case HirExprKind.Block(body): marked.kind = HirExprKind.Block(accessor_arm(body, opens, element))
+        case _:
+            if hir_is_list_accessor_v1(value) and value.implicit_option_binding != opens:
+                marked.implicit_option_binding = opens
+                marked.has_type_ = opens and not hir_type_is_unknown(element)
+                marked.type_ = element
+    marked
+
 fn presence_method(method: text) -> bool:
     ["is_some", "is_none", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "and_then", "or_else"].contains(method)
 
-fn presence_is_nil(expr: HirExpr) -> bool:
+# reason: a yes or no about one expression.
+# @allow(primitive_api)
+pub fn hir_value_is_nil_v1(expr: HirExpr) -> bool:
     match expr.kind:
         case HirExprKind.NilLit: true
         case HirExprKind.EnumLit(_, variant, _): variant == "None"
@@ -333,6 +394,6 @@ fn presence_is_nil(expr: HirExpr) -> bool:
 fn presence_pattern(pattern: HirPattern) -> bool:
     match pattern.kind:
         case HirPatternKind.Enum(_, variant, _): variant == "Some" or variant == "None"
-        case HirPatternKind.Literal(value): presence_is_nil(value)
+        case HirPatternKind.Literal(value): hir_value_is_nil_v1(value)
         case HirPatternKind.Or(patterns): patterns.any(\p: presence_pattern(p))
         case _: false
