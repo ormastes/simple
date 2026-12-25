@@ -2313,3 +2313,10 @@ typed comparison and `enum_eq_slot_compare_v1` writes it; a new kind of type nee
 address without an error. Pass `visiting` on: an enum that holds a list of itself never ends otherwise. The function of a
 generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
 and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.
+
+## A list literal must not retype a struct field (2026-12-25)
+
+`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from the first construction of a
+struct. It may type a field `[i64]` from a list literal only when the declared type is not fully known: overwriting a known
+one made each element of a `[i64?]` field an `i64`, and `case None` was refused.
+Row: `native_match_none_on_optional_field_element_refused_2026-12-24`.
