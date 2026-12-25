@@ -58,12 +58,12 @@ assert.strictEqual(parsed.port, 3000);
 
 const splArgs = bridgeSimpleProcessArgs('examples/ui/electron_wm.spl');
 assert.strictEqual(splArgs[0], 'run');
-assert(splArgs[1].endsWith('examples/ui/electron_wm.spl'));
+assert(splArgs[1].replace(/\\/g, '/').endsWith('examples/ui/electron_wm.spl'));
 
 const sdnArgs = bridgeSimpleProcessArgs('examples/ui/hello_tauri.ui.sdn');
 assert.strictEqual(sdnArgs[0], 'run');
-assert(sdnArgs[1].endsWith('src/app/ui.electron/app.spl'));
-assert(sdnArgs[2].endsWith('examples/ui/hello_tauri.ui.sdn'));
+assert(sdnArgs[1].replace(/\\/g, '/').endsWith('src/app/ui.electron/app.spl'));
+assert(sdnArgs[2].replace(/\\/g, '/').endsWith('examples/ui/hello_tauri.ui.sdn'));
 
 const wmInit = electronWmInitScript();
 assert(wmInit.includes('pointerdown'));

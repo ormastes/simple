@@ -1,4 +1,7 @@
 # SimpleOS SSP (Stack-Smashing Protector) Codegen — Feature Lag
+
+**Status:** OPEN, reopened 2026-12-25: clang gets the stack protector; the Cranelift backend has none and refuses hosted SimpleOS.
+
 ## Open — hosted source policy added 2026-09-22; guest evidence pending
 
 The old 2026-09-16 closure heading was a bookkeeping error. The bug database

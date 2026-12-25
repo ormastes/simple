@@ -30,6 +30,14 @@ const loadTimeoutMs = Number(process.env.ELECTRON_CAPTURE_LOAD_TIMEOUT_MS || 100
 const forceDataUrl = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_FORCE_DATA_URL || "");
 const continueAfterLoadTimeout = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_CONTINUE_AFTER_LOAD_TIMEOUT || "");
 const useOffscreenPaint = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_OFFSCREEN_PAINT || "");
+// Optional fixed-time animation capture, e.g. "0,100,250". Each time writes
+// <png>_t<ms>.png and <output>_t<ms>.json beside the normal outputs.
+const seekTimesMs = (process.env.ELECTRON_CAPTURE_SEEK_MS || "")
+  .split(",")
+  .map(s => s.trim())
+  .filter(Boolean)
+  .map(Number)
+  .filter(t => Number.isFinite(t) && t >= 0);
 const showWindow = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_SHOW_WINDOW || "");
 const auditSelectors = (process.env.ELECTRON_CAPTURE_AUDIT_SELECTORS || "")
   .split(",")
@@ -742,6 +750,45 @@ async function collectGeometry(win) {
   `);
 }
 
+function suffixedPath(file, suffix) {
+  const ext = path.extname(file);
+  return file.slice(0, file.length - ext.length) + suffix + ext;
+}
+
+async function captureSeekFrames(win) {
+  for (const t of seekTimesMs) {
+    // Pause and seek so the frame depends on t, not on the wall clock.
+    const animations = await win.webContents.executeJavaScript(`(async () => {
+      const list = document.getAnimations();
+      for (const a of list) { a.pause(); a.currentTime = ${t}; }
+      if (window.__simpleMotion && typeof window.__simpleMotion.seek === "function") {
+        await window.__simpleMotion.seek(${t});
+      }
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return list.length;
+    })()`);
+    const image = await win.capturePage({ x: 0, y: 0, width, height });
+    const frame = bitmapToLogicalArgb(image);
+    const framePath = suffixedPath(outputPath, "_t" + t);
+    fs.mkdirSync(path.dirname(framePath), { recursive: true });
+    fs.writeFileSync(framePath, JSON.stringify({
+      width,
+      height,
+      format: "argb-u32",
+      producer: "electron-chromium-capture",
+      seekMs: t,
+      animationCount: animations,
+      pixels: Array.from(frame.pixels, v => v >>> 0),
+    }));
+    if (pngOutputPath) {
+      const pngPath = suffixedPath(pngOutputPath, "_t" + t);
+      fs.mkdirSync(path.dirname(pngPath), { recursive: true });
+      fs.writeFileSync(pngPath, image.toPNG());
+    }
+    console.log("seek_frame=" + t + " animations=" + animations);
+  }
+}
+
 async function main() {
   stage("main-start");
   if (!htmlPath) {
@@ -812,6 +859,10 @@ async function main() {
     stage("after-document-write");
     console.log("load_fallback=document-write");
     }
+  }
+  // Hold animations before they can finish; finished ones leave getAnimations().
+  if (seekTimesMs.length) {
+    await win.webContents.executeJavaScript("document.getAnimations().forEach(a => a.pause())");
   }
   stage("before-media-features");
   await applyEmulatedMediaFeatures(win, emulatedMediaFeatures);
@@ -916,6 +967,7 @@ async function main() {
       click_event_count: eventProof.click_count || 0,
     }));
   }
+  if (seekTimesMs.length) await captureSeekFrames(win);
   console.log("captured=" + outputPath);
   console.log("size=" + width + "x" + height);
   console.log("native=" + result.nativeWidth + "x" + result.nativeHeight);

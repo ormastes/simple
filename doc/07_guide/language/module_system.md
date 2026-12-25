@@ -255,6 +255,61 @@ In the self-hosted compiler the non-baselined case is the staged warning
 
 ---
 
+## When Module Values Are Evaluated
+
+A module-level `val` or `var` is evaluated once, when the program starts. It
+keeps what it got: after `val OLD = box`, a later `box = ...` does not change
+`OLD`.
+
+The values of a module run in the order in which they are written. A value that
+names a later one, or calls a function of the module that reads one, waits for it:
+
+```simple
+val COUNT = NAMES.len()      # runs second
+val NAMES = ["a", "b"]       # runs first
+
+fn main():
+    print "{COUNT}"          # 2
+```
+
+A top-level statement runs after every value above it. A value below the
+statement runs before it only if a waiting value above it needs that value:
+
+```text
+val COUNT = NAMES.len()      # runs second
+start()                      # runs third
+val STATE = status()         # runs last: sees what `start` did
+val NAMES = ["a", "b"]       # runs first
+```
+
+The bootstrap seed does not have this order; `imported_module_statements_run_spec.spl` checks it.
+
+It is a compile error if that value and the statement name the same module value,
+directly or through functions and other values. No order would be the written one:
+
+```text
+var steps = 1
+val TOTAL = PART + 1         # needs `PART`
+steps = steps + 1            # changes what `PART` reads
+val PART = steps             # error: needed above the statement, but both read or change `steps`
+```
+
+Write the value above the statement, or what needs it below. State that is only reached
+through a method or a function of another module is not seen. Native code and the
+interpreter use the same order.
+
+Values that need each other are a compile error. A need in one branch of an `if`,
+or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
+
+```text
+val P: i64 = if FAST: 5 else: Q    # the module values `P` and `Q` need each other
+val Q: i64 = P + 1
+```
+
+Native code does not see a need that goes through a method or a function value,
+or a circle through a function call: the later value is then read as empty. Write
+the needed value first in that case.
+
 ## Access Control Policies
 
 Each directory has one of three access policies:
