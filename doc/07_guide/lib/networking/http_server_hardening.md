@@ -60,8 +60,16 @@ private HTTP/1.1 only. See the assessment:
 `doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md` §3.
 
 The async worker counts connections and shares by the address of the peer.
-Behind a proxy all clients have the address of the proxy, so limits for single
-users belong in the proxy.
+Above half of a limit an address gets an eighth of it. Behind a proxy all clients
+have the address of the proxy, so name it in `trusted_proxies`: it may then use
+the whole of a worker's limits, and to share them among its clients is its job.
+One address in the list can take every place, so name only your own proxies. The
+rate limit then counts by the last address in `X-Forwarded-For` that is no trusted
+proxy, so the proxy must append to that header or overwrite it. Give a proxy with
+an IPv6 address a network (/64) of its own: other hosts there count as one client
+with it. A
+connection that does not take its answers is closed while room for them is
+scarce, also when it is the proxy's.
 
 An async handler needs a time limit of its own for what it waits for. The worker
 stops waiting for the handler after ten minutes and answers 503.

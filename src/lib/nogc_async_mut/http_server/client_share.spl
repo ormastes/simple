@@ -1,10 +1,11 @@
 # A limit that all clients of a worker share.
 #
 # Below half of it nobody is asked who they are. Above that a client address gets
-# no more than an eighth, so the rest stays free for the others. All clients
-# behind one proxy have one address and share that eighth.
+# no more than an eighth, so the rest stays free for the others. A trusted proxy
+# is many clients with one address: only the limit itself holds for it.
 
 use std.common.net.peer_address.{peer_limit_key}
+use std.http_server.trusted_proxies.{is_trusted_proxy}
 
 # A limit is scarce when 1/SCARCE_FROM of it is in use; a client then gets 1/CLIENT_PART.
 val SCARCE_FROM: i64 = 2
@@ -16,9 +17,10 @@ class ClientShare:
     limit: i64
     used: i64
     by_client: Dict<text, i64>
+    trusted_proxies: [text]
 
-    static fn of(limit: i64) -> ClientShare:
-        ClientShare(limit: limit, used: 0, by_client: {})
+    static fn of(limit: i64, trusted_proxies: [text]) -> ClientShare:
+        ClientShare(limit: limit, used: 0, by_client: {}, trusted_proxies: trusted_proxies)
 
     fn is_scarce() -> bool:
         self.used >= self.limit / SCARCE_FROM
@@ -27,12 +29,12 @@ class ClientShare:
         """True when the client may take `added` more."""
         if self.used + added > self.limit:
             return false
-        if not self.is_scarce():
+        if not self.is_scarce() or is_trusted_proxy(self.trusted_proxies, peer_addr):
             return true
         self._used_by(peer_addr) + added <= self.limit / CLIENT_PART
 
     fn is_scarce_and_large(peer_addr: text) -> bool:
-        """The limit is scarce, and this client has a large part of it."""
+        """The limit is scarce, and this address, also a proxy, has a large part of it."""
         self.is_scarce() and self._used_by(peer_addr) >= self.limit / LARGE_PART
 
     fn _used_by(peer_addr: text) -> i64:
