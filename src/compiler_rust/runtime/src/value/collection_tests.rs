@@ -5280,7 +5280,7 @@ mod packed_f64_tests {
     #[test]
     fn byte_list_store_of_a_non_integer_is_unchanged() {
         let text = rt_string_new(b"a".as_ptr(), 1);
-        for v in [text, boxed(1.5), RuntimeValue::from_bool(true), RuntimeValue::NIL] {
+        for v in [text, RuntimeValue::from_float(1.5), RuntimeValue::from_bool(true), RuntimeValue::NIL] {
             assert_eq!(stored_bytes(v), [((v.to_raw() as i64) >> 3) & 0xff; 5]);
         }
     }
