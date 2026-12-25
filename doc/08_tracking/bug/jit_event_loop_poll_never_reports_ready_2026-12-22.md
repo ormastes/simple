@@ -43,18 +43,23 @@ together:
   events of another. They are now per thread.
 - With no open handle registered, poll returned at once instead of waiting for
   its timeout, so an idle loop would spin.
-- A closed or unknown handle was registered with success.
+- A closed or unknown handle was registered with success, and a handle closed
+  without being deregistered stayed in the loop.
 - With more ready handles than `max_events`, the first ones were reported every
   time and the rest never.
 - `rt_io_udp_send` and `rt_io_udp_send_to` refused a `[u8]` of boxed integers,
   which is what `"hi".bytes()` is in a compiled program.
 
-Still open:
+`io_driver_jit_spec.spl` stays red until a seed with this repair is deployed.
 
-- On Windows the Rust `rt_event_loop_poll` always returns 0.
-- The kqueue lane of `runtime_native.c` (macOS, FreeBSD) keeps the results in
-  plain statics, shared by all threads, and turns a negative timeout into an
-  invalid `timespec`. By reading only.
+On other platforms, written but not run there:
+
+- On Windows the Rust `rt_event_loop_poll` always returned 0. It now calls
+  WSAPoll, as the C runtime does. Type-checked for x86_64-pc-windows-gnu only.
+- The kqueue lane of `runtime_native.c` (macOS, FreeBSD) kept the results in
+  plain statics, shared by all threads, and turned a negative timeout into an
+  invalid `timespec`. `rt_event_loop_token_selfcheck.c` covers both; it was run
+  on Linux with epoll and with a stand-in for `kevent`, not on a real kqueue.
 
 ## Effect
 

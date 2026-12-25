@@ -568,46 +568,104 @@ pub extern "C" fn rt_event_loop_deregister(loop_fd: i64, fd: i64) -> bool {
     true
 }
 
+/// `poll` of the operating system: `READABLE` also holds the bits that say only
+/// by themselves that a reader has something to learn.
+#[cfg(unix)]
+mod event_loop_sys {
+    pub use libc::{pollfd as PollFd, POLLIN as READ, POLLIN as READABLE, POLLOUT as WRITE};
+    pub use std::os::unix::io::AsRawFd as AsRaw;
+
+    pub fn raw(socket: &impl AsRaw) -> libc::c_int {
+        socket.as_raw_fd()
+    }
+
+    pub fn wait(poll_fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+        unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, timeout_ms) }
+    }
+}
+
+#[cfg(windows)]
+mod event_loop_sys {
+    pub use std::os::windows::io::AsRawSocket as AsRaw;
+    use std::os::windows::io::RawSocket;
+
+    /// WSAPOLLFD
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: RawSocket,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    pub const READ: i16 = 0x0100; // POLLRDNORM
+    pub const WRITE: i16 = 0x0010; // POLLWRNORM
+    /// WSAPoll reports a closed connection as POLLHUP without POLLRDNORM.
+    pub const READABLE: i16 = READ | 0x0001 | 0x0002 | 0x0004; // POLLERR, POLLHUP, POLLNVAL
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(poll_fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+    }
+
+    pub fn raw(socket: &impl AsRaw) -> RawSocket {
+        socket.as_raw_socket()
+    }
+
+    pub fn wait(poll_fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+        if poll_fds.is_empty() {
+            // WSAPoll refuses an empty array.
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(0) as u64));
+            return 0;
+        }
+        unsafe { WSAPoll(poll_fds.as_mut_ptr(), poll_fds.len() as u32, timeout_ms) }
+    }
+}
+
 /// Waits up to `timeout_ms` (-1: no limit) for a registered handle, also when
 /// none is registered, and returns the number of events. A handle closed since
-/// its registration is skipped. An event with only an error or a hangup counts
+/// its registration leaves the loop. An event with only an error or a hangup counts
 /// as readable, so that its owner reads and learns of it.
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: i64) -> i64 {
     EVENT_LOOP_POLL_RESULTS.with(|results| results.borrow_mut().clear());
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        let Some(entries) = EVENT_LOOP_REGISTRY.lock().unwrap().get(&loop_fd).cloned() else {
-            return 0;
-        };
+        use event_loop_sys::{raw, wait, PollFd, READ, READABLE, WRITE};
+
         if max_events <= 0 {
             return 0;
         }
 
         // `poll` needs a plain array of pollfd: the entries go beside it.
-        let (polled, mut poll_fds): (Vec<EventLoopEntry>, Vec<libc::pollfd>) = {
+        let (polled, mut poll_fds): (Vec<EventLoopEntry>, Vec<PollFd>) = {
+            let mut loops = EVENT_LOOP_REGISTRY.lock().unwrap();
+            let Some(entries) = loops.get_mut(&loop_fd) else {
+                return 0;
+            };
             let sockets = SOCKET_REGISTRY.lock().unwrap();
+            entries.retain(|entry| sockets.contains_key(&entry.handle));
             entries
-                .into_iter()
+                .iter()
+                .copied()
                 .filter_map(|entry| {
                     let fd = match sockets.get(&entry.handle)? {
-                        SocketEntry::TcpSocket(socket) => socket.as_raw_fd(),
-                        SocketEntry::TcpListener(listener) => listener.as_raw_fd(),
-                        SocketEntry::TcpStream(stream) => stream.as_raw_fd(),
-                        SocketEntry::UdpSocket(socket) => socket.as_raw_fd(),
+                        SocketEntry::TcpSocket(socket) => raw(socket),
+                        SocketEntry::TcpListener(listener) => raw(listener.as_ref()),
+                        SocketEntry::TcpStream(stream) => raw(stream.as_ref()),
+                        SocketEntry::UdpSocket(socket) => raw(socket.as_ref()),
                     };
                     let events = match entry.interest {
-                        1 => libc::POLLOUT,
-                        2 => libc::POLLIN | libc::POLLOUT,
-                        _ => libc::POLLIN,
+                        1 => WRITE,
+                        2 => READ | WRITE,
+                        _ => READ,
                     };
-                    Some((entry, libc::pollfd { fd, events, revents: 0 }))
+                    Some((entry, PollFd { fd, events, revents: 0 }))
                 })
                 .unzip()
         };
-        let timeout = timeout_ms.clamp(-1, i32::MAX as i64) as libc::c_int;
-        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, timeout) };
+        let timeout = timeout_ms.clamp(-1, i32::MAX as i64) as i32;
+        let rc = wait(&mut poll_fds, timeout);
         if rc <= 0 {
             return 0;
         }
@@ -619,8 +677,8 @@ pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: 
             .filter(|(_, poll_fd)| poll_fd.revents != 0)
             .take(limit)
             .map(|(entry, poll_fd)| {
-                let readable = poll_fd.revents & libc::POLLIN != 0;
-                let writable = poll_fd.revents & libc::POLLOUT != 0;
+                let readable = poll_fd.revents & READABLE != 0;
+                let writable = poll_fd.revents & WRITE != 0;
                 let ready = match (readable, writable) {
                     (true, true) => 2,
                     (false, true) => 1,
@@ -644,7 +702,7 @@ pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: 
         count
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = loop_fd;
         let _ = max_events;
@@ -901,7 +959,7 @@ mod tests {
     }
 
     /// The events of one poll of `event_loop`: (handle, ready, token).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn poll_events(event_loop: i64, max_events: i64, timeout_ms: i64) -> Vec<(i64, i64, i64)> {
         (0..rt_event_loop_poll(event_loop, max_events, timeout_ms))
             .map(|index| {
@@ -915,7 +973,7 @@ mod tests {
     }
 
     /// A UDP socket with a datagram in it, so it stays readable.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn readable_udp() -> i64 {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -923,14 +981,14 @@ mod tests {
         register_udp_socket(socket)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn connected_pair() -> (i64, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         (register_tcp_stream(listener.accept().unwrap().0), peer)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_reports_the_ready_handles_with_their_tokens() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -964,7 +1022,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_poll_waits_for_its_timeout() {
         let idle = register_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -984,7 +1042,7 @@ mod tests {
         unregister_socket(idle);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_skips_closed_handles_and_refuses_to_register_them() {
         let closed = readable_udp();
@@ -994,13 +1052,14 @@ mod tests {
         assert!(rt_event_loop_register(event_loop, open, 0, 2, false));
         unregister_socket(closed);
         assert_eq!(poll_events(event_loop, 64, 5000), [(open, 0, 2)]);
+        assert_eq!(EVENT_LOOP_REGISTRY.lock().unwrap()[&event_loop].len(), 1);
         assert!(!rt_event_loop_register(event_loop, closed, 0, 3, false));
         assert!(!rt_event_loop_register(-1, open, 0, 3, false));
         rt_event_loop_close(event_loop);
         unregister_socket(open);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_reports_a_hangup_and_an_error_as_readable() {
         let (stream, peer) = connected_pair();
@@ -1026,7 +1085,7 @@ mod tests {
         rt_event_loop_close(event_loop);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_gives_every_ready_handle_its_turn() {
         let handles: Vec<i64> = (0..70).map(|_| readable_udp()).collect();
@@ -1047,7 +1106,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn event_loop_results_belong_to_the_polling_thread() {
         let handle = readable_udp();

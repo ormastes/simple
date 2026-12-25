@@ -92,6 +92,10 @@ int main(void) {
 }
 #else
 #include <sys/socket.h>
+#include <pthread.h>
+static void* poll_other_loop(void* loop) {
+    return (void*)(intptr_t)rt_event_loop_poll(*(int64_t*)loop, 8, 1000);
+}
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -108,6 +112,15 @@ int main(void) {
     CHECK(rt_event_loop_poll_get_fd(0) == sv[0] && rt_event_loop_poll_get_token(0) == 111);
     CHECK(rt_event_loop_poll(b, 8, 1000) == 1);
     CHECK(rt_event_loop_poll_get_token(0) == 222);
+    /* a poll in another thread leaves the events of this one alone */
+    pthread_t other;
+    void* found = NULL;
+    CHECK(pthread_create(&other, NULL, poll_other_loop, &a) == 0);
+    CHECK(pthread_join(other, &found) == 0 && (intptr_t)found == 1);
+    CHECK(rt_event_loop_poll_get_token(0) == 222);
+    /* a negative timeout waits without a limit; no room for events is none */
+    CHECK(rt_event_loop_poll(b, 8, -1) == 1);
+    CHECK(rt_event_loop_poll(b, 0, 1000) == 0);
     CHECK(rt_event_loop_deregister(a, sv[0]) == 1);
     CHECK(rt_event_loop_register(a, sv[0], 2, 333, 0) == 1);
     CHECK(rt_event_loop_poll(a, 8, 1000) == 1);

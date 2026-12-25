@@ -26134,8 +26134,8 @@ int rt_str_is_ascii_cached(RtCoreString* s) {
  * Token contract (shared with the Rust runtime and the interpreter): an event
  * for an fd with no registered token reports the fd itself as the token.
  * An error/hangup-only event (no EPOLLIN/EPOLLOUT) reports ready == 0 (Read).
- * The poll_results/poll_ready/poll_tokens getters below are process-wide
- * (the getter ABI has no loop argument): one in-flight poll at a time. */
+ * The poll_results/poll_ready/poll_tokens getters below give the last poll of
+ * the calling thread (the getter ABI has no loop argument). */
 typedef struct { int64_t token; int64_t set; } RtEvReg;
 typedef struct { int epfd; RtEvReg* regs; int64_t cap; } RtEvLoop;
 
@@ -26272,17 +26272,18 @@ bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     return ok;
 }
 
-SPL_BSS_SECTION("spl_poll") static int64_t poll_results[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_ready[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_tokens[256];
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
 
 int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms) {
     struct kevent events[256];
+    if (max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     struct timespec ts;
     ts.tv_sec = timeout_ms / 1000;
     ts.tv_nsec = (timeout_ms % 1000) * 1000000;
-    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, &ts);
+    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, timeout_ms < 0 ? NULL : &ts);
     if (n < 0) return 0;
     /* A mode-2 registration installs separate READ and WRITE filters; merge
      * both hits on one (fd, token) into a single ready == 2 entry, in
