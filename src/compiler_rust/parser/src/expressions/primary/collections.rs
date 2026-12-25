@@ -139,6 +139,7 @@ impl<'a> Parser<'a> {
             if let Some(lambda) = self.try_arrow_lambda_from_paren_list(std::slice::from_ref(&first))? {
                 return Ok(lambda);
             }
+            self.unparenthesized_logic_op = false;
             Ok(self.apply_paren_unit_suffix(first))
         }
     }

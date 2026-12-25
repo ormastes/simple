@@ -20,6 +20,17 @@ fn node_diverges(node: &Node) -> bool {
     }
 }
 
+fn bound_value_has_top_level_and_or(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or,
+            ..
+        } => true,
+        Expr::Coalesce { default, .. } => bound_value_has_top_level_and_or(default),
+        _ => false,
+    }
+}
+
 impl Parser<'_> {
     // === Variable Declarations ===
 
@@ -603,7 +614,21 @@ impl Parser<'_> {
             self.advance(); // consume let, val, or var
             let pattern = self.parse_pattern()?;
             self.expect(&TokenKind::Assign)?;
+            let value_start_span = self.current.span;
+            self.unparenthesized_logic_op = false;
             let expr = self.parse_expression()?;
+            let value_end = self.previous.span.end;
+            if self.unparenthesized_logic_op && bound_value_has_top_level_and_or(&expr) {
+                return Err(ParseError::syntax_error_with_span(
+                    "`and` / `or` after the value of `if val` / `while val` binds a truth value, not the payload; write `if val x = a:` and test b inside, or `val hit = a and b`",
+                    Span::new(
+                        value_start_span.start,
+                        value_end,
+                        value_start_span.line,
+                        value_start_span.column,
+                    ),
+                ));
+            }
             Ok((Some(pattern), expr))
         } else {
             Ok((None, self.parse_expression()?))

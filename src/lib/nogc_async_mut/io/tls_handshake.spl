@@ -74,6 +74,8 @@ use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simple
 
 val PRE_MASTER_SECRET_LEN: i64 = 48
 val VERIFY_DATA_LEN: i64 = 12
+val EXTENSION_TYPE_RENEGOTIATION_INFO: i64 = 65281          # 0xFF01 (RFC 5746)
+val CIPHER_TLS_EMPTY_RENEGOTIATION_INFO_SCSV: i64 = 255     # 0x00FF (RFC 5746)
 
 # One client may take this long for all its messages together.
 pub val TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10000
@@ -155,6 +157,17 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
         case EchDecision.NotPresent:
             pass_dn
 
+    # --- Secure renegotiation indication (RFC 5746 §3.6) ---
+    # This server never renegotiates, so an empty renegotiation_info extension
+    # in ServerHello is required whenever the client signals support via either
+    # TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) or extension 0xFF01 with empty
+    # renegotiated_connection ([0]). A non-empty 0xFF01 on an initial handshake
+    # must abort with handshake_failure.
+    val reneg_status = check_renegotiation_info(ch_cipher_suites, ch_extensions)
+    if reneg_status < 0:
+        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid renegotiation_info extension"))
+
     # --- ALPN negotiation (RFC 7301) ---
     # Empty when the client offered no ALPN extension, or offered only
     # protocols this server cannot serve.
@@ -170,7 +183,9 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     val server_random = generate_random(32)
 
     # --- 4. Build and send ServerHello ---
-    val sh_body = build_server_hello_bytes(TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn)
+    val sh_body = build_server_hello_bytes_with_reneg(
+        TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn, reneg_status > 0
+    )
     val sh_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO, sh_body)
     all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(sh_hs))
 
@@ -405,21 +420,25 @@ fn negotiate_cipher(client_ciphers: [i64]) -> i64:
     -1
 
 fn build_server_hello_bytes(version: i64, random: [i64], cipher_suite: i64, alpn: text) -> text:
+    """Construct the ServerHello body as wire bytes (without renegotiation_info)."""
+    build_server_hello_bytes_with_reneg(version, random, cipher_suite, alpn, false)
+
+fn build_server_hello_bytes_with_reneg(version: i64, random: [i64], cipher_suite: i64, alpn: text, send_reneg_info: bool) -> text:
     """Construct the ServerHello body as wire bytes.
 
     Format: version(2) + random(32) + session_id_len(1) + cipher_suite(2) +
             compression(1) [+ extensions]
 
-    When `alpn` is non-empty the selected protocol is echoed back in an ALPN
-    extension (RFC 7301 §3.1) — without that echo a client never considers
-    ALPN negotiated and keeps speaking HTTP/1.1.
+    Emits ALPN (RFC 7301 §3.1) when `alpn` is non-empty and empty
+    renegotiation_info (RFC 5746 §3.6, `ff 01 00 01 00`) when `send_reneg_info`
+    is true, combined under a single extensions length prefix.
     """
     var result = encode_u16_be(version)
     result = result + bytes_to_wire(random)
     result = result + encode_u8(0)
     result = result + encode_u16_be(cipher_suite)
     result = result + encode_u8(0)
-    result + build_alpn_extension_block(alpn)
+    result + build_server_hello_extensions(alpn, send_reneg_info)
 
 fn build_certificate_body(chain: TlsCertificateChain) -> text:
     """Build the Certificate handshake body.
@@ -518,6 +537,76 @@ fn negotiate_alpn(extensions: [i64]) -> text:
         return ""
 
     simpleos_http_select_alpn(parse_alpn_extension(ext_data))
+
+fn check_renegotiation_info(cipher_suites: [i64], extensions: [i64]) -> i64:
+    """Inspect ClientHello cipher suites and extensions for RFC 5746 support.
+
+    Returns:
+      1  if the client offered TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) or an
+         empty renegotiation_info extension (0xFF01 with body [0x00])
+      0  if neither was offered (legacy client)
+     -1  if a renegotiation_info extension (0xFF01) was present with a non-empty
+         or malformed body on an initial handshake (must abort with handshake_failure)
+    """
+    var has_scsv = false
+    var ci = 0
+    while ci < cipher_suites.len():
+        if cipher_suites[ci] == CIPHER_TLS_EMPTY_RENEGOTIATION_INFO_SCSV:
+            has_scsv = true
+            break
+        ci = ci + 1
+
+    var has_valid_ext = false
+    val ext_len = extensions.len()
+    if ext_len >= 4:
+        val total = (byte_at(extensions, 0) * 256) + byte_at(extensions, 1)
+        val end = 2 + total
+        if end <= ext_len:
+            var pos = 2
+            while pos + 4 <= end:
+                val ext_type = (byte_at(extensions, pos) * 256) + byte_at(extensions, pos + 1)
+                val ext_data_len = (byte_at(extensions, pos + 2) * 256) + byte_at(extensions, pos + 3)
+                pos = pos + 4
+                if pos + ext_data_len > end:
+                    break
+                if ext_type == EXTENSION_TYPE_RENEGOTIATION_INFO:
+                    if ext_data_len != 1 or byte_at(extensions, pos) != 0:
+                        return -1
+                    has_valid_ext = true
+                pos = pos + ext_data_len
+
+    if has_valid_ext or has_scsv:
+        return 1
+    0
+
+fn build_server_hello_extensions(alpn: text, send_reneg_info: bool) -> text:
+    """Build the combined ServerHello extensions block (RFC 5246 §7.4.1.3).
+
+    Includes ALPN (0x0010) when `alpn` is non-empty and empty
+    renegotiation_info (0xFF01, length 1, body 0x00) when `send_reneg_info` is
+    true. Returns "" when no extensions are included.
+    """
+    var ext_wire = ""
+    var ext_total_len: i64 = 0
+
+    val name_len = alpn.byte_len()
+    if name_len > 0:
+        var alpn_ext = encode_u16_be(EXTENSION_TYPE_ALPN)
+        alpn_ext = alpn_ext + encode_u16_be(name_len + 3)
+        alpn_ext = alpn_ext + encode_u16_be(name_len + 1)
+        alpn_ext = alpn_ext + encode_u8(name_len)
+        alpn_ext = alpn_ext + alpn
+        ext_wire = ext_wire + alpn_ext
+        ext_total_len = ext_total_len + name_len + 7
+
+    if send_reneg_info:
+        val reneg_ext = encode_u16_be(EXTENSION_TYPE_RENEGOTIATION_INFO) + encode_u16_be(1) + encode_u8(0)
+        ext_wire = ext_wire + reneg_ext
+        ext_total_len = ext_total_len + 5
+
+    if ext_total_len == 0:
+        return ""
+    encode_u16_be(ext_total_len) + ext_wire
 
 fn build_alpn_extension_block(protocol: text) -> text:
     """Build the ServerHello extensions block carrying the selected protocol.

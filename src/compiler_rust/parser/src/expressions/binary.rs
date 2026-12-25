@@ -61,6 +61,9 @@ macro_rules! parse_binary_multi {
                     self.advance();
                     self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
                     let right = self.$next_fn()?;
+                    if matches!(op, BinOp::And | BinOp::Or) {
+                        self.unparenthesized_logic_op = true;
+                    }
                     left = Expr::Binary {
                         op,
                         left: Box::new(left),
@@ -98,6 +101,9 @@ macro_rules! parse_binary_multi {
                         }
                         self.consume_leading_binary_operator()?;
                         let right = self.$next_fn()?;
+                        if matches!(op, BinOp::And | BinOp::Or) {
+                            self.unparenthesized_logic_op = true;
+                        }
                         left = Expr::Binary {
                             op,
                             left: Box::new(left),
