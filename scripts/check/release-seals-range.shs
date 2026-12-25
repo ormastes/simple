@@ -12,10 +12,12 @@
 #   1. the head of this workflow's last successful run on the branch (gh api);
 #   2. the event's `before` sha, with a warning annotation;
 #   3. the last 50 first-parent commits, with a warning annotation.
-# 2 and 3 are only for a branch with no successful run, or one whose last good
-# head is not an ancestor (a forced push). A lookup that fails, or answers
-# anything but a sha, is an ERROR: with `before` instead, a green run would move
-# the base past commits whose runs were cancelled.
+# 2 and 3 are only for a branch with no successful run. With `before` in any other
+# case a green run would move the base past commits whose runs were cancelled, so
+# these are an ERROR: a lookup that fails or answers neither a sha nor "none";
+# and a last good head that <head> does not descend from (a forced push), which
+# needs a manual run with --base. If <head> is itself an ancestor of the last
+# good head, that run judged it already, and only <head> is judged again.
 #
 # --base <sha> (workflow_dispatch) replaces all of this. It is the way out when a
 # commit can never be checked: the commits after the last good head up to <sha>
@@ -59,14 +61,16 @@ usable_base() {
 }
 
 # Head of the last successful run into $_last, empty when the API says there is
-# none. gh prints an error's body on stdout, so each try has its own output.
+# none, which it must say with a total_count of 0: no output is not an answer.
+# gh prints an error's body on stdout, so each try has its own output.
 last_success() { # repo branch
     _try=0; _last=""
     while :; do
         if _last=$(gh api -X GET "repos/$1/actions/workflows/release-seals.yml/runs" -f "branch=$2" \
             -f status=success -f per_page=1 \
-            --jq 'if .total_count == 0 then "" else .workflow_runs[0].head_sha // "malformed" end' 2>/dev/null); then
-            [ -z "$_last" ] || is_sha "$_last"
+            --jq 'if .total_count == 0 then "none" else .workflow_runs[0].head_sha // "malformed" end' 2>/dev/null); then
+            [ "$_last" != none ] || { _last=""; return 0; }
+            is_sha "$_last"
             return
         fi
         _try=$((_try + 1))
@@ -117,15 +121,17 @@ judge_range() { # head before branch repo work [base]
             say "skipped by the given base: $_skipped"; }
     elif usable_base "$_last" "$_head"; then
         _base=$_last; _from="last successful run"
+    elif [ -n "$_last" ]; then
+        usable_base "$_head" "$_last" ||
+            { say "ERROR — nothing was checked (head $_head does not descend from $_last, the head of the last successful run; start this workflow by hand with a base)"; return 2; }
+        _base=$_head; _from="this head, which the last successful run at $_last covers"
     else
-        _why="no successful run is recorded for $_branch"
-        [ -z "$_last" ] || _why="the last successful run's head is not an ancestor of $_head"
         if usable_base "$_before" "$_head"; then
             _base=$_before; _from="the push event"
         else
             _base=""; _from="last $LAST_N first-parent commits"
         fi
-        echo "::warning title=Release seals::base from $_from, because $_why; an earlier commit may be unchecked"
+        echo "::warning title=Release seals::base from $_from, because no successful run is recorded for $_branch; an earlier commit may be unchecked"
     fi
     if [ -z "$_base" ]; then
         git rev-list --first-parent --max-count="$LAST_N" "$_head" > "$_w/rev" || : > "$_w/rev"
@@ -249,7 +255,7 @@ CK
     api() { printf '%s\n' "$@" > "$_t/gh"; }
 
     c1=$(mk good); c2=$(mk good "$c1"); c3=$(mk red "$c2"); c4=$(mk red "$c3"); c5=$(mk good "$c4"); c6=$(mk good "$c5")
-    other=$(mk good-side "$c1"); ZERO=0000000000000000000000000000000000000000
+    other=$(mk good-side "$c1"); ZERO=0000000000000000000000000000000000000000; ONES=1111111111111111111111111111111111111111
     BODY='{"message":"Server Error","status":"502"}'; BASE_=""
 
     # base: the last successful run, every first-parent commit after it
@@ -270,11 +276,15 @@ CK
     api "1 $BODY"; : > "$_t/calls"
     expect all-tries-fail 2 "ERROR — nothing was checked (cannot read the last successful run on release/x; head $c6)" '!range:'
     [ "$(wc -l < "$_t/calls")" -eq 3 ] || { echo "selftest FAIL three-tries"; _fails=$((_fails + 1)); }
+    api "0 "; expect no-output 2 "ERROR — nothing was checked (cannot read the last" '!range:'
     api "0 malformed"; expect not-a-sha 2 "ERROR — nothing was checked (cannot read the last" '!range:'
-    api "0 "; expect no-success-yet 0 "range: 1 commit(s), $c5..$c6 (base from the push event)" "::warning title=Release seals::base from the push event, because no successful run"
-    api "0 $other"; expect not-an-ancestor 0 "range: 1 commit(s), $c5..$c6 (base from the push event)" "is not an ancestor"
-    BEFORE_=$ZERO; expect new-branch 0 "range: 6 commit(s), start..$c6 (base from last 50 first-parent commits)"
-    BEFORE_=$other; LAST_N=2; expect forced-push 0 "range: 2 commit(s), start..$c6"; LAST_N=50
+    api "0 none"; expect no-success-yet 0 "range: 1 commit(s), $c5..$c6 (base from the push event)" "::warning title=Release seals::base from the push event, because no successful run"
+    api "0 $other"; expect forced-push 2 "ERROR — nothing was checked (head $c6 does not descend from $other" "by hand with a base" '!range:'
+    api "0 $ONES"; expect forced-push-unknown 2 "does not descend from $ONES"
+    BASE_=$c5; expect forced-push-given-base 0 "range: 1 commit(s), $c5..$c6" "skipped by the given base: every commit up to $c5"; BASE_=""
+    api "0 $c6"; HEAD_=$c5; expect older-head 0 "range: 1 commit(s), $c5..$c5 (base from this head"; HEAD_=$c6
+    api "0 none"; BEFORE_=$ZERO; expect new-branch 0 "range: 6 commit(s), start..$c6 (base from last 50 first-parent commits)"
+    BEFORE_=$other; LAST_N=2; expect last-n 0 "range: 2 commit(s), start..$c6"; LAST_N=50
 
     # a merged side branch is one published commit
     api "0 $c6"; HEAD_=$(mk good "$c6" "$other")
@@ -286,7 +296,7 @@ CK
     # ... until a given base skips it, by name
     BASE_=$e1; expect given-base 0 "range: 1 commit(s), $e1..$HEAD_ (base from the given base)" "::warning title=Release seals::not judged, skipped by the given base: $e1" "PASS — 1 published"
     api "0 $c5"; expect given-base-lists-all 0 "skipped by the given base: $c6 $e1"
-    api "0 "; expect given-base-first-run 0 "skipped by the given base: every commit up to $e1"
+    api "0 none"; expect given-base-first-run 0 "skipped by the given base: every commit up to $e1"
     for _b in "$other" "$ZERO" "HEAD" "$c1;x"; do BASE_=$_b; expect "bad-base-$_b" 2 "ERROR — nothing was checked (the given base is not a commit" '!range:'; done
     BASE_=""; api "0 $c6"
     e2=$(mk silent "$c6"); HEAD_=$(mk good "$e2"); expect no-verdict 2 "$e2 not checked: exit 0:"
@@ -298,13 +308,13 @@ CK
     commit() { git add -A . && git commit -q -m x && git rev-parse HEAD; }
     printf 'bugs |id|\n    1\n' > doc/a.sdn; csm_seal_file doc/a.sdn crc32 > /dev/null; r1=$(commit)
     printf 'bugs |id|\n    2\n' > doc/a.sdn; r2=$(commit)
-    csm_seal_file doc/a.sdn crc32 > /dev/null; HEAD_=$(commit); api "0 "; BEFORE_=$ZERO
+    csm_seal_file doc/a.sdn crc32 > /dev/null; HEAD_=$(commit); api "0 none"; BEFORE_=$ZERO
     expect real-checker 0 "$r1 good:" "CORRUPT doc/a.sdn" "$r2 repaired: red, repaired by $HEAD_" "PASS — 3 published"
 
     # no head, or a clone that cannot show the history
     BEFORE_=""; _keep=$HEAD_
     HEAD_=$ZERO; expect zero-head 2 "ERROR — nothing was checked (head '$ZERO'"
-    HEAD_=1111111111111111111111111111111111111111; expect absent-head 2 "is not a commit here"
+    HEAD_=$ONES; expect absent-head 2 "is not a commit here"
     HEAD_=$_keep; echo "$HEAD_" > .git/shallow; expect shallow 2 "shallow clone: no base can be found for head $HEAD_"
 
     [ "$_fails" -eq 0 ] || { echo "FAIL — $_fails of $_n selftest case(s) failed"; exit 1; }
