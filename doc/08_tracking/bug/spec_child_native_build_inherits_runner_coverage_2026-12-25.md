@@ -1,6 +1,6 @@
 # A native build started by a spec inherits the runner coverage mode
 
-**Status:** open (repair in the same commit; close after landing)
+**Status:** closed (repaired and verified 2026-12-25)
 
 Row: `db/spec_child_native_build_inherits_runner_coverage_2026-12-25.sdn`.
 
