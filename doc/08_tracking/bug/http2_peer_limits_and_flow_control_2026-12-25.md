@@ -8,7 +8,7 @@ Follows `http_streams_limits_and_whole_requests_2026-12-25`. All results were me
 |---|---|---|
 | PING, SETTINGS, WINDOW_UPDATE, PRIORITY, RST_STREAM, unknown and empty DATA frames, and frames for a refused or ended stream | handled and answered without limit | more than 1000 in 10 seconds without an answered request between them: GOAWAY ENHANCE_YOUR_CALM |
 | the bodies of all open requests together | 100 times the limit of one | synchronous 32 MiB, asynchronous 20 MiB; the stream that goes above gets RST_STREAM ENHANCE_YOUR_CALM |
-| asynchronous: a request body above 65535 bytes | refused, as the stream never got its window back | taken up to the limit of HTTP/1.1 (10 MiB) |
+| asynchronous: a request body above 65535 bytes | refused, as the stream never got its window back | taken up to the limit of HTTP/1.1: `client_max_body_size` in the worker (1 MiB unless it is set); a larger one is refused as it arrives |
 | asynchronous: a complete request whose stream is refused before it is handled | handled, the answer is dropped | not handled |
 | a response body above the window of the client | sent whole | waits for WINDOW_UPDATE; the stream keeps its place meanwhile |
 | INITIAL_WINDOW_SIZE of the client | ignored | applies to new and open streams |

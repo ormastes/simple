@@ -28,6 +28,16 @@ fn request(stream_id: i64, name: text) -> [i64]:
         block.push(byte.to_i64())
     [0, 0, block.len() + 3, 1, 5, 0, 0, 0, stream_id] + block + [1, 1, 97]
 
+fn upload(stream_id: i64, count: i64) -> [i64]:
+    """POST /small with a body in two DATA frames, the second with one byte."""
+    var wire = request(stream_id, "small")
+    wire[4] = 4
+    wire[9] = 131
+    wire = wire + [0, (count - 1) / 256, (count - 1) % 256, 0, 0, 0, 0, 0, stream_id]
+    for index in 0..count - 1:
+        wire.push(120)
+    wire + [0, 0, 1, 0, 1, 0, 0, 0, stream_id, 120]
+
 fn first_bytes(values: [i64]) -> [u8]:
     PREFACE.bytes() + bytes_of(values)
 
@@ -47,6 +57,7 @@ fn with_client(check: fn(Worker, TcpStream)):
     config.listen_addr = listener.local_addr().unwrap()
     listener.close()
     config.http2 = true
+    config.client_max_body_size = 1000
     val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: ROOT, proxy_pass: "", middlewares: [])])
     match Worker.create(0, config, router, build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
         Ok(created):
@@ -73,8 +84,12 @@ fn turn(worker: Worker):
             w.handle_completion(op_id, result, i, current_time_ms())
 
 fn seen_by(worker: Worker, client: TcpStream) -> text:
-    """The frames the client gets, SETTINGS and PING left out, as "type:stream", DATA
-    with its length and GOAWAY with its code; "closed" at the end of the connection."""
+    """What the client gets apart from SETTINGS and PING."""
+    frames_for(worker, client).filter(\frame: not frame.starts_with("settings") and frame != "ping").join(" ")
+
+fn frames_for(worker: Worker, client: TcpStream) -> [text]:
+    """The frames the client gets as "type:stream", DATA with its length, SETTINGS with
+    its flags and GOAWAY with its code; "closed" at the end of the connection."""
     var wire: [u8] = []
     var open = true
     for pass_index in 0..40:
@@ -94,18 +109,39 @@ fn seen_by(worker: Worker, client: TcpStream) -> text:
             seen.push("goaway {wire[at + 16]}")
         elif kind == 0:
             seen.push("0:{wire[at + 8]}:{length}")
-        elif kind != 4 and kind != 6:
+        elif kind == 4:
+            seen.push("settings {wire[at + 4]}")
+        elif kind == 6:
+            seen.push("ping")
+        else:
             seen.push("{kind}:{wire[at + 8]}")
         at = at + 9 + length
     if not open:
         seen.push("closed")
-    seen.join(" ")
+    seen
 
 describe "the asynchronous worker with an HTTP/2 client":
     it "answers a request that comes together with the preface":
         with_client(\worker, client:
             client.write_all(first_bytes(SETTINGS + request(1, "small")))
             expect(seen_by(worker, client)).to_equal("1:1 0:1:5")
+        )
+
+    it "sends its SETTINGS once and first, then acknowledges those of the client":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS))
+            expect(frames_for(worker, client)).to_equal(["settings 0", "settings 1"])
+        )
+
+    it "takes a body up to client_max_body_size and refuses a larger one while it arrives":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + upload(1, 1000) + upload(3, 1001) + request(5, "small")))
+            val seen = seen_by(worker, client).split(" ")
+            expect(seen.contains("3:1")).to_equal(false)
+            expect(seen.contains("1:1")).to_equal(true)
+            expect(seen.contains("3:3")).to_equal(true)
+            expect(seen.contains("1:3")).to_equal(false)
+            expect(seen.contains("0:5:5")).to_equal(true)
         )
 
     it "sends answers and GOAWAY of one batch before it closes":
