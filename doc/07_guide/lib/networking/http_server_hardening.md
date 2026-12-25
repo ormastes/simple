@@ -74,10 +74,13 @@ scarce, also when it is the proxy's.
 An async handler needs a time limit of its own for what it waits for. The worker
 stops waiting for the handler after ten minutes and answers 503.
 
-Over HTTP/2 a handler can give 32 MiB in memory at most; the client gets 500
-above that. The size counts before compression, so a large text that would shrink
+A handler can give 32 MiB in memory at most, over HTTP/1.1 and HTTP/2; the client
+gets 500 above that. The size counts before compression, so a large text that would shrink
 is refused too. Serve larger answers from a file. A 503 does not say that nothing
 was done: the handler may have run, and its answer found no room.
+The answers that wait on all connections of a worker take 256 MiB at most. An answer
+below 16 KiB on HTTP/1.1 is not counted there; `max_connections` bounds those, at
+10000 connections up to 160 MiB more.
 
 ## Specs (evidence)
 
