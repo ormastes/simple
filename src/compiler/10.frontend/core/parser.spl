@@ -74,7 +74,7 @@ use compiler.core.types.{function_type_register, TYPE_FUNCTION_BASE, TYPE_FUNCTI
 use std.string_core.{char_code}
 
 # Import from split modules
-use compiler.frontend.core.parser_preprocessor (_pp_preprocess_conditionals, preprocess_conditionals)
+use compiler.frontend.core.parser_preprocessor (_pp_preprocess_conditionals, preprocess_conditionals, pp_condition_error)
 use compiler.frontend.core.parser_expr.{parse_expr, parse_assignment, parse_or, parse_and, parse_not}
 use compiler.frontend.core.parser_expr.{parse_comparison, parse_null_coalesce, parse_range}
 use compiler.frontend.core.parser_expr.{parse_addition, parse_multiplication, parse_unary, parse_postfix}
@@ -503,7 +503,7 @@ fn parser_init_with_path(source: text, path: text) -> ():
     # flat-AST cache restore) and parse_module* all enter here. Preprocessing
     # is idempotent -- directive lines become blank, so source already
     # selected (e.g. by the target-receipted frontend) passes through intact.
-    val selected_source = _pp_preprocess_conditionals(source)
+    val selected_source = parser_selected_source(source)
     parser_top_level_visibility_begin_source_v1(selected_source, path)
     lex_init_with_path(selected_source, path)
     parser_advance()
@@ -668,6 +668,15 @@ fn parser_error_at(line: i64, col: i64, msg: text) -> ():
     par_record_error(full)
     par_record_error_at(line, col, 1, msg, "", "")
     par_first_error_mirror_set(line, col, msg)
+
+# The source after conditional compilation. A faulty condition is a parse error
+# at its line; nothing is parsed then, so no further errors follow from it.
+fn parser_selected_source(source: text) -> text:
+    val selected = _pp_preprocess_conditionals(source)
+    val fault = pp_condition_error()
+    if fault.1 == "": return selected
+    parser_error_at(fault.0, 1, fault.1)
+    "\n"  # not "": for that the lexer reads the file itself
 
 # Append to the recorded-error list that backs parser_get_errors() and
 # parser_error_count(). `par_errors` was declared, replaced on init and exported,
@@ -1657,8 +1666,8 @@ fn parse_module_file(source: text, path: text) -> ():
     if par_state.par_struct_names == nil:
         par_state.par_struct_names = []
     par_state.par_had_error = false
-    val preprocessed = _pp_preprocess_conditionals(source)
     module_set_path(path)
+    val preprocessed = parser_selected_source(source)
     named_type_set_current_module(path)
     parser_collection_site_reset()
     lex_init_with_path(preprocessed, path)
