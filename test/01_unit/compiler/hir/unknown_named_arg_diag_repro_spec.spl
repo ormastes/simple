@@ -1,0 +1,55 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-COMPILER
+"""Reproducer for `unknown_named_argument_reported_as_missing_argument_2026-12-24`.
+
+`check_call_arity_by_symbol_id` previously reported `requires argument(s) b` for
+`f(a: 1, z: 2)` and `f(a: 1, a: 2)` (and likewise for methods) instead of naming
+the unknown argument `z` or duplicate argument `a`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+
+fn arity_errors(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "unknown_named_repro.spl", "unknown_named_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unknown_named_repro.spl")
+    val _hir = lowering.lower_module(ast)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+val FN_DECL: text = "fn f(a: i64, b: i64) -> i64:\n    a * 10 + b\n"
+val METHOD_DECL: text =
+    "struct S:\n" +
+    "    k: i64\n" +
+    "impl S:\n" +
+    "    fn m(a: i64, b: i64) -> i64:\n" +
+    "        self.k * 100 + a * 10 + b\n"
+
+describe "unknown and duplicate named argument diagnostics in HIR (repro)":
+    it "reports unknown named argument for a free function instead of missing argument":
+        val errs = arity_errors(FN_DECL + "fn main() -> i64:\n    f(a: 1, z: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("unknown named argument: z")
+        expect(errs[0].contains("requires argument(s)")).to_equal(false)
+
+    it "reports duplicate named argument for a free function instead of missing argument":
+        val errs = arity_errors(FN_DECL + "fn main() -> i64:\n    f(a: 1, a: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("duplicate named argument: a")
+        expect(errs[0].contains("requires argument(s)")).to_equal(false)
+
+    it "reports unknown named argument for an instance method instead of missing argument":
+        val errs = arity_errors(METHOD_DECL + "fn main() -> i64:\n    val s = S(k: 9)\n    s.m(a: 1, z: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("unknown named argument: z")
+        expect(errs[0].contains("requires argument(s)")).to_equal(false)
+
+    it "reports duplicate named argument for an instance method instead of missing argument":
+        val errs = arity_errors(METHOD_DECL + "fn main() -> i64:\n    val s = S(k: 9)\n    s.m(a: 1, a: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("duplicate named argument: a")
+        expect(errs[0].contains("requires argument(s)")).to_equal(false)
