@@ -319,6 +319,7 @@ impl FunctionContext {
             type_name_hint,
             trait_dispatch_owner: None,
             mutability,
+            borrowed_mut: false,
             inject,
             is_ghost,
         });

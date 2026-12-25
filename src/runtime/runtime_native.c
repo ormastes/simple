@@ -10497,6 +10497,24 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     exit(1);
 }
 
+/* Final values of `&mut` parameters, by parameter position: the callee leaves
+ * them right before it returns, the caller takes them before any other call.
+ * Twin: Rust runtime value/collections.rs. */
+#define RT_MUT_PARAM_MAX 64
+static _Thread_local int64_t rt_mut_param_values[RT_MUT_PARAM_MAX];
+
+static int64_t* rt_mut_param_slot(int64_t index) {
+    if (index < 0 || index >= RT_MUT_PARAM_MAX) {
+        fprintf(stderr, "Runtime error: a `&mut` parameter must be one of the first %d parameters.\n", RT_MUT_PARAM_MAX);
+        exit(70);
+    }
+    return &rt_mut_param_values[index];
+}
+
+void rt_mut_param_set(int64_t index, int64_t value) { *rt_mut_param_slot(index) = value; }
+
+int64_t rt_mut_param_take(int64_t index) { return *rt_mut_param_slot(index); }
+
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR
  * lowering (switch_operators_calls.spl). rt_string_to_int above requires an
  * ALREADY-tagged receiver (rt_core_as_string-checked, 0 otherwise) -- the

@@ -2038,6 +2038,192 @@ impl Lowerer {
         Ok(self.instantiate_generic_call(call, ret_ty))
     }
 
+    /// `f(place)` for a parameter `p: &mut T`: the callee leaves the final value
+    /// of `p` in the runtime's out slots, and the caller stores it into `place`
+    /// after the call. A list or a value struct needs none of this: the callee
+    /// writes the caller's own block.
+    pub(super) fn write_back_borrowed_args(&mut self, mut call: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let row = self.borrowed_params_of_call(&call);
+        // The position of the first argument among the callee's parameters.
+        let (first, args) = match &mut call.kind {
+            HirExprKind::Call { args, .. } => (0, args),
+            HirExprKind::MethodCall { args, .. } => (1, args),
+            _ => return call,
+        };
+        let mut stores = Vec::new();
+        for (index, (arg, borrowed)) in args.iter_mut().zip(row).enumerate() {
+            let Some(generic) = borrowed else {
+                continue;
+            };
+            let place = match &mut arg.kind {
+                HirExprKind::Ref(place) => place.as_mut(),
+                _ => arg,
+            };
+            if !generic && self.borrow_writes_in_place(place.ty) {
+                continue;
+            }
+            if let Some(target) = Self::place_again(place, ctx) {
+                let ty = target.ty;
+                stores.push(HirStmt::Assign {
+                    target,
+                    value: HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_mut_param_take".to_string(),
+                            args: vec![HirExpr {
+                                kind: HirExprKind::Integer((first + index) as i64),
+                                ty: TypeId::I64,
+                            }],
+                        },
+                        ty,
+                    },
+                });
+            }
+        }
+        if stores.is_empty() {
+            return call;
+        }
+        let ty = call.ty;
+        if ty == TypeId::VOID {
+            stores.insert(0, HirStmt::Expr(call));
+        } else {
+            let local_index = ctx.add_local(
+                format!("$borrowed_result_{}", ctx.locals.len()),
+                ty,
+                simple_parser::ast::Mutability::Immutable,
+            );
+            stores.insert(
+                0,
+                HirStmt::Let {
+                    local_index,
+                    ty,
+                    value: Some(call),
+                },
+            );
+            stores.push(HirStmt::Expr(HirExpr {
+                kind: HirExprKind::Local(local_index),
+                ty,
+            }));
+        }
+        HirExpr {
+            kind: HirExprKind::Block(stores),
+            ty,
+        }
+    }
+
+    /// The `&mut` parameters of the callee, one entry per argument (see
+    /// `fn_param_borrowed`). Empty for an extern function or an unknown callee.
+    fn borrowed_params_of_call(&mut self, call: &HirExpr) -> Vec<Option<bool>> {
+        match &call.kind {
+            HirExprKind::Call { func, args } => {
+                let HirExprKind::Global(symbol) = &func.kind else {
+                    return Vec::new();
+                };
+                if self.extern_fn_names.contains(symbol) {
+                    return Vec::new();
+                }
+                if let Some(row) = self.fn_param_borrowed.get(symbol) {
+                    return row.clone();
+                }
+                if let Some(row) = self.method_param_borrowed.get(symbol) {
+                    let mut row = row.clone();
+                    // An instance method called by name takes `self` first.
+                    if args.len() == row.len() + 1 {
+                        row.insert(0, None);
+                    }
+                    return row;
+                }
+                match self.global_fn_value_type(func).and_then(|ty| self.module.types.get(ty)).cloned() {
+                    Some(HirType::Function { params, .. }) => params
+                        .into_iter()
+                        .map(|param| Some(self.borrowed_mut_inner(param)? == TypeId::ANY))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+            HirExprKind::MethodCall { receiver, method, .. } => {
+                let mut owner = receiver.ty;
+                while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
+                    owner = *inner;
+                }
+                let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(owner) else {
+                    return Vec::new();
+                };
+                let bare = name.rsplit('.').next().unwrap_or(name);
+                self.method_param_borrowed
+                    .get(&format!("{bare}.{method}"))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A list or a value struct: the callee's parameter is the caller's block.
+    fn borrow_writes_in_place(&self, ty: TypeId) -> bool {
+        match self.module.types.get(ty) {
+            Some(HirType::Array { .. }) => true,
+            Some(HirType::Struct { name, .. }) => self.module.type_is_value_kind(name) == Some(true),
+            _ => false,
+        }
+    }
+
+    /// `place` once more, as the target of a store after the call. An index is
+    /// evaluated once: `place` keeps its value in a local. `None` when `place`
+    /// is no variable, field or element.
+    fn place_again(place: &mut HirExpr, ctx: &mut FunctionContext) -> Option<HirExpr> {
+        let ty = place.ty;
+        let kind = match &mut place.kind {
+            HirExprKind::Local(_) | HirExprKind::Global(_) => return Some(place.clone()),
+            HirExprKind::FieldAccess { receiver, field_index } => HirExprKind::FieldAccess {
+                receiver: Box::new(Self::place_again(receiver, ctx)?),
+                field_index: *field_index,
+            },
+            HirExprKind::Index { receiver, index } => {
+                let receiver = Box::new(Self::place_again(receiver, ctx)?);
+                if !matches!(index.kind, HirExprKind::Integer(_) | HirExprKind::String(_)) {
+                    let index_ty = index.ty;
+                    let local_idx = ctx.add_local(
+                        format!("$borrowed_index_{}", ctx.locals.len()),
+                        index_ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let value = std::mem::replace(
+                        index.as_mut(),
+                        HirExpr {
+                            kind: HirExprKind::Nil,
+                            ty: TypeId::NIL,
+                        },
+                    );
+                    let local = HirExpr {
+                        kind: HirExprKind::Local(local_idx),
+                        ty: index_ty,
+                    };
+                    **index = HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(value),
+                            body: Box::new(local.clone()),
+                        },
+                        ty: index_ty,
+                    };
+                    return Some(HirExpr {
+                        kind: HirExprKind::Index {
+                            receiver,
+                            index: Box::new(local),
+                        },
+                        ty,
+                    });
+                }
+                HirExprKind::Index {
+                    receiver,
+                    index: index.clone(),
+                }
+            }
+            _ => return None,
+        };
+        Some(HirExpr { kind, ty })
+    }
+
     /// Check only proven optional locals at their final argument position.
     /// An immutable match binding or local can carry an absent value even
     /// when the enclosing variant matched. Guarded views use the payload.

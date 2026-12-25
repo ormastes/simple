@@ -697,6 +697,7 @@ impl Lowerer {
                 type_name_hint: None,
                 trait_dispatch_owner: None,
                 mutability: ast::Mutability::Immutable,
+                borrowed_mut: false,
                 inject: false,
                 is_ghost: false,
             })
@@ -1971,6 +1972,12 @@ impl Lowerer {
         if is_static {
             self.static_method_names.insert(key.clone());
         }
+        let borrowed = Self::borrowed_param_row(user_params, &[]);
+        let borrowed = match self.method_param_borrowed.get(&key) {
+            Some(existing) if *existing != borrowed => Vec::new(),
+            _ => borrowed,
+        };
+        self.method_param_borrowed.insert(key.clone(), borrowed);
         let array_row = self.numeric_array_param_row(user_params);
         let array_row = match self.method_param_array_elems.get(&key) {
             Some(existing) if *existing != array_row => Vec::new(),
@@ -1997,6 +2004,29 @@ impl Lowerer {
                 self.method_param_trait_slots.insert(key, trait_row);
             }
         }
+    }
+
+    /// One entry per parameter: `Some(generic)` for `&mut T` and `mut T`
+    /// types, `generic` when `T` is one of `generics`.
+    fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
+        use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
+        if params.iter().any(|p| p.variadic) {
+            return Vec::new();
+        }
+        params
+            .iter()
+            .map(|p| match p.ty.as_ref()? {
+                Type::Pointer {
+                    kind: PointerKind::BorrowMut,
+                    inner,
+                }
+                | Type::Capability {
+                    capability: ReferenceCapability::Exclusive,
+                    inner,
+                } => Some(matches!(inner.as_ref(), Type::Simple(name) if generics.contains(name))),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn merge_fn_param_signature_rows(
@@ -2048,6 +2078,8 @@ impl Lowerer {
                 // `lower_call`'s static bool-argument admission.
                 let array_row = self.numeric_array_param_row(&f.params);
                 self.fn_param_array_elems.insert(symbol.clone(), array_row);
+                self.fn_param_borrowed
+                    .insert(symbol.clone(), Self::borrowed_param_row(&f.params, &f.generic_params));
                 self.fn_param_type_names.insert(
                     symbol.clone(),
                     if f.params.iter().any(|p| p.variadic) {

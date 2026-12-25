@@ -159,6 +159,10 @@ contain itself (`struct Node: kids: [Node]`) is replaced only by a value that
 surely does not hold the parameter: literals, constructors, and the parameter's
 own fields and elements. Anything else is the error `E-MUT-PARAM-SELF`.
 
+Assigning to a `&mut` parameter replaces the caller's value, for every type. The
+self-hosted compiler does not do that for every type yet; until then its warning
+`W-MUT-PARAM-REPLACE` names the places where the value is lost.
+
 After transferring an isolated value, read it through its new owner.
 
 ```sdoctest:tag=example-ownership-move

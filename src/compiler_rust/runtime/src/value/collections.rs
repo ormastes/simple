@@ -8028,6 +8028,32 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
     std::process::exit(1);
 }
 
+thread_local! {
+    /// Final values of `&mut` parameters, by parameter position.
+    static MUT_PARAM_VALUES: std::cell::RefCell<Vec<RuntimeValue>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The callee leaves the final value of its `&mut` parameter `index`, right
+/// before it returns. The caller takes it before any other call.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_set(index: i64, value: RuntimeValue) {
+    MUT_PARAM_VALUES.with(|cell| {
+        let mut values = cell.borrow_mut();
+        let index = index as usize;
+        if values.len() <= index {
+            values.resize(index + 1, RuntimeValue::NIL);
+        }
+        values[index] = value;
+    });
+}
+
+/// The value left by `rt_mut_param_set`. Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_mut_param_take(index: i64) -> RuntimeValue {
+    MUT_PARAM_VALUES.with(|cell| cell.borrow().get(index as usize).copied().unwrap_or(RuntimeValue::NIL))
+}
+
 /// Task #118 canonical `int(text)` semantics: a TOTAL, non-erroring,
 /// leading-numeric-prefix parse — never fails. Skips leading whitespace, an
 /// optional `+`/`-` sign, then reads the longest run of leading ASCII

@@ -30,7 +30,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Argument, AssignOp, Block, Expr, FunctionDef, MatchArm, Module, MoveMode, Node, Parameter, Pattern,
+    Argument, AssignOp, Block, Expr, FunctionDef, MatchArm, Module, MoveMode, Node, Parameter, Pattern, PointerKind,
     ReferenceCapability, Type,
 };
 
@@ -110,9 +110,9 @@ impl CaptureMutation {
     }
 }
 
-/// `Some` for `mut r: T` and `r: mut T`, whose replacement `r = v` the caller of
-/// compiled code does not see; true inside for a list, which `r += [v]` extends
-/// in place. `r: mut i64` (also floats, bool, char) passes an address and `self`
+/// `Some` for `mut r: T`, `r: mut T` and `r: &mut T`, whose replacement `r = v`
+/// the self-hosted compiler does not hand to the caller; true inside for a
+/// list, which `r += [v]` extends in place. `r: mut i64` (also floats, bool, char) passes an address and `self`
 /// has its own rules.
 fn replaceable_mut_parameter(p: &Parameter) -> Option<bool> {
     if p.name == "self" {
@@ -120,10 +120,16 @@ fn replaceable_mut_parameter(p: &Parameter) -> Option<bool> {
     }
     let is_list = |ty: &Type| matches!(ty, Type::Array { .. });
     match &p.ty {
-        Some(Type::Capability {
-            capability: ReferenceCapability::Exclusive,
-            inner,
-        }) => match inner.as_ref() {
+        Some(
+            Type::Capability {
+                capability: ReferenceCapability::Exclusive,
+                inner,
+            }
+            | Type::Pointer {
+                kind: PointerKind::BorrowMut,
+                inner,
+            },
+        ) => match inner.as_ref() {
             Type::Simple(name)
                 if matches!(
                     name.as_str(),
@@ -222,7 +228,7 @@ pub fn warnings(module: &Module) -> Vec<String> {
             n => format!("; {n} more in this file"),
         };
         lines.push(format!(
-            "warning[W-MUT-PARAM-REPLACE]: `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {line}{more})"
+            "warning[W-MUT-PARAM-REPLACE]: `{name} = ...` replaces a `mut` parameter, and the caller does not see it in code of the self-hosted compiler: return the value and assign it at the call (line {line}{more})"
         ));
     }
     lines
@@ -756,6 +762,7 @@ mod tests {
         }
         for src in [
             "fn put(r: mut [i64]):\n    r = [9]\n",
+            "fn put(r: &mut [i64]):\n    r = [9]\n",
             "fn put(mut r: [i64], other: [i64]):\n    r = other.push(9)\n",
             "fn put(mut r: text):\n    r += \"9\"\n",
         ] {
@@ -798,6 +805,6 @@ mod tests {
     fn replaced_mut_parameters_share_one_line_per_file() {
         let src = "fn put(mut a: i64, mut b: i64):\n    a = 1\n    b = 2\n    b = 3\n";
         let lines = warnings(&Parser::new(src).parse().expect("parse"));
-        assert_eq!(lines, vec!["warning[W-MUT-PARAM-REPLACE]: `a = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line 2; 2 more in this file)".to_string()]);
+        assert_eq!(lines, vec!["warning[W-MUT-PARAM-REPLACE]: `a = ...` replaces a `mut` parameter, and the caller does not see it in code of the self-hosted compiler: return the value and assign it at the call (line 2; 2 more in this file)".to_string()]);
     }
 }
