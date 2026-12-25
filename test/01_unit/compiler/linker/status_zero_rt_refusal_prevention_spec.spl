@@ -1,0 +1,84 @@
+# @cover src/compiler/70.backend/backend/simpleos_native_symbols.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_guards.spl
+# @cover src/lib/nogc_sync_mut/terminal/credential/config_parser.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `status_zero_callers_left_alone_2026-12-23`.
+
+Guards Mach-O leading-underscore matching, cross-caller refusal completeness,
+absence of refused symbols from the SimpleOS fabricated-rt baseline, and
+end-to-end atomic config write permissions.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{process_run, file_read, file_write, file_delete, file_exists, dir_create_all, getpid, host_os}
+use compiler.backend.simpleos_native_symbols.{
+    status_zero_refused_rt_symbols_v1,
+    status_zero_refused_rt_symbol_v1
+}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_fabricated_rt_stubs}
+use std.terminal.credential.config_parser.{config_write_atomic}
+
+describe "status-zero runtime symbol refusal boundaries (prevention)":
+    it "matches leading-underscore Mach-O symbol names and never false-positives on unrelated rt_*":
+        for sym in status_zero_refused_rt_symbols_v1():
+            expect(status_zero_refused_rt_symbol_v1("_" + sym)).to_equal(true)
+        expect(status_zero_refused_rt_symbol_v1("rt_array_new")).to_equal(false)
+        expect(status_zero_refused_rt_symbol_v1("rt_simd_detect_profile")).to_equal(false)
+
+    it "keeps all status-zero symbols absent from config/simpleos_fabricated_rt_baseline.sdn":
+        if file_exists("config/simpleos_fabricated_rt_baseline.sdn"):
+            val baseline = file_read("config/simpleos_fabricated_rt_baseline.sdn")
+            for sym in status_zero_refused_rt_symbols_v1():
+                expect(baseline.contains(sym)).to_equal(false)
+
+    it "writes new plain and encrypted configs atomically with readable non-zero modes":
+        val dir = "/tmp/status_zero_cfg_prev_{getpid()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val plain_path = "{dir}/plain.sdn"
+        val secret_path = "{dir}/secret.sdn"
+        file_delete(plain_path)
+        file_delete(secret_path)
+        expect(config_write_atomic(plain_path, "terminals\n  demo\n    kind: ssh\n")).to_equal(true)
+        expect(config_write_atomic(secret_path, "terminals\n  demo\n    password: encrypted:v2:abc\n")).to_equal(true)
+        expect(file_read(plain_path).contains("kind: ssh")).to_equal(true)
+        expect(file_read(secret_path).contains("encrypted:v2:abc")).to_equal(true)
+        file_delete(plain_path)
+        file_delete(secret_path)
+
+    if host_os() != "linux":
+        skip("reports all missing status-zero symbols across multiple callers in one link refusal", "ELF object compilation uses host cc on Linux")
+    else:
+        it "reports all missing status-zero symbols across multiple callers in one link refusal":
+            val dir = "/tmp/status_zero_refusal_prev_{getpid()}"
+            expect(dir_create_all(dir)).to_equal(true)
+            val c_path = "{dir}/multi.c"
+            val o_path = "{dir}/multi.o"
+            val real_c = "{dir}/real.c"
+            val real_o = "{dir}/real.o"
+            val c_src = "extern long rt_linux_group_parent_release_v1(long);\n" +
+                "extern long rt_process_validate_piped_ref_v1(long, long);\n" +
+                "extern long rt_process_validate_byte_endpoint_v1(long);\n" +
+                "extern long rt_windows_private_publish_v1(long, long, long);\n" +
+                "extern long rt_sosix_directory_pair_check_v1(long, long);\n" +
+                "extern long rt_file_mode(long);\n" +
+                "long entry(void) { return rt_linux_group_parent_release_v1(1) + rt_process_validate_piped_ref_v1(1, 2) + rt_process_validate_byte_endpoint_v1(1) + rt_windows_private_publish_v1(1, 2, 3) + rt_sosix_directory_pair_check_v1(1, 2) + rt_file_mode(1); }\n"
+            expect(file_write(c_path, c_src)).to_equal(true)
+            expect(file_write(real_c, "int unrelated_real(void) { return 7; }\n")).to_equal(true)
+            val (_o1, _e1, rc1) = process_run("cc", ["-c", c_path, "-o", o_path])
+            val (_o2, _e2, rc2) = process_run("cc", ["-c", real_c, "-o", real_o])
+            expect(rc1).to_equal(0)
+            expect(rc2).to_equal(0)
+            val verdict = simpleos_check_no_fabricated_rt_stubs("multi_entry.elf", [o_path], [real_o])
+            file_delete(c_path)
+            file_delete(o_path)
+            file_delete(real_c)
+            file_delete(real_o)
+            expect(verdict.is_err()).to_equal(true)
+            val msg = verdict.unwrap_err()
+            expect(msg.contains("rt_linux_group_parent_release_v1")).to_equal(true)
+            expect(msg.contains("rt_process_validate_piped_ref_v1")).to_equal(true)
+            expect(msg.contains("rt_process_validate_byte_endpoint_v1")).to_equal(true)
+            expect(msg.contains("rt_windows_private_publish_v1")).to_equal(true)
+            expect(msg.contains("rt_sosix_directory_pair_check_v1")).to_equal(true)
+            expect(msg.contains("rt_file_mode")).to_equal(true)

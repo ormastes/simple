@@ -9,23 +9,70 @@ use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1, backend_value_result_v1, backend_value_string_v1, backend_dict_key_encode_v1}
-use compiler.backend.env.{EvalContext, ResolvedBinding}
+use compiler.backend.env.{EvalContext, ResolvedBinding, UntypedSources, env_is_float}
 use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
-use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_method_key, interp_value_type_identity, interp_builds_wide_elements, interp_float_place, interp_holds_float, interp_narrow_init, interp_narrow_to_slot, interp_may_need_narrowing, interp_scalar_result_mismatch_v1, interp_scalar_type_name_v1}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_present, interp_present_inner, interp_type_keeps_option}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.backend.interpreter_optional.{interp_absent, interp_declared_variant, hir_type_is_unsigned_v1, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_into, interp_open_present, interp_present_inner, interp_type_is_any, interp_type_keeps_option}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
     resolve_sym_name,
     interp_enum_discriminant_raw,
     interp_hir_expr_unsigned_ctx,
+    interp_is_uninit_marker_init,
     interp_u64_to_text
 }
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
+
+fn interp_untyped_sources(module: HirModule) -> UntypedSources:
+    var out = UntypedSources(values: {}, lists: {})
+    for f in module.functions.values():
+        var work: [HirNode] = hir_children_of_block(f.body)
+        while work.len() > 0:
+            val node: HirNode = work.pop().unwrap()
+            match node:
+                case HirNode.Expr(e):
+                    match e.kind:
+                        case HirExprKind.MatchCase(subject, arms):
+                            for arm in arms:
+                                match arm.pattern.kind:
+                                    case HirPatternKind.Binding(symbol, _): out.values[symbol.id] = subject
+                                    case _: ()
+                        case HirExprKind.For(symbol, iterated, _, _): out.lists[symbol.id] = iterated
+                        case _: ()
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(symbol, declared, init):
+                            match declared.kind:
+                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: out.values[symbol.id] = init
+                                case _: ()
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node): work.push(child)
+    out
+
+# The slot the argument `at` goes to; -1 when a name or a `..base` before it
+# leaves that to the call.
+fn interp_slot_index(names: [text], args: [HirCallArg], at: i64) -> i64:
+    if args[at].has_name and args[at].name != "": return names.index_of(args[at].name) ?? -1
+    for i in 0..at + 1:
+        val is_spread = match args[i].value.kind:
+            case HirExprKind.Range(from, _, _, _): from.is_none()
+            case _: false
+        if is_spread or args[i].has_name: return -1
+    if at < names.len(): at else: -1
+
+# The words of rt_typed_f64_store_type_trap (runtime_native.c).
+pub fn interp_float_store_refusal(element: HirType) -> text?:
+    match element.kind:
+        case HirTypeKind.Float(bits): Some("f{bits} array store: only a float can be stored into a packed [f{bits}] array (an integer is not converted). Refusing to store another type.")
+        case _: None
 
 # Depth of receiver write-backs in progress (write_back of a mutating method
 # such as `self.f.push(x)`). A plain `fn` frame may then rebind its local
@@ -359,6 +406,15 @@ fn _interp_slice_elems(elems: [Value], lo: i64, hi: i64) -> [Value]:
         sliced = sliced.push(elems[si])
         si = si + 1
     sliced
+
+fn interp_int_meets_float(value: Value, slot: HirType) -> bool:
+    match slot.kind:
+        case HirTypeKind.Float(_):
+            match value:
+                case Value.Int(_): true
+                case Value.Option(_): true
+                case _: false
+        case _: false
 
 impl InterpreterBackendImpl:
     fn copyout_computed_index(e: HirExpr) -> bool:
@@ -747,15 +803,27 @@ impl InterpreterBackendImpl:
                 pos_i = pos_i + 1
             if fname != "" and i < n_vals:
                 var slot_type: HirType? = None
+                var held = arg_values[i]
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_
                     if df_chk.name == fname:
+                        if interp_is_option(held) or interp_absent(held):
+                            match interp_open_into(held, df_chk.type_, ctx, arg_t.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): held = opened
                         match self.check_narrow_slot(arg_t.value, df_chk.type_, ctx):
                             case Err(e): return Some(Err(e))
                             case Ok(narrow):
                                 if narrow: slot_type = Some(df_chk.type_)
+                        match held:
+                            case Value.Float(_): ()
+                            case _:
+                                if env_is_float(df_chk.type_):
+                                    val stopped = interp_float_place(held, df_chk.type_)
+                                    if stopped.is_err(): return Some(stopped)
+                                    held = stopped.unwrap()
                         break
-                fields[fname] = if slot_type.is_some(): interp_narrow_init(arg_t.value, arg_values[i], slot_type.unwrap()) else: arg_values[i]
+                fields[fname] = if slot_type.is_some(): interp_narrow_init(arg_t.value, held, slot_type.unwrap()) else: held
             i = i + 1
         # A field the call omits takes its declared default, evaluated in the
         # declaring module (ctx is already that module's for an imported type).
@@ -771,7 +839,15 @@ impl InterpreterBackendImpl:
                 val default_value = self.eval_expr(dfield.default, ctx)
                 ctx.env.leave_module()
                 match default_value:
-                    case Ok(dv): fields[dfield.name] = interp_narrow_init(dfield.default, dv, dfield.type_)
+                    case Ok(dv):
+                        var raw_dv = dv
+                        if (interp_is_option(raw_dv) or interp_absent(raw_dv)) and not interp_is_uninit_marker_init(dfield.default):
+                            match interp_open_into(raw_dv, dfield.type_, ctx, dfield.default.span):
+                                case Err(e): return Some(Err(e))
+                                case Ok(opened): raw_dv = opened
+                        val stopped = interp_float_place(raw_dv, dfield.type_)
+                        if stopped.is_err(): return Some(stopped)
+                        fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), dfield.type_)
                     case Err(e): return Some(Err(e))
         # `ctx` is the declaring module's here, for an imported type too.
         val identity = interp_type_identity(type_name, "", ctx)
@@ -1250,6 +1326,62 @@ impl InterpreterBackendImpl:
                     return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
         []
 
+    fn index_store_value(target: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+        """`value` as the element that `target`, an `xs[i]`, stores."""
+        match target.kind:
+            case HirExprKind.Index(base, _):
+                if not self.list_may_check(base, value, ctx):
+                    return Ok(value)
+                if val declared = self.resolve_assign_slot_type(base, ctx):
+                    match declared.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            if env_is_float(element) and self.list_refuses(init, value, ctx): self.reach_place(target, ctx)?
+                            return self.value_for_element(init, value, element, ctx, target.span)
+                        case _: ()
+                Ok(value)
+            case _: Ok(value)
+
+    fn list_may_check(list: HirExpr, value: Value, ctx: EvalContext) -> bool:
+        """Whether the list `list` may refuse or change `value`; decided by the
+        name of its variable or field (Environment.place_checks)."""
+        match list.kind:
+            case HirExprKind.Index(base, _): self.list_may_check(base, value, ctx)
+            case HirExprKind.Field(_, name, _):
+                self.note_members(ctx)
+                ctx.env.member_checks(name, value)
+            case _:
+                val name = _interp_plain_var_name(list, ctx)
+                name == "" or ctx.env.place_checks(name, value)
+
+    fn list_refuses(init: HirExpr, value: Value, ctx: EvalContext) -> bool:
+        match value:
+            case Value.String(_) | Value.Bool(_) | Value.Nil: true
+            case Value.Int(_): self.expr_is_any(init, ctx)
+            case _: false
+
+    fn reach_place(target: HirExpr, ctx: EvalContext) -> Result<(), BackendError>:
+        """Run the owner and the index of `target` before a store that ends the
+        program, as compiled code does: an index out of range is the error then."""
+        match target.kind:
+            case HirExprKind.Field(base, _, _): self.eval_expr(base, ctx)?
+            case HirExprKind.Index(base, index):
+                match self.deref_value(self.eval_expr(base, ctx)?, ctx):
+                    case Value.Array(held):
+                        match self.eval_expr(index, ctx)?:
+                            case Value.Int(at): _interp_index_elems(held, at, "array index out of bounds", target.span)?
+                            case _: ()
+                    case _: self.eval_expr(index, ctx)?
+            case _: ()
+        Ok(())
+
+    fn stored_float(target: HirExpr, value: HirExpr, held: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+        """`held` as `target` stores it when that is declared f64 or f32."""
+        if self.assigns_float(target, value, ctx):
+            if val place = self.assigned_place(target, ctx):
+                if env_is_float(place) and not held.is_int(): self.reach_place(target, ctx)?
+                return interp_float_place(held, place)
+        Ok(held)
+
     fn resolve_field_declared_type(fbase: HirExpr, ffield: text, ctx: EvalContext) -> HirType?:
         var owner_name = ""
         if val base_ty = self.resolve_assign_slot_type(fbase, ctx):
@@ -1345,6 +1477,300 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn expr_is_any(e: HirExpr, ctx: EvalContext) -> bool:
+        """Whether the static type of `e` is `any`. Lowering leaves many nodes
+        without a type; a node that nothing marks as `any` answers false."""
+        if not rt_heap_ref_wellformed(e):
+            return false
+        if e.has_type_:
+            match e.type_.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return interp_type_is_any(e.type_)
+        if val slot = self.resolve_assign_slot_type(e, ctx):
+            return interp_type_is_any(slot)
+        match e.kind:
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
+                if val declared = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    match declared.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                        case _: return interp_type_is_any(declared)
+                self.source_is_any(sym.id, ctx)
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): self.fn_returns_any(name, ctx)
+                    case HirExprKind.Var(sym): self.fn_returns_any(resolve_sym_name(sym, ctx), ctx)
+                    case _: false
+            case HirExprKind.MethodCall(base, _, _, _) | HirExprKind.Index(base, _): self.expr_holds_any(base, ctx)
+            case HirExprKind.Field(base, _, _) | HirExprKind.Unwrap(base): self.expr_is_any(base, ctx)
+            case HirExprKind.Unary(_, operand): self.expr_is_any(operand, ctx)
+            case HirExprKind.Binary(_, left, right) | HirExprKind.NullCoalesce(left, right): self.expr_is_any(left, ctx) or self.expr_is_any(right, ctx)
+            case _: false
+
+    fn source_is_any(id: i64, ctx: EvalContext) -> bool:
+        """Whether the variable `id`, which lowering left without a type, takes
+        its value from an `any`: its initializer, the subject of its match or the
+        list of its loop. The code of a module is searched once, on first need."""
+        if not ctx.env.untyped_sources.contains(ctx.module.name):
+            ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+        val sources = ctx.env.untyped_sources[ctx.module.name]
+        if val source = sources.values.get(id): return self.expr_is_any(source, ctx)
+        if val iterated = sources.lists.get(id): return self.expr_holds_any(iterated, ctx)
+        false
+
+    fn fn_returns_any(name: text, ctx: EvalContext) -> bool:
+        if val callee = self.resolve_function_by_name(name, ctx):
+            return interp_type_is_any(callee.return_type)
+        false
+
+    fn expr_holds_any(e: HirExpr, ctx: EvalContext) -> bool:
+        """Whether `e` is `any`, or a list or dict of `any`."""
+        if val slot = self.resolve_assign_slot_type(e, ctx):
+            match slot.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): return interp_type_is_any(element)
+                case _: ()
+        self.expr_is_any(e, ctx)
+
+    fn value_for_element(init: HirExpr, value: Value, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`value`, written as `init`, as an element of a list of `element`. In a
+        list of a number type or bool a value of another type is a type error;
+        only an integer that is not hidden in `any` widens to a float."""
+        val from_any = interp_int_meets_float(value, element) and self.expr_is_any(init, ctx)
+        self.checked_element(value, init, from_any, element, ctx, span)
+
+    fn checked_element(value: Value, init: HirExpr, from_any: bool, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        match element.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+            case _:
+                val opened_elem = if interp_is_option(value) or interp_absent(value): interp_open_into(value, element, ctx, span)? else: value
+                return Ok(if interp_may_need_narrowing(init, opened_elem): interp_narrow_init(init, opened_elem, element) else: opened_elem)
+        val plain = if interp_is_option(value): interp_open_into(value, element, ctx, span)? else: value
+        val widens = match plain:
+            case Value.Int(_): interp_int_meets_float(plain, element)
+            case _: false
+        if (if widens: from_any else: interp_scalar_result_mismatch_v1(plain, element)):
+            if val refusal = interp_float_store_refusal(element):
+                # Compiled code ends here too: the same line, the same status.
+                eprint("Runtime error: {refusal}")
+                return Err(BackendError.control_flow("exit", Some(Value.Int(70))))
+            return Err(BackendError.type_error("a list of {interp_scalar_type_name_v1(element)} cannot hold a value of type {plain.type_name()}", Some(span)))
+        if widens:
+            return self.eval_cast_written(plain, interp_hir_expr_unsigned_ctx(init, ctx), element, span)
+        Ok(interp_narrow_to_slot(plain, element))
+
+    fn value_for_list(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`value` as an element of the array type `receiver` is declared with."""
+        if not self.list_may_check(receiver, value, ctx):
+            return Ok(value)
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return self.value_for_element(init, value, element, ctx, span)
+                case _: ()
+        Ok(value)
+
+    fn values_for_list(receiver: HirExpr, source: HirExpr, values: [Value], ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+        """The elements of `source` as elements of the array `receiver`: a list
+        of integers does not join a list of floats."""
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return self.values_for_element(source, values, element, ctx, span)
+                case _: ()
+        Ok(values)
+
+    fn span_for_list(receiver: HirExpr, source: HirExpr, values: [Value], from: i64, count: i64, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+        """The `count` elements of `values` at `from`, a span inside it, as
+        elements of the array `receiver`. The parts of a written list have types
+        of their own, so it is checked whole."""
+        val written = match source.kind:
+            case HirExprKind.ArrayLit(_, _): true
+            case _: false
+        val held = if written: self.values_for_list(receiver, source, values, ctx, span)? else: values
+        var part: [Value] = []
+        var at = from
+        while at < from + count:
+            part.push(held[at])
+            at = at + 1
+        if written: Ok(part) else: self.values_for_list(receiver, source, part, ctx, span)
+
+    fn assigns_float(target: HirExpr, value: HirExpr, ctx: EvalContext) -> bool:
+        """Whether `target` may be declared f64 or f32, or be an entry of a dict of
+        them, while `value` is not a literal; a true still needs its type."""
+        match value.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_): return false
+            case _: ()
+        match target.kind:
+            case HirExprKind.Field(_, name, _):
+                self.note_members(ctx)
+                ctx.env.member_checks(name, Value.Nil)
+            case HirExprKind.Index(base, _): self.assigns_float(base, value, ctx)
+            case _:
+                val name = _interp_plain_var_name(target, ctx)
+                name == "" or ctx.env.place_checks(name, Value.Nil)
+
+    fn names_float(name: text, ctx: EvalContext) -> bool:
+        """Whether a function, type or variant called `name` takes a float. The
+        types of the program are searched once."""
+        self.note_members(ctx)
+        ctx.env.float_names.contains(name)
+
+    fn note_members(ctx: EvalContext):
+        if not ctx.env.members_noted:
+            ctx.env.members_noted = true
+            self.note_module_members(ctx.module, ctx)
+            for module in ctx.env.modules_by_name.values(): self.note_module_members(module, ctx)
+
+    fn note_module_members(module: HirModule, ctx: EvalContext):
+        for s in module.structs.values():
+            for f in s.fields:
+                ctx.env.note_member_kind(f.name, f.type_)
+                if interp_holds_float(f.type_):
+                    ctx.env.note_float_name(s.name)
+        for c in module.classes.values():
+            for f in c.fields:
+                ctx.env.note_member_kind(f.name, f.type_)
+                if interp_holds_float(f.type_):
+                    ctx.env.note_float_name(c.name)
+        for f in module.functions.values():
+            for p in f.params:
+                if interp_holds_float(p.type_):
+                    ctx.env.note_float_name(f.name.split("::").last() ?? f.name)
+        for e in module.enums.values():
+            for v in e.variants:
+                val slots: [HirType] = match v.kind:
+                    case HirVariantKind.Tuple(types): types
+                    case HirVariantKind.Struct(fields): fields.map(\f: f.type_)
+                    case _: []
+                for slot in slots:
+                    if interp_holds_float(slot): ctx.env.note_float_name(v.name)
+
+    # A bad value ends the program where it is evaluated, before the arguments
+    # after it run. The callee binds and checks the last one itself. The loops call
+    # these for a text, a bool or nil that another argument follows.
+
+    fn stop_at_call_arg(callee: HirExpr, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
+        val name = _interp_plain_var_name(callee, ctx)
+        if name == "": return Ok(())
+        if not ctx.fn_by_name.has(name):
+            val scope_index = ctx.env.resolve_scope_index_peek(name)
+            if scope_index >= 0:
+                match ctx.env.scopes[scope_index].vars[name]:
+                    case Value.Closure(closure): return self.stop_at_param(closure.params, 0, args, at, value)
+                    case _: return Ok(())
+        if not self.names_float(name, ctx): return Ok(())
+        val symbol_id = match callee.kind:
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym): sym.id
+            case _: -1
+        var owner_ctx = ctx
+        if val imported = self.alias_target_module(name, symbol_id, ctx): owner_ctx = self.module_context(imported, ctx)
+        if val fn_ = self.resolve_function_by_name(name, owner_ctx): return self.stop_at_param(fn_.params, 0, args, at, value)
+        self.stop_at_field(self.constructed_fields(name, self.constructor_context(callee, name, ctx)), args, at, value)
+
+    fn stop_at_method_arg(id: i64, method: text, first: i64, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
+        if not self.names_float(method, ctx): return Ok(())
+        if ctx.has_fn_by_id:
+            if val fn_ = ctx.fn_by_id.get(id): return self.stop_at_param(fn_.params, first, args, at, value)
+        if val sym = ctx.module.symbols.get_symbol_raw(id):
+            if val fn_ = self.method_of_key(interp_method_key(sym.name), ctx): return self.stop_at_param(fn_.params, first, args, at, value)
+        Ok(())
+
+    fn stop_at_receiver_arg(receiver: HirExpr, held: Value, method: text, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
+        if not self.names_float(method, ctx): return Ok(())
+        match held:
+            case Value.Function(_):
+                # `Held.One(h, 1)`: the constructor of a generic enum.
+                val name = _interp_plain_var_name(receiver, ctx)
+                val symbol_id = match receiver.kind:
+                    case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym): sym.id
+                    case _: -1
+                val owner = if val sym = ctx.module.symbols.get_symbol_raw(symbol_id): sym.defining_module ?? "" else: ""
+                val identity = if owner == "": name else: name + "\u001f" + hir_symbol_owner_module(owner)
+                if val declared = interp_declared_variant(identity, method, ctx):
+                    match declared.kind:
+                        case HirVariantKind.Struct(fields): return self.stop_at_field(fields, args, at, value)
+                        case HirVariantKind.Tuple(types):
+                            if at < types.len() and not args[at].has_name: interp_float_place(value, types[at])?
+                        case _: ()
+                Ok(())
+            case _:
+                if val fn_ = self.method_of_key("{interp_value_type_identity(held, ctx)}::{method}", ctx): return self.stop_at_param(fn_.params, 1, args, at, value)
+                Ok(())
+
+    fn method_of_key(key: text, ctx: EvalContext) -> HirFunction?:
+        # Several types of one name: the call itself decides, and checks.
+        if key == "" or ctx.env.has_same_named_types: return None
+        if val own = ctx.method_by_key.get(key): return Some(own)
+        ctx.provider_method_by_key.get(key)
+
+    fn constructed_fields(name: text, ctx: EvalContext) -> [HirField]:
+        if val s = ctx.struct_by_name.get(name): return s.fields
+        if val c = ctx.class_by_name.get(name): return c.fields
+        val owner = self.scoped_type_owner_module(name, ctx) ?? ctx.type_owner.get(name)
+        if val module = owner:
+            if module.name != ctx.module.name: return self.constructed_fields(name, self.module_context(module, ctx))
+        []
+
+    fn stop_at_param(params: [HirParam], first: i64, args: [HirCallArg], at: i64, value: Value) -> Result<(), BackendError>:
+        var names: [text] = []
+        for i in first..params.len(): names.push(params[i].name)
+        val slot = interp_slot_index(names, args, at)
+        if slot >= 0: interp_float_place(value, params[first + slot].type_)?
+        Ok(())
+
+    fn stop_at_field(fields: [HirField], args: [HirCallArg], at: i64, value: Value) -> Result<(), BackendError>:
+        val slot = interp_slot_index(fields.map(\f: f.name), args, at)
+        if slot >= 0: interp_float_place(value, fields[slot].type_)?
+        Ok(())
+
+    fn call_is_unsigned(e: HirExpr, ctx: EvalContext) -> bool:
+        match e.kind:
+            case HirExprKind.Call(callee, _, _):
+                if val fn_ = self.resolve_function_by_name(_interp_plain_var_name(callee, ctx), ctx):
+                    return hir_type_is_unsigned_v1(fn_.return_type)
+                false
+            case HirExprKind.MethodCall(_, _, _, resolution) | HirExprKind.StaticCall(_, _, _, resolution):
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, id) | MethodResolution.StaticMethod(_, id):
+                        if val fn_ = ctx.fn_by_id.get(id.id): return hir_type_is_unsigned_v1(fn_.return_type)
+                    case _: ()
+                false
+            case _: false
+
+    fn assigned_place(target: HirExpr, ctx: EvalContext) -> HirType?:
+        """The declared type of the variable, field or dict value `target`."""
+        match target.kind:
+            case HirExprKind.Index(base, _):
+                if val base_type = self.resolve_assign_slot_type(base, ctx):
+                    match base_type.kind:
+                        case HirTypeKind.Dict(_, slot): return Some(slot)
+                        case _: ()
+                None
+            case _: self.resolve_assign_slot_type(target, ctx)
+
+    fn joined_value(left: HirExpr, source: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`value`, or for a list its elements as elements of the array `left`."""
+        match value:
+            case Value.Array(items): Ok(backend_value_array_v1(self.values_for_list(left, source, items, ctx, span)?))
+            case _: Ok(value)
+
+    fn values_for_element(source: HirExpr, values: [Value], element: HirType, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+        match element.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+            case _: return Ok(values)
+        val parts: [HirExpr] = match source.kind:
+            case HirExprKind.ArrayLit(written, _): written
+            case _: []
+        # Only an element written in place has a static type of its own.
+        val refuses_int = match source.kind:
+            case HirExprKind.ArrayRepeat(part, _, _) | HirExprKind.Comprehension(_, part, _): self.expr_is_any(part, ctx)
+            case _: true
+        var out: [Value] = []
+        for value in values:
+            val at = out.len()
+            val hidden = if parts.len() == values.len(): interp_int_meets_float(value, element) and self.expr_is_any(parts[at], ctx) else: refuses_int
+            out.push(self.checked_element(value, source, hidden, element, ctx, span)?)
+        Ok(out)
+
     fn assign_slot_is_plain(target: HirExpr, ctx: EvalContext) -> bool:
         """Whether `target` holds a T: its declared type, else the value it holds."""
         if val slot_type = self.resolve_assign_slot_type(target, ctx):
@@ -1363,6 +1789,21 @@ impl InterpreterBackendImpl:
                 else:
                     not (target.has_type_ and interp_type_keeps_option(target.type_))
             case _: true
+
+    fn value_for_place(target: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+        """`value`, written as `init`, as `target = init` stores it."""
+        var held = value
+        match target.kind:
+            case HirExprKind.Index(_, _): held = self.index_store_value(target, init, value, ctx)?
+            case _: ()
+        match held:
+            case Value.Array(_) | Value.Dict(_):
+                if interp_builds_wide_elements(init):
+                    if val slot = self.resolve_assign_slot_type(target, ctx):
+                        return self.built_list_for_slot(init, held, slot, ctx)
+                Ok(held)
+            case Value.Int(_) | Value.String(_) | Value.Bool(_) | Value.Nil: self.stored_float(target, init, held, ctx)
+            case _: Ok(held)
 
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         var stored_slot: HirType? = None
@@ -1395,16 +1836,54 @@ impl InterpreterBackendImpl:
         var new_value = self.eval_expr(value, ctx)?
         if interp_is_option(new_value) and interp_is_array_accessor(value, ctx) and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
             new_value = interp_open_element(value, new_value)?
+        if interp_is_option(new_value) or interp_absent(new_value):
+            if val open_slot = self.assigned_place(target, ctx):
+                new_value = interp_open_into(new_value, open_slot, ctx, value.span)?
+            elif op.is_some() and interp_is_option(new_value):
+                if val open_slot2 = self.resolve_assign_slot_type(target, ctx):
+                    new_value = interp_open_into(new_value, open_slot2, ctx, value.span)?
+        match op:
+            case None:
+                # Runs at every assignment, so the usual cases are told without a
+                # call: a float goes into a variable or a field as it is, most
+                # names have no entry, and an integer fits a list of i64 (kind 1).
+                val fits_kind = match new_value:
+                    case Value.Float(_): 2
+                    case Value.Int(_): 1
+                    case _: 0
+                val may_check = match target.kind:
+                    case HirExprKind.NamedVar(_, name): fits_kind != 2 and (ctx.env.place_kinds.contains(name) or ctx.env.has_shared_globals) and ctx.env.place_checks(name, new_value)
+                    case HirExprKind.Index(base, _):
+                        match base.kind:
+                            case HirExprKind.NamedVar(_, name):
+                                val kinds = ctx.env.place_kinds.get(name) ?? 0
+                                ((kinds != 0 and kinds != fits_kind) or ctx.env.has_shared_globals) and ctx.env.place_checks(name, new_value)
+                            case _: true
+                    case _: fits_kind != 2
+                if may_check:
+                    new_value = self.value_for_place(target, value, new_value, ctx)?
+            case Some(HirAssignOp.Add):
+                match new_value:
+                    # A bool or nil is no operand of `+` anywhere.
+                    case Value.String(_): new_value = self.stored_float(target, value, self.index_store_value(target, value, new_value, ctx)?, ctx)?
+                    case Value.Array(_): new_value = self.joined_value(target, value, new_value, ctx, span)?
+                    case _: ()
+            case _: ()
         if val stored_type = stored_slot:
             new_value = interp_narrow_init(value, new_value, stored_type)
         elif not op.?:
             # A float assigned to a declared f32 variable, field or element is
             # the f32 value (decision 13); the paths above look for integers.
-            match new_value:
-                case Value.Float(_):
-                    if val float_slot = self.resolve_assign_slot_type(target, ctx):
-                        new_value = interp_narrow_init(value, new_value, float_slot)
-                case _: ()
+            # An element of a list is done (index_store_value).
+            val rounds = match target.kind:
+                case HirExprKind.Index(_, _): false
+                case _:
+                    match new_value:
+                        case Value.Float(_): true
+                        case _: false
+            if rounds:
+                if val float_slot = self.resolve_assign_slot_type(target, ctx):
+                    new_value = interp_narrow_init(value, new_value, float_slot)
         if interp_has_vs_frames_v1():
             interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
         if interp_copyout_pin_candidate(target) and interp_place_root_runs_code(target):

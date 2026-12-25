@@ -1,0 +1,85 @@
+# std.http_server with one worker and four clients: one says nothing, one sends its request in two halves.
+# Prints one line "result: ...": the four answers, or why the server does not start.
+use std.http_server.error.{HttpServerError}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpResponseData, default_location_config, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+class Counter:
+    n: i64
+
+fn count(shared: Counter) -> HttpResponseData:
+    var counter = shared
+    counter.n = counter.n + 1
+    default_response_data(200, "OK", "answer {counter.n}")
+
+fn connected(address: text) -> TcpStream:
+    val stream = TcpStream.connect(address).unwrap()
+    stream.set_read_timeout(5000)
+    stream
+
+fn answer(stream: TcpStream) -> text:
+    """The body of the answer, or what came within 5 seconds."""
+    var all = ""
+    var open = true
+    while open:
+        match stream.read(4096):
+            Ok(chunk):
+                if chunk.len() == 0:
+                    open = false
+                else:
+                    all = all + text.from_bytes(chunk)
+            Err(_):
+                open = false
+    val closed = stream.close()
+    all.split("\r\n\r\n")[-1]
+
+fn ask(address: text) -> text:
+    val stream = connected(address)
+    val sent = stream.write_text("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    answer(stream)
+
+fn free_address() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    val closed = listener.close()
+    address
+
+fn main():
+    val counter = Counter(n: 0)
+    var location = default_location_config()
+    location.handler_type = "count"
+    var config = default_server_config()
+    config.listen_addr = free_address()
+    config.worker_count = 1
+    config.locations = [location]
+    var registry = HandlerRegistry.new()
+    registry.register("count", \req, at: count(counter))
+    var server = HttpServer.new(config)
+    server.set_handler_registry(registry)
+    val began = current_time_ms()
+    match server.start():
+        Err(HttpServerError.Internal(message)):
+            val soon = current_time_ms() - began < 10000
+            if soon:
+                print "result: {message}"
+            else:
+                print "result: the error came late"
+            return
+        Err(_):
+            print "result: another error"
+            return
+        Ok(_):
+            pass_dn
+    val silent = connected(config.listen_addr)
+    var answers = [ask(config.listen_addr), ask(config.listen_addr)]
+    val half = connected(config.listen_addr)
+    val first = half.write_text("GET / HTTP/1.1\r\nHo")
+    answers.push(ask(config.listen_addr))
+    val rest = half.write_text("st: a\r\nConnection: close\r\n\r\n")
+    answers.push(answer(half))
+    val closed = silent.close()
+    val stopped = server.stop()
+    print "result: {answers.join(", ")}, calls {counter.n}"

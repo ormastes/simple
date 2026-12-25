@@ -7584,6 +7584,8 @@ impl MirLowering:
         if effective_expected == None:
             if val bool_join_else = else_:
                 effective_expected = self.join_exists_bool_expected_v1([then_, bool_join_else], cond.span)
+                if effective_expected == None:
+                    effective_expected = self.join_scalar_optional_expected_v1([then_, bool_join_else], cond.span)
         var has_plain = false
         if effective_expected == None:
             if val plain_else = else_:
@@ -7886,6 +7888,8 @@ impl MirLowering:
                 for if_arm in arms:
                     arm_blocks.push(if_arm.then_)
                 effective_expected = self.join_exists_bool_expected_v1(arm_blocks, plain_else.span)
+                if effective_expected == None:
+                    effective_expected = self.join_scalar_optional_expected_v1(arm_blocks, plain_else.span)
                 if effective_expected == None:
                     has_plain = self.join_has_plain_arm_v1(arm_blocks)
         if arms == None or arms.len() == 0:
@@ -8786,6 +8790,8 @@ impl MirLowering:
                                             match me_.kind:
                                                 case MirTypeKind.I64: true
                                                 case _: false
+                                        # The bare handle of `if val l = maybe()`.
+                                        case MirTypeKind.I64: true
                                         case _: false
                                 case None: true
                             val no_noted_elem = self.noted_runtime_elem_type(collection_local).is_none()
@@ -8881,7 +8887,7 @@ impl MirLowering:
                             case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
                             case _: ()
                 case _: ()
-        val for_needs_snapshot = self.for_array_needs_snapshot_v1(iter, body, collection_sym_id, mir_stmt_symbol_id_value(var_))
+        val for_needs_snapshot = mir_expr_kind_may_alias_place(iter.kind) and self.for_body_may_change_list_v1(body, iter)
         if self.local_is_runtime_array(collection_local) or ((collection_is_erased_word or array_iter_local.id != collection_local.id) and element_type_from_hir):
             return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot)
 
@@ -8992,21 +8998,6 @@ impl MirLowering:
         self.builder = b_panic
         for_result
 
-    me for_array_needs_snapshot_v1(iter: HirExpr, body: HirBlock, collection_sym_id: i64, loop_var_id: i64) -> bool:
-        """True when `for x in iter` must snapshot `iter` before the loop so
-        replacing (`r = [...]`) or shrinking (`r.clear()`, `r.pop()`, `r.remove(...)`)
-        in `body` does not read past the end of the live array
-        (native_for_over_list_shrunk_in_body_reads_past_end_2026-12-25)."""
-        if not mir_expr_kind_may_alias_place(iter.kind):
-            return false
-        val is_bare_var = match iter.kind:
-            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): true
-            case _: false
-        if is_bare_var and collection_sym_id >= 0 and collection_sym_id != loop_var_id:
-            if self.rsf_for_collection_unmutated_in_body_v1(body, collection_sym_id):
-                return false
-        true
-
     me snapshot_for_array_collection_v1(collection_local: LocalId, element_type: MirType) -> LocalId:
         """Snapshot a runtime array before a counted `for` loop so in-body
         reassignment (`r = [...]`) or mutation (`r.clear()`, `r.pop()`, `r.push(...)`)
@@ -9026,6 +9017,9 @@ impl MirLowering:
             self.builder = b_snap
             self.runtime_array_locals[snap_local.id] = true
             self.mark_runtime_value_local(snap_local.id)
+            # Freed after the loop, and by a `return` or `?` inside it. A freestanding
+            # runtime has no rt_array_free: there the copy stays.
+            self.loop_list_copies.push(snap_local.id)
             return self.finish_array_copy_v1(collection_local, snap_local)
         if val copied = self.maybe_copy_array_value(collection_local, snap_type, true):
             return copied
@@ -9066,6 +9060,7 @@ impl MirLowering:
         generic iterator protocol whose null-funcptr callees SIGSEGV natively.
         """
         val loop_ty = MirType.i64()
+        val outer_copies = self.loop_list_copies.len()
         val iter_collection = if snapshot_collection:
             self.snapshot_for_array_collection_v1(collection_local, element_type)
         else:
@@ -9315,6 +9310,9 @@ impl MirLowering:
         b_exit.switch_to_block(exit_block)
         val for_result = b_exit.new_temp(MirType.unit())
         self.builder = b_exit
+        if self.loop_list_copies.len() > outer_copies:
+            self.emit_array_buffer_free_v1(iter_collection)
+            self.loop_list_copies = self.loop_list_copies[0:outer_copies]
         for_result
 
 # ============================================================================

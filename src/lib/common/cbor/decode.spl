@@ -185,6 +185,13 @@ fn cbor_is_break(bytes: [i64], offset: i64) -> bool:
 # DECODING - INTEGER VALUES
 # ============================================================================
 
+fn _uint_in_range(bytes: [i64], offset: i64, additional_info: i64) -> (i64, i64):
+    """decode_uint_value, with (0, 0) for 2^63 or more: an i64 cannot hold it."""
+    val decoded = decode_uint_value(bytes, offset, additional_info)
+    if decoded.0 < 0:
+        return (0, 0)
+    decoded
+
 fn cbor_decode_unsigned(bytes: [i64], offset: i64) -> (i64, i64):
     """Decode unsigned integer.
     Returns (value, bytes_consumed) or (0, 0) on error."""
@@ -195,7 +202,7 @@ fn cbor_decode_unsigned(bytes: [i64], offset: i64) -> (i64, i64):
     if major != major_unsigned_int():
         return (0, 0)
 
-    decode_uint_value(bytes, offset, addl)
+    _uint_in_range(bytes, offset, addl)
 
 fn cbor_decode_int(bytes: [i64], offset: i64) -> (i64, i64):
     """Decode signed integer.
@@ -205,12 +212,14 @@ fn cbor_decode_int(bytes: [i64], offset: i64) -> (i64, i64):
     val addl = type_info.1
 
     if major == major_unsigned_int():
-        return decode_uint_value(bytes, offset, addl)
+        return _uint_in_range(bytes, offset, addl)
 
     if major == major_negative_int():
-        val result = decode_uint_value(bytes, offset, addl)
+        val result = _uint_in_range(bytes, offset, addl)
         val encoded_value = result.0
         val consumed = result.1
+        if consumed == 0:
+            return (0, 0)
         val actual_value = -1 - encoded_value
         return (actual_value, consumed)
 
@@ -264,7 +273,7 @@ fn cbor_decode_bytes(bytes: [i64], offset: i64) -> ([i64], i64):
     val length = length_info.0
     val header_size = length_info.1
 
-    if offset + header_size + length > bytes.len():
+    if header_size == 0 or length < 0 or length > bytes.len() - offset - header_size:
         return ([], 0)
 
     val data_start = offset + header_size
@@ -320,7 +329,7 @@ fn cbor_decode_text(bytes: [i64], offset: i64) -> (text, i64):
     val length = length_info.0
     val header_size = length_info.1
 
-    if offset + header_size + length > bytes.len():
+    if header_size == 0 or length < 0 or length > bytes.len() - offset - header_size:
         return ("", 0)
 
     val data_start = offset + header_size
@@ -352,6 +361,8 @@ fn cbor_decode_array_header(bytes: [i64], offset: i64) -> (i64, i64, i64):
     val length_info = decode_uint_value(bytes, offset, addl)
     val length = length_info.0
     val consumed = length_info.1
+    if length < 0:
+        return (0, 0, 0)  # 2^63 or more
     (length, 0, consumed)
 
 fn cbor_decode_map_header(bytes: [i64], offset: i64) -> (i64, i64, i64):
@@ -371,6 +382,8 @@ fn cbor_decode_map_header(bytes: [i64], offset: i64) -> (i64, i64, i64):
     val length_info = decode_uint_value(bytes, offset, addl)
     val pair_count = length_info.0
     val consumed = length_info.1
+    if pair_count < 0:
+        return (0, 0, 0)  # 2^63 or more
     (pair_count, 0, consumed)
 
 # ============================================================================
@@ -462,22 +475,49 @@ fn cbor_decode_tag(bytes: [i64], offset: i64) -> (i64, i64):
     if major != major_tag():
         return (0, 0)
 
-    decode_uint_value(bytes, offset, addl)
+    _uint_in_range(bytes, offset, addl)
 
 # ============================================================================
 # SIZE CALCULATION
 # ============================================================================
 
+fn cbor_head_is_shortest(bytes: [i64], offset: i64) -> bool:
+    """Whether the value, length or count in the head of the item at offset is
+    in its shortest form (RFC 8949 section 4.2.1). False for an indefinite one."""
+    val type_info = cbor_decode_type(bytes, offset)
+    if type_info.0 == major_simple_float():
+        return true
+    val head = decode_uint_value(bytes, offset, type_info.1)
+    val value = head.0
+    match head.1:
+        case 1: true
+        case 2: value >= 24
+        case 3: value >= 256
+        case 5: value >= 65536
+        case 9: value < 0 or value >= 4294967296  # 2^63 or more reads as negative
+        case _: false
+
 fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
     """Calculate size in bytes of CBOR item at offset.
-    Returns total size including header and payload, or 0 on error."""
+    Returns total size including header and payload, or 0 on error. An item
+    with more than 128 levels of arrays, maps and tags is an error."""
+    cbor_item_size_within(bytes, offset, 128, false)
+
+fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool) -> i64:
+    """cbor_item_size with another limit of levels; `shortest` refuses an item
+    with a value, length or count that is not in its shortest form."""
     if offset < 0 or offset >= bytes.len():
+        return 0
+    if shortest and not cbor_head_is_shortest(bytes, offset):
         return 0
 
     val type_info = cbor_decode_type(bytes, offset)
     val major = type_info.0
     val addl = type_info.1
     val header_size = type_info.2
+
+    if levels <= 0 and (major == major_array() or major == major_map() or major == major_tag()):
+        return 0
 
     # Unsigned/negative integer - just header
     if major == major_unsigned_int():
@@ -494,7 +534,7 @@ fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
         val length_info = decode_uint_value(bytes, offset, addl)
         val length = length_info.0
         val consumed = length_info.1
-        if consumed == 0 or offset + consumed + length > bytes.len():
+        if consumed == 0 or length < 0 or length > bytes.len() - offset - consumed:
             return 0
         val data = bytes_slice(bytes, offset + consumed, length)
         # bytes_slice fails closed to [] on an invalid byte, which is
@@ -513,7 +553,7 @@ fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
         val length_info = decode_uint_value(bytes, offset, addl)
         val length = length_info.0
         val consumed = length_info.1
-        if consumed == 0 or offset + consumed + length > bytes.len():
+        if consumed == 0 or length < 0 or length > bytes.len() - offset - consumed:
             return 0
         val data = bytes_slice(bytes, offset + consumed, length)
         if data.len() != length or not cbor_bytes_are_valid(data):
@@ -527,13 +567,14 @@ fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
         val length_info = decode_uint_value(bytes, offset, addl)
         val count = length_info.0
         val consumed = length_info.1
-        if consumed == 0:
+        # An item has at least one byte.
+        if consumed == 0 or count < 0 or count > bytes.len():
             return 0
         var total_size = consumed
         var item_offset = offset + consumed
         var i = 0
         while i < count:
-            val item_size = cbor_item_size(bytes, item_offset)
+            val item_size = cbor_item_size_within(bytes, item_offset, levels - 1, shortest)
             if item_size == 0:
                 return 0
             total_size = total_size + item_size
@@ -548,13 +589,14 @@ fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
         val length_info = decode_uint_value(bytes, offset, addl)
         val pair_count = length_info.0
         val consumed = length_info.1
-        if consumed == 0:
+        # An item has at least one byte.
+        if consumed == 0 or pair_count < 0 or pair_count > bytes.len():
             return 0
         var total_size = consumed
         var item_offset = offset + consumed
         var i = 0
         while i < pair_count * 2:  # Each pair = key + value
-            val item_size = cbor_item_size(bytes, item_offset)
+            val item_size = cbor_item_size_within(bytes, item_offset, levels - 1, shortest)
             if item_size == 0:
                 return 0
             total_size = total_size + item_size
@@ -569,7 +611,7 @@ fn cbor_item_size(bytes: [i64], offset: i64) -> i64:
         if consumed == 0:
             return 0
         val value_offset = offset + consumed
-        val value_size = cbor_item_size(bytes, value_offset)
+        val value_size = cbor_item_size_within(bytes, value_offset, levels - 1, shortest)
         if value_size == 0:
             return 0
         return consumed + value_size
@@ -731,6 +773,6 @@ export cbor_decode_unsigned, cbor_decode_int
 export cbor_decode_bytes, cbor_decode_text
 export cbor_decode_array_header, cbor_decode_map_header
 export cbor_decode_bool, cbor_decode_null, cbor_decode_undefined, cbor_decode_simple_value
-export cbor_decode_tag, cbor_item_size
+export cbor_decode_tag, cbor_item_size, cbor_item_size_within, cbor_head_is_shortest
 export cbor_sequence_count, cbor_sequence_item
 export cbor_validate, cbor_validate_sequence, cbor_is_canonical_int

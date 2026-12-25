@@ -18,7 +18,8 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, UnaryOp
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb, module_surface_calls_unannotated_param_v1}
-use compiler.common.attributes.{parse_function_attrs, parse_export_attrs}
+use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_layout_attrs}
+use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_async_immutable_attr_v1, hir_requires_ready_attr_v1}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_node_tree_attr_v1}
@@ -938,13 +939,57 @@ pub fn module_surface_from_owner(
     # imported_bitfield_type_is_refused_by_hir_2026-12-23: expose bitfields
     # through the existing composite surface table with kind="bitfield" so
     # selective, glob, alias, and lexical imports resolve without widening
-    # ModuleSurface.
+    # ModuleSurface. Compute bit offsets matching declaration_lowering.lower_bitfield
+    # so foreign importers get the exact field bit layout for construction and access.
     for name in module_local.bitfields.keys():
         val bf: Bitfield = module_local.bitfields[name]
+        val bf_layout_attr = parse_layout_attrs(bf.attributes)
+        var bf_widths: [i64] = []
+        for raw_w_field in bf.fields:
+            val w_field: BitfieldField = raw_w_field
+            var w: i64 = 0
+            if w_field.has_bits:
+                w = w_field.bits
+            elif w_field.is_reserved:
+                w = 0
+            elif w_field.has_type_:
+                val w_tname = parser_type_kind_named_name(w_field.type_.kind)
+                if w_tname == "bool":
+                    w = 1
+                else:
+                    val prim_w = primitive_integer_bit_width_from_name(w_tname)
+                    if prim_w > 0:
+                        w = prim_w
+                    else:
+                        w = custom_primitive_integer_bit_width_by_name(w_tname)
+            bf_widths.push(w)
+        var bf_indices: [i64] = []
+        var bfi: i64 = 0
+        while bfi < bf.fields.len():
+            bf_indices.push(bfi)
+            bfi = bfi + 1
+        if not bf_layout_attr.is_preserve_order:
+            var si_bf: i64 = 1
+            while si_bf < bf_indices.len():
+                var sj_bf = si_bf
+                while sj_bf > 0 and bf_widths[bf_indices[sj_bf - 1]] < bf_widths[bf_indices[sj_bf]]:
+                    val tmp_bf = bf_indices[sj_bf]
+                    bf_indices[sj_bf] = bf_indices[sj_bf - 1]
+                    bf_indices[sj_bf - 1] = tmp_bf
+                    sj_bf = sj_bf - 1
+                si_bf = si_bf + 1
         var bf_fields: [ModuleSurfaceField] = []
-        for raw_bf_field in bf.fields:
-            val bf_field: BitfieldField = raw_bf_field
-            if not bf_field.is_reserved and bf_field.name != "":
+        var bf_offset: i64 = 0
+        val bf_word_bits: i64 = 32
+        for sorted_bf_idx in bf_indices:
+            val bf_field: BitfieldField = bf.fields[sorted_bf_idx]
+            val bf_w = bf_widths[sorted_bf_idx]
+            if not bf_layout_attr.is_compactq and bf_w > 0 and bf_w < bf_word_bits:
+                val bf_word_end = ((bf_offset / bf_word_bits) + 1) * bf_word_bits
+                if (bf_offset + bf_w) > bf_word_end:
+                    bf_offset = bf_word_end
+            val is_bf_reserved = bf_field.is_reserved or bf_field.name == "" or bf_field.name == "_" or bf_field.name.starts_with("_reserved")
+            if not is_bf_reserved:
                 val bf_field_type = if bf_field.has_type_: bf_field.type_ else: bf.backing_type
                 bf_fields = bf_fields.push(ModuleSurfaceField(
                     name: bf_field.name,
@@ -953,10 +998,14 @@ pub fn module_surface_from_owner(
                     array_element_name: parser_type_kind_array_element_name(bf_field_type.kind),
                     visibility: bf.visibility,
                     declaring_module: source.module_name,
-                    has_default: false,
+                    has_default: true,
                     has_default_known: true,
                     is_optional: _surface_field_is_optional(bf_field_type),
-                    required_known: true))
+                    required_known: true,
+                    bit_width: bf_w,
+                    bit_offset: bf_offset,
+                    is_reserved: false))
+            bf_offset = bf_offset + bf_w
         val bf_eff_pub = effective_visibility(bf.name, source.path, bf.is_public)
         composites[name] = ModuleSurfaceComposite(name: bf.name, kind: "bitfield",
             type_params: [], fields: bf_fields, visibility: bf.visibility,

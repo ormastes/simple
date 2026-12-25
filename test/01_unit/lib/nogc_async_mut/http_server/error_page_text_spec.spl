@@ -1,0 +1,129 @@
+"""Pages show the text of a request, a user or a package as text, never as markup."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.gc_async_mut.http_server.response.{generate_404_page as gc_404_page}
+use std.gc_async_mut.web.simple_browser_page.{simple_browser_error_page, simple_browser_loading_page}
+use std.http_server.error.{error_page}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.response.{build_error}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{LocationConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.web_framework.dispatcher.{AppDispatcher, register_app_handler}
+use std.nogc_async_mut.web_framework.router.{WebRouter}
+use std.nogc_sync_mut.http_server.response.{html_not_found_page}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.web_framework.controller.{read_template}
+use app.portal.controllers.packages_controller.{build_packages_list_html}
+use app.ui.web.server.{_native_window_html}
+use app.web_stack_sample.app.{SampleItem, SampleUser, render_flash, render_item_form_page, render_items_page}
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn framework_answer(path: text) -> text:
+    """What a client gets for a path without a route, over a real connection."""
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: [])])
+    val registry = HandlerRegistry.new()
+    register_app_handler(registry, AppDispatcher.new(WebRouter.new()))
+    var worker = Worker.create(0, config, router, build_default_pipeline(), registry, channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    val client = TcpStream.connect(config.listen_addr).unwrap()
+    client.set_read_timeout(20)
+    client.write_all("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes())
+    var got: [u8] = []
+    var quiet = 0
+    while quiet < 8:
+        turn(worker)
+        match client.read(65536):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 8 else: 0
+                got = got + chunk
+            Err(_): quiet = quiet + 1
+    client.close()
+    worker.abort_start()
+    text.from_bytes(got)
+
+describe "an error page":
+    it "of the framework shows markup in the path as text, escaped or not in the request":
+        for sent, shown in [("/%3Cb%3E", "/%3Cb%3E"), ("/<b>\"x'&", "/&lt;b&gt;&quot;x&#39;&amp;")]:
+            val answer = framework_answer(sent)
+            expect(answer).to_contain("HTTP/1.1 404")
+            expect(answer).to_contain("GET {shown}</p>")
+
+    it "of every other server does the same":
+        expect(build_error(400, "<b>").body).to_contain("<p>&lt;b&gt;</p>")
+        expect(html_not_found_page("/<b>").body).to_contain(" &#39;/&lt;b&gt;&#39; ")
+        expect(gc_404_page("/<b>")).to_contain("/&lt;b&gt;")
+        expect(error_page(400, "Bad Request", "<b>")).to_contain("<p>&lt;b&gt;</p>")
+
+    it "of the browser itself does the same with the address and the reason":
+        val failed = simple_browser_error_page("http://a/<b>", "no <i>", 64, 64).source_html
+        expect(failed).to_contain("<code>http://a/&lt;b&gt;</code></p><p>no &lt;i&gt;</p>")
+        expect(simple_browser_loading_page("http://a/<b>", 64, 64).source_html).to_contain("<code>http://a/&lt;b&gt;</code>")
+
+    it "for a window of an unknown program does the same":
+        expect(_native_window_html("/wm/native_window?app_id=<b>")).to_contain("<p>&lt;b&gt;</p>")
+
+    it "for a package search shows the search text as text":
+        expect(build_packages_list_html("<b>")).to_contain("<strong>&lt;b&gt;</strong>")
+
+describe "a page from a template":
+    it "shows a value as text in an element, an attribute and the title":
+        val query = "\"><b>'&"
+        val html = read_template("src/app/portal/views/packages/index.html", {"title": "Search: " + query, "search_query": query, "packages_html": build_packages_list_html(query)})
+        val shown = "&quot;&gt;&lt;b&gt;&#39;&amp;"
+        expect(html.contains("<b>")).to_equal(false)
+        expect(html).to_contain("<h1>Search: " + shown + "</h1>")
+        expect(html).to_contain("name=\"q\" value=\"" + shown + "\"")
+        expect(html).to_contain("\"<strong>" + shown + "</strong>\"")
+
+    it "keeps the markup of a triple brace, without a stray brace":
+        val html = read_template("src/app/portal/views/packages/index.html", {"packages_html": "<ul></ul>", "pagination_html": ""})
+        expect(html).to_contain("\n<ul></ul>\n")
+
+    it "does not read a placeholder out of a value":
+        val open = "\x7B\x7B"
+        val html = read_template("src/app/portal/views/packages/index.html", {"search_query": open + "\x7Bpackages_html" + "\x7D\x7D\x7D", "packages_html": "<ul></ul>"})
+        expect(html.split("<ul></ul>").len()).to_equal(2)
+
+    it "does not read a placeholder out of markup either, in any order of the keys":
+        val query = "<img src=x>" + "\x7B\x7B\x7Bsearch_query\x7D\x7D\x7D"
+        val listing = build_packages_list_html(query)
+        for data in [{"packages_html": listing, "search_query": query}, {"search_query": query, "packages_html": listing}]:
+            val html = read_template("src/app/portal/views/packages/index.html", data)
+            expect(html.contains("<img")).to_equal(false)
+            expect(html).to_contain("&lt;img src=x&gt;")
+
+    it "gives the copy button its command as data, not as script":
+        val html = read_template("src/app/portal/views/packages/show.html", {"install_command": "simple add ');x('"})
+        expect(html).to_contain("data-copy=\"simple add &#39;);x(&#39;\" onclick=\"copyToClipboard(this.dataset.copy)\"")
+
+describe "a page of the sample application":
+    it "shows what a user typed as text":
+        val user = SampleUser(id: 1, username: "<u>", email: "", password_hash: "", created_at: "")
+        val item = SampleItem(id: 1, user_id: 1, title: "<t>", details: "<d>", created_at: "")
+        val list = render_items_page(user, [item], "\"<q>", "<c>")
+        for shown in ["\"item-title\">&lt;t&gt;<", "\"item-details\">&lt;d&gt;<", "LOGIN-SUCCESS:&lt;u&gt;<", "ITEM-CREATED:&lt;c&gt;<", "SEARCH-HIT:&lt;t&gt;<", "value=\"&quot;&lt;q&gt;\""]:
+            expect(list).to_contain(shown)
+        val form = render_item_form_page("Edit", "/items/1/edit", "\"<t>", "</textarea><d>", "1", "<m>")
+        for shown in ["value=\"&quot;&lt;t&gt;\"", ">&lt;/textarea&gt;&lt;d&gt;</textarea>", ">&lt;m&gt;</div>"]:
+            expect(form).to_contain(shown)
+        expect(render_flash("<m>")).to_contain(">&lt;m&gt;</div>")

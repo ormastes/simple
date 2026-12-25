@@ -606,6 +606,7 @@ impl MirLowering:
         self.returned_struct_wrapped_syms = {}
         self.returned_struct_wrapped_array_syms = {}
         self.returned_struct_release_frames = []
+        self.loop_list_copies = []
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
         self.for_destructure_elided_syms = {}
@@ -843,6 +844,7 @@ impl MirLowering:
         val caller_release_revoked: Dict<i64, bool> = self.object_release_revoked_syms
         val caller_literal_dests: Dict<i64, bool> = self.literal_object_dest_locals
         val caller_frame_loops: [i64] = self.returned_struct_release_frame_loops
+        val caller_loop_copies: [i64] = self.loop_list_copies
         val caller_fresh_object_symbol: i64 = self.current_fresh_object_symbol
         val caller_borrow_proof_syms: Dict<i64, bool> = self.object_borrow_proof_syms
         val caller_lend_symbol: Dict<i64, i64> = self.object_lend_symbol
@@ -1296,6 +1298,12 @@ impl MirLowering:
                                         self.struct_value_syms[local.id] = reference_owner_name
                         case _: ()
                 case Named(type_symbol, _):
+                    if self.bitfield_map.has(type_symbol.id):
+                        self.bitfield_value_syms[local.id] = type_symbol.id
+                    else:
+                        val canonical_bf_param = self.canonical_mir_type_symbol(type_symbol)
+                        if canonical_bf_param.id >= 0 and self.bitfield_map.has(canonical_bf_param.id):
+                            self.bitfield_value_syms[local.id] = canonical_bf_param.id
                     # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
                     val optional_parameter_type: HirSymbol? = self.symbols.get_symbol_raw(type_symbol.id)
                     var parameter_type_name = ""
@@ -1309,13 +1317,15 @@ impl MirLowering:
                                 parameter_type_name = self.struct_value_layout_key(parameter_type)
                                 is_class_param = self.class_type_names.has(parameter_type_name)
                             case _: ()
-                    # A unit / newtype over a primitive is registered as a
-                    # one-field struct but lower_type passes it as its word, so
-                    # it is never a record here: value-copying it dereferenced
-                    # the raw payload (`ratio(10 as Dist, ...)` read address
-                    # 0xa, SIGSEGV; unit_range_cast_native_execution_blocked).
+                    # A unit / newtype is lowered to a one-field struct record
+                    # (`value`), never defensively copied on entry (unit values
+                    # are immutable wrappers and ratio(a, b) expects no entry
+                    # Alloc/Load), while still binding struct_value_syms so
+                    # casts and field accesses know the parameter's layout.
                     val is_custom_primitive = custom_primitive_bound_or_key_v1(self.symbols, self.symbol_id_value(type_symbol), parameter_type_name)
                     val is_named_struct = parameter_type_name != "" and self.struct_field_order.has(parameter_type_name) and not is_custom_primitive
+                    if is_custom_primitive and parameter_type_name != "" and self.struct_field_order.has(parameter_type_name):
+                        self.struct_value_syms[local.id] = parameter_type_name
                     # bug s19_class_free_fn_mutation_dropped_native_2026-07-17:
                     # a plain (non-`mut`, non-`me`) `class`-typed param used to
                     # fall into the `elif is_named_struct` Bug #167 value-copy
@@ -1846,6 +1856,7 @@ impl MirLowering:
         self.object_release_revoked_syms = caller_release_revoked
         self.literal_object_dest_locals = caller_literal_dests
         self.returned_struct_release_frame_loops = caller_frame_loops
+        self.loop_list_copies = caller_loop_copies
         self.current_fresh_object_symbol = caller_fresh_object_symbol
         self.object_borrow_proof_syms = caller_borrow_proof_syms
         self.object_lend_symbol = caller_lend_symbol
@@ -2238,14 +2249,12 @@ impl MirLowering:
         if _sffi_hir_type_discriminant(type_.kind) == named_type_disc:
             match type_.kind:
                 case HirTypeKind.Named(symbol, _):
+                    # Units and newtypes are constructed and accessed as
+                    # one-field records (`{ value: T }`) across all modules, so
+                    # lower_type keeps them as MirTypeKind.Struct rather than
+                    # mapping bound units to raw Bool/I64/F64 words
+                    # (native_newtype_value_is_record_or_word_2026-12-24).
                     self.record_external_layout_reference(symbol)
-                    val underlying = custom_primitive_tag_of_bound_symbol_v1(self.symbols, self.symbol_id_value(symbol))
-                    if underlying == TYPE_BOOL:
-                        return MirType(kind: MirTypeKind.Bool)
-                    if underlying == TYPE_I64:
-                        return MirType(kind: MirTypeKind.I64)
-                    if underlying == TYPE_F64:
-                        return MirType(kind: MirTypeKind.F64)
                     return MirType(kind: MirTypeKind.Struct(
                         self.canonical_mir_type_symbol(symbol)))
                 case _:
@@ -2388,13 +2397,6 @@ impl MirLowering:
                     if named_symbol.kind == SymbolKind.Trait:
                         return native_trait_object_type()
                 self.record_external_layout_reference(symbol)
-                val underlying = custom_primitive_tag_of_bound_symbol_v1(self.symbols, self.symbol_id_value(symbol))
-                if underlying == TYPE_BOOL:
-                    return MirType(kind: MirTypeKind.Bool)
-                if underlying == TYPE_I64:
-                    return MirType(kind: MirTypeKind.I64)
-                if underlying == TYPE_F64:
-                    return MirType(kind: MirTypeKind.F64)
                 MirType(kind: MirTypeKind.Struct(
                     self.canonical_mir_type_symbol(symbol)))
             case HirTypeKind.Infer(id, generation):
@@ -2648,10 +2650,13 @@ impl MirLowering:
             # lower_function only threads a non-nil expected_type here for
             # bool-returning functions, so nothing else changes shape.
             var tail_bool_position = false
+            var tail_optional_position = false
             if val tail_expected = expected_type:
                 match tail_expected.kind:
                     case HirTypeKind.Bool:
                         tail_bool_position = true
+                    case HirTypeKind.Optional(_):
+                        tail_optional_position = true
                     case _:
                         ()
             var tail_coerced_to_bool = false
@@ -2682,9 +2687,9 @@ impl MirLowering:
                         local = self.lower_match_case(scrutinee, arms, expected_type)
                     case HirExprKind.Block(inner_block):
                         # A desugared match (text/tuple patterns: `{ let s; if-chain }`)
-                        # into a `-> Trait` or `bool` tail: keep the expected type so
+                        # into a `-> Trait`, `bool`, or `T?` tail: keep the expected type so
                         # every arm converts; lower_expr's Block arm would drop it.
-                        if tail_trait_expected or tail_bool_position:
+                        if tail_trait_expected or tail_bool_position or tail_optional_position:
                             self.vm_check_desugared_match_block(value, inner_block)
                             val inner_local = self.lower_block_expected(inner_block, expected_type)
                             local = inner_local ?? LocalId(id: 0)

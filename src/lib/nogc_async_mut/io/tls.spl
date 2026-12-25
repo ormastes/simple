@@ -87,6 +87,9 @@ val MAX_EMPTY_RECORDS: i64 = 32
 
 class AsyncTlsStream:
     fd: i64
+    # Of this stream alone, and closed with it: a read or write takes the next
+    # completion of the driver without asking whose it is. So `close` is due on
+    # every path, or its event queue stays open like the socket.
     driver: IoDriver
     peer_addr: text
     is_closed: bool
@@ -264,10 +267,13 @@ class AsyncTlsStream:
 
     me _abort():
         """Closes the descriptor without a word to the peer."""
+        if self.is_closed:
+            return
         self.is_closed = true
         self.driver.submit_close(self.fd)
         self.driver.flush()
         self.driver.poll(1, 5000)
+        self.driver.close()
 
 fn stream_after_handshake(driver: IoDriver, fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
     """The stream of a finished handshake. It goes on with the sequence numbers
@@ -285,6 +291,7 @@ fn stream_after_handshake(driver: IoDriver, fd: i64, state: TlsHandshakeState) -
                 server_seq: state.server_seq
             ))
         None:
+            driver.close()
             tls_tcp_close(fd)
             Err(IoError(kind: IoErrorKind.Other, message: "handshake produced no session keys"))
 
@@ -325,15 +332,17 @@ class AsyncTlsListener:
         if not self.is_open:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS listener is closed"))
 
-        val accept_op = self.driver.submit_accept(self.listener_fd)
-        self.driver.flush()
+        # A driver of its own: a wait here must not take the completions of
+        # other operations on the shared one.
+        var driver = IoDriver.new()
+        val accept_op = driver.submit_accept(self.listener_fd)
         val deadline_ms = current_time_ms() + self.accept_timeout_ms
         var client_fd: i64 = -1
         var matched = false
         while not matched:
             val remaining = deadline_ms - current_time_ms()
             val wait_ms = if remaining > 0: remaining else: 0
-            val completions = self.driver.poll(64, wait_ms)
+            val completions = driver.poll(1, wait_ms)
             for c in completions:
                 if c.id == accept_op:
                     matched = true
@@ -342,18 +351,23 @@ class AsyncTlsListener:
             if matched:
                 break
             if remaining <= 0 or current_time_ms() >= deadline_ms:
-                self.driver.cancel(accept_op)
+                driver.close()
                 return Err(IoError(kind: IoErrorKind.TimedOut, message: "accept timed out"))
 
+        driver.close()
         if client_fd < 0:
             return Err(IoError(kind: IoErrorKind.Other, message: "accept failed"))
 
         val hs_result = server_handshake(client_fd, self.tls_config, self.handshake_timeout_ms)
         match hs_result:
-            Ok(state): stream_after_handshake(self.driver, client_fd, state)
+            Ok(state): self._stream_of(client_fd, state)
             Err(e):
                 tls_tcp_close(client_fd)
                 Err(e)
+
+    fn _stream_of(client_fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
+        # Not self.driver: others may have operations under way on that one.
+        stream_after_handshake(IoDriver.new(), client_fd, state)
 
     me close():
         """Close the TLS listener."""

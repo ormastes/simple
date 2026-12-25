@@ -27,7 +27,7 @@ use std.common.contracts.execution.simpleos_server_v1.{
     ServerLifecycleV1, ServerLifecycleState, ServerLifecycleReceipt
 }
 use std.common.text_ascii.{text_from_bytes_pure}
-use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
     tcp_backend_set_nodelay, tcp_backend_set_nonblocking
@@ -478,6 +478,7 @@ pub class ServicePump:
                 # already be among the results of this poll.
                 listener.active = false
                 listener.fd = -1
+                self.listeners[i] = listener
             i = i + 1
 
     # Slot of the socket of a live connection, or -1.
@@ -534,14 +535,14 @@ pub class ServicePump:
                 elif result == 0:
                     self.core.peer_eof(self.core.conns[i].sock_conn, now_ms)
                 else:
-                    self.core.finish(self.core.conns[i].sock_conn, "peer_reset", now_ms)
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
                 return
             if self.core.conns[i].sock_write == op_id:
                 self.core.conns[i].sock_write = 0
                 if result > 0:
                     self.core.sent(self.core.conns[i].sock_conn, result, now_ms)
                 else:
-                    self.core.finish(self.core.conns[i].sock_conn, "peer_reset", now_ms)
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
                 return
         if self.password_workers.completed(op_id, result, self.driver.poll_recv_bytes(index), self.driver, now_ms):
             return
@@ -555,6 +556,9 @@ pub class ServicePump:
                     listener.accept_op = 0
                     if result >= 0:
                         tcp_backend_close(result)
+                    return
+                if self.driver.poll_flags(index) == IO_LISTENER_OVER:
+                    self._listener_over(i, now_ms)
                     return
                 listener.accept_op = self.driver.submit_accept(listener.fd)
                 if result >= 0:
@@ -581,6 +585,26 @@ pub class ServicePump:
                     self._adopt(result, -1, parent_id, kind, now_ms)
                 return
             i = i + 1
+
+    # The peer has reset a connection only when the event loop took its socket.
+    fn _failed_io_reason(index: i64) -> text:
+        if self.driver.poll_flags(index) == 0: "peer_reset" else: "event_loop_refused"
+
+    # The event loop refuses the listener for good. Its parent is told, or for
+    # a listener of the service the caller of the pump.
+    me _listener_over(i: i64, now_ms: i64):
+        val parent_id = self.listeners[i].parent_id
+        val listener_id = self.listeners[i].listener_id
+        val kind = self.listeners[i].kind
+        val addr = self.listener_addr(listener_id)
+        self._drop_listener(parent_id, listener_id)
+        self.listeners[i].accept_op = 0
+        if parent_id > 0:
+            self.core.child_event(parent_id, SvcChildPhase.Failed, kind, listener_id, -1, addr, "", "listen failed", now_ms)
+        else:
+            self.error_note.clear()
+            for byte in "the event loop refuses the listener on {addr}".bytes():
+                self.error_note.push(byte)
 
     me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64):
         val peer_addr = _peer_addr_of(fd)

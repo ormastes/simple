@@ -1,0 +1,164 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: native newtype/unit record consistency across types, containers, and modules
+
+Prevention for `native_newtype_value_is_record_or_word_2026-12-24`:
+Verifies native LLVM (`native_program_output` + `native_modules_output`) and HIR
+interpreter parity for `newtype` and `unit` values over `i64`, `f64`, `bool`,
+`u64`, and `text`:
+- cast to/from underlying value (`5 as Dist`, `d as i64`, `.value`);
+- passing to functions, returning from functions, generic identity `id<T>`;
+- struct fields, arrays, `Option<T>`, and value-keyed `Dict<Dist, i64>` lookup;
+- arithmetic and ordering comparisons on `Dist` and `Ratio`;
+- cross-module calls and casts for `Dist`, `Ratio`, `Flag`, and `Name`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val TYPES_MOD: text = r"""
+newtype Dist = i64
+unit Len: i64
+unit Ratio: f64
+newtype Flag = bool
+newtype Name = text
+unit Big: u64
+
+pub fn make_dist(n: i64) -> Dist:
+    n as Dist
+
+pub fn read_dist(d: Dist) -> i64:
+    d as i64
+
+pub fn make_ratio(x: f64) -> Ratio:
+    x as Ratio
+
+pub fn read_ratio(r: Ratio) -> f64:
+    r as f64
+
+pub fn make_flag(b: bool) -> Flag:
+    b as Flag
+
+pub fn read_flag(f: Flag) -> bool:
+    f as bool
+
+pub fn make_name(s: text) -> Name:
+    s as Name
+
+pub fn read_name(n: Name) -> text:
+    n as text
+"""
+
+val SINGLE_BODY: text = r"""
+struct Holder:
+    d: Dist
+    r: Ratio
+    f: Flag
+    n: Name
+
+fn id_any<T>(x: T) -> T:
+    x
+
+fn run_checks() -> text:
+    val d1 = 5 as Dist
+    val d2 = make_dist(7)
+    val sum = d1 + d2
+    val diff = d2 - d1
+    val l1 = 9 as Len
+    val r1 = make_ratio(2.5)
+    val r2 = 1.5 as Ratio
+    val rsum = r1 + r2
+    val f1 = make_flag(true)
+    val f2 = false as Flag
+    val n1 = make_name("ok")
+    val holder = Holder(d: d1, r: r1, f: f1, n: n1)
+    val ds: [Dist] = [d1, d2]
+    val rs: [Ratio] = [r1, r2]
+    val fs: [Flag] = [f2, f1]
+    val opt_d: Dist? = Some(make_dist(11))
+    var opt_d_str = "none"
+    if val present_d = opt_d:
+        opt_d_str = "{present_d as i64}"
+    val opt_f: Flag? = Some(make_flag(true))
+    var opt_f_str = "none"
+    if val present_f = opt_f:
+        opt_f_str = "{present_f as bool}"
+    val table: Dict<Dist, i64> = {Dist(8): 42}
+    var dict_keys = ""
+    for key in table.keys():
+        dict_keys = dict_keys + "{key as i64}"
+    val gd: Dist = id_any<Dist>(13 as Dist)
+    val big = Big(value: 9223372036854775808)
+    val s1 = "{d1 as i64},{read_dist(d2)},{sum as i64},{diff as i64},{d1 < d2},{d2 > d1},{l1 as i64}"
+    val s2 = "{read_ratio(r1)},{r2 as f64},{rsum as f64},{r2 < r1},{read_flag(f1)},{f2 as bool},{read_name(n1)}"
+    val s3 = "{holder.d as i64},{holder.r as f64},{holder.f as bool},{holder.n as text}"
+    val s4 = "{ds[1] as i64},{rs[0] as f64},{fs[0] as bool},{fs[1] as bool}"
+    val s5 = "{opt_d_str},{opt_f_str},{dict_keys},{gd as i64},{big > Big(value: 1)}"
+    s1 + " | " + s2 + " | " + s3 + " | " + s4 + " | " + s5
+"""
+
+val EXPECTED_SINGLE: text =
+    "5,7,12,2,true,true,9 | 2.5,1.5,4.0,true,true,false,ok | 5,2.5,true,ok | 7,2.5,false,true | 11,true,8,13,true"
+
+val DICT_LOOKUP_NATIVE: text = r"""
+newtype Dist = i64
+
+fn main() -> i64:
+    val table: Dict<Dist, i64> = {Dist(8): 42}
+    val hit = table[Dist(8)] ?? -1
+    val miss = table[Dist(9)] ?? -1
+    print "{hit} {miss}"
+    0
+"""
+
+val CROSS_MAIN: text = r"""
+use types_mod.{Dist, Ratio, Flag, Name, make_dist, read_dist, make_ratio, read_ratio, make_flag, read_flag, make_name, read_name}
+
+fn main() -> i64:
+    val d = make_dist(5)
+    val r = make_ratio(3.5)
+    val f = make_flag(true)
+    val n = make_name("hi")
+    print "{d as i64},{read_dist(6 as Dist)},{r as f64},{read_ratio(1.5 as Ratio)},{f as bool},{read_flag(false as Flag)},{n as text},{read_name(\"bye\" as Name)}"
+    0
+"""
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "nt_prev.spl", "nt_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nt_prev.spl")
+    val hir = lowering.lower_module(ast)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "native newtype and unit record prevention":
+    it "matches expected values on the HIR interpreter":
+        step("Run single-module newtype/unit checks on HIR interpreter")
+        expect(run_hir_interp(TYPES_MOD + SINGLE_BODY + "\nfn main() -> text:\n    run_checks()\n")).to_equal(EXPECTED_SINGLE)
+
+    if host_os() != "linux":
+        skip("matches on native LLVM single-module and cross-module", "the link line uses Linux linker flags")
+    else:
+        it "matches on native LLVM for single-module casts, calls, fields, arrays, options, dicts, and generics":
+            step("Compile and execute single-module newtype/unit matrix natively")
+            expect(native_program_output(TYPES_MOD + SINGLE_BODY + "\nfn main() -> i64:\n    print run_checks()\n    0\n", "newtype_unit_record_prev_single")).to_equal(EXPECTED_SINGLE + "\n")
+            step("Verify Dict<Dist, i64> value-keyed lookup natively")
+            expect(native_program_output(DICT_LOOKUP_NATIVE, "newtype_unit_record_prev_dict")).to_equal("42 -1\n")
+
+        it "matches on native LLVM across modules for i64, f64, bool, and text newtypes/units":
+            step("Compile and execute cross-module newtype/unit calls and casts natively")
+            expect(native_modules_output(["types_mod", "client_mod"], [TYPES_MOD, CROSS_MAIN], "newtype_unit_record_prev_xmod")).to_equal("5,6,3.5,1.5,true,false,hi,bye\n")

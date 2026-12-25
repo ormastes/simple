@@ -1919,13 +1919,30 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
     return -1;
 }
 
-RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end)
+/* Self-hosted compilers call this for `.slice` on a list. release/1.0.0 arm32
+ * still uses inline RuntimeValue items[] rather than common/boot/baremetal_arrays.h,
+ * so reuse arm32_array_of() and copy into a fresh rt_array_new_with_cap() array. */
+RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
         if (h && h->type == HEAP_STRING) return rt_string_slice(value, start, end);
     }
-    return NIL_VALUE;
+    RuntimeArray *a = arm32_array_of(value);
+    int64_t from = (int64_t)start, to = (int64_t)end, by = (int64_t)step;
+    if (!a || by < 1) return NIL_VALUE;
+    if (from < 0) from += a->len;
+    if (to < 0) to += a->len;
+    if (from < 0) from = 0;
+    if (to > a->len) to = a->len;
+    RuntimeValue out = rt_array_new_with_cap(ENCODE_INT(by == 1 && from < to ? (int64_t)(uint32_t)(to - from) : 0));
+    if (IS_NIL(out)) return NIL_VALUE;
+    while (from < to) {
+        out = rt_array_push(out, a->items[(uint32_t)from]);
+        if (by >= to - from) break;
+        from += by;
+    }
+    return out;
 }
 
 RuntimeValue str_substring_impl(RuntimeValue str, RuntimeValue start, RuntimeValue end) __asm__("str.substring");

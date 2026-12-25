@@ -116,11 +116,44 @@ const RT_OPTIONAL_SYMBOLS: &[&str] = &[
     "rt_set_args",
 ];
 
+/// Runtime symbols whose C ABI returns 0 on success (or mode fallback), so a
+/// fabricated weak zero-returning stub would silently report success or corrupt
+/// file permissions (`status_zero_callers_left_alone_2026-12-23`). Never stub.
+fn is_status_zero_refused_rt_symbol(sym: &str) -> bool {
+    let bare = sym.trim_start_matches('_');
+    matches!(
+        bare,
+        "rt_snapshot_symlink_create_nofollow_v1"
+            | "rt_snapshot_symlink_match_nofollow_v1"
+            | "rt_snapshot_readonly_nofollow_v1"
+            | "rt_linux_group_cancel_v1"
+            | "rt_linux_group_parent_release_v1"
+            | "rt_linux_group_stream_admit_v2"
+            | "rt_linux_group_stream_release_inherited_v2"
+            | "rt_linux_group_stream_collect_no_child_v2"
+            | "rt_linux_group_stream_admit_profiled_v3"
+            | "rt_linux_group_stream_verify_broker_profiled_v3"
+            | "rt_process_validate_piped_ref_v1"
+            | "rt_process_validate_piped_owned_v2"
+            | "rt_process_validate_byte_endpoint_v1"
+            | "rt_windows_private_publish_v1"
+            | "rt_windows_private_file_write_v1"
+            | "rt_sosix_directory_pair_revalidate_v1"
+            | "rt_sosix_directory_pair_check_v1"
+            | "rt_sosix_directory_pair_close_v1"
+            | "rt_sosix_directory_pair_snapshot_v1"
+            | "rt_file_mode"
+    )
+}
+
 /// Core runtime symbols a bootstrap/stub-missing link must never weak-stub: a
 /// fabricated body returns 0, which silently corrupts every value that flows
 /// through it (e.g. a stale archive without `rt_option_float_bits` would make
 /// every typed `f64?` read 0.0 or a denormal). Refuse the link instead.
 fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
+    if is_status_zero_refused_rt_symbol(sym) {
+        return true;
+    }
     matches!(
         sym,
         "rt_enum_new"
@@ -2047,6 +2080,12 @@ mod coff_gc_parity_tests {
         assert!(is_unstubbable_core_runtime_symbol("rt_option_float_bits"));
         assert!(is_unstubbable_core_runtime_symbol("rt_enum_payload"));
         assert!(is_unstubbable_core_runtime_symbol("rt_mut_param_take"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_snapshot_symlink_create_nofollow_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("_rt_process_validate_byte_endpoint_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_sosix_directory_pair_check_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_windows_private_publish_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_linux_group_parent_release_v1"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_file_mode"));
         assert!(!is_unstubbable_core_runtime_symbol("rt_array_filter"));
     }
 

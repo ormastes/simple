@@ -890,6 +890,11 @@ impl MirLowering:
         val noted = self.runtime_elem_value_type[container_local.id]
         if noted == None:
             return None
+        # The slot type of `[any]` is i64. Read as a note, the tagged items of
+        # `if val l = maybe()` with `[any]?` were decoded as integers.
+        # A text or float note stays: `val w = ["a"]` has the type `[any]` too.
+        if noted.kind == MirTypeKind.I64 and self.local_list_holds_any_v1(container_local):
+            return None
         Some(noted)
 
     fn generic_field_param_name(owner: text, field_idx: i64) -> text:
@@ -2900,20 +2905,16 @@ impl MirLowering:
             val record_name = self.struct_value_syms[local.id]
             # Only a name with a registered record layout: struct_value_syms
             # also carries sentinels (`__runtime_array__`, a bare generic
-            # parameter name such as `T`), and a newtype over a primitive is
-            # an integer word.
-            if record_name != "" and self.struct_field_order.contains(record_name) and
-                    not custom_primitive_layout_v1(record_name, self.struct_field_order[record_name]):
+            # parameter name such as `T`). Units and newtypes are one-field
+            # records (`MirTypeKind.Struct`), so they are records here too.
+            if record_name != "" and self.struct_field_order.contains(record_name):
                 return true
         if val record_hir_type = self.find_local_hir_type(local.id):
             match record_hir_type.kind:
                 case HirTypeKind.Named(record_owner, _):
-                    # Bitfields are declared as SymbolKind.Struct, and so are
-                    # newtypes over a primitive (lower_type maps those to
-                    # their I64/F64/Bool word).
+                    # Bitfields are declared as SymbolKind.Struct but lowered
+                    # as plain integer words. Units/newtypes are one-field records.
                     if self.bitfield_map.contains(record_owner.id):
-                        return false
-                    if custom_primitive_tag_of_bound_symbol_v1(self.symbols, record_owner.id) >= 0:
                         return false
                     val record_kind = enum_payload_nominal_kind(record_owner, self.symbols)
                     return record_kind == 1 or record_kind == 2
@@ -2947,7 +2948,7 @@ impl MirLowering:
                     case _: ()
         if name == "" or not self.struct_field_order.contains(name):
             return ""
-        if self.class_type_names.contains(name) or custom_primitive_layout_v1(name, self.struct_field_order[name]):
+        if self.class_type_names.contains(name):
             return ""
         name
 
@@ -2972,7 +2973,7 @@ impl MirLowering:
                             val name = self.mir_struct_symbol_name(owner)
                             if name == "" or not self.struct_field_order.contains(name):
                                 return ""
-                            if self.class_type_names.contains(name) or custom_primitive_key_of_symbol_v1(self.symbols, owner.id, name):
+                            if self.class_type_names.contains(name):
                                 return ""
                             return name
                         case _: ()
@@ -3013,8 +3014,6 @@ impl MirLowering:
         if self.class_type_names.contains(name):
             return false
         if not self.struct_field_order.contains(name) or self.struct_field_order[name].len() != 1:
-            return false
-        if custom_primitive_layout_v1(name, self.struct_field_order[name]):
             return false
         if not self.struct_field_hir_type.contains(name):
             return false
@@ -5759,6 +5758,7 @@ impl MirLowering:
         val saved_46 = self.returned_struct_wrapped_syms
         val saved_47 = self.returned_struct_wrapped_array_syms
         val saved_48 = self.returned_struct_release_frames
+        val saved_loop_copies = self.loop_list_copies
         val saved_49 = self.literal_struct_release_syms
         val saved_50 = self.literal_struct_lend_count
         self.reset_function_local_tracking()
@@ -5831,6 +5831,7 @@ impl MirLowering:
         self.returned_struct_wrapped_syms = saved_46
         self.returned_struct_wrapped_array_syms = saved_47
         self.returned_struct_release_frames = saved_48
+        self.loop_list_copies = saved_loop_copies
         self.literal_struct_release_syms = saved_49
         self.literal_struct_lend_count = saved_50
         var thunks = self.native_trait_thunks
@@ -7158,7 +7159,7 @@ impl MirLowering:
                 return local
             case HirTypeKind.Named(named_sym, _):
                 val rec_layout = self.optional_payload_struct_name(payload)
-                if not self.bitfield_map.has(named_sym.id) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, named_sym.id) < 0 and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
+                if not self.bitfield_map.has(named_sym.id) and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
                     if rec_layout != "" and not self.struct_value_syms.contains(local.id):
                         self.struct_value_syms[local.id] = rec_layout
                     self.option_value_locals[local.id] = true
@@ -13814,7 +13815,13 @@ impl MirLowering:
 
             case StructLit(struct_type, fields):
                 match struct_type.kind:
-                    case HirTypeKind.Named(struct_symbol, _):
+                    case HirTypeKind.Named(struct_symbol, struct_type_args):
+                        var bf_lit_args: [HirCallArg] = []
+                        val bf_fields: [(text, HirExpr)] = fields
+                        for bf_field in bf_fields:
+                            bf_lit_args = bf_lit_args.push(HirCallArg(has_name: true, name: bf_field.0, value: bf_field.1, span: bf_field.1.span))
+                        if val bf_constructed = self.try_lower_bitfield_construct_for_symbol(struct_symbol, bf_lit_args):
+                            return bf_constructed
                         if val literal_owner = self.symbols.get_symbol_raw(struct_symbol.id):
                             self.provider_layout_demand_v1(literal_owner.name)
                             var struct_name = self.declared_struct_layout_key(self.composite_layout_key(literal_owner))
@@ -13829,7 +13836,7 @@ impl MirLowering:
                                 var literal_args: [HirCallArg] = []
                                 for field in struct_fields:
                                     literal_args = literal_args.push(HirCallArg(has_name: true, name: field.0, value: field.1, span: field.1.span))
-                                return self.lower_struct_construct(struct_symbol, struct_name, literal_args)
+                                return self.lower_struct_construct_with_type_args_v1(struct_symbol, struct_name, literal_args, struct_type_args)
                     case _: ()
                 self.unsupported_expr_kind("E-MIR-EXPR-StructLit", "struct literal with unknown record owner", expr_value.span)
 
@@ -13909,10 +13916,12 @@ impl MirLowering:
         `off` skips the counting, not just the report)."""
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
-        val match_expected = if mir_expected_join_type_v1(expected_type) == None:
+        var match_expected = if mir_expected_join_type_v1(expected_type) == None:
             self.join_exists_bool_expected_for_match_v1(arms, scrutinee.span)
         else:
             expected_type
+        if mir_expected_join_type_v1(match_expected) == None:
+            match_expected = self.join_scalar_optional_expected_for_match_v1(arms, scrutinee.span)
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
             return self.lower_match_case_unchecked(scrutinee, arms, match_expected)
         var guarded_arms = 0
