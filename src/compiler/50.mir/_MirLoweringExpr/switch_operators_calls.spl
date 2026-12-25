@@ -62,7 +62,9 @@ use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_
 use compiler.common.diagnostics.span.{Span}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_instructions.{MirPlace}
-use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.mir._MirLoweringExpr.result_tuple_payload.{narrow_integer_slot_type_v1}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
 use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
@@ -247,6 +249,17 @@ fn int_list_contains(xs: [i64], v: i64) -> bool:
 
 # reason: a yes-or-no question about a type
 @allow(primitive_api)
+fn mir_number_hir_type_v1(word: MirType) -> HirType?:
+    """The number or char type of a slot that is known to hold a plain scalar."""
+    val span = Span.empty()
+    match word.kind:
+        case MirTypeKind.I64: Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+        case MirTypeKind.U8: Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case MirTypeKind.F64: Some(HirType(kind: HirTypeKind.Float(64), span: span))
+        case MirTypeKind.F32: Some(HirType(kind: HirTypeKind.Float(32), span: span))
+        case MirTypeKind.Char: Some(HirType(kind: HirTypeKind.Char, span: span))
+        case _: narrow_integer_slot_type_v1(word, span)
+
 pub fn hir_type_is_scalar_option_v1(type_: HirType?) -> bool:
     if val found = type_:
         match found.kind:
@@ -1773,17 +1786,100 @@ impl MirLowering:
                             return true
         false
 
-    me cases_have_plain_arm_v1(int_cases: [(i64, HirBlock)], default_body: HirBlock) -> bool:
+    me block_may_be_absent_v1(block: HirBlock) -> bool:
+        """`block` is certainly nil or an option on some path."""
+        if not block.has: return false
+        if hir_value_is_nil_v1(block.value): return true
+        match block.value.kind:
+            case HirExprKind.Block(inner): return self.block_may_be_absent_v1(inner)
+            case HirExprKind.If(_, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    return self.block_may_be_absent_v1(then_) or self.block_may_be_absent_v1(else_block)
+                return false
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val else_block = chain_else_opt:
+                    for arm in arms:
+                        if self.block_may_be_absent_v1(arm.then_): return true
+                    return self.block_may_be_absent_v1(else_block)
+                return false
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    if self.block_may_be_absent_v1(arm.body): return true
+                return false
+            case _: ()
+        if val found = self.enum_match_expr_type(block.value):
+            return hir_type_is_scalar_option_v1(Some(found))
+        false
+
+    me block_is_tagged_word_v1(block: HirBlock) -> bool:
+        """The value of `block` is an `any` or a `T`, or an element of a list of these."""
+        if not block.has: return false
+        var found = self.enum_match_expr_type(block.value)
+        match block.value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val held = self.find_local(symbol.id)
+                if held.id >= 0: found = self.find_local_hir_type(held.id)
+            case HirExprKind.Index(base, _):
+                if val container = self.method_call_receiver_declared_type_v1(base):
+                    match container.kind:
+                        case HirTypeKind.Dict(_, element): found = Some(element)
+                        case HirTypeKind.Array(element, _): found = Some(element)
+                        case HirTypeKind.Slice(element): found = Some(element)
+                        case _: ()
+            case _: ()
+        if val type_ = found:
+            return type_.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(type_)
+        false
+
+    me join_arms_v1(expected: HirType?, blocks: [HirBlock]) -> JoinArmsV1:
+        """What is known of the arms before the first is lowered; nothing for a
+        join of a declared type."""
+        if mir_expected_join_type_v1(expected) != None:
+            return JoinArmsV1(has_plain: false, has_absent: false)
+        var has_absent = false
+        for block in blocks:
+            if not has_absent and self.block_may_be_absent_v1(block): has_absent = true
+        # Beside the tagged word of an `any` or a `T` a number is no option.
+        for block in blocks:
+            if has_absent and self.block_is_tagged_word_v1(block): has_absent = false
+        JoinArmsV1(has_plain: self.join_has_plain_arm_v1(blocks), has_absent: has_absent)
+
+    me case_arms_v1(expected: HirType?, int_cases: [(i64, HirBlock)], default_body: HirBlock) -> JoinArmsV1:
         var blocks: [HirBlock] = [default_body]
         for int_case in int_cases:
             blocks.push(int_case.1)
-        self.join_has_plain_arm_v1(blocks)
+        self.join_arms_v1(expected, blocks)
 
-    me match_has_plain_arm_v1(arms: [HirMatchArm]) -> bool:
+    me match_arms_v1(expected: HirType?, arms: [HirMatchArm]) -> JoinArmsV1:
         var blocks: [HirBlock] = []
         for arm in arms:
             blocks.push(arm.body)
-        self.join_has_plain_arm_v1(blocks)
+        self.join_arms_v1(expected, blocks)
+
+    me option_beside_absent_arm_v1(arm: LocalId, expected: HirType?, beside: JoinArmsV1) -> LocalId:
+        """A plain number beside a nil arm becomes `Some` in its own arm: after
+        the merge the word 3 and nil are the same. HIR types such a join where it
+        knows the arms; here are the arms of which only the lowering knows the
+        type: `l[i]` of `val l = [1, 0, 3]`, a loop variable, a tuple slot. A
+        bool has no word that is nil. Robust and critical refuse the join.
+        Bug: native_undeclared_word_beside_nil_reads_three_as_nil_2026-12-26"""
+        if not beside.has_absent or mir_expected_join_type_v1(expected) != None or optional_join_strict_v1():
+            return arm
+        if self.nil_locals.contains(arm.id) or self.option_none_locals.contains(arm.id) or not self.local_is_provably_scalar_payload(arm):
+            return arm
+        var number: HirType? = None
+        if val held = self.find_local_hir_type(arm.id):
+            number = Some(held)
+        elif val word = self.local_mir_type_of(arm):
+            if not self.local_is_bool(arm): number = mir_number_hir_type_v1(word)
+        if val payload = number:
+            match payload.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char:
+                    return self.ensure_option_handle(arm, HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
+                case _: ()
+        arm
 
     me promote_presence_join_arm_v1(arm: LocalId, expected: HirType?) -> LocalId:
         """Promote a branch arm carrying a block-local `presence_word_locals`
@@ -1847,7 +1943,7 @@ impl MirLowering:
                 return decoded
         arm
 
-    me adapt_join_arm_v1(arm: LocalId, earlier: [LocalId], expected: HirType?, has_plain: bool) -> LocalId:
+    me adapt_join_arm_v1(arm: LocalId, earlier: [LocalId], expected: HirType?, beside: JoinArmsV1) -> LocalId:
         """An arm of an untyped `if` / `match` value takes the form of the arms
         before it: beside a `list` element (a tagged word) a plain scalar is
         boxed; beside a plain scalar the element is decoded. An element in a
@@ -1855,7 +1951,8 @@ impl MirLowering:
         left alone: bound from an enum payload it may hold the plain word.
         Bug: native_list_element_untagged_twice_2026-12-23"""
         val arm = self.promote_presence_join_arm_v1(arm, expected)
-        val arm = self.decode_scalar_call_arm_v1(arm, earlier, expected, has_plain)
+        val arm = self.decode_scalar_call_arm_v1(arm, earlier, expected, beside.has_plain)
+        val arm = self.option_beside_absent_arm_v1(arm, expected, beside)
         if val declared = mir_expected_join_type_v1(expected):
             # The join has the declared type: a `list` element is decoded for it,
             # or the tagged word of `false` is stored as a true bool.
@@ -2981,7 +3078,7 @@ impl MirLowering:
         lowers into its own block, stores its result into a shared temp,
         and jumps to a merge block. Mirrors lower_if's
         temp-then-merge pattern."""
-        val has_plain = mir_expected_join_type_v1(expected_type) == None and self.cases_have_plain_arm_v1(int_cases, default_body)
+        val beside = self.case_arms_v1(expected_type, int_cases, default_body)
         # A `list` element is switched on as the tagged word: `key << 3` is the word
         # of an integer and of nothing else. A key above 2^60 has a box instead.
         val scrut_is_word = self.local_is_list_element_word_v1(scrut_local)
@@ -3050,7 +3147,7 @@ impl MirLowering:
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
                     self.builder = b_arm2
-                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, has_plain)
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, beside)
                     b_arm2 = self.builder
                     b_arm2.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
@@ -3106,7 +3203,7 @@ impl MirLowering:
             if def_result.? and not result_slot_unit and not self.merge_result_is_payloadless(def_result ?? LocalId(id: 0)):
                 val def_result_fb = LocalId(id: 0)
                 self.builder = b_d2
-                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb, oj_arm_locals, expected_type, has_plain)
+                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb, oj_arm_locals, expected_type, beside)
                 b_d2 = self.builder
                 b_d2.emit_copy(result, def_result_local)
                 oj_arm_locals = oj_arm_locals.push(def_result_local)
@@ -3169,7 +3266,7 @@ impl MirLowering:
     me emit_if_chain_dispatch(scrut_local: LocalId, int_cases: [(i64, HirBlock)], default_body: HirBlock, default_binding: SymbolId?, expected_type: HirType?) -> LocalId:
         """Emit a nested If chain for sparse / small int matches.
         Cheaper than a jump table when arms < 4 or key span > 1024."""
-        val has_plain = mir_expected_join_type_v1(expected_type) == None and self.cases_have_plain_arm_v1(int_cases, default_body)
+        val beside = self.case_arms_v1(expected_type, int_cases, default_body)
         val scrut_is_word = self.local_is_list_element_word_v1(scrut_local)
         val compared_scrut = if scrut_is_word: scrut_local else: self.widen_unsigned_word_operand(scrut_local, MirType.i64())
         val result_slot_type = self.match_result_mir_type(expected_type)
@@ -3240,7 +3337,7 @@ impl MirLowering:
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
                     self.builder = b_arm2
-                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, has_plain)
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, beside)
                     b_arm2 = self.builder
                     b_arm2.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
@@ -3299,7 +3396,7 @@ impl MirLowering:
             if def_result.? and not result_slot_unit and not self.merge_result_is_payloadless(def_result ?? LocalId(id: 0)):
                 val def_result_fb2 = LocalId(id: 0)
                 self.builder = b_def
-                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb2, oj_arm_locals, expected_type, has_plain)
+                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb2, oj_arm_locals, expected_type, beside)
                 b_def = self.builder
                 b_def.emit_copy(result, def_result_local)
                 oj_arm_locals = oj_arm_locals.push(def_result_local)
@@ -5624,7 +5721,7 @@ impl MirLowering:
 
         Every guard branch increments `match_guards_lowered`, which
         lower_match_case compares with the number of guarded arms (3a)."""
-        val has_plain = mir_expected_join_type_v1(expected_type) == None and self.match_has_plain_arm_v1(arms)
+        val beside = self.match_arms_v1(expected_type, arms)
         # Validate first so a rejected arm leaves no half-built CFG behind.
         var vi = 0
         while vi < arms.len():
@@ -5768,7 +5865,7 @@ impl MirLowering:
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
                     self.builder = b_arm
-                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, has_plain)
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type, beside)
                     b_arm = self.builder
                     b_arm.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
@@ -6092,7 +6189,7 @@ impl MirLowering:
         """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
         _sffi_enum_discriminant(e) compared to each variant's index; binds a single
         i64 payload via rt_enum_payload(e). Mirrors emit_if_chain_dispatch."""
-        val has_plain = mir_expected_join_type_v1(expected_type) == None and self.match_has_plain_arm_v1(source_arms)
+        val beside = self.match_arms_v1(expected_type, source_arms)
         # A presence-bit word (`d.get(k)`, a `var` holding one) is matched as
         # the handle its bit describes; the word alone reads a present 3 as nil.
         val scrut_local = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
@@ -7516,7 +7613,7 @@ impl MirLowering:
                 # the arm-result copy — every value-position match printed 0.
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
-                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, merged_arm_locals, expected_type, has_plain)
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, merged_arm_locals, expected_type, beside)
                     self.builder.emit_copy(result, arm_result_local)
                     self.preserve_native_trait_match_result(result, arm_result_local, expected_type, result_defined)
                     merged_arm_locals.push(arm_result_local)
@@ -7594,7 +7691,7 @@ impl MirLowering:
             if not self.builder.current_block_has_explicit_terminator():
                 if gd_result.? and not result_slot_unit and not self.merge_result_is_payloadless(gd_result ?? LocalId(id: 0)):
                     val gd_fb = LocalId(id: 0)
-                    val gd_local = self.adapt_join_arm_v1(gd_result ?? gd_fb, merged_arm_locals, expected_type, has_plain)
+                    val gd_local = self.adapt_join_arm_v1(gd_result ?? gd_fb, merged_arm_locals, expected_type, beside)
                     self.builder.emit_copy(result, gd_local)
                     self.preserve_native_trait_match_result(result, gd_local, expected_type, result_defined)
                     merged_arm_locals.push(gd_local)
@@ -7875,7 +7972,7 @@ impl MirLowering:
             if not self.builder.current_block_has_explicit_terminator():
                 if dres.? and not result_slot_unit and not self.merge_result_is_payloadless(dres ?? LocalId(id: 0)):
                     val drl_fb = LocalId(id: 0)
-                    val drl = self.adapt_join_arm_v1(dres ?? drl_fb, merged_arm_locals, expected_type, has_plain)
+                    val drl = self.adapt_join_arm_v1(dres ?? drl_fb, merged_arm_locals, expected_type, beside)
                     self.builder.emit_copy(result, drl)
                     self.preserve_native_trait_match_result(result, drl, expected_type, result_defined)
                     merged_arm_locals.push(drl)
