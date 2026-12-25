@@ -60,12 +60,7 @@ fn _decode_string(bytes: [u8], offset: i64) -> Result<(text, i64), text>:
         val decoded_bytes = decoded_bytes_r.unwrap()
         Ok((_u8_to_text(decoded_bytes), header_len + length))
     else:
-        var raw: [u8] = []
-        var j: i64 = 0
-        while j < length:
-            raw = raw + [bytes[payload_start + j]]
-            j = j + 1
-        Ok((_u8_to_text(raw), header_len + length))
+        Ok((_u8_to_text(bytes.slice(payload_start, payload_start + length)), header_len + length))
 
 # ----------------------------------------------------------------------------
 # Public API
@@ -74,7 +69,17 @@ fn _decode_string(bytes: [u8], offset: i64) -> Result<(text, i64), text>:
 # Decode a complete HPACK-encoded byte sequence into a list of headers.
 # Returns (headers, new_state) or Err on malformed input.
 fn hpack_decode(bytes: [u8], state: HpackDecoderState) -> Result<([HpackHeader], HpackDecoderState), text>:
+    match hpack_decode_bounded(bytes, state, 9223372036854775807):
+        Ok(decoded): Ok((decoded.0, decoded.1))
+        Err(reason): Err(reason)
+
+# hpack_decode for the block of a peer. The list may have max_list_bytes, each
+# field counted as RFC 9113 6.5.2 does (name, value and 32). A longer list is
+# decoded to its end, because the table must stay the peer's, but none of it is
+# kept: the headers are empty and the last value is false.
+fn hpack_decode_bounded(bytes: [u8], state: HpackDecoderState, max_list_bytes: i64) -> Result<([HpackHeader], HpackDecoderState, bool), text>:
     var headers: [HpackHeader] = []
+    var list_bytes: i64 = 0
     var cur_table = state.table
     var offset: i64 = 0
     var saw_header_field = false
@@ -102,7 +107,9 @@ fn hpack_decode(bytes: [u8], state: HpackDecoderState) -> Result<([HpackHeader],
                     return Err("hpack_decode §6.1: " + pair_r.unwrap_err())
                 val pair = pair_r.unwrap()
                 val h = HpackHeader(name: pair.0, value: pair.1, sensitive: false)
-                headers = headers + [h]
+                list_bytes = list_bytes + h.name.byte_len() + h.value.byte_len() + 32
+                if list_bytes <= max_list_bytes:
+                    headers.push(h)
                 offset = offset + consumed
             else if (first & 0xc0) == 0x40:
                 saw_header_field = true
@@ -132,7 +139,9 @@ fn hpack_decode(bytes: [u8], state: HpackDecoderState) -> Result<([HpackHeader],
                 val value_text = val_pair.0
                 offset = offset + val_pair.1
                 val h = HpackHeader(name: name_text, value: value_text, sensitive: false)
-                headers = headers + [h]
+                list_bytes = list_bytes + h.name.byte_len() + h.value.byte_len() + 32
+                if list_bytes <= max_list_bytes:
+                    headers.push(h)
                 cur_table = dynamic_table_insert(cur_table, name_text, value_text)
             else if (first & 0xe0) == 0x20:
                 # §6.3 Dynamic Table Size Update (001xxxxx)
@@ -174,7 +183,9 @@ fn hpack_decode(bytes: [u8], state: HpackDecoderState) -> Result<([HpackHeader],
                 val value_text = val_pair.0
                 offset = offset + val_pair.1
                 val h = HpackHeader(name: name_text, value: value_text, sensitive: true)
-                headers = headers + [h]
+                list_bytes = list_bytes + h.name.byte_len() + h.value.byte_len() + 32
+                if list_bytes <= max_list_bytes:
+                    headers.push(h)
                 # Never insert into dynamic table (§6.2.3)
             else:
                 saw_header_field = true
@@ -203,13 +214,18 @@ fn hpack_decode(bytes: [u8], state: HpackDecoderState) -> Result<([HpackHeader],
                 val value_text = val_pair.0
                 offset = offset + val_pair.1
                 val h = HpackHeader(name: name_text, value: value_text, sensitive: false)
-                headers = headers + [h]
+                list_bytes = list_bytes + h.name.byte_len() + h.value.byte_len() + 32
+                if list_bytes <= max_list_bytes:
+                    headers.push(h)
                 # Do NOT insert into dynamic table (§6.2.2)
     val new_state = HpackDecoderState(
         table: cur_table,
         allowed_max_table_size: state.allowed_max_table_size
     )
-    Ok((headers, new_state))
+    if list_bytes > max_list_bytes:
+        return Ok(([], new_state, false))
+    Ok((headers, new_state, true))
 
 export HpackDecoderState
 export hpack_decoder_new
+export hpack_decode, hpack_decode_bounded
