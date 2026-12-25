@@ -1,0 +1,68 @@
+"""
+# A native sum leaves the list of every other holder alone
+
+`x = x + [v]` and `x += v` make a new list. This checks the compiler source of
+this tree, not a built compiler: the source lowers the program in the process of
+the test, and the result is linked with this tree's C runtime and run.
+`native-build` under the Rust seed loads the compiler twice and does not fit the
+limits of the runner. The link line uses Linux linker flags, so other hosts skip.
+Bug: native_sum_rewrite_changes_other_holder_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val DIRECTORY = "test/fixtures/compiler/collection_desugar"
+
+# Lines of the program in order. A store to a field, and a push on a list that
+# somebody else holds as well, are the general sharing of native lists
+# (native_array_store_shares_source_2026-12-24): their lines are in OPEN.
+val EXPECTED: [text] = [
+    "param += : callee 3 caller 2",
+    "param x + [v] : callee 3 caller 2",
+    "param x + [v, w] : callee 4 caller 2",
+    "local x + [v] : new 3 old 2",
+    "local += : new 3 old 2",
+    "stored in a field : new 3 field 2",
+    "stored in a list : new 3 element 2",
+    "dictionary value : new 3 held 2",
+    "kept in a val : new 3 old 2",
+    "list element : new 3 held 2",
+    "param += two : callee 4 caller 2",
+    "param += list : callee 5 caller 2",
+    "+= two, stored in a field : new 4 field 2",
+    "dictionary value, variable key : held before 3 held after 3",
+    "built : [0, 1, 2, 3, 4]",
+    "one list per round : [[0], [0, 1], [0, 1, 2]]",
+    "walk and sum : 4",
+    "text and number : ab 7",
+    "result of a call : new 4 field 2",
+    "sum with an empty list : [1, 2] [1, 2, 3]",
+    "result of same(a), += : new 3 old 2",
+    "loop on a param, twice : callee 5 4 caller [1, 2]",
+    "loop without a round : callee 2 caller [1, 2]",
+    "loop with continue and break : [1, 2, 1, 10, 2, 20, 3, 30, 4, 40] caller [1, 2]",
+    "loop that ends before the sum : [1, 2] caller [1, 2]",
+    "loop in a loop : [1, 2, 0, 1, 0, 0, 1, 1] caller [1, 2]",
+    "loop in a loop that keeps the list : [[1, 2], [1, 2, 0, 1], [1, 2, 0, 1, 0, 1]] caller [1, 2]",
+    "loop on a field's list : 6 field [1, 2]",
+    "loop after a store : new [1, 2, 0, 1, 2] field [1, 2] name [1, 2]",
+    "loop on other elements : [a, t0, t1] [1.5, 0.5, 0.5] 3 [1] caller [a] [1.5] 1",
+    "loop on bytes and flags : [250, 200, 200, 200] 4 [true, false, true, false] caller [250] [true]",
+    "loop, another list between : [4, 9, 2, 9] [5, 0, 1] [6, 0, 1] callers [3] [4] [5] [6]",
+    "loop on a list of the module : [1, 2] [1, 2, 0, 1] [1, 2, 0, 1, 0] now [1, 2, 0, 1, 0]",
+    "loop with a call, on a list of the module : [1, 2] [[1, 2], [1, 2, 0]] [1, 2, 0, 1] now [1, 2, 0, 1]",
+    "loop with ? between two sums : [1, 2, 0, 0, 1, 10] true [[1, 2, 0, 0, 1, 10]] caller [1, 2]",
+    "iterators of a list that grows : 1201 120 12071 caller [1, 2]",
+    "the old lists, read again : [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2] 594",
+]
+val OPEN: [text] = ["field of a param", "the field is the target", "result of same(a), push"]
+
+describe "a sum in native code":
+    if host_os() != "linux":
+        skip("leaves the other holders alone", "the link line uses Linux linker flags")
+    else:
+        it "leaves the caller, a field, a list and a second name alone":
+            val lines = native_program_output(file_read(DIRECTORY + "/sum_keeps_other_holders.spl"), "sum_keeps_other_holders").trim().split("\n")
+            expect(lines.filter(\l: not OPEN.contains(l.split(" : ")[0])).join("\n")).to_equal(EXPECTED.join("\n"))
