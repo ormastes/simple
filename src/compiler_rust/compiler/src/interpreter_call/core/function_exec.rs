@@ -2022,8 +2022,27 @@ impl Drop for ParamFrameGuard {
     }
 }
 
-/// Open a frame when the body binds a value-type struct parameter (or is a
-/// `me` method on a value-type struct). `None` -- no thread-local touched --
+/// A list, dictionary or tuple, the values `write_back_mutable_arguments`
+/// carries to the caller whole.
+fn is_plain_container(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Tuple(_)
+    )
+}
+
+fn is_exclusive_capability(ty: Option<&Type>) -> bool {
+    matches!(
+        ty,
+        Some(Type::Capability {
+            capability: simple_parser::ast::ReferenceCapability::Exclusive,
+            ..
+        })
+    )
+}
+
+/// Open a frame when the body binds a value-type struct or a container
+/// parameter (or is a `me` method on a value-type struct). `None` -- no thread-local touched --
 /// for every other call.
 fn open_param_replacement_frame(
     func: &FunctionDef,
@@ -2041,7 +2060,18 @@ fn open_param_replacement_frame(
         if (p.name == METHOD_SELF && method_receiver_bound) || p.ty.as_ref().is_some_and(is_non_writeback_scalar_type) {
             continue;
         }
-        if !local_env.get(p.name.as_str()).is_some_and(|v| is_value_type_struct(v, classes)) {
+        let Some(value) = local_env.get(p.name.as_str()) else {
+            continue;
+        };
+        if is_plain_container(value) {
+            // A write into the container reaches the caller today, a new value
+            // for the name never does; only `mut` replaces the caller's.
+            if !p.mutability.is_mutable() && !is_exclusive_capability(p.ty.as_ref()) {
+                roots.push((p.name.clone(), false));
+            }
+            continue;
+        }
+        if !is_value_type_struct(value, classes) {
             continue;
         }
         let writes_back = p.mutability.is_mutable()
@@ -2364,7 +2394,7 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
     let Some(old) = value_at_path(env.get(root_name), &path) else {
         return;
     };
-    if !matches!(old, Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. }) {
+    if !is_plain_container(old) && !matches!(old, Value::Object { .. }) {
         return;
     }
     if new.is_some_and(|new| same_handle(old, new)) {
