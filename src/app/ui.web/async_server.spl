@@ -21,7 +21,7 @@ use app.ui.test_api.mount.{test_api_matches, test_api_refused_response, dispatch
 use app.ui.web.web_runtime_adapter.{WebRuntimeAdapter}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized}
 use app.ui.web.tls_serve_loop.{ConnStream}
-use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response}
+use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
 use app.ui.web.auth_params.{ui_web_ws_response_protocol, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_json_security_headers, ui_web_html_security_headers, ui_web_request_head_status}
 use std.io_runtime.{file_exists, read_file}
 
@@ -157,7 +157,8 @@ class AsyncWebServer:
         HTTP requests get an HTML page response.
         WebSocket upgrades get added to ws_clients for push updates.
         """
-        match stream.read_line_bounded(8192):
+        stream.limit_client_time()
+        match stream.read_line_until(8192, stream.read_deadline_us):
             Err(e):
                 print "Error reading request: {e}"
             Ok(request_line):
@@ -175,7 +176,7 @@ class AsyncWebServer:
                 var headers = ""
                 var is_ws = false
                 loop:
-                    match stream.read_line_bounded(8192):
+                    match stream.read_line_until(8192, stream.read_deadline_us):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
@@ -204,7 +205,11 @@ class AsyncWebServer:
                         if body_status == "request_body_too_large":
                             stream.write_text(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                             return
-                        body = _read_request_body(stream, headers)
+                        if val arrived = _read_request_body(stream, headers):
+                            body = arrived
+                        else:
+                            stream.write_text(ui_web_no_body())
+                            return
                     if path == "/ui/login" and method == "POST":
                         val answer = self.access.login(headers, body, async_web_server_time_ms())
                         stream.write_text(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
@@ -241,7 +246,11 @@ class AsyncWebServer:
                         if body_status == "request_body_too_large":
                             stream.write_text(http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                             return
-                        body = _read_request_body(stream, headers)
+                        if val arrived = _read_request_body(stream, headers):
+                            body = arrived
+                        else:
+                            stream.write_text(ui_web_no_body())
+                            return
                     val event_ch = self.event_channel
                     val inject_event_fn = \event:
                         event_ch.send(event)
@@ -306,6 +315,7 @@ class AsyncWebServer:
                 break
             send_ws_text(conn_for_flush, item.unwrap())
 
+        stream.wait_for_messages()
         # Register as a WebSocket client
         self.ws_clients.push(stream)
         self.ws_adapters.push(adapter)
@@ -475,17 +485,17 @@ fn file_watcher_loop(file_path: text, event_channel: BoundedChannel<UIEvent>):
 # Request Body Helper
 # =========================================================================
 
-fn _read_request_body(stream: TcpStream, headers: text) -> text:
-    """Read the request body based on Content-Length header."""
+fn _read_request_body(stream: TcpStream, headers: text) -> text?:
+    """The request body of the length in the headers. None: it did not arrive."""
     val content_length = ui_web_content_length(headers)
     if content_length <= 0:
-        return ""
+        return Some("")
     # read_exact yields bytes
     match stream.read_bytes(content_length as i32):
         Ok(body_data):
-            return body_data
+            return Some(body_data)
         Err(_):
-            return ""
+            return None
 
 # =========================================================================
 # HTTP Response Helper
