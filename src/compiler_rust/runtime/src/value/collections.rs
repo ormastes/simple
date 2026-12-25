@@ -8001,6 +8001,33 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
     rt_any_to_int(value)
 }
 
+/// `v as <int>` where `v` is text or `any`. Text must be exactly one character
+/// and gives its code point; other text is the interpreter's type error.
+/// `target` is the width of the integer type, negative for an unsigned one.
+/// Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
+    if value.heap_type() != Some(HeapObjectType::String) {
+        return rt_any_to_int(value);
+    }
+    let (data, len) = (rt_string_data(value), rt_string_len(value));
+    if len > 0 && !data.is_null() {
+        let bytes = unsafe { raw_bytes_slice(data, len) };
+        let mut chars = std::str::from_utf8(bytes).unwrap_or("").chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return c as i64;
+        }
+    }
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "error: semantic: type mismatch: cannot cast str to {}{}",
+        if target < 0 { 'u' } else { 'i' },
+        target.unsigned_abs()
+    );
+    std::process::exit(1);
+}
+
 /// Task #118 canonical `int(text)` semantics: a TOTAL, non-erroring,
 /// leading-numeric-prefix parse — never fails. Skips leading whitespace, an
 /// optional `+`/`-` sign, then reads the longest run of leading ASCII
