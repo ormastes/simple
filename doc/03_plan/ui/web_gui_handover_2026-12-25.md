@@ -146,3 +146,31 @@ the version check.
 
 `C:/dev/keep`: per-lane notes (`handover/notes`), landing scripts, test seeds, review logs, and the
 corpus archives (never commit them; the repo is public).
+
+## Final state after all lanes stopped (replaces older entries above)
+
+All worktrees were reported committed. None of the branches had been pushed.
+
+- **Session isolation b90283caa0c:** not ready. 70 of 171 specs ran on head: 58 pass, 12 fail
+  (38 cases); none ran on the base. Run those 12 on the base first, starting with
+  `browser_session_controls_spec`. The review stopped a third of the way, no must-fix so far; with
+  the fix undone the isolation spec fails 2 of 2.
+- **Observers 8a9da1a7fd9:** 33/33 and 18/18 pass. Blocker 4 is only partly fixed: a callback that
+  writes through a Promise still did not finish in 2400 s.
+- **JS object keys a682bb91721:** not ready. Own spec 12/12. 33 of 103 regression specs ran, 6 not
+  clean; check `js_string_code_unit_engine_spec` (12/13) first. An earlier version was blocked.
+- **Painter 45c352508ff (wip):** most of the incomplete-frame fix is in, no spec or gate has run.
+- **CPU text d381b771c19 (wip):** the style copy is fixed, but 1 of 5 new memory cases fails, and
+  the two updated specs have not run.
+- **SimpleOS release functions 7dcc4710 (wip):** never built. By reading, it cannot compile: main now
+  has its own `rt_free`. It would also free shared enum objects with payload 1. Last version that
+  booted: 473d20ef, branch `work/kernel-release-functions-473d20ef`. The rebased pair ran out of heap
+  after 24 repaints.
+- **Window arranging 7c8c14c6bb2 (wip):** 118 spec examples pass; gates and Edge not run.
+- **Transform layer 95d1653edc7 (wip):** nothing run.
+- **WM page 403/429, by reading only:** the page never sends the login grant from its meta tag, so
+  login is refused and the socket opens with `bearer.null`. Fix the page, not the server checks.
+  e321d344f8e already fixes the private entry function.
+- **Stack overflow in the pen-origin spec (3ec49a5bb15):** `runtime_process_owned.c:7500` passes
+  `_SIMPLE_STACK_SET` to the child, which then runs on a 1 MiB stack. No bug row filed yet.
+- **Fable re-check:** 3 of 30 PRs checked (#18658, #18470, #18629), all OK by reading.
