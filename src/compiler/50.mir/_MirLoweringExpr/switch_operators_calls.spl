@@ -4718,6 +4718,13 @@ impl MirLowering:
                 case HirTypeKind.Error: ()
                 case HirTypeKind.Infer(_, _): ()
                 case _: ()
+        # An untyped `Ok(n)` / `Err(n)`: its constructor recorded the payload's type.
+        # Without it the caller falls back to a mark that one text payload
+        # anywhere in the module sets for every `Ok`.
+        if variant == "Ok" and self.untyped_ok_ctor_payload_types.contains(lowered_local_id):
+            return known_ctor_payload_type(self.untyped_ok_ctor_payload_types[lowered_local_id])
+        if variant == "Err" and self.untyped_err_ctor_payload_types.contains(lowered_local_id):
+            return known_ctor_payload_type(self.untyped_err_ctor_payload_types[lowered_local_id])
         None
 
     me result_variant_payload_struct_name(scrutinee: HirExpr, variant: text) -> text?:
@@ -8223,7 +8230,8 @@ impl MirLowering:
     me untyped_result_ctor_payload_witness(local: LocalId, expression: HirExpr) -> HirType?:
         """Payload type of an untyped `Ok(p)` / `Err(p)`: the lowered payload's
         retained type, the expression's own type, a declared struct field's
-        type, or a native text word. Anything else is unknown, never guessed.
+        type, a native text or truth word, or proven arithmetic (`Ok(n + 1)`).
+        Anything else is unknown, never guessed.
         A payload whose type mentions a type parameter (`Ok(x)` with `x: T`)
         is generic, not a concrete witness: every tier refuses it, so the
         join never records `Result<T, E>` as if it were concrete."""
@@ -8249,6 +8257,17 @@ impl MirLowering:
             case _: ()
         if self.local_is_str(local):
             return Some(HirType(kind: HirTypeKind.Str, span: expression.span))
+        # An I64 slot can hold any word; every other scalar slot names its type.
+        if val scalar = self.option_map_value_hir_type(local, expression.span):
+            match scalar.kind:
+                case HirTypeKind.Int(bits, signed):
+                    if bits != 64 or not signed: return Some(scalar)
+                case _: return Some(scalar)
+        self.builtin_remember_numeric_init(expression, local)
+        if val number = self.find_local_hir_type(local.id):
+            match number.kind:
+                case HirTypeKind.Int(_, _): return Some(number)
+                case _: ()
         None
 
     me lookup_enum_symbol_for_owner(enum_name: text) -> SymbolId:
@@ -8345,6 +8364,7 @@ impl MirLowering:
         self.builder = b
         var payload_local = LocalId(id: 0)
         var option_payload_type: HirType? = None
+        var result_payload_type: HirType? = None
         if payload_values.len() == 1:
             val arg0_value: HirExpr = payload_values[0]
             val arg0_span: Span = arg0_value.span
@@ -8375,6 +8395,9 @@ impl MirLowering:
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_name), variant)
             if expected_u64 and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
                 option_payload_type = Some(HirType(kind: HirTypeKind.Int(64, false), span: arg0_span))
+            if self.enum_bare_of(enum_name) == "Result":
+                # Before a u64 is boxed or a decimal number turns into its bits.
+                result_payload_type = self.untyped_result_ctor_payload_witness(payload_local, arg0_value)
             payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
             payload_local = self.bitcast_float_enum_payload(payload_local)
             # Struct-value chain fix: a single-field payload (`Ok(make(3))`,
@@ -8485,7 +8508,7 @@ impl MirLowering:
                 # (stage2_if_expr_result_join_untyped_match_payload_2026-11-07).
                 self.untyped_result_ctor_locals[tagged.id] = true
                 if args.len() == 1:
-                    if val witness = self.untyped_result_ctor_payload_witness(payload_local, args[0].value):
+                    if val witness = result_payload_type:
                         if variant == "Ok":
                             self.untyped_ok_ctor_payload_types[tagged.id] = witness
                         else:
