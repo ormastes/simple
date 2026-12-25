@@ -3,9 +3,13 @@
 Status: OPEN. `run` has a source fix: the Stage 2 of 92c632e24ed runs a `std`
 program from another directory and from a Git project with `SIMPLE_ASSET_ROOT`
 set to the rc.82 linux-aarch64 package; rc.82 itself fails in both.
-`native-build` has a source fix with seed-run specs only; it needs a rebuilt
-compiler and a newly assembled SDK to verify. No published package has either
-fix. Found 2026-12-23.
+`native-build` (#20539, and #20560 for the default closure route) is verified on an
+installed package (2026-12-25): with a compiler built
+from the local commit 58302380f35, which carries both fixes,
+`test-installed-package.shs` builds and runs a library program in a
+Git project (unpublished linux-x86_64 test package), so that test no longer accepts
+a failure here. No published package has either fix yet; this record stays open until
+one does. Found 2026-12-23.
 
 Project: a Git repository holding only `src/p.spl` (prints a line) and
 `src/s.spl` (`use std.common.string_core.{*}`), both committed. Measured with
