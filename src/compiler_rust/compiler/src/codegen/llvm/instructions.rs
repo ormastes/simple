@@ -207,6 +207,31 @@ impl LlvmBackend {
                     r
                 };
 
+                // One unsigned operand makes division, remainder and ordering
+                // unsigned, as in Cranelift (`codegen/instr/core.rs`). An
+                // operand of unknown type counts as signed.
+                let is_unsigned = |ty| matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64));
+                let is_signed = |ty| matches!(ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
+                let either_unsigned = is_unsigned(lhs_type) || is_unsigned(rhs_type);
+                // A negative signed operand is below every unsigned value and
+                // equal to none, so a mixed comparison has a fixed answer then.
+                let fix_mixed_sign = |cmp: inkwell::values::IntValue<'static>| -> Result<inkwell::values::IntValue<'static>, CompileError> {
+                    let (signed_side, answer) = if is_signed(lhs_type) && is_unsigned(rhs_type) {
+                        (l, matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::NotEq))
+                    } else if is_unsigned(lhs_type) && is_signed(rhs_type) {
+                        (r, matches!(op, BinOp::Gt | BinOp::GtEq | BinOp::NotEq))
+                    } else {
+                        return Ok(cmp);
+                    };
+                    let negative = builder
+                        .build_int_compare(IntPredicate::SLT, signed_side, i64_type.const_zero(), "neg")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                    let answer = self.context_ref().bool_type().const_int(answer as u64, false);
+                    builder
+                        .build_select(negative, answer, cmp, "mixed_sign")
+                        .map(|v| v.into_int_value())
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_select", &e))
+                };
                 let native_scalar_eq = lhs_type.zip(rhs_type).is_some_and(|(lhs, rhs)| {
                     Self::is_native_scalar_equality_type(lhs) && Self::is_native_scalar_equality_type(rhs)
                 });
@@ -220,14 +245,18 @@ impl LlvmBackend {
                     BinOp::Mul => builder
                         .build_int_mul(l, r, "mul")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_mul", &e))?,
+                    BinOp::Div if either_unsigned => builder
+                        .build_int_unsigned_div(l, r, "udiv")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_div", &e))?,
                     BinOp::Div => builder
                         .build_int_signed_div(l, r, "div")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_signed_div", &e))?,
                     BinOp::Eq => {
                         let cmp = if native_scalar_eq {
-                            builder
+                            let cmp = builder
                                 .build_int_compare(IntPredicate::EQ, l, r, "eq")
-                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(cmp)?
                         } else {
                             // Use rt_native_eq for safe equality (handles mixed raw int / tagged string)
                             let rt_func = module.get_function("rt_native_eq").unwrap_or_else(|| {
@@ -250,9 +279,10 @@ impl LlvmBackend {
                     }
                     BinOp::NotEq => {
                         let cmp = if native_scalar_eq {
-                            builder
+                            let cmp = builder
                                 .build_int_compare(IntPredicate::NE, l, r, "neq")
-                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(cmp)?
                         } else {
                             // Use rt_native_neq for safe inequality
                             let rt_func = module.get_function("rt_native_neq").unwrap_or_else(|| {
@@ -354,6 +384,18 @@ impl LlvmBackend {
                             builder
                                 .build_int_compare(pred, raw, zero, "native_cmp_bool")
                                 .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?
+                        } else if either_unsigned {
+                            let pred = match op {
+                                BinOp::Lt => IntPredicate::ULT,
+                                BinOp::LtEq => IntPredicate::ULE,
+                                BinOp::Gt => IntPredicate::UGT,
+                                BinOp::GtEq => IntPredicate::UGE,
+                                _ => unreachable!(),
+                            };
+                            let unsigned = builder
+                                .build_int_compare(pred, l, r, "ucmp")
+                                .map_err(|e| crate::error::factory::llvm_build_failed("build_int_compare", &e))?;
+                            fix_mixed_sign(unsigned)?
                         } else {
                             // Fast path unchanged: both operands PROVEN
                             // numeric by static type -- raw icmp on the
@@ -372,6 +414,9 @@ impl LlvmBackend {
                         };
                         self.scalar_bool_from_i1(cmp, builder)?
                     }
+                    BinOp::Mod if either_unsigned => builder
+                        .build_int_unsigned_rem(l, r, "umod")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_rem", &e))?,
                     BinOp::Mod => builder
                         .build_int_signed_rem(l, r, "mod")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_signed_rem", &e))?,
