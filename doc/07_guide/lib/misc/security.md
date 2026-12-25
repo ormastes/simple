@@ -377,9 +377,7 @@ auth_ctx.has_capability("fs_read")  # true
 
 ## Related Documents
 
-- [Design](../../05_design/security_aop.md) — Architecture diagrams and type definitions
-- [Requirements](../../02_requirements/feature/security_aop.md) — Acceptance criteria
-- [NFR](../../02_requirements/nfr/security_baseline.md) — Performance and quality targets
-- [Research](../../01_research/local/security_aop_architecture_2026-03-28.md) — Gap analysis and decisions
-- [Limitations](../../08_tracking/bug/security_aop_limitations.md) — Known limitations
-- [AOP Verification](../../09_report/2026/03/aop_completion_verification_2026-03-31.md) — Verified AOP/compiler/runtime slice
+- [Requirements](../../../02_requirements/infra/security_aop.md) — Acceptance criteria
+- [NFR](../../../02_requirements/nfr/security_baseline.md) — Performance and quality targets
+- [Research](../../../01_research/infra/security/security_aop_architecture_2026-03-28.md) — Gap analysis and decisions
+- [AOP Verification](../../../09_report/2026/03/aop_completion_verification_2026-03-31.md) — Verified AOP/compiler/runtime slice
