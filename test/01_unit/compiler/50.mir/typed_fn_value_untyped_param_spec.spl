@@ -142,3 +142,32 @@ describe "a function with an untyped parameter used as a typed function value":
         val b = own_bodies(UNTYPED_K + "pub fn ap(f: fn(any) -> i64) -> i64:\n    f(true)\n\npub fn lc() -> i64:\n    ap(k)\n")
         expect(passes(b["lc"])).to_equal("k")
         expect(b["#lifted_count"]).to_equal("0")
+
+    it "is an adapter when its result is any and the slot's result is a number":
+        val typed = own_bodies("pub fn k(value: bool) -> any:\n    7\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(typed["#mir_errors"]).to_equal("")
+        expect(passes(typed["lc"])).to_equal("adapter")
+        val untyped = own_bodies("pub fn k(value) -> any:\n    7\n\n" + AP + "pub fn lc() -> i64:\n    ap(k)\n")
+        expect(untyped["#mir_errors"]).to_equal("")
+        expect(passes(untyped["lc"])).to_equal("adapter")
+        expect(tags_a_bool(untyped["#lifted"])).to_equal(true)
+
+    it "stays the function itself where the raw word is the tagged word":
+        for slot in ["text", "[i64]", "i64?"]:
+            val b = own_bodies("pub fn k(value) -> i64:\n    7\n\npub fn ap(f: fn(" + slot + ") -> i64, x: " + slot + ") -> i64:\n    f(x)\n\npub fn lc(x: " + slot + ") -> i64:\n    ap(k, x)\n")
+            expect(slot + " " + passes(b["lc"]) + " " + b["#lifted_count"] + " " + b["#mir_errors"]).to_equal(slot + " k 0 ")
+
+describe "a value that is not the name of a function":
+    # A local lambda named like a module function is not covered here: neither
+    # this MIR comparison nor test.helpers.native_program_run shows the fault
+    # (both pass with the name lookup forced). Only a program compiled by the
+    # driver does: test/fixtures/smf_image/programs/fnval.spl, run by hand
+    # through scripts/check/check-smf-image-native.shs.
+    it "is passed on as it is from a parameter, a field or a module value of type fn(any)":
+        val kt = "pub fn kt(b: bool) -> i64:\n    7\n\n"
+        val param = own_bodies(kt + AP + "pub fn mid(f: fn(any) -> i64) -> i64:\n    ap(f)\n\npub fn lc() -> i64:\n    mid(kt)\n")
+        expect(param["#lifted_count"] + param["#mir_errors"]).to_equal("0")
+        val field = own_bodies(kt + AP + "struct S:\n    f: fn(any) -> i64\n\npub fn lc() -> i64:\n    val s = S(f: kt)\n    val q = s.f\n    ap(q)\n")
+        expect(field["#lifted_count"] + field["#mir_errors"]).to_equal("0")
+        val module_value = own_bodies(kt + "val H: fn(any) -> i64 = kt\n\n" + AP + "pub fn lc() -> i64:\n    ap(H)\n")
+        expect(module_value["#lifted_count"] + module_value["#mir_errors"]).to_equal("0")
