@@ -1,0 +1,184 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for optional `.expect(msg)` across value shapes and backends
+
+Covers `selfhosted_optional_expect_unresolved_2026-12-24`:
+- `Some(v).expect("msg")` and `T?` returns for scalars (`i64`, `u8`, `f64`, `bool`),
+  `text`, structs/records, and arrays (`[i64]`)
+- `Option<T>` annotated locals, `pop`/`first`/`last` array accessors, and chained
+  field access (`opt.expect("msg").field`)
+- Absent `None.expect("msg")`, typed `nil` local `.expect("msg")`, and empty
+  `pop().expect("msg")` stopping/panicking with the caller's message
+- Both the self-hosted HIR interpreter and native LLVM+clang execution.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_eval_expect_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "opt_expect_prev.spl", "opt_expect_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("opt_expect_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir_err:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+val SHAPES_INTERP_SRC = """
+struct Point:
+    x: i64
+    y: i64
+
+fn get_point(ok: bool) -> Point?:
+    if ok:
+        return Point(x: 4, y: 9)
+    nil
+
+fn get_bool(ok: bool) -> bool?:
+    if ok:
+        return true
+    nil
+
+fn get_zero(ok: bool) -> i64?:
+    if ok:
+        return 0
+    nil
+
+fn main() -> text:
+    val a = Some(42).expect("no int")
+    val z = get_zero(true).expect("no zero")
+    val b = get_bool(true).expect("no bool")
+    val t = Some("hi").expect("no text")
+    val opt_p: Option<Point> = Some(Point(x: 10, y: 20))
+    val p1 = opt_p.expect("no opt point")
+    val p2 = get_point(true).expect("no flat point")
+    val xs: [i64] = [11, 22]
+    val f = xs.first().expect("no first")
+    val l = xs.last().expect("no last")
+    "{a}:{z}:{b}:{t}:{p1.x + p1.y}:{p2.x + p2.y}:{f}:{l}"
+"""
+
+val SHAPES_NATIVE_SRC = """
+struct Point:
+    x: i64
+    y: i64
+
+fn get_point(ok: bool) -> Point?:
+    if ok:
+        return Point(x: 4, y: 9)
+    nil
+
+fn get_bool(ok: bool) -> bool?:
+    if ok:
+        return true
+    nil
+
+fn get_zero(ok: bool) -> i64?:
+    if ok:
+        return 0
+    nil
+
+fn main() -> i64:
+    val a = Some(42).expect("no int")
+    val z = get_zero(true).expect("no zero")
+    val b = get_bool(true).expect("no bool")
+    val t = Some("hi").expect("no text")
+    val opt_p: Option<Point> = Some(Point(x: 10, y: 20))
+    val p1 = opt_p.expect("no opt point")
+    val p2 = get_point(true).expect("no flat point")
+    val xs: [i64] = [11, 22]
+    val f = xs.first().expect("no first")
+    val l = xs.last().expect("no last")
+    print "{a}:{z}:{b}:{t}:{p1.x + p1.y}:{p2.x + p2.y}:{f}:{l}"
+    0
+"""
+
+val NONE_LITERAL_INTERP_SRC = """
+fn main() -> i64:
+    val x: i64? = None
+    x.expect("explicit none failed")
+"""
+
+val NIL_LOCAL_INTERP_SRC = """
+fn main() -> i64:
+    val x: text? = nil
+    val s = x.expect("typed nil failed")
+    s.len()
+"""
+
+val EMPTY_POP_INTERP_SRC = """
+fn main() -> i64:
+    var xs: [i64] = []
+    xs.pop().expect("empty pop failed")
+"""
+
+val NONE_LITERAL_NATIVE_SRC = """
+fn main() -> i64:
+    val x: i64? = None
+    print x.expect("explicit none failed")
+    0
+"""
+
+val EMPTY_POP_NATIVE_SRC = """
+fn main() -> i64:
+    var xs: [i64] = []
+    print xs.pop().expect("empty pop failed")
+    0
+"""
+
+val ALIAS_COPY_NATIVE_SRC = """
+fn main() -> i64:
+    var pending: [i64]? = Some([1, 2])
+    var copy_xs = pending.expect("no array")
+    copy_xs.push(3)
+    val orig = pending.expect("still present")
+    print "{orig.len()} {copy_xs.len()}"
+    0
+"""
+
+describe "Optional .expect(msg) prevention across shapes and backends":
+    it "unwraps Some and T? values across scalars, zero, bool, text, records, and accessors in HIR interpreter":
+        step("Run scalar, zero, bool, text, Option<Point>, Point?, and first/last .expect in HIR interpreter")
+        expect(interp_eval_expect_prev(SHAPES_INTERP_SRC)).to_equal("str:42:0:true:hi:30:13:11:22")
+
+    it "stops with caller message on None, typed nil, and empty pop in HIR interpreter":
+        step("Verify None, typed nil, and empty array pop all report the exact caller message")
+        expect(interp_eval_expect_prev(NONE_LITERAL_INTERP_SRC)).to_equal("err:explicit none failed")
+        expect(interp_eval_expect_prev(NIL_LOCAL_INTERP_SRC)).to_equal("err:typed nil failed")
+        expect(interp_eval_expect_prev(EMPTY_POP_INTERP_SRC)).to_equal("err:empty pop failed")
+
+    if host_os() != "linux":
+        skip("verifies optional .expect(msg) shapes, panics, and place-copy isolation natively", "the link line uses Linux linker flags")
+    else:
+        it "unwraps Some and T? values across scalars, zero, bool, text, records, and accessors natively":
+            step("Compile and run scalar, zero, bool, text, Option<Point>, Point?, and first/last .expect natively")
+            expect(native_program_output(SHAPES_NATIVE_SRC, "optional_expect_prev_shapes")).to_equal("42:0:true:hi:30:13:11:22\n")
+
+        it "panics with caller message on None and empty pop natively":
+            step("Verify native None.expect and empty pop().expect exit non-zero with caller message")
+            val none_out = native_program_output(NONE_LITERAL_NATIVE_SRC, "optional_expect_prev_none")
+            expect(none_out.starts_with("exit ")).to_equal(true)
+            expect(none_out).to_contain("explicit none failed")
+            val pop_out = native_program_output(EMPTY_POP_NATIVE_SRC, "optional_expect_prev_empty_pop")
+            expect(pop_out.starts_with("exit ")).to_equal(true)
+            expect(pop_out).to_contain("empty pop failed")
+
+        it "copies an array place projected through .expect(msg) instead of aliasing natively":
+            step("Mutate local bound from pending.expect(...) and verify pending keeps its original length")
+            expect(native_program_output(ALIAS_COPY_NATIVE_SRC, "optional_expect_prev_alias")).to_equal("2 3\n")

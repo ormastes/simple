@@ -2,17 +2,17 @@
 
 Goal: the Simple SDK for Windows can be downloaded through `spm` and the Simply page.
 
-**State at 02:20 KST on 2026-12-26:** not reached. No Windows SDK is published. The code
-that could be fixed without a new compiler has landed, and one hosted run is queued to build the
-Linux and Windows compilers from one commit. A tools release, the SDK release and the
-download test come after it.
+**State at 07:00 KST on 2026-12-26:** not reached. No Windows SDK is published. The SDK
+script fixes have landed. The first hosted run for the two compilers failed on both platforms
+for reasons outside the SDK; the change that carries this update removes both, and a new run
+starts from its merge commit. A tools release, the SDK release and the download test come after it.
 
 ## Remaining work, in order
 
 | # | Item | State | Next action |
 |---|---|---|---|
 | 1 | SDK package and qualification fixes | **Landed**: #20774, #20824 | None |
-| 2 | Linux and Windows compilers from one commit | Dispatched, queued: `phase-ladder.yml` run 51820843056 | Check the published RC and the phase of each platform |
+| 2 | Linux and Windows compilers from one commit | Run 51820843056 failed; both causes fixed (item 2) | Dispatch again, then check the published RC and the phase of each platform |
 | 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` from a commit with #20774, when no other run waits |
 | 4 | SDK release | Blocked by 2 and 3 | Dispatch `sdk-release.yml` |
 | 5 | Download test on Windows | Blocked by 4 | See item 5 below |
@@ -57,7 +57,8 @@ commits back only if a later step shows that they are needed.
 
 - **No real SDK has passed the whole qualification on Windows.** Expect the first
   `sdk-release.yml` run to find more in gate 3 or 4. The gates stop the release then.
-- The Windows runner entry has not run as a built program from this catalog.
+- The Windows runner entry has not run as a built program from this catalog. A local build of
+  it with the rc.84 compiler ran out of memory at a cap of 16 GiB.
 - The new runtime lookup has not run in a built compiler.
 - A program that uses `std` fails in `native-build` with the rc.84 Windows compiler
   (`visibility-manifest-source-binding-invalid`). The fixes #20539 and #20560 are newer than
@@ -73,23 +74,33 @@ commits back only if a later step shows that they are needed.
 
 ## Item 2: compilers
 
-- **Run 51820843056:** `lanes=linux-x86_64,windows-x86_64`, `fresh=true`, `max_rung=4`,
-  `publish=true`, and the input `commit=14d217f529efe77adc41e553675e7333b6280c1d`. GitHub
-  shows the branch head of that moment as the head of the run, not this commit. It has its own queue, so
-  pushes to `release/1.0.0` do not replace it. It publishes the next numbered RC.
+- **Run 51820843056 gives no Windows compiler.** Its pin was
+  `14d217f529efe77adc41e553675e7333b6280c1d`.
+  - Windows, rungs 1 to 3: `actions/checkout` stopped with `Filename too long`. The fixture
+    `test/fixtures/compiler/long_module_name` had a path of 267 characters. It is now 182, and
+    the escaped module name is still over 255 bytes, which is what the fixture is for. Every
+    Windows workflow with a full checkout of an older pin has the same problem.
+  - Linux, rungs 2 and 3: the phase 1 compiler refused `_pp_parse_combinator`. Record:
+    `statement_if_branches_with_text_and_bool_refused_2026-12-26`. Rung 1 passed.
+- **Next run:** `lanes=linux-x86_64,windows-x86_64`, `fresh=true`, `publish=true`, `max_rung=1`
+  and `commit=` the merge commit of the pull request that carries this text. Use that same
+  commit in items 3 and 4. Any pin before it fails on Windows. GitHub shows the branch head as
+  the head of the run, not this commit. The run has its own queue, so pushes to
+  `release/1.0.0` do not replace it.
 - **Phase needed:** the assembler refuses only seed compilers, so phase 1 is enough. A failed
   later rung does not by itself block the SDK, as long as both platforms are published from
   this commit.
-- Rung 2 failed in both runs of the other session (Windows 51726214357, Linux 51726229897), and
-  Windows rungs 2 and 3 failed in 51472869919. Expect the same risk here, on both platforms.
-- **Time:** the last Windows run of four rungs took about 21 hours.
+- **Why `max_rung=1`:** in both runs of the other session (Windows 51726214357, Linux
+  51726229897) rung 2 reached its time limit (exit 124), and Windows rungs 2 and 3 failed in
+  51472869919. A Windows run of four rungs took about 21 hours. Higher rungs add risk and
+  time, not a package that the SDK needs.
 - `rc-1.0.0-rc.85` has no Windows package, so it is not a pair.
 
 ## Item 3: tools release
 
 The published tools (rc.84 and older) hold the Windows runner built from the portable entry,
 so gate 3 is expected to fail with them. Dispatch `platform-wide-tools-rc.yml` with `publish=true`,
-`commit=14d217f529efe77adc41e553675e7333b6280c1d` and `simple_rc_tag` set to the RC of item 2. Set both:
+`commit=` the commit of item 2 and `simple_rc_tag` set to the RC of item 2. Set both:
 an empty `commit` builds from the commit of `simple_rc_tag`, and an empty `simple_rc_tag` means the
 newest RC, so the tools could ship the portable runner again.
 That workflow keeps one waiting run only: a new dispatch cancels the one that waits. Run
