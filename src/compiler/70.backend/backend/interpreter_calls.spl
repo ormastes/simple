@@ -29,6 +29,7 @@ use compiler.backend.env.{
     ClassByNameMap,
     ModuleIndexMap,
     ModuleByNameMap,
+    env_is_float,
     invoke_jit_dispatch
 }
 use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr}
@@ -1514,7 +1515,8 @@ pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Va
 # of a `list` has no static kind, so only the value can tell. A kind that is not
 # listed passes: Unit from a body without a value, a char, an opaque pointer.
 # Runs at every call, so it allocates nothing.
-fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
     if not rt_heap_ref_wellformed(declared):
         return false
     match declared.kind:
@@ -1525,8 +1527,9 @@ fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
                 case _: interp_is_no_scalar_v1(value)
         case HirTypeKind.Float(_):
             match value:
-                case Value.Float(_) | Value.Int(_): false
-                case Value.Bool(_): true
+                case Value.Float(_): false
+                # Only an integer from an `any` gets here: it needs a conversion.
+                case Value.Int(_) | Value.Bool(_): true
                 case _: interp_is_no_scalar_v1(value)
         case HirTypeKind.Bool:
             match value:
@@ -1540,11 +1543,34 @@ fn interp_is_no_scalar_v1(value: Value) -> bool:
         case Value.Nil | Value.String(_) | Value.Array(_) | Value.Tuple(_) | Value.Dict(_) | Value.Struct(_, _): true
         case _: false
 
-fn interp_scalar_type_name_v1(declared: HirType) -> text:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_scalar_type_name_v1(declared: HirType) -> text:
     match declared.kind:
         case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
         case HirTypeKind.Float(bits): "f{bits}"
         case _: "bool"
+
+# `value` for a place declared f64 or f32: a text, a bool, nil or a collection
+# ends the program with the line and the status of compiled code. Any other place
+# takes it as it is. An integer that lowering did not cast comes from an `any`; it
+# still converts, until the compiler asks for `as f64` (Fable 2026-12-25).
+pub fn interp_float_place(value: Value, slot: HirType) -> Result<Value, BackendError>:
+    match slot.kind:
+        case HirTypeKind.Float(bits):
+            match value:
+                case Value.Int(held): return Ok(interp_narrow_to_slot(Value.Float(held.to_f64()), slot))
+                case _: ()
+            if interp_scalar_result_mismatch_v1(value, slot):
+                eprint("Runtime error: f{bits} value: text, bool and nil do not convert to f{bits}. Write the value as a float.")
+                return Err(BackendError.control_flow("exit", Some(Value.Int(70))))
+        case _: ()
+    Ok(value)
+
+fn interp_holds_float(slot: HirType) -> bool:
+    match slot.kind:
+        case HirTypeKind.Float(_): true
+        case HirTypeKind.Dict(_, element): env_is_float(element)
+        case _: false
 
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
 pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
@@ -1562,9 +1588,10 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
 
 # True when `init` builds an array whose elements were never stored in a narrow
 # slot. Every other array was narrowed when its elements were stored.
-fn interp_builds_wide_elements(init: HirExpr) -> bool:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_builds_wide_elements(init: HirExpr) -> bool:
     match init.kind:
-        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _): true
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _) | HirExprKind.DictLit(_, _, _): true
         case HirExprKind.MethodCall(_, method, _, _): method == "map"
         case _: false
 
@@ -2349,8 +2376,20 @@ impl InterpreterBackendImpl:
                     if bits < 64:
                         bound = interp_narrow_to_slot(value, param.type_)
                 case HirTypeKind.Float(bits):
+                    val is_float = match value:
+                        case Value.Float(_): true
+                        case _: false
+                    if not is_float:
+                        val stopped = interp_float_place(value, param.type_)
+                        if stopped.is_err():
+                            interp_vs_frame_pop(frame_depth)
+                            ctx.env.spy_active_fn = prev_spy_fn
+                            ctx.env.leave_frame(frame_depth, caller_base)
+                            decrement_recursion_depth()
+                            return stopped
+                        bound = stopped.unwrap()
                     if bits == 32:
-                        bound = interp_narrow_to_slot(value, param.type_)
+                        bound = interp_narrow_to_slot(bound, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
             val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
@@ -2725,12 +2764,17 @@ impl InterpreterBackendImpl:
 
         ctx.env.pop_return_type()
 
-        if interp_scalar_result_mismatch_v1(result, fn_.return_type):
+        var is_mistyped = interp_scalar_result_mismatch_v1(result, fn_.return_type)
+        if is_mistyped and result.is_int() and env_is_float(fn_.return_type):
+            result = interp_float_place(result, fn_.return_type)?
+            is_mistyped = false
+        if is_mistyped:
             if vs_slots.len() > 0:
                 interp_vs_frame_pop(frame_depth)
             ctx.env.spy_active_fn = prev_spy_fn
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
+            interp_float_place(result, fn_.return_type)?
             val wanted_result = interp_scalar_type_name_v1(fn_.return_type)
             return Err(BackendError.type_error("'{fn_.name}' is declared to return {wanted_result}, but its result is of another kind", Some(fn_.span)))
 
@@ -3706,8 +3750,15 @@ impl InterpreterBackendImpl:
         var i = 0
         while i < n_params:
             val param = closure.params[i]
-            ctx.env.define(param.name, args[i])
             val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            var bound = args[i]
+            if rt_heap_ref_wellformed(param.type_) and interp_holds_float(param.type_):
+                val stopped = interp_float_place(args[i], param.type_)
+                if stopped.is_err():
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    return stopped
+                bound = stopped.unwrap()
+            ctx.env.define(param.name, bound)
             ctx.env.set_declared_type(param.name, tracked_param_ty)
             i = i + 1
 

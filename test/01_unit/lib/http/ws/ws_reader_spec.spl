@@ -1,0 +1,87 @@
+"""# WebSocket frames that arrive in pieces
+
+The reader of a server says: a frame, more bytes, or bad with the close code."""
+
+use std.spec
+use std.http.ws.ws_frame.{WsFrame}
+use std.http.ws.ws_reader.{WsRead, ws_read_frame}
+
+val LIMIT = 70000
+val KEY: [u8] = [1, 2, 3, 4]
+
+fn client_frame(first: i64, length: [i64], payload: [u8]) -> [u8]:
+    """`length` as it stands in the header, without the mask bit."""
+    var out: [u8] = [first as u8, (length[0] + 128) as u8]
+    for index in 1..length.len():
+        out.push(length[index] as u8)
+    for byte in KEY:
+        out.push(byte)
+    for index in 0..payload.len():
+        out.push(payload[index] ^ KEY[index % 4])
+    out
+
+fn letters(count: i64) -> [u8]:
+    "a".repeat(count).bytes()
+
+fn read(data: [u8], offset: i64 = 0) -> text:
+    match ws_read_frame(data, offset, LIMIT):
+        WsRead.More: "more"
+        WsRead.Bad(code): "bad {code}"
+        WsRead.Frame(frame, used):
+            val kind = match frame:
+                WsFrame.Text(f): "text {f.payload.len()} end {f.fin}"
+                WsFrame.Binary(f): "binary {f.payload.len()} end {f.fin}"
+                WsFrame.Continuation(f): "continuation {f.payload.len()} end {f.fin}"
+                WsFrame.Close(f): "close {f.code}"
+                WsFrame.Ping(f): "ping {f.payload.len()}"
+                WsFrame.Pong(f): "pong {f.payload.len()}"
+            "{kind} used {used}"
+
+describe "a frame that arrives byte by byte":
+    it "is read when its last byte is there":
+        val frames = [
+            client_frame(0x81, [5], letters(5)),
+            client_frame(0x02, [126, 0, 200], letters(200)),
+            client_frame(0x80, [127, 0, 0, 0, 0, 0, 0, 0, 3], letters(3)),
+            client_frame(0x88, [2], [3, 232]),
+            client_frame(0x89, [0], []),
+            client_frame(0x8a, [1], letters(1))]
+        var answers: [text] = []
+        for frame in frames:
+            for count in 0..frame.len():
+                if read(frame[0:count]) != "more":
+                    answers.push("early at {count}")
+            answers.push(read(frame))
+        expect(answers).to_equal([
+            "text 5 end true used 11", "binary 200 end false used 208", "continuation 3 end true used 17",
+            "close 1000 used 8", "ping 0 used 6", "pong 1 used 7"])
+
+    it "leaves the next frame of the same read alone":
+        val both = client_frame(0x81, [5], letters(5)) + client_frame(0x89, [2], letters(2))
+        expect(read(both)).to_equal("text 5 end true used 11")
+        expect(read(both, 11)).to_equal("ping 2 used 8")
+        expect(read(both, 19)).to_equal("more")
+
+    it "has its payload without the mask":
+        match ws_read_frame(client_frame(0x81, [5], "hello".bytes()), 0, LIMIT):
+            WsRead.Frame(WsFrame.Text(f), _): expect(text.from_bytes(f.payload)).to_equal("hello")
+            _: expect("no text frame").to_equal("")
+
+describe "a frame that a server must refuse":
+    it "is refused by its first two bytes":
+        # Reserved bits, unknown opcodes, no mask, a control frame that is not
+        # the last one of its message or is longer than 125 bytes.
+        for start in [[0xc1, 0x81], [0xa1, 0x81], [0x91, 0x81], [0x83, 0x80], [0x8b, 0x80], [0x81, 0x01], [0x09, 0x80], [0x89, 0xfe]]:
+            expect(read([start[0] as u8, start[1] as u8])).to_equal("bad 1002")
+
+    it "is refused at a negative place":
+        expect(read(client_frame(0x89, [0], []), -1)).to_equal("bad 1002")
+
+    it "is refused for a close status of one byte":
+        expect(read(client_frame(0x88, [1], letters(1)))).to_equal("bad 1002")
+
+    it "is refused when it announces more than the limit, before the payload comes":
+        # 70000 is 1 * 65536 + 17 * 256 + 112
+        expect(read(client_frame(0x82, [127, 0, 0, 0, 0, 0, 1, 17, 112], []))).to_equal("more")
+        expect(read(client_frame(0x82, [127, 0, 0, 0, 0, 0, 1, 17, 113], []))).to_equal("bad 1009")
+        expect(read(client_frame(0x82, [127, 128, 0, 0, 0, 0, 0, 0, 1], []))).to_equal("bad 1002")

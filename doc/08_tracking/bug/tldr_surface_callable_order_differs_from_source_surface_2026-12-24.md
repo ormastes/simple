@@ -1,7 +1,7 @@
 # A surface rebuilt from a TLDR summary lists its functions in a different order than the source surface
 
-**Status:** OPEN (P3). Record only; nothing is changed here.
-**Date:** 2026-12-24
+**Status:** CLOSED (P3) — fixed 2026-12-25 via Option 1 (`decls|` source-order section row in `tldr_summary_v1.spl` + `module_tldr_sections_v1.spl` and ordered stub reconstruction in `module_surface_from_tldr_v1.spl`).
+**Date:** 2026-12-24 (closed 2026-12-25)
 
 ## What fails
 

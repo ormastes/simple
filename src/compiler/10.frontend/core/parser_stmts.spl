@@ -1,4 +1,4 @@
-use compiler.core.parser.{parser_lexical_scope_enter, parser_lexical_scope_leave, parser_lexical_bind_value, parser_lexical_unknown_shadow}
+use compiler.core.parser.{parser_lexical_scope_enter, parser_lexical_scope_leave, parser_lexical_bind_value, parser_lexical_unknown_shadow, parser_lexical_has_skip_value}
 use compiler.frontend.core.parser_use_path.{parse_use_decl}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use compiler.core.ast_stmt.{stmt_use_import}
@@ -186,6 +186,26 @@ fn parser_stmt_discard_ahead() -> bool:
         next_kind != TOK_COLON and next_kind != TOK_NEWLINE and
         next_kind != TOK_DEDENT and next_kind != TOK_EOF and
         next_kind != TOK_SEMICOLON
+
+# Statement-leading bare `skip` (soft keyword, matching the Rust seed's
+# standalone `skip` statement): `skip` alone ending a statement when no local
+# or parameter named `skip` is in scope. Calls (`skip("...", "...")`),
+# assignments (`skip = 1`), field/index uses (`skip.x`, `skip[0]`), and
+# expressions (`skip + 1`) keep ordinary identifier parsing.
+fn parser_stmt_bare_skip_ahead() -> bool:
+    if parser_lexical_has_skip_value():
+        return false
+    val snap = lex_snapshot_save()
+    val (tok_nums, tok_text) = parser_tok_save()
+    parser_advance()
+    val next_kind = par_kind_get()
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(tok_nums, tok_text)
+    (next_kind == TOK_NEWLINE or next_kind == TOK_DEDENT or
+        next_kind == TOK_EOF or next_kind == TOK_SEMICOLON or
+        next_kind == TOK_KW_ELSE or next_kind == TOK_KW_ELIF or
+        next_kind == TOK_COMMA or next_kind == TOK_RPAREN or
+        next_kind == TOK_RBRACKET or next_kind == TOK_RBRACE)
 
 fn parse_optional_rationale_args() -> text:
     var msg = ""
@@ -1597,6 +1617,10 @@ fn parse_statement_unlocated() -> i64:
             if msg == "":
                 parser_warn("REQC003: todo requires two strings: todo(\"what remains\", \"hint or issue\")")
             return stmt_expr_stmt(expr_pass_todo_call(msg, 0), 0)
+
+        if ident_text == "skip" and parser_stmt_bare_skip_ahead():
+            parser_advance()
+            return stmt_expr_stmt(expr_pass(0), 0)
 
         if ident_text == "discard" and parser_stmt_discard_ahead():
             val discard_start = lex_token_start_get()

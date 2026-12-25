@@ -393,6 +393,17 @@ fn enum_variant_disc(names: [text], variant: text) -> i64:
         i = i + 1
     -1
 
+fn hir_literal_pattern_supported_in_mixed_enum_match_v1(lit: HirExpr) -> bool:
+    match lit.kind:
+        case HirExprKind.NilLit | HirExprKind.BoolLit(_) | HirExprKind.IntLit(_, _) | HirExprKind.CharLit(_) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _):
+            true
+        case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+            match inner.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): true
+                case _: false
+        case _:
+            false
+
 fn int_key_is_immediate_v1(key: i64) -> bool:
     """The tagged word of `key` is `key << 3`; outside this range it is a box."""
     key >= -1152921504606846976 and key < 1152921504606846976
@@ -2825,7 +2836,9 @@ impl MirLowering:
                     # already register direct constructions and typed
                     # parameters into the same map.
                     val registered_shape = self.direct_call_struct_return_shape(func)
-                    if registered_shape != "":
+                    if struct_symbol != None and self.bitfield_map.has(struct_symbol.id):
+                        self.bitfield_value_syms[dest.id] = struct_symbol.id
+                    elif registered_shape != "":
                         self.struct_value_syms[dest.id] = registered_shape
                     elif struct_symbol != None:
                         # Presence alone does not unwrap HirSymbol?: the .name
@@ -3346,16 +3359,14 @@ impl MirLowering:
         result
 
     me try_lower_bitfield_construct(callee: HirExpr, args: [HirCallArg]) -> LocalId?:
-        """Lower `BitfieldType(raw)` construction before generic Call lowering.
+        """Lower `BitfieldType(raw)` and `BitfieldType(field: val, ...)`
+        construction before generic Call / struct lowering.
 
-        A bitfield construction is an identity pass-through at the value
-        level: the constructed value IS the raw backing value (same bit
-        pattern, same width), so no MIR Call is emitted -- the generic Call
-        path is not synthesizable and the callee has no real function
-        definition to call.
+        Single positional `BitfieldType(raw)` passes through the raw backing
+        value; named, multi-argument, or 0-argument forms pack each field into
+        its declared `(bit_offset, bit_width)` slice of a zero-initialized
+        backing integer.
         """
-        if args.len() != 1:
-            return None
         val fallback_symbol = SymbolId(id: -1)
         val callee_disc = _sffi_enum_discriminant(callee.kind)
         if callee_disc == _sffi_enum_discriminant(HirExprKind.NamedVar(fallback_symbol, "")):
@@ -3386,17 +3397,95 @@ impl MirLowering:
         None
 
     me try_lower_bitfield_construct_for_symbol(symbol: SymbolId, args: [HirCallArg]) -> LocalId?:
-        val sym_id = mir_expr_symbol_id_value(symbol)
+        var sym_id = mir_expr_symbol_id_value(symbol)
         if sym_id < 0:
             return None
         if not self.bitfield_map.has(sym_id):
-            return None
-        val raw_local = self.lower_expr(args[0].value)
-        # Remember this local carries a bitfield-typed value so later
-        # `x.field` reads/writes resolve without HIR type annotations
-        # (this pipeline has no expression type-inference pass).
-        self.bitfield_value_syms[raw_local.id] = sym_id
-        Some(raw_local)
+            val canonical_sym = self.canonical_mir_type_symbol(symbol)
+            if canonical_sym.id >= 0 and self.bitfield_map.has(canonical_sym.id):
+                sym_id = canonical_sym.id
+            else:
+                return None
+        # Single positional argument: raw backing integer pass-through.
+        if args.len() == 1 and not args[0].has_name:
+            val raw_local = self.lower_expr(args[0].value)
+            # Remember this local carries a bitfield-typed value so later
+            # `x.field` reads/writes resolve without HIR type annotations
+            # (this pipeline has no expression type-inference pass).
+            self.bitfield_value_syms[raw_local.id] = sym_id
+            return Some(raw_local)
+        val fields: [HirBitfieldField] = self.bitfield_map[sym_id]
+        var non_reserved: [HirBitfieldField] = []
+        var fi: i64 = 0
+        while fi < fields.len():
+            val f = fields[fi]
+            if not f.is_reserved and f.name != "":
+                non_reserved.push(f)
+            fi = fi + 1
+        var b_init = self.builder
+        var acc = b_init.emit_const_int(0)
+        self.builder = b_init
+        var positional_idx: i64 = 0
+        var ai: i64 = 0
+        while ai < args.len():
+            val arg = args[ai]
+            var found_field = false
+            var target_width: i64 = 0
+            var target_offset: i64 = 0
+            if arg.has_name:
+                var nri: i64 = 0
+                while nri < non_reserved.len():
+                    val nf = non_reserved[nri]
+                    if nf.name == arg.name:
+                        found_field = true
+                        target_width = nf.bit_width
+                        target_offset = nf.bit_offset
+                        break
+                    nri = nri + 1
+                if not found_field:
+                    self.error_fatal("unknown field '{arg.name}' for bitfield constructor", Some(arg.span))
+                    self.bitfield_value_syms[acc.id] = sym_id
+                    return Some(acc)
+            else:
+                if positional_idx >= non_reserved.len():
+                    self.error_fatal("too many arguments for bitfield constructor", Some(arg.span))
+                    self.bitfield_value_syms[acc.id] = sym_id
+                    return Some(acc)
+                val pf = non_reserved[positional_idx]
+                found_field = true
+                target_width = pf.bit_width
+                target_offset = pf.bit_offset
+                positional_idx = positional_idx + 1
+            val arg_val = self.lower_expr(arg.value)
+            val mask = self.bitfield_field_mask(target_width)
+            var b = self.builder
+            val mask_const = b.emit_const_int(mask)
+            val masked = b.emit_binop(
+                MirBinOp.BitAnd,
+                mir_operand_copy(arg_val),
+                mir_operand_copy(mask_const),
+                MirType.i64()
+            )
+            val positioned = if target_offset == 0:
+                masked
+            else:
+                val shift_const = b.emit_const_int(target_offset)
+                b.emit_binop(
+                    MirBinOp.Shl,
+                    mir_operand_copy(masked),
+                    mir_operand_copy(shift_const),
+                    MirType.i64()
+                )
+            acc = b.emit_binop(
+                MirBinOp.BitOr,
+                mir_operand_copy(acc),
+                mir_operand_copy(positioned),
+                MirType.i64()
+            )
+            self.builder = b
+            ai = ai + 1
+        self.bitfield_value_syms[acc.id] = sym_id
+        Some(acc)
 
     me bitfield_type_sym_for(base: HirExpr, base_local: LocalId) -> i64:
         """Resolve the bitfield type symbol id for a field-access base, or -1.
@@ -3413,6 +3502,9 @@ impl MirLowering:
                 val sym_id = unwrapped_sym.id
                 if self.bitfield_map.has(sym_id):
                     return sym_id
+                val canonical_sym = self.canonical_mir_type_symbol(unwrapped_sym)
+                if canonical_sym.id >= 0 and self.bitfield_map.has(canonical_sym.id):
+                    return canonical_sym.id
         if base_local == None:
             return -1
         # has()+index, not `.get()` + `return tracked` (i64? from -> i64): the
@@ -5890,6 +5982,112 @@ impl MirLowering:
             ei = ei + 1
         self.lower_enum_match_flat(scrutinee, flat_arms, expected_type, [], reowned_binding_syms)
 
+    me emit_mixed_enum_literal_match_cond_v1(scrut_local: LocalId, lit_expr: HirExpr, next_block: BlockId, span: Span) -> LocalId:
+        """Runtime equality test for a literal arm inside a mixed literal +
+        enum `match` (e.g. over a `list` element or `Any` word). Matches by
+        runtime kind on tagged words: `true` is not `1`, `nil` is not `0`,
+        `1.0` is not `1`, and a non-string heap value never matches a text."""
+        val scrut_is_tagged = self.local_is_list_element_word_v1(scrut_local) or self.is_runtime_value_local(scrut_local.id)
+        match lit_expr.kind:
+            case HirExprKind.NilLit:
+                val none_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_is_none"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val none_res = self.builder.emit_call(none_fn, [mir_operand_copy(scrut_local)], MirType.bool())
+                return none_res ?? self.builder.emit_const_bool(false)
+            case HirExprKind.BoolLit(bool_want):
+                if scrut_is_tagged:
+                    val b_word = self.builder.emit_const_int(if bool_want: 11 else: 19)
+                    return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(b_word), MirType.bool())
+                var is_plain_bool = false
+                if val sty = self.local_mir_type_of(scrut_local):
+                    match sty.kind:
+                        case MirTypeKind.Bool: is_plain_bool = true
+                        case _: ()
+                if is_plain_bool:
+                    val bk = self.builder.emit_const_bool(bool_want)
+                    return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(bk), MirType.bool())
+                val b_word = self.builder.emit_const_int(if bool_want: 11 else: 19)
+                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(b_word), MirType.bool())
+            case HirExprKind.IntLit(int_want, _):
+                if scrut_is_tagged:
+                    if int_key_is_immediate_v1(int_want):
+                        val key_word = self.builder.emit_const_int(int_want * 8)
+                        return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_word), MirType.bool())
+                    val key_local = self.builder.emit_const_int(int_want)
+                    return self.match_word_is_key_v1(scrut_local, key_local)
+                val key_local = self.builder.emit_const_int(int_want)
+                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_local), MirType.bool())
+            case HirExprKind.CharLit(ch_want):
+                val code = ch_want as i64
+                if scrut_is_tagged:
+                    val key_word = self.builder.emit_const_int(code * 8)
+                    return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_word), MirType.bool())
+                val key_local = self.builder.emit_const_int(code)
+                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_local), MirType.bool())
+            case HirExprKind.FloatLit(float_want, _):
+                val fk = self.builder.new_temp(MirType.f64())
+                self.builder.emit_const(fk, MirConstValue.Float(float_want), MirType.f64())
+                if scrut_is_tagged:
+                    return self.match_word_is_key_v1(scrut_local, fk)
+                val flt_val = self.builder.emit_bitcast(mir_operand_copy(scrut_local), MirType.f64())
+                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(flt_val), mir_operand_copy(fk), MirType.bool())
+            case HirExprKind.FloatLexeme(float_lex, _):
+                val fk = self.builder.new_temp(MirType.f64())
+                self.builder.emit_const(fk, MirConstValue.FloatLexeme(float_lex), MirType.f64())
+                if scrut_is_tagged:
+                    return self.match_word_is_key_v1(scrut_local, fk)
+                val flt_val = self.builder.emit_bitcast(mir_operand_copy(scrut_local), MirType.f64())
+                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(flt_val), mir_operand_copy(fk), MirType.bool())
+            case HirExprKind.StringLit(text_want, _):
+                if scrut_is_tagged:
+                    val is_text = self.emit_rt_is_tagged_string_cond(scrut_local)
+                    val text_eq_blk = self.builder.new_block(Some("ematch_lit_str"))
+                    self.builder.terminate_if(mir_operand_copy(is_text), text_eq_blk, next_block)
+                    self.builder.switch_to_block(text_eq_blk)
+                val s_tmp = self.builder.new_temp(MirType(kind: MirTypeKind.Opaque("str")))
+                self.builder.emit_const(s_tmp, MirConstValue.Str(text_want), MirType(kind: MirTypeKind.Opaque("str")))
+                val eqf = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_text_eq_any"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val eqr = self.builder.emit_call(eqf, [mir_operand_copy(scrut_local), mir_operand_copy(s_tmp)], MirType.i64())
+                val eq_local = eqr ?? self.builder.emit_const_int(0)
+                val zero = self.builder.emit_const_int(0)
+                return self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(eq_local), mir_operand_copy(zero), MirType.bool())
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                match inner.kind:
+                    case HirExprKind.IntLit(int_want, _):
+                        val neg_want = 0 - int_want
+                        if scrut_is_tagged:
+                            if int_key_is_immediate_v1(neg_want):
+                                val key_word = self.builder.emit_const_int(neg_want * 8)
+                                return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_word), MirType.bool())
+                            val key_local = self.builder.emit_const_int(neg_want)
+                            return self.match_word_is_key_v1(scrut_local, key_local)
+                        val key_local = self.builder.emit_const_int(neg_want)
+                        return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_local), MirType.bool())
+                    case HirExprKind.FloatLit(float_want, _):
+                        val fk = self.builder.new_temp(MirType.f64())
+                        self.builder.emit_const(fk, MirConstValue.Float(0.0 - float_want), MirType.f64())
+                        if scrut_is_tagged:
+                            return self.match_word_is_key_v1(scrut_local, fk)
+                        val flt_val = self.builder.emit_bitcast(mir_operand_copy(scrut_local), MirType.f64())
+                        return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(flt_val), mir_operand_copy(fk), MirType.bool())
+                    case HirExprKind.FloatLexeme(float_lex, _):
+                        val neg_lex = if float_lex.starts_with("-"): float_lex.substring(1) else: "-" + float_lex
+                        val fk = self.builder.new_temp(MirType.f64())
+                        self.builder.emit_const(fk, MirConstValue.FloatLexeme(neg_lex), MirType.f64())
+                        if scrut_is_tagged:
+                            return self.match_word_is_key_v1(scrut_local, fk)
+                        val flt_val = self.builder.emit_bitcast(mir_operand_copy(scrut_local), MirType.f64())
+                        return self.builder.emit_binop(MirBinOp.Eq, mir_operand_copy(flt_val), mir_operand_copy(fk), MirType.bool())
+                    case _: ()
+            case _: ()
+        self.error_fatal("enum match: unsupported arm pattern", Some(span))
+        self.builder.emit_const_bool(false)
+
     me lower_enum_match_flat(scrutinee: HirExpr, source_arms: [HirMatchArm], expected_type: HirType?, semantic_source_indices: [i64] = [], reowned_binding_syms: [i64] = []) -> LocalId:
         """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
         _sffi_enum_discriminant(e) compared to each variant's index; binds a single
@@ -5948,6 +6146,12 @@ impl MirLowering:
         # Some(v)/None matches. Verified empirically on this exact code.
         var enum_deep_flags: [i64] = []
         var enum_arm_srcidx: [i64] = []
+        # Parallel to enum_discs: 0 = enum variant arm, 1 = literal arm in a
+        # mixed literal + enum match over a dynamic (`list` / `Any`) subject.
+        var enum_arm_kinds: [i64] = []
+        var enum_arm_owner_keys: [text] = []
+        var has_literal_arm = false
+        var has_multi_enum_arm = false
         # Parallel to enum_discs: the arm's own variant NAME, so the
         # single-payload bind below can look up "{enum_name}::{variant}" in
         # enum_payload_struct_names (see that map's own field comment).
@@ -6151,6 +6355,23 @@ impl MirLowering:
                 ))
                 var_i = var_i + 1
             arms = variant_arms
+        var match_has_non_nil_literal = false
+        var match_has_non_none_enum = false
+        if scrut_enum_lookup == "":
+            var msi = 0
+            while msi < arms.len():
+                val ms_arm: HirMatchArm = arms[msi]
+                match ms_arm.pattern.kind:
+                    case HirPatternKind.Literal(ms_lit):
+                        match ms_lit.kind:
+                            case HirExprKind.NilLit: ()
+                            case _: match_has_non_nil_literal = true
+                    case Enum(ms_etype, _, _):
+                        val ms_owner = self.enum_match_type_owner_key(ms_etype)
+                        if ms_owner != "" and self.enum_bare_of(ms_owner) != "Option" and self.enum_variant_discriminant(ms_owner, "None") < 0:
+                            match_has_non_none_enum = true
+                    case _: ()
+                msi = msi + 1
         var ai = 0
         while ai < arms.len():
             # Stage-2 stores array elements through ANY. The explicit type is
@@ -6208,7 +6429,14 @@ impl MirLowering:
                                 enum_symbol_id = esym_id.id
                             case _:
                                 ()
-                    val lookup_key = if enum_key != "": enum_key else: enum_name
+                    var lookup_key = if enum_key != "": enum_key else: enum_name
+                    var lookup_bare = enum_name
+                    if scrut_enum_lookup == "" and pattern_owner != "" and pattern_owner != lookup_key and self.enum_has_variants(pattern_owner):
+                        # Dynamic subject (`list` / `Any`) matching explicitly
+                        # qualified variants of more than one enum.
+                        lookup_key = pattern_owner
+                        lookup_bare = self.enum_bare_of(pattern_owner)
+                        has_multi_enum_arm = true
                     var d: i64 = -1
                     val enum_name_known = self.enum_has_variants(lookup_key)
                     if enum_name_known:
@@ -6232,7 +6460,7 @@ impl MirLowering:
                         # compile error instead of a silent wrong-enum borrow.
                         val known_variants = self.enum_variant_names(lookup_key)
                         val known_text = known_variants.join(", ")
-                        self.error_fatal("enum match: '{enum_name}' has no variant '{variant}' (known variants: {known_text}); function={self.mir_tag_probe_active_function} module={self.current_module_id} subject_owner={scrut_enum_lookup} subject_symbol={scrut_enum_symbol_id} subject_local={scrut_local.id} subject_at={scrutinee.span.file}:{scrutinee.span.line}:{scrutinee.span.col}", Some(arm.pattern.span))
+                        self.error_fatal("enum match: '{lookup_bare}' has no variant '{variant}' (known variants: {known_text}); function={self.mir_tag_probe_active_function} module={self.current_module_id} subject_owner={scrut_enum_lookup} subject_symbol={scrut_enum_symbol_id} subject_local={scrut_local.id} subject_at={scrutinee.span.file}:{scrutinee.span.line}:{scrutinee.span.col}", Some(arm.pattern.span))
                     elif d < 0 and scrut_enum_lookup != "" and self.enum_variant_discriminant(scrut_enum_lookup, variant) >= 0:
                         # Bare arm, scrutinee type known: its enum owns the
                         # variant, whatever other enums also declare it.
@@ -6240,6 +6468,7 @@ impl MirLowering:
                         enum_name = scrut_enum_name
                         enum_key = scrut_enum_key
                         enum_symbol_id = scrut_enum_symbol_id
+                        lookup_key = scrut_enum_lookup
                     elif d < 0:
                         # Bare arm whose scrutinee's enum is known and does NOT
                         # own the variant (`match k: case Field(i):` with
@@ -6282,6 +6511,7 @@ impl MirLowering:
                                 owner_count = 1
                         if owner_count == 1:
                             d = self.enum_variant_discriminant(owner, variant)
+                            lookup_key = owner
                             if enum_name == "":
                                 # BARE name here -- `enum_name` also keys
                                 # enum_payload_struct_names (see its
@@ -6315,7 +6545,7 @@ impl MirLowering:
                         tc_slot_types = tc_found_types
                     var tc_enum_generic = self.is_generic_enum_constructor_owner(lookup_key)
                     if not tc_enum_generic:
-                        tc_enum_generic = self.is_generic_enum_constructor_owner(enum_name)
+                        tc_enum_generic = self.is_generic_enum_constructor_owner(lookup_bare)
                     var tci = 0
                     while tci < tc_syms.len() and tci < tc_pos.len():
                         val tc_slot = tc_pos[tci]
@@ -6365,6 +6595,8 @@ impl MirLowering:
                                 ()
                     enum_deep_flags = enum_deep_flags.push(deep_flag)
                     enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                    enum_arm_kinds = enum_arm_kinds.push(0)
+                    enum_arm_owner_keys = enum_arm_owner_keys.push(lookup_key)
                 case HirPatternKind.Wildcard:
                     # Catch-alls are tried in source order after the enum
                     # arms: guarded ones test their guard, the first
@@ -6387,17 +6619,32 @@ impl MirLowering:
                     # `case nil:` on an Option scrutinee is `case None:` (the
                     # seed and the interpreter accept both spellings; the
                     # stdlib writes `case Some(t): t / case nil: return`).
-                    # HIR keeps it as a nil LITERAL pattern, which used to hit
-                    # the unsupported-arm error below -- 52 "unsupported enum
-                    # arm pattern" errors in the 2026-10-09 stage2 runner
-                    # build. Resolve it exactly like a bare `None` variant:
-                    # through the enum this match already established, else
-                    # through the Option owner of `None`.
+                    # On a dynamic (`list` / `Any`) subject mixing literal and
+                    # enum arms (native_match_of_mixed_literal_and_enum_payload_
+                    # cases_refused_2026-12-24), literal arms are lowered in
+                    # source order with kind-checked runtime comparisons.
                     var nil_arm = false
                     match nil_lit.kind:
                         case HirExprKind.NilLit: nil_arm = true
                         case _: ()
-                    if not nil_arm:
+                    val mixed_dynamic_literal = scrut_enum_lookup == "" and (
+                        (not nil_arm and hir_literal_pattern_supported_in_mixed_enum_match_v1(nil_lit)) or
+                        (nil_arm and (match_has_non_nil_literal or match_has_non_none_enum))
+                    )
+                    if mixed_dynamic_literal:
+                        val lit_binds: [SymbolId] = []
+                        val lit_bind_pos: [i64] = []
+                        enum_discs = enum_discs.push(0)
+                        enum_binds = enum_binds.push(lit_binds)
+                        enum_bind_pos = enum_bind_pos.push(lit_bind_pos)
+                        enum_arities = enum_arities.push(0)
+                        enum_variants = enum_variants.push("")
+                        enum_deep_flags = enum_deep_flags.push(0)
+                        enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                        enum_arm_kinds = enum_arm_kinds.push(1)
+                        enum_arm_owner_keys = enum_arm_owner_keys.push("")
+                        has_literal_arm = true
+                    elif not nil_arm:
                         self.error_fatal("enum match: unsupported arm pattern", Some(arm.pattern.span))
                     else:
                         val nil_lookup_key = if enum_key != "": enum_key else: enum_name
@@ -6427,6 +6674,8 @@ impl MirLowering:
                         enum_variants = enum_variants.push("None")
                         enum_deep_flags = enum_deep_flags.push(0)
                         enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                        enum_arm_kinds = enum_arm_kinds.push(0)
+                        enum_arm_owner_keys = enum_arm_owner_keys.push(if enum_key != "": enum_key else: enum_name)
                 case _:
                     val unsupported_kind = match arm.pattern.kind:
                         case Literal(_): "Literal"
@@ -6465,7 +6714,7 @@ impl MirLowering:
         # discriminate the lane at runtime, then feed the SAME compare chain a
         # normalized discriminant. Scoped to Option only, so every other enum
         # match stays byte-identical.
-        var option_flat_lane = enum_name == "Option"
+        var option_flat_lane = enum_name == "Option" and not has_literal_arm and not has_multi_enum_arm
         if option_flat_lane:
             var some_disc_v = 0
             var none_disc_v = 1
@@ -6605,10 +6854,15 @@ impl MirLowering:
         # key there is no identity to look up; asking for '' only appended a
         # cascade "missing runtime identity for ''" per match (57 in phase 3).
         var unresolved_arm = false
-        for enum_disc_value in enum_discs:
-            if enum_disc_value < 0:
-                unresolved_arm = true
-        if enum_discs.len() > 0 and not (enum_runtime_key == "" and unresolved_arm):
+        var has_enum_variant_arm = false
+        var uai = 0
+        while uai < enum_discs.len():
+            if enum_arm_kinds[uai] == 0:
+                has_enum_variant_arm = true
+                if enum_discs[uai] < 0:
+                    unresolved_arm = true
+            uai = uai + 1
+        if has_enum_variant_arm and not has_multi_enum_arm and not (enum_runtime_key == "" and unresolved_arm):
             expected_enum_id = self.enum_runtime_id(enum_runtime_key)
 
         val result_slot_type = self.match_result_mir_type(expected_type)
@@ -6638,7 +6892,7 @@ impl MirLowering:
         # Canonical verification witness state. It stays disabled unless the
         # source match is exactly exhaustive Result.Ok/Result.Err with one
         # shallow bound payload in each arm and no wildcard/default path.
-        var result_match_candidate = enum_name == "Result" and enum_discs.len() == 2 and not has_default
+        var result_match_candidate = enum_name == "Result" and enum_discs.len() == 2 and not has_default and not has_literal_arm and not has_multi_enum_arm
         var result_ok_arm = BlockId(id: -1)
         var result_err_arm = BlockId(id: -1)
         var result_ok_payload = LocalId(id: -1)
@@ -6669,27 +6923,39 @@ impl MirLowering:
             val semantic_pattern_root = self.builder.enum_semantic_node
             if enum_semantic_capture >= 0 and semantic_pattern_root < 0:
                 return result
-            var b_cmp = self.builder
-            val key_local = b_cmp.emit_const_int(enum_discs[ci])
+            val arm_is_literal = enum_arm_kinds[ci] == 1
+            val arm_block = self.builder.new_block(Some("ematch_arm"))
+            val next_block = self.builder.new_block(Some("ematch_next"))
             var cmp_local = LocalId(id: 0)
-            if option_flat_lane:
-                cmp_local = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+            if arm_is_literal:
+                match semantic_pattern_arm.pattern.kind:
+                    case HirPatternKind.Literal(lit_arm_expr):
+                        cmp_local = self.emit_mixed_enum_literal_match_cond_v1(scrut_local, lit_arm_expr, next_block, semantic_pattern_arm.pattern.span)
+                    case _:
+                        cmp_local = self.builder.emit_const_bool(false)
             else:
-                val enum_id_local = b_cmp.emit_const_int(expected_enum_id)
-                val check_variant = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_enum_check_variant"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                        params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.bool(), is_variadic: false
-                    )))
-                ), call_origin: MirCallOrigin.Runtime)
-                val checked = b_cmp.emit_call(
-                    check_variant,
-                    [mir_operand_copy(scrut_local), mir_operand_copy(enum_id_local), mir_operand_copy(key_local)],
-                    MirType.bool()
-                )
-                cmp_local = checked ?? LocalId(id: 0)
-            val arm_block = b_cmp.new_block(Some("ematch_arm"))
-            val next_block = b_cmp.new_block(Some("ematch_next"))
+                val ci_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] else: enum_runtime_key
+                val ci_enum_id = if has_multi_enum_arm and ci_owner_key != "" and enum_discs[ci] >= 0: self.enum_runtime_id(ci_owner_key) else: expected_enum_id
+                var b_cmp = self.builder
+                val key_local = b_cmp.emit_const_int(enum_discs[ci])
+                if option_flat_lane:
+                    cmp_local = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+                else:
+                    val enum_id_local = b_cmp.emit_const_int(ci_enum_id)
+                    val check_variant = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_check_variant"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                            params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                        )))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val checked = b_cmp.emit_call(
+                        check_variant,
+                        [mir_operand_copy(scrut_local), mir_operand_copy(enum_id_local), mir_operand_copy(key_local)],
+                        MirType.bool()
+                    )
+                    cmp_local = checked ?? LocalId(id: 0)
+                self.builder = b_cmp
+            var b_cmp = self.builder
             if result_match_candidate:
                 if enum_variants[ci] == "Ok": result_ok_arm = arm_block
                 elif enum_variants[ci] == "Err": result_err_arm = arm_block
@@ -6705,7 +6971,7 @@ impl MirLowering:
             # One put-back at the take's own level: a put-back nested in both
             # branches makes the seed's stored-array-copy planner deep-copy
             # the whole MirBuilder per arm (retained until module end).
-            val arm_is_deep = enum_deep_flags[ci] == 1
+            val arm_is_deep = not arm_is_literal and enum_deep_flags[ci] == 1
             if arm_is_deep:
                 val deep_block = b_cmp.new_block(Some("ematch_deep"))
                 b_cmp.terminate_if(mir_operand_copy(cmp_local), deep_block, next_block)
@@ -6725,7 +6991,7 @@ impl MirLowering:
                         arm_payload = deep_ep
                     case _:
                         ()
-                val deep_owner = if enum_key != "": enum_key else: enum_name
+                val deep_owner = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
                 val deep_enum_type = self.enum_arm_payload_instance_v1(deep_arm, scrutinee_enum_type)
                 var deep_subject_owner = ""
                 var deep_subject_optional = false
@@ -6774,7 +7040,7 @@ impl MirLowering:
                     # `p`'s real field index instead of resolve_field_index's
                     # silent default-to-0 fallback (see that map's own field
                     # comment for the full landmine this closes).
-                    val payload_owner_key = if enum_key != "": enum_key else: enum_name
+                    val payload_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
                     val payload_key = "{payload_owner_key}::{enum_variants[ci]}"
                     val payload_struct = self.enum_payload_struct_names.get(payload_key)
                     val result_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id)
@@ -7113,7 +7379,9 @@ impl MirLowering:
                     else:
                         gr = self.builder.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
                     if val gl = gr:
-                        val tuple_owner_key = if enum_key != "":
+                        val tuple_owner_key = if enum_arm_owner_keys[ci] != "":
+                            enum_arm_owner_keys[ci]
+                        elif enum_key != "":
                             enum_key
                         elif scrut_enum_key != "" and self.enum_variant_discriminant(scrut_enum_key, enum_variants[ci]) >= 0:
                             scrut_enum_key
@@ -7391,15 +7659,15 @@ impl MirLowering:
             var cov_i = 0
             while cov_i < enum_variants.len():
                 val cov_arm: HirMatchArm = arms[enum_arm_srcidx[cov_i]]
-                if not cov_arm.has_guard:
+                if enum_arm_kinds[cov_i] == 0 and not cov_arm.has_guard:
                     covering_variants = covering_variants.push(enum_variants[cov_i])
                     covering_discs = covering_discs.push(enum_discs[cov_i])
                 cov_i = cov_i + 1
-            if has_default:
+            if has_default and not has_literal_arm and not has_multi_enum_arm:
                 val coverage_owner = if enum_key != "": enum_key else: enum_name
                 self.check_critical_enum_static_coverage(enum_symbol_id, enum_name,
                     coverage_owner, covering_discs, true, scrutinee.span, coverage_profile)
-        if not has_default:
+        if not has_default and not has_literal_arm and not has_multi_enum_arm:
             var missing_v: [text] = []
             if self.enum_variant_index.has(enum_name):
                 for known_v in self.enum_variant_index[enum_name]:
