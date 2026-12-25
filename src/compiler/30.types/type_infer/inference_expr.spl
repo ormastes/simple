@@ -1620,6 +1620,9 @@ impl HmInferContext:
         should use infer_expr(expr, mode) which dispatches based on mode.
         """
         val span = expr.span
+        # Only the kinds that pass it on to their blocks read it.
+        val value_unused = self.value_unused
+        self.value_unused = false
 
         match expr.kind:
             # Literals
@@ -2063,6 +2066,7 @@ impl HmInferContext:
                         self._add_immutable_facts(narrowing_facts)
                         self.note_present_keys_v1(cond, true, false)
 
+                        self.value_unused = value_unused
                         val then_result = self.infer_block(then_)
 
                         # Check if then-branch definitely terminates (for early return narrowing)
@@ -2079,6 +2083,7 @@ impl HmInferContext:
                                     self._add_immutable_facts(negated)
                                     self.note_present_keys_v1(cond, false, false)
 
+                                    self.value_unused = value_unused
                                     val else_result = self.infer_block(else_.unwrap())
 
                                     # Check if else-branch definitely terminates
@@ -2103,7 +2108,7 @@ impl HmInferContext:
                                                 Ok(HirType(kind: HirTypeKind.Never, span: span))
                                             elif then_terminates:
                                                 Ok(self.resolve(else_ty))
-                                            elif else_terminates:
+                                            elif else_terminates or value_unused:
                                                 Ok(self.resolve(then_ty))
                                             else:
                                                 match self.unify(then_ty, else_ty):
@@ -2140,6 +2145,7 @@ impl HmInferContext:
                             arm_facts = self._analyze_if_condition(typed_arm.cond)
                             self._add_immutable_facts(arm_facts)
                             self.note_present_keys_v1(typed_arm.cond, true, false)
+                            self.value_unused = value_unused
                             self.infer_block(typed_arm.then_)
                         case Err(e): Err(e)
                     val arm_terminates = definitely_terminates(typed_arm.then_)
@@ -2149,7 +2155,7 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not arm_terminates:
                         if has_result:
-                            self.unify(result_ty, arm_ty)?
+                            if not value_unused: self.unify(result_ty, arm_ty)?
                         else:
                             result_ty = arm_ty
                             has_result = true
@@ -2169,6 +2175,7 @@ impl HmInferContext:
                     self.narrowing.push_scope()
                     self._add_immutable_facts(false_facts)
                     self.note_arms_not_taken_v1(arms, arms.len())
+                    self.value_unused = value_unused
                     val else_result = self.infer_block(else_block)
                     val else_terminates = definitely_terminates(else_block)
                     self.narrowing.pop_scope()
@@ -2177,7 +2184,7 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not else_terminates:
                         if has_result:
-                            self.unify(result_ty, else_ty)?
+                            if not value_unused: self.unify(result_ty, else_ty)?
                         else:
                             result_ty = else_ty
                             has_result = true
@@ -2250,11 +2257,12 @@ impl HmInferContext:
                                         return Err(e)
                                     case _: pass
                             val arm_terminates = definitely_terminates(arm.body)
+                            self.value_unused = value_unused
                             val arm_infer_res = self.infer_block(arm.body)
                             self.narrowing.pop_scope()
                             match arm_infer_res:
                                 case Ok(arm_ty):
-                                    if not arm_terminates:
+                                    if not arm_terminates and not (value_unused and has_result):
                                         if has_result:
                                             match self.unify(result_ty, arm_ty):
                                                 case Err(e): return Err(e)
@@ -2361,6 +2369,7 @@ impl HmInferContext:
             # the whole expression died as "unsupported expression kind: Block"
             # at span 0:0 and never reached the nested E-TYPE-NIL-COMPARE check.
             case Block(block):
+                self.value_unused = value_unused
                 self._infer_block_expr(block, span)
 
             # `unsafe(capabilities: [...]):` is a normal block expression whose
@@ -2368,13 +2377,16 @@ impl HmInferContext:
             # validation. Without this arm `bin/simple check` rejected every
             # unsafe block (bug unsafe_block_expression_rhs_2026-08-22).
             case UnsafeBlock(unsafe_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(unsafe_body, span)
 
             # `loss{ ... }` and `nograd{ ... }` are block expressions too; their
             # value is the tail.
             case LossBlock(loss_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(loss_body, span)
             case NogradBlock(nograd_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(nograd_body, span)
 
             # Control transfer: `return expr` and bare `return`, `break`, `continue`.
@@ -2395,6 +2407,7 @@ impl HmInferContext:
             # patterns (such as desugared `while val Some(w) = x:`) reach
             # type inference instead of failing on an unhandled loop expr.
             case Loop(loop_body, _):
+                self.value_unused = true
                 match self.infer_block(loop_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2403,6 +2416,7 @@ impl HmInferContext:
                 match self.infer_bool_condition(cond, cond.span, false):
                     case Err(e): return Err(e)
                     case _: pass
+                self.value_unused = true
                 match self.infer_block(while_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2418,6 +2432,7 @@ impl HmInferContext:
                             case _: self.fresh_var(span)
                         self.bind_mono(loop_var.id.to_text(), elem_ty)
                     case Err(e): return Err(e)
+                self.value_unused = true
                 match self.infer_block(for_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2430,12 +2445,14 @@ impl HmInferContext:
                 val unit_ty = HirType(kind: HirTypeKind.Unit, span: span)
                 var arm_types: [HirType] = []
                 for cs_arm in cs_arms:
+                    self.value_unused = value_unused
                     match self.infer_block(cs_arm):
                         case Ok(arm_ty): arm_types = arm_types.push(arm_ty)
                         case Err(e): return Err(e)
                 var has_else = false
                 if val else_blk = cs_else:
                     has_else = true
+                    self.value_unused = value_unused
                     match self.infer_block(else_blk):
                         case Ok(else_ty): arm_types = arm_types.push(else_ty)
                         case Err(e): return Err(e)

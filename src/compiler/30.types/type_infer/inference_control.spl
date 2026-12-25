@@ -144,6 +144,14 @@ fn block_ends_in_panic_v1(block: HirBlock) -> bool:
             case _: pass
     false
 
+# A mismatch between types that have no place of their own (a call result, a
+# literal) is reported at the statement it was found in, not at 0:0.
+fn type_error_at_v1(error: TypeInferError, at: Span) -> TypeInferError:
+    match error:
+        case TypeInferError.Mismatch(expected, found, span):
+            if span.line <= 0 and at.line > 0: TypeInferError.Mismatch(expected, found, at) else: error
+        case _: error
+
 impl HmInferContext:
     # =========================================================================
     # Pipeline Operator Inference
@@ -570,11 +578,13 @@ impl HmInferContext:
         # An `if` inside a branch of a returned value is no branch of it.
         val branch_return = self.branch_return
         self.branch_return = false
-        val result = self._infer_block_items_v1(block)
+        val unused = self.value_unused
+        self.value_unused = false
+        val result = self._infer_block_items_v1(block, unused)
         self.branch_return = branch_return
         result
 
-    me _infer_block_items_v1(block: HirBlock) -> Result<HirType, TypeInferError>:
+    me _infer_block_items_v1(block: HirBlock, unused: bool) -> Result<HirType, TypeInferError>:
         val stmts: [HirStmt] = block.stmts
         var stmt_idx = 0
         var last_stmt_ty = HirType(kind: HirTypeKind.Unit, span: block.span)
@@ -596,7 +606,8 @@ impl HmInferContext:
                                 case HirExprKind.Return(_): true
                                 case _: false
                         case _: false
-                case Err(e):
+                case Err(raw_error):
+                    val e = type_error_at_v1(raw_error, stmt.span)
                     if not self.option_census: return Err(e)
                     # The rest of the block is read for the two counted
                     # optional warnings only; its other findings are dropped.
@@ -621,7 +632,10 @@ impl HmInferContext:
             return Err(first_error)
 
         if block.has:
-            return self.synthesize_expr(block.value)
+            self.value_unused = unused
+            return match self.synthesize_expr(block.value):
+                case Ok(value_ty): Ok(value_ty)
+                case Err(e): Err(type_error_at_v1(e, block.value.span))
 
         # A block whose final statement is `return expr` never falls through,
         # so its type is the returned expression's type. This lets the
@@ -639,6 +653,9 @@ impl HmInferContext:
                 # A `return` statement terminates the block: its expression
                 # type (not Unit) is what the block yields to the enclosing
                 # function's body-vs-declared-return-type check.
+                # Any other value is dropped here: lowering keeps a last
+                # expression whose value counts in `block.value`.
+                self.value_unused = true
                 self.synthesize_expr(expr)
 
             case Let(symbol, type_, init):
@@ -836,6 +853,7 @@ impl HmInferContext:
                     case Err(e): Err(e)
 
             case Block(block):
+                self.value_unused = true
                 self.infer_block(block)
 
             case _:
