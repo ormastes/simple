@@ -5731,8 +5731,16 @@ impl MirLowering:
         val hash_input = if instance_key == "": self.current_module_id + "\n" + table_key else: self.current_module_id + "\n" + table_key + "\n" + instance_key
         val name = "__enum_to_text_" + short + "_" + sha256_text(hash_input).substring(0, 16)
         val body_instance: HirType? = if instance_key == "": None else: instance
+        self.shared_word_function_v1(name, table_key, short, body_instance)
+        name
+
+    me shared_word_function_v1(name: text, table_key: text, short: text, body_instance: HirType?):
+        """Emit `fn(word) -> word` under `name` once in this module: the render
+        function of an enum (enum_render_function_v1), or without a table key
+        the function that decodes one instance of a generic record
+        (emit_erased_decode_call_v1)."""
         for existing in self.native_trait_thunks:
-            if existing.name == name: return name
+            if existing.name == name: return
         val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
         val symbol = self.symbols.define(name, SymbolKind.Function, None,
             Span.empty(), Visibility.Private, false, None)
@@ -5809,7 +5817,10 @@ impl MirLowering:
                 case LocalKind.Arg(0): argument = local.id
                 case _: ()
         self.builder = builder
-        val rendered = self.emit_enum_render_body_v1(argument, table_key, short, body_instance)
+        val rendered = if table_key == "" and body_instance.is_some():
+            self.emit_erased_decode_body_v1(argument, body_instance.unwrap())
+        else:
+            self.emit_enum_render_body_v1(argument, table_key, short, body_instance)
         var done = self.builder
         done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(rendered))))
         val function = done.end_function()
@@ -5873,7 +5884,6 @@ impl MirLowering:
         var thunks = self.native_trait_thunks
         thunks[slot] = function
         self.native_trait_thunks = thunks
-        name
 
     me emit_enum_name_registrations_v1(local: LocalId):
         """Before rt_to_string renders an aggregate (`"{xs}"` / `print xs`
@@ -7269,22 +7279,29 @@ impl MirLowering:
         self.mark_runtime_value_local(merged.id)
         merged
 
-    me decode_erased_dict_opt_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
-        """`T?` of an `#erased-dict-class` method: its Some payload is a tagged
-        RuntimeValue word (from dict.get, dict[k], dict.values(), or a tagged
-        `T`/`T?` parameter). Decode it here once `T` is concrete.
+    me decode_erased_dict_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType, receiver_type: HirType?) -> LocalId:
+        """A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) of
+        an `#erased-dict-class` method: every `T` is a tagged RuntimeValue word
+        (from dict.get, dict[k], dict.values(), or a tagged `T`/`T?`
+        parameter). Decode it here once `T` is concrete.
+        native_dict_class_method_result_pair_and_cell_times_eight_2026-12-26,
         native_generic_class_method_some_of_local_times_eight_2026-12-25,
         native_generic_class_dict_get_float_or_record_2026-12-25"""
-        match raw_return.kind:
-            case HirTypeKind.Optional(raw_inner):
-                if not self.hir_type_is_bare_type_param(raw_inner): return local
-            case _: return local
+        if self.hir_type_is_bare_type_param(raw_return): return local
         var stored_word = false
         if val method_sym = self.symbols.get_symbol_raw(method_id.id):
             val sym_name = method_sym.name
             stored_word = (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name)) ?? "") == "1" or (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name.replace("::", "."))) ?? "") == "1"
         if not stored_word: return local
-        self.decode_erased_tagged_opt_result_v1(local, inst_return)
+        match raw_return.kind:
+            case HirTypeKind.Optional(raw_inner):
+                if self.hir_type_is_bare_type_param(raw_inner):
+                    return self.decode_erased_tagged_opt_result_v1(local, inst_return)
+            case _: ()
+        if self.hir_type_mentions_type_param(inst_return, self.symbols): return local
+        if val receiver = receiver_type:
+            return self.decode_erased_method_result_v1(local, raw_return, inst_return, self.erased_class_bindings_v1(receiver, {}))
+        local
 
     me remember_static_method_call_hir_return_v1(local: LocalId, method_id: SymbolId, args: [HirCallArg], param_types: [HirType], arg_operands: [MirOperand]) -> LocalId:
         val raw_ret_opt = self.resolved_call_hir_return_type(method_id)
@@ -7353,7 +7370,7 @@ impl MirLowering:
         if val ret_ty = raw_ret:
             val inst_ty = self.instantiate_method_return_hir_v1(symbol, ret_ty, recv_ty)
             val bare = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
-            val coerced = self.decode_erased_dict_opt_result_v1(bare, symbol, ret_ty, inst_ty)
+            val coerced = self.decode_erased_dict_result_v1(bare, symbol, ret_ty, inst_ty, recv_ty)
             var suppress_raw_tp_override = false
             match ret_ty.kind:
                 case HirTypeKind.TypeParam(_, _):
