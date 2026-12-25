@@ -5269,7 +5269,7 @@ impl MirLowering:
             return slot_lowered
         self.lower_expr(value)
 
-    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64) -> LocalId:
+    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64, encode_erased_dict_opt: bool = false) -> LocalId:
         """Lower one explicit method-call argument for the declared parameter
         `param_types[param_index]` (an empty list or an out-of-range index
         means "unknown": the argument stays raw, as before).
@@ -5314,17 +5314,24 @@ impl MirLowering:
                     case _: ()
                 if erased_scalar_slot:
                     # Synthesized by erased_method_param_types_v1 (generic
-                    # class with Dict<K, T> storage): only an integer word is
-                    # encoded; text/records keep their existing representation.
+                    # class with Dict<K, T> storage): encode into the tagged
+                    # RuntimeValue ABI shared with free generic calls.
                     arg_local = self.box_erased_scalar_arg_v1(arg_local)
                 else:
-                    arg_local = self.box_runtime_value(arg_local)
+                    arg_local = self.box_runtime_generic_argument_v1(arg_local)
             case HirTypeKind.Optional(optional_inner):
-                val scalar_payload = match optional_inner.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
-                    case _: false
-                if scalar_payload:
-                    arg_local = self.ensure_option_handle(arg_local, declared_param_type)
+                var erased_opt_slot = false
+                match optional_inner.kind:
+                    case HirTypeKind.TypeParam(slot_name, _): erased_opt_slot = slot_name == "__erased_scalar_slot__"
+                    case _: ()
+                if erased_opt_slot or (encode_erased_dict_opt and self.hir_type_is_bare_type_param(optional_inner)):
+                    arg_local = self.encode_erased_scalar_opt_arg_v1(arg_local, arg.value, [], None)
+                else:
+                    val scalar_payload = match optional_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+                        case _: false
+                    if scalar_payload:
+                        arg_local = self.ensure_option_handle(arg_local, declared_param_type)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload.
@@ -5794,6 +5801,7 @@ impl MirLowering:
             if arg.has_name:
                 has_named = true
                 break
+        val encode_erased_dict_opt = self.method_owner_is_erased_dict_class_v1(callee_symbol)
         if not has_named:
             var explicit_index = 0
             for arg in args:
@@ -5810,7 +5818,7 @@ impl MirLowering:
                         operands = operands.push(adapted_tp_fn)
                         handled_mut_ref = true
                 if not handled_mut_ref:
-                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index)
+                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index, encode_erased_dict_opt)
                     operands = operands.push(mir_operand_copy(arg_local))
                 explicit_index = explicit_index + 1
             return MirMethodCallOperands(operands: operands, writebacks: writebacks)
@@ -5864,7 +5872,7 @@ impl MirLowering:
                     handled_mut_ref = true
             if not handled_mut_ref:
                 val positional_view = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
-                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index)
+                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index, encode_erased_dict_opt)
                 lowered_op = mir_operand_copy(arg_local)
             supplied_by_slot[target_slot] = lowered_op
             supplied_in_source_order = supplied_in_source_order.push(lowered_op)
