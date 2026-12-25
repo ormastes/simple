@@ -1,0 +1,171 @@
+#![allow(primitive_api)] # byte offsets, counts and row numbers of fixed buffers, on the per-event path
+# How a value that outlives an event is written into fixed bytes and read back
+# (kept_table.spl). Every record type has one pair of functions with exactly
+# these signatures, for memory and for the disk, that name every field:
+#
+#   fn write_member(value: Member, out: KeptBytes)
+#   fn read_member(source: KeptBytes) -> Member
+#
+# Both start with the tag of the type and the version of its form, as plain
+# numbers: out.tag(7, 1) and source.take_tag(7, 1). A changed form gets a new
+# version. scripts/check/check-kept-form-fields.shs compares the two functions
+# with the fields of the type and refuses a tag that two types use.
+# Not for secrets: the copies a form makes while reading are not wiped.
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+# Why a value was not stored. The old value, if any, is then untouched.
+pub enum KeptPut:
+    Stored
+    Full        # a new key and max_rows are in use
+    TooLarge    # the value or the key is longer than its stated maximum
+    WrongType   # not written by the form of the type that the table holds
+    Damaged     # stored bytes that the form cannot read, or nothing written
+    Newer       # stored bytes of a later version of the form
+
+# A window into a buffer and a position in it. A form writes a value with byte,
+# whole, flag, words, bytes, and read it with the take_ functions in the same
+# order. A write that does not fit and a read past the end set `failed`; reads
+# then return zero, false or empty, so a form needs no checks of its own and
+# may read bytes from a disk.
+pub class KeptBytes:
+    buf: [u8]
+    at: i64
+    limit: i64
+    failed: bool
+    newer: bool          # take_tag met a later version of its form
+    writable: bool       # false for a window that was opened to read: a write then fails
+
+    static fn with_size(size: i64) -> KeptBytes:
+        # push gives the packed one-byte-per-element array, see byte_fifo.spl
+        var buf: [u8] = []
+        var i = 0
+        while i < size:
+            buf.push(0u8)
+            i = i + 1
+        KeptBytes(buf: buf, at: 0, limit: size, failed: false, newer: false, writable: true)
+
+    static fn over(stored: [u8]) -> KeptBytes:
+        KeptBytes(buf: stored, at: 0, limit: stored.len(), failed: false, newer: false, writable: false)
+
+    # A window to read.
+    me open(start: i64, size: i64):
+        self.at = start
+        self.limit = start + size
+        self.failed = false
+        self.newer = false
+        self.writable = false
+
+    # True when a value was read to its last byte and no read went past it.
+    fn finished() -> bool:
+        not self.failed and self.at == self.limit
+
+    # What became of a value read from a file: Stored = whole, Newer, Damaged.
+    fn outcome() -> KeptPut:
+        if self.finished(): return KeptPut.Stored
+        if self.newer: return KeptPut.Newer
+        KeptPut.Damaged
+
+    me _room(n: i64) -> bool:
+        if self.failed or n < 0 or n > self.limit - self.at:
+            self.failed = true
+            return false
+        true
+
+    me _space(n: i64) -> bool:
+        if not self.writable:
+            self.failed = true
+        self._room(n)
+
+    # The first call of every form: 1 to 65535, and 1 to 255.
+    me tag(type_tag: i64, version: i64):
+        self.byte(type_tag >> 8)
+        self.byte(type_tag)
+        self.byte(version)
+
+    # Another type or version makes the whole read fail.
+    me take_tag(type_tag: i64, version: i64):
+        val high = self.take_byte()
+        val found = high * 256 + self.take_byte()
+        val stored = self.take_byte()
+        if found != type_tag or stored != version:
+            self.newer = found == type_tag and stored > version
+            self.failed = true
+
+    me byte(value: i64):
+        if self._space(1):
+            self.buf[self.at] = (value & 255).to_u8()
+            self.at = self.at + 1
+
+    me whole(value: i64):
+        if self._space(8):
+            var rest = value
+            var i = 0
+            while i < 8:
+                self.buf[self.at + i] = (rest & 255).to_u8()
+                rest = rest >> 8
+                i = i + 1
+            self.at = self.at + 8
+
+    me flag(value: bool):
+        if value:
+            self.byte(1)
+        else:
+            self.byte(0)
+
+    me bytes(value: [u8]):
+        val n = value.len()
+        self.whole(n)
+        if self._space(n) and n > 0:
+            self.buf.write_span(value, self.at, 0, n)
+            self.at = self.at + n
+
+    me words(value: text):
+        self.bytes(value.bytes())
+
+    me take_byte() -> i64:
+        if not self._room(1):
+            return 0
+        self.at = self.at + 1
+        self.buf[self.at - 1].to_i64()
+
+    me take_whole() -> i64:
+        if not self._room(8):
+            return 0
+        var out = 0
+        var i = 7
+        while i >= 0:
+            out = (out << 8) | self.buf[self.at + i].to_i64()
+            i = i - 1
+        self.at = self.at + 8
+        out
+
+    me take_flag() -> bool:
+        val b = self.take_byte()
+        if b > 1:
+            self.failed = true
+        b == 1
+
+    # The number of entries that follow. Every entry takes a byte or more, so
+    # a larger number is damage and not a reason to loop.
+    me take_count() -> i64:
+        val n = self.take_whole()
+        if n < 0 or n > self.limit - self.at:
+            self.failed = true
+            return 0
+        n
+
+    me take_bytes() -> [u8]:
+        val n = self.take_count()
+        if self.failed or n == 0:
+            return []
+        self.at = self.at + n
+        self.buf[self.at - n:self.at]
+
+    me take_words() -> text:
+        match bytes_to_text_checked(self.take_bytes()):
+            case Ok(value): return value
+            case Err(_):
+                self.failed = true
+                return ""
+
+export KeptPut, KeptBytes

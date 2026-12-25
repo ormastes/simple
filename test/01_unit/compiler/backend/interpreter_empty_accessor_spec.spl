@@ -17,6 +17,7 @@ use compiler.hir.hir_definitions.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
 
 fn _run_hir_interp(src: text) -> text:
     val module = parse_full_frontend(src, "empty_acc.spl", "empty_acc", Logger(level: 0))
@@ -82,5 +83,18 @@ describe "Decision 21 empty array pop/first/last (pure-Simple HIR + interpreter)
         val src_stop_closure = "fn main() -> i64:\n    val xs: [i64] = []\n    val p = xs.last()\n    val f = \\: p + 1\n    f()\n"
         expect(_run_hir_interp(src_stop_closure)).to_contain("last on empty array")
 
-        val src_stop_arg = "fn keep(x: i64?) -> i64:\n    x ?? 1\nfn main() -> i64:\n    var xs: [i64] = []\n    val p = xs.pop()\n    keep(p)\n"
+        val src_stop_arg = "fn take(x: i64) -> i64:\n    x\nfn main() -> i64:\n    var xs: [i64] = []\n    val p = xs.pop()\n    take(p)\n"
         expect(_run_hir_interp(src_stop_arg)).to_contain("pop on empty array")
+
+    it "keeps an empty accessor absent where only a `T?` place receives it":
+        # array_accessor_absent_native_spec runs the same program. A `pop` of a
+        # call result is refused here, so its lines are left out.
+        val base = "test/fixtures/compiler/array_accessor_absent/named_places"
+        val source = file_read_text(base + ".spl")
+        val at = source.index_of("fn main():") ?? 0
+        val lines = source.substring(at).split("\n").filter(\l: l.contains("print") and not l.contains("pop call"))
+        val body = lines.map(\l: l.replace("print ", "out = out + \"\\n\" + ")).join("\n")
+        val wanted = file_read_text(base + ".txt").trim().split("\n").filter(\l: not l.contains("pop call"))
+        val got = _run_hir_interp(source.substring(0, at) + "fn main() -> text:\n    var out = \"\"\n" + body + "\n    out\n")
+        expect(wanted.len()).to_equal(31)
+        expect(got).to_equal("str:\n" + wanted.join("\n"))
