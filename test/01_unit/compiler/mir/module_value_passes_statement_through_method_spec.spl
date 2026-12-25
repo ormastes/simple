@@ -1,0 +1,71 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A module value that reads state through a method cannot pass a mutating statement
+
+Reproducer and prevention for module_value_passes_statement_through_method_2026-12-24:
+when `val sum = part + 1` needs a later `val part = Box(n: 0).read()` across a
+statement `count = count + 1`, and `Box.read()` reads `count`, both HIR lowering
+(shared by the interpreter and native pipelines) and native LLVM builds must
+report the initializer conflict instead of silently reordering `part` ahead of
+the statement.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_INSTANCE_METHOD = "var count = 1\nclass Box:\n    n: i64\n    fn read() -> i64: count\nval sum: i64 = part + 1\ncount = count + 1\nval part: i64 = Box(n: 0).read()\nfn main() -> i64:\n    print \"\{sum\} \{part\} \{count\}\"\n    0\n"
+
+val STATIC_METHOD = "var count = 1\nclass Box:\n    n: i64\n    static fn read_count() -> i64: count\nval sum: i64 = part + 1\ncount = count + 1\nval part: i64 = Box.read_count()\nfn main() -> i64:\n    print \"\{sum\} \{part\} \{count\}\"\n    0\n"
+
+val CHAINED_METHOD = "var count = 1\nclass Box:\n    n: i64\n    fn inner() -> i64: count\n    fn outer() -> i64: self.inner()\nval sum: i64 = part + 1\ncount = count + 1\nval part: i64 = Box(n: 0).outer()\nfn main() -> i64:\n    print \"\{sum\} \{part\} \{count\}\"\n    0\n"
+
+val STATEMENT_METHOD = "var count = 1\nclass Box:\n    n: i64\n    fn bump(): count = count + 1\n    fn read() -> i64: count\nval sum: i64 = part + 1\nBox(n: 0).bump()\nval part: i64 = Box(n: 0).read()\nfn main() -> i64:\n    print \"\{sum\} \{part\} \{count\}\"\n    0\n"
+
+val SAFE_METHOD = "var count = 1\nclass Box:\n    n: i64\n    fn constant() -> i64: self.n + 42\nval sum: i64 = part + 1\ncount = count + 1\nval part: i64 = Box(n: 0).constant()\nfn main() -> i64:\n    print \"\{sum\} \{part\} \{count\}\"\n    0\n"
+
+fn hir_first_error(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val _ = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    ""
+
+describe "module initialization order across methods":
+    it "rejects a module value passing a statement through an instance method in HIR":
+        val err = hir_first_error(REPRO_INSTANCE_METHOD, "repro_inst_method")
+        expect(err).to_equal("hir: the module value `part` is needed above the statement in line 6, but both read or change `count`: write the value above the statement, or what needs it below")
+
+    it "rejects static methods, chained methods, and statement-side method mutations in HIR":
+        val static_err = hir_first_error(STATIC_METHOD, "repro_static_method")
+        expect(static_err).to_contain("the module value `part` is needed above the statement in line 6")
+        expect(static_err).to_contain("both read or change `count`")
+
+        val chain_err = hir_first_error(CHAINED_METHOD, "repro_chained_method")
+        expect(chain_err).to_contain("the module value `part` is needed above the statement in line 7")
+        expect(chain_err).to_contain("both read or change `count`")
+
+        val stmt_err = hir_first_error(STATEMENT_METHOD, "repro_stmt_method")
+        expect(stmt_err).to_contain("the module value `part` is needed above the statement in line 7")
+        expect(stmt_err).to_contain("both read or change `count`")
+
+    it "allows a method that does not touch the mutated state to pass the statement":
+        expect(hir_first_error(SAFE_METHOD, "safe_method_hir")).to_equal("")
+
+    it "matches native LLVM output and error parity":
+        if host_os() != "linux":
+            skip("matches native LLVM output and error parity", "the link line uses Linux linker flags")
+        else:
+            expect(native_program_output(REPRO_INSTANCE_METHOD, "mod_init_method_repro")).to_equal("hir: the module value `part` is needed above the statement in line 6, but both read or change `count`: write the value above the statement, or what needs it below")
+            expect(native_program_output(STATIC_METHOD, "mod_init_method_static")).to_contain("both read or change `count`")
+            expect(native_program_output(CHAINED_METHOD, "mod_init_method_chain")).to_contain("both read or change `count`")
+            expect(native_program_output(STATEMENT_METHOD, "mod_init_method_stmt")).to_contain("both read or change `count`")
+            expect(native_program_output(SAFE_METHOD, "mod_init_method_safe")).to_equal("43 42 2\n")
