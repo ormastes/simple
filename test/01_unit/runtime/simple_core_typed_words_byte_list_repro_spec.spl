@@ -1,0 +1,93 @@
+"""Reproducer for simple_core_typed_word_calls_on_a_byte_list_answer_zero_2026-12-25:
+in `src/runtime/simple_core/core_array_ops.spl`, `rt_typed_words_u32_*` and
+`rt_typed_words_u64_*` must read the byte element for byte-packed lists and trap
+via `rt_typed_words_byte_write_trap()` for writes, matching the hosted C and Rust
+runtimes instead of silently returning 0."""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_error_count}
+
+fn extract_fn_body(src: text, fn_name: text) -> text:
+    val marker = "pub fn " + fn_name + "("
+    val start = src.find(marker) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.substring(start + marker.len())
+    val next_pub = rest.find("\npub fn ") ?? -1
+    val next_fn = rest.find("\nfn ") ?? -1
+    var end_idx = rest.len()
+    if next_pub >= 0 and next_pub < end_idx:
+        end_idx = next_pub
+    if next_fn >= 0 and next_fn < end_idx:
+        end_idx = next_fn
+    rest.substring(0, end_idx)
+
+fn read_u32_view(xs: [u32], idx: i64) -> i64:
+    xs[idx].to_i64()
+
+fn read_u64_view(xs: [u64], idx: i64) -> i64:
+    xs[idx].to_i64()
+
+describe "simple-core typed word ops on byte-backed lists":
+    it "parses core_array_ops.spl cleanly and defines rt_typed_words_byte_write_trap":
+        step("Read and parse src/runtime/simple_core/core_array_ops.spl")
+        val src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        val _parsed = parse_full_frontend(src, "src/runtime/simple_core/core_array_ops.spl", "core_array_ops", Logger(level: 0))
+        expect(parser_error_count()).to_equal(0)
+
+        step("Verify rt_typed_words_byte_write_trap matches C/Rust diagnostic and exit code 1")
+        val trap_body = extract_fn_body(src, "rt_typed_words_byte_write_trap")
+        expect(trap_body).to_contain("PANIC: typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])\\n")
+        expect(trap_body).to_contain("_sffi_core_array_ops_rt_exit(1)")
+
+    it "reads unsigned bytes in every rt_typed_words_u32/u64 read form instead of returning 0":
+        step("Inspect all 5 byte-flag read forms in core_array_ops.spl")
+        val src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        val read_fns = [
+            "rt_typed_words_u32_at",
+            "rt_typed_words_u32_unchecked",
+            "rt_typed_words_u64_at",
+            "rt_typed_words_u64_unchecked",
+            "rt_typed_words_u64_data_at_checked"
+        ]
+        for name in read_fns:
+            val body = extract_fn_body(src, name)
+            expect(body).to_contain("(_sffi_core_array_ops_array_flags(array) & 8) != 0:")
+            expect(body).to_contain("_sffi_core_array_ops_load_u8(")
+            expect(body).to_contain("& 255")
+
+    it "traps in every rt_typed_words_u32/u64 write form on a byte list instead of silently returning 0":
+        step("Inspect all 10 byte-flag write forms in core_array_ops.spl")
+        val src = file_read("src/runtime/simple_core/core_array_ops.spl")
+        val write_fns = [
+            "rt_typed_words_u32_push",
+            "rt_typed_words_u32_push_known_at",
+            "rt_typed_words_u32_push_known_data_at",
+            "rt_typed_words_u32_store_known_data_at",
+            "rt_typed_words_u32_set",
+            "rt_typed_words_u64_push",
+            "rt_typed_words_u64_push_known_at",
+            "rt_typed_words_u64_push_known_data_at",
+            "rt_typed_words_u64_store_known_data_at",
+            "rt_typed_words_u64_set"
+        ]
+        for name in write_fns:
+            val body = extract_fn_body(src, name)
+            expect(body).to_contain("(_sffi_core_array_ops_array_flags(array) & 8) != 0:\n        rt_typed_words_byte_write_trap()")
+
+    it "returns real byte values when a [u8] list is read through [u32] or [u64]":
+        step("Pass a [u8] list through word-typed readers and verify non-zero bytes survive")
+        val bytes: [u8] = [0u8, 17u8, 128u8, 255u8]
+        val erased: any = bytes
+        val as_u32: [u32] = erased
+        val as_u64: [u64] = erased
+        expect(read_u32_view(as_u32, 0)).to_equal(0)
+        expect(read_u32_view(as_u32, 1)).to_equal(17)
+        expect(read_u32_view(as_u32, 2)).to_equal(128)
+        expect(read_u32_view(as_u32, 3)).to_equal(255)
+        expect(read_u64_view(as_u64, 0)).to_equal(0)
+        expect(read_u64_view(as_u64, 1)).to_equal(17)
+        expect(read_u64_view(as_u64, 2)).to_equal(128)
+        expect(read_u64_view(as_u64, 3)).to_equal(255)
