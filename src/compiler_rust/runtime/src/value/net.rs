@@ -176,12 +176,22 @@ lazy_static! {
     static ref SOCKET_REGISTRY: Mutex<HashMap<i64, SocketEntry>> = Mutex::new(HashMap::new());
     /// Counter for generating unique handles
     static ref NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
-    static ref EVENT_LOOP_REGISTRY: Mutex<HashMap<i64, Vec<(i64, i64)>>> = Mutex::new(HashMap::new());
-    static ref EVENT_LOOP_POLL_RESULTS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
-    /// (ready, token) per entry of EVENT_LOOP_POLL_RESULTS; ready: 0=Read, 1=Write, 2=ReadWrite
-    static ref EVENT_LOOP_POLL_META: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
-    /// Token registered for (loop_fd, fd)
-    static ref EVENT_LOOP_TOKENS: Mutex<HashMap<(i64, i64), i64>> = Mutex::new(HashMap::new());
+    static ref EVENT_LOOP_REGISTRY: Mutex<HashMap<i64, Vec<EventLoopEntry>>> = Mutex::new(HashMap::new());
+}
+
+/// A handle registered with an event loop. `interest`: 0=Read, 1=Write, 2=ReadWrite
+#[derive(Clone, Copy)]
+struct EventLoopEntry {
+    handle: i64,
+    interest: i64,
+    token: i64,
+}
+
+thread_local! {
+    /// (handle, ready, token) per event of this thread's last rt_event_loop_poll;
+    /// ready has the values of `interest`. Per thread, as in the core-C runtime:
+    /// every worker polls its own loop and reads its own events back.
+    static EVENT_LOOP_POLL_RESULTS: std::cell::RefCell<Vec<(i64, i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Allocate a new handle for a socket
@@ -526,113 +536,112 @@ pub extern "C" fn rt_event_loop_create() -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn rt_event_loop_register(loop_fd: i64, fd: i64, _interest: i64, token: i64, _edge: bool) -> bool {
-    EVENT_LOOP_TOKENS.lock().unwrap().insert((loop_fd, fd), token);
+pub extern "C" fn rt_event_loop_register(loop_fd: i64, fd: i64, interest: i64, token: i64, _edge: bool) -> bool {
+    // Refused as the kernel refuses a closed descriptor in the core-C runtime.
+    if !SOCKET_REGISTRY.lock().unwrap().contains_key(&fd) {
+        return false;
+    }
     let mut registry = EVENT_LOOP_REGISTRY.lock().unwrap();
     let Some(entries) = registry.get_mut(&loop_fd) else {
         return false;
     };
-    if let Some(existing) = entries.iter_mut().find(|(candidate, _)| *candidate == fd) {
-        existing.1 = _interest;
+    let entry = EventLoopEntry {
+        handle: fd,
+        interest,
+        token,
+    };
+    if let Some(existing) = entries.iter_mut().find(|existing| existing.handle == fd) {
+        *existing = entry;
     } else {
-        entries.push((fd, _interest));
+        entries.push(entry);
     }
     true
 }
 
 #[no_mangle]
 pub extern "C" fn rt_event_loop_deregister(loop_fd: i64, fd: i64) -> bool {
-    EVENT_LOOP_TOKENS.lock().unwrap().remove(&(loop_fd, fd));
     let mut registry = EVENT_LOOP_REGISTRY.lock().unwrap();
     let Some(entries) = registry.get_mut(&loop_fd) else {
         return false;
     };
-    entries.retain(|(candidate, _)| *candidate != fd);
+    entries.retain(|entry| entry.handle != fd);
     true
 }
 
+/// Waits up to `timeout_ms` (-1: no limit) for a registered handle, also when
+/// none is registered, and returns the number of events. A handle closed since
+/// its registration is skipped. An event with only an error or a hangup counts
+/// as readable, so that its owner reads and learns of it.
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: i64) -> i64 {
-    EVENT_LOOP_POLL_RESULTS.lock().unwrap().clear();
-    EVENT_LOOP_POLL_META.lock().unwrap().clear();
+    EVENT_LOOP_POLL_RESULTS.with(|results| results.borrow_mut().clear());
 
     #[cfg(unix)]
     {
-        let entries = {
-            let registry = EVENT_LOOP_REGISTRY.lock().unwrap();
-            match registry.get(&loop_fd) {
-                Some(entries) => entries.clone(),
-                None => return 0,
-            }
+        let Some(entries) = EVENT_LOOP_REGISTRY.lock().unwrap().get(&loop_fd).cloned() else {
+            return 0;
         };
-        if entries.is_empty() || max_events <= 0 {
+        if max_events <= 0 {
             return 0;
         }
 
-        let socket_registry = SOCKET_REGISTRY.lock().unwrap();
-        let mut poll_fds: Vec<(i64, libc::pollfd)> = Vec::new();
-        for (handle, interest) in entries {
-            let Some(entry) = socket_registry.get(&handle) else {
-                continue;
-            };
-            let raw_fd = match entry {
-                SocketEntry::TcpSocket(socket) => socket.as_raw_fd(),
-                SocketEntry::TcpListener(listener) => listener.as_raw_fd(),
-                SocketEntry::TcpStream(stream) => stream.as_raw_fd(),
-                SocketEntry::UdpSocket(socket) => socket.as_raw_fd(),
-            };
-            let events = match interest {
-                1 => libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-                2 => libc::POLLIN | libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-                _ => libc::POLLIN | libc::POLLERR | libc::POLLHUP,
-            };
-            poll_fds.push((
-                handle,
-                libc::pollfd {
-                    fd: raw_fd,
-                    events,
-                    revents: 0,
-                },
-            ));
-        }
-        drop(socket_registry);
-
-        if poll_fds.is_empty() {
-            return 0;
-        }
+        // `poll` needs a plain array of pollfd: the entries go beside it.
+        let (polled, mut poll_fds): (Vec<EventLoopEntry>, Vec<libc::pollfd>) = {
+            let sockets = SOCKET_REGISTRY.lock().unwrap();
+            entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let fd = match sockets.get(&entry.handle)? {
+                        SocketEntry::TcpSocket(socket) => socket.as_raw_fd(),
+                        SocketEntry::TcpListener(listener) => listener.as_raw_fd(),
+                        SocketEntry::TcpStream(stream) => stream.as_raw_fd(),
+                        SocketEntry::UdpSocket(socket) => socket.as_raw_fd(),
+                    };
+                    let events = match entry.interest {
+                        1 => libc::POLLOUT,
+                        2 => libc::POLLIN | libc::POLLOUT,
+                        _ => libc::POLLIN,
+                    };
+                    Some((entry, libc::pollfd { fd, events, revents: 0 }))
+                })
+                .unzip()
+        };
         let timeout = timeout_ms.clamp(-1, i32::MAX as i64) as libc::c_int;
-        let rc = unsafe {
-            libc::poll(
-                poll_fds.as_mut_ptr() as *mut libc::pollfd,
-                poll_fds.len() as libc::nfds_t,
-                timeout,
-            )
-        };
+        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, timeout) };
         if rc <= 0 {
             return 0;
         }
 
-        let mut results = EVENT_LOOP_POLL_RESULTS.lock().unwrap();
-        let mut meta = EVENT_LOOP_POLL_META.lock().unwrap();
-        let tokens = EVENT_LOOP_TOKENS.lock().unwrap();
         let limit = max_events.min(256) as usize;
-        for (handle, poll_fd) in poll_fds {
-            if poll_fd.revents != 0 {
-                let readable = (poll_fd.revents & libc::POLLIN) != 0;
-                let writable = (poll_fd.revents & libc::POLLOUT) != 0;
-                let ready: i64 = match (readable, writable) {
+        let events: Vec<(i64, i64, i64)> = polled
+            .iter()
+            .zip(&poll_fds)
+            .filter(|(_, poll_fd)| poll_fd.revents != 0)
+            .take(limit)
+            .map(|(entry, poll_fd)| {
+                let readable = poll_fd.revents & libc::POLLIN != 0;
+                let writable = poll_fd.revents & libc::POLLOUT != 0;
+                let ready = match (readable, writable) {
                     (true, true) => 2,
                     (false, true) => 1,
                     _ => 0,
                 };
-                results.push(handle);
-                meta.push((ready, tokens.get(&(loop_fd, handle)).copied().unwrap_or(handle)));
-                if results.len() >= limit {
-                    break;
+                (entry.handle, ready, entry.token)
+            })
+            .collect();
+        if (rc as usize) > limit {
+            // The next poll begins behind the last event given, as epoll does:
+            // otherwise the handles at the end would never have their turn.
+            let last = events[limit - 1].0;
+            if let Some(entries) = EVENT_LOOP_REGISTRY.lock().unwrap().get_mut(&loop_fd) {
+                if let Some(at) = entries.iter().position(|entry| entry.handle == last) {
+                    entries.rotate_left(at + 1);
                 }
             }
         }
-        results.len() as i64
+        let count = events.len() as i64;
+        EVENT_LOOP_POLL_RESULTS.with(|results| *results.borrow_mut() = events);
+        count
     }
 
     #[cfg(not(unix))]
@@ -644,43 +653,27 @@ pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: 
     }
 }
 
+/// Event `index` of this thread's last poll: (handle, ready, token), or -1s.
+fn event_loop_poll_result(index: i64) -> (i64, i64, i64) {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| EVENT_LOOP_POLL_RESULTS.with(|results| results.borrow().get(index).copied()))
+        .unwrap_or((-1, -1, -1))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll_get_fd(index: i64) -> i64 {
-    if index < 0 {
-        return -1;
-    }
-    EVENT_LOOP_POLL_RESULTS
-        .lock()
-        .unwrap()
-        .get(index as usize)
-        .copied()
-        .unwrap_or(-1)
+    event_loop_poll_result(index).0
 }
 
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll_get_ready(index: i64) -> i64 {
-    if index < 0 {
-        return -1;
-    }
-    EVENT_LOOP_POLL_META
-        .lock()
-        .unwrap()
-        .get(index as usize)
-        .map(|m| m.0)
-        .unwrap_or(-1)
+    event_loop_poll_result(index).1
 }
 
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll_get_token(index: i64) -> i64 {
-    if index < 0 {
-        return -1;
-    }
-    EVENT_LOOP_POLL_META
-        .lock()
-        .unwrap()
-        .get(index as usize)
-        .map(|m| m.1)
-        .unwrap_or(-1)
+    event_loop_poll_result(index).2
 }
 
 #[no_mangle]
@@ -905,6 +898,173 @@ mod tests {
             let close_err = native_udp_close(handle);
             assert_eq!(close_err, NetError::Success as i64);
         }
+    }
+
+    /// The events of one poll of `event_loop`: (handle, ready, token).
+    #[cfg(unix)]
+    fn poll_events(event_loop: i64, max_events: i64, timeout_ms: i64) -> Vec<(i64, i64, i64)> {
+        (0..rt_event_loop_poll(event_loop, max_events, timeout_ms))
+            .map(|index| {
+                (
+                    rt_event_loop_poll_get_fd(index),
+                    rt_event_loop_poll_get_ready(index),
+                    rt_event_loop_poll_get_token(index),
+                )
+            })
+            .collect()
+    }
+
+    /// A UDP socket with a datagram in it, so it stays readable.
+    #[cfg(unix)]
+    fn readable_udp() -> i64 {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+        register_udp_socket(socket)
+    }
+
+    #[cfg(unix)]
+    fn connected_pair() -> (i64, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (register_tcp_stream(listener.accept().unwrap().0), peer)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_reports_the_ready_handles_with_their_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let idle = register_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let waiting = register_tcp_listener(listener);
+        let (stream, mut peer) = connected_pair();
+        let event_loop = rt_event_loop_create();
+        assert!(rt_event_loop_register(event_loop, idle, 0, 11, false));
+        assert!(rt_event_loop_register(event_loop, waiting, 0, 22, false));
+        assert!(rt_event_loop_register(event_loop, stream, 1, 33, false));
+
+        let _client = TcpStream::connect(address).unwrap();
+        assert_eq!(poll_events(event_loop, 64, 5000), [(waiting, 0, 22), (stream, 1, 33)]);
+
+        // Registered again for both directions: one event, with the new token.
+        peer.write_all(b"x").unwrap();
+        assert!(rt_event_loop_register(event_loop, stream, 2, 44, false));
+        assert!(rt_event_loop_deregister(event_loop, waiting));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while poll_events(event_loop, 64, 0) != [(stream, 2, 44)] {
+            assert!(std::time::Instant::now() < deadline, "never readable and writable");
+        }
+        assert_eq!(rt_event_loop_poll_get_fd(1), -1);
+        assert_eq!(rt_event_loop_poll_get_token(-1), -1);
+
+        assert!(rt_event_loop_close(event_loop));
+        assert!(poll_events(event_loop, 64, 0).is_empty());
+        for handle in [idle, waiting, stream] {
+            unregister_socket(handle);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_poll_waits_for_its_timeout() {
+        let idle = register_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let event_loop = rt_event_loop_create();
+        for registered in [false, true] {
+            if registered {
+                assert!(rt_event_loop_register(event_loop, idle, 0, 1, false));
+            }
+            let start = std::time::Instant::now();
+            assert!(poll_events(event_loop, 64, 0).is_empty());
+            assert!(poll_events(event_loop, 64, 60).is_empty());
+            assert!(start.elapsed() >= Duration::from_millis(60), "registered={registered}");
+        }
+        assert_eq!(rt_event_loop_poll(event_loop, 0, 5000), 0);
+        assert_eq!(rt_event_loop_poll(-1, 64, 5000), 0);
+        rt_event_loop_close(event_loop);
+        unregister_socket(idle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_skips_closed_handles_and_refuses_to_register_them() {
+        let closed = readable_udp();
+        let open = readable_udp();
+        let event_loop = rt_event_loop_create();
+        assert!(rt_event_loop_register(event_loop, closed, 0, 1, false));
+        assert!(rt_event_loop_register(event_loop, open, 0, 2, false));
+        unregister_socket(closed);
+        assert_eq!(poll_events(event_loop, 64, 5000), [(open, 0, 2)]);
+        assert!(!rt_event_loop_register(event_loop, closed, 0, 3, false));
+        assert!(!rt_event_loop_register(-1, open, 0, 3, false));
+        rt_event_loop_close(event_loop);
+        unregister_socket(open);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_reports_a_hangup_and_an_error_as_readable() {
+        let (stream, peer) = connected_pair();
+        let event_loop = rt_event_loop_create();
+        assert!(rt_event_loop_register(event_loop, stream, 0, 1, false));
+        drop(peer);
+        assert_eq!(poll_events(event_loop, 64, 5000), [(stream, 0, 1)]);
+        rt_event_loop_deregister(event_loop, stream);
+        unregister_socket(stream);
+
+        #[cfg(target_os = "linux")]
+        {
+            // The refusal of a datagram sets POLLERR alone.
+            let nobody = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(nobody).unwrap();
+            socket.send(b"x").unwrap();
+            let refused = register_udp_socket(socket);
+            assert!(rt_event_loop_register(event_loop, refused, 0, 2, false));
+            assert_eq!(poll_events(event_loop, 64, 5000), [(refused, 0, 2)]);
+            unregister_socket(refused);
+        }
+        rt_event_loop_close(event_loop);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_gives_every_ready_handle_its_turn() {
+        let handles: Vec<i64> = (0..70).map(|_| readable_udp()).collect();
+        let event_loop = rt_event_loop_create();
+        for handle in &handles {
+            assert!(rt_event_loop_register(event_loop, *handle, 0, *handle, false));
+        }
+        let first = poll_events(event_loop, 64, 5000);
+        let second = poll_events(event_loop, 64, 5000);
+        assert_eq!((first.len(), second.len()), (64, 64));
+        let mut seen: Vec<i64> = first.iter().chain(&second).map(|event| event.0).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, handles);
+        rt_event_loop_close(event_loop);
+        for handle in handles {
+            unregister_socket(handle);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_results_belong_to_the_polling_thread() {
+        let handle = readable_udp();
+        let event_loop = rt_event_loop_create();
+        assert!(rt_event_loop_register(event_loop, handle, 0, 7, false));
+        assert_eq!(rt_event_loop_poll(event_loop, 64, 5000), 1);
+        std::thread::spawn(|| {
+            let other = rt_event_loop_create();
+            assert_eq!(rt_event_loop_poll(other, 64, 0), 0);
+            rt_event_loop_close(other);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rt_event_loop_poll_get_fd(0), handle);
+        assert_eq!(rt_event_loop_poll_get_token(0), 7);
+        rt_event_loop_close(event_loop);
+        unregister_socket(handle);
     }
 
     #[test]

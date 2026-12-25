@@ -31,11 +31,36 @@ Native (`compile --native`, C runtime): `ready=1`.
 handle as the first `pollfd`. gdb on a stuck server showed `poll` with `fd=1,
 events=0`: handle 1, while the listener was descriptor 4.
 
-Fix: keep handles and `pollfd`s in two vectors. Not tried; needs a seed rebuild.
+Repair: handles and `pollfd`s in two vectors. It works once a seed with it is
+deployed.
+
+## Found beside it (2026-12-25)
+
+Other differences of the Rust loop from the C and interpreter loops, repaired
+together:
+
+- The results of a poll were shared by all threads, so a worker could read the
+  events of another. They are now per thread.
+- With no open handle registered, poll returned at once instead of waiting for
+  its timeout, so an idle loop would spin.
+- A closed or unknown handle was registered with success.
+- With more ready handles than `max_events`, the first ones were reported every
+  time and the rest never.
+- `rt_io_udp_send` and `rt_io_udp_send_to` refused a `[u8]` of boxed integers,
+  which is what `"hi".bytes()` is in a compiled program.
+
+Still open:
+
+- On Windows the Rust `rt_event_loop_poll` always returns 0.
+- The kqueue lane of `runtime_native.c` (macOS, FreeBSD) keeps the results in
+  plain statics, shared by all threads, and turns a negative timeout into an
+  invalid `timespec`. By reading only.
 
 ## Effect
 
 The async `HttpServer` accepts nothing under plain `simple run`. It now refuses
 to start and names `SIMPLE_EXECUTION_MODE=interpret`
 (`_event_loop_reports_ready` in `nogc_async_mut/http_server/server.spl`; delete
-it once a fixed seed is deployed). Other `IoDriver` users have no such check.
+it once a fixed seed is deployed). Other `IoDriver` users have no such check:
+a driver-level TCP accept and a UDP receive each complete nothing under plain
+`simple run` and one event with `SIMPLE_EXECUTION_MODE=interpret` (2026-12-25).
