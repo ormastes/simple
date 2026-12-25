@@ -1,0 +1,109 @@
+# @cover src/lib/nogc_async_mut/io/driver.spl
+# @req REQ-NET-SERVICE-BASE-001
+"""
+# IoDriver failed event-loop registration reports an error on the next poll
+
+Reproducer for `io_driver_failed_registration_reported_by_nobody_2026-12-24`:
+When `rt_event_loop_register` returned `false` in `_ev_register_mode` (initial
+registration or mode upgrade) or `_ev_complete_fd_interest` (re-registration of
+remaining operations after one finished or was cancelled), `IoDriver` left the
+pending operation(s) queued on an unwatched descriptor forever without telling
+the caller.
+"""
+
+# @tag: unit, lib, io, driver
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.driver.{IoDriver, rt_event_loop_close}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close}
+
+fn poll_first_result(driver: IoDriver) -> i64:
+    if driver.poll_count(8, 1000) > 0: driver.poll_result(0) else: -1
+
+fn open_connected_pair(driver: IoDriver) -> (i64, i64, i64):
+    val listener = tcp_backend_bind("127.0.0.1:0")
+    driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+    val client = poll_first_result(driver)
+    driver.submit_accept(listener)
+    val peer = poll_first_result(driver)
+    (listener, client, peer)
+
+describe "Reproducer: IoDriver reports failed event-loop registration":
+    it "completes submit_recv with an error when initial registration fails on a connected descriptor":
+        var driver = IoDriver.new()
+        val (listener, client, peer) = open_connected_pair(driver)
+        expect(client >= 0 and peer >= 0).to_equal(true)
+        expect(driver._ev_fd >= 0).to_equal(true)
+
+        # Force rt_event_loop_register to fail on the live connected descriptor.
+        rt_event_loop_close(driver._ev_fd)
+        val recv_op = driver.submit_recv(peer, 64)
+        expect(recv_op).to_be_greater_than(0)
+
+        val count = driver.poll_count(8, 20)
+        expect(count).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(recv_op)
+        expect(driver.poll_result(0)).to_be_less_than(0)
+        expect(driver.poll_fd(0)).to_equal(peer)
+        expect(driver.flush()).to_equal(0)
+
+        driver._ev_fd = -2
+        driver.close()
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+
+    it "completes queued ops with errors when mode-upgrade registration fails in _ev_register_mode":
+        var driver = IoDriver.new()
+        val (listener, client, peer) = open_connected_pair(driver)
+        expect(client >= 0 and peer >= 0).to_equal(true)
+
+        val recv_op = driver.submit_recv(peer, 64)
+        expect(driver.registered_fds()).to_equal([peer])
+
+        # Force mode upgrade (read -> read+write) in _ev_register_mode to fail.
+        rt_event_loop_close(driver._ev_fd)
+        val send_op = driver.submit_send_bytes(peer, [1u8, 2u8, 3u8])
+        expect(send_op).to_be_greater_than(0)
+
+        val count = driver.poll_count(8, 20)
+        expect(count).to_equal(2)
+        val ids = [driver.poll_id(0), driver.poll_id(1)]
+        expect(ids.contains(recv_op)).to_equal(true)
+        expect(ids.contains(send_op)).to_equal(true)
+        expect(driver.poll_result(0)).to_be_less_than(0)
+        expect(driver.poll_result(1)).to_be_less_than(0)
+        expect(driver.flush()).to_equal(0)
+        expect(driver._bytes_pending_ids.len()).to_equal(0)
+
+        driver._ev_fd = -2
+        driver.close()
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+
+    it "completes remaining ops with an error when re-registration fails in _ev_complete_fd_interest":
+        var driver = IoDriver.new()
+        val (listener, client, peer) = open_connected_pair(driver)
+        expect(client >= 0 and peer >= 0).to_equal(true)
+
+        val recv_op = driver.submit_recv(peer, 64)
+        val send_op = driver.submit_send_bytes(peer, [4u8, 5u8])
+        expect(driver.registered_fds()).to_equal([peer])
+
+        # Force _ev_complete_fd_interest to fail when cancelling send_op leaves recv_op behind.
+        rt_event_loop_close(driver._ev_fd)
+        expect(driver.cancel(send_op)).to_equal(true)
+
+        val count = driver.poll_count(8, 20)
+        expect(count).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(recv_op)
+        expect(driver.poll_result(0)).to_be_less_than(0)
+        expect(driver.poll_fd(0)).to_equal(peer)
+        expect(driver.flush()).to_equal(0)
+
+        driver._ev_fd = -2
+        driver.close()
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
