@@ -1,0 +1,64 @@
+# Prevention for tls_pem_blocks_decoded_as_text_2026-12-25.
+# @req REQ-SSPEC-UNIT
+# Ensures binary DER payloads (including RSA PKCS#1/EC keys, high bytes,
+# embedded NULs, and missing/malformed PEM markers) survive PEM decoding
+# without UTF-8 loss and reject malformed PEM cleanly.
+use std.spec.*
+use std.base_encoding.base64.{base64_encode_bytes}
+use std.cert.pem.{PEM_CERT_BEGIN, PEM_CERT_END}
+use std.tls.certificate.{
+    TlsCertificate, TlsPrivateKey, decode_pem_block,
+    PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END
+}
+use std.nogc_async_mut.io.tls_common.{wire_to_bytes}
+use std.common.string_core.{text_to_bytes}
+
+describe "tls_pem_blocks_decoded_as_text_2026-12-25 prevention":
+    it "preserves RSA DER key with non-UTF-8 sequences and embedded NUL bytes":
+        val der_sample: [u8] = [
+            0x30u8, 0x82u8, 0x01u8, 0x39u8, 0x02u8, 0x01u8, 0x00u8, 0x02u8,
+            0x41u8, 0x00u8, 0xacu8, 0x95u8, 0xbau8, 0x18u8, 0x9au8, 0x6fu8,
+            0xffu8, 0xfeu8, 0x80u8, 0xc0u8, 0xc1u8, 0xf5u8, 0x00u8, 0x7fu8
+        ]
+        val b64 = base64_encode_bytes(der_sample)
+        val pem = PEM_RSA_KEY_BEGIN + "\r\n" + b64 + "\r\n" + PEM_RSA_KEY_END + "\r\n"
+        match TlsPrivateKey.from_pem(pem):
+            Ok(key):
+                expect(key.key_type).to_equal("rsa")
+                val got = text_to_bytes(key.raw_der)
+                expect(got.len()).to_equal(der_sample.len())
+                var i: i64 = 0
+                while i < der_sample.len():
+                    expect(got[i] as i64).to_equal(der_sample[i] as i64)
+                    i = i + 1
+            Err(e):
+                expect("TlsPrivateKey.from_pem failed: " + e).to_equal("")
+
+    it "preserves EC DER key bytes across line-wrapped base64":
+        val ec_der: [u8] = [
+            0x30u8, 0x77u8, 0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x20u8, 0xdeu8,
+            0xadu8, 0xbeu8, 0xefu8, 0x00u8, 0x80u8, 0xffu8, 0x99u8, 0xaau8
+        ]
+        val b64 = base64_encode_bytes(ec_der)
+        val half = b64.byte_len() / 2
+        val wrapped = b64.substring(0, half) + "\n  " + b64.substring(half, b64.byte_len())
+        val pem = PEM_EC_KEY_BEGIN + "\n" + wrapped + "\n" + PEM_EC_KEY_END
+        match TlsPrivateKey.from_pem(pem):
+            Ok(key):
+                expect(key.key_type).to_equal("ec")
+                val got = wire_to_bytes(key.raw_der)
+                expect(got.len()).to_equal(ec_der.len())
+                var i: i64 = 0
+                while i < ec_der.len():
+                    expect(got[i]).to_equal(ec_der[i] as i64)
+                    i = i + 1
+            Err(e):
+                expect("TlsPrivateKey.from_pem failed: " + e).to_equal("")
+
+    it "returns empty wire text on missing or reversed PEM markers":
+        expect(decode_pem_block("not a pem", PEM_CERT_BEGIN, PEM_CERT_END)).to_equal("")
+        val reversed = PEM_CERT_END + "\nAAAA\n" + PEM_CERT_BEGIN
+        expect(decode_pem_block(reversed, PEM_CERT_BEGIN, PEM_CERT_END)).to_equal("")
+        match TlsCertificate.from_pem("not a pem"):
+            Ok(_): expect("should fail").to_equal("")
+            Err(msg): expect(msg).to_contain("failed to decode PEM certificate")

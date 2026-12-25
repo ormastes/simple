@@ -1,7 +1,7 @@
 # Package Build Logic
 # Creates SPK files for distribution
 
-use std.io
+use std.io_runtime.{file_exists, file_read, file_copy, file_write, dir_create_all, dir_remove_all, process_run}
 
 class PackageBuild:
     static fn run(args: [text]):
@@ -67,6 +67,41 @@ fn normalize_runtime_platform(platform: text) -> text:
         return "x86_64-unknown-freebsd-elf"
     platform
 
+fn gc_async_posix_package_launcher_script() -> text:
+    val lines: [text] = [
+        "#!/bin/sh",
+        "# Without a slash the package directory is unknown (`bash simple` found",
+        "# through PATH); \".\" would then start a ./simple-runtime of somebody else.",
+        "case \"$0\" in",
+        "  */*) self=$0 ;;",
+        "  *) echo \"error: cannot find the Simple package from the name '$0'; run simple directly or give its path\" >&2; exit 127 ;;",
+        "esac",
+        "hops=0",
+        "while [ -L \"$self\" ]; do",
+        "  hops=$((hops + 1))",
+        "  if [ \"$hops\" -gt 40 ]; then",
+        "    echo \"error: too many symbolic links while resolving '$0'\" >&2",
+        "    exit 127",
+        "  fi",
+        "  link=$(readlink \"$self\") || exit 127",
+        "  case \"$link\" in",
+        "    /*) self=$link ;;",
+        "    *) self=$(dirname -- \"$self\")/$link ;;",
+        "  esac",
+        "done",
+        "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$self\")\" && pwd -P) || exit 127",
+        "# Always the library of this package, also when the variable is already set.",
+        "export SIMPLE_ASSET_ROOT=\"$SCRIPT_DIR/..\"",
+        "exec \"$SCRIPT_DIR/simple-runtime\" \"$@\""
+    ]
+    lines.join("\n") + "\n"
+
+fn write_gc_async_posix_package_launcher(path: text) -> bool:
+    if not file_write(path, gc_async_posix_package_launcher_script()):
+        return false
+    val chmod_result = process_run("chmod", ["755", path])
+    chmod_result[2] == 0
+
 fn build_bootstrap(output_path: text, platform: text):
     # Get version
     val version = get_version()
@@ -107,12 +142,7 @@ fn build_bootstrap(output_path: text, platform: text):
             print "Error: Failed to create asset-root launcher"
             return
     else:
-        val wrapper = "#!/bin/sh\nSCRIPT_DIR=$(dirname \"$0\")\nexport SIMPLE_ASSET_ROOT=\"$SCRIPT_DIR/..\"\nexec \"$SCRIPT_DIR/simple-runtime\" \"$@\"\n"
-        if not file_write(tmp_dir + "/bin/simple", wrapper):
-            print "Error: Failed to create asset-root launcher"
-            return
-        val wrapper_chmod = process_run("chmod", ["755", tmp_dir + "/bin/simple"])
-        if wrapper_chmod[2] != 0:
+        if not write_gc_async_posix_package_launcher(tmp_dir + "/bin/simple"):
             print "Error: Failed to create asset-root launcher"
             return
 

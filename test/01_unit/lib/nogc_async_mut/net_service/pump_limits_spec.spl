@@ -10,7 +10,7 @@ only a native program can show it: test/03_system/net_service/password_pool.shs.
 # @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
 
 use std.spec.*
-use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default, svc_limits_memory_bytes, svc_limits_memory_note, SVC_SEND_PIECE_BYTES}
 use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_CLOSE_GRACE_MS, PUMP_SLOT_SPAN}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCore, PASSWORD_REPLY_BYTES}
 use std.nogc_async_mut.net_service.pump_types.{
@@ -547,6 +547,7 @@ describe "PumpCore slots":
 
     it "asks for the receive size the session chose, small until then":
         var core = new_core()
+        core.limits.max_send_queue_bytes = 131072
         val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
         var sizes: [i64] = []
         for op in core.take_ops():
@@ -984,3 +985,98 @@ describe "PumpCore due time":
         expect(_log.len()).to_equal(0)
         core.tick(150)
         expect(_log.contains("deadline 1 150")).to_equal(true)
+
+# Sends a file of `_file_left` bytes the way pump_types.spl says: a piece of
+# SVC_SEND_PIECE_BYTES whenever no more than that is queued.
+var _file_left = 0
+var _most_queued = 0
+
+fn next_pieces(queued: i64) -> [SvcAction]:
+    var out: [SvcAction] = []
+    var waiting = queued
+    if waiting > _most_queued:
+        _most_queued = waiting
+    while _file_left > 0 and waiting <= SVC_SEND_PIECE_BYTES:
+        val n = if _file_left < SVC_SEND_PIECE_BYTES: _file_left else: SVC_SEND_PIECE_BYTES
+        out.push(SvcAction.Send(bytes_of(70, n)))
+        _file_left = _file_left - n
+        waiting = waiting + n
+    out
+
+fn new_file_sender(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: next_pieces(0),
+        on_bytes: \data, now: [],
+        on_sent: \bytes, queued, now: next_pieces(queued),
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_close: \reason, now: _log.push("closed {reason}"),
+        pending_frame_bytes: \: 0
+    )
+
+describe "PumpCore send queue":
+    it "a file sent in pieces of SVC_SEND_PIECE_BYTES from on_sent never meets the limit of the default queue":
+        _log = []
+        _file_left = 1000000
+        _most_queued = 0
+        var core = PumpCore.new("fake", svc_limits_default(), new_file_sender)
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        var arrived = 0
+        var turns = 0
+        while arrived < 1000000 and turns < 10000:
+            turns = turns + 1
+            for op in core.take_ops():
+                match op:
+                    case PumpOp.Write(conn_id, size):
+                        # A slow socket takes 10,000 bytes at most.
+                        val took = if size > 10000: 10000 else: size
+                        arrived = arrived + took
+                        core.sent(conn, took, turns)
+                    case _: ()
+        expect(arrived).to_equal(1000000)
+        expect(core.find(conn) >= 0).to_equal(true)
+        expect(_log.len()).to_equal(0)
+        expect(_most_queued > SVC_SEND_PIECE_BYTES).to_equal(true)
+
+    it "the refusal of a Send names the limit, what was sent and what was queued":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(conn, bytes_of(120, 60), 0)
+        core.received(conn, bytes_of(120, 50), 0)
+        var detail = ""
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Audit(event):
+                    if event.reason.starts_with("send_queue_full"):
+                        detail = event.reason
+                case _: ()
+        expect(detail).to_equal("send_queue_full: Send of 50 bytes with 60 queued, max_send_queue_bytes is 100")
+        expect(_log.contains("close 1 send_queue_full")).to_equal(true)
+
+    it "reads no more than the free part of the queue, so an echo of it always fits":
+        var core = new_core()
+        core.limits.max_send_queue_bytes = 65536
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(conn, bytes_of(82, 1), 0)
+        core.take_ops()
+        core.received(conn, bytes_of(120, 65536), 0)
+        # The client took the first half: one half is queued, and the pump reads on.
+        core.sent(conn, 32768, 0)
+        var asked = 0
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Recv(_, size): asked = size
+                case _: ()
+        expect(asked > 0).to_equal(true)
+        core.received(conn, bytes_of(120, asked), 0)
+        expect(_log.contains("close 1 send_queue_full")).to_equal(false)
+        expect(asked).to_equal(32768)
+        # Exactly full.
+        expect(core.conns[core.find(conn)].out.len()).to_equal(65536)
+
+    it "states the greatest memory the connections can need":
+        var limits = svc_limits_default()
+        expect(limits.max_send_queue_bytes).to_equal(65536)
+        limits.max_connections = 1000
+        expect(svc_limits_memory_bytes(limits)).to_equal(131072000)
+        expect(svc_limits_memory_note(limits)).to_equal("memory: up to 125 MB for 1000 connections (max_send_queue_bytes 65536 + 65536 each), sessions not included")

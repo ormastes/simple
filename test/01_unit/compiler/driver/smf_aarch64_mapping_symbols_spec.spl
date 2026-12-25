@@ -1,0 +1,162 @@
+# AArch64 objects carry mapping symbols: $x (code) and $d (data), also as
+# $x.<any> and $d.<any>, type NOTYPE, binding LOCAL, size 0. They name no
+# program entity: SMF packaging leaves them out. Every near miss is refused.
+# Bug: smf_package_refuses_aarch64_mapping_symbols_2026-12-25
+# @cover src/compiler/80.driver/smf_group_object_adapter.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read_bytes}
+use compiler.driver.smf_group_object_adapter.{
+    smf_group_object_from_bytes_v1, smf_object_image_from_bytes_v1, SmfObjectImageNotesV1
+}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_write_object, elf_writer_config_aarch64, elf_writer_config_x86_64
+}
+
+val REAL_OBJECT: text = "test/fixtures/linker/elf/aarch64_mapping/mapping_a64.o"
+val NOT_A_FUNCTION: text = "ELF named code symbol is not a function"
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _image(object: [u8], arch: text) -> Result<[u8], text>:
+    smf_object_image_from_bytes_v1("demo", object, "linux", arch,
+        SmfObjectImageNotesV1(source_hash: 77, deps_bytes: [], meta_bytes: [],
+            driver_manifest_bytes: [], launch_metadata_bytes: []))
+
+fn _names(wire: [u8]) -> [text]:
+    val reader = SmfReaderMemory.from_data(wire).unwrap()
+    var names: [text] = []
+    for symbol in reader.symbols_in_table_order().unwrap():
+        names.push(symbol.name)
+    names
+
+fn _dollar_names(wire: [u8]) -> i64:
+    var count = 0
+    for name in _names(wire):
+        if name.starts_with("$"):
+            count = count + 1
+    count
+
+# .text, 16 bytes: main at 0..main_size, then whatever `mapped` marks.
+# `mapped` are local symbols placed before main.
+fn _object(mapped: [ElfWriterSymbol], main_size: i64, relocs: [ElfWriterReloc], x86: bool) -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0),
+        ElfWriterSection(".data", 1, 3, [7, 0, 0, 0, 0, 0, 0, 0], 0, 0),
+        ElfWriterSection(".rodata", 1, 2, [9, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    var symbols = mapped
+    symbols.push(ElfWriterSymbol("main", 0x12, 0, 1, 0, main_size))
+    val config = if x86: elf_writer_config_x86_64() else: elf_writer_config_aarch64()
+    _to_u8(elf_write_object(config, sections, symbols, relocs))
+
+# One symbol of .text: name, info (binding << 4 | type), offset, size.
+fn _one(name: text, info: i64, size: i64) -> [u8]:
+    _object([ElfWriterSymbol(name, info, 0, 1, 0, size)], 16, [], false)
+
+fn _expect_refused(object: [u8], arch: text, reason: text):
+    val image = _image(object, arch)
+    expect(image.is_err()).to_equal(true)
+    expect(image.unwrap_err()).to_contain(reason)
+    val group = smf_group_object_from_bytes_v1(object, "linux", arch)
+    expect(group.is_err()).to_equal(true)
+    expect(group.unwrap_err()).to_contain(reason)
+
+fn _expect_accepted(object: [u8]):
+    val image = _image(object, "aarch64").unwrap()
+    expect(_dollar_names(image)).to_equal(0)
+    val group = smf_group_object_from_bytes_v1(object, "linux", "aarch64").unwrap()
+    expect(_dollar_names(group)).to_equal(0)
+
+describe "AArch64 mapping symbols in SMF packaging":
+    it "uses a real dollar sign in the built names":
+        expect("$x".bytes()[0] as i64).to_equal(36)
+        expect("$x".bytes().len()).to_equal(2)
+
+    it "packages a real clang object as an image and as a group object":
+        val object = file_read_bytes(REAL_OBJECT)
+        expect(object.len() > 64).to_equal(true)
+        _expect_accepted(object)
+        val names = _names(_image(object, "aarch64").unwrap())
+        expect(names.contains("main")).to_equal(true)
+        expect(names.contains("pick")).to_equal(true)
+        expect(names.contains("counter")).to_equal(true)
+
+    it "lays the image out and still refuses to link AArch64 code":
+        val wire = _image(file_read_bytes(REAL_OBJECT), "aarch64").unwrap()
+        val plan = smf_image_plan_v1(wire).unwrap()
+        expect(plan.entry_offset >= 0).to_equal(true)
+        expect(plan.x86_64).to_equal(false)
+        var addresses: [i64] = []
+        for _name in plan.host_names:
+            addresses.push(4096)
+        val linked = smf_image_link_v1(plan, 65536, addresses, 4096)
+        expect(linked.is_err()).to_equal(true)
+        expect(linked.unwrap_err()).to_contain("x86_64 code only")
+
+    it "accepts the plain and the suffixed forms":
+        _expect_accepted(_one("$x", 0, 0))
+        _expect_accepted(_one("$d", 0, 0))
+        _expect_accepted(_one("$x.12", 0, 0))
+        _expect_accepted(_one("$d.realigned", 0, 0))
+
+    it "accepts the same mapping name in code, data and read-only data":
+        _expect_accepted(_object([
+            ElfWriterSymbol("$x", 0, 0, 1, 0, 0),
+            ElfWriterSymbol("$d", 0, 0, 1, 8, 0),
+            ElfWriterSymbol("$x", 0, 0, 1, 12, 0),
+            ElfWriterSymbol("$d", 0, 0, 2, 0, 0),
+            ElfWriterSymbol("$d", 0, 0, 3, 0, 0)
+        ], 16, [], false))
+
+    it "refuses every other code symbol that is not a function":
+        _expect_refused(_one("label", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$xa", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$xrv64gc", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$a", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$t", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$", 0, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("x", 0, 0), "aarch64", NOT_A_FUNCTION)
+
+    it "refuses the mapping name with another binding, type or size":
+        _expect_refused(_one("$x", 0x10, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$x", 0x20, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$x", 0x01, 0), "aarch64", NOT_A_FUNCTION)
+        _expect_refused(_one("$x", 0, 4), "aarch64", NOT_A_FUNCTION)
+
+    it "refuses the mapping name in an x86_64 object":
+        _expect_refused(_object([ElfWriterSymbol("$x", 0, 0, 1, 0, 0)], 16, [], true),
+            "x86_64", NOT_A_FUNCTION)
+
+    it "refuses a relocation against a mapping symbol":
+        _expect_refused(_object([ElfWriterSymbol("$d", 0, 0, 1, 8, 0)], 16,
+            [ElfWriterReloc(0, 283, 0, ".text")], false),
+            "aarch64", "ELF relocation symbol is missing")
+
+    it "keeps data between functions in the image and refuses it per function":
+        # main covers 0..8, the data is at 8..16.
+        val object = _object([
+            ElfWriterSymbol("$x", 0, 0, 1, 0, 0),
+            ElfWriterSymbol("$d", 0, 0, 1, 8, 0)
+        ], 8, [], false)
+        val wire = _image(object, "aarch64").unwrap()
+        expect(smf_image_plan_v1(wire).unwrap().section_size[0]).to_equal(16)
+        val group = smf_group_object_from_bytes_v1(object, "linux", "aarch64")
+        expect(group.is_err()).to_equal(true)
+        expect(group.unwrap_err()).to_contain("data outside a function")
+
+    it "refuses per function when the data runs past the end of its function":
+        val object = _object([
+            ElfWriterSymbol("$x", 0, 0, 1, 0, 0),
+            ElfWriterSymbol("$d", 0, 0, 1, 8, 0)
+        ], 12, [], false)
+        val group = smf_group_object_from_bytes_v1(object, "linux", "aarch64")
+        expect(group.is_err()).to_equal(true)
+        expect(group.unwrap_err()).to_contain("data outside a function")

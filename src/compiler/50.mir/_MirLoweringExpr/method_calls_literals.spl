@@ -1164,8 +1164,8 @@ impl MirLowering:
         a callee with no encoded `T` slot (`tuple_at<T>(t, i)` forwards an
         enum payload tuple's RAW scalar words).
         doc/08_tracking/bug/stage2_generic_tail_unwrap_reboxes_record_2026-11-19.md"""
-        # A generic-class METHOD takes and returns `T` plain, not encoded.
-        if self.current_fn_is_method: return false
+        # A non-dict generic-class METHOD takes and returns `T` plain, not encoded.
+        if not self.current_fn_uses_tagged_type_param_v1(): return false
         val found_inner = inner ?? HirType(kind: HirTypeKind.Error, span: receiver.span)
         if inner == None or not self.hir_type_is_bare_type_param(found_inner): return false
         var callee_symbol = SymbolId(id: -1)
@@ -1292,15 +1292,16 @@ impl MirLowering:
         if val declared = self.find_local_hir_type(array_local.id):
             match declared.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                    return self.option_payload_for_slot_v1(value, local, element)
+                    return self.option_payload_for_slot_v1(value, local, element, true)
                 case _: ()
         local
 
-    me option_payload_for_slot_v1(value: HirExpr, local: LocalId, slot: HirType) -> LocalId:
+    me option_payload_for_slot_v1(value: HirExpr, local: LocalId, slot: HirType, float_only: bool = false) -> LocalId:
         """`T?` stored into a slot declared as a plain `T` (array element, dict
         value, record field): the payload, never the Option box. An absent
         scalar stops, as in `val x: i64 = xs.get(9)`. A record stored into a trait
-        slot becomes the trait object that a read of the slot expects."""
+        slot becomes the trait object that a read of the slot expects.
+        `float_only`: a value behind `any` enters an f64 or f32 slot only as a float."""
         if self.native_trait_value_type(slot):
             return self.coerce_native_trait_assignment_statement(local, value.kind, slot, value.span)
         match slot.kind:
@@ -1317,7 +1318,7 @@ impl MirLowering:
                     self.remember_local_hir_type(word.id, slot, 0, 0)
                     self.static_scalar_locals[word.id] = true
                     return word
-                self.option_payload_for_int_sink(local, slot)
+                self.option_payload_for_int_sink(local, slot, float_only)
 
     me option_dict_key_payload_v1(dict_expr: HirExpr, key_expr: HirExpr, local: LocalId) -> LocalId:
         """Key of type `K?` supplied to a dictionary whose declared key type is
@@ -1771,7 +1772,7 @@ impl MirLowering:
             if inner_type_uw == None:
                 inner_type_uw = self.unwrap_concrete_fallback_hir_type_v1(receiver, receiver_local)
             val unwraps_any = self.option_payload_is_any_v1(inner_type_uw)
-            val is_erased_type_param_unwrap = unwraps_any or (not self.current_fn_is_method and
+            val is_erased_type_param_unwrap = unwraps_any or (self.current_fn_uses_tagged_type_param_v1() and
                 not self.native_trait_concrete_option_locals.contains(receiver_local.id) and
                 inner_type_uw != None and
                 self.hir_type_is_bare_type_param(inner_type_uw ?? HirType(kind: HirTypeKind.Error, span: receiver.span)))
@@ -6650,19 +6651,19 @@ impl MirLowering:
                 val result = self.emit_resolved_direct_call(method_operand, arg_operands, return_type, None, None)
                 self.emit_mut_ref_primitive_writebacks_v1(static_pack.writebacks)
                 self.note_plain_static_method_call_v1(method_operand, result)
-                self.remember_call_hir_return(result, method_id)
+                val final_static_result = self.remember_static_method_call_hir_return_v1(result, method_id, args, static_param_types, arg_operands)
                 # mir_generic_static_ctor_result_method_unresolved_2026-11-05:
                 # `val b = Box.of(4); b.get()` -- a generic struct's return
                 # type `Box<T>` has no concrete layout, so remember_call_hir_return
                 # records no struct identity and `b.get()` became an unresolved
                 # method call. The impl's declared return-struct name (same
                 # registry the Unresolved static arm consults) recovers it.
-                if not self.struct_value_syms.contains(result.id):
-                    self.remember_method_return_provenance(result, "{mir_class_identity_raw(self.symbols, type_id.id)}::{method}")
-                if not self.struct_value_syms.contains(result.id):
+                if not self.struct_value_syms.contains(final_static_result.id):
+                    self.remember_method_return_provenance(final_static_result, "{mir_class_identity_raw(self.symbols, type_id.id)}::{method}")
+                if not self.struct_value_syms.contains(final_static_result.id):
                     if val static_owner_symbol = self.symbols.get_symbol_raw(type_id.id):
-                        self.remember_method_return_provenance(result, "{static_owner_symbol.name}::{method}")
-                result
+                        self.remember_method_return_provenance(final_static_result, "{static_owner_symbol.name}::{method}")
+                final_static_result
 
             case Unresolved:
                 val known_record_owner = self.declared_record_receiver_owner(receiver)
@@ -6757,9 +6758,10 @@ impl MirLowering:
                     val static_result = self.emit_resolved_direct_call(static_method_operand, static_args, static_return_type, None, None)
                     self.emit_mut_ref_primitive_writebacks_v1(name_static_pack.writebacks)
                     self.note_plain_static_method_call_v1(static_method_operand, static_result)
-                    self.remember_call_hir_return(static_result, resolved_static_method_id)
-                    self.remember_method_return_provenance(static_result, "{static_receiver_name}::{method}")
-                    return static_result
+                    val final_static_result = self.remember_static_method_call_hir_return_v1(static_result, resolved_static_method_id, args, name_static_param_types, static_args)
+                    if not self.struct_value_syms.contains(final_static_result.id):
+                        self.remember_method_return_provenance(final_static_result, "{static_receiver_name}::{method}")
+                    return final_static_result
                 if resolved_static_receiver_symbol >= 0:
                     # A recovered nominal declaration has no runtime value.
                     # Its exact method lookup has failed; do not evaluate the
@@ -6907,7 +6909,9 @@ impl MirLowering:
                             # the exact Stage 3 receiver-loss trigger.
                             var im_initial_operands: [MirOperand] = []
                             im_initial_operands = im_initial_operands.push(mir_operand_copy(unresolved_receiver_local))
-                            val im_param_types = self.resolved_call_hir_param_types(resolved_method_id)
+                            var im_param_types = self.resolved_call_hir_param_types(resolved_method_id)
+                            if im_param_types.len() == 0:
+                                im_param_types = self.erased_method_param_types_v1(resolved_method_id, args)
                             val raw_im_flags = self.class_erased_raw_slot_flags_v1(resolved_method_id, im_param_types, args, 1)
                             val effective_im_param_types = mask_class_erased_raw_param_types_v1(im_param_types, raw_im_flags)
                             val prev_im_hir_bindings = erased_callback_hir_bindings_swap_v1(

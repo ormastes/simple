@@ -7422,8 +7422,10 @@ int64_t rt_value_eq(int64_t left, int64_t right) {
 
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
+    if (!a) return 0;
+    if (left == right) return 1;
     RtCoreString* b = rt_core_as_string(right);
-    if (!a || !b || a->len != b->len) return 0;
+    if (!b || a->len != b->len) return 0;
     return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
 }
 
@@ -10490,8 +10492,12 @@ int64_t rt_any_cast_int(int64_t value) {
  * the integer type, negative for an unsigned one.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
-    if (!rt_core_as_string(value)) return rt_any_to_int(value);
-    if (rt_string_char_count(value) == 1) return rt_string_char_code_at(value, 0);
+    RtCoreString* s = rt_core_as_string(value);
+    if (!s) return rt_any_to_int(value);
+    if (spl_utf8_well_formed((const uint8_t*)s->data, (size_t)s->len) &&
+        rt_string_char_count(value) == 1) {
+        return rt_string_char_code_at(value, 0);
+    }
     fprintf(stderr, "error: semantic: type mismatch: cannot cast str to %c%d\n",
             target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
     exit(1);

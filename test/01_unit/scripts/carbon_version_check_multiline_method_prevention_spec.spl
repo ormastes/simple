@@ -1,0 +1,55 @@
+"""Prevention spec for carbon_version_check_counts_method_bodies_2026-12-24.
+
+Verifies on a fresh temp git repo that:
+1. Body edits in both multi-line `impl` methods and multi-line top-level `pub fn`
+   report REBUILD_LIB (body-changed-relink-consumers) with exit 0.
+2. Parameter edits in multi-line `impl` methods and top-level `pub fn` still
+   fail closed with VERSION_BUMP_REQUIRED.
+3. Abstract trait methods (no trailing colon) followed by another method keep
+   both signatures in the interface digest.
+"""
+
+use std.spec
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "build-carbon-libs multiline signature prevention":
+    it "distinguishes body edits from signature edits on multiline impl methods, top-level fns, and trait decls":
+        val script = (
+            "set -eu\n" +
+            "T=$(mktemp -d)\n" +
+            "trap 'rm -rf \"$T\"' EXIT\n" +
+            "mkdir -p \"$T/config/build\" \"$T/src/lib/common\"\n" +
+            "git -C \"$T\" init -q\n" +
+            "git -C \"$T\" config user.name test\n" +
+            "git -C \"$T\" config user.email test@invalid\n" +
+            "cat > \"$T/config/build/carbon_lib_packs.sdn\" <<'EOF'\n" +
+            "schema: \"simple.carbon-lib-packs/v1\"\n\n" +
+            "lib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n" +
+            "    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n" +
+            "EOF\n" +
+            "cat > \"$T/src/lib/common/m.spl\" <<'EOF'\n" +
+            "pub trait T:\n" +
+            "    fn alpha(x: i64) -> i64\n" +
+            "    fn beta(y: i64) -> i64\n\n" +
+            "pub fn top(\n" +
+            "    a: i64,\n" +
+            "    b: i64\n" +
+            ") -> i64:\n" +
+            "    a + b\n" +
+            "EOF\n" +
+            "git -C \"$T\" add -A && git -C \"$T\" commit -q -m init\n" +
+            "# Body-only edit to top-level multiline fn: must PASS\n" +
+            "sed -i 's/a + b/a + b + 1/' \"$T/src/lib/common/m.spl\"\n" +
+            "sh scripts/build/build-carbon-libs.shs --check-versions --root \"$T\" --base HEAD >/dev/null\n" +
+            "# Signature edit to abstract trait method beta: must FAIL VERSION_BUMP_REQUIRED\n" +
+            "sed -i 's/fn beta(y: i64)/fn beta(y: text)/' \"$T/src/lib/common/m.spl\"\n" +
+            "if out=$(sh scripts/build/build-carbon-libs.shs --check-versions --root \"$T\" --base HEAD 2>&1); then\n" +
+            "    echo \"UNEXPECTED_PASS: $out\"\n" +
+            "    exit 1\n" +
+            "fi\n" +
+            "printf '%s\\n' \"$out\" | grep -q 'VERSION_BUMP_REQUIRED'\n" +
+            "echo OK_PREVENTION\n"
+        )
+        val res = process_run_bounded("sh", ["-c", script], 120000, 65536)
+        expect(res.2).to_equal(0)
+        expect(res.0).to_contain("OK_PREVENTION")

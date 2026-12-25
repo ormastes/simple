@@ -66,7 +66,7 @@ use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
 use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
@@ -77,6 +77,7 @@ use std.http_server.range.{
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
 use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
 use std.http_server.send_queue.{SendQueue}
@@ -163,6 +164,7 @@ pub class Worker:
     async_channel_by_fd: Dict<i64, i64>
     async_fd_by_job: Dict<i64, i64>
     async_response_by_job: Dict<i64, HttpResponseData>
+    h2_async_dispatch: H2AsyncDispatch
     async_inbox: Channel
     async_job_seq: i64
     last_reap_ms: Timestamp
@@ -233,6 +235,7 @@ pub class Worker:
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
+            h2_async_dispatch: H2AsyncDispatch.create(),
             async_inbox: channel_new(),
             async_job_seq: 0,
             last_reap_ms: Timestamp(value: 0),
@@ -360,8 +363,9 @@ pub class Worker:
     pub(package) me handle_tls_accept(client_fd: i64, now: i64):
         """Perform TLS handshake on an accepted fd and dispatch by ALPN.
 
-        Uses perform_server_handshake from the TLS module to complete the
-        handshake synchronously. On success, stores session keys for
+        Uses server_handshake from the TLS module to complete the handshake
+        synchronously, within the read timeout and never longer than
+        TLS_HANDSHAKE_TIMEOUT_MS: the worker serves nobody meanwhile. On success, stores session keys for
         record-layer encrypt/decrypt, then dispatches via dispatch_by_alpn
         for HTTP/1.1 or HTTP/2. On failure, closes the fd.
 
@@ -371,10 +375,11 @@ pub class Worker:
         the connection to HTTP/1.1.
         """
         var cfg = self.tls_config
-        val hs_result = perform_server_handshake(
-            self.driver,
+        val limit = self.config.read_timeout_ms
+        val hs_result = server_handshake(
             client_fd,
-            cfg
+            cfg,
+            if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
         )
         match hs_result:
             Ok(state):

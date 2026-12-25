@@ -24,6 +24,7 @@ Verifies root-cause fixes for:
 
 use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_write, getpid}
+use app.io.env_ops.{env_get, env_set}
 use compiler.common.driver_core_types.{
     driver_core_compile_options_default,
     driver_output_format_native,
@@ -198,23 +199,29 @@ describe "whole-program bootstrap MIR schedule deduplication and progress cadenc
         expect(driver_bootstrap_mir_build_progress_due_v1(200, 200)).to_equal(true)
 
 describe "per-file worker OutputFormat.Both SMF part spooling and target gating":
-    it "reconciles OutputFormat.Both across positional dynload unit children and excludes explicit native/Stage3/Stage4 lanes":
+    it "reconciles OutputFormat.Both in a unit child from the published --emit-smf decision only":
         expect(smf_effective_output_is_both_v1(driver_output_format_both())).to_equal(true)
         expect(smf_effective_output_is_both_v1(driver_output_format_smf())).to_equal(false)
-        # Positional `--mode dynload` unit child whose enum arrived as Native:
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "dynload", "", "", "", "")).to_equal(true)
-        # Explicit --emit-object / grouped request / Stage3 / Stage4 / one-binary stay Native:
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "dynload", "1", "", "", "")).to_equal(false)
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "dynload", "", "/tmp/group.sdn", "", "")).to_equal(false)
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "dynload", "", "", "1", "")).to_equal(false)
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "dynload", "", "", "", "1")).to_equal(false)
-        expect(native_file_worker_effective_output_is_both_v1(
-            false, false, false, "one-binary", "", "", "", "")).to_equal(false)
+        # A unit child whose enum arrived as Native follows the published decision:
+        expect(native_file_worker_effective_output_is_both_v1(false, false, false, "1")).to_equal(true)
+        expect(native_file_worker_effective_output_is_both_v1(false, false, false, "")).to_equal(false)
+        expect(native_file_worker_effective_output_is_both_v1(false, false, false, "0")).to_equal(false)
+        # SMF-only and self-contained outputs never become Both:
+        expect(native_file_worker_effective_output_is_both_v1(false, true, false, "1")).to_equal(false)
+        expect(native_file_worker_effective_output_is_both_v1(false, false, true, "1")).to_equal(false)
+
+    it "does not read the dynload build mode as a request for an SMF copy":
+        val mode = env_get("SIMPLE_NATIVE_BUILD_MODE") ?? ""
+        val emit = env_get("SIMPLE_NATIVE_EMIT_SMF") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_MODE", "dynload")
+        env_set("SIMPLE_NATIVE_EMIT_SMF", "")
+        val dynload = smf_effective_output_is_both_v1(driver_output_format_native())
+        env_set("SIMPLE_NATIVE_EMIT_SMF", "1")
+        val requested = smf_effective_output_is_both_v1(driver_output_format_native())
+        env_set("SIMPLE_NATIVE_BUILD_MODE", mode)
+        env_set("SIMPLE_NATIVE_EMIT_SMF", emit)
+        expect(dynload).to_equal(false)
+        expect(requested).to_equal(true)
 
     it "gates OutputFormat.Both ELF SMF cache sidecars cleanly across Darwin, Windows, and ELF targets":
         expect(native_file_worker_smf_sidecar_supported_for_target_v1("", "macos")).to_equal(false)

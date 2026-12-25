@@ -38,6 +38,7 @@ use compiler.hir.abi_interface.{HirInterfaceSchemaBundleV1, HirCtorSchemaV1,
 use std.io_runtime.{env_get_opt}
 
 pub val E_ATTR_REQUIRED_UNINIT = "E_ATTR_REQUIRED_UNINIT"
+pub val E_CTOR_UNKNOWN_FIELD = "E_CTOR_UNKNOWN_FIELD"
 pub val E_ASYNC_INIT_MISSING = "E_ASYNC_INIT_MISSING"
 pub val E_ASYNC_INIT_TYPE = "E_ASYNC_INIT_TYPE"
 pub val E_ASYNC_INIT_UNSUPPORTED = "E_ASYNC_INIT_UNSUPPORTED"
@@ -430,6 +431,29 @@ class RequiredInitCollectorV1:
     fn async_authorized(cls: RequiredInitClassV1, field: text) -> bool:
         cls.async_enabled and (cls.async_fields.len() == 0 or required_init_contains_v1(cls.async_fields, field))
 
+    fn has_declared_field(cls: RequiredInitClassV1, field_name: text) -> bool:
+        for f in cls.fields:
+            if f.name == field_name:
+                return true
+        false
+
+    fn declared_field_names_csv(cls: RequiredInitClassV1) -> text:
+        var out = ""
+        for f in cls.fields:
+            if out != "":
+                out = out + ", "
+            out = out + f.name
+        if out == "":
+            return "(none)"
+        out
+
+    me report_unknown_field(cls: RequiredInitClassV1, field_name: text, span: Span):
+        val declared = self.declared_field_names_csv(cls)
+        self.report(E_CTOR_UNKNOWN_FIELD, cls, field_name, span,
+            "unknown field `{field_name}` in constructor for `{cls.name}` (declared fields: {declared})",
+            [required_init_fix_v1("required_init:unknown:{field_name}",
+                "use one of the declared fields of `{cls.name}`: {declared}")])
+
     # One construction site: `supplied` pairs each initialized field with its
     # expression, in source order. `has_spread`: a struct-update `..base`
     # argument supplies every field the site does not name.
@@ -443,6 +467,9 @@ class RequiredInitCollectorV1:
             return
         var supplied_names: [text] = []
         for entry in supplied:
+            if not self.has_declared_field(cls, entry.0):
+                self.report_unknown_field(cls, entry.0, entry.1.span)
+                continue
             supplied_names.push(entry.0)
             if self.is_async_binding(entry.1) and not self.async_authorized(cls, entry.0):
                 self.report(E_ASYNC_INIT_UNSUPPORTED, cls, entry.0, entry.1.span,
@@ -712,6 +739,10 @@ impl HirVisitor for RequiredInitCollectorV1:
                     return
                 if self.class_of_symbol.contains_key(callee_id):
                     val cls = self.class_of_symbol[callee_id]
+                    if cls.schema_known:
+                        for arg in args:
+                            if arg.has_name and not self.has_declared_field(cls, arg.name):
+                                self.report_unknown_field(cls, arg.name, arg.span)
                     val supplied = self.supplied_from_args(cls, args)
                     val has_spread = required_init_args_have_spread_v1(args)
                     self.check_site(cls, supplied, has_spread, node.span)

@@ -1,0 +1,47 @@
+# Prevention for common_cose_calls_private_cbor_functions_2026-12-24.
+# @req REQ-SSPEC-UNIT
+# Ensures CBOR encode/decode re-exports through std.common.cbor.core and
+# COSE tamper/wrong-tag rejection stay visible and functional across lanes.
+use std.spec.*
+use std.common.cbor.core.{
+    cbor_encode_map_header, cbor_encode_int, cbor_encode_bytes,
+    cbor_encode_tagged, cbor_is_tagged, cbor_decode_tag, cbor_decode_bytes
+}
+use std.common.encoding.cose.{
+    COSE_ALG_HMAC_256_256, COSE_OK, COSE_ERR_BAD_MAC, COSE_ERR_BAD_STRUCTURE,
+    cose_mac0_create, cose_mac0_verify
+}
+
+describe "common_cose_calls_private_cbor_functions_2026-12-24 prevention":
+    it "re-exports CBOR encode/decode helpers through std.common.cbor.core":
+        val hdr = cbor_encode_map_header(1)
+        expect(hdr.len()).to_equal(1)
+        val tagged = cbor_encode_tagged(17, cbor_encode_bytes([1, 2, 3]))
+        expect(cbor_is_tagged(tagged, 0)).to_equal(true)
+        val tag_info = cbor_decode_tag(tagged, 0)
+        expect(tag_info.0).to_equal(17)
+        val body = cbor_decode_bytes(tagged, tag_info.1)
+        expect(body.0.len()).to_equal(3)
+        expect(body.0[2]).to_equal(3)
+
+    it "rejects tampered COSE_Mac0 tag and wrong CBOR tag number":
+        val payload: [i64] = [1, 2, 3, 4]
+        var key: [i64] = []
+        var i = 0
+        while i < 32:
+            key.push(9)
+            i = i + 1
+        var mac0 = cose_mac0_create(payload, key, COSE_ALG_HMAC_256_256)
+        val ok_res = cose_mac0_verify(mac0, key)
+        expect(ok_res.1).to_equal(COSE_OK)
+
+        # Flip last byte of MAC tag
+        val last_idx = mac0.len() - 1
+        mac0[last_idx] = mac0[last_idx] ^ 1
+        val bad_mac = cose_mac0_verify(mac0, key)
+        expect(bad_mac.1).to_equal(COSE_ERR_BAD_MAC)
+
+        # Wrong CBOR outer tag (99 instead of 17)
+        val wrong_tag = cbor_encode_tagged(99, cbor_encode_int(0))
+        val bad_struct = cose_mac0_verify(wrong_tag, key)
+        expect(bad_struct.1).to_equal(COSE_ERR_BAD_STRUCTURE)

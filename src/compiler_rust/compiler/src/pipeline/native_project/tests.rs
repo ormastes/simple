@@ -6905,6 +6905,52 @@ fn test_global_enum_payload_keeps_nested_enum_owner() {
 }
 
 #[test]
+fn test_llvm_mangle_keeps_result_types_of_imported_callees() {
+    use crate::hir::TypeId;
+    use crate::mir::{CallTarget, MirInst, VReg};
+    let mut mir = crate::mir::MirModule::new();
+    let mut func = crate::mir::MirFunction::new("main".to_string(), TypeId::VOID, simple_parser::Visibility::Private);
+    for (dest, name) in [(0, "unknown"), (1, "widen"), (2, "wide")] {
+        func.blocks[0].instructions.push(MirInst::ConstInt { dest: VReg(9), value: 1 });
+        func.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(dest)),
+            target: CallTarget::Pure(name.to_string()),
+            args: vec![],
+        });
+    }
+    func.blocks[0].terminator = crate::mir::Terminator::Return(None);
+    mir.functions.push(func);
+    let source_types = std::collections::HashMap::from([
+        ("widen".to_string(), TypeId::F64),
+        ("wide".to_string(), TypeId::U64),
+        ("not_called".to_string(), TypeId::F32),
+    ]);
+    let use_map = std::collections::HashMap::from([
+        ("widen".to_string(), "conv__widen".to_string()),
+        ("wide".to_string(), "conv__wide".to_string()),
+    ]);
+
+    let result_types = super::mangle::callee_result_types(&mir, &source_types);
+    super::mangle::mangle_mir(
+        &mut mir,
+        "app__entry",
+        true,
+        &std::collections::HashMap::new(),
+        &std::collections::HashSet::new(),
+        &use_map,
+        &std::collections::HashMap::new(),
+    );
+
+    assert_eq!(
+        super::mangle::result_types_by_callee(&mir, result_types),
+        std::collections::HashMap::from([
+            ("conv__widen".to_string(), TypeId::F64),
+            ("conv__wide".to_string(), TypeId::U64),
+        ])
+    );
+}
+
+#[test]
 fn test_llvm_mangle_renames_imported_global_declarations_with_uses() {
     let mut mir = crate::mir::MirModule::new();
     mir.globals

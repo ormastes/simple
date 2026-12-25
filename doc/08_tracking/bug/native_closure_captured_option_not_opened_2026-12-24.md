@@ -1,6 +1,6 @@
 # Native: a closure does not open an option that it captured
 
-**Status:** VERIFICATION PENDING (P1, silent wrong value; repaired in source, no Stage 2 measured)
+**Status:** CLOSED 2026-12-25 (native build with the rc.83 compiler right, S2C without the repair wrong; `doc/08_tracking/evidence/vpclean_r3a_2026-12-25.md`)
 **Date:** 2026-12-24
 
 ```

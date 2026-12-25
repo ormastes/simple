@@ -1,0 +1,70 @@
+#!/bin/sh
+# Checks how the x86_64 boot files take a processor exception, without a boot.
+#   x86_64_fault_entry_test.shs handler|vectors|state|segments [boot directory]
+# handler:  runs simpleos_fault with frames of the kernel and of a program
+# vectors:  each of the 256 vectors goes there, and only the probe store returns
+# state:    flags and float settings are set before it is called; x87 errors are exceptions
+# segments: no 32-bit code segment, and the float settings mask every exception
+set -u
+cd "$(dirname "$0")/../../../../.." || exit 2
+mode=$1; boot=${2:-examples/09_embedded/simple_os/arch/x86_64/boot}
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+fail() { echo "FAIL $*"; exit 1; }
+
+if [ "$mode" = handler ]; then
+    awk '/simpleos_fault\(/ && !/;/ { on = 1 } on { print } on && /^}/ { exit }' "$boot/baremetal_stubs.c" |
+        sed 's/__asm__ volatile("cli; hlt")/STOP()/g; s/__asm__ volatile("movq %%cr2, %0" : "=r"(cr2))/cr2 = 0/' > "$work/fault.inc"
+    [ -s "$work/fault.inc" ] || fail "no simpleos_fault in $boot/baremetal_stubs.c"
+    clang -std=gnu11 -O1 -g -w -fsanitize=address,undefined -I"$work" \
+        test/01_unit/os/kernel/boot/x86_64_fault_entry_test.c -o "$work/test" || exit 2
+    ASAN_OPTIONS=detect_leaks=0 "$work/test" || exit 1
+    echo "PASS handler"; exit 0
+fi
+
+clang --target=x86_64-unknown-none-elf -c "$boot/crt0.s" -o "$work/crt0.o" || exit 2
+llvm-objdump -dr --no-show-raw-insn --no-leading-addr "$work/crt0.o" > "$work/code" || exit 2
+# The instructions behind a label, up to the next one.
+part() { awk -v l="<$1>:" '$0 ~ /^[0-9a-f]* *<.*>:$/ { on = ($NF == l) ; next } on' "$work/code"; }
+case "$mode" in
+vectors)
+    count=$(part _fault_stubs | grep -c 'jmp.*<_fault_handler>')
+    [ "$count" -eq 256 ] || fail "$count of 256 vectors go to _fault_handler"
+    [ "$(grep -c iretq "$work/code")" -eq 1 ] || fail "$(grep -c iretq "$work/code") places return from an exception"
+    part .harden_text_probe_fault | grep -q iretq || fail "a fault that is not the probe store returns"
+    part _fault_handler | grep -q 'call.*' && part _fault_handler | grep -q 'simpleos_fault' || fail "_fault_handler does not call simpleos_fault" ;;
+state)
+    part _fault_handler | sed 's/#.*//' | awk '
+        /pushq.*\$0x2$/ || /pushq.*\$0x2[ \t]*$/ { two = 1; next }
+        /popf/ && two { flags = 1 }
+        /fxrstor/ { restore = 1 }
+        /_clean_fpu_state/ && restore { floats = 1 }
+        /call/ { called = 1; exit }
+        END { if (!called) print "no call"; else if (!flags) print "RFLAGS of the program"; else if (!floats) print "float settings of the program" }
+    ' > "$work/wrong"
+    [ ! -s "$work/wrong" ] || fail "the handler runs with: $(cat "$work/wrong")"
+    grep -B1 -A1 'orq.*\$0x22, %rax' "$work/code" | grep -q 'movq.*%rax, %cr0' || fail "CR0.NE is not set" ;;
+segments)
+    llvm-objcopy -O binary -j .data "$work/crt0.o" "$work/data" || exit 2
+    at() { llvm-nm "$work/crt0.o" | awk -v n="$1" '$3 == n {print $1}'; }
+    byte() { od -An -tu1 -j "$1" -N 1 "$work/data" | tr -d ' '; }
+    [ -n "$(at gdt64)" ] || fail "no gdt64"
+    offset=$((0x$(at gdt64))); end=$((0x$(at gdt64_end))); codes=0
+    while [ "$offset" -lt "$end" ]; do
+        access=$(byte $((offset + 5))); flags=$(byte $((offset + 6)))
+        # Bit 4: code or data, bit 3: code. Bit 5 of the flags: 64-bit.
+        if [ $((access & 24)) -eq 24 ]; then
+            codes=$((codes + 1))
+            [ $((flags & 32)) -ne 0 ] || fail "segment $((offset - 0x$(at gdt64))) is 32-bit code"
+        fi
+        offset=$((offset + 8))
+    done
+    [ "$codes" -eq 2 ] || fail "$codes code segments, want one for the kernel and one for programs"
+    [ -n "$(at _clean_fpu_state)" ] || fail "no _clean_fpu_state"
+    state=$((0x$(at _clean_fpu_state)))
+    [ $(($(byte $state) & 63)) -eq 63 ] || fail "x87 exceptions are not masked"
+    mask=$(($(byte $((state + 24))) + 256 * $(byte $((state + 25)))))
+    [ $((mask & 0x1F80)) -eq $((0x1F80)) ] || fail "SSE exceptions are not masked" ;;
+*) echo "ERROR no mode $mode"; exit 2 ;;
+esac
+echo "PASS $mode"
