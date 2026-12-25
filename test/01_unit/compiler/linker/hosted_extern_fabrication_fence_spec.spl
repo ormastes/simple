@@ -26,10 +26,12 @@ use std.io_runtime.{env_get_opt}
 use compiler.backend.llvm_native_link.{
     hosted_nm_fabricated_extern_names,
     hosted_check_no_fabricated_extern_definitions,
+    hosted_coff_weak_body_is_fabricated,
     link_llvm_native,
     NativeLinkOptions,
 }
-use std.io_runtime.{process_run, file_write, file_delete, file_exists, dir_create_all, getpid}
+use std.io_runtime.{process_run, file_write, file_write_bytes, file_delete, file_exists, dir_create_all, getpid}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, coff_weak_external_bodies}
 use std.platform.{is_macos}
 use std.nogc_async_mut.io.env_ops.{host_arch}
 use std.spec.*
@@ -223,3 +225,269 @@ describe "hosted extern fabrication fence against real objects":
             expect(file_exists(out_bin)).to_be(false)
             file_delete(obj)
             file_delete(src)
+
+# COFF half (coff_weak_external_judged_by_nm_size_refuses_windows_link_2026-12-25).
+# COFF records no symbol sizes, so the guard judges a weak external by its
+# default symbol. The fixtures are x86-64 COFF objects built byte by byte (one
+# .text section, short names, empty string table): no cross compiler needed,
+# and every shape is exact. Symbol-table indexes count auxiliary records.
+
+fn _coff_le(out: [u8], value: i64, width: i64) -> [u8]:
+    var bytes = out
+    var shift = 0
+    while shift < width * 8:
+        bytes = bytes.push(((value >> shift) & 0xff) as u8)
+        shift = shift + 8
+    bytes
+
+fn _coff_symbol_record(name: text, value: i64, section: i64, storage_class: i64, aux_count: i64) -> [u8]:
+    var record: [u8] = []
+    for ch in name.bytes():
+        record = record.push(ch as u8)
+    while record.len() < 8:
+        record = record.push(0u8)
+    record = _coff_le(record, value, 4)
+    record = _coff_le(record, section & 0xffff, 2)
+    record = _coff_le(record, 0, 2)
+    record = record.push(storage_class as u8)
+    record.push(aux_count as u8)
+
+fn _coff_weak_aux_record(default_index: i64) -> [u8]:
+    # TagIndex, then IMAGE_WEAK_EXTERN_SEARCH_ALIAS (3), then padding.
+    var record = _coff_le(_coff_le([], default_index, 4), 3, 4)
+    while record.len() < 18:
+        record = record.push(0u8)
+    record
+
+fn _coff_zero_aux_record() -> [u8]:
+    var record: [u8] = []
+    while record.len() < 18:
+        record = record.push(0u8)
+    record
+
+fn _coff_fixture(text_size: i64, records: [[u8]]) -> [u8]:
+    # A body of `ret` bytes.
+    var body: [u8] = []
+    while body.len() < text_size:
+        body = body.push(0xc3u8)
+    _coff_fixture_with_text(body, records)
+
+fn _coff_fixture_with_text(body: [u8], records: [[u8]]) -> [u8]:
+    val text_size = body.len()
+    var out = _coff_le(_coff_le([], 0x8664, 2), 1, 2)
+    out = _coff_le(out, 0, 4)
+    out = _coff_le(out, 60 + text_size, 4)
+    out = _coff_le(out, records.len(), 4)
+    out = _coff_le(out, 0, 4)
+    for ch in ".text".bytes():
+        out = out.push(ch as u8)
+    out = out.push(0u8).push(0u8).push(0u8)
+    out = _coff_le(_coff_le(out, 0, 4), 0, 4)
+    out = _coff_le(out, text_size, 4)
+    out = _coff_le(out, (if text_size == 0: 0 else: 60), 4)
+    out = _coff_le(_coff_le(_coff_le(out, 0, 4), 0, 4), 0, 4)
+    out = _coff_le(out, 0x60500020, 4)
+    for byte in body:
+        out = out.push(byte)
+    for record in records:
+        for byte in record:
+            out = out.push(byte)
+    _coff_le(out, 4, 4)
+
+val COFF_FIXTURE_EXTERNAL: i64 = 2
+val COFF_FIXTURE_STATIC: i64 = 3
+val COFF_FIXTURE_WEAK: i64 = 105
+
+fn _coff_weak_with_body() -> [u8]:
+    # wk_body -> .wk_dflt at .text+0, six bytes to the section end. The
+    # section-definition symbol sits at the same address and is no body end.
+    _coff_fixture(6, [
+        _coff_symbol_record(".text", 0, 1, COFF_FIXTURE_STATIC, 1), _coff_zero_aux_record(),
+        _coff_symbol_record("wk_body", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(4),
+        _coff_symbol_record(".wk_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+
+fn _coff_weak_empty() -> [u8]:
+    # wk_empty -> .e_dflt at .text+0, where the strong real_fn starts too: the
+    # COFF picture of `.weak f` + `f:` with no instructions before a function.
+    # wk_tail -> .t_dflt at the section end.
+    _coff_fixture(6, [
+        _coff_symbol_record("wk_empty", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+        _coff_symbol_record(".e_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0),
+        _coff_symbol_record("real_fn", 0, 1, COFF_FIXTURE_EXTERNAL, 0),
+        _coff_symbol_record("wk_tail", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(6),
+        _coff_symbol_record(".t_dflt", 6, 1, COFF_FIXTURE_EXTERNAL, 0)])
+
+fn _coff_weak_reference() -> [u8]:
+    # `extern T wk_ref(void) __attribute__((weak));` as clang emits it for
+    # MinGW: the default symbol is absolute zero, no section, no body.
+    _coff_fixture(0, [
+        _coff_symbol_record("wk_ref", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+        _coff_symbol_record(".r_dflt", 0, -1, COFF_FIXTURE_EXTERNAL, 0)])
+
+fn _coff_strong_definition() -> [u8]:
+    _coff_fixture(6, [_coff_symbol_record("wk_ref", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+
+fn _coff_weak_default_is_aux() -> [u8]:
+    # The fallback index names the weak symbol's own auxiliary record.
+    _coff_fixture(6, [
+        _coff_symbol_record("wk_bad", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(1),
+        _coff_symbol_record("real_fn", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+
+fn _coff_fixture_path(name: text) -> text:
+    val dir = "build/hosted_extern_fence_coff_spec_" + getpid().to_text()
+    dir_create_all(dir)
+    dir + "/" + name
+
+describe "COFF weak external bodies (pure measurement)":
+    it "measures a body up to the next symbol and up to the section end":
+        val data = _coff_fixture(9, [
+            _coff_symbol_record("wk_mid", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".m_dflt", 2, 1, COFF_FIXTURE_EXTERNAL, 0),
+            _coff_symbol_record("next_fn", 5, 1, COFF_FIXTURE_EXTERNAL, 0),
+            _coff_symbol_record("wk_last", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(6),
+            _coff_symbol_record(".l_dflt", 5, 1, COFF_FIXTURE_STATIC, 0)])
+        val bodies = coff_weak_external_bodies(data, coff_scan_symbols_only(data).unwrap()).unwrap()
+        expect(bodies.len()).to_equal(2)
+        expect(bodies[0].name).to_equal("wk_mid")
+        expect(bodies[0].default_name).to_equal(".m_dflt")
+        expect(bodies[0].extent).to_equal(3)
+        expect(hosted_coff_weak_body_is_fabricated(bodies[0])).to_be(false)
+        # .l_dflt shares its address with next_fn: no bytes of its own.
+        expect(bodies[1].extent).to_equal(0)
+        expect(bodies[1].shared_with).to_equal("next_fn")
+        expect(hosted_coff_weak_body_is_fabricated(bodies[1])).to_be(true)
+
+    it "reports a weak reference as no definition at all":
+        val data = _coff_weak_reference()
+        val bodies = coff_weak_external_bodies(data, coff_scan_symbols_only(data).unwrap()).unwrap()
+        expect(bodies.len()).to_equal(1)
+        expect(bodies[0].default_section).to_equal(-1)
+        expect(hosted_coff_weak_body_is_fabricated(bodies[0])).to_be(false)
+
+    it "calls a code body of padding only empty, and a nop before a ret a body":
+        # What clang 23 emits for `define weak void @f() { unreachable }` on
+        # x86_64-w64-windows-gnu: one nop, then the alignment nops.
+        val filler: [u8] = [0x90u8, 0x66u8, 0x66u8, 0x2eu8, 0x0fu8, 0x1fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xc3u8]
+        val padded = _coff_fixture_with_text(filler, [
+            _coff_symbol_record("wk_nop", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".n_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0),
+            _coff_symbol_record("next_fn", 12, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val padded_bodies = coff_weak_external_bodies(padded, coff_scan_symbols_only(padded).unwrap()).unwrap()
+        expect(padded_bodies[0].extent).to_equal(12)
+        expect(padded_bodies[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(padded_bodies[0])).to_be(true)
+        val real: [u8] = [0x90u8, 0xc3u8]
+        val returning = _coff_fixture_with_text(real, [
+            _coff_symbol_record("wk_ret", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".n_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val returning_bodies = coff_weak_external_bodies(returning, coff_scan_symbols_only(returning).unwrap()).unwrap()
+        expect(returning_bodies[0].extent).to_equal(2)
+        expect(returning_bodies[0].filler_only).to_be(false)
+        expect(hosted_coff_weak_body_is_fabricated(returning_bodies[0])).to_be(false)
+
+describe "hosted extern fabrication guard over COFF objects":
+    it "accepts a weak external whose default symbol has a body":
+        val obj = _coff_fixture_path("weak_body.obj")
+        expect(file_write_bytes(obj, _coff_weak_with_body())).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Ok(_): expect(true).to_be(true)
+            case Err(message): expect(message).to_equal("")
+        file_delete(obj)
+
+    it "refuses a weak external whose default symbol has no bytes of its own":
+        val obj = _coff_fixture_path("weak_empty.obj")
+        expect(file_write_bytes(obj, _coff_weak_empty())).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("2 extern declaration(s) have NO implementation")
+                expect(message).to_contain("wk_empty (weak empty definition in " + obj)
+                expect(message).to_contain("no bytes of its own before real_fn")
+                expect(message).to_contain("wk_tail (weak empty definition in " + obj)
+                expect_not(message.contains("real_fn (weak"))
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "accepts a weak reference that another input defines":
+        val reference = _coff_fixture_path("weak_reference.obj")
+        val definition = _coff_fixture_path("strong_definition.obj")
+        expect(file_write_bytes(reference, _coff_weak_reference())).to_equal(true)
+        expect(file_write_bytes(definition, _coff_strong_definition())).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([reference, definition], "fence_probe.dll"):
+            case Ok(_): expect(true).to_be(true)
+            case Err(message): expect(message).to_equal("")
+        file_delete(reference)
+        file_delete(definition)
+
+    it "accepts a weak reference that nothing defines: it is not a definition":
+        # Nothing was fabricated under the name. The linker binds it to null,
+        # as it does for an ELF undefined weak symbol, which the ELF and nm
+        # paths never see either; the runtime's optional hooks rely on it.
+        val reference = _coff_fixture_path("weak_reference_alone.obj")
+        expect(file_write_bytes(reference, _coff_weak_reference())).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([reference], "fence_probe.dll"):
+            case Ok(_): expect(true).to_be(true)
+            case Err(message): expect(message).to_equal("")
+        file_delete(reference)
+
+    it "refuses an object whose weak fallback cannot be read, instead of guessing":
+        val obj = _coff_fixture_path("weak_bad_fallback.obj")
+        expect(file_write_bytes(obj, _coff_weak_default_is_aux())).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("wk_bad")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "reads a section number above 32767 as a section, not as a reference":
+        # The classic SectionNumber is unsigned. Read as a signed word, section
+        # 0x8000 came out negative and an empty weak definition there passed as
+        # a weak reference. This one-section fixture names section 0x8000, so
+        # the honest answer is an unreadable fallback, never an accepted one.
+        val data = _coff_fixture(6, [
+            _coff_symbol_record("wk_high", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".h_dflt", 0, 0x8000, COFF_FIXTURE_EXTERNAL, 0)])
+        val symbols = coff_scan_symbols_only(data).unwrap()
+        expect(symbols[1].section_number).to_equal(32768)
+        val obj = _coff_fixture_path("weak_high_section.obj")
+        expect(file_write_bytes(obj, data)).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("fallback section 32768 is out of bounds")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "refuses a weak external that falls back on a debug symbol":
+        val obj = _coff_fixture_path("weak_debug_fallback.obj")
+        expect(file_write_bytes(obj, _coff_fixture(6, [
+            _coff_symbol_record("wk_dbg", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".d_dflt", 0, -2, COFF_FIXTURE_EXTERNAL, 0)]))).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("debug symbol")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "refuses a weak body whose section data lies outside the file":
+        # A nop-only body is an empty definition. With the section's raw-data
+        # pointer past the end of the file the bytes cannot be read; the body
+        # must not pass on its length alone.
+        val nop: [u8] = [0x90u8]
+        var data = _coff_fixture_with_text(nop, [
+            _coff_symbol_record("wk_far", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".f_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        # PointerToRawData of the only section header: file offset 20 + 20.
+        data[40] = 0x00u8
+        data[41] = 0x00u8
+        data[42] = 0x10u8
+        data[43] = 0x00u8
+        val obj = _coff_fixture_path("weak_body_outside_file.obj")
+        expect(file_write_bytes(obj, data)).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("lies outside the file")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)

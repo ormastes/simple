@@ -1,0 +1,133 @@
+# The messages of one WebSocket client (RFC 6455 §5.4 to §8.1), for a server.
+#
+# No I/O: the owner of the connection gives the bytes it received and acts on
+# the events.
+
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.http.ws.ws_frame.{
+    WsFrame, WS_OPCODE_TEXT, WS_OPCODE_BINARY, WS_MAX_CONTROL_PAYLOAD,
+    WS_CLOSE_NORMAL, WS_CLOSE_NO_STATUS, WS_CLOSE_ABNORMAL, WS_CLOSE_PROTOCOL_ERROR, WS_CLOSE_INVALID_PAYLOAD,
+    WS_CLOSE_MESSAGE_TOO_BIG
+}
+use std.http.ws.ws_parser.{ws_parse_frame_header}
+use std.http.ws.ws_reader.{WsRead, ws_read_frame}
+
+pub enum WsEvent:
+    """`Closed`: the client closes, with its code or 1005 for none. `Bad`: close
+    with this code. Nothing comes after these two."""
+    Text(value: text)
+    Binary(value: [u8])
+    Ping(payload: [u8])
+    Pong
+    Closed(code: i64)
+    Bad(code: i64)
+
+@allow(primitive_api)  # reason: counts of bytes and an opcode, not a handle
+pub class WsMessageReader:
+    max_message_bytes: i64
+    # The start of a frame whose rest has not arrived.
+    waiting: [u8]
+    # Bytes of `waiting` without which nothing can be read.
+    needed: i64
+    # The opcode of a message whose last frame has not arrived, or 0.
+    opcode: i64
+    joined: [u8]
+    events: [WsEvent]
+    ended: bool
+
+    @allow(primitive_api)  # reason: a configured byte limit
+    pub static fn new(max_message_bytes: i64) -> WsMessageReader:
+        WsMessageReader(max_message_bytes: max_message_bytes, waiting: [], needed: 0, opcode: 0, joined: [], events: [], ended: false)
+
+    pub fn is_inside_message() -> bool:
+        """True when the client has begun a frame or a message and not ended it."""
+        self.waiting.len() > 0 or self.opcode != 0
+
+    @allow(primitive_api)  # reason: a count of bytes
+    pub fn held_bytes() -> i64:
+        self.waiting.len() + self.joined.len()
+
+    pub me take(received: [u8]) -> [WsEvent]:
+        # A large frame that comes in small pieces is neither copied nor looked at for each.
+        for byte in received:
+            self.waiting.push(byte)
+        if self.waiting.len() < self.needed:
+            return []
+        self.needed = 0
+        var at = 0
+        var reading = true
+        while reading and not self.ended:
+            # A control frame may come while the message has little room left.
+            val room = self.max_message_bytes - self.joined.len()
+            match ws_read_frame(self.waiting, at, if room > WS_MAX_CONTROL_PAYLOAD: room else: WS_MAX_CONTROL_PAYLOAD):
+                WsRead.More:
+                    reading = false
+                    if val header = ws_parse_frame_header(self.waiting, at):
+                        self.needed = header.payload_offset + header.payload_len - at
+                WsRead.Bad(code):
+                    self._end(WsEvent.Bad(code))
+                WsRead.Frame(frame, used):
+                    at = at + used
+                    self._take_frame(frame)
+        if self.ended:
+            self.waiting = []
+            self.joined = []
+        elif at > 0:
+            self.waiting = self.waiting.slice(at, self.waiting.len())
+        val events = self.events
+        self.events = []
+        events
+
+    me _end(event: WsEvent):
+        self.ended = true
+        self.events.push(event)
+
+    me _take_frame(frame: WsFrame):
+        match frame:
+            WsFrame.Ping(ping): self.events.push(WsEvent.Ping(ping.payload))
+            WsFrame.Pong(_): self.events.push(WsEvent.Pong)
+            WsFrame.Close(close):
+                if not close.has_status:
+                    self._end(WsEvent.Closed(WS_CLOSE_NO_STATUS))
+                elif not ws_close_code_may_be_sent(close.code):
+                    self._end(WsEvent.Bad(WS_CLOSE_PROTOCOL_ERROR))
+                elif bytes_to_text_checked(close.reason).is_err():
+                    self._end(WsEvent.Bad(WS_CLOSE_INVALID_PAYLOAD))
+                else:
+                    self._end(WsEvent.Closed(close.code))
+            WsFrame.Text(data): self._take_data(WS_OPCODE_TEXT, data.payload, data.fin)
+            WsFrame.Binary(data): self._take_data(WS_OPCODE_BINARY, data.payload, data.fin)
+            WsFrame.Continuation(data): self._take_data(0, data.payload, data.fin)
+
+    me _take_data(opcode: i64, payload: [u8], is_last: bool):
+        """`opcode` 0: the next part of the message that is open."""
+        if (opcode == 0) != (self.opcode != 0):
+            self._end(WsEvent.Bad(WS_CLOSE_PROTOCOL_ERROR))
+            return
+        if payload.len() > self.max_message_bytes - self.joined.len():
+            self._end(WsEvent.Bad(WS_CLOSE_MESSAGE_TOO_BIG))
+            return
+        if opcode != 0:
+            self.opcode = opcode
+        for byte in payload:
+            self.joined.push(byte)
+        if not is_last:
+            return
+        val whole = self.joined
+        val kind = self.opcode
+        self.joined = []
+        self.opcode = 0
+        if kind == WS_OPCODE_BINARY:
+            self.events.push(WsEvent.Binary(whole))
+            return
+        match bytes_to_text_checked(whole):
+            Ok(value): self.events.push(WsEvent.Text(value))
+            Err(_): self._end(WsEvent.Bad(WS_CLOSE_INVALID_PAYLOAD))
+
+@allow(primitive_api)  # reason: a close code as it stands on the wire
+pub fn ws_close_code_may_be_sent(code: i64) -> bool:
+    """1004, 1005, 1006 and 1015 never stand in a frame; 3000 to 4999 belong to
+    libraries and applications (RFC 6455 §7.4)."""
+    if code >= 3000 and code <= 4999:
+        return true
+    code >= WS_CLOSE_NORMAL and code <= 1014 and code != 1004 and code != WS_CLOSE_NO_STATUS and code != WS_CLOSE_ABNORMAL

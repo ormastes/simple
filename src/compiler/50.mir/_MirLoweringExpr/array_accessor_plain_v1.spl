@@ -1,4 +1,4 @@
-# `pop`, `first`, `last` and `get` in a place of type `T` (decision 21).
+# `pop`, `first`, `last`, `min`, `max` and `get` in a place of type `T` (decision 21).
 #
 # The accessors have the type `T?`. A place that needs the plain `T` announces
 # the call before it lowers it: then the empty case stops the program with
@@ -8,7 +8,9 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_expr_is_static_scalar, hir_type_is_plain_scalar}
-use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_ends_of_v1, hir_optional_use_symbols_v1, hir_value_is_nil_v1}
+use compiler.hir.hir_exists_places_v1.{optional_join_strict_v1}
+use compiler.hir.exhaustiveness.value_match_coverage.{vm_type_label}
 
 # reason: a method name and a key, both text.
 # @allow(primitive_api)
@@ -17,7 +19,7 @@ pub fn array_accessor_name_v1(expr: HirExpr) -> text:
     told apart later: only the array lowering reads the announcement."""
     match expr.kind:
         case HirExprKind.MethodCall(_, method, args, _):
-            if args.len() == 0 and (method == "pop" or method == "first" or method == "last"): return method
+            if args.len() == 0 and ["pop", "first", "last", "min", "max"].contains(method): return method
             if args.len() == 1 and (method == "get" or method == "at"): return method
         case _: ()
     ""
@@ -49,6 +51,35 @@ fn array_literal_is_plain_v1(elements: [HirExpr]) -> bool:
             case _:
                 if hir_expr_is_static_scalar(element, 0): plain = true
     plain
+
+fn scalar_type_name(type_: HirType) -> text:
+    match type_.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case _: vm_type_label(type_)
+
+fn is_integer_literal(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.IntLit(_, suffix): suffix.is_none()
+        case HirExprKind.Unary(_, operand): is_integer_literal(operand)
+        case _: false
+
+@allow(primitive_api)  # reason: a yes-or-no question about an expression
+pub fn hir_is_some_call_v1(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.Call(callee, args, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name): name == "Some" and args.len() == 1
+                case _: false
+        case _: false
+
+fn place_reads_only_v1(place: HirExpr) -> bool:
+    match place.kind:
+        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): true
+        case HirExprKind.Field(base, _, _): place_reads_only_v1(base)
+        case HirExprKind.Index(base, index): place_reads_only_v1(base) and place_reads_only_v1(index)
+        case HirExprKind.Binary(_, left, right): place_reads_only_v1(left) and place_reads_only_v1(right)
+        case _: false
 
 impl MirLowering:
     me lower_stored_element_v1(array: LocalId, value: HirExpr) -> LocalId:
@@ -90,8 +121,14 @@ impl MirLowering:
 
     me lower_untyped_binding_v1(symbol_id: i64, init: HirExpr) -> LocalId:
         """`val p = xs.pop()`: a `T` unless the function uses `p` as an optional."""
-        if array_accessor_name_v1(init) == "" or self.binding_is_presence_tested_v1(symbol_id):
+        if array_accessor_name_v1(init) == "":
             return self.lower_expr(init)
+        if self.binding_is_presence_tested_v1(symbol_id):
+            # HIR marks `val q = make().first()` as the element also when `q`
+            # goes to a `T?` place; the uses of `q` decide here.
+            var kept = init
+            kept.implicit_option_binding = false
+            return self.lower_expr(kept)
         self.lower_plain_operand_v1(init)
 
     me lower_assigned_value_v1(target: HirExpr, compound: bool, value: HirExpr) -> LocalId:
@@ -121,6 +158,350 @@ impl MirLowering:
             if self.is_plain_accessor_place_v1(declared):
                 return self.lower_plain_operand_v1(value)
         self.lower_expr(value)
+
+    me is_array_accessor_call_v1(expr: HirExpr) -> bool:
+        """An accessor call that is not `d.get(k)` of a dictionary."""
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, _, _, _):
+                if array_accessor_name_v1(expr) == "": return false
+                if val known = self.receiver_declared_type(receiver):
+                    match known.kind:
+                        case HirTypeKind.Dict(_, _): return false
+                        case _: ()
+                true
+            case _: false
+
+    me scalar_option_payload_v1(expr: HirExpr) -> HirType?:
+        """The `T` of an expression whose type is `T?` of a scalar `T`."""
+        if self.is_array_accessor_call_v1(expr): return None
+        if val payload = self.for_optional_scalar_payload_v1(expr): return Some(payload)
+        if val bound = self.generic_call_option_payload_v1(expr): return if hir_type_is_plain_scalar(bound): Some(bound) else: None
+        match expr.kind:
+            case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                if val inner = self.option_inner_hir_type(expr):
+                    if hir_type_is_plain_scalar(inner): return Some(inner)
+                if val read = self.declared_container_read_type(expr):
+                    match read.kind:
+                        case HirTypeKind.Optional(inner): return if hir_type_is_plain_scalar(inner): Some(inner) else: None
+                        case _: ()
+            case _: ()
+        None
+
+    me generic_call_option_payload_v1(expr: HirExpr) -> HirType?:
+        """The type that `T` has in `mk(4)` for a `fn mk<T>(x: T) -> T?`. None where
+        the arguments do not tell."""
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                val symbol = match callee.kind:
+                    case HirExprKind.Var(named) | HirExprKind.NamedVar(named, _): named
+                    case _: return None
+                if val returned = self.resolved_call_hir_return_type(symbol):
+                    val binder = match returned.kind:
+                        case HirTypeKind.Optional(payload):
+                            match payload.kind:
+                                case HirTypeKind.TypeParam(name, _): name
+                                case _: ""
+                        case _: ""
+                    if binder == "": return None
+                    val params = self.resolved_call_hir_param_types(symbol)
+                    if params.len() != args.len(): return None
+                    var bound: HirType? = None
+                    for i in 0..args.len():
+                        val given: HirCallArg = args[i]
+                        if given.has_name: return None
+                        val literal = match given.value.kind:
+                            case HirExprKind.Unary(HirUnaryOp.Neg, operand): operand
+                            case _: given.value
+                        if val actual = self.generic_spec_static_type_v1(literal):
+                            val found = self.bind_struct_type_params(params[i], actual, [binder], {})
+                            if found.has(binder):
+                                val next: HirType = found[binder]
+                                if val known = bound:
+                                    if not hir_types_equal(known, next): return None
+                                bound = Some(next)
+                    return bound
+            case _: ()
+        None
+
+    me text_option_payload_v1(expr: HirExpr) -> HirType?:
+        if val bound = self.generic_call_option_payload_v1(expr): return if bound.kind == HirTypeKind.Str: Some(bound) else: None
+        if val inner = self.option_inner_hir_type(expr):
+            if inner.kind == HirTypeKind.Str: return Some(inner)
+        None
+
+    me opened_number_v1(operand: HirExpr) -> HirExpr?:
+        """`x.unwrap()` for an `x: T?` of a scalar `T` where a number is needed: a
+        range bound, `-x`, `x.abs()`. It stops when `x` is absent (decision 34).
+        None for anything else and for an array accessor (decision 21)."""
+        if val payload = self.scalar_option_payload_v1(operand):
+            return Some(HirExpr(kind: HirExprKind.MethodCall(operand, "unwrap", [], MethodResolution.Unresolved), has_type_: true, type_: payload, span: operand.span))
+        None
+
+    me is_plain_dict_get_v1(expr: HirExpr) -> bool:
+        """`d.get(k)` of a dictionary whose values are no options: a `T?`."""
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if method != "get" or args.len() != 1: return false
+                if val known = self.receiver_declared_type(receiver):
+                    match known.kind:
+                        case HirTypeKind.Dict(_, stored): return self.is_plain_accessor_place_v1(stored)
+                        case _: ()
+                false
+            case _: false
+
+    me some_of_optional_v1(value: HirExpr, slot: HirType) -> HirExpr:
+        """`Some(p)` with a `p: U?` in a place of type `U?` is `p`: one level, and an
+        absent `p` stays absent. Interim, until the type checker refuses it
+        (W-SOME-OF-OPTIONAL). `Some(nil)` is absence too (decision 25). A written
+        `U??` and a `T?` of a generic that gets a `T` keep both levels."""
+        val payload: HirType = match slot.kind:
+            case HirTypeKind.Optional(inner): inner
+            case _: return value
+        if not hir_is_some_call_v1(value): return value
+        match value.kind:
+            case HirExprKind.Call(_, args, _):
+                val given: HirExpr = args[0].value
+                match payload.kind:
+                    case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return value
+                    case HirTypeKind.TypeParam(name, _):
+                        if val held = self.option_inner_hir_type(given):
+                            match held.kind:
+                                case HirTypeKind.TypeParam(held_name, _): return if held_name == name: given else: value
+                                case _: ()
+                        return value
+                    case _: ()
+                if given.kind == HirExprKind.NilLit or self.enum_payload_is_builtin_none(given): return given
+                if val held = self.option_inner_hir_type(given):
+                    # `Some(p)` with a `p: U??` is a mismatch, not this case.
+                    return match held.kind:
+                        case HirTypeKind.Optional(_): value
+                        case _: given
+                if self.scalar_option_payload_v1(given).is_some() or self.is_plain_dict_get_v1(given) or self.is_array_accessor_call_v1(given): return given
+            case _: ()
+        value
+
+    me opened_wrapper_v1(value: HirExpr, slot: HirType) -> HirExpr:
+        """`Ok(p)`, `Err(p)` with a `p: T?` in a slot whose payload is a plain `T`:
+        `p` is opened, and an absent one stops (decision 34). `Some(p)` comes here
+        only when `some_of_optional_v1` did not take it."""
+        match value.kind:
+            case HirExprKind.Call(callee, args, type_args):
+                val wrapper = match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name
+                    case _: ""
+                if args.len() != 1: return value
+                val inside: HirType? = match slot.kind:
+                    case HirTypeKind.Optional(payload): if wrapper == "Some": Some(payload) else: None
+                    case HirTypeKind.Result(ok, err):
+                        if wrapper == "Ok": Some(ok)
+                        elif wrapper == "Err": Some(err)
+                        else: None
+                    case _: None
+                if val declared = inside:
+                    val given: HirCallArg = args[0]
+                    var opened = given.value
+                    if not self.is_plain_accessor_place_v1(declared):
+                        # `Ok(Some(p))`: the payload is a `U?` place of its own.
+                        opened = self.some_of_optional_v1(opened, declared)
+                    # `Ok(xs.last())` reads the element (decision 21).
+                    elif self.is_array_accessor_call_v1(opened): opened.implicit_option_binding = true
+                    elif hir_type_is_plain_scalar(declared): opened = self.number_of_option_v1(opened)
+                    elif (self.option_inner_hir_type(opened).is_some() or self.is_plain_dict_get_v1(opened)):
+                        opened = HirExpr(kind: HirExprKind.MethodCall(opened, "unwrap", [], MethodResolution.Unresolved), has_type_: true, type_: declared, span: opened.span)
+                    val filled = HirCallArg(has_name: given.has_name, name: given.name, value: opened, span: given.span)
+                    return HirExpr(kind: HirExprKind.Call(callee, [filled], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case _: ()
+        value
+
+    me number_of_option_v1(operand: HirExpr) -> HirExpr:
+        self.opened_number_v1(operand) ?? operand
+
+    me number_of_bound_v1(bound: HirExpr?) -> HirExpr?:
+        if val written = bound: Some(self.number_of_option_v1(written)) else: None
+
+    me option_element_of_v1(elements: [HirExpr]) -> HirType?:
+        """`T?` for `[x, 1]` with an `x: T?` of a scalar or text `T`: beside it a plain `T`
+        and nil are options too (decision 37). None where no element is known to be a
+        `T?`. An element known to be of another kind is refused: its word would be
+        read as a `T`."""
+        var option: HirType? = None
+        for element in elements:
+            if self.is_array_accessor_call_v1(element): return None
+            if option.is_none():
+                option = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element)
+        if option.is_none(): option = self.float_beside_nil_v1(elements)
+        if val payload = option:
+            for element in elements:
+                if val given = self.list_element_payload_v1(element):
+                    val fits = match (payload.kind, given.kind):
+                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)) | (HirTypeKind.Float(_), HirTypeKind.Float(_)): true
+                        case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): self.scalar_option_payload_v1(element).is_none()
+                        case _: hir_types_equal(payload, given)
+                    if not fits:
+                        val optional_name = scalar_type_name(payload)
+                        self.error_fatal("array literal mixes elements of type `{optional_name}?` and `{scalar_type_name(given)}`; give all elements one type, for example `{optional_name}`, or make each a text (`\"\{x\}\"`)", Some(element.span))
+                        return None
+            return Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
+        None
+
+    me float_beside_nil_v1(elements: [HirExpr]) -> HirType?:
+        """`f64` for `[1.5, nil]`: without the option the word of a float is no float."""
+        var has_nil = false
+        var float_type: HirType? = None
+        for element in elements:
+            if hir_value_is_nil_v1(element): has_nil = true
+            elif float_type.is_none():
+                if val given = self.list_element_payload_v1(element):
+                    match given.kind:
+                        case HirTypeKind.Float(_): float_type = Some(given)
+                        case _: return None
+                else: return None
+        if has_nil: float_type else: None
+
+    me list_element_payload_v1(element: HirExpr) -> HirType?:
+        """The scalar or text type of an element, without its option; None when it is not known."""
+        if val payload = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element):
+            return Some(payload)
+        match element.kind:
+            case HirExprKind.Unary(_, operand): return self.list_element_payload_v1(operand)
+            case HirExprKind.CharLit(_): return Some(HirType(kind: HirTypeKind.Char, span: element.span))
+            case _: ()
+        if val known = self.generic_spec_static_type_v1(element):
+            if hir_type_is_plain_scalar(known) or known.kind == HirTypeKind.Str: return Some(known)
+        None
+
+    me elements_for_option_slot_v1(elements: [HirExpr], slot: HirType?) -> [HirExpr]:
+        """`[f, 1]` with an `f: f64?`: an integer beside a float is a float (decision 37)."""
+        if val declared = slot:
+            match declared.kind:
+                case HirTypeKind.Optional(payload):
+                    match payload.kind:
+                        case HirTypeKind.Float(_):
+                            var converted: [HirExpr] = []
+                            for element in elements:
+                                var stored = element
+                                if val given = self.list_element_payload_v1(element):
+                                    match given.kind:
+                                        case HirTypeKind.Int(_, _):
+                                            stored = HirExpr(kind: HirExprKind.Cast(element, payload), has_type_: true, type_: payload, span: element.span)
+                                        case _: ()
+                                converted.push(stored)
+                            return converted
+                        case _: ()
+                case _: ()
+        elements
+
+    me option_join_of_v1(branch: HirExpr) -> HirType?:
+        """`T?` for a branch without a type in HIR that has an arm known here to be a
+        `T?`: `if c: p else: 0` where `p` binds a tested accessor. The slot then
+        makes the option in every arm. None where an arm has another or no known type."""
+        var option: HirType? = None
+        var has_plain = false
+        val ends = hir_ends_of_v1(branch)
+        for end in ends:
+            if option.is_none() and not self.is_array_accessor_call_v1(end):
+                option = self.scalar_option_payload_v1(end) ?? self.text_option_payload_v1(end)
+        if val payload = option:
+            for end in ends:
+                if hir_value_is_nil_v1(end): continue
+                if self.is_array_accessor_call_v1(end): return None
+                if val given = self.list_element_payload_v1(end):
+                    val fits = match (payload.kind, given.kind):
+                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): hir_types_equal(payload, given) or is_integer_literal(end)
+                        case _: hir_types_equal(payload, given)
+                    if not fits: return None
+                    if (self.scalar_option_payload_v1(end) ?? self.text_option_payload_v1(end)).is_none(): has_plain = true
+                else: return None
+            # E-OPT-JOIN names this one; `bool?` beside bool has its own warning.
+            if has_plain and (optional_join_strict_v1() or payload.kind == HirTypeKind.Bool): return None
+            return Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
+        None
+
+    me open_operand_v1(operand: HirExpr, local: LocalId) -> LocalId:
+        """An operand of an arithmetic or ordering operator, or the right side
+        of `+=`: a `T?` gives its payload, an absent one stops the program
+        (decision 34, until such a program is refused). Any other operand is
+        returned as it is."""
+        val scalar = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        if scalar.id != local.id:
+            return scalar
+        if self.is_decoded_text_option_local(local.id):
+            return self.open_decoded_text_v1(local, operand.span)
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return local
+        if val inner = self.option_inner_hir_type_for_local(operand, local):
+            return self.open_optional_slot_v1(local, inner)
+        local
+
+    me open_optional_slot_v1(local: LocalId, inner: HirType) -> LocalId:
+        """The payload of an option handle, typed as `inner`."""
+        if self.is_decoded_text_option_local(local.id):
+            return self.open_decoded_text_v1(local, inner.span)
+        if hir_type_is_plain_scalar(inner):
+            return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        if val opened = self.option_payload_for_plain_sink(local, HirType(kind: HirTypeKind.Optional(inner), span: inner.span)):
+            self.remember_local_hir_type(opened.id, inner, 0, 0)
+            return opened
+        local
+
+    me open_decoded_text_v1(local: LocalId, span: Span) -> LocalId:
+        """`d.get(k)` of a dictionary of texts is the text itself or the nil
+        word, not a handle: only its presence is checked."""
+        var b = self.builder
+        val is_some = b.emit_call_value(
+            MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_some"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(local)], MirType.bool())
+        val present = b.new_block(Some("operand_present"))
+        val absent = b.new_block(Some("operand_absent"))
+        b.terminate_if(mir_operand_copy(is_some), present, absent)
+        b.switch_to_block(absent)
+        val message = b.emit_const_str("unwrap called on None")
+        b.emit_call(
+            MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_panic"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(message)], MirType.unit())
+        b.terminate_abort("unwrap called on None")
+        b.switch_to_block(present)
+        self.builder = b
+        val opened = self.option_text_value(local, self.bootstrap_text_type())
+        self.remember_local_hir_type(opened.id, HirType(kind: HirTypeKind.Str, span: span), 0, 0)
+        opened
+
+    me lower_optional_compound_v1(place: HirExpr, current: LocalId, slot: HirType, op: HirAssignOp, rhs: LocalId, rhs_kind: HirExprKind) -> LocalId?:
+        """The new value of `place <op>= rhs` for a place of type `T?`, as a
+        plain `T`; the caller stores it as any other assignment does. `current`
+        is a load of the place. None for a place of another type."""
+        match slot.kind:
+            case HirTypeKind.Optional(inner):
+                val opened = self.open_optional_slot_v1(current, inner)
+                val combined = self.lower_compound_combine(place, opened, op, rhs, self.lower_type(inner), rhs_kind)
+                self.remember_local_hir_type(combined.id, inner, 0, 0)
+                if hir_type_is_plain_scalar(inner): self.static_scalar_locals[combined.id] = true
+                Some(combined)
+            case _: None
+
+    me lower_optional_element_compound_v1(target: HirExpr, op: HirAssignOp, rhs: LocalId, value_kind: HirExprKind) -> bool:
+        """`xs[i] += v` for an element of type `T?`: read it as an expression
+        does, combine, store it as an assignment does. The place is lowered
+        twice, so one that calls something is refused."""
+        if val element = self.declared_container_read_type(target):
+            match element.kind:
+                case HirTypeKind.Optional(_): ()
+                case _: return false
+            if not place_reads_only_v1(target):
+                self.error_fatal("a compound assignment to an element of type `T?` needs a place without calls: bind the index first", Some(target.span))
+                return true
+            if val combined = self.lower_optional_compound_v1(target, self.lower_expr(target), element, op, rhs, value_kind):
+                self.lower_assign(target, None, combined, value_kind)
+                return true
+        false
 
     me binding_is_presence_tested_v1(symbol_id: i64) -> bool:
         """Computed at the first accessor binding of a function."""

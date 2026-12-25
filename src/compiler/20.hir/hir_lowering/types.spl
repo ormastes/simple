@@ -1,5 +1,7 @@
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.hir_exists_places_v1.{exists_result_typed_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_is_join_v1}
 use compiler.hir.hir_reference_origins_v1.{HirReferenceOriginSinkV1}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
@@ -898,6 +900,8 @@ class HirLowering:
     # Block scope of an `if val x` / `while val x` binding whose `if` is lowered
     # next, else -1.
     if_val_scope: i64 = -1
+    # An arm holds `xs.pop()` read as the element: a discarded value looks for it.
+    accessor_arms_marked: bool = false
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -1248,15 +1252,32 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
     3) and native code stored the raw integer bits outside a direct return.
     Literals only: a computed element is returned as it came.
     Bug: native_int_literals_in_float_array_raw_bits_2026-12-23"""
+    if hir_is_join_v1(value) and lowering.is_some():
+        val owner = lowering.unwrap()
+        val entered = owner.accessor_slot_v1(value, declared)
+        if hir_float_array_slot_v1(declared): return hir_float_slot_part_v1(entered, declared, lowering)
+        return entered
+    hir_float_slot_part_v1(value, declared, lowering)
+
+fn hir_float_slot_part_v1(value: HirExpr, declared: HirType, lowering: HirLowering?) -> HirExpr:
     if not hir_float_array_slot_v1(declared):
         return value
+    # The join of a declared f64 place names that type: MIR refuses or warns
+    # about an arm of unknown type only in a place without one.
+    var node_typed = value.has_type_
+    var node_type: HirType = value.type_
+    match declared.kind:
+        case HirTypeKind.Float(_):
+            node_typed = true
+            node_type = declared
+        case _: ()
     match value.kind:
         case HirExprKind.Block(inner_block):
             return HirExpr(kind: HirExprKind.Block(hir_float_slot_block_v1(inner_block, declared, lowering)), has_type_: value.has_type_, type_: value.type_, span: value.span)
         case HirExprKind.If(cond, then_, else_):
             val else_opt: HirBlock? = else_
             if val else_block = else_opt:
-                return HirExpr(kind: HirExprKind.If(cond, hir_float_slot_block_v1(then_, declared, lowering), Some(hir_float_slot_block_v1(else_block, declared, lowering))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                return HirExpr(kind: HirExprKind.If(cond, hir_float_slot_block_v1(then_, declared, lowering), Some(hir_float_slot_block_v1(else_block, declared, lowering))), has_type_: node_typed, type_: node_type, span: value.span)
             return value
         case HirExprKind.IfChain(arms, chain_else):
             var converted_arms: [HirIfArm] = []
@@ -1265,14 +1286,14 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
                 converted_arms.push(HirIfArm(cond: if_arm.cond, then_: hir_float_slot_block_v1(if_arm.then_, declared, lowering), span: if_arm.span))
             val chain_else_opt: HirBlock? = chain_else
             if val chain_else_block = chain_else_opt:
-                return HirExpr(kind: HirExprKind.IfChain(converted_arms, Some(hir_float_slot_block_v1(chain_else_block, declared, lowering))), has_type_: value.has_type_, type_: value.type_, span: value.span)
-            return HirExpr(kind: HirExprKind.IfChain(converted_arms, None), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                return HirExpr(kind: HirExprKind.IfChain(converted_arms, Some(hir_float_slot_block_v1(chain_else_block, declared, lowering))), has_type_: node_typed, type_: node_type, span: value.span)
+            return HirExpr(kind: HirExprKind.IfChain(converted_arms, None), has_type_: node_typed, type_: node_type, span: value.span)
         case HirExprKind.MatchCase(scrutinee, match_arms):
             var converted_arms: [HirMatchArm] = []
             for arm in match_arms:
                 val match_arm: HirMatchArm = arm
                 converted_arms.push(HirMatchArm(pattern: match_arm.pattern, has_guard: match_arm.has_guard, guard: match_arm.guard, body: hir_float_slot_block_v1(match_arm.body, declared, lowering), span: match_arm.span))
-            return HirExpr(kind: HirExprKind.MatchCase(scrutinee, converted_arms), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            return HirExpr(kind: HirExprKind.MatchCase(scrutinee, converted_arms), has_type_: node_typed, type_: node_type, span: value.span)
         case _: ()
     match declared.kind:
         case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared, lowering)
@@ -1603,7 +1624,7 @@ impl HirLowering:
     # The value of a declared return slot: see `hir_float_slot_literal_v1`.
     fn float_slot_return_v1(value: HirExpr) -> HirExpr:
         if val declared = self.contextual_integer_return_type:
-            return hir_float_slot_literal_v1(value, declared, self)
+            return hir_float_slot_literal_v1(exists_result_typed_v1(value, declared), declared, self)
         value
 
     me validate_contextual_integer_tail(block: HirBlock, declared: HirType):

@@ -1,6 +1,7 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # Part of src/compiler/50.mir/mir_lowering_expr.spl: method calls, writeback, gpu intrinsics, array/tuple/set/const literals
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.{hir_expr_is_tuple_literal_v1}
 use compiler.mir._MirLoweringExpr.function_field_call.*
@@ -107,14 +108,6 @@ fn mir_text_parse_float_alias_v1(method: text) -> bool:
     """The interpreter's strict optional float parse arm (string.rs:
     "parse_float" | "parse_f64" | "parse_f64_safe" -> Some(f64) / None)."""
     method == "parse_f64" or method == "parse_float" or method == "parse_f64_safe"
-
-fn mir_option_api_method_name_v1(method: text) -> bool:
-    """Option's method surface (std Option + the MIR Option lowering)."""
-    val names: [text] = ["unwrap", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "unwrap_err",
-        "expect", "is_some", "is_none", "map", "map_or", "map_or_else", "and_then", "or",
-        "or_else", "xor", "filter", "ok_or", "ok_or_else", "take", "replace", "zip", "flatten",
-        "get_or_insert", "get_or_insert_with", "iter", "hash", "to_text"]
-    names.contains(method)
 
 # ============================================================================
 # Expression Lowering
@@ -1359,6 +1352,8 @@ impl MirLowering:
                             case _: ()
                 case HirTypeKind.Tuple(_):
                     return self.declared_tuple_key_v1(key_expr, local, Some(expected_key))
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                    return self.scalar_option_word_v1(local, true)
                 case _: ()
         local
 
@@ -1857,7 +1852,7 @@ impl MirLowering:
             var b_none_uw = self.builder
             b_none_uw.switch_to_block(none_block_uw)
             self.builder = b_none_uw
-            var panic_msg_uw = b_none_uw.emit_const_str(if method == "expect": "expect() failed: " else: "called `.unwrap()` on a nil Option")
+            var panic_msg_uw = b_none_uw.emit_const_str(if method == "expect": "expect() failed: " else: "unwrap called on None")
             if val message = expect_message:
                 self.builder = b_none_uw
                 panic_msg_uw = self.emit_interpolation_concat(panic_msg_uw, self.coerce_concat_operand(message))
@@ -1875,6 +1870,12 @@ impl MirLowering:
             # runtime value would make its readers decode it again.
             if uw_presence_bit < 0 and (is_erased_type_param_unwrap or self.is_runtime_value_local(some_val_uw.id) or self.option_unwrap_payload_is_erased_tagged_v1(receiver, receiver_local, inner_type_uw)):
                 self.mark_runtime_value_local(result_local_uw.id)
+            # A payload 3 is no nil in an `i64?` place.
+            elif not is_erased_type_param_unwrap:
+                if val int_payload = inner_type_uw:
+                    match int_payload.kind:
+                        case HirTypeKind.Int(_, _): self.remember_local_hir_type(result_local_uw.id, int_payload, 2, 0)
+                        case _: ()
             if unwraps_any:
                 self.mark_any_word_v1(result_local_uw)
             # An array-valued Option (`d.get(k)` over `[T]` values) unwraps to
@@ -3069,7 +3070,7 @@ impl MirLowering:
         copied slot-for-slot as already-tagged runtime values, so no
         per-element box/unbox. See
         doc/08_tracking/bug/mir_unresolved_method_call_merge_2026-08-22.md."""
-        val mg_other = self.lower_expr(mg_src)
+        val mg_other = self.open_operand_v1(mg_src, self.lower_expr(mg_src))
         # TEXT RECEIVER -> string concat, not array extend.
         # `collection_desugar.spl` rewrites `x = x + y` into `x.merge(y)` in the
         # FRONTEND, where no type information exists. Its
@@ -3198,6 +3199,11 @@ impl MirLowering:
         Pattern B only fires on effect-free places, so re-reading `x` inside
         the binary is harmless.
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
+        if self.option_inner_hir_type_for_local(dpm_receiver, dpm_recv).is_some():
+            # `x = x + y` with `x: T?` is `x += y`.
+            val dpm_rhs = self.open_operand_v1(dpm_src, self.lower_plain_operand_v1(dpm_src))
+            self.lower_assign(dpm_receiver, Some(HirAssignOp.Add), dpm_rhs, dpm_src.kind)
+            return dpm_recv
         var dpm_owner = self.binary_struct_owner(dpm_receiver, dpm_recv, "")
         if dpm_owner == "":
             if val dpm_ty = self.local_mir_type_of(dpm_recv):
@@ -3604,7 +3610,7 @@ impl MirLowering:
         struct receiver that `unwrap_optional_class_receiver_v1` could not open;
         fail closed instead of passing the Option box as `self` (bug
         native_optional_struct_method_gets_option_box_2026-12-23)."""
-        if mir_option_api_method_name_v1(method): return false
+        if hir_option_method_name_v1(method): return false
         val found_type: HirType? = self.receiver_declared_or_result_type(receiver, receiver_local)
         if val receiver_type = found_type:
             match receiver_type.kind:
@@ -3630,7 +3636,7 @@ impl MirLowering:
         # Option's own API stays Option-owned even when `C` declares a
         # same-named method: an Option call the Option lowering does not
         # cover must keep failing closed, not silently become `C.method`.
-        if mir_option_api_method_name_v1(method): return None
+        if hir_option_method_name_v1(method): return None
         val found_type: HirType? = self.receiver_declared_or_result_type(receiver, receiver_local)
         if val receiver_type = found_type:
             match receiver_type.kind:
@@ -3993,6 +3999,13 @@ impl MirLowering:
             return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup")
         if method == DEFER_CLEANUP_END_METHOD:
             return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup_end")
+        if not hir_option_method_name_v1(method):
+            # `x.to_string()` on an `i64?` is a method of the number; a function
+            # `show(x: i64?)` called as `x.show()` gets the option.
+            val number_receiver = self.opened_number_v1(receiver)
+            if number_receiver.is_some() and self.symbols.lookup_function(method).is_none():
+                val number: HirExpr = number_receiver.unwrap()
+                return self.lower_method_call(number, method, args, resolution, static_receiver_name_hint, static_receiver_symbol_hint, bracket_slice)
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
         # bracket_slice (HirExpr flag, set only for the bracket form `x[a:b]`)
         # lowers exactly like `.slice` except that a TEXT receiver is cut by
@@ -5120,6 +5133,8 @@ impl MirLowering:
                         val empty = b_empty.emit_binop(MirBinOp.Eq, mir_operand_copy(result_local), mir_operand_const_int(0), MirType.bool())
                         self.builder = b_empty
                         return empty
+                    # A length of 3 is no nil in an `i64?` place.
+                    self.remember_local_hir_type(result_local.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
                     return result_local
                 return receiver_local
 
@@ -5603,7 +5618,7 @@ impl MirLowering:
                 self.struct_value_syms[result_local.id] = self.struct_value_syms[present_local.id]
             elif self.struct_value_syms.contains(default_local.id):
                 self.struct_value_syms[result_local.id] = self.struct_value_syms[default_local.id]
-            var joined_result = self.join_untyped_optional_arms(result_local, get_or_arms)
+            var joined_result = self.join_untyped_optional_arms(result_local, get_or_arms, false)
             if joined_result.id == result_local.id:
                 joined_result = self.join_untyped_text_arms_v1(result_local, get_or_arms)
             return joined_result
@@ -8716,7 +8731,7 @@ impl MirLowering:
         if val expected = element_context:
             elem_type = self.lower_type(expected)
         if val slot = slot_element:
-            if self.is_scalar_optional_type(slot) or self.native_trait_value_type(slot):
+            if self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot) or self.native_trait_value_type(slot):
                 elem_type = MirType.i64()
                 inferred_element_hir = slot
                 observed_element_hir = true
@@ -10573,7 +10588,7 @@ impl MirLowering:
         b_none.switch_to_block(none_block)
         self.builder = b_none
         if plain:
-            self.emit_runtime_panic_unreachable(if access_index != None: "get out of range" else: "{method} on empty array")
+            self.emit_runtime_panic_unreachable(if method == "get" or method == "at": "get out of range" else: "{method} on empty array")
         else:
             val nil_local = b_none.emit_const_int(3)
             self.builder = b_none

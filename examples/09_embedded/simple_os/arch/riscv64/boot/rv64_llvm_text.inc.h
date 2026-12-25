@@ -1,7 +1,7 @@
 #ifndef SIMPLEOS_RV64_LLVM_TEXT_INC_H
 #define SIMPLEOS_RV64_LLVM_TEXT_INC_H
 
-/* Included after the RV64 runtime core. LLVM passes both tagged strings and
+/* Included by rv64_codegen_calls.inc.h. LLVM passes both tagged strings and
  * raw literals. A borrowed rt_interp_cstr pointer into either bump arena
  * retains its owner's counted length, including embedded NUL bytes. */
 typedef struct {

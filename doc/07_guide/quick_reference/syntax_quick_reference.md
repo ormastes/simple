@@ -920,6 +920,10 @@ Ada
 Anonymous
 ```
 
+A cast binds before `??`: `a as T ?? b` is `(a as T) ?? b` for every type form.
+A cast type therefore cannot end in `??`: `x as T??` is not a cast to a double
+optional. A type annotation keeps `T??`.
+
 ### Nested Optional Access
 
 The interpreter example checks a complete chain, an absent intermediate
@@ -1030,6 +1034,17 @@ if val name = input.?:
 
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
+
+# In a place declared bool (also a `-> bool` result) it asks whether the value is
+# present, also as an arm
+val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
+# (an empty list or dict is absent for `.?`, also inside Some)
+# Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
+# bool or write `.is_some()`. `bool?` beside bool is a `bool?`, with a warning.
+# Beside `nil` the value is a `T?`: `val x = if ready: 3 else: nil` is an `i64?`.
+# The robust and critical profiles want that type written (E-OPT-JOIN).
+# Beside another type (`i64?` beside 0.5, `i32?` beside an i64) it is E-OPT-JOIN in
+# every profile: declare the type of the place. A number literal that fits is fine.
 
 # Still works in boolean context (truthiness of T?)
 if str.?:                     # truthy if non-None, non-empty
@@ -1478,6 +1493,21 @@ val {name, age} = person
 ---
 
 ## Control Flow
+
+### A `{` After a Name in a Condition (2026-12-26)
+
+In the condition of `if`, `elif`, `while` and `if val`, a `{` after a name does
+not open a struct literal; it opens the branch (`if flag { ... }`). To compare
+with a brace literal there, put it in parentheses:
+
+```text
+if p == (Pt { x: 1 }):
+    ...
+```
+
+Inside `( )`, `[ ]`, call arguments, an index and a dict literal the literal
+reads as everywhere else. The seed has the same rule; the parenthesised form
+above was run on the seed interpreter only.
 
 ### If/Else
 

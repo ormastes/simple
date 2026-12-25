@@ -1,0 +1,68 @@
+"""Reproducer for selfhosted_parser_cast_swallows_coalesce_2026-12-25:
+`a as T ?? b` must parse as `(a as T) ?? b` instead of swallowing `??` as a
+double-optional type suffix `T??` and leaving `b` unparsed."""
+use std.spec.{describe, it, expect, step}
+use compiler.core.parser.{parser_init, parser_get_errors, par_kind_get}
+use compiler.core.parser_expr.{parse_expr}
+use compiler.core.ast.{EXPR_NULL_COALESCE, EXPR_CAST, EXPR_IDENT, expr_get_tag, expr_get_left, expr_get_right, expr_get_str, expr_get_int}
+use compiler.core.types.{TYPE_I64, TYPE_OPTION_I64, TYPE_ARRAY_I64, TYPE_NAMED_BASE}
+use compiler.core.tokens.{TOK_EOF}
+
+fn parse_cast_coalesce(src: text) -> i64:
+    parser_init(src)
+    parse_expr()
+
+describe "self-hosted parser cast followed by null-coalesce":
+    it "parses `a as i64 ?? b` as `(a as i64) ?? b` with no leftover tokens":
+        step("Parse `a as i64 ?? b` with parse_expr()")
+        val node = parse_cast_coalesce("a as i64 ?? b")
+        expect(parser_get_errors().len()).to_equal(0)
+        expect(par_kind_get()).to_equal(TOK_EOF)
+        expect(expr_get_tag(node)).to_equal(EXPR_NULL_COALESCE)
+        val lhs = expr_get_left(node)
+        val rhs = expr_get_right(node)
+        expect(expr_get_tag(lhs)).to_equal(EXPR_CAST)
+        expect(expr_get_str(expr_get_left(lhs))).to_equal("a")
+        expect(expr_get_int(lhs)).to_equal(TYPE_I64)
+        expect(expr_get_tag(rhs)).to_equal(EXPR_IDENT)
+        expect(expr_get_str(rhs)).to_equal("b")
+
+    it "parses `a as i64? ?? b` as `(a as i64?) ?? b`":
+        step("Parse optional cast target directly before `??`")
+        val node = parse_cast_coalesce("a as i64? ?? b")
+        expect(parser_get_errors().len()).to_equal(0)
+        expect(par_kind_get()).to_equal(TOK_EOF)
+        expect(expr_get_tag(node)).to_equal(EXPR_NULL_COALESCE)
+        val lhs = expr_get_left(node)
+        expect(expr_get_tag(lhs)).to_equal(EXPR_CAST)
+        expect(expr_get_int(lhs)).to_equal(TYPE_OPTION_I64)
+        expect(expr_get_str(expr_get_right(node))).to_equal("b")
+
+    it "parses `a as Foo ?? b` without swallowing `??` into Foo":
+        step("Parse named-type cast directly before `??`")
+        val node = parse_cast_coalesce("a as Foo ?? b")
+        expect(parser_get_errors().len()).to_equal(0)
+        expect(par_kind_get()).to_equal(TOK_EOF)
+        expect(expr_get_tag(node)).to_equal(EXPR_NULL_COALESCE)
+        val lhs = expr_get_left(node)
+        expect(expr_get_tag(lhs)).to_equal(EXPR_CAST)
+        expect(expr_get_int(lhs) >= TYPE_NAMED_BASE).to_equal(true)
+        expect(expr_get_str(expr_get_right(node))).to_equal("b")
+
+    it "parses `a as [i64] ?? b` and `a as Option<i64> ?? b`":
+        step("Parse array and generic cast targets before `??`")
+        val arr_node = parse_cast_coalesce("a as [i64] ?? b")
+        expect(parser_get_errors().len()).to_equal(0)
+        expect(par_kind_get()).to_equal(TOK_EOF)
+        expect(expr_get_tag(arr_node)).to_equal(EXPR_NULL_COALESCE)
+        expect(expr_get_tag(expr_get_left(arr_node))).to_equal(EXPR_CAST)
+        expect(expr_get_int(expr_get_left(arr_node))).to_equal(TYPE_ARRAY_I64)
+        expect(expr_get_str(expr_get_right(arr_node))).to_equal("b")
+
+        val opt_node = parse_cast_coalesce("a as Option<i64> ?? b")
+        expect(parser_get_errors().len()).to_equal(0)
+        expect(par_kind_get()).to_equal(TOK_EOF)
+        expect(expr_get_tag(opt_node)).to_equal(EXPR_NULL_COALESCE)
+        expect(expr_get_tag(expr_get_left(opt_node))).to_equal(EXPR_CAST)
+        expect(expr_get_int(expr_get_left(opt_node))).to_equal(TYPE_OPTION_I64)
+        expect(expr_get_str(expr_get_right(opt_node))).to_equal("b")
