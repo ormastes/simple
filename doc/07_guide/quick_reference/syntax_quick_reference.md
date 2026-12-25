@@ -1338,6 +1338,8 @@ val inc = partial1(add, 1)           # partial1(f, a) → \b: f(a, b)
 (`val j = x`) or drop the pattern; use `T?` + `if val j = x:` when absence is real.
 The same holds for `if val x = e` and `while val x = e` on a plain value
 (`warning[SPL-PAT-001]`, later an error).
+`if val x = a and b:` is refused: the value would be the truth value `a and b`.
+Write `if val x = a:` and test `b` inside.
 `text.index_of` returns `i64` (`-1` on miss), not an Option.
 
 ### Basic Match
