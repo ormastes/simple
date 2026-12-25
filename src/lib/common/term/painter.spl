@@ -1,0 +1,88 @@
+#![allow(primitive_api)] # Rows, columns and packed cells are integers and modes are flags, so that drawing allocates nothing
+# Finds what a renderer has to draw again.
+#
+# The painter remembers what was drawn. next() returns one run of cells of one
+# row and one style that look different now, so the work of a renderer follows
+# the changes, not the amount of output: rows that scroll by between two frames
+# cost nothing.
+#
+#     while painter.next(screen):
+#         draw painter.run_row, run_from, run_to, run_style, painter.run_text(screen)
+
+use std.common.term.cell.{CELL_CONTINUATION}
+use std.common.term.grid.{GRID_MAX_COLS, GRID_MAX_ROWS}
+use std.common.term.screen.{TerminalScreen}
+
+fn _unknown() -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < GRID_MAX_COLS * GRID_MAX_ROWS:
+        out.push(-1)
+        i = i + 1
+    out
+
+pub class TerminalPainter:
+    glyphs: [i64]
+    styles: [i64]
+    row: i64                                  # where the search goes on
+    col: i64
+    run_row: i64
+    run_from: i64
+    run_to: i64                               # one past the last column
+    run_style: i64
+
+    static fn new() -> TerminalPainter:
+        TerminalPainter(glyphs: _unknown(), styles: _unknown(), row: 0, col: 0, run_row: 0, run_from: 0, run_to: 0,
+            run_style: 0)
+
+    # Draw everything again, after the window was covered or resized.
+    me forget(mut screen: TerminalScreen):
+        var i = 0
+        while i < self.glyphs.len():
+            self.glyphs[i] = -1
+            i = i + 1
+        self.row = 0
+        self.col = 0
+        screen.grid.touch_all()
+
+    # False when all is drawn; the next call starts a new frame.
+    me next(mut screen: TerminalScreen) -> bool:
+        screen.grid.spread_dirty()
+        while self.row < screen.grid.rows:
+            if self._next_in_row(screen):
+                return true
+            screen.grid.clean(self.row)
+            self.row = self.row + 1
+            self.col = 0
+        self.row = 0
+        false
+
+    me _next_in_row(screen: TerminalScreen) -> bool:
+        val end = if screen.grid.dirty_to[self.row] < screen.grid.cols: screen.grid.dirty_to[self.row] else: screen.grid.cols
+        val base = screen.grid.view_slot(self.row) * screen.grid.stride
+        val drawn = self.row * GRID_MAX_COLS
+        var at = if self.col > screen.grid.dirty_from[self.row]: self.col else: screen.grid.dirty_from[self.row]
+        while at < end and self.glyphs[drawn + at] == screen.grid.glyphs[base + at] and
+            self.styles[drawn + at] == screen.grid.styles[base + at]:
+            at = at + 1
+        if at >= end:
+            return false
+        if at > 0 and screen.grid.glyphs[base + at] == CELL_CONTINUATION:
+            at = at - 1                       # a wide character is drawn as a whole
+        self.run_row = self.row
+        self.run_from = at
+        self.run_style = screen.grid.styles[base + at]
+        while at < end and screen.grid.styles[base + at] == self.run_style and
+            (at <= self.run_from + 1 or self.glyphs[drawn + at] != screen.grid.glyphs[base + at] or
+            self.styles[drawn + at] != self.run_style):
+            self.glyphs[drawn + at] = screen.grid.glyphs[base + at]
+            self.styles[drawn + at] = self.run_style
+            at = at + 1
+        self.run_to = at
+        self.col = at
+        true
+
+    fn run_text(screen: TerminalScreen) -> text:
+        screen.grid.slot_text(screen.grid.view_slot(self.run_row), self.run_from, self.run_to)
+
+export TerminalPainter

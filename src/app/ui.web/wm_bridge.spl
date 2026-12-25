@@ -10,8 +10,8 @@ use common.ui.widget.{UITree, UIEvent}
 use common.ui.capability.{Capability}
 use common.ui.capability_policy.{require_for_window}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB, ui_surface_kind_is_native_host, ui_surface_kind_supports_embedded_surface}
-use common.ui.window.{WindowManager}
-use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer, shared_wm_dispatch_translation}
+use common.ui.window.{WindowManager, WindowInfo}
+use common.ui.window_scene.{SharedWmScene, SharedWmRect, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer_on_chrome, shared_wm_dispatch_translation}
 use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty, wm_runtime_apply_command, wm_runtime_command_from_shared_dispatch}
 use common.ui.access.{ui_access_canonical_id, ui_access_resolve_action_name}
 use common.ui.builder.{column, label, button, build_tree_with_title, with_width, with_height}
@@ -20,7 +20,8 @@ use common.window_protocol.window_protocol.{WmInputEvent, WmCreateRequest, WmClo
 use common.window_protocol.geometry.{WindowId, Point, Size}
 use app.ui.web.host_adapter_contract.{HOST_NATIVE_EVENT_SOURCE}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
-use common.ui.wm_chrome_theme.{active_wm_theme_id}
+use common.ui.wm_chrome_theme.{active_wm_theme_id, wm_chrome_theme_revision}
+use common.ui.widget_store_ops.{widget_layout_revision}
 use app.ui.web.taskbar_runtime.{
     host_taskbar_runtime_is_enabled,
     host_taskbar_runtime_taskbar_model,
@@ -388,7 +389,8 @@ impl WmBridge:
         val taskbar = host_taskbar_runtime_taskbar_model(self.session)
         # One chrome dispatch per event, shared by the command, the translation
         # and the shell-state update (each used to recompute it).
-        val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
+        val chrome = shared_wm_scene_chrome(scene, 1000, "host", 2, taskbar.pinned.len() + taskbar.running.len())
+        val dispatch = shared_wm_dispatch_pointer_on_chrome(scene, chrome, taskbar, x, y, normalized_button, normalized_kind)
         val command = wm_runtime_command_from_shared_dispatch(dispatch)
         val translation = shared_wm_dispatch_translation(scene, x, y, "cpu", dispatch)
         self.runtime_state = wm_runtime_apply_command(self.runtime_state, command)
@@ -409,11 +411,11 @@ impl WmBridge:
         elif normalized_kind == "up":
             self.pointer_lane.press_origin = ""
         val release_origin = if press_origin == "": "none" else: press_origin
-        val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, taskbar.pinned.len() + taskbar.running.len(), x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
+        val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, chrome.content_area, x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
         self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target} {content}"
         Ok(self.last_loop_marker)
 
-    fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, taskbar_count: i32, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
+    fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, content_area: SharedWmRect, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
         """Route a pointer event into the content of the window under it.
 
         A button-down reaches content only when the chrome dispatcher treated
@@ -429,7 +431,6 @@ impl WmBridge:
             return none
         if kind != "down" and kind != "up" and kind != "move" and kind != "wheel":
             return none
-        val content_area = shared_wm_scene_chrome(scene, 1000, "host", 2, taskbar_count).content_area
         val route = shared_wm_route_content_pointer(scene, content_area, x, y, 1000)
         if not route.routed:
             return none
@@ -471,7 +472,9 @@ impl WmBridge:
             if binding.is_none():
                 return Err(AuthError.Forbidden)
             # host_taskbar_runtime_focus activates every surface except the
-            # native-host ones, so activating here too would do it twice.
+            # native-host ones, so activating here too would do it twice. When it
+            # returns an error the active surface stays as it was: a refused
+            # focus changes nothing.
             if ui_surface_kind_is_native_host(binding.surface_kind):
                 self.session.set_active_surface(binding.surface_id)
             match host_taskbar_runtime_focus(self.session, binding.surface_id):
@@ -618,7 +621,35 @@ fn _host_wm_normalize_pointer_kind(kind: text) -> text:
         return "wheel"
     kind
 
+struct _HostWmSceneCache:
+    layout_revision: i64
+    binding_revision: i64
+    roots_revision: i64
+    theme_revision: i64
+    scene: SharedWmScene
+
+# Zero or one element (same idiom as wm_chrome_theme.spl). The bridge is
+# rebuilt per frame, so the scene cannot be kept on it.
+var _host_wm_scene_cache: [_HostWmSceneCache] = []
+
 fn _host_wm_scene_from_session(session: UISession, width: i32, height: i32) -> SharedWmScene:
+    """Windows of the session for pointer routing: geometry, stacking and
+    identity, with `tree` left empty. Reused until one of its inputs changes:
+    root node props, bindings or stacking, open surfaces and their roots, the
+    chrome theme or the size."""
+    val layout_revision = widget_layout_revision()
+    val binding_revision = session.window_surfaces.revision
+    val roots_revision = session.surfaces.roots_revision
+    val theme_revision = wm_chrome_theme_revision()
+    if _host_wm_scene_cache.len() > 0:
+        val c = _host_wm_scene_cache[0]
+        if c.layout_revision == layout_revision and c.binding_revision == binding_revision and c.roots_revision == roots_revision and c.theme_revision == theme_revision and c.scene.width == width and c.scene.height == height:
+            return c.scene
+    val scene = _host_wm_build_scene(session, width, height)
+    _host_wm_scene_cache = [_HostWmSceneCache(layout_revision: layout_revision, binding_revision: binding_revision, roots_revision: roots_revision, theme_revision: theme_revision, scene: scene)]
+    scene
+
+fn _host_wm_build_scene(session: UISession, width: i32, height: i32) -> SharedWmScene:
     var manager = WindowManager.new()
     for binding in session.window_surfaces.bindings:
         val tree = session.get_surface(binding.surface_id)
@@ -627,11 +658,17 @@ fn _host_wm_scene_from_session(session: UISession, width: i32, height: i32) -> S
             # with one node lookup instead of re-resolving the surface per prop.
             val root = tree.root_node()
             val geo = if root.id == "": ["", "", "", ""] else: root.get_props(["x", "y", "width", "height"])
-            val x = _i32_or(geo[0], 80)
-            val y = _i32_or(geo[1], 64)
-            val w = _i32_or(geo[2], 640)
-            val h = _i32_or(geo[3], 420)
-            val _ = manager.open_window(binding.surface_id, binding.title, x, y, w, h, tree)
+            # No tree: its tokens can change without any of the cache keys, and
+            # pointer routing reads only geometry.
+            val _ = manager.open_info(WindowInfo(
+                id: binding.surface_id,
+                title: binding.title,
+                html: "",
+                x: _i32_or(geo[0], 80),
+                y: _i32_or(geo[1], 64),
+                width: _i32_or(geo[2], 640),
+                height: _i32_or(geo[3], 420)
+            ))
     shared_wm_scene_from_window_manager(manager, session.window_surfaces, width, height)
 
 fn _surface_text_prop(session: UISession, surface_id: text, root_id: text, key: text) -> text:

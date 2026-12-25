@@ -1,0 +1,106 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+"""A `unit` or `newtype` value cast to its number gives the number.
+
+The value is a record with the one field `value`; `d as i64` handed out the address of that record in
+native code and was refused by the interpreter. `x as U` now reads the field, as `x.value` does.
+Bug: `native_newtype_value_is_record_or_word_2026-12-24`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val DECLARATIONS: text = "newtype Dist = i64\nunit Len: i64\nunit Ratio: f64\nnewtype Name = text\n"
+
+val BODY: text = r"""
+struct Box:
+    n: i64
+    d: Dist
+
+fn of_param(d: Dist) -> i64:
+    d as i64
+
+fn made(n: i64) -> Len:
+    Len(value: n)
+
+fn shown() -> text:
+    val local = Dist(6)
+    val cast_in = 5 as Dist
+    val box = Box(n: 1, d: Dist(4))
+    val lens: [Len] = [Len(value: 2), Len(value: 3)]
+    val ratio = Ratio(value: 2.5)
+    val name = Name(value: "ab")
+    val some: Dist? = Some(Dist(0))
+    var opened = "absent"
+    if val present = some:
+        opened = "{present as i64}"
+    val table: Dict<Dist, i64> = {Dist(8): 1}
+    var keys = ""
+    for key in table.keys():
+        keys = keys + "{key as i64}"
+    "{of_param(Dist(7))} {local as i64} {cast_in as i64} {made(9) as i64} {box.d as i64} {lens[1] as i64} {local as f64} {ratio as f64} {ratio as i64} {name as text} {opened} {keys} {(local as Dist) as i64}"
+"""
+
+val EXPECTED: text = "7 6 5 9 4 3 6.0 2.5 2 ab 0 8 6"
+
+val PORT: text = "unit Port: i64 as pt in 1..=65535\n\nfn round(raw: i64) -> i64:\n    (raw as Port) as i64\n"
+val BIG: text = "unit Big: u64\n\nfn wide(b: Big) -> f64:\n    b as f64\n"
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_cast.spl", "unit_cast", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_cast.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn core_interpreted(source: text) -> text:
+    val result = core_interpret(source, "unit_cast_core.spl")
+    val problem = eval_get_error()
+    if problem != "": problem else: val_get_int(result).to_text()
+
+describe "a unit or newtype value cast to its underlying type":
+    it "gives the field in the interpreter":
+        expect(interpreted(DECLARATIONS + BODY + "\nfn main() -> text:\n    shown()\n")).to_equal(EXPECTED)
+
+    it "checks the range on the way in, in the interpreter":
+        expect(interpreted(PORT + "\nfn main() -> text:\n    \"\{round(80)}\"\n")).to_equal("80")
+        expect(interpreted(PORT + "\nfn main() -> text:\n    \"\{round(70000)}\"\n")).to_contain("SPL-UNIT-005: value 70000 ")
+
+    it "keeps an unsigned value above the signed range, in the interpreter":
+        expect(interpreted(BIG + "\nfn main() -> text:\n    \"\{wide(Big(value: 9223372036854775808)) > 0.0}\"\n")).to_equal("true")
+
+    it "gives the field in the core interpreter":
+        expect(core_interpreted("unit FreeBytes: i64 as fbytes\nval b = 12_fbytes\nb as i64\n")).to_equal("12")
+        expect(core_interpreted("newtype Dist = i64\nfn word(d: Dist) -> i64:\n    d as i64\nword(Dist(6))\n")).to_equal("6")
+
+    if host_os() != "linux":
+        skip("gives the field natively", "the link line uses Linux linker flags")
+    else:
+        it "gives the field natively":
+            expect(native_program_output(DECLARATIONS + BODY + "\nfn main() -> i64:\n    print shown()\n    0\n", "unit_cast_own")).to_equal(EXPECTED + "\n")
+
+        it "gives the field natively for a unit of another module":
+            expect(native_modules_output(["distances", "cast_user"], [DECLARATIONS,
+                "use distances.\{Dist, Len, Ratio, Name\}\n" + BODY + "\nfn main() -> i64:\n    print shown()\n    0\n"], "unit_cast_imported")).to_equal(EXPECTED + "\n")
+
+        it "checks the range on the way in, natively":
+            expect(native_program_output(PORT + "\nfn main() -> i64:\n    print \"\{round(80)}\"\n    0\n", "unit_cast_in_range")).to_equal("80\n")
+            expect(native_program_output(PORT + "\nfn main() -> i64:\n    print \"\{round(70000)}\"\n    0\n", "unit_cast_out_of_range")).to_contain("SPL-UNIT-005")
+
+        it "keeps an unsigned value above the signed range, natively":
+            expect(native_program_output(BIG + "\nfn main() -> i64:\n    print \"\{wide(Big(value: 9223372036854775808)) > 0.0}\"\n    0\n", "unit_cast_unsigned")).to_equal("true\n")
