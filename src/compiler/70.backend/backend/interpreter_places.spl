@@ -8,7 +8,7 @@ use compiler.hir.hir_types.{HirType, MethodResolution, HirTypeKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1, backend_value_string_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1, backend_value_result_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
@@ -95,6 +95,18 @@ fn interp_changed_base(place: HirExpr) -> HirExpr?:
             if interp_method_hands_back_receiver(method): Some(base) else: None
         case _: None
 
+fn interp_end_element_base(place: HirExpr) -> HirExpr?:
+    """`rows` for `rows.last()` and `rows.first()`."""
+    match place.kind:
+        case HirExprKind.MethodCall(base, method, args, MethodResolution.Unresolved):
+            if args.len() == 0 and (method == "last" or method == "first"): Some(base) else: None
+        case _: None
+
+fn interp_is_last_call(place: HirExpr) -> bool:
+    match place.kind:
+        case HirExprKind.MethodCall(_, method, _, _): method == "last"
+        case _: false
+
 fn interp_with_base(place: HirExpr, base: HirExpr) -> HirExpr:
     match place.kind:
         case HirExprKind.Unwrap(_): interp_hir_expr_with_kind(place, HirExprKind.Unwrap(base))
@@ -104,7 +116,7 @@ fn interp_with_base(place: HirExpr, base: HirExpr) -> HirExpr:
 
 fn interp_method_hands_back_receiver(method: text) -> bool:
     match method:
-        case "push" | "append" | "insert" | "extend" | "clear" | "reverse" | "sort" | "set" | "write_span" | "fill_span": true
+        case "push" | "append" | "insert" | "extend" | "clear" | "reverse" | "sort" | "set" | "fill" | "sort_by" | "write_span" | "fill_span": true
         case _: false
 
 fn interp_place_root_runs_code(place: HirExpr) -> bool:
@@ -156,7 +168,7 @@ fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
     `match`, `??`) are not temporaries: dropping their write would be silent."""
     match receiver:
         case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.Binary(_, _, _): true
-        case HirExprKind.Call(_, _, _) | HirExprKind.StaticCall(_, _, _, _): true
+        case HirExprKind.Call(_, _, _) | HirExprKind.StaticCall(_, _, _, _) | HirExprKind.Comprehension(_, _, _): true
         # A user method hands back a value of its own, whatever its name.
         case HirExprKind.MethodCall(_, _, _, MethodResolution.InstanceMethod(_, _) | MethodResolution.TraitMethod(_, _) | MethodResolution.FreeFunction(_)): true
         case HirExprKind.MethodCall(base, method, _, _): interp_method_gives_temporary(base, method)
@@ -390,7 +402,8 @@ impl InterpreterBackendImpl:
                 if val base = interp_opened_base(e):
                     val opened = self.eval_place_behind_call(base, ctx)?
                     return Ok(EvaluatedIndexArgument(value: interp_open_present(opened.value, e.span)?, place: interp_with_base(e, opened.place)))
-                Ok(EvaluatedIndexArgument(value: self.deref_value(self.eval_expr(e, ctx)?, ctx), place: e))
+                val handed_on: Value = self.deref_value(self.eval_expr(e, ctx)?, ctx)
+                Ok(EvaluatedIndexArgument(value: handed_on, place: self.copyout_list_call_place(e, ctx) ?? e))
 
     fn eval_computed_index_arg(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
         if interp_place_behind_call(e):
@@ -1075,6 +1088,9 @@ impl InterpreterBackendImpl:
             case _:
                 if val opened = interp_opened_base(place):
                     return Ok(interp_with_base(place, self.pin_place_root(opened, ctx)?))
+                # `rows.last()!.add(1)`: the element is a place of `rows`.
+                if val element = self.copyout_list_call_place(place, ctx):
+                    return Ok(element)
                 val root = self.eval_expr(place, ctx)?
                 val name = if interp_receiver_is_temporary(place.kind): INTERP_TEMP_ROOT else: INTERP_HELD_ROOT
                 ctx.env.define(name, root)
@@ -1091,10 +1107,15 @@ impl InterpreterBackendImpl:
         self.assign_compound_place(pinned, op, value, ctx, span)
 
     fn store_opened_place(opt_place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
-        """Store through `o!`: `o` keeps its form, Some(..) or the bare value."""
+        """Store through `o!`: `o` keeps its form, Ok(..), Some(..) or the bare value."""
         val held = self.eval_expr(opt_place, ctx)?
         match held:
-            case Value.Result(_, _) | Value.Object(_):
+            case Value.Result(ok, _):
+                if ok.is_none():
+                    return Err(BackendError.runtime_error("unwrap of Err", Some(span)))
+                val no_error: Value? = None
+                self.store_place(opt_place, backend_value_result_v1(Some(value), no_error), ctx, span)
+            case Value.Object(_):
                 Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
             case Value.Option(_):
                 self.store_place(opt_place, backend_value_option_v1(Some(value)), ctx, span)

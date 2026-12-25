@@ -1,0 +1,183 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+"""Operators on `unit` and `newtype` values work on the field, equally in the interpreter and natively.
+
+`+` and `-` of one unit, and a unit times or divided by a number, give the unit. The product and the
+quotient of two units give the declared derived unit, else the number; a `newtype` keeps its own
+operators. An ordering compares the fields. Everything else on a unit is refused. Native code used to
+work on the addresses of the two records.
+Bug: `native_newtype_value_is_record_or_word_2026-12-24`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val UNITS: text = "unit Dist: i64 as dd\nunit Secs: i64 as ss\nunit Speed = Dist / Secs\nunit Area = Dist * Dist\nunit Temp: f64\nunit Small: u8\nunit Big: u64\nnewtype Count = i64\n"
+
+val BODY: text = r"""
+fn order(a: Dist, b: Dist) -> text:
+    "{a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}"
+
+fn whole(a: Dist, b: Dist) -> text:
+    val sum = a + b
+    val less = a - b
+    val twice = a * 2
+    val mirrored = 2 * a
+    val half = a / 2
+    val area = a * b
+    "{sum.value} {less.value} {twice.value} {mirrored.value} {half.value} {area.value} {a / b}"
+
+fn floats(a: Temp, b: Temp) -> text:
+    val sum = a + b
+    val twice = a * 2.0
+    "{sum.value} {twice.value} {a * b} {a / b} {a < b} {a >= b}"
+
+fn counts(a: Count, b: Count) -> text:
+    val sum = a + b
+    val product = a * b
+    val ratio = a / b
+    val twice = a * 2
+    "{sum.value} {product.value} {ratio.value} {twice.value} {a < b} {a <= b} {a > b} {a >= b}"
+
+struct Leg:
+    n: i64
+    length: Dist
+
+var total = Dist(value: 100)
+
+fn changed(by: Dist) -> text:
+    var walked = Dist(value: 1)
+    walked += by
+    walked *= 3
+    walked = walked + by
+    var leg = Leg(n: 1, length: Dist(value: 20))
+    leg.length -= by
+    var steps: [Dist] = [Dist(value: 3), by]
+    steps[1] += steps[0]
+    var tally = Count(5)
+    tally += Count(6)
+    total += by
+    "{walked.value} {leg.length.value} {steps[1].value} {tally.value} {total.value}"
+
+fn shown() -> text:
+    val later = 2 as Dist
+    val sooner = 10 as Dist
+    val speed: Speed = sooner / (5 as Secs)
+    val steps: [Dist] = [Dist(value: 3), sooner]
+    val step = steps[0] + steps[1]
+    val high = Big(value: 9223372036854775808)
+    "{whole(sooner, later)} | {order(sooner, later)} | {order(later, later)} | {speed.value} {step.value} | {changed(later)} | {floats(10.0 as Temp, 2.5 as Temp)} | {counts(10 as Count, 2 as Count)} | {Small(value: 200) > Small(value: 100)} {high > Big(value: 1)}"
+"""
+
+val EXPECTED: text = "12 8 20 20 5 20 5 | false false true true false true | false true false true true false | 2 13 | 11 18 5 11 102 | 12.5 20.0 25.0 4.0 false true | 12 20 5 20 false false true true | true true"
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_operators.spl", "unit_operators", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_operators.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+# `a` and `b` are lengths of 10 and 3, `n` is the number 2, `s` two seconds.
+fn using(expression: text) -> text:
+    UNITS + "\nfn probe(a: Dist, b: Dist, n: i64, s: Secs, c: Count) -> text:\n    val r = " + expression + "\n    \"done\"\n"
+
+val REFUSED: [text] = ["a + n", "n - a", "n / a", "a % b", "a + s", "a < s", "a < n", "c + n", "c < n"]
+
+# A struct whose only field is `value` is no unit.
+val PLAIN: text = r"""
+struct Plain:
+    value: i64
+
+struct Own:
+    value: i64
+
+impl Own:
+    fn __add__(self, other: i64) -> Own:
+        Own(value: self.value + other * 100)
+    fn __lt__(self, other: Own) -> bool:
+        self.value > other.value
+
+impl Dist:
+    fn __mul__(self, other: i64) -> Dist:
+        Dist(value: self.value * other * 1000)
+
+fn owned(o: Own, p: Own, a: Dist, b: Dist) -> text:
+    val sum = o + 2
+    val long = a * 2
+    val area = a * b
+    "{sum.value} {o < p} {p < o} {long.value} {area.value}"
+"""
+
+val OWN_CALL: text = "owned(Own(value: 1), Own(value: 2), Dist(value: 3), Dist(value: 4))"
+val OWNED: text = "201 false true 6000 12"
+
+fn using_plain(expression: text) -> text:
+    PLAIN + "\nfn probe(a: Plain, b: Plain) -> text:\n    val r = " + expression + "\n    \"done\"\n"
+
+val REFUSED_PLAIN: [text] = ["a + b", "a / b", "a * 2", "2 * a", "a < b", "a >= b"]
+
+val PLAIN_CALL: text = "probe(Plain(value: 10), Plain(value: 5))"
+
+val CALL: text = "probe(Dist(value: 10), Dist(value: 3), 2, Secs(value: 2), Count(value: 4))"
+
+describe "operators on unit and newtype values":
+    it "work on the field in the interpreter":
+        expect(interpreted(UNITS + BODY + "\nfn main() -> text:\n    shown()\n")).to_equal(EXPECTED)
+
+    it "refuse a number beside a unit, and another unit, in the interpreter":
+        for expression in REFUSED:
+            expect(expression + ": " + interpreted(using(expression) + "\nfn main() -> text:\n    " + CALL + "\n")).to_contain(": error: invalid operands for ")
+
+    it "refuse a quotient of integers that is no integer, and a zero divisor, in the interpreter":
+        expect(interpreted(using("a / b") + "\nfn main() -> text:\n    " + CALL + "\n")).to_contain("SPL-UNIT-002")
+        expect(interpreted(using("a / (b - b)") + "\nfn main() -> text:\n    " + CALL + "\n")).to_contain("division by zero")
+
+    it "leave a plain struct with the field `value` alone in the interpreter":
+        for expression in REFUSED_PLAIN:
+            expect(expression + ": " + interpreted(UNITS + using_plain(expression) + "\nfn main() -> text:\n    " + PLAIN_CALL + "\n")).to_contain(": error: invalid operands for ")
+
+    it "leave an operator that a type declares itself to the type in the interpreter":
+        expect(interpreted(UNITS + PLAIN + "\nfn main() -> text:\n    " + OWN_CALL + "\n")).to_equal(OWNED)
+
+    if host_os() != "linux":
+        skip("work on the field natively", "the link line uses Linux linker flags")
+    else:
+        it "work on the field natively":
+            expect(native_program_output(UNITS + BODY + "\nfn main() -> i64:\n    print shown()\n    0\n", "unit_operators_own")).to_equal(EXPECTED + "\n")
+
+        it "work on the field natively for units of another module":
+            expect(native_modules_output(["measures", "measures_user"], [UNITS,
+                "use measures.\{Dist, Secs, Speed, Area, Temp, Small, Big, Count\}\n" + BODY + "\nfn main() -> i64:\n    print shown()\n    0\n"], "unit_operators_imported")).to_equal(EXPECTED + "\n")
+
+        it "refuse a number beside a unit, and another unit, natively":
+            for expression in REFUSED:
+                expect(expression + ": " + native_program_output(using(expression) + "\nfn main() -> i64:\n    print " + CALL + "\n    0\n", "unit_operators_refused")).to_contain("operator overload for struct")
+
+        it "refuse a quotient of integers that is no integer, and a zero divisor, natively":
+            expect(native_program_output(using("a / b") + "\nfn main() -> i64:\n    print " + CALL + "\n    0\n", "unit_operators_inexact")).to_contain("SPL-UNIT-002")
+            expect(native_program_output(using("a / (b - b)") + "\nfn main() -> i64:\n    print " + CALL + "\n    0\n", "unit_operators_zero")).to_contain("division by zero")
+
+        it "leave a plain struct with the field `value` alone natively":
+            for expression in REFUSED_PLAIN:
+                expect(expression + ": " + native_program_output(UNITS + using_plain(expression) + "\nfn main() -> i64:\n    print " + PLAIN_CALL + "\n    0\n", "unit_operators_plain")).to_contain("operator overload for struct")
+
+        it "leave an operator that a type declares itself to the type natively":
+            expect(native_program_output(UNITS + PLAIN + "\nfn main() -> i64:\n    print " + OWN_CALL + "\n    0\n", "unit_operators_self")).to_equal(OWNED + "\n")
+
+        it "work natively on a unit that the module does not name":
+            expect(native_modules_output(["measures", "roads", "traveller"], [UNITS,
+                "use measures.\{Dist\}\n\nfn road(n: i64) -> Dist:\n    Dist(value: n)\n",
+                "use roads.\{road\}\n\nfn main() -> i64:\n    val far = road(10) + road(4)\n    print \"\{far.value\} \{road(10) < road(4)\} \{road(10) as i64\}\"\n    0\n"], "unit_operators_unnamed")).to_equal("14 false 10\n")

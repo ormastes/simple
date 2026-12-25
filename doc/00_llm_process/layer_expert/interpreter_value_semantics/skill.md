@@ -293,3 +293,8 @@ value of that type carries `Name\u001fmodule` (`interp_type_identity`), as enum 
 `call_method_by_key` and `resolve_decl_fields_for_type`; cut the module off only for display. A name declared once stays
 plain, so its lookups keep the direct path. `index_owned_methods` finds the owner of a method from the type symbol of its impl
 block, so an impl under an import alias counts too. Spec: `test/01_unit/compiler/backend/interpreter_same_named_types_spec.spl`.
+
+A builtin array or dict method that changes its receiver must call `write_back` in its `case` of `interpreter_control.spl` and, if it
+hands the array back, stand in `interp_method_hands_back_receiver` (`interpreter_places.spl`). Without the first the change is lost
+without a message (`reverse`, `fill`, `sort_by`); without the second `a.fill(7).push(4)` loses the push. A stored value goes through
+`narrow_for_receiver`. Specs: `interpreter_array_reverse_spec.spl`, `interpreter_array_fill_sort_by_spec.spl`.
