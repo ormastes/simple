@@ -4,7 +4,8 @@ Verifies:
 1. H2 TLS connections also send sealed close_notify on close_h2_connection.
 2. Sending close_notify uses an isolated driver and never consumes completions
    queued for another connection on worker.driver.
-3. Forged TLS records trigger a fatal bad_record_mac(20) alert instead of
+3. A client whose socket takes nothing more does not hold up the worker.
+4. Forged TLS records trigger a fatal bad_record_mac(20) alert instead of
    close_notify, and only one alert is sent before socket close.
 """
 
@@ -16,8 +17,11 @@ use std.http_server.handler.{HandlerRegistry}
 use std.http_server.router.{AsyncRouter}
 use std.http_server.server.{build_default_pipeline}
 use std.http_server.types.{default_server_config}
+use std.http_server.worker.{send_last_bytes}
 use std.http_server.worker_owner.{Worker}
 use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_alert, tls12_gcm_seal_record}
 use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
@@ -74,6 +78,31 @@ describe "HTTP worker TLS close_notify prevention":
         other_srv.close()
         listener.close()
         worker.abort_start()
+
+    it "does not wait for a client whose socket takes nothing more":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val accepted = listener.accept().unwrap()
+        expect(accepted.enable_nonblocking().is_ok()).to_equal(true)
+        val filler = "x".repeat(1048576).bytes()
+        var driver = IoDriver.new()
+        var full = false
+        while not full:
+            val _op = driver.submit_send_span(accepted.fd, filler, 0, filler.len())
+            full = driver.poll_count(1, 20) == 0
+        driver.cancel_fd(accepted.fd)
+
+        val started = current_time_ms()
+        for _ in 0..100:
+            send_last_bytes(driver, accepted.fd, [1, 2, 3])
+        # A wait of 50 ms for each of them would be 5 seconds.
+        expect(current_time_ms() - started).to_be_less_than(4000)
+        expect(driver.registered_fds().len()).to_equal(0)
+        driver.close()
+
+        accepted.close()
+        peer.close()
+        listener.close()
 
     it "sends fatal bad_record_mac(20) once instead of close_notify on forged TLS record":
         var config = default_server_config()

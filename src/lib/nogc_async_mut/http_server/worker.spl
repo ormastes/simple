@@ -16,6 +16,22 @@ use std.tls.types.{ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_WARNING}
 export use std.nogc_async_mut.http_server.worker_owner.{Worker, WorkerResourceSnapshot}
 export use std.http_server.worker_wire.{build_gcm_explicit_nonce_hex, build_aead_aad_hex}
 
+# The last bytes of a connection, on a driver that nothing else uses: no
+# completion of another connection is taken. What the socket does not take at
+# once is lost; the worker does not wait for it.
+fn send_last_bytes(own_driver: IoDriver, fd: i64, data: [u8]):
+    var driver = own_driver
+    var sent = 0
+    while sent < data.len():
+        val _op = driver.submit_send_span(fd, data, sent, data.len() - sent)
+        if driver.poll_count(1, 0) == 0:
+            break
+        val taken = driver.poll_result(0)
+        if taken <= 0:
+            break
+        sent = sent + taken
+    driver.cancel_fd(fd)
+
 impl Worker:
     # ========================================================================
     # Async Handler Registry (per-fd typed job tracking)
@@ -174,7 +190,7 @@ impl Worker:
 
     @allow(primitive_api)  # reason: package-internal Worker TLS fd and RFC 5246 alert level/description octets matching close_connection
     pub(package) me send_tls_alert_and_drop_session(fd: i64, level: u8, description: u8):
-        """Send one sealed TLS 1.2 alert (RFC 5246 7.2) on an isolated driver and
+        """Send one sealed TLS 1.2 alert (RFC 5246 7.2) and
         drop the session so no second alert can follow on close."""
         if fd < 0 or not self.tls_sessions.contains_key(fd) or self.send_queues.contains_key(fd):
             return
@@ -185,19 +201,7 @@ impl Worker:
         val alert = tls_seal_alert_record(level, description, session)
         if alert.len() == 0:
             return
-        var alert_driver = IoDriver.new()
-        var sent = 0
-        while sent < alert.len():
-            val op_id = alert_driver.submit_send_span(fd, alert, sent, alert.len() - sent)
-            alert_driver.flush()
-            if alert_driver.poll_count(1, 50) == 0:
-                alert_driver.cancel(op_id)
-                break
-            val taken = alert_driver.poll_result(0)
-            if taken <= 0:
-                break
-            sent = sent + taken
-        alert_driver.close()
+        send_last_bytes(self.last_driver, fd, alert)
 
     pub(package) me close_connection(fd: i64):
         """Close a connection and remove from tracking (including TLS state).
