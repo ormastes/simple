@@ -23,6 +23,7 @@ compiler or stdlib). Enforced by `scripts/check-workspace-root-guard.shs`.
 | `ref_crypto` | Reference crypto implementations |
 | `tauri-live-bitmap` | Tauri live-bitmap capture harness (WKWebView snapshot backend) |
 | `tauri-shell` | Tauri 2 mobile/desktop shell (iOS + Android + desktop) — see `doc/07_guide/platform/mobile/tauri_mobile_guide.md` |
+| `theme-four-config` | Generator, contrast table and capture tools of the liquid/glass theme configs |
 | `web-render-backend` | Web rendering backend harness |
 | `workspace_confinement` | Native OS worker write-confinement helper (Linux Landlock ABI >= 3) |
 | `FILE.md` | This manifest |

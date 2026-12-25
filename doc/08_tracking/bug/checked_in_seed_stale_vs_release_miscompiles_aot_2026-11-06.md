@@ -1,6 +1,7 @@
 # Checked-in bootstrap seed is stale vs release/1.0.0 and silently miscompiles
 
-- **Status:** OPEN
+**Status:** OPEN, reopened 2026-12-25: no compiler binary is in git any more, but 37 scripts that call native-build do not check their seed.
+
 - **Filed:** 2026-11-06
 - **Severity:** high — every AOT emission produced by the checked-in seed is
   suspect; several days of lane evidence needed re-derivation after discovery.
