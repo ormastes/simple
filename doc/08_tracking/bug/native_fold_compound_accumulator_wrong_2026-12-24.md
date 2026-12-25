@@ -27,8 +27,21 @@ fold stands for: `var a = start`, then `a = body` for each element
 (`lower_array_fold_var_v1`, `fold_start_is_compound_v1` in
 `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`). The declaration
 and the assignment are the statements of a written loop, so the accumulator has
-what a variable of its type has. A callback with a `return` and a named function
-with such a start value are compile errors, as before for lists.
+what a variable of its type has. A named function with such a start value is a
+compile error, as before for lists. For a callback that can leave early, see below.
+
+### Correction, 2026-12-26: a callback with `return` or `?`
+
+The first form of the repair (db78fedf6eb) refused every such callback over a
+compound start value, and its description said these folds were wrong before.
+That is not so for integers: with an integer option or a tuple of integers as
+start, the lifted callback was right (`[1, 2, 3].fold(Some(0), \a, x: Some(a? + x))`
+printed 6, a `return a` in the callback printed 3 and `3 2`). The loop form has no
+place for the early exit, so these folds take the lifted callback again
+(`fold_callback_stays_v1`). Only a start value with text or a dictionary stays a
+compile error (`fold_start_bears_text_v1`): there the lifted callback printed an
+address or crashed. The right value for those needs the loop form to call the
+callback as a typed function; not done.
 
 Measured with the compiler sources on the seed (LLVM, C runtime), spec
 `test/01_unit/compiler/mir/list_callback_types_native_spec.spl`, fixture

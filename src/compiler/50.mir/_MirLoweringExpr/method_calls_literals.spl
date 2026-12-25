@@ -109,6 +109,18 @@ fn mir_text_parse_float_alias_v1(method: text) -> bool:
     "parse_float" | "parse_f64" | "parse_f64_safe" -> Some(f64) / None)."""
     method == "parse_f64" or method == "parse_float" or method == "parse_f64_safe"
 
+fn fold_type_bears_text_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Str: true
+        case HirTypeKind.Dict(_, _): true
+        case HirTypeKind.Optional(inner): fold_type_bears_text_v1(inner)
+        case HirTypeKind.Tuple(members):
+            for member in members:
+                if fold_type_bears_text_v1(member):
+                    return true
+            false
+        case _: false
+
 fn mir_option_api_method_name_v1(method: text) -> bool:
     """Option's method surface (std Option + the MIR Option lowering)."""
     val names: [text] = ["unwrap", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "unwrap_err",
@@ -7640,11 +7652,14 @@ impl MirLowering:
                         val fold_init_raw = self.lower_expr(args[0].value)
                         if self.fold_start_is_compound_v1(fold_init_raw):
                             val fold_var_callback = self.optional_element_callback_v1(unresolved_receiver_local, args[1].value)
-                            # A callback that can leave early (`return`, `?`) keeps the
-                            # path it had: the loop form has no place for that exit, and
-                            # what was right before must stay right.
                             if self.fold_callback_stays_v1(fold_var_callback):
                                 return self.lower_array_fold_var_v1(unresolved_receiver_local, fold_elem_type, fold_init_raw, fold_var_callback)
+                            # The loop form has no place for a `return` or `?` of the callback.
+                            # The lifted callback is right for integers (an integer option, a
+                            # tuple of integers) and takes them below, as before the loop form.
+                            # With text or a dictionary it gave an address or crashed.
+                            if self.fold_start_bears_text_v1(args[0].value, fold_init_raw):
+                                return self.builtin_extra_fail_closed("unsupported in stage2: array.fold() with a `return` or `?` in the callback and a start value with text or a dictionary; write the loop", Some(args[1].value.span))
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
                                 return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None)
@@ -10294,6 +10309,20 @@ impl MirLowering:
                 case _: ()
         false
 
+    me fold_start_bears_text_v1(start: HirExpr, init: LocalId) -> bool:
+        """The compound start value is a dictionary or has a text in it, as far
+        as its type is known here."""
+        if self.local_is_runtime_dict(init):
+            return true
+        var known: HirType? = self.receiver_declared_or_result_type(start, init)
+        if known.is_none():
+            known = self.find_local_hir_type(init.id)
+        if known.is_none():
+            known = self.tuple_literal_hir_type_v1(start, self.local_mir_type_of(init) ?? MirType.i64())
+        if val start_type = known:
+            return fold_type_bears_text_v1(start_type)
+        false
+
     me fold_callback_stays_v1(callback: HirExpr) -> bool:
         """A two-parameter lambda literal whose body cannot leave through `return`
         or `?`: the only kind lower_array_fold_var_v1 lowers."""
@@ -10305,7 +10334,7 @@ impl MirLowering:
         """`arr.fold(start, \\a, x: body)` as the loop it stands for: `var a = start`,
         then `a = body` for each element `x`. The declaration and the assignment are
         the statements of a written loop, so the accumulator keeps what a variable
-        of its type keeps. `callback` is a two-parameter lambda without `return`."""
+        of its type keeps. `callback` is a two-parameter lambda without `return` or `?`."""
         match callback.kind:
             case HirExprKind.Lambda(params, body, _):
                 val span = callback.span
