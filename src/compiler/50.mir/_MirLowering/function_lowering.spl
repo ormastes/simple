@@ -771,8 +771,12 @@ impl MirLowering:
         # inside this function and therefore keep these bindings until exit.
         val caller_lambda_bindings: Dict<i64, HirExpr> = self.lambda_bindings
         val caller_lambda_snapshots: Dict<i64, Dict<i64, LocalId>> = self.lambda_capture_snapshot
+        val caller_lambda_scope_body: [HirBlock] = self.lambda_scope_body
         self.lambda_bindings = {}
         self.lambda_capture_snapshot = {}
+        self.lambda_scope_body = [fn_.body]
+        val caller_outside_body = self.outside_function_body
+        self.outside_function_body = false
         self.unsafe_depth = 0
         self.mir_tag_probe_active_function = fn_.name + ""
         self.type_transport_owner = fn_.name + ""
@@ -1796,6 +1800,8 @@ impl MirLowering:
         self.mir_tag_probe_active_function = ""
         self.lambda_bindings = caller_lambda_bindings
         self.lambda_capture_snapshot = caller_lambda_snapshots
+        self.lambda_scope_body = caller_lambda_scope_body
+        self.outside_function_body = caller_outside_body
         self.array_move_let_symbols = caller_array_move_lets
         self.returned_struct_release_syms = caller_ret_struct_syms
         self.returned_struct_bound_locals = caller_ret_struct_locals
@@ -2053,6 +2059,7 @@ impl MirLowering:
         val sym_id_always = const_.symbol.id
         if sym_id_always >= 0:
             self.global_symbol_ids[sym_id_always] = true
+            if const_.is_mutable: self.module_var_ids[sym_id_always] = true
             # A Unit-typed global has no storage (lower_static), so a read
             # falls back to this expression; recording the initializer would
             # RE-RUN it (`val r = unit_fn()` then `r` calling unit_fn again).
@@ -2677,7 +2684,9 @@ impl MirLowering:
                                     tail_lambda_lowered = true
                                 case _: ()
                         if not tail_lambda_lowered:
-                            local = self.lower_expr(value)
+                            # `g` into `(fn(text) -> text)?`: the slot types its lambda.
+                            val tail_read = if val read_slot = expected_type: self.int_slot_value_v1(value, read_slot) else: value
+                            local = self.lower_expr(tail_read)
                     case HirExprKind.ExistsCheck(_):
                         if tail_bool_position:
                             local = self.lower_cond_expr(value)

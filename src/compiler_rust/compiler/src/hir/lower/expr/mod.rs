@@ -4251,7 +4251,17 @@ impl Lowerer {
                             }));
                         }
                     }
-                    if let Some(payload_ty) = self.enum_payload_type_for_builtin_method(receiver.ty) {
+                    // `xs.pop()` on `[E]` is typed as the bare element. A user
+                    // enum there IS the unwrapped value: the payload read below
+                    // would hand back the payload of `E` in place of `E`.
+                    // doc/08_tracking/bug/seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25.md
+                    let is_enum_element = self.is_slot_yielding_array_accessor(&receiver)
+                        && matches!(self.module.types.get(receiver.ty),
+                            Some(HirType::Enum { name, .. }) if name != "Result" && name != "Option");
+                    if let Some(payload_ty) = self
+                        .enum_payload_type_for_builtin_method(receiver.ty)
+                        .filter(|_| !is_enum_element)
+                    {
                         let name = match self.module.types.get(receiver.ty) {
                             Some(HirType::Enum { name, .. }) if name == "Result" || name == "Option" => {
                                 "rt_unwrap_or_trap"

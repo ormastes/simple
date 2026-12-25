@@ -61,6 +61,10 @@ on:
         description: 'Exact source revision built by the Actions producer'
         required: false
         type: string
+      typed_queue_memory_bytes:
+        description: 'Per-task memory limit in bytes for the typed-queue lane (required for that lane, no default)'
+        required: false
+        type: string
       source_pr:
         description: 'Open direct release PR number for language-reference-source'
         required: false
@@ -89,6 +93,7 @@ on:
       - 'config/sdoctest.sdn'
       - 'scripts/check/run-whole-test-lanes.shs'
       - 'scripts/check/check-typed-queue.shs'
+      - 'scripts/check/prepare-typed-queue-inputs.shs'
       - 'scripts/check/check-typed-queue-incremental.cjs'
       - 'scripts/check/test-typed-queue-focused.cjs'
       - 'scripts/check/git-input-verifier.cjs'
@@ -239,6 +244,7 @@ jobs:
         run: |
           echo "Offline controls for $GITHUB_SHA. No compiler or native queue execution."
           sh scripts/check/check-typed-queue.shs --self-test
+          sh scripts/check/prepare-typed-queue-inputs.shs --selftest
       - name: Check lane verdicts and receipt handling
         run: sh scripts/check/run-whole-test-lanes.shs --selftest
       - name: Check the managed adapter with simulated workers
@@ -278,6 +284,7 @@ jobs:
         run: |
           sh scripts/check/run-whole-test-lanes.shs --selftest
           sh scripts/check/test-whole-test-cli-resolution.shs
+          sh scripts/check/prepare-typed-queue-inputs.shs --selftest
           node --test scripts/check/tests/whole-test-actions-handoff-test.cjs
           node --test scripts/check/test-typed-queue-focused.cjs
 
@@ -287,6 +294,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_LANE: ${{ inputs.lanes }}
+          TYPED_QUEUE_MEMORY_BYTES: ${{ inputs.typed_queue_memory_bytes }}
           COMPILER_PHASE_FLOOR: ${{ inputs.compiler_phase_floor || '3' }}
           ACTIONS_PRODUCER_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_run || '' }}
           ACTIONS_PRODUCER_ATTEMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_attempt || '' }}
@@ -300,7 +308,12 @@ jobs:
             blocked="j03-authored-locators requires interpreter mode"
           elif [ "$REQUESTED_LANE" = typed-queue ]; then
             # This checks fixture generation only. Native credit belongs to the lane.
-            if ! sh scripts/check/check-typed-queue.shs --self-test; then
+            # Refuse a missing limit here, before hours of input builds.
+            case "$TYPED_QUEUE_MEMORY_BYTES" in
+              ''|0*|*[!0-9]*) blocked="typed queue requires a positive typed_queue_memory_bytes" ;;
+            esac
+            if [ -n "$blocked" ]; then :
+            elif ! sh scripts/check/check-typed-queue.shs --self-test; then
               blocked="typed queue fixture preflight failed"
             elif ! changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || [ -n "$changes" ]; then
               blocked="typed queue checkout not clean after preflight"
@@ -328,9 +341,72 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # The CLI bundle has the BuildRunner, but no manifest writer, Linux worker or
+  # frozen hosted runtime. Build them from this checkout with the admitted CLI.
+  # The phase ladder package stays unchanged: its manifest qualifies exactly
+  # three essentials, and its rungs already use their whole time budget.
+  typed-queue-inputs:
+    name: Typed Queue Input (${{ matrix.role }})
+    needs: resolve-phase4-cli
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lanes == 'typed-queue' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [writer, worker, runtime]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.resolve-phase4-cli.outputs.artifact_name }}
+          path: build/whole-test-lanes/p4-cli-bundle
+      - name: Build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev
+      # Self-hosted builds can peak above the runner's 16 GB of memory.
+      - name: Swap for the native tool builds
+        if: matrix.role != 'runtime'
+        run: |
+          free_gib=$(($(df -Pk / | awk 'NR == 2 { print $4 }') / 1048576))
+          size=$((free_gib - 24))
+          [ "$size" -le 32 ] || size=32
+          [ "$size" -ge 16 ] || { echo "BLOCKED: ${free_gib} GiB free leaves no room for 16 GiB of swap" >&2; exit 1; }
+          sudo fallocate -l "${size}G" /typed-queue.swap
+          sudo chmod 600 /typed-queue.swap
+          sudo mkswap /typed-queue.swap
+          sudo swapon /typed-queue.swap
+      - name: Build the ${{ matrix.role }} input
+        shell: sh
+        env:
+          ROLE: ${{ matrix.role }}
+          CLI_DIGEST: ${{ needs.resolve-phase4-cli.outputs.cli_digest }}
+          RUNTIME_DIGEST: ${{ needs.resolve-phase4-cli.outputs.runtime_digest }}
+        run: |
+          set -eu
+          bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
+          printf '%s  %s\n' "$RUNTIME_DIGEST" "$bundle_dir/runtime.tar.gz" | sha256sum -c -
+          tar -xzf "$bundle_dir/runtime.tar.gz" -C "$bundle_dir"
+          printf '%s  %s\n' "$CLI_DIGEST" "$bundle_dir/bin/simple" | sha256sum -c -
+          export SIMPLE_ASSET_ROOT="$bundle_dir" SIMPLE_TOOL_DIR="$bundle_dir/bin"
+          sh scripts/check/prepare-typed-queue-inputs.shs build "$ROLE" "$bundle_dir/bin/simple" \
+            "$RUNNER_TEMP/typed-queue-input"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: typed-queue-input-${{ matrix.role }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/typed-queue-input
+          if-no-files-found: error
+          retention-days: 7
+
   whole-test-lanes:
     name: Whole Test Lane (${{ matrix.lane }})
-    needs: resolve-phase4-cli
+    needs: [resolve-phase4-cli, typed-queue-inputs]
+    # Other lanes skip the input job. If it fails, the typed-queue lane still
+    # runs to publish its zero-execution receipt.
+    if: ${{ !cancelled() && needs.resolve-phase4-cli.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -358,6 +434,16 @@ jobs:
           name: ${{ needs.resolve-phase4-cli.outputs.artifact_name }}
           path: build/whole-test-lanes/p4-cli-bundle
 
+      - name: Download typed-queue inputs
+        if: matrix.lane == 'typed-queue' && needs.typed-queue-inputs.result == 'success'
+        # Staging then finds them missing and publishes a blocked receipt.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: typed-queue-input-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/typed-queue-inputs
+          merge-multiple: true
+
       - name: Run whole-test lane (${{ matrix.lane }})
         # A failed download still needs a focused, zero-execution receipt.
         if: ${{ success() || (failure() && (matrix.lane == 'language-reference' || matrix.lane == 'typed-queue' || matrix.lane == 'j03-authored-locators') && steps.download.outcome == 'failure') }}
@@ -371,6 +457,7 @@ jobs:
           PRODUCER_SOURCE_COMMIT: ${{ needs.resolve-phase4-cli.outputs.producer_source_commit }}
           PRODUCER_PHASE: ${{ needs.resolve-phase4-cli.outputs.producer_phase }}
           PRODUCER_DIGEST: ${{ needs.resolve-phase4-cli.outputs.producer_digest }}
+          TYPED_QUEUE_MEMORY_BYTES: ${{ inputs.typed_queue_memory_bytes }}
         run: |
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
@@ -470,7 +557,7 @@ jobs:
           if [ "$LANE" = sspec ]; then
             set -- "$@" --trace-queue
           fi
-          sh scripts/check/run-whole-test-lanes.shs "$@" \
+          set -- sh scripts/check/run-whole-test-lanes.shs "$@" \
             --compiler "$cli_bin" \
             --cli-digest "$CLI_DIGEST" \
             --producer-phase "$PRODUCER_PHASE" \
@@ -479,6 +566,21 @@ jobs:
             --compiler-source-commit "$COMPILER_SOURCE_COMMIT" \
             --source-commit "$GITHUB_SHA" \
             --results-dir "build/whole-test-lanes/$LANE"
+          if [ "$LANE" = typed-queue ]; then
+            prepare=scripts/check/prepare-typed-queue-inputs.shs
+            sh "$prepare" stage "$RUNNER_TEMP/typed-queue-inputs" "$SIMPLE_TOOL_DIR/simple_build_runner" \
+              "$cli_bin" "$RUNNER_TEMP/typed-queue" || block_focused_lane "typed queue inputs unavailable"
+            . "$RUNNER_TEMP/typed-queue/inputs.env"
+            cp "$RUNNER_TEMP"/typed-queue-inputs/*.env "build/whole-test-lanes/$LANE/" ||
+              block_focused_lane "typed queue input receipts unavailable"
+            # Without the record, the lane never started: zero executions.
+            ready="$RUNNER_TEMP/typed-queue/delegated"
+            lane_status=0
+            sh "$prepare" delegate "$ready" "$@" || lane_status=$?
+            [ -e "$ready" ] || block_focused_lane "delegated cgroup unavailable"
+            exit "$lane_status"
+          fi
+          "$@"
 
       - name: Upload lane SDN receipt and log
         uses: actions/upload-artifact@v4

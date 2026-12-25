@@ -683,7 +683,7 @@ impl MirLowering:
             # `report_mutable_array_global`.
             self.report_mutable_array_global(symbol_id)
             val hir_init = self.global_const_exprs[symbol_id]
-            return Some(self.lower_expr(hir_init))
+            return Some(self.lower_outside_body_v1(hir_init, self.module_value_type_v1(symbol_id, hir_init.span)))
         None
 
     me try_lower_function_value(symbol_id: i64, span: Span) -> LocalId?:
@@ -11494,6 +11494,8 @@ impl MirLowering:
                 self.builder = b_named_limit
                 return named_limit
             val named_var_symbol_id = mir_expr_symbol_id_value(named_var_symbol)
+            if val typed_lambda2 = self.untyped_lambda_read_v1(expr_value, named_var_symbol_id):
+                return typed_lambda2
             val raw_named_local = self.find_local(named_var_symbol_id)
             if named_var_symbol_id >= 0 and raw_named_local.id >= 0:
                 if self.element_alias_changed.len() > 0:
@@ -11739,6 +11741,8 @@ impl MirLowering:
                     val nil_tmp = b_nil.emit_const_int(0)
                     self.builder = b_nil
                     nil_tmp
+                elif val typed_lambda = self.untyped_lambda_read_v1(expr_value, symbol_id):
+                    typed_lambda
                 elif self.find_local(symbol_id).id >= 0:
                     self.find_local(symbol_id)
                 elif val global_local = self.try_lower_global_read(symbol_id):
@@ -13362,7 +13366,12 @@ impl MirLowering:
                 # paths use -- lift to `__lambda_lift_<n>` and, when it
                 # captures, materialize an rt_closure_new env. Only a capture
                 # shape the lift cannot handle keeps the loud failure.
-                val lifted_lambda = self.lower_lambda_value(expr_value)
+                val written_type: HirType? = if expr_value.has_type_: Some(expr_value.type_) else: None
+                val lambda_signature: HirType? = self.resolve_lambda_binding_hir_type_v1(expr_value, written_type)
+                if lambda_signature == None and self.lambda_type_is_missing_v1(expr_value):
+                    self.error_fatal("the function type of this lambda is not known here: give its place a type, for example `val f: fn(text) -> text` or `val t: (fn(text) -> text, i64)`", Some(expr_value.span))
+                    return self.builder.emit_const_int(0)
+                val lifted_lambda = self.lower_lambda_value_for_type(expr_value, lambda_signature)
                 if lifted_lambda != None:
                     val lifted = lifted_lambda.unwrap()
                     match lifted.kind:
