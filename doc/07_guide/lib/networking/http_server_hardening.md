@@ -59,6 +59,13 @@ complete, terminate TLS/H2 at a mature edge proxy and expose these servers on
 private HTTP/1.1 only. See the assessment:
 `doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md` §3.
 
+The async worker counts connections and shares by the address of the peer.
+Behind a proxy all clients have the address of the proxy, so limits for single
+users belong in the proxy.
+
+An async handler needs a time limit of its own for what it waits for. The worker
+stops waiting for the handler after ten minutes and answers 503.
+
 ## Specs (evidence)
 
 - `test/01_unit/lib/common/net/http_core_spec.spl` — core policy corpus.
