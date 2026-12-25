@@ -1651,13 +1651,22 @@ val _WARM_LINK_PATH_FIELDS_V1: [text] = ["SIMPLE_BAREMETAL_CRT0_OBJ", "SIMPLE_BA
     "SIMPLE_LINKER_SCRIPT", "SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH", "SIMPLE_NATIVE_BUILD_LINKER_SCRIPT",
     "SIMPLE_RT_ARCHIVE", "SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "SIMPLE_SIMPLE_CORE_PATH",
     "SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE", "SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH"]
-val _WARM_LINK_FILE_SUFFIXES_V1: [text] = [".a", ".o", ".so", ".dylib", ".dll", ".lib", ".obj", ".ld", ".lds"]
+val _WARM_LINK_FILE_SUFFIXES_V1: [text] = [".a", ".o", ".so", ".dylib", ".dll", ".lib", ".obj", ".ld", ".lds",
+    ".lib.sdn"]
 
 fn _warm_link_file_v1(path: text) -> bool:
     for suffix in _WARM_LINK_FILE_SUFFIXES_V1:
         if path.ends_with(suffix):
             return file_exists(path) and not dir_exists(path)
     false
+
+# The files directly in `dir` that a link can read.
+fn _warm_link_dir_files_v1(dir: text) -> [text]:
+    var paths: [text] = []
+    for entry in _warm_sort_text(dir_list_or_empty(dir) ?? []):
+        if _warm_link_file_v1(dir + "/" + entry):
+            paths.push(dir + "/" + entry)
+    paths
 
 # Everything outside the objects that decides the bytes of the linked output:
 # link settings, linker programs, the runtime C sources (`sources`), runtime
@@ -1677,11 +1686,18 @@ fn _warm_link_identity_v1(args: [text], sources: text) -> text:
         if value == "":
             continue
         if dir_exists(value):
-            for entry in _warm_sort_text(dir_list_or_empty(value) ?? []):
-                if _warm_link_file_v1(value + "/" + entry):
-                    paths.push(value + "/" + entry)
+            for path in _warm_link_dir_files_v1(value):
+                paths.push(path)
         elif file_exists(value):
             paths.push(value)
+    # Library directories, and the prebuilt packs with their `.lib.sdn` files.
+    val packs = (env_get("SIMPLE_CARBON_LIBS_DIR") ?? "").trim()
+    var dirs = (env_get("SIMPLE_LINK_LIBRARY_PATHS") ?? "").split(":")
+    dirs.push(if packs != "": packs else: "build/carbon_libs")
+    for dir in dirs:
+        if dir.trim() != "" and dir_exists(dir.trim()):
+            for path in _warm_link_dir_files_v1(dir.trim()):
+                paths.push(path)
     val separator = if host_os() == "windows": ";" else: ":"
     for provider in (env_get("SIMPLE_LINK_OBJECTS") ?? "").split(separator):
         if provider.trim() != "":
