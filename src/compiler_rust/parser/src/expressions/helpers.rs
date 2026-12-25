@@ -186,6 +186,10 @@ impl<'a> Parser<'a> {
 
     /// Parse an if/elif expression (shared logic)
     pub(crate) fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
+        self.in_if_scope(Self::parse_if_expr_inner)
+    }
+
+    fn parse_if_expr_inner(&mut self) -> Result<Expr, ParseError> {
         // Temporarily disable brace postfix to prevent { body } from being consumed as method call
         let old_no_brace = self.no_brace_postfix;
         self.no_brace_postfix = true;
@@ -360,10 +364,10 @@ impl<'a> Parser<'a> {
         }
 
         let else_branch = if self.check(&TokenKind::Elif) {
-            self.advance();
+            self.next_if_arm();
             Some(Box::new(self.parse_if_expr()?))
         } else if self.check(&TokenKind::Else) {
-            self.advance();
+            self.next_if_arm();
             // Support both 'else if' and 'else:' syntax (matching statement parser)
             if self.check(&TokenKind::If) {
                 // This is 'else if', treat it as elif
@@ -615,6 +619,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Var => Some("var".to_string()),
                     TokenKind::Lazy => Some("lazy".to_string()),
                     TokenKind::Skip => Some("skip".to_string()),
+                    TokenKind::Move => Some("move".to_string()),
                     TokenKind::Exists => Some("exists".to_string()),
                     // Grid is a keyword for 2D matrix literals, but must be usable as a
                     // named constructor/function argument (e.g., P(grid: 0), LaunchShape(grid: ..., block: ...)).
@@ -797,6 +802,7 @@ impl<'a> Parser<'a> {
                         | TokenKind::Class
                         | TokenKind::Lazy
                         | TokenKind::Skip
+                        | TokenKind::Move
                         | TokenKind::Exists
                         | TokenKind::Flat
                         | TokenKind::Slice
