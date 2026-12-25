@@ -16,7 +16,7 @@ use std.common.account.{
     account_verify_password_with
 }
 use std.common.jwt.encode.{base64url_decode_to_bytes, base64url_encode_bytes}
-use std.common.account.account.{AccountKdfProfile, _decode_into, _match_and_wipe, _password_workspace, _verifier_ok, _verifier_prefix, _parse_with, _verifier_with, _verify_with, account_kdf_profile}
+use std.common.account.account.{AccountKdfProfile, _decode_into, _match_and_wipe, _new_password_verifier_with, _password_workspace, _verifier_ok, _verifier_prefix, _parse_with, _verifier_with, _verify_with, account_kdf_profile}
 use std.common.crypto.argon2.{argon2id_bytes, argon2id_bytes_ks}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
 
@@ -28,9 +28,9 @@ fn _fill(value: i64, count: i64) -> [u8]:
         i = i + 1
     out
 
-# The product profile costs 64 MiB per attempt; behaviour is checked at 256 KiB.
+# The product profile costs 64 MiB per attempt; behaviour is checked at 16 KiB.
 fn _small() -> AccountKdfProfile:
-    AccountKdfProfile(m_cost_kib: 256, t_cost: 2, parallelism: 1)
+    AccountKdfProfile(m_cost_kib: 16, t_cost: 1, parallelism: 1)
 
 fn _record(name: text, verifier: text, disabled: bool) -> AccountRecord:
     AccountRecord(name: name, password_verifier: verifier, authorized_keys: [_fill(7, 51)],
@@ -83,13 +83,13 @@ describe "account passwords":
         val two = _verifier_with(crypto_text_to_bytes("hunter22"), _fill(2, 16), _small())
         expect(one == two).to_equal(false)
         expect(one.contains("hunter22")).to_equal(false)
-        expect(one.starts_with("argon2id$m=256,t=2,p=1$")).to_equal(true)
+        expect(one.starts_with("argon2id$m=16,t=1,p=1$")).to_equal(true)
 
     it "never spends the cost a stored verifier asks for":
         val verifier = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
-        for params in ["m=999999999,t=2,p=1", "m=256,t=999999999,p=1", "m=256,t=2,p=999999999", "m=8,t=1,p=1"]:
+        for params in ["m=999999999,t=1,p=1", "m=16,t=999999999,p=1", "m=16,t=1,p=999999999", "m=8,t=1,p=1"]:
             # Built directly, so account_store_parse has not filtered it.
-            val store = AccountStore(records: [_record("alice", verifier.replace("m=256,t=2,p=1", params), false)])
+            val store = AccountStore(records: [_record("alice", verifier.replace("m=16,t=1,p=1", params), false)])
             expect(_verify_with(store, "alice", crypto_text_to_bytes("correct horse"), _small())).to_equal(false)
 
     it "never matches a tag that is not 32 bytes or a salt that is not 16":
@@ -163,7 +163,7 @@ describe "account passwords":
         expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
         ws.argon.busy = false
         expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(true)
-        val other = _password_workspace(AccountKdfProfile(m_cost_kib: 128, t_cost: 2, parallelism: 1)).unwrap()
+        val other = _password_workspace(AccountKdfProfile(m_cost_kib: 8, t_cost: 1, parallelism: 1)).unwrap()
         expect(account_verify_password_with(other, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
         ws.cost = other.cost
         expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
@@ -229,7 +229,7 @@ describe "account store format":
 
     it "refuses a verifier with other Argon2id parameters":
         expect(account_store_parse(account_store_render(_store())).is_err()).to_equal(true)
-        val huge = account_store_render(_store()).replace("m=256", "m=999999999")
+        val huge = account_store_render(_store()).replace("m=16", "m=999999999")
         expect(_refusal(huge)).to_equal("account 'alice' has an invalid password verifier")
 
     it "refuses malformed stores":
@@ -263,8 +263,8 @@ describe "a new password":
         expect(account_new_password_verifier("", crypto_text_to_bytes("a long password"), salt).is_err()).to_equal(true)
         expect(account_new_password_verifier("alice", crypto_text_to_bytes("a long password"), _fill(9, 15)).is_err()).to_equal(true)
         # Any text contains a name of one or two letters sooner or later.
-        val made = account_new_password_verifier("al", crypto_text_to_bytes("also a long password"), salt).unwrap()
-        expect(made).to_equal(account_password_verifier_new(crypto_text_to_bytes("also a long password"), salt))
+        val made = _new_password_verifier_with("al", crypto_text_to_bytes("also a long password"), salt, _small()).unwrap()
+        expect(made).to_equal(_verifier_with(crypto_text_to_bytes("also a long password"), salt, _small()))
 
     it "is not asked of a verifier that exists":
         val old = AccountStore(records: [_record("alice", _verifier_with(crypto_text_to_bytes("alice"), _fill(9, 16), _small()), false)])

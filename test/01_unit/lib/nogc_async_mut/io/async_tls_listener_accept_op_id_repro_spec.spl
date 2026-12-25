@@ -1,0 +1,36 @@
+"""Reproducer for async_tls_listener_accept_ignores_operation_id_2026-12-25.
+
+Verifies AsyncTlsListener.accept:
+1. Ignores unrelated completions on a shared IoDriver instead of mistaking
+   completions[0].result for a client socket fd.
+2. Cancels its pending accept operation when accept times out instead of
+   leaving a stale accept row on the driver.
+"""
+
+use std.spec
+use std.io.types.{IoErrorKind}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsListener}
+use std.nogc_async_mut.io.tls_common.{TlsConfig}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+fn dummy_config() -> TlsConfig:
+    TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+
+describe "AsyncTlsListener.accept operation id and cancel reproducer":
+    it "does not mistake an unrelated timer completion for an accepted client fd and cancels accept on timeout":
+        var driver = IoDriver.new()
+        var listener = AsyncTlsListener.bind(driver, "127.0.0.1:0", dummy_config()).unwrap()
+        listener.accept_timeout_ms = 120
+        # Queue an unrelated timeout that completes immediately with result 0.
+        # Before the fix, accept() took completions[0] (result=0) and tried to
+        # run server_handshake on fd 0 (stdin)!
+        val _other_op = driver.submit_timeout(0)
+        val res = listener.accept()
+        match res:
+            Ok(_): expect("accept").to_equal("timed out")
+            Err(e): expect(e.kind.to_string()).to_equal(IoErrorKind.TimedOut.to_string())
+        # After timeout, the accept op must be cancelled (0 pending ops on driver).
+        expect(driver.flush()).to_equal(0)
+        listener.close()
+        driver.close()
