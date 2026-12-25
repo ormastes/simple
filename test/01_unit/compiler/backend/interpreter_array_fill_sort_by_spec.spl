@@ -1,0 +1,133 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# array_fill_differs_by_lane_2026-12-25: `a.fill(v)` and `a.sort_by(cmp)` used
+# as a statement left `a` as it was; the seed interpreter changes it.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val DECLS = """
+class Box:
+    items: [i64]
+
+struct Row:
+    items: [i64]
+
+struct Shelf:
+    row: Row
+
+fn fresh() -> [i64]:
+    [3, 1, 2]
+
+fn code(a: [i64]) -> i64:
+    var n = 0
+    for x in a:
+        n = n * 10 + x
+    n
+
+fn key(x: i64) -> i64:
+    x
+
+fn less(x: i64, y: i64) -> i64:
+    x - y
+
+"""
+
+fn run_body(body: text) -> text:
+    run_top("", body)
+
+fn run_top(decls: text, body: text) -> text:
+    val src = DECLS + decls + "fn main() -> i64:\n    " + body + "\n"
+    val module = parse_full_frontend(src, "array_fill_main.spl", "array_fill_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("array_fill_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+# (call, digits of [3, 1, 2] after it)
+val CALLS = [("fill(7)", "777"), ("sort_by(\\x, y: x - y)", "123"), ("sort_by(\\x, y: x > y)", "321")]
+
+describe "HIR interpreter: array fill and sort_by change the receiver":
+    it "changes a local and returns the changed array":
+        for (call, want) in CALLS:
+            expect(run_body("var a = [3, 1, 2]\n    a.{call}\n    code(a)")).to_equal("int:{want}")
+            expect(run_body("var a = [3, 1, 2]\n    val r = a.{call}\n    code(a) * 1000 + code(r)")).to_equal("int:{want}{want}")
+
+    it "changes a field of a class, of a struct and of a nested struct":
+        for (call, want) in CALLS:
+            expect(run_body("val b = Box(items: [3, 1, 2])\n    b.items.{call}\n    code(b.items)")).to_equal("int:{want}")
+            expect(run_body("var r = Row(items: [3, 1, 2])\n    r.items.{call}\n    code(r.items)")).to_equal("int:{want}")
+            expect(run_body("var s = Shelf(row: Row(items: [3, 1, 2]))\n    s.row.items.{call}\n    code(s.row.items)")).to_equal("int:{want}")
+
+    it "changes one element of a nested array and a dict value":
+        for (call, want) in CALLS:
+            expect(run_body("var g = [[3, 1, 2], [3, 1, 2]]\n    g[1].{call}\n    code(g[0]) * 1000 + code(g[1])")).to_equal("int:312{want}")
+            expect(run_body("var d = \{\"k\": [3, 1, 2]\}\n    d[\"k\"].{call}\n    code(d[\"k\"])")).to_equal("int:{want}")
+
+    it "leaves a second name for the array unchanged":
+        for (call, want) in CALLS:
+            expect(run_body("val a = [3, 1, 2]\n    var b = a\n    b.{call}\n    code(a) * 1000 + code(b)")).to_equal("int:312{want}")
+
+    it "stores through the array the call hands back":
+        for (call, want) in CALLS:
+            expect(run_body("var a = [3, 1, 2]\n    a.{call}.push(4)\n    code(a)")).to_equal("int:{want}4")
+
+    it "accepts a temporary and an empty array":
+        for (call, want) in CALLS:
+            expect(run_body("code(fresh().{call})")).to_equal("int:{want}")
+            expect(run_body("var e: [i64] = []\n    e.{call}\n    e.len()")).to_equal("int:0")
+
+    it "keeps the width of a narrow element type":
+        expect(run_body("var a: [u8] = [1, 2]\n    a.fill(300)\n    a[0] as i64")).to_equal("int:44")
+        expect(run_body("var a: [u8] = [1, 2]\n    val r = a.fill(300)\n    r[1] as i64")).to_equal("int:44")
+
+    it "accepts a list built by another call or by a comprehension":
+        val a = "val a = [3, 1, 2]\n    "
+        for (list, sorted_code, filled_code) in [("a.filter(\\x: x > 1)", "23", "77"), ("a.map(\\x: x + 1)", "234", "777"), ("a[0:2]", "13", "77"), ("(a + [4])", "1234", "7777"), ("[x for x in a]", "123", "777")]:
+            expect(run_body(a + "code({list}.sort_by(\\x, y: x - y))")).to_equal("int:{sorted_code}")
+            expect(run_body(a + "code({list}.fill(7))")).to_equal("int:{filled_code}")
+        expect(run_body(a + "code([x for x in a].sort())")).to_equal("int:123")
+        expect(run_body("val d = \{3: 1, 1: 2\}\n    code(d.keys().sort_by(\\x, y: x - y))")).to_equal("int:13")
+
+    it "refuses a receiver that may be an existing array without a name, as sort does":
+        for call in ["fill(7)", "sort_by(\\x, y: x - y)", "sort()"]:
+            expect(run_body("val a = [3, 1, 2]\n    code((if true: a else: [1]).{call})")).to_equal("err:mutating method on a non-variable receiver")
+
+    it "refuses a sort_by function with one parameter":
+        # sort_by_key_function_not_refused_2026-12-25
+        val refused = "err:sort_by takes a comparison with two parameters"
+        for call in ["sort_by(\\x: x)", "sort_by(key)", "sort_by(key(_))"]:
+            expect(run_body("var a = [3, 1, 2]\n    a.{call}\n    code(a)")).to_start_with(refused)
+            expect(run_body("var a: [i64] = []\n    a.{call}\n    code(a)")).to_start_with(refused)
+        expect(run_body("var a = [3, 1, 2]\n    a.sort_by(less)\n    code(a)")).to_equal("int:123")
+        expect(run_body("var a = [3, 1, 2]\n    a.sort_by(less(_, _))\n    code(a)")).to_equal("int:123")
+
+    it "keeps the width of a narrow element type in set and fill_span":
+        # selfhosted_interp_array_set_fill_span_keep_wide_value_2026-12-25
+        for (kind, want) in [("u8", "44"), ("i8", "44"), ("i32", "300")]:
+            val a = "val n: i64 = 300\n    var a: [{kind}] = [1, 2]\n    "
+            expect(run_body(a + "a.set(0, n)\n    a[0] as i64")).to_equal("int:{want}")
+            expect(run_body(a + "a.fill_span(0, 1, n)\n    a[0] as i64")).to_equal("int:{want}")
+            expect(run_body(a + "a[0] = n\n    a[0] as i64")).to_equal("int:{want}")
+
+    it "changes a field of self inside a method and a module variable":
+        for (call, want) in CALLS:
+            val held = "class Holder:\n    items: [i64]\n\n    me change():\n        self.items.{call}\n\n    fn digits() -> i64:\n        code(self.items)\n\n"
+            expect(run_top(held, "val h = Holder(items: [3, 1, 2])\n    h.change()\n    h.digits() * 1000 + code(h.items)")).to_equal("int:{want}{want}")
+            val shared = "var SHARED: [i64] = [3, 1, 2]\n\nfn change():\n    SHARED.{call}\n\n"
+            expect(run_top(shared, "change()\n    code(SHARED)")).to_equal("int:{want}")
+
+    it "fills a list of f32, of text and of any":
+        expect(run_body("var a: [f32] = [1.0, 2.0]\n    a.fill(0.5)\n    ((a[0] + a[1]) * 100.0) as i64")).to_equal("int:100")
+        # 0.1 as f32 is 0.100000001490116, so the stored value has the width of f32.
+        expect(run_body("var a: [f32] = [1.0]\n    a.fill(0.1)\n    val x = a[0] as f64\n    (x * 1000000000000.0) as i64")).to_equal("int:100000001490")
+        expect(run_body("var a = [\"x\", \"y\"]\n    a.fill(\"abc\")\n    a[0].len() * 10 + a[1].len()")).to_equal("int:33")
+        expect(run_body("var a: [any] = [1, \"y\"]\n    a.fill(5)\n    (a[0] as i64) * 10 + (a[1] as i64)")).to_equal("int:55")

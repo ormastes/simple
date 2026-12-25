@@ -751,10 +751,20 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
     if (*arr).is_f64_packed() {
         return f64_store_bits(value);
     }
-    if slot_is_int_like(value) {
-        slot_word(value) as u64
-    } else {
-        value.as_int() as u64
+    int_store_word(value) as u64
+}
+
+/// The word an integer-packed array stores for `value`; a byte array keeps its
+/// low byte. `as_int` decodes every integer except a boxed u64 (2^63 or more),
+/// for which it gives bits of the box's address.
+#[inline]
+fn int_store_word(value: RuntimeValue) -> i64 {
+    if value.is_int() {
+        return value.as_int();
+    }
+    match value.as_heap_u64() {
+        Some(wide) => wide as i64,
+        None => value.as_int(),
     }
 }
 
@@ -2252,7 +2262,7 @@ pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeVa
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add(idx as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add(idx as usize) = int_store_word(value) as u8;
             return true;
         }
         if (*arr).is_u64_packed() {
@@ -2875,6 +2885,13 @@ fn f64_into_words_trap() -> ! {
     std::process::exit(70);
 }
 
+/// An element that is no integer, extended into a packed list of integers.
+fn int_list_extend_trap() -> ! {
+    eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// Entry for compiled code that detects a non-float store into a packed
 /// `[f64]` array itself.
 #[no_mangle]
@@ -2890,21 +2907,22 @@ pub extern "C" fn rt_array_new_with_cap_f64(cap: i64) -> RuntimeValue {
 }
 
 /// Read element `index` (raw i64, negative counts from the end) of an
-/// `[f64]`-typed array as a raw double. A packed array answers from `data`
-/// (0.0 out of bounds); any other value takes the boxed path
-/// `rt_value_as_float(rt_array_get(..))`, since the static type does not prove
-/// the representation.
+/// `[f64]`-typed array as a raw double. Out of bounds is the index error under
+/// the JIT and 0.0 elsewhere. A packed array answers from `data`; any other
+/// value takes the boxed path `rt_value_as_float(rt_array_get(..))`, since the
+/// static type does not prove the representation.
 #[no_mangle]
 pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
     if let Some(arr) = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) {
         unsafe {
+            // Checked before the layout: a boxed `[f64]` has the same range.
+            let len = (*arr).len as i64;
+            let idx = normalize_index(index, len);
+            if idx < 0 || idx >= len {
+                report_index_oob_under_jit(array, index);
+                return 0.0;
+            }
             if (*arr).is_f64_packed() {
-                let len = (*arr).len as i64;
-                let idx = normalize_index(index, len);
-                if idx < 0 || idx >= len {
-                    report_index_oob_under_jit(array, index);
-                    return 0.0;
-                }
                 return (*arr).f64_at(idx as usize);
             }
         }
@@ -3272,7 +3290,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -3350,19 +3368,25 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         if n > src_len {
             return false;
         }
-        let dst_f64 = (*dst_arr).is_f64_packed();
-        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
-            // Exactly one side holds raw doubles: copy element by element
-            // through the generic accessors. A packed destination checks every
-            // source element first, so a non-float leaves it unchanged.
-            // A packed f64 source into a `[u64]` destination is a type error:
-            // no float is converted into an integer word.
-            if !dst_f64 && (*dst_arr).is_u64_packed() {
+        let layout =
+            |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if layout(dst_arr) != layout(src_arr) {
+            // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
+            // or a mapped list tagged values: re-encode element by element, as
+            // the C runtime does. A packed destination checks every element
+            // first, so a refusal leaves it unchanged; it stops the program,
+            // because no caller looks at a `false`.
+            let src_f64 = (*src_arr).is_f64_packed();
+            if src_f64 && (*dst_arr).is_int_word_packed() {
                 f64_into_words_trap();
             }
-            if dst_f64 {
-                for i in 0..n as usize {
+            for i in 0..n as usize {
+                if (*dst_arr).is_f64_packed() {
                     f64_store_bits((*src_arr).element_at(i));
+                } else if ((*dst_arr).is_byte_packed() || (*dst_arr).is_u64_packed())
+                    && !slot_is_int_like((*src_arr).element_at(i))
+                {
+                    int_list_extend_trap();
                 }
             }
             for i in 0..n as usize {
@@ -3372,10 +3396,7 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             }
             return true;
         }
-        if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
-            if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
-                return false;
-            }
+        if (*dst_arr).is_byte_packed() {
             let needed = (*dst_arr).len + n;
             if needed > (*dst_arr).capacity {
                 let old_cap = (*dst_arr).capacity;
@@ -3510,7 +3531,7 @@ pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }

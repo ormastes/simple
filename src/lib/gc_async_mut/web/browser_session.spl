@@ -128,6 +128,10 @@ use std.gc_async_mut.web.browser_session_context.{
     browser_csp_header_sandbox, browser_session_is_loopback_http,
     browser_session_is_secure_context
 }
+# These siblings hold more `impl BrowserSession` blocks and import this file back.
+# A caller of this file alone must still find their methods.
+use std.gc_async_mut.web.browser_session_loading.{}
+use std.gc_async_mut.web.browser_session_runtime.{}
 
 val BROWSER_RUNTIME_FLUSH_ROUND_LIMIT: i32 = 8
 val BROWSER_DOM_BRIDGE_MAX_ELEMENTS: i32 = 4096
@@ -694,529 +698,15 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
 var matchMedia = window.matchMedia;
 """
 
-val BROWSER_LAYOUT_READBACK_JS: text = r"""
-function __simple_css_norm_key(name) {
-  var s = String(name || '');
-  if (s.slice(0, 2) === '--') { return s; }
-  if (s === 'cssFloat') { return 'float'; }
-  var out = '';
-  for (var i = 0; i < s.length; i = i + 1) {
-    var ch = s.slice(i, i + 1);
-    var lower = ch.toLowerCase();
-    if (ch !== lower && ch === ch.toUpperCase()) { out = out + '-' + lower; }
-    else { out = out + ch; }
-  }
-  return out;
-}
-function __simple_css_camel_key(name) {
-  var s = String(name || '');
-  if (s.slice(0, 2) === '--') { return s; }
-  var out = '';
-  var up = false;
-  for (var i = 0; i < s.length; i = i + 1) {
-    var ch = s.slice(i, i + 1);
-    if (ch === '-') { up = true; }
-    else { out = out + (up ? ch.toUpperCase() : ch); up = false; }
-  }
-  return out;
-}
-function __simple_clean_num(n) {
-  if (isNaN(n)) { return '0'; }
-  var r = Math.round(n);
-  if (Math.abs(n - r) < 0.000001) { return String(r === 0 ? 0 : r); }
-  var scaled = Math.round(n * 10000);
-  if (scaled === 0) { return '0'; }
-  var neg = scaled < 0;
-  var abs = neg ? -scaled : scaled;
-  var whole = Math.floor(abs / 10000);
-  var frac = abs % 10000;
-  var out = (neg ? '-' : '') + String(whole);
-  if (frac === 0) { return out; }
-  var fs = String(frac);
-  while (fs.length < 4) { fs = '0' + fs; }
-  while (fs.slice(fs.length - 1) === '0') { fs = fs.slice(0, fs.length - 1); }
-  return out + '.' + fs;
-}
-function __simple_parse_px(v, def) {
-  if (v === undefined || v === null) { return def; }
-  var s = String(v).trim().toLowerCase();
-  if (s === '' || s === 'auto' || s === 'none') { return def; }
-  if (s.length > 2 && s.slice(s.length - 2) === 'px') { s = s.slice(0, s.length - 2).trim(); }
-  var n = Number(s);
-  return isNaN(n) ? def : n;
-}
-function __simple_inline_map(el) {
-  var map = {};
-  var sigParts = [];
-  if (!el || !el.style) { return { map: map, sig: '' }; }
-  var ct = el.style.cssText ? String(el.style.cssText) : '';
-  if (ct !== '') {
-    var decls = ct.split(';');
-    for (var i = 0; i < decls.length; i = i + 1) {
-      var d = decls[i];
-      var col = d.indexOf(':');
-      if (col > 0) {
-        var pk = __simple_css_norm_key(d.slice(0, col).trim());
-        var pv = d.slice(col + 1).trim();
-        if (pk !== '' && pv !== '') { map[pk] = pv; }
-      }
-    }
-  }
-  for (var sk in el.style) {
-    if (sk !== 'cssText' && sk !== 'setProperty' && sk !== 'getPropertyValue' && sk !== 'removeProperty' && sk.slice(0, 2) !== '__') {
-      var sv = el.style[sk];
-      if (typeof sv === 'string' && sv !== '') {
-        map[__simple_css_norm_key(sk)] = sv;
-      }
-    }
-  }
-  for (var mk in map) { sigParts.push(mk + ':' + map[mk]); }
-  return { map: map, sig: sigParts.join(';') };
-}
-function __simple_lookup_var(name, el) {
-  var cur = el;
-  while (cur) {
-    if (cur.style) {
-      var direct = cur.style[name];
-      if (typeof direct === 'string' && direct !== '') { return direct; }
-      var im = __simple_inline_map(cur);
-      if (im.map[name] !== undefined && im.map[name] !== '') { return im.map[name]; }
-    }
-    cur = cur.parentNode;
-  }
-  if (document.__simple_root_vars && document.__simple_root_vars[name] !== undefined) {
-    return document.__simple_root_vars[name];
-  }
-  return undefined;
-}
-function __simple_resolve_vars(raw, el, depth) {
-  var s = String(raw || '');
-  if (depth > 8 || s.indexOf('var(') < 0) { return s; }
-  var out = '';
-  var pos = 0;
-  while (pos < s.length) {
-    var vp = s.indexOf('var(', pos);
-    if (vp < 0) { out = out + s.slice(pos); break; }
-    out = out + s.slice(pos, vp);
-    var i = vp + 4;
-    var pdepth = 1;
-    var comma = -1;
-    while (i < s.length && pdepth > 0) {
-      var ch = s.slice(i, i + 1);
-      if (ch === '(') { pdepth = pdepth + 1; }
-      else if (ch === ')') { pdepth = pdepth - 1; if (pdepth === 0) { break; } }
-      else if (ch === ',' && pdepth === 1 && comma < 0) { comma = i; }
-      i = i + 1;
-    }
-    if (pdepth !== 0) { out = out + s.slice(vp); break; }
-    var vname = (comma >= 0 ? s.slice(vp + 4, comma) : s.slice(vp + 4, i)).trim();
-    var resolved = __simple_lookup_var(vname, el);
-    if (resolved !== undefined && resolved !== '') {
-      out = out + __simple_resolve_vars(resolved, el, depth + 1);
-    } else if (comma >= 0) {
-      out = out + __simple_resolve_vars(s.slice(comma + 1, i).trim(), el, depth + 1);
-    }
-    pos = i + 1;
-  }
-  return out;
-}
-function __simple_format_color(raw) {
-  var s = String(raw || '').trim();
-  if (s === '') { return 'rgb(0, 0, 0)'; }
-  var lo = s.toLowerCase();
-  if (lo === 'black') { return 'rgb(0, 0, 0)'; }
-  if (lo === 'white') { return 'rgb(255, 255, 255)'; }
-  if (lo === 'red') { return 'rgb(255, 0, 0)'; }
-  if (lo === 'green') { return 'rgb(0, 128, 0)'; }
-  if (lo === 'blue') { return 'rgb(0, 0, 255)'; }
-  if (lo === 'transparent') { return 'rgba(0, 0, 0, 0)'; }
-  if (lo.slice(0, 4) === 'rgb(' && lo.slice(lo.length - 1) === ')') {
-    var parts = s.slice(4, s.length - 1).split(',');
-    if (parts.length === 3) {
-      return 'rgb(' + Number(parts[0].trim()) + ', ' + Number(parts[1].trim()) + ', ' + Number(parts[2].trim()) + ')';
-    }
-  }
-  if (lo.slice(0, 1) === '#') {
-    var hex = lo.slice(1);
-    if (hex.length === 3) {
-      hex = hex.slice(0, 1) + hex.slice(0, 1) + hex.slice(1, 2) + hex.slice(1, 2) + hex.slice(2, 3) + hex.slice(2, 3);
-    }
-    if (hex.length === 6) {
-      return 'rgb(' + parseInt(hex.slice(0, 2), 16) + ', ' + parseInt(hex.slice(2, 4), 16) + ', ' + parseInt(hex.slice(4, 6), 16) + ')';
-    }
-  }
-  return s;
-}
-function __simple_mul2d(m1, m2) {
-  return [
-    m1[0] * m2[0] + m1[2] * m2[1],
-    m1[1] * m2[0] + m1[3] * m2[1],
-    m1[0] * m2[2] + m1[2] * m2[3],
-    m1[1] * m2[2] + m1[3] * m2[3],
-    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-    m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
-  ];
-}
-function __simple_parse_transform(raw) {
-  var s = String(raw || '').trim();
-  if (s === '' || s.toLowerCase() === 'none') { return { has: false, m: [1, 0, 0, 1, 0, 0] }; }
-  var m = [1, 0, 0, 1, 0, 0];
-  var pos = 0;
-  var has = false;
-  while (pos < s.length) {
-    while (pos < s.length && s.slice(pos, pos + 1) === ' ') { pos = pos + 1; }
-    if (pos >= s.length) { break; }
-    var lp = s.indexOf('(', pos);
-    if (lp < 0) { break; }
-    var fname = s.slice(pos, lp).trim();
-    var rp = s.indexOf(')', lp + 1);
-    if (rp < 0) { break; }
-    var argStr = s.slice(lp + 1, rp);
-    var parts = argStr.split(',');
-    var args = [];
-    for (var i = 0; i < parts.length; i = i + 1) {
-      var a = parts[i].trim().toLowerCase();
-      if (a.length > 2 && a.slice(a.length - 2) === 'px') { a = a.slice(0, a.length - 2); }
-      else if (a.length > 3 && a.slice(a.length - 3) === 'deg') { a = a.slice(0, a.length - 3); }
-      args.push(Number(a));
-    }
-    var fnm = null;
-    if (fname === 'translate') { fnm = [1, 0, 0, 1, args[0] || 0, args[1] || 0]; }
-    else if (fname === 'translateX') { fnm = [1, 0, 0, 1, args[0] || 0, 0]; }
-    else if (fname === 'translateY') { fnm = [1, 0, 0, 1, 0, args[0] || 0]; }
-    else if (fname === 'scale') { var sx = args.length > 0 ? args[0] : 1; var sy = args.length > 1 ? args[1] : sx; fnm = [sx, 0, 0, sy, 0, 0]; }
-    else if (fname === 'scaleX') { fnm = [args.length > 0 ? args[0] : 1, 0, 0, 1, 0, 0]; }
-    else if (fname === 'scaleY') { fnm = [1, 0, 0, args.length > 0 ? args[0] : 1, 0, 0]; }
-    else if (fname === 'rotate') { var rad = (args[0] || 0) * Math.PI / 180; var c = Math.cos(rad); var sn = Math.sin(rad); fnm = [c, sn, -sn, c, 0, 0]; }
-    else if (fname === 'matrix' && args.length >= 6) { fnm = [args[0], args[1], args[2], args[3], args[4], args[5]]; }
-    if (fnm) { m = __simple_mul2d(m, fnm); has = true; }
-    pos = rp + 1;
-  }
-  return { has: has, m: m };
-}
-function __simple_format_transform(raw) {
-  var pt = __simple_parse_transform(raw);
-  if (!pt.has) { return 'none'; }
-  var m = pt.m;
-  return 'matrix(' + __simple_clean_num(m[0]) + ', ' + __simple_clean_num(m[1]) + ', ' + __simple_clean_num(m[2]) + ', ' + __simple_clean_num(m[3]) + ', ' + __simple_clean_num(m[4]) + ', ' + __simple_clean_num(m[5]) + ')';
-}
-function __simple_eff_style(el) {
-  var base = el && el.__simple_computed ? el.__simple_computed : null;
-  var out = {};
-  if (base) {
-    for (var k in base) { if (k.slice(0, 2) !== '__') { out[k] = base[k]; } }
-  } else {
-    var tag = el && el.tagName ? String(el.tagName).toUpperCase() : 'DIV';
-    out.display = (tag === 'SPAN' || tag === 'A' || tag === 'B' || tag === 'I' || tag === 'EM' || tag === 'STRONG') ? 'inline' : 'block';
-    out.position = 'static'; out.opacity = '1'; out.transform = 'none';
-    out.color = 'rgb(0, 0, 0)'; out.backgroundColor = 'rgba(0, 0, 0, 0)';
-    out.width = 'auto'; out.height = 'auto'; out.top = 'auto'; out.left = 'auto';
-    out.right = 'auto'; out.bottom = 'auto';
-    var bm = tag === 'BODY' ? '8px' : '0px';
-    out.marginTop = bm; out.marginLeft = bm; out.marginRight = bm; out.marginBottom = bm;
-    out.paddingTop = '0px'; out.paddingLeft = '0px'; out.paddingRight = '0px'; out.paddingBottom = '0px';
-    out.flexDirection = 'row'; out.flexGrow = '0'; out.flexShrink = '1'; out.flexBasis = 'auto';
-    out.gridTemplateColumns = ''; out.gridTemplateRows = '';
-    out.visibility = 'visible'; out.overflow = 'visible'; out.zIndex = 'auto';
-    out.fontSize = '16px';
-  }
-  var rules = document.__simple_var_rules;
-  if (rules && rules.length > 0 && el && el.nodeType === 1) {
-    for (var ri = 0; ri < rules.length; ri = ri + 1) {
-      var r = rules[ri];
-      if (__simple_dom_matches(el, r.selector)) {
-        var rval = __simple_resolve_vars(r.value, el, 0);
-        var ck = __simple_css_camel_key(r.property);
-        if (r.property === 'color' || r.property === 'background-color') { rval = __simple_format_color(rval); }
-        else if (r.property === 'transform') { rval = __simple_format_transform(rval); }
-        else if (r.property === 'opacity') { var op = Number(rval); if (!isNaN(op)) { rval = __simple_clean_num(op); } }
-        out[ck] = rval;
-        out[r.property] = rval;
-      }
-    }
-  }
-  var im = __simple_inline_map(el);
-  var bmap = el && el.__simple_style_base_map ? el.__simple_style_base_map : {};
-  for (var pk in im.map) {
-    var pv = im.map[pk];
-    if (bmap[pk] === pv && base && base[__simple_css_camel_key(pk)] !== undefined) { continue; }
-    var rv = __simple_resolve_vars(pv, el, 0);
-    if (pk === 'flex') {
-      var fl = rv.trim().toLowerCase();
-      if (fl === 'none') { out.flexGrow = '0'; out.flexShrink = '0'; out.flexBasis = 'auto'; }
-      else if (fl === 'auto') { out.flexGrow = '1'; out.flexShrink = '1'; out.flexBasis = 'auto'; }
-      else {
-        var ftoks = __simple_split_ws(fl);
-        if (ftoks.length === 1 && !isNaN(Number(ftoks[0]))) {
-          out.flexGrow = String(Number(ftoks[0])); out.flexShrink = '1'; out.flexBasis = '0px';
-        }
-      }
-      continue;
-    }
-    var ckey = __simple_css_camel_key(pk);
-    if (pk === 'color' || pk === 'background-color') { rv = __simple_format_color(rv); }
-    else if (pk === 'transform') { out.__transformRaw = rv; rv = __simple_format_transform(rv); }
-    else if (pk === 'opacity') { var opn = Number(rv); if (!isNaN(opn)) { rv = __simple_clean_num(opn); } }
-    out[ckey] = rv;
-    out[pk] = rv;
-  }
-  if (out.__transformRaw === undefined) {
-    out.__transformRaw = (im.map.transform && im.map.transform !== bmap.transform) ? im.map.transform : ((base && base.__transformRaw) ? base.__transformRaw : out.transform);
-  }
-  return out;
-}
-function __simple_grid_cols(spec, availW) {
-  var s = String(spec || '').trim();
-  if (s === '' || s === 'none') { return [availW]; }
-  var toks = __simple_split_ws(s);
-  var cols = [];
-  var frTotal = 0;
-  var fixed = 0;
-  for (var i = 0; i < toks.length; i = i + 1) {
-    var t = toks[i].toLowerCase();
-    if (t.length > 2 && t.slice(t.length - 2) === 'fr') {
-      var fr = Number(t.slice(0, t.length - 2)) || 1;
-      frTotal = frTotal + fr;
-      cols.push({ fr: fr, px: 0 });
-    } else if (t === 'auto') {
-      frTotal = frTotal + 1;
-      cols.push({ fr: 1, px: 0 });
-    } else {
-      var px = __simple_parse_px(t, 0);
-      fixed = fixed + px;
-      cols.push({ fr: 0, px: px });
-    }
-  }
-  if (cols.length === 0) { return [availW]; }
-  var rem = Math.max(0, availW - fixed);
-  var out = [];
-  for (var j = 0; j < cols.length; j = j + 1) {
-    out.push(cols[j].fr > 0 ? Math.round(rem * cols[j].fr / frTotal) : cols[j].px);
-  }
-  return out;
-}
-function __simple_layout_node(el, x, y, availW, explicitW, explicitH, opX, opY) {
-  var st = __simple_eff_style(el);
-  if (st.display === 'none') {
-    el.__simple_doc_rect = { left: 0, top: 0, width: 0, height: 0 };
-    el.__simple_offset = { width: 0, height: 0, top: 0, left: 0, clientWidth: 0, clientHeight: 0 };
-    return { w: 0, h: 0 };
-  }
-  var ml = __simple_parse_px(st.marginLeft, 0);
-  var mt = __simple_parse_px(st.marginTop, 0);
-  var mr = __simple_parse_px(st.marginRight, 0);
-  var mb = __simple_parse_px(st.marginBottom, 0);
-  var bx = x + ml;
-  var by = y + mt;
-  var w = explicitW >= 0 ? explicitW : __simple_parse_px(st.width, -1);
-  if (w < 0) { w = Math.max(0, availW - ml - mr); }
-  var hExp = explicitH >= 0 ? explicitH : __simple_parse_px(st.height, -1);
-  var kids = el.children || [];
-  var isPos = st.position === 'relative' || st.position === 'absolute' || st.position === 'fixed' || st.position === 'sticky';
-  var childOpX = isPos ? bx : opX;
-  var childOpY = isPos ? by : opY;
-  var contentH = 0;
-  if (st.display === 'flex') {
-    var rowItems = [];
-    var totalGrow = 0;
-    var usedBasis = 0;
-    for (var i = 0; i < kids.length; i = i + 1) {
-      if (kids[i].nodeType === 3) { continue; }
-      var cst = __simple_eff_style(kids[i]);
-      if (cst.display === 'none') { continue; }
-      var grow = Number(cst.flexGrow || 0);
-      var basis = (cst.flexBasis !== undefined && cst.flexBasis !== 'auto') ? __simple_parse_px(cst.flexBasis, 0) : __simple_parse_px(cst.width, 0);
-      totalGrow = totalGrow + grow;
-      usedBasis = usedBasis + basis;
-      rowItems.push({ el: kids[i], grow: grow, basis: basis });
-    }
-    var remW = Math.max(0, w - usedBasis);
-    var cx = bx;
-    for (var fi = 0; fi < rowItems.length; fi = fi + 1) {
-      var item = rowItems[fi];
-      var iw = item.basis + (totalGrow > 0 && item.grow > 0 ? Math.round(remW * item.grow / totalGrow) : 0);
-      var ir = __simple_layout_node(item.el, cx, by, iw, iw, -1, childOpX, childOpY);
-      cx = cx + iw;
-      if (ir.h > contentH) { contentH = ir.h; }
-    }
-  } else if (st.display === 'grid') {
-    var cols = __simple_grid_cols(st.gridTemplateColumns, w);
-    var colOffsets = [];
-    var gx = bx;
-    for (var ci = 0; ci < cols.length; ci = ci + 1) { colOffsets.push(gx); gx = gx + cols[ci]; }
-    var gy = by;
-    var colIdx = 0;
-    var rowMaxH = 0;
-    var rowStartIdx = 0;
-    var gridKids = [];
-    for (var ki = 0; ki < kids.length; ki = ki + 1) {
-      if (kids[ki].nodeType !== 3) {
-        var gst = __simple_eff_style(kids[ki]);
-        if (gst.display !== 'none') { gridKids.push(kids[ki]); }
-      }
-    }
-    for (var gi = 0; gi < gridKids.length; gi = gi + 1) {
-      var gk = gridKids[gi];
-      var cw = cols[colIdx];
-      var gr = __simple_layout_node(gk, colOffsets[colIdx], gy, cw, cw, -1, childOpX, childOpY);
-      if (gr.h > rowMaxH) { rowMaxH = gr.h; }
-      colIdx = colIdx + 1;
-      if (colIdx >= cols.length || gi === gridKids.length - 1) {
-        gy = gy + rowMaxH;
-        colIdx = 0;
-        rowMaxH = 0;
-      }
-    }
-    contentH = gy - by;
-  } else {
-    var curY = by;
-    for (var bi = 0; bi < kids.length; bi = bi + 1) {
-      var kc = kids[bi];
-      if (kc.nodeType === 3) { continue; }
-      var br = __simple_layout_node(kc, bx, curY, w, -1, -1, childOpX, childOpY);
-      curY = curY + br.h;
-    }
-    contentH = curY - by;
-    if (contentH === 0 && kids.length === 0 && (el.textContent || '') !== '') { contentH = 19; }
-  }
-  var finalH = hExp >= 0 ? hExp : contentH;
-  el.__simple_doc_rect = { left: bx, top: by, width: w, height: finalH };
-  el.__simple_offset = { width: w, height: finalH, top: by - opY, left: bx - opX, clientWidth: w, clientHeight: finalH };
-  el.__simple_host_size_fresh = false;
-  return { w: w + ml + mr, h: finalH + mt + mb };
-}
-function __simple_inline_matches_base(el, im) {
-  var bmap = el && el.__simple_style_base_map ? el.__simple_style_base_map : {};
-  for (var k in im.map) { if (im.map[k] !== bmap[k]) { return false; } }
-  for (var bk in bmap) { if (bmap[bk] !== undefined && im.map[bk] !== bmap[bk]) { return false; } }
-  return true;
-}
-function __simple_ensure_layout() {
-  var dirty = !!document.__simple_js_dom_dirty;
-  var all = document.__simple_elements || [];
-  if (!dirty) {
-    for (var i = 0; i < all.length; i = i + 1) {
-      var el = all[i];
-      var im = __simple_inline_map(el);
-      if (el.__simple_laid_sig === undefined && el.__simple_computed) {
-        el.__simple_host_size_fresh = true;
-        if (__simple_inline_matches_base(el, im)) { el.__simple_laid_sig = im.sig; }
-        else { dirty = true; break; }
-      } else if (im.sig !== el.__simple_laid_sig) { dirty = true; break; }
-    }
-  }
-  if (!dirty) { return; }
-  var body = document.body;
-  if (body) {
-    var bst = __simple_eff_style(body);
-    var bml = bst.marginLeft !== undefined ? __simple_parse_px(bst.marginLeft, 8) : 8;
-    var bmt = bst.marginTop !== undefined ? __simple_parse_px(bst.marginTop, 8) : 8;
-    var bmr = bst.marginRight !== undefined ? __simple_parse_px(bst.marginRight, 8) : 8;
-    if (body.__simple_computed) {
-      if (body.__simple_computed.marginLeft === undefined) { bml = 8; }
-      if (body.__simple_computed.marginTop === undefined) { bmt = 8; }
-      if (body.__simple_computed.marginRight === undefined) { bmr = 8; }
-    }
-    __simple_layout_node(body, 0, 0, 1280, 1280 - bml - bmr, -1, 0, 0);
-  }
-  document.__simple_js_dom_dirty = false;
-  for (var j = 0; j < all.length; j = j + 1) {
-    all[j].__simple_laid_sig = __simple_inline_map(all[j]).sig;
-  }
-}
-function __simple_el_get_bounding_client_rect() {
-  __simple_ensure_layout();
-  var dr = this.__simple_doc_rect || this.__simple_rect || { left: 0, top: 0, width: 0, height: 0 };
-  var st = __simple_eff_style(this);
-  var sx = Number(window.scrollX || 0);
-  var sy = Number(window.scrollY || 0);
-  var vpLeft = dr.left - sx;
-  var vpTop = dr.top - sy;
-  if (st.position === 'sticky' && st.top !== undefined && st.top !== 'auto' && st.top !== '') {
-    var stickyTop = __simple_parse_px(st.top, 0);
-    if (vpTop < stickyTop) {
-      var p = this.parentNode;
-      var pdr = (p && p.__simple_doc_rect) ? p.__simple_doc_rect : { top: 0, height: 1000000 };
-      var maxTop = (pdr.top + pdr.height) - dr.height - sy;
-      vpTop = stickyTop < maxTop ? stickyTop : maxTop;
-    }
-  }
-  var pt = __simple_parse_transform(st.__transformRaw || st.transform);
-  if (!pt.has) {
-    return { x: vpLeft, y: vpTop, left: vpLeft, top: vpTop, width: dr.width, height: dr.height, right: vpLeft + dr.width, bottom: vpTop + dr.height };
-  }
-  var m = pt.m;
-  var cx = vpLeft + dr.width * 0.5;
-  var cy = vpTop + dr.height * 0.5;
-  var xs = [vpLeft, vpLeft + dr.width, vpLeft, vpLeft + dr.width];
-  var ys = [vpTop, vpTop, vpTop + dr.height, vpTop + dr.height];
-  var minX = 0; var maxX = 0; var minY = 0; var maxY = 0;
-  for (var i = 0; i < 4; i = i + 1) {
-    var dx = xs[i] - cx; var dy = ys[i] - cy;
-    var px = cx + m[0] * dx + m[2] * dy + m[4];
-    var py = cy + m[1] * dx + m[3] * dy + m[5];
-    if (i === 0) { minX = px; maxX = px; minY = py; maxY = py; }
-    else { if (px < minX) { minX = px; } if (px > maxX) { maxX = px; } if (py < minY) { minY = py; } if (py > maxY) { maxY = py; } }
-  }
-  return { x: minX, y: minY, left: minX, top: minY, width: maxX - minX, height: maxY - minY, right: maxX, bottom: maxY };
-}
-function __simple_get_computed_style(el, pseudo) {
-  __simple_ensure_layout();
-  var st = __simple_eff_style(el);
-  if (el && el.__simple_doc_rect) {
-    var im = __simple_inline_map(el);
-    var bmap = el.__simple_style_base_map || {};
-    var widthFromHost = el.__simple_computed && el.__simple_computed.width !== undefined && im.map.width === bmap.width;
-    var heightFromHost = el.__simple_computed && el.__simple_computed.height !== undefined && im.map.height === bmap.height;
-    if (!widthFromHost || (el.__simple_host_size_fresh === false && st.display !== 'inline')) { st.width = __simple_clean_num(el.__simple_doc_rect.width) + 'px'; }
-    if (!heightFromHost || (el.__simple_host_size_fresh === false && st.display !== 'inline')) { st.height = __simple_clean_num(el.__simple_doc_rect.height) + 'px'; }
-  }
-  st.__el = el;
-  st.getPropertyValue = function(name) {
-    var k = String(name || '');
-    if (k.slice(0, 2) === '--') {
-      var vv = __simple_lookup_var(k, this.__el);
-      return vv === undefined ? '' : String(vv);
-    }
-    var direct = this[k];
-    if (direct !== undefined && typeof direct !== 'function') { return String(direct); }
-    var ck = __simple_css_camel_key(k);
-    var cv = this[ck];
-    return (cv !== undefined && typeof cv !== 'function') ? String(cv) : '';
-  };
-  return st;
-}
-function __simple_get_offset_width() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.width : 0; }
-function __simple_get_offset_height() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.height : 0; }
-function __simple_get_offset_top() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.top : 0; }
-function __simple_get_offset_left() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.left : 0; }
-function __simple_get_client_width() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.clientWidth : 0; }
-function __simple_get_client_height() { __simple_ensure_layout(); return this.__simple_offset ? this.__simple_offset.clientHeight : 0; }
-function __simple_bind_layout_el(el) {
-  if (!el || el.__simple_layout_bound) { return; }
-  el.__simple_layout_bound = true;
-  el.getBoundingClientRect = __simple_el_get_bounding_client_rect;
-  Object.defineProperty(el, 'offsetWidth', { get: __simple_get_offset_width, configurable: true });
-  Object.defineProperty(el, 'offsetHeight', { get: __simple_get_offset_height, configurable: true });
-  Object.defineProperty(el, 'offsetTop', { get: __simple_get_offset_top, configurable: true });
-  Object.defineProperty(el, 'offsetLeft', { get: __simple_get_offset_left, configurable: true });
-  Object.defineProperty(el, 'clientWidth', { get: __simple_get_client_width, configurable: true });
-  Object.defineProperty(el, 'clientHeight', { get: __simple_get_client_height, configurable: true });
-}
-document.__simple_layout_bind = __simple_bind_layout_el;
-window.getComputedStyle = __simple_get_computed_style;
-var getComputedStyle = __simple_get_computed_style;
-var __simple_init_els = document.__simple_elements || [];
-for (var __simple_ii = 0; __simple_ii < __simple_init_els.length; __simple_ii = __simple_ii + 1) {
-  __simple_bind_layout_el(__simple_init_els[__simple_ii]);
-}
-"""
 # BROWSER_MAX_IMAGE_RESOURCES / BROWSER_MAX_IMAGE_PIXELS moved to
 # browser_session_limits.spl: browser_session_html.spl and
 # browser_session_loading.spl import this module back, and a val import from a
 # still-loading module is rejected. Re-exported below for existing importers.
 export use std.gc_async_mut.web.browser_session_limits.{
     BROWSER_MAX_IMAGE_RESOURCES, BROWSER_MAX_IMAGE_PIXELS}
+# Moved to browser_session_layout_js.spl for the same reason.
+export use std.gc_async_mut.web.browser_session_layout_js.{
+    BROWSER_LAYOUT_READBACK_JS, BROWSER_WAAPI_JS}
 export use std.gc_async_mut.web.browser_cookie_types.{BrowserCookie}
 
 class BrowserHistoryEntry:
@@ -1602,11 +1092,9 @@ class BrowserScriptBlock:
 # `render_resource_key` (an opaque `simple-render-image:<n>` key, issued once
 # per session and never reused); `blocked` (CSP), `limit` (resource cap) and
 # `failed` (load error) bindings keep an empty key and paint as blocked.
-pub val BROWSER_IMAGE_DISCOVERED: text = "discovered"
-pub val BROWSER_IMAGE_ADMITTED: text = "admitted"
-pub val BROWSER_IMAGE_BLOCKED: text = "blocked"
-pub val BROWSER_IMAGE_LIMIT: text = "limit"
-pub val BROWSER_IMAGE_FAILED: text = "failed"
+export use std.gc_async_mut.web.browser_session_limits.{
+    BROWSER_IMAGE_DISCOVERED, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_BLOCKED,
+    BROWSER_IMAGE_LIMIT, BROWSER_IMAGE_FAILED}
 
 class BrowserImageSource:
     authored_src: text
@@ -2839,7 +2327,8 @@ fn _browser_dom_max_id(node: BeDomNode) -> i64:
             m = cm
     m
 
-fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) -> (BeDomNode, i64):
+fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, first_id: i64) -> (BeDomNode, i64):
+    var next_id = first_id
     var cur = node
     cur.node_id = next_id
     next_id = next_id + 1
@@ -2854,8 +2343,9 @@ fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) ->
 
 fn _browser_dom_assign_ids_preserving(
     node: BeDomNode, parent_id: i64, old_siblings: [BeDomNode],
-    mut used: [bool], mut next_id: i64
+    mut used: [bool], first_id: i64
 ) -> (BeDomNode, i64):
+    var next_id = first_id
     var match_idx: i64 = -1
     if node.tag_name != "#text":
         val author_id = be_dom_get_attr(node, "id")
@@ -2905,7 +2395,8 @@ fn _browser_dom_assign_ids_preserving(
         return (cur, next_id)
     _browser_dom_assign_ids(node, parent_id, next_id)
 
-fn _browser_dom_set_text_child(node: BeDomNode, content: text, mut next_id: i64) -> (BeDomNode, bool, i64):
+fn _browser_dom_set_text_child(node: BeDomNode, content: text, first_id: i64) -> (BeDomNode, bool, i64):
+    var next_id = first_id
     var had_elements = false
     for c in node.children:
         if c.tag_name != "#text":
@@ -4565,7 +4056,7 @@ impl BrowserRuntimeState:
         runtime.close()
         self.runtime = runtime
 
-    me _apply_dom_element(node: BeDomNode, index: i32, mut next_alloc_id: i64) -> (BeDomNode, bool, i64):
+    me _apply_dom_element(node: BeDomNode, index: i32, next_alloc_id: i64) -> (BeDomNode, bool, i64):
         var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
         val (next, id_changed, alloc_id, _ctx) = self._apply_dom_element_with_capability(
             node, index, next_alloc_id, ctx
@@ -4573,9 +4064,10 @@ impl BrowserRuntimeState:
         (next, id_changed, alloc_id)
 
     me _apply_dom_element_with_capability(
-        node: BeDomNode, index: i32, mut next_alloc_id: i64,
+        node: BeDomNode, index: i32, first_alloc_id: i64,
         mut dom_ctx: DomCapabilityContext
     ) -> (BeDomNode, bool, i64, DomCapabilityContext):
+        var next_alloc_id = first_alloc_id
         var next = node
         var id_changed = false
         val element_id = self.dom_element_ids[index]
@@ -5204,12 +4696,17 @@ class BrowserSession:
     css_transitions: [CssTransitionState]
     last_layout_snapshots: [LayoutElementSnapshot]
     last_layout_idx_by_nid: Dict<text, i32>
-    fired_animation_end_keys: [text]
+    fired_animation_end_keys: Dict<text, bool>
     css_anim_event_tracks: [CssAnimEventTrack]
     pending_css_fx_events: [CssFxEvent]
     pending_fx_event_name: text
     pending_fx_event_elapsed_ms: i64
-    css_fx_listened_types: [text]
+    waapi_style_css: text
+    waapi_in_use: bool
+    waapi_checked_doc_seq: i64
+    # __simple_waapi_rev / dom_revision the script instances were built from.
+    waapi_rev: i64
+    waapi_dom_revision: i64
     layout_readback_active: bool
     layout_readback_dirty: bool
     layout_generation: i64
@@ -5348,12 +4845,16 @@ class BrowserSession:
             css_transitions: [],
             last_layout_snapshots: [],
             last_layout_idx_by_nid: {},
-            fired_animation_end_keys: [],
+            fired_animation_end_keys: {},
             css_anim_event_tracks: [],
             pending_css_fx_events: [],
             pending_fx_event_name: "",
             pending_fx_event_elapsed_ms: 0,
-            css_fx_listened_types: [],
+            waapi_style_css: "",
+            waapi_in_use: false,
+            waapi_checked_doc_seq: -1,
+            waapi_rev: -1,
+            waapi_dom_revision: -1,
             layout_readback_active: false,
             layout_readback_dirty: true,
             layout_generation: 0,
@@ -6299,6 +5800,7 @@ impl BrowserSession:
             self.script_cookie_write_overflow = previous_cookie_overflow
             self.pending_script_cookie_writes = previous_pending_cookie_writes
             return Err(error)
+        self._sync_script_animations()
         self._pump_pending_history_traversal()
         self._deliver_pending_window_events()
         Ok(true)

@@ -210,9 +210,19 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 SIMPLE_GUI_BACKEND=web SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1 SIMPLE_UI_ACCESS_DB_PATH="$DB" \
-    "$SIMPLE_BIN" ui gui test/fixtures/ui_cli_access/live.ui.sdn --port "$PORT" --ui-access-db "$DB" \
+    "$SIMPLE_BIN" ui gui test/fixtures/ui_cli_access/live.ui.sdn --port "$PORT" --ui-access-db "$DB" --test-api \
     >"$OUT/live-server.log" 2>&1 &
 SERVER_PID=$!
+
+# The start prints the token of the test API.
+i=0
+while [ "$i" -lt 50 ] && ! rg -q 'SIMPLE_UI_TOKEN=' "$OUT/live-server.log"; do
+    i=$((i + 1))
+    sleep 0.1
+done
+SIMPLE_UI_TOKEN=$(sed -n 's/.*SIMPLE_UI_TOKEN=//p' "$OUT/live-server.log" | tail -n 1)
+[ -n "$SIMPLE_UI_TOKEN" ] || fail "the server printed no test API token"
+export SIMPLE_UI_TOKEN
 
 ready=0
 i=0
@@ -243,7 +253,11 @@ if [ -z "$CHROME_BIN" ]; then
     CHROME_BIN=$(rg --files "$HOME/.cache/ms-playwright" 2>/dev/null | rg '/chrome-headless-shell$' | sort | tail -1)
 fi
 [ -n "$CHROME_BIN" ]
-"$CHROME_BIN" --headless --no-sandbox --disable-gpu --window-size=1280,800 --screenshot="$IMAGE_OUT/gui-before.png" "http://127.0.0.1:$PORT/" >"$OUT/live-gui-before.log" 2>&1
+# A start URL logs in one browser; the server prints the next one afterwards.
+login_url() {
+    sed -n 's/.*\(http:[^ ]*#login=[0-9a-f]*\).*/\1/p' "$OUT/live-server.log" | tail -n 1
+}
+"$CHROME_BIN" --headless --no-sandbox --disable-gpu --window-size=1280,800 --virtual-time-budget=5000 --screenshot="$IMAGE_OUT/gui-before.png" "$(login_url)" >"$OUT/live-gui-before.log" 2>&1
 
 "$SIMPLE_BIN" ui find --surface main --kind button --text noop --limit 10 --port "$PORT" --json >"$OUT/live-find.json" 2>"$OUT/live-find.log"
 "$SIMPLE_BIN" ui find --surface main --canonical main#noop --limit 1 --port "$PORT" --json >"$OUT/live-before-target.json" 2>"$OUT/live-before-target.log"
@@ -252,11 +266,14 @@ LIVE_REVISION=$(rg -o '"revision":[0-9]+' "$OUT/live-find.json" | head -1 | cut 
 "$SIMPLE_BIN" ui act --canonical main#noop --action focus_noop --revision "$LIVE_REVISION" --port "$PORT" --timeout 2000 --json >"$OUT/live-act.json" 2>"$OUT/live-act.log"
 "$SIMPLE_BIN" ui find --surface main --canonical main#noop --focused-only --limit 1 --port "$PORT" --json >"$OUT/live-after.json" 2>"$OUT/live-after.log"
 "$SIMPLE_BIN" ui history --surface main --count 10 --port "$PORT" --json >"$OUT/live-history.json" 2>"$OUT/live-history.log"
-"$CHROME_BIN" --headless --no-sandbox --disable-gpu --window-size=1280,800 --screenshot="$IMAGE_OUT/gui-after.png" "http://127.0.0.1:$PORT/" >"$OUT/live-gui-after.log" 2>&1
+"$CHROME_BIN" --headless --no-sandbox --disable-gpu --window-size=1280,800 --virtual-time-budget=5000 --screenshot="$IMAGE_OUT/gui-after.png" "$(login_url)" >"$OUT/live-gui-after.log" 2>&1
 
 kill "$SERVER_PID"
 wait "$SERVER_PID" 2>/dev/null || true
 SERVER_PID=
+unset SIMPLE_UI_TOKEN
+sed -e "/SIMPLE_UI_TOKEN=/d" -e "/#login=/d" "$OUT/live-server.log" >"$OUT/live-server.log.new"
+mv -f "$OUT/live-server.log.new" "$OUT/live-server.log"
 
 if "$SIMPLE_BIN" ui windows --port "$PORT" --timeout 200 --json >"$OUT/live-stopped.json" 2>"$OUT/live-stopped.log"; then
     exit 1

@@ -1,0 +1,70 @@
+use std.spec
+
+use compiler.common.diagnostics.span_intern_v1.{
+    span_intern_file_v1,
+    span_file_text_v1,
+    span_intern_file_str_v1,
+    span_intern_count_v1,
+    span_intern_reset_v1
+}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end, transient_array_scope_state_v1}
+
+# Regression: span_intern_path_freed_with_transient_scope_2026-12-24.
+# The process-wide path table must never take an entry while a transient
+# scope is open (active or paused): the key and path text would belong to the
+# scope and be freed at scope end, so a later lookup could return freed text.
+
+fn _path(index: i64) -> text:
+    "src/interned/scope/{index}/file.spl"
+
+describe "span_intern_v1 and transient scopes":
+    it "refuses a new path in a paused scope and returns the caller text":
+        span_intern_reset_v1()
+        val known = span_intern_file_v1("src/app/known.spl")
+        expect(transient_scope_begin()).to_equal(true)
+        val slot = [_path(7)]
+        val paused = transient_scope_pause()
+        val state_paused = transient_array_scope_state_v1()
+        val name = span_intern_file_str_v1(slot[0])
+        val id = span_intern_file_v1(slot[0])
+        val known_again = span_intern_file_v1("src/app/known.spl")
+        val count_paused = span_intern_count_v1()
+        val ended = transient_scope_end()
+        expect(paused and ended).to_equal(true)
+        expect(state_paused != 0).to_equal(true)
+        expect(name).to_equal(_path(7))
+        expect(id).to_equal(0)
+        expect(known_again).to_equal(known)
+        expect(count_paused).to_equal(2)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "keeps every path readable after many scope rounds":
+        span_intern_reset_v1()
+        var index = 100
+        var wrong = 0
+        var refused = 0
+        while index < 132:
+            expect(transient_scope_begin()).to_equal(true)
+            if span_intern_file_v1(_path(index)) == 0:
+                refused = refused + 1
+            if span_intern_file_str_v1(_path(index)) != _path(index):
+                wrong = wrong + 1
+            expect(transient_scope_pause()).to_equal(true)
+            expect(transient_scope_end()).to_equal(true)
+            # Fill freed blocks with same-size texts, then look the path up.
+            var kept: [text] = []
+            var others = 0
+            while others < index % 8:
+                kept = kept.push(_path(index + 300 + others))
+                others = others + 1
+            val id = span_intern_file_v1(_path(index))
+            if id <= 0 or span_file_text_v1(id) != _path(index):
+                wrong = wrong + 1
+            if span_intern_file_str_v1(_path(index)) != _path(index):
+                wrong = wrong + 1
+            index = index + 1
+        expect(refused).to_equal(32)
+        expect(wrong).to_equal(0)
+        expect(span_intern_count_v1()).to_equal(33)
+        span_intern_reset_v1()

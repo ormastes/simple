@@ -715,6 +715,8 @@ pub(crate) struct BorrowSummary {
     /// never to escape, so a fresh `BoxFloat` created solely for that argument
     /// may be released via `rt_float_release_fresh` right after the call.
     non_escaping_any_params: HashMap<String, Vec<bool>>,
+    /// See [`compute_answered_params`].
+    answered_params: HashMap<String, Vec<bool>>,
     /// Functions whose typed `f64?`/`f32?` (or `ANY`) parameter at `pos` is
     /// proven never to escape, so an inline local's hidden `$word` box may be
     /// reclaimed via `rt_float_option_release_word` on overwrite/exit.
@@ -852,6 +854,16 @@ impl BorrowSummary {
         self.non_escaping_any_params = table;
     }
 
+    pub(crate) fn param_only_answered(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.answered_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_answered_params(&mut self, table: HashMap<String, Vec<bool>>) {
+        self.answered_params = table;
+    }
+
     pub(crate) fn float_opt_param_non_escaping(&self, name: &str, pos: usize, nargs: usize) -> bool {
         self.non_escaping_float_opt_params
             .get(name)
@@ -944,8 +956,11 @@ pub(super) fn borrow_summary_def_ok(func: &HirFunction) -> bool {
 /// [`borrow_summary_def_ok`], also admitting the attributes `extra_attr_ok`
 /// accepts (directives that never wrap or defer a call).
 pub(super) fn borrow_summary_def_ok_with(func: &HirFunction, extra_attr_ok: &dyn Fn(&str) -> bool) -> bool {
-    func.generic_params.is_empty()
-        && func.generic_bounds.is_empty()
+    borrow_def_ok_with(func, false, extra_attr_ok)
+}
+
+fn borrow_def_ok_with(func: &HirFunction, generic_ok: bool, extra_attr_ok: &dyn Fn(&str) -> bool) -> bool {
+    (generic_ok || (func.generic_params.is_empty() && func.generic_bounds.is_empty()))
         && !func.inject
         && !func.has_suspension
         && !func.is_ghost
@@ -1351,20 +1366,50 @@ fn collect_tracked_aliases_in_stmts(
     }
 }
 
+/// What happens to the value of an expression in the borrow proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Only read, or dropped.
+    Read,
+    /// The result of the function: the caller can compare it with its box.
+    Returned,
+    /// Stored or handed on: it may outlive the call.
+    Kept,
+}
+
+impl Position {
+    fn kept_if(kept: bool) -> Self {
+        if kept { Position::Kept } else { Position::Read }
+    }
+}
+
+struct UseContext<'a> {
+    table: &'a HashMap<String, Vec<bool>>,
+    excluded: &'a dyn Fn(&str) -> bool,
+    /// What a `return` does to its value.
+    returned: Position,
+    /// The parameter is an option. Returning the option itself would keep the
+    /// float box in it alive, so only its unwrapped payload may be returned.
+    param_is_option: bool,
+}
+
 fn expr_uses_tracked_safely(
     e: &HirExpr,
-    value_escapes: bool,
+    position: Position,
     tracked: &HashSet<usize>,
-    table: &HashMap<String, Vec<bool>>,
-    excluded: &dyn Fn(&str) -> bool,
+    cx: &UseContext<'_>,
 ) -> bool {
     match &e.kind {
-        HirExprKind::Local(id) => !value_escapes || !tracked.contains(id),
+        HirExprKind::Local(id) => match position {
+            Position::Read => true,
+            Position::Kept => !tracked.contains(id),
+            Position::Returned => !tracked.contains(id) || !cx.param_is_option,
+        },
         HirExprKind::Binary { left, right, .. } => {
-            expr_uses_tracked_safely(left, false, tracked, table, excluded)
-                && expr_uses_tracked_safely(right, false, tracked, table, excluded)
+            expr_uses_tracked_safely(left, Position::Read, tracked, cx)
+                && expr_uses_tracked_safely(right, Position::Read, tracked, cx)
         }
-        HirExprKind::Unary { operand, .. } => expr_uses_tracked_safely(operand, false, tracked, table, excluded),
+        HirExprKind::Unary { operand, .. } => expr_uses_tracked_safely(operand, Position::Read, tracked, cx),
         HirExprKind::Cast { expr, target } => {
             // Only a cast to a native scalar reads the box and yields a new
             // word. Any other target (`any as i64?`, text, a class) is the
@@ -1383,8 +1428,8 @@ fn expr_uses_tracked_safely(
                     | TypeId::F32
                     | TypeId::F64
             );
-            let inner_escapes = if reads_scalar { false } else { value_escapes };
-            expr_uses_tracked_safely(expr, inner_escapes, tracked, table, excluded)
+            let inner_escapes = if reads_scalar { Position::Read } else { position };
+            expr_uses_tracked_safely(expr, inner_escapes, tracked, cx)
         }
         // A deferred body runs after this frame, and its captures are not
         // expression children; a suspension point hands the frame out. Either
@@ -1408,55 +1453,63 @@ fn expr_uses_tracked_safely(
                 "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_expect_or_trap" | "rt_enum_payload"
             );
             let arg_escapes = if is_non_escaping_runtime_call(name) || unboxed_reader {
-                false
+                Position::Read
             } else if forwarding_reader {
-                value_escapes
+                // Returning the payload of a tracked option: the caller compares it.
+                match (position, args.as_slice()) {
+                    (Position::Returned, [HirExpr { kind: HirExprKind::Local(_), .. }]) => Position::Read,
+                    _ => position,
+                }
             } else {
-                true
+                Position::Kept
             };
             args.iter()
-                .all(|a| expr_uses_tracked_safely(a, arg_escapes, tracked, table, excluded))
+                .all(|a| expr_uses_tracked_safely(a, arg_escapes, tracked, cx))
         }
         HirExprKind::Call { func, args } => {
             if let HirExprKind::Global(callee) = &func.kind {
                 if is_non_escaping_runtime_call(callee) {
                     return args
                         .iter()
-                        .all(|a| expr_uses_tracked_safely(a, false, tracked, table, excluded));
+                        .all(|a| expr_uses_tracked_safely(a, Position::Read, tracked, cx));
                 }
-                if !excluded(callee) {
+                if !(cx.excluded)(callee) {
+                    // A callee of the answered table may hand the argument
+                    // back, so a kept result keeps the argument.
+                    let may_answer = cx.returned == Position::Returned && position == Position::Kept;
                     return args.iter().enumerate().all(|(j, a)| {
-                        let borrows_pos = matches!(&a.kind, HirExprKind::Local(id) if tracked.contains(id))
-                            && table
+                        let borrows_pos = !may_answer
+                            && matches!(&a.kind, HirExprKind::Local(id) if tracked.contains(id))
+                            && cx.table
                                 .get(callee)
                                 .is_some_and(|marks| marks.len() == args.len() && marks.get(j).copied().unwrap_or(false));
-                        expr_uses_tracked_safely(a, !borrows_pos, tracked, table, excluded)
+                        expr_uses_tracked_safely(a, Position::kept_if(!borrows_pos), tracked, cx)
                     });
                 }
             }
-            expr_uses_tracked_safely(func, true, tracked, table, excluded)
+            expr_uses_tracked_safely(func, Position::Kept, tracked, cx)
                 && args
                     .iter()
-                    .all(|a| expr_uses_tracked_safely(a, true, tracked, table, excluded))
+                    .all(|a| expr_uses_tracked_safely(a, Position::Kept, tracked, cx))
         }
         HirExprKind::If {
             condition,
             then_branch,
             else_branch,
         } => {
-            expr_uses_tracked_safely(condition, false, tracked, table, excluded)
-                && expr_uses_tracked_safely(then_branch, value_escapes, tracked, table, excluded)
+            expr_uses_tracked_safely(condition, Position::Read, tracked, cx)
+                && expr_uses_tracked_safely(then_branch, position, tracked, cx)
                 && else_branch
                     .as_ref()
-                    .is_none_or(|b| expr_uses_tracked_safely(b, value_escapes, tracked, table, excluded))
+                    .is_none_or(|b| expr_uses_tracked_safely(b, position, tracked, cx))
         }
         HirExprKind::LetIn { local_idx, value, body } => {
-            let init_escapes = !(tracked.contains(local_idx) && is_tracked_alias_init(value, tracked));
-            expr_uses_tracked_safely(value, init_escapes, tracked, table, excluded)
-                && expr_uses_tracked_safely(body, value_escapes, tracked, table, excluded)
+            let init = Position::kept_if(!(tracked.contains(local_idx) && is_tracked_alias_init(value, tracked)));
+            expr_uses_tracked_safely(value, init, tracked, cx)
+                && expr_uses_tracked_safely(body, position, tracked, cx)
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_use_tracked_safely(stmts, value_escapes, tracked, table, excluded)
+            stmts_use_tracked_safely(stmts, position, tracked, cx)
         }
         // No wildcard: a new expression kind must state how it treats a
         // tracked value. These hand every child on as escaping.
@@ -1488,28 +1541,27 @@ fn expr_uses_tracked_safely(
             expr_children(e, &mut children);
             children
                 .into_iter()
-                .all(|c| expr_uses_tracked_safely(c, true, tracked, table, excluded))
+                .all(|c| expr_uses_tracked_safely(c, Position::Kept, tracked, cx))
         }
     }
 }
 
 fn stmts_use_tracked_safely(
     stmts: &[HirStmt],
-    list_value_escapes: bool,
+    tail: Position,
     tracked: &HashSet<usize>,
-    table: &HashMap<String, Vec<bool>>,
-    excluded: &dyn Fn(&str) -> bool,
+    cx: &UseContext<'_>,
 ) -> bool {
     for (i, stmt) in stmts.iter().enumerate() {
-        let is_tail = (i + 1 == stmts.len()) && list_value_escapes;
+        let tail = if i + 1 == stmts.len() { tail } else { Position::Read };
         let ok = match stmt {
             HirStmt::Let {
                 local_index,
                 value: Some(value),
                 ..
             } => {
-                let init_escapes = !(tracked.contains(local_index) && is_tracked_alias_init(value, tracked));
-                expr_uses_tracked_safely(value, init_escapes, tracked, table, excluded)
+                let init = Position::kept_if(!(tracked.contains(local_index) && is_tracked_alias_init(value, tracked)));
+                expr_uses_tracked_safely(value, init, tracked, cx)
             }
             HirStmt::Let { value: None, .. } => true,
             HirStmt::Assign { target, value } => {
@@ -1518,39 +1570,39 @@ fn stmts_use_tracked_safely(
                         return false;
                     }
                 }
-                expr_uses_tracked_safely(target, true, tracked, table, excluded)
-                    && expr_uses_tracked_safely(value, true, tracked, table, excluded)
+                expr_uses_tracked_safely(target, Position::Kept, tracked, cx)
+                    && expr_uses_tracked_safely(value, Position::Kept, tracked, cx)
             }
-            HirStmt::Return(Some(e)) => expr_uses_tracked_safely(e, true, tracked, table, excluded),
+            HirStmt::Return(Some(e)) => expr_uses_tracked_safely(e, cx.returned, tracked, cx),
             HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => true,
-            HirStmt::Expr(e) => expr_uses_tracked_safely(e, is_tail, tracked, table, excluded),
+            HirStmt::Expr(e) => expr_uses_tracked_safely(e, tail, tracked, cx),
             HirStmt::If {
                 condition,
                 then_block,
                 else_block,
                 ..
             } => {
-                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
-                    && stmts_use_tracked_safely(then_block, is_tail, tracked, table, excluded)
+                expr_uses_tracked_safely(condition, Position::Read, tracked, cx)
+                    && stmts_use_tracked_safely(then_block, tail, tracked, cx)
                     && else_block
                         .as_ref()
-                        .is_none_or(|b| stmts_use_tracked_safely(b, is_tail, tracked, table, excluded))
+                        .is_none_or(|b| stmts_use_tracked_safely(b, tail, tracked, cx))
             }
             HirStmt::While { condition, body, .. } => {
-                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
-                    && stmts_use_tracked_safely(body, false, tracked, table, excluded)
+                expr_uses_tracked_safely(condition, Position::Read, tracked, cx)
+                    && stmts_use_tracked_safely(body, Position::Read, tracked, cx)
             }
-            HirStmt::Loop { body, .. } => stmts_use_tracked_safely(body, false, tracked, table, excluded),
+            HirStmt::Loop { body, .. } => stmts_use_tracked_safely(body, Position::Read, tracked, cx),
             HirStmt::For { iterable, body, .. } => {
-                expr_uses_tracked_safely(iterable, true, tracked, table, excluded)
-                    && stmts_use_tracked_safely(body, false, tracked, table, excluded)
+                expr_uses_tracked_safely(iterable, Position::Kept, tracked, cx)
+                    && stmts_use_tracked_safely(body, Position::Read, tracked, cx)
             }
             HirStmt::Assert { condition, .. } | HirStmt::Assume { condition, .. } | HirStmt::Admit { condition, .. } => {
-                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
+                expr_uses_tracked_safely(condition, Position::Read, tracked, cx)
             }
             HirStmt::Calc { .. } | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt)
                 .into_iter()
-                .all(|e| expr_uses_tracked_safely(e, true, tracked, table, excluded)),
+                .all(|e| expr_uses_tracked_safely(e, Position::Kept, tracked, cx)),
             // A deferred body runs at scope exit, after the tail value is
             // taken: like a lambda body, it is an escape of every tracked
             // parameter. (`errdefer` is the same node.)
@@ -1569,7 +1621,7 @@ pub(super) fn compute_non_escaping_any_params(
     functions: &[HirFunction],
     excluded: &dyn Fn(&str) -> bool,
 ) -> HashMap<String, Vec<bool>> {
-    compute_non_escaping_params_matching(functions, excluded, &|f, pos| f.params[pos].ty == TypeId::ANY)
+    compute_non_escaping_params_matching(functions, excluded, &|f, pos| f.params[pos].ty == TypeId::ANY, None)
 }
 
 /// Compute per-function masks of typed `f64?`/`f32?` (and `TypeId::ANY`)
@@ -1582,13 +1634,35 @@ pub(crate) fn compute_non_escaping_float_opt_params(
     compute_non_escaping_params_matching(functions, excluded, &|f, pos| {
         let ty = f.params[pos].ty;
         ty == TypeId::ANY || crate::mir::float_option_inline::is_float_option_type(registry, ty)
-    })
+    }, None)
+}
+
+/// Per-function masks of `A` and `A?` parameters of a type parameter that a
+/// function with an erased result only reads or answers: `x ?? d`. The caller
+/// may free the float box it made for one, unless the box is the result.
+/// `is_erased_option` recognises `A?`.
+/// seed_jit_float_option_into_type_parameter_leaks_2026-12-24
+pub(super) fn compute_answered_params(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    is_erased_option: &dyn Fn(TypeId) -> bool,
+) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(
+        functions,
+        excluded,
+        &|f, pos| {
+            f.return_type == TypeId::ANY && (f.params[pos].ty == TypeId::ANY || is_erased_option(f.params[pos].ty))
+        },
+        Some(is_erased_option),
+    )
 }
 
 fn compute_non_escaping_params_matching(
     functions: &[HirFunction],
     excluded: &dyn Fn(&str) -> bool,
     param_matches: &dyn Fn(&HirFunction, usize) -> bool,
+    // Also admit generic functions, and a parameter that is returned.
+    answered: Option<&dyn Fn(TypeId) -> bool>,
 ) -> HashMap<String, Vec<bool>> {
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -1603,7 +1677,7 @@ fn compute_non_escaping_params_matching(
             continue;
         };
         let arity = first.params.len();
-        if arity == 0 || !defs.iter().all(|f| f.params.len() == arity && borrow_summary_def_ok(f)) {
+        if arity == 0 || !defs.iter().all(|f| f.params.len() == arity && borrow_def_ok_with(f, answered.is_some(), &|_| false)) {
             continue;
         }
         let marks: Vec<bool> = (0..arity)
@@ -1646,8 +1720,15 @@ fn compute_non_escaping_params_matching(
                             break;
                         }
                     }
-                    let body_escapes = func.return_type != TypeId::VOID && func.return_type != TypeId::NIL;
-                    stmts_use_tracked_safely(&func.body, body_escapes, &tracked, &table, excluded)
+                    let returned = if answered.is_some() { Position::Returned } else { Position::Kept };
+                    let tail = if matches!(func.return_type, TypeId::VOID | TypeId::NIL) { Position::Read } else { returned };
+                    let cx = UseContext {
+                        table: &table,
+                        excluded,
+                        returned,
+                        param_is_option: answered.is_some_and(|is_option| is_option(func.params[pos].ty)),
+                    };
+                    stmts_use_tracked_safely(&func.body, tail, &tracked, &cx)
                 });
                 if !ok {
                     *mark = false;

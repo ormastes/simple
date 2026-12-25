@@ -1,6 +1,6 @@
 # Bootstrap intensive acceptance harness fabricates evidence
 
-Status: **fix-implemented-verification-pending; acceptance harness in development; functionality UNVERIFIED**.
+**Status:** OPEN, reopened 2026-12-25: the invented checks are removed, but all 36 examples are still placeholders that fail. No example calls the compiler or the bootstrap yet.
 Severity: P1. This issue concerns the acceptance harness only. It does not label
 compiler/bootstrap production behavior unfinished. Original run on frozen8c/P1
 reported35passed1failed; none of those36 criteria called a compiler/bootstrap

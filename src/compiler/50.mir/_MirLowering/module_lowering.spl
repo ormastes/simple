@@ -4,6 +4,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1,
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
 use compiler.common.value_access.{rt_enum_discriminant}
+use compiler.hir.module_initialization_order.{module_initializers_by_need}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -162,13 +163,7 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
             if val owner = provider_symbols.get_symbol_raw(owner_symbol.id):
                 val owner_info: HirSymbol = owner
                 owner_kind = Some(owner_info.kind)
-                var bare = owner_info.name
-                val colon = bare.last_index_of("::")
-                if colon >= 0: bare = bare.substring(colon + 2)
-                val dot = bare.last_index_of(".")
-                if dot >= 0: bare = bare.substring(dot + 1)
-                owner_custom = custom_primitive_is_name(bare) or
-                    custom_primitive_underlying_type_tag_by_symbol(owner_symbol.id) >= 0
+                owner_custom = custom_primitive_tag_of_symbol_v1(provider_symbols, owner_symbol.id) >= 0
         case _: return false
     mir_method_receiver_handle_word_kind_v1(receiver.name, owner_kind, owner_custom)
 
@@ -183,15 +178,9 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
 fn mir_abi_named_param_stand_in_v1(type_: HirType, symbol_id: i64, provider_symbols: SymbolTable) -> HirType:
     if val owner = provider_symbols.get_symbol_raw(symbol_id):
         val owner_info: HirSymbol = owner
-        var bare = owner_info.name
-        val colon = bare.last_index_of("::")
-        if colon >= 0: bare = bare.substring(colon + 2)
-        val dot = bare.last_index_of(".")
-        if dot >= 0: bare = bare.substring(dot + 1)
-        val name_custom = custom_primitive_is_name(bare)
-        val symbol_tag = custom_primitive_underlying_type_tag_by_symbol(symbol_id)
-        if name_custom or symbol_tag >= 0:
-            if not name_custom or symbol_tag != custom_primitive_underlying_type_tag_by_name(bare):
+        if custom_primitive_tag_of_symbol_v1(provider_symbols, symbol_id) >= 0:
+            val symbol_tag = custom_primitive_tag_of_bound_symbol_v1(provider_symbols, symbol_id)
+            if symbol_tag < 0:
                 return type_
             if symbol_tag == TYPE_BOOL:
                 return HirType(kind: HirTypeKind.Bool, span: type_.span)
@@ -332,7 +321,7 @@ pub fn mir_dynamic_module_init_name(module_name_path: text, bootstrap_module_ind
     elif bootstrap_module_index >= 0:
         unique_name = unique_name + "_" + bootstrap_module_index.to_text()
     "__module_init_" + unique_name + "_dynamic"
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, custom_primitive_is_name}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, custom_primitive_tag_of_bound_symbol_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 
 # Import struct definitions from types module
@@ -735,6 +724,23 @@ fn runtime_module_initializer_type_fallback(const_: HirConst) -> bool:
         # here; `lower_runtime_module_initializers_named` lowers `None` with
         # the ordinary expression path, giving a none-initialized slot.
         case Optional(_): true
+        # No type: the name of a function or a type stays what it is, any other
+        # expression is a value.
+        case Infer(_, _) | Error | Any | Function(_, _, _):
+            module_initializer_reads_value_v1(const_.value.kind)
+        case Unit | Char: false
+        # A record, list, dict or tuple named by, or taken out of, another
+        # module value. Without a slot each read evaluated the initializer
+        # again and saw what the other one holds by then.
+        case _:
+            match const_.value.kind:
+                case Lambda(_, _, _): false
+                case _: true
+
+fn module_initializer_reads_value_v1(kind: HirExprKind) -> bool:
+    match kind:
+        case Field(_, _, _) | Index(_, _) | TupleIndex(_, _) | Unwrap(_) | NullCoalesce(_, _) | OptionalChain(_, _): true
+        case If(_, _, _) | IfChain(_, _) | MatchCase(_, _) | Block(_) | StructLit(_, _): true
         case _: false
 
 fn runtime_module_initializers_in_declaration_order(consts: [HirConst], script_steps: Dict<i64, text> = {}) -> [HirConst]:
@@ -973,6 +979,9 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         enum_runtime_id_names: {},
         lambda_bindings: {},
         lambda_capture_snapshot: {},
+        lambda_scope_body: [],
+        outside_function_body: false,
+        module_var_ids: {},
         current_has_vhdl_metadata: false,
         current_gpu_kernel_target: "",
         current_gpu_lowering_caps: gpu_kernel_lowering_caps_none(),
@@ -3187,6 +3196,7 @@ impl MirLowering:
             self.global_statics_by_id = {}
             self.global_constants_by_id = {}
             self.global_const_exprs = {}
+            self.module_var_ids = {}
             self.exact_extern_signatures = {}
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
@@ -3848,6 +3858,7 @@ impl MirLowering:
         self.global_statics_by_id = {}
         self.global_constants_by_id = {}
         self.global_const_exprs = {}
+        self.module_var_ids = {}
         val bootstrap_mode = self.ambient_bootstrap_enabled()
         val trace_enabled = mir_lower_trace_enabled()
         val bootstrap_trace = bootstrap_mode and trace_enabled
@@ -4265,15 +4276,15 @@ impl MirLowering:
                     # HirImpl.method_return_struct_names doc comment) so a
                     # chained `.m2()` on this call's RESULT can resolve too
                     # (consumed in method_calls_literals.spl's Unresolved arm).
-                    var impl_ret_struct_name = impl_def.method_return_struct_names.get(impl_method_name)
+                    var impl_ret_struct_name: text = impl_def.method_return_struct_names.get(impl_method_name) ?? ""
                     # A leaf shared by another declaration in the closure
                     # (`Fat32Bpb` in fat32_core and fat32_hardening) is
                     # ambiguous to every field reader; record the declaring
                     # module's layout key (mir_result_ok_payload_bare_owner_2026-11-22).
                     val impl_method_sid = self.symbol_id_value(impl_method_id)
                     if local_method_return_owner.has(impl_method_sid):
-                        impl_ret_struct_name = Some(local_method_return_owner[impl_method_sid])
-                    if (impl_ret_struct_name ?? "") != "":
+                        impl_ret_struct_name = local_method_return_owner[impl_method_sid]
+                    if impl_ret_struct_name != "":
                         self.struct_method_return_names["{impl_type_name}::{impl_method_name}"] = impl_ret_struct_name
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_names["{impl_type_key}::{impl_method_name}"] = impl_ret_struct_name
@@ -4465,6 +4476,7 @@ impl MirLowering:
                 val id = const_.symbol.id
                 if id >= 0:
                     self.global_symbol_ids[id] = true
+                    if const_.is_mutable: self.module_var_ids[id] = true
                     if hir_const_is_unit_typed(const_):
                         self.global_const_exprs[id] = HirExpr(kind: HirExprKind.UnitLit,
                             has_type_: true, type_: const_.type_, span: const_.value.span)
@@ -4732,6 +4744,11 @@ impl MirLowering:
             match const_.value.kind:
                 case DictLit(_, _, _): return
                 case _: ()
+            # The same for a value whose type only its lowering knows.
+            match const_.type_.kind:
+                case Infer(_, _) | Error | Any | Function(_, _, _):
+                    if module_initializer_reads_value_v1(const_.value.kind): return
+                case _: ()
         val static_type = match folded:
             case Some(const_value):
                 match const_.type_.kind:
@@ -4828,7 +4845,7 @@ impl MirLowering:
             self.global_statics_by_id[sym_id] = lowered_static
 
     me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1):
-        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index)
+        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index, module.functions.values())
 
     me hir_const_is_function_slot(const_: HirConst) -> bool:
         """True for a module-level `var` whose initializer NAMES a top-level
@@ -4855,7 +4872,13 @@ impl MirLowering:
         # A typed trait val (`val t: Tag = Alpha(..)`) converts here
         # exactly as an in-function typed let does (lower_let_stmt); a
         # no-op for every non-trait declared type.
-        val value = self.coerce_native_trait_assignment(self.lower_expr(self.list_slot_value_v1(const_.value, const_.type_)), const_.value.kind, const_.type_, const_.value.span)
+        var value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, const_.type_), const_.type_), const_.value.kind, const_.type_, const_.value.span)
+        # `val OLD = list`: a list and a record are values, as in a function.
+        if mir_expr_kind_may_alias_place(const_.value.kind):
+            if val record_copy = self.maybe_copy_struct_value(value, self.struct_value_syms.get(value.id), true):
+                value = record_copy
+            elif val list_copy = self.maybe_copy_array_value(value, self.lookup_local_type(value), true):
+                value = list_copy
         var value_type = self.lookup_local_type(value)
         # A dict initializer's SSA local is an i64 handle, but its MIR type
         # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
@@ -4912,7 +4935,7 @@ impl MirLowering:
         self.builder = value_builder
         Some(runtime_static)
 
-    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1):
+    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1, functions: [HirFunction] = []):
         # Bootstrap helpers invoke this entry before lower_function, and its
         # initializer bodies lower expressions directly.
         self.begin_expr_trace_session()
@@ -4967,6 +4990,12 @@ impl MirLowering:
             script_builder.module = script_module
             self.builder = script_builder
             dynamic = startup
+        # Indices again, as in runtime_module_initializers_in_declaration_order.
+        var by_need: [HirConst] = []
+        for position in module_initializers_by_need(dynamic, functions).positions:
+            val needed: HirConst = dynamic[position]
+            by_need.push(needed)
+        dynamic = by_need
         var initializer_steps: [MirInitializerStepV1] = []
         for raw_planned in dynamic:
             val planned: HirConst = raw_planned
@@ -5299,32 +5328,27 @@ impl MirLowering:
                         return ""
                 if name != "" and self.struct_field_order.has(name):
                     val field_names = self.struct_field_order[name]
+                    val declared_types = self.struct_field_hir_type.get(name) ?? []
                     var field_type_names: [text] = []
-                    # Same argument matching as the struct literal lowering: a
-                    # name wins, else the next positional argument. An omitted
-                    # field must not take the class of the named argument that
-                    # happens to stand at its index.
-                    # Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
-                    var positional: [i64] = []
-                    for pai in 0..args.len():
-                        if not args[pai].has_name:
-                            positional.push(pai)
-                    var pos_i = 0
+                    # An omitted field must not take the class of another argument.
+                    # Bugs: ctor_omitted_field_takes_other_argument_class_2026-12-24,
+                    # ctor_spread_counts_as_argument_in_class_scan_2026-12-24
+                    val set_fields = constructor_argument_fields_v1(args, field_names)
                     var fi = 0
                     while fi < field_names.len():
                         val want = field_names[fi]
                         var chosen_idx = -1
                         var ai = 0
                         while ai < args.len():
-                            if args[ai].has_name and args[ai].name == want:
-                                chosen_idx = ai
+                            if set_fields[ai] == want: chosen_idx = ai
                             ai = ai + 1
-                        if chosen_idx < 0 and pos_i < positional.len():
-                            chosen_idx = positional[pos_i]
-                            pos_i = pos_i + 1
                         var nested = ""
                         if chosen_idx >= 0 and chosen_idx < args.len():
                             nested = self.prescan_expr_for_struct_types(args[chosen_idx].value)
+                        # The class one instance puts into `v: T` is not the
+                        # field's: every instance shares this table.
+                        # Bug: ctor_type_parameter_field_class_in_scan_2026-12-24
+                        if fi < declared_types.len() and self.hir_type_is_bare_type_param(declared_types[fi]): nested = ""
                         field_type_names.push(nested)
                         fi = fi + 1
                     if not self.struct_field_type_name.has(name):

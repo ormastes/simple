@@ -125,7 +125,7 @@ pub(crate) mod place;
 pub(crate) mod numeric_array;
 mod node_exec;
 pub(crate) use node_exec::{
-    coerce_to_declared_field_init_of, coerce_to_declared_field_of, coerce_to_declared_float, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, has_coercible_slot_type, should_record_declared_slot_type, exec_assignment, lazy_assign_target,
+    coerce_to_declared_field_init_of, coerce_to_declared_field_of, coerce_to_declared_float, coerce_to_declared_type, coerce_to_named_list_element, coerce_let_value, coerce_to_declared_unsigned, has_coercible_slot_type, should_record_declared_slot_type, exec_assignment, lazy_assign_target,
     bind_block_enum_statics, block_enum_def_in_scope, block_enum_frame, block_enum_static_frame, block_enum_static_frame_named,
     block_enum_uninitialized, block_enum_uninitialized_error, block_enum_uninitialized_named, block_enum_visible,
     check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,

@@ -23,7 +23,7 @@
 # the schedule largest-first (native_mir_shard_lpt_order_v1).
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_async_mut.io.env_ops.{env_get_nullable}
-use std.io_runtime.{file_exists, file_read, file_size_raw, dir_exists, dir_list_or_empty}
+use std.io_runtime.{file_exists, file_read, file_delete, file_size_raw, dir_exists, dir_list_or_empty}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_bytes}
 use std.io_runtime.{file_read_bytes_result, file_hash_sha256_or_empty}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal, hir_shard_recovery_inventory}
@@ -410,7 +410,8 @@ pub fn native_mir_shard_batch_publish_due_v1(shard_queue: text, batch_failed: bo
 pub fn native_mir_shard_publish_batch_v1(queue: text, batch_names: [text], claimed: [text],
         outcome_labels: Dict<text, text>, objects: Dict<text, text>,
         functions: Dict<text, i64>, statics: Dict<text, i64>, capsules: Dict<text, text>,
-        excluded: [text], batch_clean: bool) -> i64:
+        excluded: [text], batch_clean: bool,
+        ledger_names: Dict<text, text> = {}) -> i64:
     var published: i64 = 0
     for name in native_mir_shard_batch_publishable_v1(batch_names, claimed, outcome_labels,
             objects, excluded, batch_clean):
@@ -418,7 +419,8 @@ pub fn native_mir_shard_publish_batch_v1(queue: text, batch_names: [text], claim
         val function_count = if functions.contains_key(name): functions[name] else: 0
         val static_count = if statics.contains_key(name): statics[name] else: 0
         val capsule_identity = if capsules.contains_key(name): capsules[name] else: ""
-        if not native_mir_shard_publish_pass_v1(queue, name, object_path, function_count,
+        val ledger_name = if ledger_names.contains_key(name): ledger_names[name] else: name
+        if not native_mir_shard_publish_pass_v1(queue, ledger_name, object_path, function_count,
                 static_count, capsule_identity):
             return -1
         published = published + 1
@@ -492,6 +494,17 @@ pub fn native_mir_shard_link_inputs_v1(queue: text, identity: text) -> Result<Na
         inputs.statics = inputs.statics + statics
     Ok(inputs)
 
+# A ledger that the coordinator wrote from the record of an earlier build
+# (file_worker_inc_seed_link_ledger_v1) names that record in this file. When the
+# link refuses the ledger the record is deleted, so the next start gives all
+# units to the workers again. No-op for a ledger that workers wrote.
+pub const NATIVE_MIR_SHARD_SEED_RECORD_FILE_V1: text = "seed-record"
+
+pub fn native_mir_shard_link_refused_v1(queue: text):
+    val note = "{queue}/{NATIVE_MIR_SHARD_SEED_RECORD_FILE_V1}"
+    if queue != "" and file_exists(note):
+        val _dropped = file_delete(file_read(note))
+
 # OutputFormat.Both: the module's SMF part (smf_staged_parts_v1.spl) lives next
 # to its ledger record. Written before the PASS terminal, so the link step only
 # reads parts of modules the ledger admitted.
@@ -546,6 +559,12 @@ pub fn native_mir_shard_run_key_args_v1(args: [text]) -> [text]:
 pub fn native_mir_shard_run_key_selection_v1(ice_skip: text, go_to_end: text,
         only_paths: text) -> text:
     "ice-skip={sha256_text(ice_skip)}\ngo-to-end={sha256_text(go_to_end)}\nonly-paths={sha256_text(only_paths)}\n"
+
+# The selection rows plus the packaged stdlib this build is pinned to. With no
+# package ("" digest) the rows, and so the run key, are unchanged.
+pub fn native_mir_shard_run_key_package_v1(selection: text, package_digest: text) -> text:
+    if package_digest == "": return selection
+    "{selection}package-stdlib={sha256_text(package_digest)}\n"
 
 # The resume decision line printed for a full pass.
 pub fn native_mir_shard_resume_full_pass_line_v1(mismatch: text, prior: text) -> text:

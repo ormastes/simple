@@ -68,7 +68,10 @@ class QuicConnection:
 
 class QuicStreamEventItem:
     stream_id: i64
+    # The bytes that follow those of the event before; each byte comes once.
     data: [u8]
+    # The peer has ended its side; nothing follows.
+    fin: bool
     closed: bool
 
 pub fn quic_config_default() -> QuicConfig:
@@ -435,13 +438,11 @@ fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
                                         break
                                     s.streams[sid] = QuicStream.create(sid, 65536)
                                 var st = s.streams[sid]
-                                st.receive_data(fdata, soff)
-                                var st_closed = false
-                                if has_fin:
-                                    st.apply_event(StreamEvent.RemoteFinished)
-                                    st_closed = st.is_closed()
+                                val fresh = st.receive_data(fdata, soff)
+                                val fin = has_fin and st.receive_fin(soff + flen)
                                 s.streams[sid] = st
-                                s.pending_events.push(QuicStreamEventItem(stream_id: sid, data: fdata, closed: st_closed))
+                                if fresh.len() > 0 or fin:
+                                    s.pending_events.push(QuicStreamEventItem(stream_id: sid, data: fresh, fin: fin, closed: fin and st.is_closed()))
                             else:
                                 break
                 if pkt.total_len <= 0 or s.closed:

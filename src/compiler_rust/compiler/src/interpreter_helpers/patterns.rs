@@ -2024,11 +2024,14 @@ fn handle_method_call_with_self_update_inner(
             // the mutation path agree with the read path.
             // doc/08_tracking/bug/after_all_hook_module_global_write_lost_after_in_group_mutation_2026-08-31.md
             if !env.is_local(obj_name) && ARRAY_MUTATING_METHODS.contains(&method.as_str()) {
-                let global_arr = MODULE_GLOBALS.with(|cell| match cell.borrow().get(obj_name) {
-                    Some(v @ Value::Array(_)) => Some(v.clone()),
-                    _ => None,
-                });
-                if let Some(v) = global_arr {
+                // The owner's store comes first: the flat map holds one entry per
+                // bare name, so it can hold another module's list
+                // (seed_same_named_module_lists_share_a_push_2026-12-24).
+                let live = env
+                    .live_owned_global(obj_name)
+                    .flatten()
+                    .or_else(|| MODULE_GLOBALS.with(|cell| cell.borrow().get(obj_name).cloned()));
+                if let Some(v @ Value::Array(_)) = live {
                     env.insert(obj_name.clone(), v);
                 }
             }
@@ -2110,6 +2113,8 @@ fn handle_method_call_with_self_update_inner(
                     let (item, idx, second) = eval_array_mutator_args(
                         m, args, element, env, functions, classes, enums, impl_methods,
                     )?;
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let (item, second) = (item.map(&to_element), second.map(&to_element));
 
                     // Ownership-gated IN-PLACE mutation — the durable fix for the O(N)-per-call
                     // whole-array clone that made `arr.push(x)` list-building O(N^2). `Arc::make_mut`
@@ -2371,6 +2376,8 @@ fn handle_method_call_with_self_update_inner(
                         _ => (None, None),
                     };
 
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let (item, second) = (item.map(&to_element), second.map(&to_element));
                     if let Some(Value::ByteArray(arc)) = env.get_mut(obj_name) {
                         let byte_value = |value: &Value| match value {
                             Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
@@ -2425,6 +2432,25 @@ fn handle_method_call_with_self_update_inner(
                                         value: u64::from(bytes.remove(index)),
                                         width: 8,
                                     });
+                                }
+                                // As in `apply_array_mutation_in_place`: a negative
+                                // index counts from the end, out of range is `false`.
+                                "set" => {
+                                    let raw = idx.unwrap_or(0) as i64;
+                                    let len = bytes.len() as i64;
+                                    let index = if raw < 0 { len + raw } else { raw };
+                                    let in_range = (0..len).contains(&index);
+                                    if in_range {
+                                        let value = second.unwrap_or(Value::Nil);
+                                        if let Some(byte) = byte_value(&value) {
+                                            bytes[index as usize] = byte;
+                                        } else {
+                                            let mut values = Value::byte_array_values(bytes);
+                                            values[index as usize] = value;
+                                            widened = Some(Value::array(values));
+                                        }
+                                    }
+                                    element_result = Some(Value::Bool(in_range));
                                 }
                                 "extend" => match item {
                                     // `[u8]` is a first-class array representation.  Preserve the

@@ -1,26 +1,48 @@
 #![allow(primitive_api)] # milliseconds and byte counts passed straight to std.io.tcp, which takes i64
-# Blocking control and data channels of the FTP client over the std TCP
-# stream. Every wait is bounded: a reply by one absolute deadline, a data
+# Control and data channels of the FTP client over the std TCP stream. Nothing
+# here waits: poll() and its like do one piece of work that is possible now.
+# Every wait is bounded all the same: a reply by one absolute deadline, a data
 # transfer by the time without progress and by a least rate.
 
 use std.common.ftp.command.{ftp_command_render}
 use std.common.ftp.reply.{FtpReply, FtpReplyReader, ftp_reply_text}
 use std.common.ftp.wire_text.{ftp_display_text}
 use std.common.io.types.{IoError}
-use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent, ftp_reset_error, ftp_timeout_error}
+use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 
-val _READ_BYTES: i64 = 65536
-# A socket timeout may fire this much before the deadline it was set from.
+val _PIECE_BYTES: i64 = 65536
+# A failed connect may return this much before the time it was given.
 val _CLOCK_SLACK_MS: i64 = 20
-# Longest single wait for room to send, see FtpDataChannel.write.
-val _WRITE_WAIT_MS: i64 = 250
 # A transfer has to move this much per second, averaged over one timeout.
 val _LEAST_RATE: i64 = 1024
+# How long the first attempt to connect may hold its caller, see FtpDial.
+val _FIRST_DIAL_MS: i64 = 20
+
+# How long a server may take to answer once the user has cancelled.
+pub val FTP_CANCEL_WAIT_MS: i64 = 2000
+
+pub enum FtpTurn:
+    """What a poll did."""
+    Waiting                                   # nothing to do before the peer acts
+    Working                                   # a piece; there may be more
+    Done
+
+pub fn ftp_is_done(turn: FtpTurn) -> bool:
+    match turn:
+        case FtpTurn.Done: true
+        case _: false
+
+pub enum FtpDataState:
+    """What a data connection has to read."""
+    Quiet
+    Data
+    Over                                      # the peer ended it properly
 
 pub fn ftp_release_chunk(chunk: [u8]):
     """Free a chunk now. Compiled code keeps every array until the process
@@ -37,40 +59,98 @@ pub fn ftp_release_chunk(chunk: [u8]):
     unsafe(capabilities: [ffi]):
         heap_release_sole_u8_array(chunk)
 
-# A failed socket call does not say why; the clock tells a stall from a reset.
-# How long a server may take to answer once the user has cancelled.
-pub val FTP_CANCEL_WAIT_MS: i64 = 2000
+fn _peer_is_quiet(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Alive: true
+        case _: false
 
-fn _io_error(deadline_ms: i64) -> FsError:
-    if time_now_monotonic_ms() + _CLOCK_SLACK_MS >= deadline_ms: ftp_timeout_error() else: ftp_reset_error()
+fn _peer_has_closed(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Closed: true
+        case TcpPeerProbe.Unsupported: true
+        case _: false
 
-fn _connect(addr: text, timeout_ms: i64) -> Result<TcpStream, FsError>:
-    val deadline = time_now_monotonic_ms() + timeout_ms
-    match TcpStream.connect_timeout(addr, timeout_ms):
-        case Err(_): Err(_io_error(deadline))
-        case Ok(opened):
-            var stream = opened
-            match stream.set_write_timeout(Some(timeout_ms)):
-                case Ok(_): Ok(stream)
-                case Err(_):
-                    stream.close()
-                    Err(ftp_reset_error())
+# Sends what fits of data[at:]; 0 when nothing does at the moment.
+fn _send_some(stream: TcpStream, data: [u8], at: i64) -> Result<i64, FsError>:
+    val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
+    match _write_piece(stream, data, at, end):
+        case Ok(count): Ok(count)
+        # A full buffer and a lost connection look the same here.
+        case Err(_): if _peer_has_closed(stream): Err(ftp_reset_error()) else: Ok(0)
+
+fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64) -> Result<i64, IoError>:
+    if at == 0 and end == data.len():
+        return stream.write(data)
+    val piece = data[at:end]
+    val sent = stream.write(piece)
+    ftp_release_chunk(piece)
+    sent
+
+pub class FtpDial:
+    """Opens a TCP connection.
+
+    TODO: the TCP owner has no connect that returns at once. Until it has one
+    (plan 4.1, IoDriver), a poll holds its caller for one attempt: 20 ms, then
+    twice as long each time up to the deadline, because an attempt shorter
+    than the way to the server never succeeds. So a host that does not answer
+    at all can hold a caller for half the timeout. A refused connection and a
+    near server take no time.
+    """
+    stream: TcpStream                         # when poll() was Done
+    _addr: text
+    _until: i64
+    _attempt_ms: i64
+
+    static fn new() -> FtpDial:
+        FtpDial(stream: TcpStream.from_accepted_fd(-1), _addr: "", _until: 0, _attempt_ms: 0)
+
+    me start(addr: text, timeout_ms: i64):
+        self._addr = addr
+        self._until = time_now_monotonic_ms() + timeout_ms
+        self._attempt_ms = _FIRST_DIAL_MS
+
+    me poll() -> Result<FtpTurn, FsError>:
+        val started = time_now_monotonic_ms()
+        val left = self._until - started
+        if left <= 0:
+            return Err(ftp_timeout_error())
+        val given = if left < self._attempt_ms: left else: self._attempt_ms
+        match TcpStream.connect_timeout(self._addr, given):
+            case Ok(opened):
+                if opened.enable_nonblocking().is_err():
+                    opened.close()
+                    return Err(ftp_reset_error())
+                self.stream = opened
+                Ok(FtpTurn.Done)
+            case Err(_):
+                if time_now_monotonic_ms() - started + _CLOCK_SLACK_MS / 2 < given:
+                    return Err(ftp_reset_error())     # refused, not out of time
+                self._attempt_ms = given * 2
+                Ok(FtpTurn.Working)
 
 pub class FtpControl:
-    """The control connection: one command, then its reply."""
+    """The control connection. ask() a command, then poll() until Done and
+    take_reply(); one command at a time."""
     stream: TcpStream
     _reader: FtpReplyReader
     _surplus: [u8]                             # bytes that came after the last reply
+    _unsent: [u8]                              # the command on its way out, from _sent on
+    _sent: i64
+    _dropped: i64                              # replies to skip before the one that is waited for
+    _wait_ms: i64                              # time for the reply that is waited for
+    _until: i64                                # its deadline; 0 while the command is not sent yet
+    _hurried: bool
     timeout_ms: i64
     detail: text                              # last failure, safe to print
-    _argument: text                           # of the last command
+    _argument: text                           # of the last command; never a password
+    _is_secret: bool                           # the server may repeat the password: its words are not shown
     absent: bool                              # the last refusal said clearly that there is no such file
 
-    static fn open(addr: text, timeout_ms: i64) -> Result<FtpControl, FsError>:
-        val stream = _connect(addr, timeout_ms)?
-        Ok(FtpControl(
-            stream: stream, _reader: FtpReplyReader.new(), _surplus: [], timeout_ms: timeout_ms, detail: "", _argument: "", absent: false
-        ))
+    static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:
+        FtpControl(
+            stream: stream, _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _sent: 0, _dropped: 0, _wait_ms: timeout_ms,
+            _until: 0, _hurried: false, timeout_ms: timeout_ms, detail: "", _argument: "", _is_secret: false, absent: false
+        )
 
     fn is_open() -> bool:
         self.stream.is_open()
@@ -78,6 +158,8 @@ pub class FtpControl:
     me close():
         self.stream.close()
         self._surplus = []
+        self._unsent = []
+        self._dropped = 0
 
     # The peer broke the protocol or the connection; nothing sent on it later
     # could be matched to its reply.
@@ -86,137 +168,206 @@ pub class FtpControl:
         self.close()
         error
 
-    me send(verb: text, argument: text) -> Result<(), FsError>:
+    me _wait_from_now(wait_ms: i64):
+        self._wait_ms = if self._hurried and wait_ms > FTP_CANCEL_WAIT_MS: FTP_CANCEL_WAIT_MS else: wait_ms
+        self._until = time_now_monotonic_ms() + self._wait_ms
+
+    me hurry(on: bool):
+        """After a cancel the server gets only a last moment for each answer."""
+        self._hurried = on
+        val last = time_now_monotonic_ms() + FTP_CANCEL_WAIT_MS
+        if on and self._until > last:
+            self._until = last
+
+    me ask(verb: text, argument: text) -> Result<(), FsError>:
+        """Start a command; its reply is the next that poll() finds."""
+        self.absent = false
+        self._sent = 0
+        self._argument = argument
+        if verb == "PASS":
+            self._argument = ""
+            self._is_secret = true
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
-        if self._surplus.len() > 0:
-            return Err(self.fail("server sent a reply nobody asked for", FsError.Corrupt))
         match ftp_command_render(verb, argument):
             case Err(why):
                 self.detail = why
                 Err(FsError.InvalidArg)
             case Ok(bytes):
-                val deadline = time_now_monotonic_ms() + self.timeout_ms
-                match self.stream.write_all(bytes):
-                    case Ok(_): Ok(())
-                    case Err(_): Err(self.fail("connection lost while sending {verb}", _io_error(deadline)))
+                self._unsent = bytes
+                self._wait_from_now(self.timeout_ms)
+                Ok(())
 
-    me read_reply() -> Result<FtpReply, FsError>:
-        self.read_reply_within(self.timeout_ms)
+    me withdraw() -> bool:
+        """Take back a command that is still to be sent; false when it is on
+        its way. Half a command cannot be taken back: that closes."""
+        if self._unsent.len() == 0:
+            return false
+        self._unsent = []
+        if self._sent > 0:
+            self.close()
+        true
 
-    # True when the reply is over; bytes behind it wait in `surplus`.
+    fn has_sent() -> bool:
+        """The server may have seen the last command, or a part of it."""
+        self._sent > 0
+
+    me show_replies():
+        """The login is over: errors may contain the words of the server again."""
+        self._is_secret = false
+
+    fn _said(reply: FtpReply) -> text:
+        if self._is_secret: "{reply.code} during the login (the server's words are not shown, they can repeat the password)" else: "{reply.code} {ftp_display_text(ftp_reply_text(reply))}"
+
+    me expect_replies(count: i64, wait_ms: i64):
+        """Wait for `count` replies without a command; the last one counts."""
+        self._dropped = self._dropped + count - 1
+        self._wait_from_now(wait_ms)
+
+    me drop_reply():
+        """The reply still due does not matter; the next command waits for it."""
+        self._dropped = self._dropped + 1
+
+    # True when the reply is over; bytes behind it wait in `_surplus`.
     me _feed(part: [u8]) -> bool:
         var used = 0
         for b in part:
             used = used + 1
             if self._reader.push(b):
-                if used < part.len():
-                    self._surplus = part[used:part.len()]
+                self._surplus = part[used:part.len()]
                 return true
+        self._surplus = []
         false
 
-    me reply_arrives(wait_ms: i64) -> bool:
-        """True when a part of the next reply is there within `wait_ms`."""
-        if self._surplus.len() == 0 and self.is_open():
-            self.stream.set_read_timeout(Some(wait_ms))
-            match self.stream.read(4096):
-                case Ok(part): self._surplus = part
-                case Err(_): pass
-        self._surplus.len() > 0
+    fn has_input() -> bool:
+        self._surplus.len() > 0 or not _peer_is_quiet(self.stream)
 
-    me read_reply_within(wait_ms: i64) -> Result<FtpReply, FsError>:
-        self.read_reply_unless(wait_ms, \: false)
+    fn is_late() -> bool:
+        time_now_monotonic_ms() >= self._until
 
-    me read_reply_unless(wait_ms: i64, cancelled: fn() -> bool) -> Result<FtpReply, FsError>:
-        """The next reply; after a cancel it gets only a last moment to come."""
+    me _nothing_yet(what: text) -> Result<FtpTurn, FsError>:
+        if not self.is_late():
+            return Ok(FtpTurn.Waiting)
+        Err(self.fail("{what} after {ftp_wait_text(self._wait_ms)}", ftp_timeout_error()))
+
+    me flush() -> Result<FtpTurn, FsError>:
+        """Send what is left of the command."""
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
-        var deadline = time_now_monotonic_ms() + wait_ms
-        var stopped = false
-        var over = false
-        var broken = 0
+        if self._unsent.len() == 0:
+            return Ok(FtpTurn.Done)
+        match _send_some(self.stream, self._unsent, self._sent):
+            case Err(error): Err(self.fail("connection lost while sending a command", error))
+            case Ok(count):
+                if count == 0:
+                    return self._nothing_yet("command not taken")
+                self._sent = self._sent + count
+                if self._sent < self._unsent.len():
+                    return Ok(FtpTurn.Working)
+                self._unsent = []
+                self._wait_from_now(self.timeout_ms)
+                Ok(FtpTurn.Done)
+
+    me poll() -> Result<FtpTurn, FsError>:
+        """Done when the reply is there."""
+        if not self.is_open():
+            self.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        if self._dropped == 0 and self._unsent.len() > 0:
+            if self.has_input():
+                return self._unasked()
+            val turn = self.flush()?
+            return Ok(if ftp_is_done(turn): FtpTurn.Working else: turn)
+        if self.has_input(): self._receive() else: self._nothing_yet("no answer")
+
+    # Before a command nothing is due, except the farewell of a server.
+    me _unasked() -> Result<FtpTurn, FsError>:
+        val turn = self._receive()?
+        if not ftp_is_done(turn):
+            return Ok(turn)
+        val reply = self.take_reply()?
+        # Not its words: it can be a late answer to the password.
+        Err(self.fail("server sent a reply nobody asked for: {reply.code}", FsError.Corrupt))
+
+    me _receive() -> Result<FtpTurn, FsError>:
         if self._surplus.len() > 0:
-            val waiting = self._surplus
+            val rest = self._surplus
             self._surplus = []
-            over = self._feed(waiting)
-        while not over:
-            if not stopped and cancelled():
-                stopped = true
-                val last = time_now_monotonic_ms() + FTP_CANCEL_WAIT_MS
-                if last < deadline:
-                    deadline = last
-            val left = deadline - time_now_monotonic_ms()
-            if left <= 0:
-                if stopped:
-                    return Err(self.fail("cancelled before the server confirmed", FsError.Interrupted))
-                return Err(self.fail("no reply within {wait_ms} ms", ftp_timeout_error()))
-            self.stream.set_read_timeout(Some(left))
-            match self.stream.read(4096):
-                case Err(_):
-                    # A signal ends a read too. A lost connection fails again.
-                    broken = broken + 1
-                    if broken > 3:
-                        return Err(self.fail("connection lost while waiting for a reply", _io_error(deadline)))
-                case Ok(part):
-                    if part.len() == 0:
-                        return Err(self.fail("server closed the connection", ftp_reset_error()))
-                    over = self._feed(part)
-                    ftp_release_chunk(part)
+            val whole = self._feed(rest)
+            return if whole: self._reply_over() else: Ok(FtpTurn.Working)
+        match self.stream.read(4096):
+            case Err(_): Err(self.fail("connection lost while waiting for a reply", ftp_reset_error()))
+            case Ok(part):
+                if part.len() == 0:
+                    return Err(self.fail("server closed the connection", ftp_reset_error()))
+                val over = self._feed(part)
+                ftp_release_chunk(part)
+                if over:
+                    return self._reply_over()
+                # A peer that never stops sending must not get past the deadline.
+                if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Working)
+
+    me _reply_over() -> Result<FtpTurn, FsError>:
         if self._reader.failure() != "":
             return Err(self.fail(self._reader.failure(), FsError.Corrupt))
+        if self._dropped == 0:
+            return Ok(FtpTurn.Done)
+        self._reader.take()
+        self._dropped = self._dropped - 1
+        self._wait_from_now(self.timeout_ms)
+        Ok(FtpTurn.Working)
+
+    me take_reply() -> Result<FtpReply, FsError>:
+        """The reply that poll() found; 421 is the end of the connection."""
         val reply = self._reader.take()
         if reply.code == 421:
-            val said = ftp_display_text(ftp_reply_text(reply))
-            return Err(self.fail("421 {said}", ftp_reply_error(reply)))
+            return Err(self.fail(self._said(reply), ftp_reply_error(reply)))
         Ok(reply)
 
     # An unexpected but well-formed reply leaves the connection usable.
     me refuse(reply: FtpReply) -> FsError:
-        self.detail = "{reply.code} {ftp_display_text(ftp_reply_text(reply))}"
+        self.detail = self._said(reply)
         self.absent = ftp_reply_says_absent(reply, self._argument)
         ftp_reply_error(reply)
-
-    me command(verb: text, argument: text) -> Result<FtpReply, FsError>:
-        self.absent = false
-        self._argument = argument
-        self.send(verb, argument)?
-        self.read_reply()
-
-    # Command whose only good answer is the reply class `first` (2 or 3).
-    me expect_class(verb: text, argument: text, first: i64) -> Result<FtpReply, FsError>:
-        val reply = self.command(verb, argument)?
-        if reply.code / 100 != first:
-            return Err(self.refuse(reply))
-        Ok(reply)
 
 pub class FtpDataChannel:
     """One data connection, open for a single transfer.
 
-    A call that waits `timeout_ms` without progress fails. So does a transfer
-    that, over `timeout_ms` of waiting, moved less than _LEAST_RATE: a peer
-    that sends a byte now and then must not hold it open for ever. Only time
-    spent in read and write counts, not a pause of the caller.
+    `timeout_ms` without progress is an error. So is a transfer that, over
+    `timeout_ms` of waiting, moved less than _LEAST_RATE: a peer that sends a
+    byte now and then must not hold it open for ever. The time between two
+    pieces of a transfer, when the caller has nothing to move, does not count:
+    call resume() at the start of each.
     """
     stream: TcpStream
     timeout_ms: i64
+    _seen_at: i64                              # when the clock was last read
+    _idle_ms: i64                              # time without progress
     _waited_ms: i64                            # of the running rate window; -1 before the first byte
     _moved: i64                                # bytes in that window
 
-    static fn closed() -> FtpDataChannel:
-        FtpDataChannel(stream: TcpStream.from_accepted_fd(-1), timeout_ms: 0, _waited_ms: -1, _moved: 0)
+    static fn over(stream: TcpStream, timeout_ms: i64) -> FtpDataChannel:
+        FtpDataChannel(stream: stream, timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0)
 
-    static fn open(addr: text, timeout_ms: i64) -> Result<FtpDataChannel, FsError>:
-        val stream = _connect(addr, timeout_ms)?
-        val write_wait = if timeout_ms < _WRITE_WAIT_MS: timeout_ms else: _WRITE_WAIT_MS
-        if stream.set_read_timeout(Some(timeout_ms)).is_err() or stream.set_write_timeout(Some(write_wait)).is_err():
-            stream.close()
-            return Err(ftp_reset_error())
-        Ok(FtpDataChannel(stream: stream, timeout_ms: timeout_ms, _waited_ms: -1, _moved: 0))
+    static fn closed() -> FtpDataChannel:
+        FtpDataChannel.over(TcpStream.from_accepted_fd(-1), 0)
 
     me close():
         self.stream.close()
+
+    me resume():
+        self._seen_at = time_now_monotonic_ms()
+        self._idle_ms = 0
+
+    # Accounts for `count` bytes and the time since the last look.
+    me _progress(count: i64) -> Result<(), FsError>:
+        val now = time_now_monotonic_ms()
+        val waited = now - self._seen_at
+        self._seen_at = now
+        self._idle_ms = if count > 0: 0 else: self._idle_ms + waited
+        if self._idle_ms >= self.timeout_ms or not self._fast_enough(waited, count): Err(ftp_timeout_error()) else: Ok(())
 
     me _fast_enough(waited: i64, count: i64) -> bool:
         if self._waited_ms < 0:
@@ -232,49 +383,33 @@ pub class FtpDataChannel:
         self._moved = 0
         enough
 
-    # Up to max_bytes; an empty array is the end of the data.
+    me look() -> Result<FtpDataState, FsError>:
+        """Data means that read() has some."""
+        match probe_tcp_peer(self.stream.fd):
+            case TcpPeerProbe.Alive:
+                self._progress(0)?
+                Ok(FtpDataState.Quiet)
+            case TcpPeerProbe.DataPending: Ok(FtpDataState.Data)
+            case _:
+                # The look has used up the error of a reset connection, which
+                # reads as an ordinary end now. But it has no peer any more.
+                match self.stream.read(1):
+                    case Err(_): Err(ftp_reset_error())
+                    case Ok(rest):
+                        if rest.len() > 0 or self.stream.peer_addr().is_err(): Err(ftp_reset_error()) else: Ok(FtpDataState.Over)
+
     me read(max_bytes: i64) -> Result<[u8], FsError>:
-        val started = time_now_monotonic_ms()
-        match self.stream.read(if max_bytes < _READ_BYTES: max_bytes else: _READ_BYTES):
-            case Err(_): Err(_io_error(started + self.timeout_ms))
+        """1..max_bytes bytes, after look() saw them."""
+        match self.stream.read(if max_bytes < _PIECE_BYTES: max_bytes else: _PIECE_BYTES):
+            case Err(_): Err(ftp_reset_error())
             case Ok(part):
-                if part.len() > 0 and not self._fast_enough(time_now_monotonic_ms() - started, part.len()):
-                    return Err(ftp_timeout_error())
+                if part.len() == 0:
+                    return Err(ftp_reset_error())
+                self._progress(part.len())?
                 Ok(part)
 
-    me _write_some(data: [u8], at: i64, end: i64) -> Result<i64, IoError>:
-        if at == 0 and end == data.len():
-            return self.stream.write(data)
-        val piece = data[at:end]
-        val sent = self.stream.write(piece)
-        ftp_release_chunk(piece)
-        sent
-
-    # The system wakes a waiting sender only when a good part of its buffer is
-    # free, which a slow but steady peer may need minutes for. A new attempt
-    # takes any room there is, so many short waits show the real progress.
-    # Between them the caller can ask to stop.
-    me write(data: [u8], cancelled: fn() -> bool) -> Result<(), FsError>:
-        var at = 0
-        var idle_ms = 0
-        while at < data.len():
-            val end = if at + _READ_BYTES < data.len(): at + _READ_BYTES else: data.len()
-            val started = time_now_monotonic_ms()
-            val sent = self._write_some(data, at, end)
-            val waited = time_now_monotonic_ms() - started
-            val count = match sent:
-                case Ok(taken): taken
-                case Err(_): 0
-            if count > 0:
-                at = at + count
-                idle_ms = 0
-            else:
-                # A signal ends a write early too: see `cancelled` below.
-                if not cancelled() and waited + _CLOCK_SLACK_MS < _WRITE_WAIT_MS and waited + _CLOCK_SLACK_MS < self.timeout_ms:
-                    return Err(ftp_reset_error())     # failed at once: not a full buffer
-                idle_ms = idle_ms + waited
-            if at < data.len() and cancelled():
-                return Err(FsError.Interrupted)
-            if idle_ms + _CLOCK_SLACK_MS >= self.timeout_ms or not self._fast_enough(waited, count):
-                return Err(ftp_timeout_error())
-        Ok(())
+    me write(data: [u8], at: i64) -> Result<i64, FsError>:
+        """Send some of data[at:]; how much, 0 when the peer has no room now."""
+        val sent = _send_some(self.stream, data, at)?
+        self._progress(sent)?
+        Ok(sent)

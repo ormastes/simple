@@ -25,7 +25,9 @@ use std.nogc_async_mut.io.tls_common.{
     bytes_to_wire,
     wire_to_bytes
 }
-use std.tls.utilities.{byte_at, hex_byte_at, hex_len, hex_slice}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.io.tls_common_hooks.{tls_hook_bytes_to_text}
+use std.tls.utilities.{hex_byte_at, hex_len, hex_slice}
 use std.nogc_sync_mut.io.tcp.{
     tcp_backend_bind,
     tcp_backend_close,
@@ -55,71 +57,63 @@ fn read_tls_record(driver: IoDriver, fd: i64) -> text?:
     Reads the 5-byte header first, extracts the payload length, then
     reads the payload. Returns the full record (header + payload) as wire text.
     """
-    val header = recv_exact(driver, fd, TLS_RECORD_HEADER_SIZE)
-    if header.is_none():
-        return None
+    match recv_exact(driver, fd, TLS_RECORD_HEADER_SIZE):
+        None: None
+        Some(header):
+            val payload_len = header[3].to_i64() * 256 + header[4].to_i64()
+            if payload_len > TLS_MAX_FRAGMENT_LENGTH:
+                return None
+            match recv_exact(driver, fd, payload_len):
+                None: None
+                Some(payload): Some(tls_hook_bytes_to_text(header + payload))
 
-    val header_bytes = wire_to_bytes(header)
-    if len(header_bytes) < TLS_RECORD_HEADER_SIZE:
-        return None
-
-    val payload_len = (byte_at(header_bytes, 3) * 256) + byte_at(header_bytes, 4)
-    if payload_len > TLS_MAX_FRAGMENT_LENGTH:
-        return None
-
-    if payload_len == 0:
-        return header
-
-    val payload = recv_exact(driver, fd, payload_len)
-    if payload.is_none():
-        return None
-
-    header + payload
-
-fn recv_exact(driver: IoDriver, fd: i64, needed: i64) -> text?:
+fn recv_exact(driver: IoDriver, fd: i64, needed: i64) -> [u8]?:
     """Receive exactly `needed` bytes from fd using the IoDriver.
 
     Loops submit_recv + poll until all bytes are collected.
     """
-    var collected = ""
-    var remaining = needed
+    var collected: [u8] = []
     var attempts = 0
     val max_attempts = 100
 
-    while remaining > 0:
+    while collected.len() < needed:
         if attempts >= max_attempts:
             return None
         attempts = attempts + 1
 
-        val op_id = driver.submit_recv(fd, remaining)
+        val op_id = driver.submit_recv_raw(fd, needed - collected.len())
         driver.flush()
-        val completions = driver.poll(1, 10000)
-        if len(completions) == 0:
+        if driver.poll_count(1, 10000) == 0:
+            driver.cancel(op_id)
             return None
-
-        val c = completions[0]
-        if c.result <= 0:
+        # Never poll_data: it is "" when one byte is not UTF-8.
+        val part = driver.poll_recv_bytes(0)
+        if part.len() == 0:
             return None
+        for byte in part:
+            collected.push(byte)
 
-        val chunk = driver.poll_data(0)
-        val chunk_len = driver.poll_data_len(0)
-        if chunk_len <= 0:
-            return None
-
-        collected = collected + chunk
-        remaining = remaining - chunk_len
-
-    collected
+    Some(collected)
 
 fn send_all(driver: IoDriver, fd: i64, data: text) -> bool:
     """Send all bytes of `data` through the IoDriver."""
-    val op_id = driver.submit_send(fd, data)
-    driver.flush()
-    val completions = driver.poll(1, 10000)
-    if len(completions) == 0:
-        return false
-    val c = completions[0]
-    c.result >= 0
+    send_all_bytes(driver, fd, text_to_bytes(data))
+
+fn send_all_bytes(driver: IoDriver, fd: i64, data: [u8]) -> bool:
+    """Send all of `data`; the socket may take it in parts. False: not all of
+    it was taken."""
+    var sent = 0
+    while sent < data.len():
+        val op_id = driver.submit_send_span(fd, data, sent, data.len() - sent)
+        driver.flush()
+        if driver.poll_count(1, 10000) == 0:
+            driver.cancel(op_id)
+            return false
+        val taken = driver.poll_result(0)
+        if taken <= 0:
+            return false
+        sent = sent + taken
+    true
 
 # ============================================================================
 # Record-Layer Wire Helpers

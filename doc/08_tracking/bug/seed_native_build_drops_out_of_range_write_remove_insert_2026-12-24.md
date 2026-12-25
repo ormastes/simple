@@ -33,3 +33,33 @@ not change.
 The native bounds step: compiled programs stop with the index message for all three and for reads outside the array. It
 needs `rt_trap_index_oob` in the simple-os boot runtimes first, or no kernel image links. `tests/field_array_insert_jit.rs` pins
 the unchanged array without the JIT flag, and changes with it.
+
+## Partial repair log (2026-12-25)
+
+- **Fixed (unchecked inline append store):** `loop_append_bound_proof` in
+  `src/compiler_rust/compiler/src/mir/lower/lowering_core.rs` and `lowering_stmt.rs` now accepts the
+  `rt_typed_words_u{32,64}_store_known_data_at` + `rt_array_set_len_known` proof only when:
+  1. The loop index is provably initialized to integer `0` along straight-line flow (`zero_int_locals`), cleared across
+     control flow, `InlineAsm`, and loop bodies.
+  2. The loop condition compares unsigned index `<` unsigned capacity, the loop body's last statement is `index = index + 1`
+     (or `1 + index`), and no earlier statement in the body writes or rebinds `index`.
+  3. The capacity local is not written or rebound before the loop (`forget_stale_capacity_sources`) or inside the body, and
+     the array has not been mutated or escaped between `rt_array_new_with_cap(cap)` and the loop (`InlineAsm` also clears/rejects).
+  4. `HirStmt::If`, `lower_if_expr`, and `lower_int_switch` save/restore `zero_int_locals` and `array_capacity_local_sources`
+     across arms (and the expression forms clear both at merge); `lower_let_in_expr` invalidates its local; `lower_for_range`
+     now delegates to `lower_loop_body`, which clears `zero_int_locals` and isolates `array_capacity_local_sources` across all
+     loop forms so outer-loop facts cannot leak into nested loops.
+- **Test:** `mir::lower::tests::branch_coverage::control::append_bound_proof_requires_zero_start_unit_last_increment_and_immutable_cap`
+  (positive 0..cap loop + 9 rejected shapes: `nonzero_start`, `step_three`, `increment_before_push`,
+  `cap_mutated_in_body`, `cap_mutated_before_loop`, `pushed_before_loop`, `index_modified_by_if`,
+  `for_range_outer_loop_leaks_proof`, `if_expr_cross_arm_zero_init`).
+- **Still open (blocked):** Enabling `rt_trap_index_oob` for AOT (`native-build`) writes, `remove`, `insert`, and reads
+  cannot land in this PR because `src/os/**` is `phase1_frozen` (`simple-os` repo) and none of the SimpleOS boot runtimes
+  (`src/os/kernel/arch/{arm32/runtime_array_shims.spl, riscv32/core_runtime.spl, riscv64/boot/freestanding_runtime.c, x86_32/core_runtime.spl}`)
+  nor `src/runtime/simple_core/core_array_bounds.spl` / `src/runtime/runtime.c` define `rt_trap_index_oob` yet
+  (it is already declared in `src/runtime/runtime.h:969` and defined in `src/runtime/runtime_native.c:15124`).
+  In addition, `src/compiler_rust/compiler/src/codegen/codegen_instr_tests/calls.rs:1483`
+  (`codegen_aot_inline_reader_does_not_call_the_jit_error_reporter`),
+  `src/compiler_rust/compiler/tests/field_array_insert_jit.rs` (`out_of_range_field_array_insert_leaves_elements_unchanged`),
+  and `src/runtime/test/rt_core_c_utf8_math_array_twin_parity_selfcheck.c:358-359` pin the pre-bounds-step behavior until
+  `rt_trap_index_oob` lands in the boot/core runtimes and the release binary is rebuilt.

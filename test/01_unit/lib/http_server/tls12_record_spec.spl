@@ -53,7 +53,7 @@ describe "HTTP TLS 1.2 AES-GCM application records":
         expect(build_aead_aad_hex(66051, 23, 771, 5) == "00000000000102031703030005").to_equal(true)
 
     it "carries the explicit nonce in the clear after the record header":
-        val record = tls_encrypt_record("hello", session_at(0, 66051))
+        val record = tls_encrypt_record("hello".bytes(), session_at(0, 66051))
         # header(5) + explicit nonce(8) + ciphertext(5) + tag(16)
         expect(record.len()).to_equal(34)
         expect(record[3].to_i64() * 256 + record[4].to_i64()).to_equal(29)
@@ -63,36 +63,41 @@ describe "HTTP TLS 1.2 AES-GCM application records":
         expect(record[10].to_i64()).to_equal(1)
 
     it "round-trips a record through the explicit-nonce path":
-        val record = tls_encrypt_record("hello tls12", session_at(7, 7))
+        val record = tls_encrypt_record("hello tls12".bytes(), session_at(7, 7))
         val pt = tls_decrypt_record(record, session_at(7, 7))
-        expect(pt ?? "<failed>").to_equal("hello tls12")
+        expect(pt.unwrap()).to_equal("hello tls12".bytes())
+
+    it "gives the plaintext as it is when it is not text":
+        val png: [u8] = [137, 80, 78, 71, 0, 255]
+        val record = tls_encrypt_record(png, session_at(7, 7))
+        expect(tls_decrypt_record(record, session_at(7, 7)).unwrap()).to_equal(png)
 
     it "never repeats a nonce or ciphertext under one key for different sequences":
-        val a = tls_encrypt_record("same", session_at(0, 1))
-        val b = tls_encrypt_record("same", session_at(0, 2))
+        val a = tls_encrypt_record("same".bytes(), session_at(0, 1))
+        val b = tls_encrypt_record("same".bytes(), session_at(0, 2))
         expect(a == b).to_equal(false)
 
     it "rejects a record whose sequence (AAD) does not match":
-        val record = tls_encrypt_record("hello", session_at(0, 5))
+        val record = tls_encrypt_record("hello".bytes(), session_at(0, 5))
         expect(tls_decrypt_record(record, session_at(6, 6)).is_none()).to_equal(true)
 
     it "rejects a tampered explicit nonce, ciphertext or tag":
-        var bad_nonce = tls_encrypt_record("hello", session_at(3, 3))
+        var bad_nonce = tls_encrypt_record("hello".bytes(), session_at(3, 3))
         bad_nonce[12] = (bad_nonce[12].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_nonce, session_at(3, 3)).is_none()).to_equal(true)
-        var bad_ct = tls_encrypt_record("hello", session_at(3, 3))
+        var bad_ct = tls_encrypt_record("hello".bytes(), session_at(3, 3))
         bad_ct[13] = (bad_ct[13].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_ct, session_at(3, 3)).is_none()).to_equal(true)
-        var bad_tag = tls_encrypt_record("hello", session_at(3, 3))
+        var bad_tag = tls_encrypt_record("hello".bytes(), session_at(3, 3))
         val last = bad_tag.len() - 1
         bad_tag[last] = (bad_tag[last].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_tag, session_at(3, 3)).is_none()).to_equal(true)
 
     it "fails closed on a wrong key or salt length":
-        val good = tls_encrypt_record("hello", session_at(1, 1))
+        val good = tls_encrypt_record("hello".bytes(), session_at(1, 1))
         expect(tls_decrypt_record(good, session_with_key_len(15)).is_none()).to_equal(true)
-        expect(tls_encrypt_record("hello", session_with_key_len(15)).len()).to_equal(0)
-        expect(tls_encrypt_record("hello", session_with_key_len(17)).len()).to_equal(0)
+        expect(tls_encrypt_record("hello".bytes(), session_with_key_len(15)).len()).to_equal(0)
+        expect(tls_encrypt_record("hello".bytes(), session_with_key_len(17)).len()).to_equal(0)
 
     it "rejects records too short for the explicit nonce plus tag":
         # 23-byte payload: one byte short of 8 + 16.

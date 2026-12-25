@@ -20,6 +20,7 @@ use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, HirUnaryOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
+use compiler.hir.hir_lowering.mut_param_replace_v1.{MutParamKindV1, plain_variable_v1, shared_and_read_after_v1, holds_no_parameter_v1}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
@@ -739,6 +740,62 @@ impl HirLowering:
     #   unknown: their width comes from context);
     # - a nested `if` is the join of its own branches;
     # - anything else is ordinary binding transport, then `declared`.
+    # The type of an arm of a value-position `if` or `match`. `idg(n8)` of a
+    # generic `fn idg<T>(x: T) -> T` is the sized integer its arguments bind
+    # `T` to; untyped, `(if c: idg(n8) else: 0i8) + 1i8` did not wrap. Only an
+    # arm asks: a plain binding keeps the tagged word. The rule is the one of
+    # `remember_erased_scalar_call_result` in MIR, which decodes the arm:
+    # the arguments in a bare `T` slot are all of one type.
+    # Bug: native_generic_call_in_branch_arm_stays_tagged_2026-12-23
+    fn binding_arm_type_v1(arm_kind: HirExprKind, declared: HirType, span: Span) -> HirType:
+        val number: HirType = self.binding_number_type_v1(arm_kind, declared, span)
+        if binding_type_is_unknown(self.binding_block_value_type(arm_kind, declared, span)) and not binding_int_is_sized(number):
+            return HirType(kind: HirTypeKind.Error, span: span)
+        number
+
+    # `binding_block_value_type`, and for a generic call the number type that
+    # its arguments bind `T` to.
+    fn binding_number_type_v1(arm_kind: HirExprKind, declared: HirType, span: Span) -> HirType:
+        val known: HirType = self.binding_block_value_type(arm_kind, declared, span)
+        if not binding_type_is_unknown(known):
+            return known
+        var bound: HirType = known
+        match arm_kind:
+            case HirExprKind.Call(callee, args, type_args):
+                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+                if type_args.len() > 0 or not callee_symbol.is_valid():
+                    return known
+                if val signature = self.symbols.get_symbol_type_raw(callee_symbol.id):
+                    match signature.kind:
+                        case HirTypeKind.Function(params, result, _):
+                            val binder = match result.kind:
+                                case HirTypeKind.TypeParam(name, _): name
+                                case _: ""
+                            var index = 0
+                            while binder != "" and index < args.len():
+                                val arg: HirCallArg = args[index]
+                                val at = if arg.has_name: self.named_param_slot_v1(callee_symbol.id, arg.name) else: index
+                                if at < 0 or at >= params.len():
+                                    return known
+                                val slot: HirType = params[at]
+                                val binds = match slot.kind:
+                                    case HirTypeKind.TypeParam(name, _): name == binder
+                                    case _: false
+                                if binds:
+                                    val actual: HirType = self.hir_arg_inferred_type_for_static_call(arg.value)
+                                    val is_number = match actual.kind:
+                                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): true
+                                        case _: false
+                                    if not is_number:
+                                        return known
+                                    if not binding_type_is_unknown(bound) and not hir_types_equal(bound, actual):
+                                        return known
+                                    bound = actual
+                                index = index + 1
+                        case _: ()
+            case _: ()
+        bound
+
     fn binding_block_value_type(tail_kind: HirExprKind, declared: HirType, span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         match tail_kind:
@@ -835,13 +892,16 @@ impl HirLowering:
     # builtin array method (`xs.filter(\x: ...)`); Error when the method is
     # not element-wise or the receiver element is unknown.
     fn lambda_element_hint_for_method(receiver_kind: HirExprKind, method: text, span: Span) -> HirType:
-        if method == "filter" or method == "map" or method == "any" or method == "all" or
+        if self.lambda_method_takes_element_v1(method):
+            return self.binding_receiver_element_type(receiver_kind, span)
+        HirType(kind: HirTypeKind.Error, span: span)
+
+    fn lambda_method_takes_element_v1(method: text) -> bool:
+        method == "filter" or method == "map" or method == "any" or method == "all" or
                 method == "find" or method == "find_index" or method == "position" or
                 method == "each" or method == "for_each" or method == "flat_map" or
                 method == "filter_map" or method == "take_while" or method == "skip_while" or
-                method == "drop_while" or method == "count" or method == "partition":
-            return self.binding_receiver_element_type(receiver_kind, span)
-        HirType(kind: HirTypeKind.Error, span: span)
+                method == "drop_while" or method == "count" or method == "partition"
 
     # Stage the hint for an argument that is a lambda literal; any other
     # argument clears it so a nested lambda never inherits it.
@@ -1011,14 +1071,14 @@ impl HirLowering:
         var declared = HirType(kind: HirTypeKind.Error, span: span)
         if block.value.has_type_:
             declared = block.value.type_
-        val arm_type: HirType = self.binding_block_value_type(block.value.kind, declared, span)
+        val arm_type: HirType = self.binding_number_type_v1(block.value.kind, declared, span)
         match arm_type.kind:
             case HirTypeKind.Float(bits): return (if bits == 32: 3 else: 1)
             case HirTypeKind.Int(_, _): return 4
             case _: ()
         # A computed float that has no type of its own yet (`f * 1.5`, `-f`).
         val computed = self.float_join_computed_class_v1(block.value, span, 0)
-        if computed == 1 or computed == 3 or computed == 6:
+        if computed == 1 or computed == 3 or computed == 4 or computed == 6:
             return computed
         # `1.0 / 4.0`: plain float literals only, an f64.
         if computed == 2:
@@ -1130,7 +1190,7 @@ impl HirLowering:
         var declared = HirType(kind: HirTypeKind.Error, span: span)
         if value.has_type_:
             declared = value.type_
-        val value_type: HirType = self.binding_block_value_type(value.kind, declared, span)
+        val value_type: HirType = self.binding_number_type_v1(value.kind, declared, span)
         match value_type.kind:
             case HirTypeKind.Float(bits): (if bits == 32: 3 else: 1)
             case HirTypeKind.Int(_, _): 4
@@ -1315,7 +1375,7 @@ impl HirLowering:
                     var arm_declared: HirType = unknown
                     if arm_body.value.has_type_:
                         arm_declared = arm_body.value.type_
-                    val arm_type: HirType = self.binding_block_value_type(arm_body.value.kind, arm_declared, span)
+                    val arm_type: HirType = self.binding_arm_type_v1(arm_body.value.kind, arm_declared, span)
                     match_kinds.push(arm_body.value.kind)
                     match_types.push(arm_type)
                     if not match_ok:
@@ -1346,8 +1406,8 @@ impl HirLowering:
                     var else_declared: HirType = unknown
                     if else_block.value.has_type_:
                         else_declared = else_block.value.type_
-                    val then_type: HirType = self.binding_block_value_type(then_.value.kind, then_declared, span)
-                    val else_type: HirType = self.binding_block_value_type(else_block.value.kind, else_declared, span)
+                    val then_type: HirType = self.binding_arm_type_v1(then_.value.kind, then_declared, span)
+                    val else_type: HirType = self.binding_arm_type_v1(else_block.value.kind, else_declared, span)
                     val joined_if: HirType = self.binding_join_type(then_type, else_type, span)
                     if not binding_type_is_unknown(joined_if):
                         return joined_if
@@ -1360,7 +1420,7 @@ impl HirLowering:
                     var chain_else_declared: HirType = unknown
                     if chain_else_block.value.has_type_:
                         chain_else_declared = chain_else_block.value.type_
-                    val chain_else_type: HirType = self.binding_block_value_type(chain_else_block.value.kind, chain_else_declared, span)
+                    val chain_else_type: HirType = self.binding_arm_type_v1(chain_else_block.value.kind, chain_else_declared, span)
                     var joined: HirType = chain_else_type
                     var chain_kinds: [HirExprKind] = [chain_else_block.value.kind]
                     var chain_types: [HirType] = [chain_else_type]
@@ -1371,7 +1431,7 @@ impl HirLowering:
                         var arm_declared: HirType = unknown
                         if arm_value.then_.value.has_type_:
                             arm_declared = arm_value.then_.value.type_
-                        val arm_type: HirType = self.binding_block_value_type(arm_value.then_.value.kind, arm_declared, span)
+                        val arm_type: HirType = self.binding_arm_type_v1(arm_value.then_.value.kind, arm_declared, span)
                         chain_kinds.push(arm_value.then_.value.kind)
                         chain_types.push(arm_type)
                         joined = self.binding_join_type(arm_type, joined, span)
@@ -2152,9 +2212,110 @@ impl HirLowering:
             return HirStmtKind.Expr(rhs)
         if receiver_copy_write_is_bare_self_assign(lhs, self.immutable_receiver_symbol_id):
             self.warning(receiver_copy_write_self_assign_warning(), span)
+        self.warn_replaced_mut_parameter_v1(lhs, span)
+        if hir_op.is_none(): self.refuse_self_holding_replacement_v1(lhs, rhs, span)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
+
+    me warn_replaced_mut_parameter_v1(lhs: HirExpr, span: Span):
+        val place = plain_variable_v1(lhs)
+        if not self.mut_parameter_symbols.contains_key(place): return
+        match self.mut_parameter_symbols[place]:
+            case MutParamKindV1.Arrives: ()
+            case MutParamKindV1.SharedDict: self.replaced_dict_params.push((place, span))
+            case MutParamKindV1.Lost:
+                var name = ""
+                if val declared = self.symbols.get_symbol_raw(place): name = declared.name
+                self.warning("[W-MUT-PARAM-REPLACE] `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {span.line}, col {span.col})", span)
+
+    me refuse_self_holding_replacement_v1(lhs: HirExpr, rhs: HirExpr, span: Span):
+        """`n = Node(kids: [n])`: the new content goes into the caller's own record, which would then hold
+        itself. Also through a call or a local, so only a value that surely has no `n` in it passes."""
+        val place = plain_variable_v1(lhs)
+        if not self.mut_parameter_symbols.contains_key(place) or plain_variable_v1(rhs) == place: return
+        match self.mut_parameter_symbols[place]:
+            case MutParamKindV1.Lost: return
+            case _: ()
+        if holds_no_parameter_v1(rhs, place, self.symbols): return
+        if val declared = self.symbols.get_symbol_raw(place):
+            if val type_ = self.symbols.get_symbol_type_raw(place):
+                if self.type_may_hold_itself_v1(type_):
+                    self.error("[E-MUT-PARAM-SELF] `{declared.name} = ...` replaces a `mut` parameter, and the new value may hold `{declared.name}` itself: build it from the parts of `{declared.name}` (its fields or elements), or return it and assign it at the call (line {span.line}, col {span.col})", span)
+
+    fn type_may_hold_itself_v1(type_: HirType) -> bool:
+        """`struct Node: kids: [Node]`, and `[Node]` too. A type whose parts are not known here counts."""
+        val start = match type_.kind:
+            case HirTypeKind.Ref(inner, _): inner
+            case _: type_
+        val start_name = self.nominal_name_v1(start)
+        var work: [HirType] = []
+        var seen: Dict<text, bool> = {}
+        if val first = self.type_parts_v1(start): work = first
+        else: return true
+        var at = 0
+        while at < work.len():
+            val part = work[at]
+            at = at + 1
+            val name = self.nominal_name_v1(part)
+            if name != "":
+                if name == start_name: return true
+                if seen.contains_key(name): continue
+                seen[name] = true
+            elif hir_types_equal(part, start): return true
+            if val inner_parts = self.type_parts_v1(part):
+                for inner in inner_parts: work.push(inner)
+            else: return true
+        false
+
+    fn nominal_name_v1(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.Named(id, _):
+                if val declared = self.symbols.get_symbol_raw(id.id):
+                    return (declared.defining_module ?? "") + "." + declared.name
+                "?{id.id}"
+            case _: ""
+
+    fn type_parts_v1(type_: HirType) -> [HirType]?:
+        """The types a value of `type_` is built from; None when that is not known here."""
+        match type_.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): return Some([element])
+            case HirTypeKind.Optional(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _): return Some([inner])
+            case HirTypeKind.Dict(key, value): return Some([key, value])
+            case HirTypeKind.Result(ok, err): return Some([ok, err])
+            case HirTypeKind.Tuple(elements): return Some(elements)
+            case HirTypeKind.Union(members): return Some(members)
+            case HirTypeKind.Any | HirTypeKind.DynTrait(_): return None
+            case HirTypeKind.Named(id, args):
+                var parts: [HirType] = []
+                for arg in args: parts.push(arg)
+                if val declared = self.symbols.get_symbol_raw(id.id):
+                    if declared.kind == SymbolKind.Struct or declared.kind == SymbolKind.Class:
+                        val owner = self.nominal_name_v1(type_)
+                        if not self.struct_field_types_by_name.has(owner): return None
+                        val fields = self.struct_field_types_by_name[owner]
+                        for field in fields.keys(): parts.push(fields[field])
+                        return Some(parts)
+                    if declared.kind == SymbolKind.Enum:
+                        var known = false
+                        for key in self.declared_pattern_enum_slots.keys():
+                            if key.starts_with("{id.id}:"):
+                                known = true
+                                val slots = self.declared_pattern_enum_slots[key]
+                                for payload in slots.tuple_types + slots.field_types: parts.push(payload)
+                        return if known: Some(parts) else: None
+                None
+            case _: Some([])
+
+    me warn_shared_replaced_dicts_v1(body: HirBlock):
+        """`val old = r`, then `r = v`, then a read of `old`: compiled code shows it the new content."""
+        val replaced = self.replaced_dict_params
+        self.replaced_dict_params = []
+        for (place, span) in replaced:
+            for shared in shared_and_read_after_v1(body, place, span.line):
+                if val old = self.symbols.get_symbol_raw(shared):
+                    if val new_ = self.symbols.get_symbol_raw(place):
+                        self.warning("[W-MUT-PARAM-REPLACE] `{old.name}` shares `{new_.name}` and shows the new content after `{new_.name} = ...` in compiled code: copy it first (line {span.line}, col {span.col})", span)
 
     # True only for the parser's encoded `val/var (a, b) = ...` statement
     # shape. Keep the marker test identical to lower_hir_stmt_multi: the flat
