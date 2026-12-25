@@ -4,6 +4,7 @@
 #   sh scripts/ci/plan-components.shs <base-sha> <head-sha>   # changed between them
 #   sh scripts/ci/plan-components.shs --all                    # every component
 #   sh scripts/ci/plan-components.shs --only a,b               # named components
+#   SIMPLE_BIN=<compiler> sh scripts/ci/plan-components.shs --build a,b   # build them here
 #   sh scripts/ci/plan-components.shs --selftest
 #
 # Prints the selected names, one per line, and writes matrix=<json> and
@@ -61,6 +62,24 @@ emit() { # stdin: selected rows
   { echo "matrix={\"include\":[$json]}"; echo "count=$n"; } >> "${GITHUB_OUTPUT:-/dev/null}"
 }
 
+# Builds the named components as the workflow does and stops at the first that fails.
+build_rows() { # <names>
+  for want in $(echo "$1" | tr ',' ' '); do
+    [ -n "$(select_rows only "$want")" ] || { echo "ERROR — nothing was checked (no component $want)"; return 2; }
+  done
+  n=0
+  for want in $(echo "$1" | tr ',' ' '); do
+    build=$(select_rows only "$want" | cut -d'|' -f5) output=$(select_rows only "$want" | cut -d'|' -f7)
+    echo "== $want"
+    # An output of an earlier build must not count.
+    mkdir -p "$(dirname "$output")" && rm -f "$output" || return 2
+    if ! sh -c "$build" || [ ! -s "$output" ]; then echo "FAIL — $want was not built"; return 1; fi
+    n=$((n + 1))
+  done
+  [ $n -gt 0 ] || { echo "ERROR — nothing was checked (no component named)"; return 2; }
+  echo "PASS — $n component(s) built"
+}
+
 selftest() {
   t=$(mktemp -d)
   trap 'rm -rf "$t"' EXIT
@@ -85,13 +104,22 @@ EOF
   config=$t/c.sdn
   [ "$(select_rows only b | cut -d'|' -f1)" = b ] || { echo "selftest FAIL: only" >&2; exit 1; }
   [ "$(select_rows diff 0000000 HEAD | wc -l)" -eq 2 ] || { echo "selftest FAIL: unknown base must select all" >&2; exit 1; }
-  echo "plan-components: selftest PASS (4 checks)"
+  sed -e "s#sh build-a.shs#echo x > $t/a#;s#\"o/a\"#\"$t/a\"#" -e "s#sh build-b.shs#true#;s#\"o/b\"#\"$t/b\"#" "$t/c.sdn" > "$t/d.sdn"
+  config=$t/d.sdn; echo old > "$t/b"
+  rc=0; build_rows a > "$t/log" || rc=$?
+  [ "$rc $(tail -n 1 "$t/log")" = "0 PASS — 1 component(s) built" ] || { echo "selftest FAIL: build" >&2; exit 1; }
+  rc=0; build_rows b,a > "$t/log" || rc=$?
+  [ "$rc $(tail -n 1 "$t/log")" = "1 FAIL — b was not built" ] || { echo "selftest FAIL: an old output counts" >&2; exit 1; }
+  rc=0; build_rows a,none > "$t/log" || rc=$?
+  [ "$rc $(tail -n 1 "$t/log")" = "2 ERROR — nothing was checked (no component none)" ] || { echo "selftest FAIL: unknown name" >&2; exit 1; }
+  echo "plan-components: selftest PASS (7 checks)"
 }
 
 case ${1:-} in
   --selftest) selftest ;;
   --all) select_rows all | emit ;;
   --only) select_rows only "${2:?names}" | emit ;;
-  '') echo "usage: plan-components.shs <base> <head> | --all | --only a,b | --selftest" >&2; exit 2 ;;
+  --build) : "${SIMPLE_BIN:?the compiler to build with}"; export SIMPLE_BIN; build_rows "${2:?names}" ;;
+  '') echo "usage: plan-components.shs <base> <head> | --all | --only a,b | --build a,b | --selftest" >&2; exit 2 ;;
   *) select_rows diff "$1" "${2:?head}" | emit ;;
 esac
