@@ -104,7 +104,7 @@ required. This row was already resolved going into the P3 pass.
 
 ## 2026-12-24: reopened, the close of 2026-11-09 was wrong
 
-A compiled compiler (Phase 3, sha256 baba8370fa16, source 1e7b1aa9402) still rejects `return ()`: `simple run` of
+A compiled compiler (Phase 3, sha256 baba8370fa16, source 55ee3c4b00e) still rejects `return ()`: `simple run` of
 `examples/09_embedded/simpleos_nvme_fw/fw/admin_transport_check.spl` stops with five of these errors. `8a4fe2ae2b3` covers a tail `()`,
 not a `return ()`. The guard spec set `SIMPLE_BOOTSTRAP=1`, and that route never raises the diagnostic, so it could not fail.
 

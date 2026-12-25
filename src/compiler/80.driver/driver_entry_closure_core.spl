@@ -190,6 +190,8 @@ var _g_last_resolver_cwd: text = ""
 # Root (with "/") of the installed package that ships the stdlib, or "" inside a
 # checkout. Set once per scan: the env getter retains ~31 KiB per call.
 var _g_installed_library_prefix: text = ""
+# True from a cache release until the prefix is computed again.
+var _g_installed_library_prefix_released: bool = false
 var _g_last_package_stdlib_epoch: i64 = 0
 # Set once sha256_text has run outside any scratch scope in this process.
 var _g_scratch_sha256_warm: bool = false
@@ -357,6 +359,15 @@ pub fn driver_installed_library_used_v1(source_paths: [text], snapshot: text) ->
             return true
     false
 
+# The closure walk releases the resolver caches inside a transient scope, where
+# nothing recomputes the prefix. The admitted package root is process-lived: use
+# it while the caches are released, never over a synced "" (project stdlib).
+fn _driver_packaged_prefix_v1() -> text:
+    if not _g_installed_library_prefix_released:
+        return _g_installed_library_prefix
+    val root = package_stdlib_root_v1()
+    if root == "": "" else: root + "/"
+
 fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # The SOSIX getter widens the key and the value to byte arrays to admit
     # them as UTF-8, and the no-GC runtime keeps both: ~31 KiB per call with a
@@ -375,6 +386,7 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     _g_last_scv_snapshot_root = snap
     _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
     _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+    _g_installed_library_prefix_released = false
     snap
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_entry_sync_resolver_cwd_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -388,6 +400,7 @@ pub fn driver_entry_sync_resolver_cwd_v1():
         _g_last_resolver_cwd = cur_cwd
         _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
         _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
+        _g_installed_library_prefix_released = false
 
 pub fn driver_entry_scan_cache_release():
     """Release build-local scan payloads while retaining diagnostic counters."""
@@ -401,6 +414,7 @@ pub fn driver_entry_scan_cache_release():
     _g_last_scv_snapshot_root = ""
     _g_last_resolver_cwd = ""
     _g_installed_library_prefix = ""
+    _g_installed_library_prefix_released = true
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -1724,9 +1738,10 @@ fn _driver_entry_import_checkout_prefix(entry_dir: text) -> text:
     # Keep ordinary checkout resolution unchanged outside the path boundary.
     # This is a bounded environment/path check, with no directory walk.
     val snapshot = _driver_canonical_source_path(sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
-    if _g_installed_library_prefix != "" and
-        _driver_canonical_source_path(entry_dir).starts_with(_g_installed_library_prefix + "src/"):
-        return _g_installed_library_prefix
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and
+        _driver_canonical_source_path(entry_dir).starts_with(packaged_prefix + "src/"):
+        return packaged_prefix
     if snapshot == "":
         return ""
     val importer = _driver_canonical_source_path(entry_dir)
@@ -2087,8 +2102,9 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
     val own_library = _driver_resolve_library_import_v1(module_path, library_root)
     if own_library != "":
         return own_library
-    if _g_installed_library_prefix != "" and library_root != _g_installed_library_prefix + "src/lib/":
-        val packaged = _driver_resolve_library_import_v1(module_path, _g_installed_library_prefix + "src/lib/")
+    val packaged_prefix = _driver_packaged_prefix_v1()
+    if packaged_prefix != "" and library_root != packaged_prefix + "src/lib/":
+        val packaged = _driver_resolve_library_import_v1(module_path, packaged_prefix + "src/lib/")
         if packaged != "":
             return packaged
 

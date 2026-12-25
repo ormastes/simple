@@ -68,11 +68,11 @@ bootstrap_verification_campaign_record_cap_kill() {
     "$bcr_kill" "$2" >&2
 }
 
-bootstrap_verification_campaign_run() {
+bootstrap_verification_campaign_run_owned() {
   bc_seconds=$1 bc_work=$2 bc_script=$3 bc_owner=$4; shift 4
   bc_owner=$(CDPATH= cd -- "$bc_owner" && pwd -P)
-  bc_attempt=$(mktemp -d "$bc_work/campaign.XXXXXX") || exit 2
-  mkdir -p "$bc_attempt/tmp" || exit 2
+  bc_attempt=$(mktemp -d "$bc_work/campaign.XXXXXX") || return 2
+  mkdir -p "$bc_attempt/tmp" || return 2
   : >"$bc_attempt/prior-module-attempts"
   for bc_prior in "$bc_work"/module-diagnostics/attempt.*; do
     [ ! -d "$bc_prior" ] || printf '%s\n' "$bc_prior" >>"$bc_attempt/prior-module-attempts"
@@ -120,7 +120,7 @@ bootstrap_verification_campaign_run() {
   . "$bc_owner/lib/tree-rss-policy.shs"
   bootstrap_tree_rss_campaign_envelope || {
     echo "campaign: $bootstrap_tree_rss_refusal" >&2
-    exit 125
+    return 125
   }
   bc_campaign_rss_cap=$bootstrap_tree_rss_campaign_cap_kib
   bc_campaign_ceiling_arg=
@@ -140,7 +140,7 @@ bootstrap_verification_campaign_run() {
   bootstrap_tree_rss_attribution_valid "$bc_campaign_cap_source" &&
     bootstrap_tree_rss_attribution_valid "$bc_campaign_cap_bound" || {
     echo "campaign: invalid published cap attribution SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE='$bc_campaign_cap_source' _BOUND='$bc_campaign_cap_bound' (want [a-z][a-z-]{0,31})" >&2
-    exit 125
+    return 125
   }
   # The canonical watchdog validates this cap against its compiler ceiling.
   # Campaign and rows keep the caller's actual enforcement policy.
@@ -202,6 +202,26 @@ bootstrap_verification_campaign_run() {
     bootstrap_verification_campaign_record_cap_kill "$bc_status" "$bc_attempt" "$bc_work" || :
   fi
   return "$bc_status"
+}
+
+bootstrap_verification_campaign_run() {
+  bc_seconds=$1 bc_work=$2 bc_script=$3 bc_owner=$4; shift 4
+  bc_owner=$(CDPATH= cd -- "$bc_owner" && pwd -P)
+  bc_lock=$bc_work/campaign-owner.lock
+  . "$bc_owner/lib/output-lock.shs"
+  if ! bootstrap_output_lock_acquire "$bc_lock"; then
+    printf 'bootstrap-phase-verification: another campaign owns work root %s\n' "$bc_work" >&2
+    return 75
+  fi
+  bc_run_status=0
+  bootstrap_verification_campaign_run_owned "$bc_seconds" "$bc_work" "$bc_script" "$bc_owner" "$@" || bc_run_status=$?
+  bc_cleanup_status=0
+  rm -rf -- "$bc_lock" || bc_cleanup_status=$?
+  if [ "$bc_cleanup_status" -ne 0 ]; then
+    printf 'bootstrap-phase-verification: cannot release campaign lock %s\n' "$bc_lock" >&2
+    [ "$bc_run_status" -ne 0 ] || bc_run_status=$bc_cleanup_status
+  fi
+  return "$bc_run_status"
 }
 
 bootstrap_verification_select_modules() {
