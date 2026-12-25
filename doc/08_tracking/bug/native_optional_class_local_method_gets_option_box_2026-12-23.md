@@ -1,6 +1,6 @@
 # Native Stage 2 code: a method on an optional class local gets the option box
 
-**Status:** OPEN (P1)
+**Status:** FIXED (2026-12-26; evidence: doc/08_tracking/evidence/bootstrap_verification_x86_64_2026-12-26.md)
 **Date:** 2026-12-23
 
 ```simple
