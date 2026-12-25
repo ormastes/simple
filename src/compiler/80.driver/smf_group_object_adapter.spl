@@ -159,6 +159,44 @@ fn group_object_target(target_os: text, target_arch: text) ->
         else: Arch.X86_64
     Ok((platform, arch))
 
+# AArch64 ELF mapping symbol: `$x` (code from here) or `$d` (data from here),
+# plain or with a `.suffix`, NOTYPE, LOCAL, size 0. It names no program entity.
+# Other machines have other forms (ARM `$a` `$t` `$d`, RISC-V `$x<isa>`), and
+# x86_64 has none.
+fn group_object_is_mapping_symbol(symbol: ElfSymbol, e_machine: i64) -> bool:
+    if e_machine != 183 or symbol.st_info != 0 or symbol.st_size != 0:
+        return false
+    symbol.name == "$x" or symbol.name == "$d" or
+        symbol.name.starts_with("$x.") or symbol.name.starts_with("$d.")
+
+# The group path maps code per function, so `$d` data in a code section is
+# carried only where one function's extent covers it. The code reaches such
+# data without a relocation, so nothing later would report its loss.
+fn group_object_check_code_data(object: ElfObject, image: GroupObjectV1,
+        e_machine: i64) -> Result<bool, text>:
+    for mark in object.symbols:
+        val section = mark.st_shndx
+        if section <= 0 or section >= image.sections.len() or
+                image.sections[section].kind != 1 or
+                not group_object_is_mapping_symbol(mark, e_machine) or
+                not mark.name.starts_with("$d"):
+            continue
+        var end = image.sections[section].data.len()
+        for next in object.symbols:
+            if next.st_shndx == section and next.st_value > mark.st_value and
+                    next.st_value < end and
+                    group_object_is_mapping_symbol(next, e_machine):
+                end = next.st_value
+        var covered = mark.st_value == end
+        for owner in image.symbols:
+            if owner.valid and owner.section == section and owner.kind == 2 and
+                    owner.value <= mark.st_value and
+                    owner.value + group_object_symbol_size(image, owner)? >= end:
+                covered = true
+        if not covered:
+            return Err("ELF code section {image.sections[section].name} has data outside a function (offset {mark.st_value})")
+    Ok(true)
+
 # whole_image: the object is one module of a whole-object image. Code section
 # symbols and relocations against them are kept (a jump table in read-only
 # data points at `.text.f + offset`; the image lays each code section out as
@@ -254,6 +292,9 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch, whole_image: bool) -
             return Err("ELF symbol has unsupported section index")
         elif sections[source_section].kind == 0:
             symbols.push(group_object_empty_symbol())
+        elif group_object_is_mapping_symbol(symbol, e_machine):
+            # A relocation that names it is refused below: no valid symbol.
+            symbols.push(group_object_empty_symbol())
         elif sections[source_section].kind == 1 and sym_kind == 3 and not whole_image:
             # Code is mapped per function; a section anchor has no one base.
             symbols.push(group_object_empty_symbol())
@@ -273,6 +314,9 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch, whole_image: bool) -
                 symbols.push(GroupObjectSymbolV1(name, source_section,
                     symbol.st_value, symbol.st_size, binding, sym_kind, true))
         index = index + 1
+    if not whole_image:
+        _ = group_object_check_code_data(object,
+            GroupObjectV1(sections, symbols, []), e_machine)?
     var relocations: [GroupObjectRelocationV1] = []
     for reloc in object.relocations:
         val source = reloc.target_section_idx

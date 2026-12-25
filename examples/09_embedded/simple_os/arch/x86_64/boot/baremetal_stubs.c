@@ -1845,8 +1845,9 @@ again:
                 if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
-        /* Same enum, same variant, equal payload. Each use of a variant is its
-         * own allocation, so the address says nothing. Loops: no stack use. */
+        /* Same enum, same variant, equal payload. A variant with a
+         * payload is a new object at each use, so the address says nothing.
+         * Loops: no stack use. */
         if (ha && hb && ha->object_type == HEAP_ENUM && hb->object_type == HEAP_ENUM) {
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
@@ -13874,7 +13875,23 @@ RuntimeValue rt_array_remove(RuntimeValue arr, int64_t i)
     return removed;
 }
 
-S3(rt_array_insert)
+/* Puts val before element i, or at the end for i == len; 0 for any other i. */
+int8_t rt_array_insert(RuntimeValue arr, int64_t i, RuntimeValue val)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || i < 0 || (uint64_t)i > a->len || !rt_array_push(arr, val)) return 0;
+    /* push stored val in the form of this array, so move the stored bytes. */
+    size_t size = a->hdr.gc_flags & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    uint8_t *items = (uint8_t *)runtime_array_items(a);
+    uint8_t *slot = items + (size_t)i * size;
+    size_t tail = (size_t)(a->len - 1 - (uint64_t)i) * size;
+    uint64_t added = 0;
+    __builtin_memcpy(&added, slot + tail, size);
+    __builtin_memmove(slot + size, slot, tail);
+    __builtin_memcpy(slot, &added, size);
+    return 1;
+}
+
 S1(rt_array_reverse)
 /* rt_array_sort(arr) — stable in-place insertion sort.
  *
@@ -13967,18 +13984,62 @@ S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
+/* Variants without a payload, one object for each type and variant, as in the
+ * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
+ * builds the right side of `state == State.Closed` at every comparison and
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
+ * or another CPU that meets a claimed slot passes it; at worst there are two
+ * equal objects, and equality compares type, variant and payload. */
+#define SHARED_ENUMS 2048u /* a power of two */
+#define SHARED_ENUM_PROBES 64u
+static struct {
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+    RuntimeValue value; /* 0 free, 1 claimed, else the object */
+} _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
+
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
  * Matches Rust runtime RuntimeEnum layout (24 bytes). */
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
+    uint32_t probe = 0;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue value = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (value == 0) break;
+        if (value != 1 && slot->enum_id == enum_id && slot->discriminant == discriminant && slot->payload == payload)
+            return value;
+    }
     RuntimeEnum *e = (RuntimeEnum *)rt_object_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = enum_id;
+    e->discriminant = discriminant;
     e->payload = payload;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->value, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        slot->enum_id = enum_id;
+        slot->discriminant = discriminant;
+        slot->payload = payload;
+        __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
+        break;
+    }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
@@ -19409,7 +19470,8 @@ RuntimeValue rt_file_is_char_device(RuntimeValue path)
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
 {
     RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
-    if (HAS_HEADER(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    /* The object may be shared; the mark is the same for each of its holders. */
+    if (HAS_HEADER(value)) __atomic_fetch_or(&((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved, ENUM_IS_NONE, __ATOMIC_RELAXED);
     return value;
 }
 

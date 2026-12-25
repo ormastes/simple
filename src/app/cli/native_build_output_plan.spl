@@ -5,9 +5,12 @@ use compiler.common.driver_core_modes.{OutputFormat, driver_output_format_native
 use compiler.driver.driver_build.smf_staged_parts_v1.{smf_staged_output_format_refusal_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
 
-pub fn native_build_output_format_v1(build_mode: text, emit_smf: bool,
-        explicit_native_output: bool, native_group: bool) -> OutputFormat:
-    if emit_smf or (build_mode == "dynload" and not explicit_native_output and not native_group):
+# The only place that decides whether native-build writes an SMF next to the
+# native output. No build mode does so on its own: `run` cannot use the copy
+# (bug smf_cached_run_always_falls_back_to_source_2026-12-25). compile_targets
+# publishes this decision to the worker processes as SIMPLE_NATIVE_EMIT_SMF.
+pub fn native_build_output_format_v1(emit_smf: bool) -> OutputFormat:
+    if emit_smf:
         return driver_output_format_both()
     driver_output_format_native()
 
@@ -89,17 +92,15 @@ pub fn native_build_parse_sharding_debug_admitted_v1(args: [text], allow_phased_
 pub fn native_build_emit_entry_object_requested_v1(args: [text], emit_object_env: text) -> bool:
     args.contains("--emit-entry-object") or emit_object_env == "entry"
 
-pub fn native_build_mir_output_requires_full_set_v1(args: [text], selective: bool,
-        native_group: bool = false) -> bool:
+pub fn native_build_mir_output_requires_full_set_v1(args: [text], selective: bool) -> bool:
     """True only for an output that still packages from the whole MIR set.
-    Both (default dynload, --emit-smf) records per-module SMF parts as shards
+    Both (--emit-smf) records per-module SMF parts as shards
     emit (compiler.driver.driver_build.smf_staged_parts_v1), so it shards."""
-    if not native_build_mir_output_is_both_v1(args, selective, native_group):
+    if not native_build_mir_output_is_both_v1(args, selective):
         return false
     smf_staged_output_format_refusal_v1(driver_output_format_both()) != ""
 
-pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
-        native_group: bool = false) -> bool:
+pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool) -> bool:
     """True when argv is known to select OutputFormat.Both; uncertain argv is
     false (existing worker admission decides). Selective MIR has a separate authoritative lane.
     This is scheduling preflight, not argument validation or lane admission.
@@ -107,7 +108,6 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
     if selective: return false
     var mode = "dynload"
     var emit_smf = false
-    var explicit_native = false
     var index = 0
     while index < args.len():
         val arg = args[index]
@@ -121,9 +121,6 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
             mode = arg.substring(13)
         elif arg == "--emit-smf":
             emit_smf = true
-        elif arg == "--emit-object" or arg == "--emit-entry-object" or
-                arg == "--emit-archive" or arg == "--emit-shared":
-            explicit_native = true
         elif arg.starts_with("-") and not native_build_is_standalone_flag_v1(arg):
             # Recognized inline value options cannot consume a following mode
             # or emit flag. Unknown options may: defer to normal worker parsing.
@@ -132,5 +129,4 @@ pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
                 return false
         index = index + 1
     if mode != "dynload" and mode != "one-binary": return false
-    driver_output_format_is_both(native_build_output_format_v1(mode, emit_smf,
-        explicit_native, native_group))
+    driver_output_format_is_both(native_build_output_format_v1(emit_smf))
