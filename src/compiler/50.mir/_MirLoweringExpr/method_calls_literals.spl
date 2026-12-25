@@ -5,6 +5,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.{hir_expr_is_tuple_literal_v1}
 use compiler.mir._MirLoweringExpr.function_field_call.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.text_static_builtins.*
 use compiler.mir._MirLoweringExpr.result_predicates.*
@@ -7639,9 +7640,11 @@ impl MirLowering:
                         val fold_init_raw = self.lower_expr(args[0].value)
                         if self.fold_start_is_compound_v1(fold_init_raw):
                             val fold_var_callback = self.optional_element_callback_v1(unresolved_receiver_local, args[1].value)
-                            if not self.hof_callback_in_place_v1(fold_var_callback, 2):
-                                return self.hof_return_refused_v1(method, args[1].value)
-                            return self.lower_array_fold_var_v1(unresolved_receiver_local, fold_elem_type, fold_init_raw, fold_var_callback)
+                            # A callback that can leave early (`return`, `?`) keeps the
+                            # path it had: the loop form has no place for that exit, and
+                            # what was right before must stay right.
+                            if self.fold_callback_stays_v1(fold_var_callback):
+                                return self.lower_array_fold_var_v1(unresolved_receiver_local, fold_elem_type, fold_init_raw, fold_var_callback)
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
                                 return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None)
@@ -10290,6 +10293,13 @@ impl MirLowering:
                 case HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_): return true
                 case _: ()
         false
+
+    me fold_callback_stays_v1(callback: HirExpr) -> bool:
+        """A two-parameter lambda literal whose body cannot leave through `return`
+        or `?`: the only kind lower_array_fold_var_v1 lowers."""
+        match callback.kind:
+            case HirExprKind.Lambda(params, body, _): params.len() == 2 and not lambda_body_leaves_v1(body)
+            case _: false
 
     me lower_array_fold_var_v1(arr: LocalId, elem_type: MirType, start: LocalId, callback: HirExpr) -> LocalId:
         """`arr.fold(start, \\a, x: body)` as the loop it stands for: `var a = start`,
