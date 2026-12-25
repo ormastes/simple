@@ -10,6 +10,8 @@
 # Prints the selected names, one per line, and writes matrix=<json> and
 # count=<n> to $GITHUB_OUTPUT (JSON only at the GitHub boundary). An unknown or
 # unreachable base selects everything: a change we cannot see is not "nothing".
+# Only a change that touches no component selects 0, and says "0 selected". A name
+# that does not exist, an empty registry or a failed diff is an error (exit 2).
 set -eu
 config=${SIMPLE_CI_COMPONENTS:-config/ci/components.sdn}
 
@@ -31,7 +33,7 @@ select_rows() { # <mode> [base head | names]
   changed=
   if [ "$mode" = diff ]; then
     if git cat-file -e "$2^{commit}" 2>/dev/null && [ -n "$(echo "$2" | tr -d 0)" ]; then
-      changed=$(git diff --name-only "$2" "$3")
+      changed=$(git diff --name-only "$2" "$3") || return 2
     else
       echo "plan-components: base $2 unavailable; selecting all" >&2
       mode=all
@@ -47,8 +49,22 @@ select_rows() { # <mode> [base head | names]
           if printf '%s\n' "$changed" | grep -q "^$p"; then pick=1; break; fi
         done ;;
     esac
-    [ "$pick" = 1 ] && printf '%s|%s|%s|%s|%s|%s|%s\n' "$name" "$runner" "$host" "$paths" "$build" "$cache" "$output"
+    if [ "$pick" = 1 ]; then printf '%s|%s|%s|%s|%s|%s|%s\n' "$name" "$runner" "$host" "$paths" "$build" "$cache" "$output"; fi
   done
+}
+
+known() { # <names>: every one is a component
+  for want in $(echo "$1" | tr ',' ' '); do
+    [ -n "$(select_rows only "$want")" ] || { echo "ERROR — nothing was checked (no component $want)"; return 2; }
+  done
+}
+
+plan() { # <mode> [base head | names]
+  if [ "$1" = only ]; then known "$2" >&2 || return 2; fi
+  [ -n "$(rows "$config")" ] || { echo "ERROR — nothing was checked (no component in $config)" >&2; return 2; }
+  picked=$(select_rows "$@") || { echo "ERROR — nothing was checked (the change could not be read)" >&2; return 2; }
+  if [ -z "$picked" ] && [ "$1" != diff ]; then echo "ERROR — nothing was checked (no component named)" >&2; return 2; fi
+  if [ -n "$picked" ]; then printf '%s\n' "$picked" | emit; else emit < /dev/null; fi
 }
 
 emit() { # stdin: selected rows
@@ -60,13 +76,12 @@ emit() { # stdin: selected rows
     json=${json:+$json,}$obj n=$((n + 1))
   done
   { echo "matrix={\"include\":[$json]}"; echo "count=$n"; } >> "${GITHUB_OUTPUT:-/dev/null}"
+  echo "plan-components: $n selected" >&2
 }
 
 # Builds the named components as the workflow does and stops at the first that fails.
 build_rows() { # <names>
-  for want in $(echo "$1" | tr ',' ' '); do
-    [ -n "$(select_rows only "$want")" ] || { echo "ERROR — nothing was checked (no component $want)"; return 2; }
-  done
+  known "$1" || return 2
   n=0
   for want in $(echo "$1" | tr ',' ' '); do
     build=$(select_rows only "$want" | cut -d'|' -f5) output=$(select_rows only "$want" | cut -d'|' -f7)
@@ -112,14 +127,22 @@ EOF
   [ "$rc $(tail -n 1 "$t/log")" = "1 FAIL — b was not built" ] || { echo "selftest FAIL: an old output counts" >&2; exit 1; }
   rc=0; build_rows a,none > "$t/log" || rc=$?
   [ "$rc $(tail -n 1 "$t/log")" = "2 ERROR — nothing was checked (no component none)" ] || { echo "selftest FAIL: unknown name" >&2; exit 1; }
-  echo "plan-components: selftest PASS (7 checks)"
+  config=$t/c.sdn
+  planned() { rc=0; GITHUB_OUTPUT=$t/out plan "$@" > "$t/log" 2>&1 || rc=$?; echo "$rc $(tail -n 1 "$t/log")"; }
+  [ "$(planned only a,none)" = "2 ERROR — nothing was checked (no component none)" ] || { echo "selftest FAIL: plan of an unknown name" >&2; exit 1; }
+  [ "$(planned only ,)" = "2 ERROR — nothing was checked (no component named)" ] || { echo "selftest FAIL: plan of no name" >&2; exit 1; }
+  [ "$(planned diff HEAD HEAD)" = "0 plan-components: 0 selected" ] || { echo "selftest FAIL: no change is 0 selected" >&2; exit 1; }
+  [ "$(planned diff HEAD no-such-commit)" = "2 ERROR — nothing was checked (the change could not be read)" ] || { echo "selftest FAIL: a failed diff" >&2; exit 1; }
+  : > "$t/none.sdn"; config=$t/none.sdn
+  [ "$(planned all)" = "2 ERROR — nothing was checked (no component in $t/none.sdn)" ] || { echo "selftest FAIL: an empty registry" >&2; exit 1; }
+  echo "plan-components: selftest PASS (12 checks)"
 }
 
 case ${1:-} in
   --selftest) selftest ;;
-  --all) select_rows all | emit ;;
-  --only) select_rows only "${2:?names}" | emit ;;
+  --all) plan all ;;
+  --only) plan only "${2:?names}" ;;
   --build) : "${SIMPLE_BIN:?the compiler to build with}"; export SIMPLE_BIN; build_rows "${2:?names}" ;;
   '') echo "usage: plan-components.shs <base> <head> | --all | --only a,b | --build a,b | --selftest" >&2; exit 2 ;;
-  *) select_rows diff "$1" "${2:?head}" | emit ;;
+  *) plan diff "$1" "${2:?head}" ;;
 esac

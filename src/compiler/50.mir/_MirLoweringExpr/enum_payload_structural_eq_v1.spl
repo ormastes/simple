@@ -72,7 +72,7 @@ impl MirLowering:
             return declared
         val substituted = self.substitute_enum_render_slot_type_params_v1(owner_key, short, declared, instance)
         match substituted.kind:
-            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Result(_, _):
                 return substituted
             case _: ()
         declared
@@ -108,6 +108,8 @@ impl MirLowering:
                 return false
             case HirTypeKind.Optional(inner):
                 return self.enum_eq_slot_needs_structural_v1(inner, visiting)
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Result(_, _):
+                return self.element_needs_typed_eq_in_v1(slot_type, visiting)
             case _: ()
         false
 
@@ -150,6 +152,32 @@ impl MirLowering:
         val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
         self.enum_eq_function_for_table_v1(table_key, short, instance)
 
+    me enum_eq_instance_key_v1(instance: HirType?) -> text:
+        """Exact name of a concrete generic instance, "" when there is none. Not
+        the key of the render function: that one names every tuple, dictionary
+        and Result alike, and their contents are compared by type here."""
+        if val inst = instance:
+            match inst.kind:
+                case HirTypeKind.Named(_, args):
+                    for arg in args:
+                        if hir_type_has_unresolved_type_param(arg) or self.hir_type_is_bare_type_param(arg):
+                            return ""
+                    if args.len() > 0:
+                        return self.native_trait_signature_type_key(inst)
+                case _: ()
+        ""
+
+    me enum_eq_better_instance_v1(best: HirType?, candidate: HirType?) -> HirType?:
+        """`candidate` when it is an enum and `best` names no concrete instance of it."""
+        if val found = candidate:
+            val owner = self.interp_enum_owner_id(found)
+            if owner >= 0:
+                if val known = best:
+                    if self.interp_enum_owner_id(known) != owner or self.enum_eq_instance_key_v1(best) != "" or self.enum_eq_instance_key_v1(candidate) == "":
+                        return best
+                return candidate
+        best
+
     me enum_eq_function_for_table_v1(table_key: text, short: text, instance: HirType? = None) -> text:
         """Emit (on first demand) and return the module-local structural equality
         thunk name `__enum_eq_<short>_<hash>` for `table_key`, or "" when plain
@@ -158,7 +186,7 @@ impl MirLowering:
             return ""
         if not self.enum_table_needs_structural_eq_v1(table_key, short, instance, []):
             return ""
-        val instance_key = self.enum_render_instance_key_v1(instance)
+        val instance_key = self.enum_eq_instance_key_v1(instance)
         val hash_input = if instance_key == "": self.current_module_id + "\n" + table_key else: self.current_module_id + "\n" + table_key + "\n" + instance_key
         val name = "__enum_eq_" + short + "_" + sha256_text(hash_input).substring(0, 16)
         val body_instance: HirType? = if instance_key == "": None else: instance
@@ -334,21 +362,10 @@ impl MirLowering:
 
     me enum_eq_function_for_locals_v1(left_local: LocalId, right_local: LocalId) -> text:
         """Resolve the structural equality helper for a `bin_is_enum_eq` pair."""
-        var best_owner: i64 = -1
-        var best_instance: HirType? = None
-        if val left_hir = self.find_local_hir_type(left_local.id):
-            val lo = self.interp_enum_owner_id(left_hir)
-            if lo >= 0:
-                best_owner = lo
-                best_instance = Some(left_hir)
-        if val right_hir = self.find_local_hir_type(right_local.id):
-            val ro = self.interp_enum_owner_id(right_hir)
-            if ro >= 0:
-                if best_owner < 0 or (self.enum_render_instance_key_v1(best_instance) == "" and self.enum_render_instance_key_v1(Some(right_hir)) != ""):
-                    best_owner = ro
-                    best_instance = Some(right_hir)
-        if best_owner >= 0:
-            return self.enum_eq_function_v1(best_owner, best_instance)
+        var best = self.enum_eq_better_instance_v1(None, self.find_local_hir_type(left_local.id))
+        best = self.enum_eq_better_instance_v1(best, self.find_local_hir_type(right_local.id))
+        if val instance = best:
+            return self.enum_eq_function_v1(self.interp_enum_owner_id(instance), best)
         val left_name = self.struct_value_syms.get(left_local.id) ?? ""
         val right_name = self.struct_value_syms.get(right_local.id) ?? ""
         val owner_name = if self.binop_struct_name_is_enum(left_name): left_name elif self.binop_struct_name_is_enum(right_name): right_name else: ""
@@ -384,6 +401,15 @@ impl MirLowering:
         val result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_const_int(1), MirType.bool())
         self.builder = b
         result
+
+    me enum_eq_tuple_layout_known_v1(slot_type: HirType) -> bool:
+        """False for a tuple, also an optional one, whose members have no proven
+        native layout (`(i64, Dict<i64, P>)`). Reading it stops the build, so
+        such a payload keeps the runtime comparison."""
+        match slot_type.kind:
+            case HirTypeKind.Tuple(_): self.result_try_tuple_payload_type(slot_type) != None
+            case HirTypeKind.Optional(inner): self.enum_eq_tuple_layout_known_v1(inner)
+            case _: true
 
     me enum_eq_slot_compare_v1(raw_l: LocalId, raw_r: LocalId, slot_type: HirType, tuple_slot: bool) -> LocalId:
         """Compare one decoded enum payload slot structurally, returning a Bool local."""
@@ -436,46 +462,25 @@ impl MirLowering:
                                 return self.emit_enum_eq_call_bool_v1(nested_fn, raw_l, raw_r)
                         case _: ()
             case HirTypeKind.Optional(inner):
-                if self.enum_eq_slot_needs_structural_v1(inner, []):
-                    val is_none_fn = MirOperand(kind: MirOperandKind.Const(
-                        MirConstValue.Str("rt_is_none"),
-                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
-                    ), call_origin: MirCallOrigin.Runtime)
-                    var pb = self.builder
-                    val opt_slot = pb.emit_entry_alloc(MirType.bool())
-                    val left_none = pb.emit_call(is_none_fn, [mir_operand_copy(raw_l)], MirType.bool()) ?? LocalId(id: 0)
-                    val right_none = pb.emit_call(is_none_fn, [mir_operand_copy(raw_r)], MirType.bool()) ?? LocalId(id: 0)
-                    val same_presence = pb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
-                    val same_block = pb.new_block(Some("enum_eq_opt_same"))
-                    val diff_block = pb.new_block(Some("enum_eq_opt_diff"))
-                    val absent_block = pb.new_block(Some("enum_eq_opt_absent"))
-                    val present_block = pb.new_block(Some("enum_eq_opt_present"))
-                    val opt_merge = pb.new_block(Some("enum_eq_opt_merge"))
-                    pb.terminate_if(mir_operand_copy(same_presence), same_block, diff_block)
-                    pb.switch_to_block(diff_block)
-                    val opt_false = pb.new_temp(MirType.bool())
-                    pb.emit_const(opt_false, MirConstValue.Bool(false), MirType.bool())
-                    pb.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(opt_false))
-                    pb.terminate_goto(opt_merge)
-                    pb.switch_to_block(same_block)
-                    pb.terminate_if(mir_operand_copy(left_none), absent_block, present_block)
-                    pb.switch_to_block(absent_block)
-                    val opt_true = pb.new_temp(MirType.bool())
-                    pb.emit_const(opt_true, MirConstValue.Bool(true), MirType.bool())
-                    pb.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(opt_true))
-                    pb.terminate_goto(opt_merge)
-                    pb.switch_to_block(present_block)
-                    self.builder = pb
-                    val ul = self.option_payload_or_self(raw_l)
-                    val ur = self.option_payload_or_self(raw_r)
-                    val inner_eq = self.enum_eq_slot_compare_v1(ul, ur, inner, false)
-                    var om = self.builder
-                    om.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(inner_eq))
-                    om.terminate_goto(opt_merge)
-                    om.switch_to_block(opt_merge)
-                    val opt_res = om.emit_load(mir_operand_copy(opt_slot), MirType.bool())
-                    self.builder = om
-                    return opt_res
+                if self.enum_eq_slot_needs_structural_v1(inner, []) and self.enum_eq_tuple_layout_known_v1(inner):
+                    return self.lower_optional_eq_v1(raw_l, raw_r, inner, false, slot_type.span)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                if self.element_needs_typed_eq_v1(element):
+                    val list_l = self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                    val list_r = self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                    return self.lower_typed_array_eq_v1(list_l, list_r, element, false)
+            case HirTypeKind.Dict(key, value):
+                val dict_l = self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                val dict_r = self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                return self.lower_typed_dict_eq_v1(dict_l, dict_r, key, value, false)
+            case HirTypeKind.Tuple(members):
+                if self.enum_eq_tuple_layout_known_v1(slot_type):
+                    val tuple_l = self.recover_optional_tuple_payload(raw_l, slot_type)
+                    val tuple_r = self.recover_optional_tuple_payload(raw_r, slot_type)
+                    return self.lower_tuple_eq_v1(tuple_l, tuple_r, None, None, members.len(), false, slot_type.span)
+            case HirTypeKind.Result(ok, err):
+                if self.element_needs_typed_eq_v1(slot_type):
+                    return self.lower_result_eq_v1(raw_l, raw_r, ok, err, false)
             case _: ()
         self.emit_runtime_word_eq(raw_l, raw_r)
 

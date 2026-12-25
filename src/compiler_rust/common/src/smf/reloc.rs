@@ -26,6 +26,17 @@ pub enum RelocationType {
     Arm64GotLoadPageOff12 = 9,
 }
 
+impl SmfRelocation {
+    /// Decodes entry `idx` of a relocation section; an unknown type is refused.
+    pub fn decode(entry: &[u8; std::mem::size_of::<SmfRelocation>()], idx: usize) -> Result<SmfRelocation, String> {
+        let kind = entry[std::mem::offset_of!(SmfRelocation, reloc_type)];
+        if kind > RelocationType::Arm64GotLoadPageOff12 as u8 {
+            return Err(format!("relocation {idx} has unknown type {kind}"));
+        }
+        Ok(unsafe { std::ptr::read_unaligned(entry.as_ptr() as *const SmfRelocation) })
+    }
+}
+
 pub fn apply_relocations(
     code: &mut [u8],
     relocs: &[SmfRelocation],

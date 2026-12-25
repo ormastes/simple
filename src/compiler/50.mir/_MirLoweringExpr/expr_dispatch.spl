@@ -269,7 +269,8 @@ fn mir_narrow_int_code(kind: MirTypeKind) -> i64:
         case MirTypeKind.U32: -32
         case _: 0
 
-fn hir_type_has_unresolved_type_param(ty: HirType) -> bool:
+# @allow(primitive_api)  # reason: yes/no predicate over one HIR type; every caller branches on it at once
+pub fn hir_type_has_unresolved_type_param(ty: HirType) -> bool:
     """True when `ty` still carries a bare, uninstantiated `TypeParam`
     anywhere in its structure (shallow recursion through the composite type
     shapes; a `Named(sym, args)`'s own type ARGUMENTS are checked, not its
@@ -7038,6 +7039,41 @@ impl MirLowering:
             return self.decode_runtime_value(local, self.lower_type(inst_return))
         self.decode_class_erased_raw_value_v1(local, inst_return)
 
+    me decode_erased_dict_float_result_v1(local: LocalId, method_id: SymbolId, raw_return: HirType, inst_return: HirType) -> LocalId:
+        """`T?` of a method over `Dict<K, T>` with `T` = f64 or f32: the payload is the
+        word the dict stored (a boxed float), because the erased body does not know `T`.
+        Decode it here, where `T` is known. A method with `T` in a parameter is left alone:
+        a float argument arrives there as plain bits, so its `T?` may hold them too.
+        native_generic_class_dict_get_float_or_record_2026-12-25"""
+        match raw_return.kind:
+            case HirTypeKind.Optional(raw_inner):
+                if not self.hir_type_is_bare_type_param(raw_inner): return local
+            case _: return local
+        var payload = raw_return
+        match inst_return.kind:
+            case HirTypeKind.Optional(inner): payload = inner
+            case _: return local
+        match payload.kind:
+            case HirTypeKind.Float(_): ()
+            case _: return local
+        var stored_word = false
+        if val method_sym = self.symbols.get_symbol_raw(method_id.id):
+            val sym_name = method_sym.name
+            stored_word = (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name)) ?? "") == "1" or (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name.replace("::", "."))) ?? "") == "1"
+        if not stored_word: return local
+        val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        # The stored word, or the nil word 3 for a miss.
+        val stored = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        if val word = stored:
+            val at = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: payload, span: payload.span)
+            return self.dict_get_f64_option_handle(at, word, self.lower_type(payload), Some(payload))
+        local
+
     me remember_method_call_hir_return_operands_v1(local: LocalId, symbol: SymbolId, operands: [MirOperand], receiver_expr: HirExpr?) -> LocalId:
         var recv_local: LocalId? = None
         if operands.len() > 0:
@@ -7052,7 +7088,8 @@ impl MirLowering:
         val raw_ret = self.method_raw_return_hir_for_receiver_v1(symbol, recv_ty)
         if val ret_ty = raw_ret:
             val inst_ty = self.instantiate_method_return_hir_v1(symbol, ret_ty, recv_ty)
-            val coerced = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
+            val bare = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
+            val coerced = self.decode_erased_dict_float_result_v1(bare, symbol, ret_ty, inst_ty)
             var suppress_raw_tp_override = false
             match ret_ty.kind:
                 case HirTypeKind.TypeParam(_, _):
@@ -9822,6 +9859,13 @@ impl MirLowering:
                         elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner):
                             # Nil has no contents to compare.
                             return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
+                    if val left_result = self.result_eq_type_v1(left, left_local):
+                        if val right_result = self.result_eq_type_v1(right, right_local):
+                            if hir_types_equal(left_result, right_result) and self.element_needs_typed_eq_v1(left_result):
+                                match left_result.kind:
+                                    case HirTypeKind.Result(ok_type, err_type):
+                                        return self.lower_result_eq_v1(left_local, right_local, ok_type, err_type, eq_negate)
+                                    case _: ()
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type

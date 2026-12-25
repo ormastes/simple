@@ -3419,6 +3419,7 @@ impl MirLowering:
             elif self.presence_word_bit(local.id) >= 0:
                 self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
+                self.check_result_var_payload_records(value_local, symbol_id, span)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, value_local, value_kind)
                 var assigned_value = value_local
                 # any_slot_holds_untagged_scalar_2026-08-05: a var whose
@@ -3880,6 +3881,7 @@ impl MirLowering:
                             val declared_field_type = field_types[field_index]
                             if not op.?:
                                 self.check_integer_literal_range(value_kind, declared_field_type, target.span)
+                                self.check_result_slot_payload_records(rhs_value, declared_field_type, "Result field", target.span)
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
                                 case HirTypeKind.Optional(_):
@@ -3950,7 +3952,9 @@ impl MirLowering:
                     if not op.?:
                         if val dict_type = self.receiver_declared_or_result_type(base, receiver):
                             match dict_type.kind:
-                                case HirTypeKind.Dict(_, slot): dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), value_local, slot)
+                                case HirTypeKind.Dict(_, slot):
+                                    self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
+                                    dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), value_local, slot)
                                 case _: ()
                     if op.?:
                         # Bug jit_struct_field_compound_assign_loads_zero: the
@@ -4037,6 +4041,12 @@ impl MirLowering:
                 self.emit_bounds_check_for_index(base.type_, receiver, index_local, true)
                 # `xs[i] = v` with `v: T?` into a `[T]` receiver stores the
                 # record, not its Option box (`target` is the `T` slot).
+                if not op.?:
+                    if val arr_type = self.receiver_declared_or_result_type(base, receiver):
+                        match arr_type.kind:
+                            case HirTypeKind.Array(elem_ty, _):
+                                self.check_result_slot_payload_records(value_local, elem_ty, "Result array element", target.span)
+                            case _: ()
                 var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
                 if op.? and self.array_receiver_is_u64_v1(receiver):
                     # A `[u64]` slot is a raw word; the tagged read below would
@@ -7000,6 +7010,15 @@ impl MirLowering:
                             return 4
                     case HirTypeKind.Result(_, _):
                         if declared_result: return 4
+                    case HirTypeKind.Named(_, init_args):
+                        # `val b: Box<P> = Box.Items(..)`: the constructor of a
+                        # generic enum says `Box`, only the annotation says of what.
+                        match declared.kind:
+                            case HirTypeKind.Named(_, declared_args):
+                                val enum_owner = self.interp_enum_owner_id(declared)
+                                if init_args.len() == 0 and declared_args.len() > 0 and enum_owner >= 0 and enum_owner == self.interp_enum_owner_id(init_type):
+                                    return 4
+                            case _: ()
                     case _: ()
             case None: return declared_container
         0
@@ -7035,6 +7054,42 @@ impl MirLowering:
                 self.remember_all_untyped_result_ctor_join(dest, arm_locals)
             return
         self.copy_local_hir_type_metadata(arm_locals[first_typed].id, dest.id)
+
+    me check_result_var_payload_records(value: LocalId, symbol_id: i64, span: Span):
+        """`r = Err(B(..))` where `r` is declared with another record as its error:
+        a match reads the payload with the declared layout, so refuse it here. The type
+        is the one of the symbol (annotation or initializer). The type of the slot
+        follows each assignment and may name one of several classes behind a trait.
+        native_result_var_reads_an_err_of_another_record_2026-12-25"""
+        if val declared = self.symbols.get_symbol_type_raw(symbol_id):
+            self.check_result_slot_payload_records(value, declared, "Result variable", span)
+
+    me check_result_slot_payload_records(value: LocalId, declared: HirType, slot_kind: text, span: Span):
+        """Refuse assigning `Ok(B(..))` / `Err(B(..))` into a field, array element,
+        dict value, or variable declared with a different record on that side of `Result`.
+        native_result_of_another_record_through_field_list_arg_return_2026-12-25"""
+        match declared.kind:
+            case HirTypeKind.Result(ok_type, err_type):
+                self.check_result_payload_record_in("Ok", ok_type, self.untyped_ok_ctor_payload_types.get(value.id), slot_kind, span)
+                self.check_result_payload_record_in("Err", err_type, self.untyped_err_ctor_payload_types.get(value.id), slot_kind, span)
+            case _: ()
+
+    me check_result_payload_record_in(side: text, expected: HirType, actual: HirType?, slot_kind: text, span: Span):
+        val expected_name = self.payload_record_name(Some(expected))
+        val actual_name = self.payload_record_name(actual)
+        if expected_name != "" and actual_name != "" and expected_name != actual_name:
+            self.error_fatal("cannot assign {side}({actual_name}) to a {slot_kind} whose {side} type is {expected_name}", Some(span))
+
+    fn payload_record_name(payload: HirType?) -> text:
+        """The name of a struct or class; "" for anything else (a trait, an enum, an alias)."""
+        if val found = payload:
+            match found.kind:
+                case HirTypeKind.Named(symbol_id, _):
+                    if val symbol = self.symbols.get_symbol_raw(symbol_id.id):
+                        if symbol.kind == SymbolKind.Struct or symbol.kind == SymbolKind.Class:
+                            return symbol.name
+                case _: ()
+        ""
 
     me copy_untyped_result_payload_type(source: i64, dest: i64):
         """`val r = Ok(n)`, `r = Err(e)`: `r` keeps the payload type its

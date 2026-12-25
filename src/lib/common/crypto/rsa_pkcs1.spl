@@ -11,7 +11,8 @@
 #   rsa_pkcs1_raw_modexp(base_bytes, exp_bytes, mod_bytes)   -> [u8]  (raw RSAEP)
 #
 # Big-integer arithmetic uses 30-bit limbs (little-endian limb order) stored as
-# `list` (untyped, matches rsa_fallback.spl convention).
+# `[i64]`: a compiler from before 393b83bd963 reads the elements of an untyped
+# `list` eight times too large in native code.
 #
 # Duplication of limb code from rsa_fallback.spl is intentional:
 # underscore-prefixed names are module-private and cannot be imported.
@@ -28,30 +29,30 @@ use std.common.aes.utilities.{csprng_bytes}
 
 # ============================================================================
 # 30-bit limb big-integer (little-endian limb order)
-# list = untyped array; each element is i64 in [0, 2^30)
+# each element is i64 in [0, 2^30)
 # ============================================================================
 
 val _PKCS_BASE: i64 = 1073741824      # 2^30
 val _PKCS_MASK: i64 = 1073741823      # 2^30 - 1
 val _PKCS_BITS: i64 = 30
 
-fn _p_zero() -> list:
+fn _p_zero() -> [i64]:
     [0]
 
-fn _p_one() -> list:
+fn _p_one() -> [i64]:
     [1]
 
-fn _p_from_i64(n: i64) -> list:
+fn _p_from_i64(n: i64) -> [i64]:
     if n == 0:
         return [0]
-    var result = []
+    var result: [i64] = []
     var v = n
     while v > 0:
         result.push(v % _PKCS_BASE)
         v = v / _PKCS_BASE
     result
 
-fn _p_normalize(a: list) -> list:
+fn _p_normalize(a: [i64]) -> [i64]:
     var len = a.len().to_i64()
     while len > 1:
         if a[len - 1] != 0:
@@ -59,18 +60,18 @@ fn _p_normalize(a: list) -> list:
         len = len - 1
     if len == a.len().to_i64():
         return a
-    var r = []
+    var r: [i64] = []
     var i: i64 = 0
     while i < len:
         r.push(a[i])
         i = i + 1
     r
 
-fn _p_is_zero(a: list) -> bool:
+fn _p_is_zero(a: [i64]) -> bool:
     val n = _p_normalize(a)
     n.len().to_i64() == 1 and n[0] == 0
 
-fn _p_compare(a: list, b: list) -> i64:
+fn _p_compare(a: [i64], b: [i64]) -> i64:
     val na = _p_normalize(a)
     val nb = _p_normalize(b)
     if na.len() > nb.len(): return 1
@@ -82,8 +83,8 @@ fn _p_compare(a: list, b: list) -> i64:
         i = i - 1
     0
 
-fn _p_add(a: list, b: list) -> list:
-    var result = []
+fn _p_add(a: [i64], b: [i64]) -> [i64]:
+    var result: [i64] = []
     var carry: i64 = 0
     var i: i64 = 0
     val max_len: i64 = if a.len().to_i64() > b.len().to_i64() { a.len().to_i64() } else { b.len().to_i64() }
@@ -98,9 +99,9 @@ fn _p_add(a: list, b: list) -> list:
         i = i + 1
     _p_normalize(result)
 
-fn _p_sub(a: list, b: list) -> list:
+fn _p_sub(a: [i64], b: [i64]) -> [i64]:
     # Precondition: a >= b
-    var result = []
+    var result: [i64] = []
     var borrow: i64 = 0
     var i: i64 = 0
     while i < a.len().to_i64():
@@ -117,12 +118,12 @@ fn _p_sub(a: list, b: list) -> list:
         i = i + 1
     _p_normalize(result)
 
-fn _p_mul(a: list, b: list) -> list:
+fn _p_mul(a: [i64], b: [i64]) -> [i64]:
     if _p_is_zero(a): return _p_zero()
     if _p_is_zero(b): return _p_zero()
     val len_a = a.len().to_i64()
     val len_b = b.len().to_i64()
-    var result = []
+    var result: [i64] = []
     var i: i64 = 0
     while i < len_a + len_b:
         result.push(0)
@@ -140,8 +141,8 @@ fn _p_mul(a: list, b: list) -> list:
         ia = ia + 1
     _p_normalize(result)
 
-fn _p_mul_i64(a: list, n: i64) -> list:
-    var result = []
+fn _p_mul_i64(a: [i64], n: i64) -> [i64]:
+    var result: [i64] = []
     var carry: i64 = 0
     var i: i64 = 0
     while i < a.len().to_i64():
@@ -155,10 +156,10 @@ fn _p_mul_i64(a: list, n: i64) -> list:
 
 # Returns array: [quotient_limb0, ..., quotient_limbN, remainder]
 # Remainder is the LAST element; quotient limbs are all but the last.
-fn _p_divmod_i64(a: list, n: i64) -> list:
+fn _p_divmod_i64(a: [i64], n: i64) -> [i64]:
     var rem: i64 = 0
     val len = a.len().to_i64()
-    var quot = []
+    var quot: [i64] = []
     var i: i64 = 0
     while i < len:
         quot.push(0)
@@ -169,7 +170,7 @@ fn _p_divmod_i64(a: list, n: i64) -> list:
         quot[idx] = cur / n
         rem = cur % n
         idx = idx - 1
-    var result = []
+    var result: [i64] = []
     var j: i64 = 0
     while j < len:
         result.push(quot[j])
@@ -177,7 +178,7 @@ fn _p_divmod_i64(a: list, n: i64) -> list:
     result.push(rem)
     result
 
-fn _p_bit_length(a: list) -> i64:
+fn _p_bit_length(a: [i64]) -> i64:
     val na = _p_normalize(a)
     if na.len().to_i64() == 1 and na[0] == 0:
         return 0
@@ -189,15 +190,15 @@ fn _p_bit_length(a: list) -> i64:
         tmp = tmp / 2
     bits
 
-fn _p_get_bit(a: list, idx: i64) -> i64:
+fn _p_get_bit(a: [i64], idx: i64) -> i64:
     val limb_idx = idx / _PKCS_BITS
     val bit_idx = idx % _PKCS_BITS
     if limb_idx >= a.len().to_i64(): return 0
     val mask: i64 = 1 << bit_idx
     (a[limb_idx] / mask) % 2
 
-fn _p_shift_left_one(a: list) -> list:
-    var result = []
+fn _p_shift_left_one(a: [i64]) -> [i64]:
+    var result: [i64] = []
     var carry: i64 = 0
     var i: i64 = 0
     while i < a.len().to_i64():
@@ -209,7 +210,7 @@ fn _p_shift_left_one(a: list) -> list:
         result.push(carry)
     result
 
-fn _p_mod(a: list, b: list) -> list:
+fn _p_mod(a: [i64], b: [i64]) -> [i64]:
     if _p_compare(a, b) < 0:
         return a
     var shifted = _p_normalize(b)
@@ -221,7 +222,7 @@ fn _p_mod(a: list, b: list) -> list:
     while k > 0:
         k = k - 1
         # shift `shifted` right by one bit
-        var d2 = []
+        var d2: [i64] = []
         var di: i64 = 0
         while di < shifted.len().to_i64():
             d2.push(0)
@@ -239,12 +240,12 @@ fn _p_mod(a: list, b: list) -> list:
     _p_normalize(result)
 
 # 4-bit sliding window modular exponentiation (fallback for even moduli)
-fn _p_mod_exp_slow(base: list, exp: list, modulus: list) -> list:
+fn _p_mod_exp_slow(base: [i64], exp: [i64], modulus: [i64]) -> [i64]:
     if _p_is_zero(modulus):
         return _p_zero()
     # Precompute powers[0..16]: powers[i] = base^i mod modulus
-    # Use separate named slots to avoid [[list]] 2D array type issue
-    var powers = []
+    # Use separate named slots to avoid a 2D array type issue
+    var powers: [[i64]] = []
     powers.push(_p_zero())               # slot 0 (unused)
     powers.push(_p_mod(base, modulus))   # slot 1 = base^1
     var pi: i64 = 2
@@ -289,8 +290,8 @@ fn _p_mont_inv30(n0: i64) -> i64:
 
 # CIOS Montgomery product: a * b * R^(-1) mod n, where R = (2^30)^n_len.
 # Preconditions: n odd, a < n, b < n; max intermediate < 2^60 < i64 max.
-fn _p_mont_mul(a: list, b: list, n: list, n_len: i64, n0_inv: i64) -> list:
-    var t = []
+fn _p_mont_mul(a: [i64], b: [i64], n: [i64], n_len: i64, n0_inv: i64) -> [i64]:
+    var t: [i64] = []
     var ti: i64 = 0
     while ti < n_len + 2:
         t.push(0)
@@ -299,11 +300,11 @@ fn _p_mont_mul(a: list, b: list, n: list, n_len: i64, n0_inv: i64) -> list:
     val b_len = b.len().to_i64()
     var i: i64 = 0
     while i < n_len:
-        val ai = if i < a_len { a[i] } else { 0 }
+        val ai = if i < a_len: a[i] else: 0
         var carry: i64 = 0
         var j: i64 = 0
         while j < n_len:
-            val bj = if j < b_len { b[j] } else { 0 }
+            val bj = if j < b_len: b[j] else: 0
             val cur = t[j] + ai * bj + carry
             t[j] = cur & _PKCS_MASK
             carry = cur >> 30
@@ -326,7 +327,7 @@ fn _p_mont_mul(a: list, b: list, n: list, n_len: i64, n0_inv: i64) -> list:
         t[n_len] = cur5 & _PKCS_MASK
         t[n_len + 1] = cur5 >> 30
         i = i + 1
-    var res = []
+    var res: [i64] = []
     var ri: i64 = 0
     while ri <= n_len:
         res.push(t[ri])
@@ -337,12 +338,12 @@ fn _p_mont_mul(a: list, b: list, n: list, n_len: i64, n0_inv: i64) -> list:
     res
 
 # Computes R^2 mod n where R = (2^30)^n_len for odd n > 1.
-fn _p_mont_r2(n: list, n_len: i64) -> list:
+fn _p_mont_r2(n: [i64], n_len: i64) -> [i64]:
     val bit_len = _p_bit_length(n)
     val start_exp = bit_len - 1
     val top_limb = start_exp / _PKCS_BITS
     val top_bit = start_exp % _PKCS_BITS
-    var r = []
+    var r: [i64] = []
     var li: i64 = 0
     while li < top_limb:
         r.push(0)
@@ -358,7 +359,7 @@ fn _p_mont_r2(n: list, n_len: i64) -> list:
     _p_normalize(r)
 
 # 4-bit sliding window modular exponentiation using CIOS Montgomery for odd n.
-fn _p_mod_exp(base: list, exp: list, modulus: list) -> list:
+fn _p_mod_exp(base: [i64], exp: [i64], modulus: [i64]) -> [i64]:
     val n = _p_normalize(modulus)
     if _p_is_zero(n):
         return _p_zero()
@@ -372,7 +373,7 @@ fn _p_mod_exp(base: list, exp: list, modulus: list) -> list:
     val base_red = if _p_compare(base, n) < 0 { _p_normalize(base) } else { _p_mod(base, n) }
     val base_m = _p_mont_mul(base_red, r2, n, n_len, n0_inv)
     val one_m = _p_mont_mul(_p_one(), r2, n, n_len, n0_inv)
-    var powers = []
+    var powers: [[i64]] = []
     powers.push(_p_zero())
     powers.push(base_m)
     var pi: i64 = 2
@@ -408,7 +409,7 @@ fn _p_mod_exp(base: list, exp: list, modulus: list) -> list:
 # Byte ↔ bigint conversion (big-endian byte arrays)
 # ============================================================================
 
-fn _bytes_to_bigint(bytes: [u8]) -> list:
+fn _bytes_to_bigint(bytes: [u8]) -> [i64]:
     if bytes.len() == 0:
         return _p_zero()
     var result = _p_zero()
@@ -419,7 +420,7 @@ fn _bytes_to_bigint(bytes: [u8]) -> list:
         i = i + 1
     _p_normalize(result)
 
-fn _bigint_to_bytes(n: list, length: u64) -> [u8]:
+fn _bigint_to_bytes(n: [i64], length: u64) -> [u8]:
     var out: [u8] = []
     var i: u64 = 0
     while i < length:
@@ -432,7 +433,7 @@ fn _bigint_to_bytes(n: list, length: u64) -> [u8]:
         val dm_len = dm.len().to_i64()
         val rem = dm[dm_len - 1]
         # quotient = dm[0..dm_len-2]
-        var quot = []
+        var quot: [i64] = []
         var qi: i64 = 0
         while qi < dm_len - 1:
             quot.push(dm[qi])
@@ -499,7 +500,7 @@ fn _pkcs1_v15_unpad_type2(em: [u8]) -> [u8]:
 # Reduces m2 mod p before subtracting from m1 so q > p cannot underflow.
 # ============================================================================
 
-fn _p_crt_modexp(c: list, p: list, q: list, dp: list, dq: list, qinv: list, key_len: u64) -> [u8]:
+fn _p_crt_modexp(c: [i64], p: [i64], q: [i64], dp: [i64], dq: [i64], qinv: [i64], key_len: u64) -> [u8]:
     val m1 = _p_mod_exp(_p_mod(c, p), dp, p)
     val m2 = _p_mod_exp(_p_mod(c, q), dq, q)
     val m2_mod_p = _p_mod(m2, p)
@@ -1005,6 +1006,9 @@ pub fn rsa_pkcs1_decrypt_key_bytes(ciphertext: [u8], key_bytes: [u8]) -> [u8]:
 fn rsa_pkcs1_verify_sha256(n_bytes: [u8], e_bytes: [u8], msg: [u8], sig: [u8]) -> bool:
     val key_len = n_bytes.len()
     if sig.len() != key_len:
+        return false
+    # RFC 8017, 5.2.2 step 1: a signature is smaller than the modulus.
+    if _p_compare(_bytes_to_bigint(sig), _bytes_to_bigint(n_bytes)) >= 0:
         return false
     val em_prime = rsa_pkcs1_raw_modexp(sig, e_bytes, n_bytes)
     val digest = sha256_bytes(msg)

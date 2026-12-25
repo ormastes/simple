@@ -1,0 +1,65 @@
+"""x86_64 C boot drivers order the memory they share with a device.
+
+The C NVMe driver, the C virtio-net driver and the port I/O helpers in the
+x86_64 boot/baremetal_stubs.c depended on the compiler not moving memory
+accesses: the NVMe doorbell could be written before the command entry, the
+answer's data could be read before its phase bit, and an in/out/sti/cli/hlt
+did not tell the compiler that memory may change. This held only because the
+seed compiles that file without optimisation.
+
+WHY GUARD-ONLY: baremetal_stubs.c is freestanding guest C compiled only into
+the SimpleOS x86_64 boot image; it cannot be linked or run in the host
+process, and at -O0 the wrong order could not be shown under QEMU. This spec
+reads the source and checks each barrier and clobber stays in place.
+Forward-port of ormastes/simple-os #236 (c7eadd30).
+"""
+# @req REQ-SIMPLEOS-DEVICE-MEMORY-ORDER-001
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+val STUBS = "examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
+
+describe "x86_64 C boot drivers: order of device memory":
+
+    it "declares the three barriers before the port helpers use them":
+        step("Read the x86_64 boot runtime")
+        val src = file_read(STUBS)
+        expect(src).to_contain("void rt_load_barrier(void);")
+        expect(src).to_contain("void rt_store_barrier(void);")
+        expect(src).to_contain("RuntimeValue rt_memory_barrier(void);")
+
+    it "tells the compiler that port I/O may change memory":
+        step("Read the port helpers")
+        val src = file_read(STUBS)
+        expect(src).to_contain("__asm__ volatile(\"outb %0, %1\" : : \"a\"(val), \"Nd\"(port) : \"memory\");")
+        expect(src).to_contain("__asm__ volatile(\"inb %1, %0\" : \"=a\"(r) : \"Nd\"(port) : \"memory\");")
+        expect(src).to_contain("__asm__ volatile(\"outl %0, %1\" : : \"a\"(val), \"Nd\"(port) : \"memory\");")
+        expect(src).to_contain("__asm__ volatile(\"inl %1, %0\" : \"=a\"(r) : \"Nd\"(port) : \"memory\");")
+        expect(src).to_not_contain("__asm__ volatile(\"outb %0, %1\" : : \"a\"(val), \"Nd\"(port));")
+        expect(src).to_not_contain("__asm__ volatile(\"inl %1, %0\" : \"=a\"(r) : \"Nd\"(port));")
+
+    it "tells the compiler that sti and hlt may change memory":
+        step("Read the interrupt helpers")
+        val src = file_read(STUBS)
+        expect(src).to_contain("if (flags & 0x200) __asm__ volatile(\"sti\" ::: \"memory\");")
+        expect(src).to_not_contain("__asm__ volatile(\"sti\");")
+        expect(src).to_contain("__asm__ volatile(\"hlt\" ::: \"memory\");")
+
+    it "orders an NVMe command before its doorbell and an answer before its data":
+        step("Read the C NVMe driver")
+        val src = file_read(STUBS)
+        expect(src).to_contain("rt_store_barrier();   /* the controller must see the whole entry first */")
+        expect(src).to_contain("rt_load_barrier();   /* the data was written before the answer */")
+
+    it "orders the virtio-net rings before the index and before a notify":
+        step("Read the C virtio-net driver")
+        val src = file_read(STUBS)
+        expect(src).to_contain("rt_load_barrier();   /* the entries were written before the index */")
+        expect(src).to_contain("rt_load_barrier();   /* entry and frame were written before the index */")
+
+    it "keeps the fault report's own flag volatile":
+        step("Read simpleos_fault")
+        val src = file_read(STUBS)
+        expect(src).to_contain("static volatile int again;")
+        expect(src).to_not_contain("    static int again;")

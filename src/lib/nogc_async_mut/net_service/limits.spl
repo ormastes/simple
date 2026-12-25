@@ -1,6 +1,15 @@
 #![allow(primitive_api)] # SvcLimits fields are the numbers of the service config file (counts, milliseconds, bytes)
 # Shared service limits (plan sections 4.2 and D5).
 
+# A `Send` of at most this many bytes always fits while on_sent reports at
+# most as many bytes `queued` (pump_types.spl). That is why no service may
+# configure a send queue of less than two pieces.
+val SVC_SEND_PIECE_BYTES: i64 = 32768
+val SVC_SEND_QUEUE_MIN_BYTES: i64 = 65536
+# Input held back per connection while its session has paused reading; also
+# the largest receive.
+val SVC_HELD_BYTES: i64 = 65536
+
 pub struct SvcLimits:
     max_connections: i64
     max_connections_per_peer: i64
@@ -18,7 +27,7 @@ pub fn svc_limits_default() -> SvcLimits:
         idle_timeout_ms: 600000,
         max_frame_bytes: 262144,
         max_auth_attempts: 6,
-        max_send_queue_bytes: 1048576
+        max_send_queue_bytes: SVC_SEND_QUEUE_MIN_BYTES
     )
 
 # Name of the first limit that is not positive; "" when all are usable.
@@ -32,4 +41,24 @@ pub fn svc_limits_invalid_field(limits: SvcLimits) -> text:
     if limits.max_send_queue_bytes <= 0: return "max_send_queue_bytes"
     ""
 
+# "" when the limits can run a service, else what is wrong with the first bad one.
+pub fn svc_limits_error(limits: SvcLimits) -> text:
+    val bad = svc_limits_invalid_field(limits)
+    if bad != "": return "{bad} must be positive"
+    if limits.max_send_queue_bytes < SVC_SEND_QUEUE_MIN_BYTES:
+        return "max_send_queue_bytes is {limits.max_send_queue_bytes}, must be at least {SVC_SEND_QUEUE_MIN_BYTES}"
+    ""
+
+# The most memory the connection slots can need. A slot is made when first
+# used and keeps its buffers for the life of the server.
+pub fn svc_limits_memory_bytes(limits: SvcLimits) -> i64:
+    limits.max_connections * (limits.max_send_queue_bytes + SVC_HELD_BYTES)
+
+# One line for the start log of a service.
+pub fn svc_limits_memory_note(limits: SvcLimits) -> text:
+    val mb = svc_limits_memory_bytes(limits) / 1048576
+    "memory: up to {mb} MB for {limits.max_connections} connections (max_send_queue_bytes {limits.max_send_queue_bytes} + {SVC_HELD_BYTES} each), sessions not included"
+
 export SvcLimits, svc_limits_default, svc_limits_invalid_field
+export svc_limits_error, svc_limits_memory_bytes, svc_limits_memory_note
+export SVC_SEND_PIECE_BYTES, SVC_SEND_QUEUE_MIN_BYTES, SVC_HELD_BYTES

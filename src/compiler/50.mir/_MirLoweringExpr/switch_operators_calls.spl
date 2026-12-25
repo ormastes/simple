@@ -8270,6 +8270,67 @@ impl MirLowering:
                         match declared.kind:
                             case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
                             case _: return Some(declared)
+            case TupleLit(elements):
+                # `Ok((n, f as f32))`: lower_tuple_lit skips remembering a Tuple HIR
+                # witness when an element type (such as Cast) was inferred, letting a
+                # module-level `Ok("x")` text mark hijack `case Ok(v):` into rt_interp_cstr.
+                # Reconstruct the tuple witness from element expressions and MIR field types.
+                if elements.len() > 0:
+                    if val mir_ty = self.local_mir_type_of(local):
+                        match mir_ty.kind:
+                            case MirTypeKind.Tuple(mir_fields):
+                                if mir_fields.len() == elements.len():
+                                    var tuple_elems: [HirType] = []
+                                    var complete = true
+                                    var idx = 0
+                                    while idx < elements.len() and complete:
+                                        val elem = elements[idx]
+                                        var resolved: HirType? = None
+                                        if val elem_known = self.enum_match_expr_type(elem):
+                                            if not self.hir_type_mentions_type_param(elem_known, self.symbols):
+                                                match elem_known.kind:
+                                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                                                    case _: resolved = Some(elem_known)
+                                        if resolved.is_none():
+                                            match elem.kind:
+                                                case HirExprKind.Cast(_, cast_ty):
+                                                    if not self.hir_type_mentions_type_param(cast_ty, self.symbols):
+                                                        match cast_ty.kind:
+                                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                                                            case _: resolved = Some(cast_ty)
+                                                case _: ()
+                                        if resolved.is_none():
+                                            val field_ty = mir_fields[idx]
+                                            match field_ty.kind:
+                                                case MirTypeKind.F32: resolved = Some(HirType(kind: HirTypeKind.Float(32), span: elem.span))
+                                                case MirTypeKind.F64: resolved = Some(HirType(kind: HirTypeKind.Float(64), span: elem.span))
+                                                case MirTypeKind.Bool: resolved = Some(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                                                case MirTypeKind.Char: resolved = Some(HirType(kind: HirTypeKind.Char, span: elem.span))
+                                                case MirTypeKind.I8: resolved = Some(HirType(kind: HirTypeKind.Int(8, true), span: elem.span))
+                                                case MirTypeKind.I16: resolved = Some(HirType(kind: HirTypeKind.Int(16, true), span: elem.span))
+                                                case MirTypeKind.I32: resolved = Some(HirType(kind: HirTypeKind.Int(32, true), span: elem.span))
+                                                case MirTypeKind.U8: resolved = Some(HirType(kind: HirTypeKind.Int(8, false), span: elem.span))
+                                                case MirTypeKind.U16: resolved = Some(HirType(kind: HirTypeKind.Int(16, false), span: elem.span))
+                                                case MirTypeKind.U32: resolved = Some(HirType(kind: HirTypeKind.Int(32, false), span: elem.span))
+                                                case MirTypeKind.U64: resolved = Some(HirType(kind: HirTypeKind.Int(64, false), span: elem.span))
+                                                case MirTypeKind.Opaque(name):
+                                                    if name == "str":
+                                                        resolved = Some(HirType(kind: HirTypeKind.Str, span: elem.span))
+                                                case MirTypeKind.I64:
+                                                    val is_int_lit = match elem.kind:
+                                                        case HirExprKind.IntLit(_, _): true
+                                                        case _: false
+                                                    if is_int_lit or self.builtin_numeric_expr_kind(elem) == 1:
+                                                        resolved = Some(HirType(kind: HirTypeKind.Int(64, true), span: elem.span))
+                                                case _: ()
+                                        if val found_elem = resolved:
+                                            tuple_elems = tuple_elems.push(found_elem)
+                                        else:
+                                            complete = false
+                                        idx = idx + 1
+                                    if complete:
+                                        return Some(HirType(kind: HirTypeKind.Tuple(tuple_elems), span: expression.span))
+                            case _: ()
             case _: ()
         if self.local_is_str(local):
             return Some(HirType(kind: HirTypeKind.Str, span: expression.span))

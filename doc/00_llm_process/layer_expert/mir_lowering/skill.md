@@ -2306,6 +2306,14 @@ the same object for a class, equal contents for a struct. `lower_trait_operands_
 one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
 Row: `native_trait_list_equality_by_address_2026-12-24`.
 
+## Enum payloads compare by type (2026-12-25)
+
+`rt_native_eq` sees a payload word without a type. `enum_eq_slot_needs_structural_v1` decides whether a payload needs the
+typed comparison and `enum_eq_slot_compare_v1` writes it; a new kind of type needs a case in both, else it is compared by
+address without an error. Pass `visiting` on: an enum that holds a list of itself never ends otherwise. The function of a
+generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
+and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.
+
 ## An `if` or `match` with an absent arm is a `T?`, made by each arm (2026-12-24)
 
 A bare 3 and nil are the same word, so a join of bare words cannot be repaired after the merge. HIR types the node
@@ -2314,3 +2322,10 @@ or tuple is a `Block` around the `if` chain: every place that passes an expected
 case too, and `hir_block_tail_value` drops the type of a block tail unless it is named there. `x.?` in a bool place is
 the presence (`hir_exists_places_v1.spl`); a binder `if val v = b.?` over a `bool?` looks the same in MIR, the node type
 bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24`.
+
+## `Some(p)` with a `p: T?` in a `T?` place stores `p` (2026-12-25)
+
+One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot hook, the wrapper slots and the function tail,
+where the type of a local is known only after the statements (`late_slot`). A written `T??`, an untyped binding and the `T?`
+of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
+Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.

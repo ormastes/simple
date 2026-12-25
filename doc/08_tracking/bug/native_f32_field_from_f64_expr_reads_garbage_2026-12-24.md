@@ -1,6 +1,6 @@
 # Native code reads back garbage from an f32 field constructed from an f64 expression
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED 2026-12-25 (native build with the rc.83 compiler right, S2C without the repair wrong; `doc/08_tracking/evidence/vpclean_r3a_2026-12-25.md`)
 **Found:** 2026-12-24, review 82 of `work/rel100-f32-literal-c21f` (programs in `fx82/` of the review)
 
 ## What happens

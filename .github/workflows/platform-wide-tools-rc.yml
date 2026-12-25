@@ -492,6 +492,18 @@ jobs:
           if [ -d "build/platform-tools/cache-${{ matrix.platform }}" ]; then
             find "build/platform-tools/cache-${{ matrix.platform }}" -type f -name '*.peak_kib' -print -delete || true
           fi
+      # The selected target commit may predate the retry script; like the shard
+      # decoder below, it is owned by the exact workflow revision.
+      - name: Checkout workflow-owned ledger retry
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: build/platform-tools/workflow-owner
+          sparse-checkout: scripts/release/tools-build-ledger-retry.shs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Self-test ledger retry
+        run: sh build/platform-tools/workflow-owner/scripts/release/tools-build-ledger-retry.shs --self-test
       - name: Cross-compile tools & MCP binaries
         timeout-minutes: 300
         env:
@@ -536,9 +548,14 @@ jobs:
           esac
           # Finish 20 minutes before the step deadline so a timed-out build is
           # fully reaped before the always-run cache checkpoint steps begin.
+          # The retry script restarts the build only on the known MIR ledger
+          # refusal of an overlay row (producers before c93cd5c2c6a81).
           sh scripts/bootstrap/run-process-group-timeout.shs \
             16800 60 \
-            sh scripts/release/cross-compile-platform-tools.shs "$@"
+            sh build/platform-tools/workflow-owner/scripts/release/tools-build-ledger-retry.shs \
+              --cache-dir "build/platform-tools/cache-$PLATFORM" \
+              --log "$RUNNER_TEMP/tools-build-ledger-retry.log" -- \
+              sh scripts/release/cross-compile-platform-tools.shs "$@"
       - name: Prepare tools incremental cache for save
         id: tools_cache_prep
         if: always()
