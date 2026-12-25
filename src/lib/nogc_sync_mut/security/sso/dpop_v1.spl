@@ -11,6 +11,8 @@ use std.common.jwt.claims.{get_claim, numeric_date_seconds}
 use std.common.json.value.{json_value_field, json_value_type}
 use std.common.jwt.decode.{json_check_no_crit, json_parse_claims, json_parse_object, json_parse_unique_object, split_token}
 use std.common.jwt.encode.{jwt_segment_text, base64url_decode_to_bytes, base64url_encode, base64url_encode_bytes}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes, KeptPut}
+use std.nogc_async_mut.net_service.kept_table.{KeptTable}
 use std.common.jwt.jwks.{jwk_entry_v1, jwk_okp_ed25519_pubkey}
 
 pub fn create_dpop_proof(
@@ -42,7 +44,14 @@ pub fn create_dpop_proof(
     val sig = pure_ed25519_sign(dpop_seed_32, pub_bytes, signing_input)
     Ok(h_b64 + "." + p_b64 + "." + base64url_encode_bytes(sig))
 
-pub fn verify_dpop_proof(
+# A proof that passed every check but the one for reuse.
+struct _DpopClaims:
+    thumbprint: text
+    jti: text
+    iat_sec: i64
+
+# Everything except reuse. Not public: a caller must go through DpopVerifierV1.
+fn verify_dpop_proof(
     proof_jwt: text,
     expected_htm: text,
     expected_htu: text,
@@ -51,6 +60,18 @@ pub fn verify_dpop_proof(
     now_sec: i64,
     max_age_sec: i64
 ) -> Result<text, text>:
+    val claims = _checked_claims(proof_jwt, expected_htm, expected_htu, expected_access_token, expected_jwk_thumbprint_hex, now_sec, max_age_sec)?
+    Ok(claims.thumbprint)
+
+fn _checked_claims(
+    proof_jwt: text,
+    expected_htm: text,
+    expected_htu: text,
+    expected_access_token: text,
+    expected_jwk_thumbprint_hex: text,
+    now_sec: i64,
+    max_age_sec: i64
+) -> Result<_DpopClaims, text>:
     val parts = split_token(proof_jwt)
     if parts.len() != 3:
         return Err("malformed DPoP JWT")
@@ -70,6 +91,7 @@ pub fn verify_dpop_proof(
         return Err("DPoP header missing embedded jwk")
     val pub_bytes = jwk_okp_ed25519_pubkey(jwk_entry_v1(jwk))?
     val thumb = bytes_to_hex(sha256_bytes(pub_bytes))
+    # DpopVerifierV1 never passes "".
     if expected_jwk_thumbprint_hex != "" and thumb != expected_jwk_thumbprint_hex:
         return Err("DPoP key thumbprint mismatch")
 
@@ -95,4 +117,83 @@ pub fn verify_dpop_proof(
         Err(_): return Err("DPoP malformed iat")
     if now_sec - iat_val > max_age_sec or iat_val - now_sec > 60:
         return Err("DPoP proof stale or future-dated")
-    Ok(thumb)
+    Ok(_DpopClaims(thumbprint: thumb, jti: jti, iat_sec: iat_val))
+
+val _MAX_PROOFS: i64 = 4096
+# Of one key, so that its holder cannot use up the room of the others.
+val _MAX_PER_KEY: i64 = 64
+
+# One of the places of a key: the proof that it holds, and the second after which
+# that proof is stale.
+struct DpopProofRow:
+    until_sec: i64
+    jti_digest: text
+
+fn write_dpop_proof_row(value: DpopProofRow, out: KeptBytes):
+    out.tag(109, 1)    # form 3967a93d
+    out.whole(value.until_sec)
+    out.words(value.jti_digest)
+
+fn read_dpop_proof_row(source: KeptBytes) -> DpopProofRow:
+    source.take_tag(109, 1)
+    val until_sec = source.take_whole()
+    val jti_digest = source.take_words()
+    DpopProofRow(until_sec: until_sec, jti_digest: jti_digest)
+
+# Accepts each proof once (RFC 9449 section 11.1). A proof is remembered until
+# its own time window has passed; while a key, or the table, holds as many proofs
+# that are still valid as it can, a new one is refused. Make one verifier per
+# server, before its first request: a second one, or a restart, forgets what the
+# first has seen.
+@allow(primitive_api)  # Unix seconds, as in create_dpop_proof; a plain table size.
+pub class DpopVerifierV1:
+    max_age_sec: i64
+    max_proofs: i64
+    # "<thumbprint>/<place>" -> DpopProofRow.
+    seen: KeptTable
+    # When all rows were last visited: once a second is enough.
+    swept_sec: i64
+
+    @allow(primitive_api)  # Unix seconds.
+    pub static fn new(max_age_sec: i64) -> DpopVerifierV1:
+        DpopVerifierV1(max_age_sec: max_age_sec, max_proofs: _MAX_PROOFS,
+            seen: KeptTable.new(109, 1, _MAX_PROOFS, 64 + 3, 3 + 8 + 8 + 64, \_why: ()), swept_sec: -1)
+
+    # The thumbprint of the proof's key.
+    @allow(primitive_api)  # Unix seconds.
+    pub me accept_v1(proof_jwt: text, expected_htm: text, expected_htu: text, expected_access_token: text,
+            expected_jwk_thumbprint_hex: text, now_sec: i64) -> Result<text, text>:
+        # Without it any key would do, and the token would be bound to nothing.
+        if expected_jwk_thumbprint_hex == "":
+            return Err("DPoP key thumbprint required")
+        val claims = _checked_claims(proof_jwt, expected_htm, expected_htu, expected_access_token, expected_jwk_thumbprint_hex, now_sec, self.max_age_sec)?
+        val jti_digest = bytes_to_hex(sha256_bytes(crypto_text_to_bytes(claims.jti)))
+        var place = ""
+        for number in 0.._MAX_PER_KEY:
+            val key = "{claims.thumbprint}/{number}"
+            if not self.seen.open(key):
+                if place == "": place = key
+            else:
+                val row = read_dpop_proof_row(self.seen.bytes)
+                if now_sec > row.until_sec:
+                    self.seen.remove(key)
+                    if place == "": place = key
+                elif row.jti_digest == jti_digest:
+                    return Err("DPoP proof was already used")
+        if place == "":
+            return Err("DPoP key has too many proofs")
+        if self.seen.len() >= self.max_proofs and now_sec != self.swept_sec:
+            self.swept_sec = now_sec
+            self._drop_stale(now_sec)
+        if self.seen.len() >= self.max_proofs:
+            return Err("DPoP replay table is full")
+        write_dpop_proof_row(DpopProofRow(until_sec: claims.iat_sec + self.max_age_sec, jti_digest: jti_digest), self.seen.begin())
+        if self.seen.put(place) != KeptPut.Stored:
+            return Err("DPoP proof cannot be remembered")
+        Ok(claims.thumbprint)
+
+    me _drop_stale(now_sec: i64):
+        for number in 0..self.seen.max_rows + 1:
+            if self.seen.open_row(number):
+                if now_sec > read_dpop_proof_row(self.seen.bytes).until_sec:
+                    self.seen.remove(self.seen.key_at(number))
