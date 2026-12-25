@@ -971,6 +971,10 @@ impl<'a> Parser<'a> {
             // admit_is_a_hard_keyword_unusable_as_identifier_2026-08-21.md
             TokenKind::Admit => "admit".to_string(),
             TokenKind::Assume => "assume".to_string(),
+            // Statement `skip` and prefix `move` never stand where a name is
+            // bound; the self-hosted lexer has no such keywords at all.
+            TokenKind::Skip => "skip".to_string(),
+            TokenKind::Move => "move".to_string(),
             // Allow contextual keywords as identifiers
             TokenKind::Actor => "actor".to_string(),
             TokenKind::Allow => "allow".to_string(),

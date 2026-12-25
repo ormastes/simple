@@ -14,7 +14,7 @@ fn editor_debug_dap_request(seq: i64, command: text, arguments_json: text) -> te
     json + "}"
 
 fn editor_debug_dap_frame_message(json: text) -> text:
-    "Content-Length: " + str(json.len()) + "\r\n\r\n" + json
+    "Content-Length: " + str(json.byte_len()) + "\r\n\r\n" + json
 
 fn editor_debug_dap_parse_frame(buf: text) -> (text, i64):
     editor_debug_dap_parse_frame_at(buf, 0)
@@ -22,14 +22,15 @@ fn editor_debug_dap_parse_frame(buf: text) -> (text, i64):
 fn editor_debug_dap_parse_frame_at(buf: text, offset: i64) -> (text, i64):
     if buf == "":
         return ("", 0)
-    val buf_len = buf.len()
+    val buf_len = buf.byte_len()
     if offset < 0 or offset >= buf_len:
         return ("", 0)
-    val header_end = _ed_dap_find_header_end_from(buf, offset)
+    # All offsets are bytes, as in `slice`; buf[i:j] would count characters.
+    val header_end = buf.index_of("\r\n\r\n", offset) ?? -1
     if header_end < 0:
         return ("", 0)
     val content_start = header_end + 4
-    val content_length = _ed_dap_parse_content_length_range(buf, offset, header_end)
+    val content_length = _ed_dap_parse_content_length(buf.slice(offset, header_end))
     if content_length <= 0:
         return ("", 0)
     val total = content_start + content_length
@@ -37,34 +38,18 @@ fn editor_debug_dap_parse_frame_at(buf: text, offset: i64) -> (text, i64):
         return ("", 0)
     (buf.slice(content_start, total), total)
 
-fn _ed_dap_find_header_end(buf: text) -> i64:
-    _ed_dap_find_header_end_from(buf, 0)
-
-fn _ed_dap_find_header_end_from(buf: text, offset: i64) -> i64:
-    val buf_len = buf.len()
-    if buf_len < 4:
-        return -1
-    var i = offset
-    while i < buf_len - 3:
-        if buf[i:i + 1] == "\r" and buf[i + 1:i + 1 + 1] == "\n" and buf[i + 2:i + 2 + 1] == "\r" and buf[i + 3:i + 3 + 1] == "\n":
-            return i
-        i = i + 1
-    -1
-
+# `header` is ASCII, so its characters are its bytes.
 fn _ed_dap_parse_content_length(header: text) -> i64:
-    val header_len = header.len()
-    _ed_dap_parse_content_length_range(header, 0, header_len)
-
-fn _ed_dap_parse_content_length_range(buf: text, start: i64, end: i64) -> i64:
-    var i = start
+    val end = header.len()
+    var i = 0
     while i < end:
-        if i + 15 <= end and buf[i:i + 15] == "Content-Length:":
+        if i + 15 <= end and header[i:i + 15] == "Content-Length:":
             var j = i + 15
-            while j < end and buf[j:j + 1] == " ":
+            while j < end and header[j:j + 1] == " ":
                 j = j + 1
             var content_length = 0
-            while j < end and buf[j:j + 1] != "\r" and buf[j:j + 1] != "\n":
-                val digit = buf[j:j + 1]
+            while j < end and header[j:j + 1] != "\r" and header[j:j + 1] != "\n":
+                val digit = header[j:j + 1]
                 if not _ed_is_digit(digit):
                     return 0
                 content_length = content_length * 10 + _ed_digit_value(digit)
