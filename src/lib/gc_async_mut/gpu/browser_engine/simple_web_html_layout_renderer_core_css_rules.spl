@@ -762,6 +762,7 @@ fn _css_scan_rules_simple(css: text, requested_rule_cap: i32) -> CssRuleScan:
         # ponytail: hostile sheets keep a byte-bounded prefix; add a native
         # positional-count primitive only if standards-level recovery matters.
         cutoff = structural_cap
+        print "[css-extract] over the limit of the sheet: more than {structural_cap} braces, only the first {cutoff} of {css.byte_len()} bytes are read"
     val bounded_css = if cutoff < css.byte_len():
         css.substring(0, cutoff)
     else:
@@ -1250,6 +1251,9 @@ fn _extract_css_vw_with_rule_limit(
     var important_decls: [text] = []
     var guard = 0
     var total_candidates = 0
+    var sheet_selectors = 0
+    var dropped_rules = 0
+    var dropped_first = ""
     val style_count = stripped_styles.len()
     while guard < style_count and group_parts.len() < rule_limit:  # cpu-lane-loop-ok: walks the cached stripped `<style>` blocks of the document, capped by rule_limit; once per style invalidation
         val css_raw = stripped_styles[guard]
@@ -1332,12 +1336,18 @@ fn _extract_css_vw_with_rule_limit(
             if include:
                 val sel: text = b_sel_text[bi]
                 val decl: text = b_decl_text[bi]
-                val rule_groups: [text] = if selector_list_has_unknown_pseudo(sel): [] else: split_selector_groups(sel)
+                var rule_groups: [text] = if selector_list_has_unknown_pseudo(sel): [] else: split_selector_groups(sel)
+                if sheet_selectors + rule_groups.len() > CSS_SELECTOR_GROUP_CAP:
+                    rule_groups = []
+                    dropped_rules = dropped_rules + 1
+                    if dropped_first == "":
+                        dropped_first = sel
+                sheet_selectors = sheet_selectors + rule_groups.len()
                 val rule_group_count = rule_groups.len()
                 var rule_parts: [[text]] = [[]; rule_group_count]
                 var rule_specificities: [i32] = [0; rule_group_count]
                 var rgi = 0
-                while rgi < rule_group_count:  # cpu-lane-loop-ok: walks the selector comma-groups of ONE rule, capped at CSS_SELECTOR_GROUP_CAP (16)
+                while rgi < rule_group_count:  # cpu-lane-loop-ok: walks the selector comma-groups of ONE rule
                     rule_parts[rgi] = selector_group_parts(rule_groups[rgi])
                     rule_specificities[rgi] = _group_specificity(rule_parts[rgi])
                     rgi = rgi + 1
@@ -1348,6 +1358,10 @@ fn _extract_css_vw_with_rule_limit(
                 block_important_decls[out_i] = priority_decls.important
                 out_i = out_i + 1
             bi = bi + 1
+        if bi < candidate_count:
+            dropped_rules = dropped_rules + (candidate_count - bi)
+            if dropped_first == "":
+                dropped_first = b_sel_text[bi]
         if _ppc_on:
             _ppc_rules = _ppc_rules + (time_now_micros() - _ppc_tr)
         val _ppc_ta = if _ppc_on: time_now_micros() else: 0
@@ -1371,6 +1385,10 @@ fn _extract_css_vw_with_rule_limit(
         important_decls: important_decls)
     if trace_stages:
         print "[layout-trace] css_result rules={result.group_parts.len()} decls={result.decls.len()}"
+    if dropped_rules > 0 or guard < style_count:
+        # Never drop a rule without a word: a missing one looks like a fault of the page.
+        val shown = if dropped_first.byte_len() > 80: dropped_first.substring(0, 80) else: dropped_first
+        print "[css-extract] over the limit of the sheet: {dropped_rules} rule(s) and {style_count - guard} style element(s) dropped, first: {shown}"
     if total_candidates > 0 and group_parts.len() == 0:
         print "[css-extract] degenerate candidates={total_candidates} groups=0"
     if use_cache:
