@@ -11,7 +11,8 @@
 # rules; applied before each entry script's `:-180` default).
 # Plus text contracts: every lane applies them where its consumer reads them,
 # the matrix tool-row allowlist forwards all four, and the committed
-# DESKTOP-VMF96U6 values validate. Fixture host files under mktemp; nothing is
+# DESKTOP-VMF96U6 values validate (and no host config pins mir_sharding: 1,
+# a phased-route debug knob). Fixture host files under mktemp; nothing is
 # compiled. Bug: doc/08_tracking/bug/host_config_matrix_shard_knobs_unreachable_2026-11-23.md
 set -u
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
@@ -123,14 +124,29 @@ for bad in 'sanity_build_timeout_seconds: 0' 'sanity_build_timeout_seconds: 12s'
     fail "invalid '$bad': error does not name the key ($(cat "$tmp/probe.err"))"
 done
 
-# 5. committed DESKTOP-VMF96U6 values validate.
+# 5. committed DESKTOP-VMF96U6 values validate; no host config pins mir_sharding: 1.
 . "$repo/scripts/bootstrap/lib/host-bootstrap-settings.shs"
 desk="$repo/config/host/DESKTOP-VMF96U6.sdn"
-for kv in frontend_cache:off mir_sharding:1 mir_shard_count:16 mir_shard_worker_kib:16777216 \
+for kv in frontend_cache:off mir_shard_count:16 mir_shard_worker_kib:16777216 \
     sanity_build_timeout_seconds:900; do
   v=$(awk -v k="${kv%%:*}" '$0 ~ "^  " k ":" { sub("^  " k ":[ \t]*", ""); sub(/[ \t]+#.*$/, ""); print; exit }' "$desk")
   expect "DESKTOP-VMF96U6 ${kv%%:*}" "${kv#*:}" "$v"
   bootstrap_host_valid_matrix_value "${kv%%:*}" "$v" || fail "DESKTOP-VMF96U6 ${kv%%:*}=$v invalid"
+done
+# MIR sharding is a phased-route debug knob refused on the release (file) route:
+# no committed host config may pin it on.
+for h in "$repo"/config/host/*.sdn; do
+  checks=$((checks + 1))
+  ! grep -q '^[[:space:]]*mir_sharding:[[:space:]]*1' "$h" || fail "$(basename "$h") pins mir_sharding: 1 (phased-route debug knob; aborts Stage 2)"
+done
+# Every LLVM bin in path_prepend must be the admitted llvm_root: an older one
+# shadows LLVM-C.dll and the Stage 2 simple.exe dies 0xC0000139 (exit 127).
+for h in "$repo"/config/host/*.sdn; do
+  root=$(awk '/^[[:space:]]*llvm_root:/ { sub(/^[[:space:]]*llvm_root:[[:space:]]*/, ""); print; exit }' "$h")
+  [ -n "$root" ] || continue
+  checks=$((checks + 1))
+  bad=$(grep -E '^[[:space:]]*-[[:space:]].*clang\+llvm-[^/]*/bin' "$h" | grep -vF -- "$root/bin" || true)
+  [ -z "$bad" ] || fail "$(basename "$h") path_prepend has an LLVM bin other than llvm_root $root: $bad"
 done
 
 # 6. text contracts: each lane applies the knobs before its consumer.
