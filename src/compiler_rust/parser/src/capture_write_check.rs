@@ -27,9 +27,12 @@
 //! expressions, operators, literals). Other expression forms are not
 //! descended into, so the check can miss a write but never invents one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Argument, Block, Expr, FunctionDef, MatchArm, Module, MoveMode, Node, Pattern};
+use crate::ast::{
+    Argument, AssignOp, Block, Expr, FunctionDef, MatchArm, Module, MoveMode, Node, Parameter, Pattern,
+    ReferenceCapability, Type,
+};
 
 /// `CaptureWrite::in_fn` of a second assignment to a module-level `val`.
 const MODULE_VAL: &str = "<module val>";
@@ -107,8 +110,46 @@ impl CaptureMutation {
     }
 }
 
+/// `Some` for `mut r: T` and `r: mut T`, whose replacement `r = v` the caller of
+/// compiled code does not see; true inside for a list, which `r += [v]` extends
+/// in place. `r: mut i64` (also floats, bool, char) passes an address and `self`
+/// has its own rules.
+fn replaceable_mut_parameter(p: &Parameter) -> Option<bool> {
+    if p.name == "self" {
+        return None;
+    }
+    let is_list = |ty: &Type| matches!(ty, Type::Array { .. });
+    match &p.ty {
+        Some(Type::Capability {
+            capability: ReferenceCapability::Exclusive,
+            inner,
+        }) => match inner.as_ref() {
+            Type::Simple(name)
+                if matches!(
+                    name.as_str(),
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "char"
+                ) =>
+            {
+                None
+            }
+            ty => Some(is_list(ty)),
+        },
+        ty => p.mutability.is_mutable().then(|| ty.as_ref().is_some_and(is_list)),
+    }
+}
+
+/// `name.push(v)` and `name.append(v)`: the list `name` itself, grown.
+fn grows_list(value: &Expr, name: &str) -> bool {
+    matches!(value, Expr::MethodCall { receiver, method, .. }
+        if matches!(method.as_str(), "push" | "append")
+            && matches!(receiver.as_ref(), Expr::Identifier(receiver) if receiver == name))
+}
+
 struct Frame {
     names: HashSet<String>,
+    /// The `mut` parameters among `names`, true for a list; a local that hides
+    /// one takes it out until the end of its block.
+    mut_params: HashMap<String, bool>,
     boundary: bool,
     module: bool,
     colon_block: bool,
@@ -120,6 +161,7 @@ struct Checker {
     pending_fn: Option<String>,
     found: Vec<CaptureWrite>,
     mutations: Vec<CaptureMutation>,
+    replaced_mut_params: Vec<(String, usize)>,
     module_vals: HashSet<String>,
 }
 
@@ -162,10 +204,35 @@ pub fn find_captured_local_mutations(module: &Module) -> Vec<CaptureMutation> {
     run(module).mutations
 }
 
+/// Every whole replacement of a `mut` parameter (`r = v`, `n += 1`), with its
+/// line, in source order. A list that grows in place (`r += [v]`,
+/// `r = r.push(v)`) is none.
+pub fn find_replaced_mut_parameters(module: &Module) -> Vec<(String, usize)> {
+    run(module).replaced_mut_params
+}
+
+/// The warnings of `module`, one per line of output. The replaced `mut`
+/// parameters share one line: a paint file has over sixty of them.
+pub fn warnings(module: &Module) -> Vec<String> {
+    let checker = run(module);
+    let mut lines: Vec<String> = checker.mutations.iter().map(CaptureMutation::message).collect();
+    if let Some((name, line)) = checker.replaced_mut_params.first() {
+        let more = match checker.replaced_mut_params.len() - 1 {
+            0 => String::new(),
+            n => format!("; {n} more in this file"),
+        };
+        lines.push(format!(
+            "warning[W-MUT-PARAM-REPLACE]: `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {line}{more})"
+        ));
+    }
+    lines
+}
+
 fn run(module: &Module) -> Checker {
     let mut checker = Checker {
         frames: vec![Frame {
             names: HashSet::new(),
+            mut_params: HashMap::new(),
             boundary: false,
             module: true,
             colon_block: false,
@@ -174,6 +241,7 @@ fn run(module: &Module) -> Checker {
         pending_fn: None,
         found: Vec::new(),
         mutations: Vec::new(),
+        replaced_mut_params: Vec::new(),
         module_vals: module_val_names(module),
     };
     for item in &module.items {
@@ -205,6 +273,9 @@ impl Checker {
         pattern_names(pattern, &mut names);
         for n in names {
             self.declare(&n);
+            if let Some(frame) = self.frames.last_mut() {
+                frame.mut_params.remove(&n);
+            }
         }
     }
 
@@ -240,9 +311,26 @@ impl Checker {
         false
     }
 
+    /// `name` means a `mut` parameter of the function it is written in: whether
+    /// that is a list.
+    fn mut_parameter(&self, name: &str) -> Option<bool> {
+        let frame = self.frames.iter().rev().find(|frame| frame.names.contains(name))?;
+        frame.mut_params.get(name).copied()
+    }
+
+    /// Names declared by `f` hide a `mut` parameter only until it ends.
+    fn with_block_locals(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = self.frames.last().map(|frame| frame.mut_params.clone());
+        f(self);
+        if let (Some(frame), Some(saved)) = (self.frames.last_mut(), saved) {
+            frame.mut_params = saved;
+        }
+    }
+
     fn with_frame(&mut self, boundary: bool, fn_name: Option<String>, f: impl FnOnce(&mut Self)) {
         self.frames.push(Frame {
             names: HashSet::new(),
+            mut_params: HashMap::new(),
             boundary,
             module: false,
             colon_block: false,
@@ -262,6 +350,9 @@ impl Checker {
         self.with_frame(true, Some(def.name.clone()), |c| {
             for p in &def.params {
                 c.declare(&p.name);
+                if let (Some(is_list), Some(frame)) = (replaceable_mut_parameter(p), c.frames.last_mut()) {
+                    frame.mut_params.insert(p.name.clone(), is_list);
+                }
                 if let Some(d) = &p.default {
                     c.expr(d);
                 }
@@ -271,9 +362,7 @@ impl Checker {
     }
 
     fn block(&mut self, block: &Block) {
-        for s in &block.statements {
-            self.node(s);
-        }
+        self.with_block_locals(|c| c.nodes(&block.statements));
     }
 
     fn nodes(&mut self, nodes: &[Node]) {
@@ -284,11 +373,13 @@ impl Checker {
 
     fn arms(&mut self, arms: &[MatchArm]) {
         for arm in arms {
-            self.declare_pattern(&arm.pattern);
-            if let Some(g) = &arm.guard {
-                self.expr(g);
-            }
-            self.block(&arm.body);
+            self.with_block_locals(|c| {
+                c.declare_pattern(&arm.pattern);
+                if let Some(g) = &arm.guard {
+                    c.expr(g);
+                }
+                c.block(&arm.body);
+            });
         }
     }
 
@@ -349,6 +440,12 @@ impl Checker {
                                     line: a.span.line,
                                 });
                             }
+                            if let Some(is_list) = self.mut_parameter(name) {
+                                let grows = a.op != AssignOp::Assign || grows_list(&a.value, name);
+                                if !(is_list && grows) {
+                                    self.replaced_mut_params.push((name.clone(), a.span.line));
+                                }
+                            }
                         }
                         // First assignment declares a local (implicit declaration).
                         None => self.declare(name),
@@ -385,8 +482,10 @@ impl Checker {
             }
             Node::For(f) => {
                 self.expr(&f.iterable);
-                self.declare_pattern(&f.pattern);
-                self.block(&f.body);
+                self.with_block_locals(|c| {
+                    c.declare_pattern(&f.pattern);
+                    c.block(&f.body);
+                });
             }
             Node::While(w) => {
                 if let Some(p) = &w.let_pattern {
@@ -482,7 +581,7 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_captured_local_mutations, find_captured_local_writes};
+    use super::{find_captured_local_mutations, find_captured_local_writes, find_replaced_mut_parameters, warnings};
     use crate::Parser;
 
     fn writes(src: &str) -> Vec<(String, String)> {
@@ -643,5 +742,62 @@ mod tests {
     fn colon_block_push_on_enclosing_local_is_not_a_mutation() {
         let src = "describe \"g\":\n    it \"x\":\n        var xs: [i64] = []\n        xs.push(1)\n";
         assert!(mutations(src).is_empty());
+    }
+
+    fn replaced(src: &str) -> Vec<(String, usize)> {
+        find_replaced_mut_parameters(&Parser::new(src).parse().expect("parse"))
+    }
+
+    #[test]
+    fn a_replaced_mut_parameter_is_reported_for_every_type() {
+        for ty in ["Row", "[i64]", "Dict<text, i64>", "text", "i64", "bool", "i64?", "f64"] {
+            let src = format!("fn put(mut r: {ty}, v: {ty}):\n    r = v\n");
+            assert_eq!(replaced(&src), vec![("r".to_string(), 2)], "{ty}");
+        }
+        for src in [
+            "fn put(r: mut [i64]):\n    r = [9]\n",
+            "fn put(mut r: [i64], other: [i64]):\n    r = other.push(9)\n",
+            "fn put(mut r: text):\n    r += \"9\"\n",
+        ] {
+            assert_eq!(replaced(src), vec![("r".to_string(), 2)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_mut_parameter_is_reported_at_each_place() {
+        let src = "fn put(mut r: i64, c: bool) -> i64:\n    if c:\n        r = 2\n    r += 1\n    r\n";
+        assert_eq!(replaced(src), vec![("r".to_string(), 3), ("r".to_string(), 4)]);
+        let src = "struct Row:\n    n: i64\nimpl Row:\n    fn put(self, mut r: text):\n        r = \"9\"\n";
+        assert_eq!(replaced(src), vec![("r".to_string(), 5)]);
+    }
+
+    #[test]
+    fn no_replacement_is_reported_where_none_is_lost() {
+        for src in [
+            "fn change(mut r: Row):\n    r.n = 9\n",
+            "fn change(mut r: [i64]):\n    r[0] = 9\n    r.push(9)\n",
+            "fn change(mut r: [i64]):\n    r += [9]\n    r = r.push(9)\n    r = r.append(9)\n",
+            "fn change(r: mut [i64]):\n    r += [9]\n",
+            "fn put(r: mut i64):\n    r = 9\n",
+            "fn put(r: i64):\n    r = 9\n",
+            "fn put(mut r: i64) -> i64:\n    var n = r\n    n = 9\n    n\n",
+            "fn put(mut r: i64, c: bool):\n    if c:\n        var r = 1\n        r = 9\n",
+            "fn put(mut r: i64):\n    for r in [1]:\n        r = 9\n",
+        ] {
+            assert!(replaced(src).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_local_hides_a_mut_parameter_only_in_its_block() {
+        let src = "fn put(mut r: i64, c: bool):\n    if c:\n        var r = 1\n        r = 9\n    r = 2\n";
+        assert_eq!(replaced(src), vec![("r".to_string(), 5)]);
+    }
+
+    #[test]
+    fn replaced_mut_parameters_share_one_line_per_file() {
+        let src = "fn put(mut a: i64, mut b: i64):\n    a = 1\n    b = 2\n    b = 3\n";
+        let lines = warnings(&Parser::new(src).parse().expect("parse"));
+        assert_eq!(lines, vec!["warning[W-MUT-PARAM-REPLACE]: `a = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line 2; 2 more in this file)".to_string()]);
     }
 }
