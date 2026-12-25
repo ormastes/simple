@@ -40,7 +40,7 @@ pub fn ssod_live_session_v1(store: AuthorityStoreV1, realm: text, principal: tex
         session_id: text, now_sec: i64) -> Result<AuthenticatedSessionV1, text>:
     if now_sec < 0 or now_sec > 9223372036854775 or realm == "" or store.realm != realm or
             principal == "" or session_id == "" or not store.principals.contains_key(principal) or
-            not store.sessions.contains_key(session_id):
+            not store.session_rows.contains_key(session_id):
         return Err("SSOD_ACCESS_SESSION")
     val id_parts = session_id.split("-")
     if id_parts.len() != 3 or id_parts[0] != "sess" or not secure_entropy_hex_valid(id_parts[2]):
@@ -55,6 +55,13 @@ pub fn ssod_live_session_v1(store: AuthorityStoreV1, realm: text, principal: tex
             not current.is_active_at(now_sec * 1000, current.session_generation, store.policy_revision):
         return Err("SSOD_ACCESS_SESSION")
     Ok(current)
+
+# Scope claim of a token. It counts for nothing until
+# ssod_verify_access_session_v1 has accepted the same token.
+pub fn ssod_access_scope_v1(token: text) -> Result<text, text>:
+    val parts = token.split(".")
+    if parts.len() != 3: return Err("SSOD_ACCESS_SCOPE")
+    Ok(_access_text(_access_json(base64url_decode_to_bytes(parts[1]))?, "scope"))
 
 @allow(primitive_api)  # Existing SSOD Unix-second issuer clock.
 pub fn ssod_verify_access_session_v1(store: AuthorityStoreV1, issuer: text, realm: text,
@@ -72,7 +79,6 @@ pub fn ssod_verify_access_session_v1(store: AuthorityStoreV1, issuer: text, real
         case _: return Err("SSOD_ACCESS_HEADER")
     if _access_text(header, "alg") != "EdDSA" or _access_text(header, "kid") != key_id or _access_text(header, "typ") != "JWT":
         return Err("SSOD_ACCESS_HEADER")
-    if verify_jwt_eddsa_with_jwks_v1(token, jwks).is_err(): return Err("SSOD_ACCESS_SIGNATURE")
     val body = _access_json(base64url_decode_to_bytes(parts[1]))?
     if _access_text(body, "token_use") != "access" or _access_text(body, "iss") != issuer or
             _access_text(body, "aud") != audience or _access_text(body, "realm") != realm:
@@ -85,4 +91,8 @@ pub fn ssod_verify_access_session_v1(store: AuthorityStoreV1, issuer: text, real
     if _access_integer(body, "session_generation") != current.session_generation or
             _access_integer(body, "policy_revision") != current.policy_revision:
         return Err("SSOD_ACCESS_REVISION")
+    # Last, because it is the dearest step: a session id cannot be guessed, so
+    # only somebody who has seen a live one gets this far. Nothing above has
+    # changed any state or is reported to the client.
+    if verify_jwt_eddsa_with_jwks_v1(token, jwks).is_err(): return Err("SSOD_ACCESS_SIGNATURE")
     Ok(current)

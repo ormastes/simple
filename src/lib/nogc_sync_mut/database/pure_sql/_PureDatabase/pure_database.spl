@@ -308,6 +308,30 @@ fn _wal_append(path: text, image_sha: text, bytes: i64, in_use: bool, frame: tex
             return _PureLogAppend(written: false, bytes: voided)
     _PureLogAppend(written: false, bytes: bytes)
 
+class _PureImagePut:
+    # The new image stands at its path.
+    renamed: bool
+    # That is durable as well, and the log is gone.
+    durable: bool
+    identity: text
+    sha256: text
+    wal_bytes: i64
+
+# Puts `image` in the place of the one with the hash `before`, which holds all
+# its log has. Publication is a single rename: a concurrent reader sees the old
+# image or the new one. The log goes only once the rename is durable; a crash
+# before that leaves a log the new image marks as stale. Call with the commit
+# lock held; `in_use` as for _wal_append.
+fn _image_put(path: text, image: text, before: text, in_use: bool) -> _PureImagePut:
+    val wal_path = path + ".wal"
+    val renamed = file_atomic_write(path, image)
+    val durable = renamed and dir_sync(_parent_dir(path))
+    if durable and file_exists(wal_path) and (in_use or _wal_put_aside(path, before)):
+        file_delete(wal_path)
+    # Of what was written, not of what a second read may give.
+    _PureImagePut(renamed: renamed, durable: durable, identity: if renamed: _identity_of(image) else: "",
+        sha256: if renamed: sha256_text(image) else: before, wal_bytes: _file_bytes(wal_path))
+
 class PureDatabase:
     _path: text
     is_open: bool
@@ -462,25 +486,17 @@ class PureDatabase:
         val image = _image_of(self._store, true)
         val lock = _lock_files_within(self._path, self._image_identity, self._wal_bytes, "CHECKPOINT", lock_seconds)?
         self._renew_wal_header()
-        # Publication is a single rename: a concurrent reader sees the old
-        # image or the new one. The log goes only once the rename is durable;
-        # a crash before that leaves a log the new image marks as stale.
-        val before = self._image_sha256
-        val renamed = file_atomic_write(self._path, image)
-        if renamed:
-            # Of what was written, not of what a second read may give.
-            self._image_sha256 = sha256_text(image)
-            self._written_identity = _identity_of(image)
-        val published = renamed and dir_sync(_parent_dir(self._path))
-        if published:
-            if file_exists(self._path + ".wal") and (self._wal_in_use or _wal_put_aside(self._path, before)):
-                file_delete(self._path + ".wal")
-            self._image_identity = self._written_identity
-            self._wal_bytes = _file_bytes(self._path + ".wal")
+        val put = _image_put(self._path, image, self._image_sha256, self._wal_in_use)
         file_unlock(lock)
+        if put.renamed:
+            self._image_sha256 = put.sha256
+            self._written_identity = put.identity
         # When only the directory could not be synced, this handle stays with
         # the identity of the image before and is refused as stale.
-        if not published:
+        if put.durable:
+            self._image_identity = put.identity
+            self._wal_bytes = put.wal_bytes
+        else:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
         self._wal_in_use = false
         self._wal_old_header = false

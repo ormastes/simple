@@ -38,7 +38,7 @@ use compiler.hir.binding_annotation_provenance.{hir_local_fn_calls_itself, hir_b
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.value_access.{compiler_value_discriminant}
-use compiler.mir.mir_lowering_types.{MirLowering, MirError, marker_map_without, text_map_without,
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, marker_map_without, text_map_without,
     MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.mir._MirLowering.declaration_default_bindings_v1.*
@@ -7762,10 +7762,9 @@ impl MirLowering:
     me lower_if_impl_v1(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower if expression, omitting an unused Unit join temp only when discarded by lower_stmt."""
         val effective_expected = mir_expected_join_type_v1(expected_type)
-        var has_plain = false
-        if effective_expected == None:
-            if val plain_else = else_:
-                has_plain = self.join_has_plain_arm_v1([then_, plain_else])
+        var beside = JoinArmsV1(has_plain: false, has_absent: false)
+        if val beside_else = else_:
+            beside = self.join_arms_v1(effective_expected, [then_, beside_else])
         # The If dispatcher decodes and validates its mandatory payloads, but
         # keep this boundary fail-safe for any other caller. Without this
         # guard, `cond.kind` below becomes a nil aggregate dereference and the
@@ -7897,7 +7896,8 @@ impl MirLowering:
                 val then_local_fb = LocalId(id: 0)
                 self.builder = b3
                 val then_promoted = self.promote_presence_join_arm_v1(then_result ?? then_local_fb, effective_expected)
-                val then_local = self.decode_scalar_call_arm_v1(then_promoted, [], effective_expected, has_plain)
+                val then_plain = self.decode_scalar_call_arm_v1(then_promoted, [], effective_expected, beside.has_plain)
+                val then_local = self.option_beside_absent_arm_v1(then_plain, effective_expected, beside)
                 b3 = self.builder
                 # A Unit/Never arm result or Unit/else-less join slot never copies
                 # into `result` (avoids `Copy` defining `void` / `Never` poisoning).
@@ -7940,7 +7940,7 @@ impl MirLowering:
                 if else_result.?:
                     val else_local_fb = LocalId(id: 0)
                     self.builder = b5
-                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected, has_plain)
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected, beside)
                     b5 = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b5.emit_copy(result, else_local)
@@ -8057,13 +8057,12 @@ impl MirLowering:
         only when discarded by lower_stmt.
         """
         val effective_expected = mir_expected_join_type_v1(expected_type)
-        var has_plain = false
-        if effective_expected == None:
-            if val plain_else = else_:
-                var arm_blocks: [HirBlock] = [plain_else]
-                for if_arm in arms:
-                    arm_blocks.push(if_arm.then_)
-                has_plain = self.join_has_plain_arm_v1(arm_blocks)
+        var beside = JoinArmsV1(has_plain: false, has_absent: false)
+        if val beside_else = else_:
+            var arm_blocks: [HirBlock] = [beside_else]
+            for if_arm in arms:
+                arm_blocks.push(if_arm.then_)
+            beside = self.join_arms_v1(effective_expected, arm_blocks)
         if arms == None or arms.len() == 0:
             self.error_fatal("empty HIR IfChain arms payload", None)
             var b_empty_chain = self.builder
@@ -8202,7 +8201,7 @@ impl MirLowering:
                 if arm_result.?:
                     val arm_fallback = LocalId(id: 0)
                     self.builder = b_then
-                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected, has_plain)
+                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected, beside)
                     b_then = self.builder
                     if chain_has_else and not result_slot_unit and not self.merge_result_is_payloadless(arm_local):
                         b_then.emit_copy(result, arm_local)
@@ -8241,7 +8240,7 @@ impl MirLowering:
                 if else_result.?:
                     val else_fallback = LocalId(id: 0)
                     self.builder = b_else
-                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected, has_plain)
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected, beside)
                     b_else = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b_else.emit_copy(result, else_local)
