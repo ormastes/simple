@@ -1,5 +1,7 @@
-use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, IssuerSessionTokensV1, RefreshFamilyRecordV1, RefreshRotationOutcomeV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, IssuerSessionTokensV1, RefreshRotationOutcomeV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{RefreshFamilyRecordV1}
 use std.nogc_sync_mut.security.ssod.access_session_v1.ssod_live_session_v1
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1}
 use std.common.contracts.security.authority_v1.AuthenticatedSessionV1
 
 fn _session_fields(row: AuthenticatedSessionV1, sid: text, generation: i64, revoked: bool) -> bool:
@@ -9,22 +11,20 @@ fn _session_fields(row: AuthenticatedSessionV1, sid: text, generation: i64, revo
         row.expires_at_ms == 1100 and row.revoked == revoked and row.assurance == "fixture"
 
 fn _canonical_session(store: AuthorityStoreV1, sid: text, generation: i64, revoked: bool) -> bool:
-    if not store.sessions.contains_key(sid): return false
-    _session_fields(store.sessions[sid], sid, generation, revoked)
+    if not store.session_rows.contains_key(sid): return false
+    _session_fields(store.session_rows.at(sid), sid, generation, revoked)
 
 fn _family_fields(row: RefreshFamilyRecordV1, fid: text, sid: text, current: text,
-        expected_used: [text], generation: i64, revoked: bool) -> bool:
+        shared: text, generation: i64, revoked: bool) -> bool:
     if row.family_id != fid or row.client_id != "client" or row.principal_id != "alice" or row.session_id != sid or
-            row.current_token != current or row.generation != generation or row.revoked != revoked or
-            row.used_tokens.len() != expected_used.len(): return false
-    for i in 0..expected_used.len():
-        if row.used_tokens[i] != expected_used[i]: return false
+            row.current_token != ssod_secret_digest_v1(current) or row.generation != generation or row.revoked != revoked or
+            row.shared_part != ssod_secret_digest_v1(shared): return false
     true
 
 fn _canonical_family(store: AuthorityStoreV1, fid: text, sid: text, current: text,
-        expected_used: [text], generation: i64, revoked: bool) -> bool:
+        shared: text, generation: i64, revoked: bool) -> bool:
     if not store.refresh_families.contains_key(fid): return false
-    _family_fields(store.refresh_families[fid], fid, sid, current, expected_used, generation, revoked)
+    _family_fields(store.refresh_families.at(fid), fid, sid, current, shared, generation, revoked)
 
 fn _exercise_session_mutation(value: AuthenticatedSessionV1) -> bool:
     var changed = value
@@ -51,13 +51,11 @@ fn _exercise_family_mutation(value: RefreshFamilyRecordV1) -> bool:
     changed.current_token = "different-token"
     changed.generation = 91
     changed.revoked = true
-    if changed.used_tokens.len() > 0: changed.used_tokens[0] = "changed-history"
-    changed.used_tokens = changed.used_tokens.push("extra-history")
+    changed.shared_part = "different-part"
     changed.family_id == "different-family" and changed.client_id == "different-client" and
         changed.principal_id == "different-principal" and changed.session_id == "different-session" and
         changed.current_token == "different-token" and changed.generation == 91 and changed.revoked and
-        changed.used_tokens[changed.used_tokens.len() - 1] == "extra-history" and
-        (changed.used_tokens.len() == 1 or changed.used_tokens[0] == "changed-history")
+        changed.shared_part == "different-part"
 
 fn main() -> i64:
     var store = AuthorityStoreV1.new("north")
@@ -76,9 +74,9 @@ fn main() -> i64:
 
     val issued = store.issue_refresh_family("client", "alice", sid, "initial")
     val fid = issued.family_id
-    if fid == "" or not _family_fields(issued, fid, sid, "initial", [], 1, false) or not _canonical_family(store, fid, sid, "initial", [], 1, false): return 20
+    if fid == "" or not _family_fields(issued, fid, sid, "initial", "initial", 1, false) or not _canonical_family(store, fid, sid, "initial", "initial", 1, false): return 20
     if not _exercise_family_mutation(issued): return 21
-    if not _canonical_family(store, fid, sid, "initial", [], 1, false): return 22
+    if not _canonical_family(store, fid, sid, "initial", "initial", 1, false): return 22
     match store.rotate_refresh_token(fid, "wrong-client", "initial", "next"):
         case Rejected(reason):
             if reason != "client_id mismatch on refresh family": return 23
@@ -87,29 +85,31 @@ fn main() -> i64:
         case Rejected(reason):
             if reason != "invalid refresh token": return 24
         case _: return 24
-    if not _canonical_family(store, fid, sid, "initial", [], 1, false): return 25
+    if not _canonical_family(store, fid, sid, "initial", "initial", 1, false): return 25
     match store.rotate_refresh_token(fid, "client", "initial", "next"):
         case Rotated(token, returned):
-            if token != "next" or not _family_fields(returned, fid, sid, "next", ["initial"], 2, false): return 26
+            if token != "initial.next" or not _family_fields(returned, fid, sid, "initial.next", "initial", 2, false): return 26
             if not _exercise_family_mutation(returned): return 27
         case _: return 26
-    if not _canonical_family(store, fid, sid, "next", ["initial"], 2, false): return 28
+    if not _canonical_family(store, fid, sid, "initial.next", "initial", 2, false): return 28
     match store.rotate_refresh_token(fid, "client", "initial", "never"):
         case ReplayDetectedRevokedFamily(found):
             if found != fid: return 29
         case _: return 29
-    if not _canonical_family(store, fid, sid, "next", ["initial"], 2, true): return 30
-    if not _canonical_session(store, sid, 1, false): return 31
-    print "PASS refresh issue/rotation snapshots, replay ledger and refusal controls"
+    if not _canonical_family(store, fid, sid, "initial.next", "initial", 2, true): return 30
+    if not _canonical_session(store, sid, 2, true): return 31
+    print "PASS refresh issue/rotation snapshots, replay and refusal controls"
 
-    val live_family = store.issue_refresh_family("client", "alice", sid, "last")
+    # The reuse ended that session.
+    val sid2 = store.create_session("alice", "device-a", "fixture", 100, 1000).unwrap().session_id.value
+    val live_family = store.issue_refresh_family("client", "alice", sid2, "last")
     val last_id = live_family.family_id
-    val pre_revoke = store.session_snapshot_v1(sid).unwrap()
+    val pre_revoke = store.session_snapshot_v1(sid2).unwrap()
     val epoch = store.revocation_epoch
-    if not store.revoke_session(sid) or store.revocation_epoch != epoch + 1: return 40
-    if not _canonical_session(store, sid, 2, true): return 41
-    if not _session_fields(pre_revoke, sid, 1, false): return 42
-    if not _canonical_family(store, last_id, sid, "last", [], 1, true): return 43
+    if not store.revoke_session(sid2) or store.revocation_epoch != epoch + 1: return 40
+    if not _canonical_session(store, sid2, 2, true): return 41
+    if not _session_fields(pre_revoke, sid2, 1, false): return 42
+    if not _canonical_family(store, last_id, sid2, "last", "last", 1, true): return 43
     match store.rotate_refresh_token(last_id, "client", "last", "never"):
         case Rejected(reason):
             if reason != "refresh family already revoked": return 44
