@@ -223,3 +223,42 @@ fn remote_run_v1_parses() {
     let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     parse_ok(&src);
 }
+
+/// A soft keyword that the self-hosted parser reads as an ordinary name must be
+/// accepted wherever a name is bound. `fn f(skip: i64)` died with
+/// "expected identifier, found Skip" and took the whole file with it.
+/// `actor`, `gen` and `exists` are refused as parameter names on purpose.
+#[test]
+fn soft_keywords_are_names_at_every_binding_place() {
+    let mut refused = Vec::new();
+    for word in ["skip", "move"] {
+        for source in [
+            format!("fn f({word}: i64) -> i64:\n    1 + {word}"),
+            format!("fn f(a: i64, {word}: i64 = 2) -> i64:\n    a + {word}"),
+            format!("fn f():\n    val {word} = 2\n    print {word}"),
+            format!("fn f():\n    var {word}: i64 = 2\n    {word} = {word} + 1"),
+            format!("struct Q:\n    {word}: i64\nfn f(q: Q) -> i64:\n    q.{word}"),
+            format!("class Q:\n    a: i64\n    {word}: i64\nfn f() -> Q:\n    Q(a: 1, {word}: 2)"),
+            format!("fn f():\n    for {word} in [1, 2]:\n        print {word}"),
+            format!("fn f() -> i64:\n    [1].map(\\{word}: {word} + 1)[0]"),
+        ] {
+            if let Err(err) = Parser::new(&source).parse() {
+                refused.push(format!("{err} in {source:?}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// COUNTERPART: `skip` stays a statement, a label and a test word.
+#[test]
+fn skip_is_still_a_statement_and_a_test_word() {
+    use simple_parser::ast::Node;
+    for source in ["skip", "skip:\n    print 1", "skip\nval a = 1"] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(matches!(module.items[0], Node::Skip(_)), "{source}: {:?}", module.items[0]);
+    }
+    parse_ok("fn f():\n    if true:\n        skip\n    skip");
+    parse_ok("describe \"a\":\n    skip:\n        print 1");
+    parse_ok("fn skip(n: i64) -> i64:\n    n\nval a = skip(1)");
+}
