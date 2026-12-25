@@ -1,7 +1,8 @@
 # `spm install <package>` uses the Git source only when no matching release archive exists.
 #
 # Offline: the GitHub CLI is a script given with --github-cli, and `git` is a script placed
-# first on PATH that records each call and creates an empty checkout.
+# first on PATH that records each call and creates an empty checkout. The --source --version
+# cases use the real `git` with a local repository in place of the GitHub URL.
 use std.spec.*
 use app.io.env_ops.{env_get, env_set}
 use app.pkg.tools_gh.{ToolsInstallResult, compute_file_sha256}
@@ -10,7 +11,7 @@ use app.spm.config.{default_config}
 use app.spm.ecosystem_repos.{EcosystemInstallSummary}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, secure_temp_dir}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 
 val PLATFORM = "linux-x86_64"
@@ -32,10 +33,14 @@ fn _case(tag: text, assets: [text]) -> text:
     for asset in assets:
         names.push("\{\"name\":\"" + asset + "\"\}")
     val pre = if tag.contains("-rc"): "true" else: "false"
-    val releases = if tag == "": "[]" else:
-        "[\{\"tag_name\":\"" + tag + "\",\"name\":\"r\",\"draft\":false,\"prerelease\":" + pre + ",\"published_at\":\"2026-12-20T00:00:00Z\",\"assets\":[" + names.join(",") + "]\}]"
-    file_write(root + "/releases.json", releases)
-    _script(root + "/gh", "[ \"$1\" = api ] && exec cat '" + root + "/releases.json'\n" +
+    val release = "\{\"tag_name\":\"" + tag + "\",\"name\":\"r\",\"draft\":false,\"prerelease\":" + pre + ",\"published_at\":\"2026-12-20T00:00:00Z\",\"assets\":[" + names.join(",") + "]\}"
+    file_write(root + "/releases.json", if tag == "": "[]" else: "[" + release + "]")
+    if tag != "":
+        file_write(root + "/tag-" + tag + ".json", release)
+    _script(root + "/gh", "case \"$*\" in *releases/tags/*) f='" + root + "/tag-'\"$\{*##*/\}.json\"\n" +
+        "[ -f \"$f\" ] && \{ printf 'HTTP/2.0 200 OK\\nServer: x\\r\\n\\r\\n'; exec cat \"$f\"; \}\n" +
+        "printf 'HTTP/2.0 404 Not Found\\nServer: x\\r\\n\\r\\n\{\}'; exit 1;; esac\n" +
+        "[ \"$1\" = api ] && exec cat '" + root + "/releases.json'\n" +
         "while [ $# -gt 0 ]; do case \"$1\" in --pattern) p=$2;; --dir) d=$2;; esac; shift; done\n" +
         "exec cp '" + root + "/assets/'\"$p\" \"$d/$p\"\n")
     _script(root + "/path/git", "printf '%s\\n' \"$*\" >> '" + root + "/git.log'\n" +
@@ -59,15 +64,57 @@ fn _good_case() -> text:
 
 # Exit code of a default install, with the case's git script first on PATH.
 fn _install(root: text, extra: [text]) -> i64:
+    _install_pkgs(root, ["simple-payment"], extra)
+
+fn _install_pkgs(root: text, names: [text], extra: [text]) -> i64:
     val old_path = env_get("PATH") ?? ""
     env_set("PATH", root + "/path:" + old_path)
-    val rc = cmd_install(default_config(), ["simple-payment", "--platform=" + PLATFORM,
+    val rc = cmd_install(default_config(), names + ["--platform=" + PLATFORM,
         "--github-cli=" + root + "/gh", "--install-dir=" + root + "/pkgs", "--cache-dir=" + root + "/cache"] + extra, true)
     env_set("PATH", old_path)
     rc
 
 fn _stops(root: text, extra: [text]):
     expect(_install(root, extra)).to_equal(1)
+    expect(file_exists(root + "/git.log")).to_equal(false)
+    expect(dir_list(root + "/pkgs").len()).to_equal(0)
+    dir_remove_all(root)
+
+# Installs with the real git; `simple-payment` on GitHub is replaced by the repository root/up:
+# main (file `main`), branch and tag v1.0.0 (files `branch` and `tag`), branch v2.0.0.
+fn _source_case() -> text:
+    val root = _good_case()
+    _sh("rm '" + root + "/path/git'; mkdir '" + root + "/up'; cd '" + root + "/up'; git init -q -b main .; " +
+        "git config user.email t@example.invalid; git config user.name t; git config uploadpack.allowAnySHA1InWant true; " +
+        "c() \{ echo $1 > $1; git add $1; git commit -qm $1; \}; c base; " +
+        "git checkout -q --detach; c tag; git tag -a -m t v1.0.0; git rev-parse HEAD > ../tag.sha; " +
+        "git checkout -q -b v1.0.0 main; c branch; git checkout -q -b v2.0.0 main; c branch2; git checkout -q main; c main")
+    file_write(root + "/gitconfig", "[url \"file://" + root + "/up\"]\n\tinsteadOf = https://github.com/ormastes/simple-payment\n")
+    root
+
+fn _source(root: text, extra: [text]) -> i64:
+    val old_config = env_get("GIT_CONFIG_GLOBAL") ?? "/dev/null"
+    env_set("GIT_CONFIG_GLOBAL", root + "/gitconfig")
+    val rc = _install(root, extra)
+    env_set("GIT_CONFIG_GLOBAL", old_config)
+    rc
+
+fn _has(root: text, name: text) -> bool:
+    file_exists(root + "/pkgs/simple-payment/" + name)
+
+# A Caret Suite archive with the tools `scv` and `orchestrator`; `script` changes the tree first.
+fn _suite_case(script: text) -> text:
+    val asset = "simple-caret-suite-1.0.0-" + PLATFORM + ".tar.gz"
+    val root = _case("v1.0.0", [asset, asset + ".sha256"])
+    _sh("cd '" + root + "'; mkdir -p s/bin s/lib; echo o > s/bin/orchestrator; echo s > s/bin/scv; echo l > s/lib/libscv.a; " +
+        script + "; tar -czf 'assets/" + asset + "' -C s bin lib")
+    val digest = compute_file_sha256(root + "/assets/" + asset).unwrap()
+    file_write(root + "/assets/" + asset + ".sha256", digest + "  " + asset + "\n")
+    root
+
+fn _suite_installs_nothing(script: text, names: [text]):
+    val root = _suite_case(script)
+    expect(_install_pkgs(root, names, [])).to_equal(1)
     expect(file_exists(root + "/git.log")).to_equal(false)
     expect(dir_list(root + "/pkgs").len()).to_equal(0)
     dir_remove_all(root)
@@ -149,6 +196,104 @@ describe "spm install stops when a release install fails":
         _sh("cp '" + root + "/assets/" + SPK + "' '" + root + "/" + SPK + "'")
         _stops(root, ["--archive=" + root + "/" + SPK])
         _stops(_good_case(), ["--archive=/nonexistent/" + SPK])
+
+describe "spm install --version installs that version or nothing":
+    it "stops when the version has no release":
+        _stops(_good_case(), ["--version=9.9.9"])
+        _stops(_case("", []), ["--version=1.0.0"])
+
+    it "stops when the version has no archive for the platform":
+        _stops(_case("v1.0.0", ["simple-payment-1.0.0-windows-x86_64.tar.gz"]), ["--version=1.0.0"])
+
+    it "finds a release that is not in the release list":
+        val root = _good_case()
+        file_write(root + "/releases.json", "[]")
+        expect(_install(root, ["--version=1.0.0"])).to_equal(0)
+        expect(file_exists(root + "/git.log")).to_equal(false)
+        expect(_has(root, "src/mod.spl")).to_equal(true)
+        dir_remove_all(root)
+
+    it "stops when the release query fails":
+        for reply in ["", "HTTP/2.0 403 Forbidden\\nServer: x\\r\\n\\r\\n", "HTTP/2.0 200 OK\\nServer: x\\r\\n\\r\\n"]:
+            val root = _good_case()
+            _script(root + "/gh", "printf '" + reply + "'; exit 1\n")
+            _stops(root, ["--version=1.0.0"])
+
+    it "reads the public API when the default GitHub CLI cannot answer":
+        for code in ["200", "404", "403"]:
+            val root = _good_case()
+            _script(root + "/path/gh", "exit 4\n")
+            _script(root + "/path/curl", "echo \"$*\" >> '" + root + "/curl.log'; cat '" + root + "/tag-v1.0.0.json'; printf '\\n" + code + "'\n")
+            expect(_install(root, ["--github-cli=", "--version=1.0.0", "--dry-run"])).to_equal(if code == "200": 0 else: 1)
+            expect(file_exists(root + "/git.log")).to_equal(false)
+            expect(file_read(root + "/curl.log")).to_contain("%\{http_code\} https://api.github.com/repos/ormastes/simple-payment/releases/tags/simple-payment-v1.0.0")
+            dir_remove_all(root)
+
+    it "stops on an empty version, a path, and a second selector":
+        _stops(_good_case(), ["--version="])
+        _stops(_good_case(), ["--version=1/../../x"])
+        _stops(_good_case(), ["--version=1.0.0", "--tag=v1.0.0"])
+        _stops(_good_case(), ["--version=1.0.0", "--branch=main"])
+
+describe "spm install --source --version uses only a tag or a commit":
+    it "checks out the tag, not the branch of the same name":
+        val root = _source_case()
+        expect(_source(root, ["--source", "--version=1.0.0"])).to_equal(0)
+        expect(_has(root, "tag")).to_equal(true)
+        expect(_has(root, "branch")).to_equal(false)
+        expect(file_read(root + "/pkgs/simple-payment/.simple-spm-install.sdn")).to_contain("tag: \"v1.0.0\"")
+        dir_remove_all(root)
+
+    it "checks out a commit":
+        val root = _source_case()
+        val commit = file_read(root + "/tag.sha").trim()
+        expect(_source(root, ["--source", "--version=" + commit])).to_equal(0)
+        expect(_has(root, "tag")).to_equal(true)
+        dir_remove_all(root)
+
+    it "takes the version with --git=<url> too":
+        val root = _source_case()
+        expect(_source(root, ["--git=https://github.com/ormastes/simple-payment", "--version=9.9.9"])).to_equal(1)
+        expect(dir_list(root + "/pkgs").len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "stops when there is only a branch, no ref, or no such commit":
+        for name in ["2.0.0", "v2.0.0", "9.9.9", "main", "0123456789012345678901234567890123456789"]:
+            val root = _source_case()
+            expect(_source(root, ["--source", "--version=" + name])).to_equal(1)
+            expect(dir_list(root + "/pkgs").len()).to_equal(0)
+            dir_remove_all(root)
+
+    it "does not call a checkout of something else that version":
+        val root = _source_case()
+        expect(_source(root, ["--source"])).to_equal(0)
+        expect(_has(root, "main")).to_equal(true)
+        expect(_source(root, ["--source", "--version=1.0.0"])).to_equal(1)
+        expect(_has(root, "main")).to_equal(true)
+        expect(_source(root, ["--source", "--version=1.0.0", "--force"])).to_equal(0)
+        expect(_has(root, "tag")).to_equal(true)
+        expect(_has(root, "main")).to_equal(false)
+        expect(_source(root, ["--source", "--version=1.0.0"])).to_equal(0)
+        dir_remove_all(root)
+
+describe "spm install of an archive with several tools":
+    it "installs every tool and library":
+        val root = _suite_case("true")
+        expect(_install_pkgs(root, ["simple-caret-suite"], [])).to_equal(0)
+        for name in ["orchestrator", "scv"]:
+            expect(file_exists(root + "/pkgs/" + name)).to_equal(true)
+        expect(process_run("sh", ["-c", "find '" + root + "' -path '*/s' -prune -o -name libscv.a -print | grep -q ."]).2).to_equal(0)
+        dir_remove_all(root)
+
+    it "installs nothing when a requested tool is missing":
+        _suite_installs_nothing("rm s/bin/scv", ["orchestrator", "scv"])
+        _suite_installs_nothing("rm s/bin/orchestrator", ["orchestrator", "scv"])
+
+    it "installs nothing when a tool or library does not match its digest":
+        val bad = "0".repeat(64)
+        _suite_installs_nothing("echo '" + bad + "  scv' > s/bin/scv.sha256", ["simple-caret-suite"])
+        _suite_installs_nothing("echo '" + bad + "  orchestrator' > s/bin/orchestrator.sha256", ["simple-caret-suite"])
+        _suite_installs_nothing("echo '" + bad + "  libscv.a' > s/lib/libscv.a.sha256", ["simple-caret-suite"])
 
 describe "spm install uses the Git source when nothing matching is published":
     it "falls back when there is no release":
