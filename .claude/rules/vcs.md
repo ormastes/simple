@@ -630,11 +630,14 @@ own merge-tree + CRC + rt-delta checks. Details:
   merges by path, without rename detection. After any merge touching a sealed file run
   `sh scripts/check/reseal-sdn-crc32.shs <file.sdn>` (it strips legacy headers
   and keeps exactly one sidecar) and commit the `.csm` changes with the data.
-  On a `bug_db.sdn` conflict: union the rows, delete every `bug_db.*.csm`, run
+  `bug_db.sdn` is frozen: `push-sdn-row-shape` refuses a new row there (it belongs in
+  `db/<bug_id>.sdn`). On a conflict in it: union the rows, delete every `bug_db.*.csm`, run
   reseal. `sdn-rows-merge.shs` / `gh-pr-sdn-sync.shs` still union rows; the
   latter now leaves exactly one resealed `.csm` in the merge tree. Writers
   (`bug.spl`, `todo.spl`, `core.spl`, `bug-claim.shs`, `sync-tracking-db-status.shs`)
   add the new seal first, publish the data, then prune the old seals.
+  **(2026-12-25)** The blocking row `push-sdn-seal-presence` judges the sealed files a push
+  touches completely (exactly one seal, right hash); untouched drift stays a NOTE.
 - **`bug_db.sdn` row conflicts resolve automatically (2026-11-03).** Its (pre-sidecar) line 1
   `#sdn-crc32:` seal changes on every row edit, so any two PRs touching rows
   used to conflict. `.gitattributes` maps it to `merge=sdn-rows`;
