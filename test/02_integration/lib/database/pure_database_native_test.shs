@@ -1,0 +1,36 @@
+#!/bin/sh
+# Compile the two native programs of the embedded database with a pure-Simple
+# compiler and run them: a spec runs on the JIT or interpreted, which copy some
+# lists that compiled code shares.
+#   pure_database_native_test.shs <native-build-capable simple>
+# CI: component pure-database-native in config/ci/components.sdn.
+# PURE_DATABASE_OUT_DIR: keep the native-build cache and cases.log there.
+# Exit 0: every case of both held. 1: a build or a case failed. 2: usage.
+set -u
+[ $# -ge 1 ] && [ -x "$1" ] || { echo "ERROR: pass a native-build-capable simple binary" >&2; exit 2; }
+producer=$1
+root=$(git rev-parse --show-toplevel) && cd "$root" && mkdir -p build || exit 2
+work=$(mktemp -d "$root/build/pure-database-native.XXXXXX") || exit 2
+trap 'rm -rf "$work"' EXIT
+failed=0
+: > "$work/cases.log"
+say() { echo "$1" | tee -a "$work/cases.log"; }
+for name in pure_database_undo_native_probe pure_database_damaged_log_native_probe; do
+    SIMPLE_BOOTSTRAP=1 "$producer" native-build --release --source src/lib --entry-closure \
+        ${PURE_DATABASE_OUT_DIR:+--cache-dir "$PURE_DATABASE_OUT_DIR/cache"} \
+        --entry "test/02_integration/lib/database/$name.spl" -o "$work/$name" > "$work/build.log" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ] || [ ! -x "$work/$name" ]; then
+        tail -15 "$work/build.log"; say "FAIL: native build of $name, exit $rc"; failed=1; continue
+    fi
+    "$work/$name" > "$work/run.log" 2>&1; rc=$?
+    grep '^WRONG' "$work/run.log" | head -30 | tee -a "$work/cases.log"
+    # The last line, or the program ended before it had asked everything.
+    last=$(tail -1 "$work/run.log")
+    case $last in
+        *[0-9]" cases, 0 wrong") [ "$rc" -eq 0 ] ;;
+        *) false ;;
+    esac && say "ok   $name: $last" || { say "FAIL: $name, exit $rc: $last"; failed=1; }
+done
+[ -z "${PURE_DATABASE_OUT_DIR:-}" ] || { mkdir -p "$PURE_DATABASE_OUT_DIR" && cp "$work/cases.log" "$PURE_DATABASE_OUT_DIR/cases.log"; }
+[ "$failed" -eq 0 ] || exit 1
+echo "PASS: native database programs"

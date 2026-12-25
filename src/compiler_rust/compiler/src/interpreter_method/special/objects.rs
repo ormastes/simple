@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
+use crate::interpreter::interpreter_call::{evaluate_arguments_with_places, exec_function_with_values_and_writeback};
 use crate::interpreter::{
-    evaluate_expr, exec_function_with_bound_args, find_and_exec_method, Enums, ImplMethods, BLOCK_SCOPED_ENUMS,
+    evaluate_expr, find_and_exec_method, Enums, ImplMethods, BLOCK_SCOPED_ENUMS,
     GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, TRAIT_IMPLS,
 };
 use crate::value::{Env, OptionVariant, ResultVariant, SpecialEnumType, Value};
@@ -246,8 +247,8 @@ fn exec_static_method_candidates(
     candidates: &[&FunctionDef],
     generic_params: &[String],
     args: &[Argument],
-    positional_values: &[Value],
-    evaluated_args: Vec<(Option<String>, Value)>,
+    values: &mut Vec<Value>,
+    places: &mut Vec<Option<crate::interpreter::place::Place>>,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
@@ -259,7 +260,7 @@ fn exec_static_method_candidates(
         .copied()
         .enumerate()
         .filter_map(|(idx, candidate)| {
-            constructor_overload_score(candidate, positional_values, generic_params)
+            constructor_overload_score(candidate, values, generic_params)
                 .map(|score| (score, std::cmp::Reverse(idx), candidate))
         })
         .max_by_key(|(score, order, _)| (*score, *order))
@@ -269,7 +270,7 @@ fn exec_static_method_candidates(
         .copied()
         .filter(|candidate| {
             let required = candidate.params.iter().filter(|param| param.default.is_none()).count();
-            required <= positional_values.len() && positional_values.len() <= candidate.params.len()
+            required <= values.len() && values.len() <= candidate.params.len()
         })
         .collect();
     let Some(method_def) = scored_method.or_else(|| {
@@ -285,42 +286,18 @@ fn exec_static_method_candidates(
     crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&method_def.params, args)
         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, method_def))?;
 
-    let mut local_env: Env = Env::new();
-    let mut positional_idx = 0;
-
-    for (arg_name, val) in evaluated_args {
-        if let Some(name) = arg_name {
-            let ty = method_def.params.iter().find(|p| p.name == name).and_then(|p| p.ty.as_ref());
-            local_env.insert(name, crate::interpreter::coerce_to_declared_type(val, ty));
-        } else if positional_idx < method_def.params.len() {
-            let param = &method_def.params[positional_idx];
-            let val = crate::interpreter::coerce_to_declared_type(val, param.ty.as_ref());
-            local_env.insert(param.name.clone(), val);
-            positional_idx += 1;
-        }
-    }
-
-    let mut empty_env: Env = Env::new();
-    for param in &method_def.params {
-        if !local_env.contains_key(&param.name) {
-            if let Some(default_expr) = &param.default {
-                crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
-                    .map_err(CompileError::semantic)?;
-                let default_val =
-                    evaluate_expr(default_expr, &mut empty_env, functions, classes, enums, impl_methods)?;
-                local_env.insert(param.name.clone(), default_val);
-            }
-        }
-    }
-
     let is_new_method = method == "new";
     if is_new_method {
         IN_NEW_METHOD.with(|set| set.borrow_mut().insert(class_name.to_string()));
     }
 
-    let result = exec_function_with_bound_args(
+    // The values move into the call: another holder would make every write to
+    // a lent list copy it.
+    let result = exec_function_with_values_and_writeback(
         method_def,
-        local_env.to_map(),
+        std::mem::take(values),
+        std::mem::take(places),
+        args,
         env,
         functions,
         classes,
@@ -347,14 +324,8 @@ pub fn handle_constructor_methods(
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
     if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, class_name)? {
-        let evaluated_args: Vec<(Option<String>, Value)> = args
-            .iter()
-            .map(|arg| {
-                evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)
-                    .map(|value| (arg.name.clone(), value))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let positional_values: Vec<Value> = evaluated_args.iter().map(|(_, value)| value.clone()).collect();
+        let (mut positional_values, mut arg_places) =
+            evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
         let mut candidates: Vec<&FunctionDef> = class_def
             .methods
             .iter()
@@ -374,8 +345,8 @@ pub fn handle_constructor_methods(
             &candidates,
             &class_def.generic_params,
             args,
-            &positional_values,
-            evaluated_args,
+            &mut positional_values,
+            &mut arg_places,
             env,
             functions,
             classes,
@@ -575,22 +546,16 @@ pub fn handle_constructor_methods(
         .filter(|m| m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == "self")))
         .collect();
     if !static_candidates.is_empty() {
-        let evaluated_args: Vec<(Option<String>, Value)> = args
-            .iter()
-            .map(|arg| {
-                evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)
-                    .map(|value| (arg.name.clone(), value))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let positional_values: Vec<Value> = evaluated_args.iter().map(|(_, value)| value.clone()).collect();
+        let (mut positional_values, mut arg_places) =
+            evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
         if let Some(res) = exec_static_method_candidates(
             class_name,
             method,
             &static_candidates,
             &[],
             args,
-            &positional_values,
-            evaluated_args,
+            &mut positional_values,
+            &mut arg_places,
             env,
             functions,
             classes,

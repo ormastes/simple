@@ -1,0 +1,44 @@
+# @cover src/compiler/20.hir/presence_tested_symbols_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `pop`, `first`, `last`, `min` and `max` in an arm and beside another argument, native
+
+Decision 21. `if c: xs.first() else: 0` is a place of the element's type: the
+arm gives the element and stops on an empty list. Native code gave the address
+of the option. Beside nil or another option, and in a `T?` place, the arm stays
+a `T?`. The interpreter spec `interpreter_accessor_place` runs the same tables.
+Row: native_accessor_option_in_branch_unary_match_char_wrong_2026-12-24
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val ARMS_DIR = "test/fixtures/compiler/array_accessor_absent/"
+
+# A place, the statements that follow `val a: [i64] = []`, the message.
+val ARMS_STOPS = [
+    ("an arm of a binding", "    val p = if a.len() == 0: a.last() else: 0\n    print \"bad \{p\}\"\n", "last on empty array"),
+    ("an arm of a typed binding", "    val p: i64 = if a.len() == 0: a.min() else: 0\n    print \"bad \{p\}\"\n", "min on empty array"),
+    ("an arm of a match", "    val p = match a.len():\n        case 0: a.max()\n        case _: 1\n    print \"bad \{p\}\"\n", "max on empty array"),
+    ("a nested arm", "    val p = if a.len() < 5: (if a.len() == 0: a.first() else: 1) else: 2\n    print \"bad \{p\}\"\n", "first on empty array"),
+    ("an arm that is pushed", "    var b = a\n    var o: [i64] = [1]\n    o.push(if a.len() == 0: b.pop() else: 0)\n    print \"bad\"\n", "pop on empty array"),
+    ("a match with literal patterns", "    match a.first():\n        case 3: print \"bad\"\n        case _: print \"bad\"\n", "first on empty array")]
+
+describe "An array accessor in an arm, native":
+    it "reads an accessor in an arm beside a plain value as the element":
+        step("Five accessors; if, elif, match and nested arms; every place; the empty list with the other arm taken")
+        for shared in ["arms", "arms_uses"]:
+            expect(shared + ": " + native_program_output(file_read(ARMS_DIR + shared + ".spl") + "\nfn main() -> i64:\n    print all()\n    0\n", "accessor_arms")).to_equal(shared + ": " + file_read(ARMS_DIR + shared + ".txt") + "\n")
+    it "refuses an accessor beside a plain value for one type parameter":
+        step("The interpreter spec refuses the same calls; two options and an unwrapped value are accepted")
+        for method in ["pop", "first", "last", "min", "max"]:
+            expect(native_program_output("fn same<T>(a: T, b: T) -> bool: a == b\nfn main() -> i64:\n    var b = [2, 1]\n    val n = 2\n    print \"bad \{same(b." + method + "(), n)\}\"\n    0\n", "accessor_arms")).to_contain("the value of `." + method + "()` is a `T?`")
+        expect(native_program_output("fn same<T>(a: T, b: T) -> bool: a == b\nfn main() -> i64:\n    val b = [2, 1]\n    val m = b.min()\n    print \"\{same(b.first(), b.max())\} \{same(m, 1)\} \{same(b.last() ?? 0, 2)\}\"\n    0\n", "accessor_arms")).to_equal("true true false\n")
+    for (place, body, message) in ARMS_STOPS:
+        it "stops at {place}":
+            val stopped = native_program_output("fn main() -> i64:\n    val a: [i64] = []\n" + body + "    0\n", "accessor_arms")
+            expect(stopped).to_start_with("exit ")
+            expect(stopped).to_contain(message)
+            expect(stopped.contains("bad")).to_equal(false)

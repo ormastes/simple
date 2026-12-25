@@ -698,6 +698,9 @@ impl InterpreterBackendImpl:
         if has_declared_const:
             self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx)?
         var cv: Value = self.eval_expr(c.value, eval_ctx)?
+        if has_declared_const and rt_heap_ref_wellformed(c.type_) and not interp_is_uninit_marker_init(c.value):
+            if interp_is_option(cv) or interp_absent(cv):
+                cv = interp_open_into(cv, c.type_, eval_ctx, c.value.span)?
         if has_declared_const and rt_heap_ref_wellformed(c.type_) and interp_holds_float(c.type_):
             if not interp_is_uninit_marker_init(c.value):
                 cv = interp_float_place(cv, c.type_)?
@@ -754,7 +757,8 @@ impl InterpreterBackendImpl:
                 var value = self.eval_let_init(symbol.id, let_type, init, has_declared_slot, ctx)?
                 val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(let_type)
                 if has_slot_type:
-                    value = interp_open_into(value, let_type, ctx, init.span)?
+                    if not interp_is_uninit_marker_init(init):
+                        value = interp_open_into(value, let_type, ctx, init.span)?
                     match let_type.kind:
                         case HirTypeKind.Float(_):
                             if not value.is_float() and not interp_is_uninit_marker_init(init):
@@ -973,16 +977,29 @@ impl InterpreterBackendImpl:
                     case Value.Dict(entries) if holds_floats:
                         val held: Dict<text, Value> = entries
                         var out: Dict<text, Value> = {}
-                        for key in held.keys(): out[key] = interp_float_place(held[key], element)?
+                        for key in held.keys():
+                            var ev = held[key]
+                            if interp_is_option(ev):
+                                ev = interp_open_into(ev, element, ctx, init.span)?
+                            out[key] = interp_float_place(ev, element)?
+                        Ok(Value.Dict(out))
+                    case Value.Dict(entries) if interp_is_plain_slot(element, ctx):
+                        val held: Dict<text, Value> = entries
+                        var out: Dict<text, Value> = {}
+                        for key in held.keys():
+                            var ev = held[key]
+                            if interp_is_option(ev) or interp_absent(ev):
+                                ev = interp_open_into(ev, element, ctx, init.span)?
+                            out[key] = ev
                         Ok(Value.Dict(out))
                     case _: Ok(value)
             case _: Ok(value)
 
     # Refuses a literal `declared` cannot hold. True when `declared` holds
-    # narrow integers, so the caller must narrow the value it stores there.
+    # narrow integers or a `U?`, so the caller must fit the value it stores there.
     fn check_narrow_slot(value: HirExpr, declared: HirType, ctx: EvalContext) -> Result<bool, BackendError>:
         if not interp_admits_narrow_int_slot(declared):
-            return Ok(false)
+            return Ok(interp_takes_one_level_v1(declared))
         self.validate_contextual_integer_slot(value, declared, ctx)?
         Ok(true)
 
@@ -1069,20 +1086,22 @@ impl InterpreterBackendImpl:
 
     fn validate_param_args_contextual_integers(params: [HirParam], args: [HirCallArg], param_offset: i64, ctx: EvalContext) -> Result<bool, BackendError>:
         """Refuse a literal its parameter cannot hold. True when a parameter
-        has a narrow slot, so callers know an array literal needs narrowing."""
+        has a narrow slot or a `U?`, so callers fit the values to the slots."""
         val total = params.len() - param_offset
         if total <= 0 or args.len() == 0:
             return Ok(false)
         var any_narrow = false
+        var any_option = false
         var pi = 0
         while pi < total:
             val np: HirParam = params[pi + param_offset]
             if interp_admits_narrow_int_slot(np.type_):
                 any_narrow = true
                 break
+            any_option = any_option or interp_takes_one_level_v1(np.type_)
             pi = pi + 1
         if not any_narrow:
-            return Ok(false)
+            return Ok(any_option)
         var has_named = false
         var named_names: Dict<text, bool> = {}
         for raw_arg in args:

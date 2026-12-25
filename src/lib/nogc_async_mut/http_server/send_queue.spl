@@ -5,6 +5,7 @@
 # much was taken, and sends the rest. The bytes are never changed or made
 # again: over TLS they are records that are already sealed.
 
+use std.http_server.client_share.{takes_too_slowly}
 use std.nogc_async_mut.io.file_ops.{file_stat}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
 
@@ -47,10 +48,15 @@ class SendQueue:
     close_after: bool
     # Follows the buffers, read when it is needed.
     file: FileRest
+    # All bytes that the socket has taken; and since when the client is asked to
+    # hurry, with `taken` at that time.
+    taken: i64
+    hurried_since: i64
+    hurried_from: i64
 
     static fn of(bytes: [u8], now: i64) -> SendQueue:
         SendQueue(buffers: [bytes], sent: 0, total: bytes.len(), started_at: now, progress_at: now,
-            close_after: false, file: FileRest.none())
+            close_after: false, file: FileRest.none(), taken: 0, hurried_since: 0, hurried_from: 0)
 
     me add(bytes: [u8]):
         self.buffers.push(bytes)
@@ -73,6 +79,7 @@ class SendQueue:
         if count <= 0 or self.buffers.len() == 0:
             return false
         self.progress_at = now
+        self.taken = self.taken + count
         self.sent = self.sent + count
         if self.sent >= self.buffers[0].len():
             self.buffers = self.buffers.slice(1, self.buffers.len())
@@ -92,6 +99,23 @@ class SendQueue:
 
     fn is_done() -> bool:
         self.buffers.len() == 0
+
+    fn held_bytes() -> i64:
+        """Bytes in memory: a buffer stays whole until all of it is taken."""
+        var held = 0
+        for buffer in self.buffers:
+            held = held + buffer.len()
+        held
+
+    me is_slow(now: i64, timeout_ms: i64, applies: bool) -> bool:
+        """takes_too_slowly, counted from the first call with `applies`."""
+        if timeout_ms <= 0 or not applies:
+            self.hurried_since = 0
+            return false
+        if self.hurried_since == 0:
+            self.hurried_since = now
+            self.hurried_from = self.taken
+        takes_too_slowly(now - self.hurried_since, self.taken - self.hurried_from, timeout_ms)
 
     fn is_stalled(now: i64, timeout_ms: i64) -> bool:
         """The client takes nothing for `timeout_ms`, or takes the whole for too long.

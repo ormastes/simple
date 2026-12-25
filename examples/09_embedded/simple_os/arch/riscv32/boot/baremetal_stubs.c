@@ -126,6 +126,9 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#define serial_puts uart_puts
+#include "../../common/boot/baremetal_clock32.h"
+
 #include "../../common/boot/text_codepoint_runtime.h"
 
 /* n.chr(): takes the raw code point. This runtime has no empty text object, so
