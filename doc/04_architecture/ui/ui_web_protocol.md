@@ -31,10 +31,10 @@ This document specifies the wire-level protocol spoken between the Simple `ui.we
 
 | Endpoint       | Method / Upgrade | Handler (existing or forthcoming)                          | Notes |
 |----------------|------------------|------------------------------------------------------------|-------|
-| `/ui/login`    | POST             | `src/app/ui.web/server.spl` (`POST /ui/login` handler)    | Issues a signed 32-byte bearer token. Body: `{ "capability_grant": "<grant-id>" }` (v1 dev stub — full auth UX deferred). |
+| `/ui/login`    | POST             | `src/app/ui.web/server.spl` (`POST /ui/login` handler)    | Issues an origin-bound bearer token. The first call of a browser presents the login secret of the start URL, `{ "capability_grant": "<secret>" }`; it works once and also sets the session cookie (`HttpOnly`, `SameSite=Strict`). With that cookie the body may be `{}`. Every ui.web server has this route. |
 | `/ui/ws`       | WebSocket upgrade | `src/app/ui.web/ui_routes.spl`                            | Bearer-gated. Browser clients carry `Sec-WebSocket-Protocol: simple-ui, bearer.<url-encoded-token>`; non-browser clients may use `Authorization: Bearer <token>`. Query-token compatibility requires explicit `SIMPLE_UI_WEB_ALLOW_QUERY_TOKEN=1`. |
 | `/ui/resume`   | POST             | `src/app/ui.web/ui_routes.spl`                             | Resume semantics equivalent to `resume_session` message; returns `{ "session_id": "..." }`. |
-| `/api/test/*`  | (unchanged)      | `src/app/ui.test_api/handler.spl`, `PROTOCOL_VERSION=1`   | **DO NOT TOUCH.** All 18 routes remain bit-identical. |
+| `/api/test/*`  | (unchanged)      | `src/app/ui.test_api/handler.spl`, `PROTOCOL_VERSION=1`   | Routes and answers unchanged: all 18 remain bit-identical. In ui.web they are mounted only with --test-api and behind the session bearer; ui.web, ui.tui_web, ui.standalone and Simple Lab refuse a non-loopback Host and any Origin (403) before the handler. |
 
 ---
 

@@ -1,0 +1,1032 @@
+#![allow(primitive_api)] # Rows, columns and packed cells are integers and modes are flags, so that drawing allocates nothing
+# The terminal emulator: turns the bytes of a program into cells.
+#
+# Understands the xterm/VT220 subset that bash, vi, less, top, htop and tmux
+# use. Everything it reads is untrusted. Parameters, strings, counts and
+# replies have fixed bounds, and no sequence does more work than one screen.
+# Not supported on purpose: clipboard access (OSC 52), title and setting
+# reports, and window operations. A reply never contains text from the program.
+
+use std.common.term.cell.{
+    CELL_BLANK, CELL_CONTINUATION, CELL_REPLACEMENT, CELL_RGB, STYLE_DEFAULT,
+    CELL_ATTR_BOLD, CELL_ATTR_DIM, CELL_ATTR_ITALIC, CELL_ATTR_UNDERLINE, CELL_ATTR_BLINK, CELL_ATTR_INVERSE, CELL_ATTR_HIDDEN, CELL_ATTR_STRIKE,
+    style_pack, glyph_columns, glyph_with_mark, glyph_push_utf8}
+use std.common.term.grid.{CellGrid, GRID_MAX_COLS}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+
+val SCREEN_MAX_PARAMS: i64 = 32
+val SCREEN_MAX_PARAM: i64 = 65535
+val SCREEN_MAX_TITLE: i64 = 256
+val SCREEN_MAX_REPLY: i64 = 256
+
+val _ANSWER_ATTRIBUTES: [u8] = [27u8, 91u8, 63u8, 54u8, 50u8, 59u8, 50u8, 50u8, 99u8]          # ESC [ ? 62 ; 22 c
+val _ANSWER_VERSION: [u8] = [27u8, 91u8, 62u8, 49u8, 59u8, 49u8, 48u8, 59u8, 48u8, 99u8]      # ESC [ > 1 ; 10 ; 0 c
+val _ANSWER_READY: [u8] = [27u8, 91u8, 48u8, 110u8]                                           # ESC [ 0 n
+val _LONGEST_REPORT: i64 = 11                 # ESC [ ? 128 ; 256 R
+
+val PARSE_NORMAL: i64 = 0
+val PARSE_ESCAPE: i64 = 1
+val PARSE_CSI: i64 = 2                        # no parameter read yet
+val PARSE_CSI_PARAM: i64 = 3
+val PARSE_CSI_IGNORE: i64 = 4
+val PARSE_CHARSET: i64 = 5
+val PARSE_ESCAPE_SKIP: i64 = 6                # one more byte, then done
+val PARSE_ESCAPE_HASH: i64 = 7
+val PARSE_OSC: i64 = 8
+val PARSE_OSC_END: i64 = 9                    # escape inside an OSC string
+val PARSE_STRING: i64 = 10                    # DCS, SOS, PM, APC: read and dropped
+val PARSE_STRING_END: i64 = 11
+
+val _OMITTED: i64 = -1
+
+# DEC special graphics, 0x5F to 0x7E.
+val _LINE_DRAWING: [i64] = [
+    0x20, 0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0xB0, 0xB1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C,
+    0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264,
+    0x2265, 0x3C0, 0x2260, 0xA3, 0xB7]
+
+fn _zero_numbers(n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(0)
+        i = i + 1
+    out
+
+fn _zero_bytes(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _clamp(value: i64, low: i64, high: i64) -> i64:
+    if value < low: low elif value > high: high else: value
+
+struct SavedCursor:
+    row: i64
+    col: i64
+    fg: i64
+    bg: i64
+    attrs: i64
+    origin: bool
+    graphics0: bool
+    graphics1: bool
+    shifted: bool
+    wrap_next: bool
+
+fn _home() -> SavedCursor:
+    SavedCursor(row: 0, col: 0, fg: 0, bg: 0, attrs: 0, origin: false, graphics0: false, graphics1: false,
+        shifted: false, wrap_next: false)
+
+pub class TerminalScreen:
+    grid: CellGrid
+    cursor_row: i64
+    cursor_col: i64
+    wrap_next: bool                           # the last column was written; wrap before the next character
+    fg: i64
+    bg: i64
+    attrs: i64
+    top: i64                                  # scroll region, both included
+    bottom: i64
+    saved_main: SavedCursor
+    saved_alt: SavedCursor
+    main_row: i64                             # cursor row of the main screen while the alternate is shown
+    tabs: [i64]
+    last_glyph: i64                           # for REP
+    # modes
+    insert: bool
+    newline_mode: bool                        # line feed also returns to column 0
+    eager_wrap: bool                          # local shell: wrap as soon as the last column is written
+    autowrap: bool
+    origin: bool
+    cursor_visible: bool
+    application_cursor: bool
+    application_keypad: bool
+    bracketed_paste: bool
+    reverse_video: bool
+    cursor_style: i64
+    graphics0: bool                           # G0 and G1 hold the line drawing set
+    graphics1: bool
+    shifted: bool
+    # parser
+    state: i64
+    params: [i64]
+    joined: [i64]                             # 1 when a parameter follows a colon
+    param_count: i64
+    private_mark: i64
+    intermediate: i64
+    charset_slot: i64
+    utf8_left: i64
+    utf8_value: i64
+    utf8_least: i64
+    osc: [u8]
+    osc_len: i64
+    # results
+    title_bytes: [u8]
+    title_len: i64
+    title_changes: i64
+    bells: i64
+    reply: [u8]
+    reply_len: i64
+
+    static fn sized(cols: i64, rows: i64, history_max: i64) -> TerminalScreen:
+        val grid = CellGrid.sized(cols, rows, history_max)
+        val last = grid.rows - 1
+        var made = TerminalScreen(
+            grid: grid, cursor_row: 0, cursor_col: 0, wrap_next: false, fg: 0, bg: 0, attrs: 0, top: 0, bottom: last,
+            saved_main: _home(), saved_alt: _home(), main_row: 0, tabs: _zero_numbers(GRID_MAX_COLS), last_glyph: 0,
+            insert: false, newline_mode: false, eager_wrap: false, autowrap: true, origin: false,
+            cursor_visible: true, application_cursor: false, application_keypad: false, bracketed_paste: false,
+            reverse_video: false, cursor_style: 0, graphics0: false, graphics1: false, shifted: false,
+            state: PARSE_NORMAL, params: _zero_numbers(SCREEN_MAX_PARAMS), joined: _zero_numbers(SCREEN_MAX_PARAMS), param_count: 0,
+            private_mark: 0, intermediate: 0, charset_slot: 0, utf8_left: 0, utf8_value: 0, utf8_least: 0,
+            osc: _zero_bytes(SCREEN_MAX_TITLE + 2), osc_len: 0, title_bytes: _zero_bytes(SCREEN_MAX_TITLE),
+            title_len: 0, title_changes: 0, bells: 0, reply: _zero_bytes(SCREEN_MAX_REPLY), reply_len: 0)
+        made._default_tabs()
+        made
+
+    fn style() -> i64:
+        style_pack(self.fg, self.bg, self.attrs)
+
+    # Erased cells keep the background colour only.
+    fn _erase_style() -> i64:
+        style_pack(0, self.bg, 0)
+
+    me _default_tabs():
+        var i = 0
+        while i < GRID_MAX_COLS:
+            self.tabs[i] = if i % 8 == 0: 1 else: 0
+            i = i + 1
+
+    # ---------------------------------------------------------------- input
+
+    # Draw data[from .. from + n]. May stop in the middle of a sequence or of a
+    # character; the next call goes on there.
+    # A range outside `data` draws nothing: reading a byte past the end of an
+    # array gives 0 and does not stop the program.
+    me feed(data: [u8], from: i64, n: i64):
+        if from < 0 or from > data.len() or n > data.len() - from:
+            return
+        val end = from + n
+        var at = from
+        while at < end:
+            var ran = 0
+            if self.state == PARSE_NORMAL and self.utf8_left == 0:
+                ran = self._print_run(data, at, end)
+            elif self.state == PARSE_CSI_PARAM:
+                ran = self._digits(data, at, end)
+            if ran > 0:
+                at = at + ran
+            else:
+                self._byte(data[at].to_i64())
+                at = at + 1
+
+    me feed_text(s: text):
+        val data = text_to_bytes(s)
+        self.feed(data, 0, data.len())
+
+    # Fast path for plain characters. 0 when the byte needs the slow path.
+    me _print_run(data: [u8], from: i64, end: i64) -> i64:
+        val c = data[from].to_i64()
+        if c < 32 or c > 126 or self.insert or self._graphics():
+            return 0
+        self._wrap_if_due()
+        val k = self.grid.put_ascii(self.cursor_row, self.cursor_col, data, from, end, self.style())
+        self.last_glyph = data[from + k - 1].to_i64()
+        self._advance(k)
+        k
+
+    # The digits of a parameter in one go. 0 when the next byte is no digit.
+    me _digits(data: [u8], from: i64, end: i64) -> i64:
+        var at = from
+        var c = data[at].to_i64()
+        if c < 48 or c > 57 or self.intermediate != 0 or self.param_count > SCREEN_MAX_PARAMS:
+            return 0
+        val index = self.param_count - 1
+        var value = self.params[index]
+        if value < 0:
+            value = 0
+        while c >= 48 and c <= 57:
+            value = _clamp(value * 10 + c - 48, 0, SCREEN_MAX_PARAM)
+            at = at + 1
+            c = if at < end: data[at].to_i64() else: 0
+        self.params[index] = value
+        at - from
+
+    me _byte(c: i64):
+        if self.state >= PARSE_OSC:
+            self._string_byte(c)
+            return
+        if self.utf8_left > 0:
+            if (c & 0xC0) == 0x80:
+                self._utf8_next(c)
+                return
+            self.utf8_left = 0
+            self._print(CELL_REPLACEMENT)
+        if c < 32:
+            self._control(c)
+        elif self.state == PARSE_NORMAL:
+            if c < 127: self._print(self._mapped(c)) elif c > 127: self._utf8_first(c)
+        elif c == 127:
+            pass_dn
+        elif c > 127:
+            self.state = PARSE_NORMAL         # no sequence contains such a byte
+            self._utf8_first(c)
+        elif self.state == PARSE_ESCAPE:
+            self._escape(c)
+        elif self.state == PARSE_CHARSET:
+            if self.charset_slot == 0:
+                self.graphics0 = c == 48
+            elif self.charset_slot == 1:
+                self.graphics1 = c == 48
+            self.state = PARSE_NORMAL
+        elif self.state == PARSE_ESCAPE_SKIP:
+            self.state = PARSE_NORMAL
+        elif self.state == PARSE_ESCAPE_HASH:
+            self.state = PARSE_NORMAL
+            if c == 56:
+                self._alignment_pattern()
+        else:
+            self._csi_byte(c)
+
+    me _utf8_first(c: i64):
+        if c >= 0xC2 and c <= 0xDF:
+            self._utf8_begin(1, c & 31, 0x80)
+        elif c >= 0xE0 and c <= 0xEF:
+            self._utf8_begin(2, c & 15, 0x800)
+        elif c >= 0xF0 and c <= 0xF4:
+            self._utf8_begin(3, c & 7, 0x10000)
+        else:
+            self._print(CELL_REPLACEMENT)
+
+    me _utf8_begin(left: i64, value: i64, least: i64):
+        self.utf8_left = left
+        self.utf8_value = value
+        self.utf8_least = least
+
+    me _utf8_next(c: i64):
+        self.utf8_value = (self.utf8_value << 6) | (c & 63)
+        self.utf8_left = self.utf8_left - 1
+        if self.utf8_left > 0:
+            return
+        val cp = self.utf8_value
+        val bad = cp < self.utf8_least or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+        self._print(if bad: CELL_REPLACEMENT else: cp)
+
+    me _control(c: i64):
+        if c == 27:
+            self.state = PARSE_ESCAPE
+        elif c == 10 or c == 11 or c == 12:
+            if self.newline_mode:
+                self.cursor_col = 0
+            self._line_feed()
+        elif c == 13:
+            self.cursor_col = 0
+            self.wrap_next = false
+        elif c == 8:
+            if self.cursor_col > 0:
+                self.cursor_col = self.cursor_col - 1
+            self.wrap_next = false
+        elif c == 9:
+            self._tab(1)
+        elif c == 7:
+            self.bells = self.bells + 1
+        elif c == 14:
+            self.shifted = true
+        elif c == 15:
+            self.shifted = false
+        elif c == 24 or c == 26:
+            self.state = PARSE_NORMAL
+
+    # ------------------------------------------------------------- printing
+
+    fn _graphics() -> bool:
+        if self.shifted: self.graphics1 else: self.graphics0
+
+    fn _mapped(c: i64) -> i64:
+        if c >= 95 and self._graphics(): _LINE_DRAWING[c - 95] else: c
+
+    me _wrap_if_due():
+        if self.wrap_next:
+            self.wrap_next = false
+            self.grid.mark_joined(self.cursor_row)
+            self.cursor_col = 0
+            self._next_row()
+
+    me _advance(columns: i64):
+        self.cursor_col = self.cursor_col + columns
+        if self.cursor_col < self.grid.cols:
+            return
+        # The last cell was written: the row ends here now, unless the wrap
+        # that may follow marks it again.
+        self.grid.clear_joined(self.cursor_row)
+        self.cursor_col = self.grid.cols - 1
+        self.wrap_next = self.autowrap
+        if self.eager_wrap:
+            self._wrap_if_due()
+
+    me _print(cp: i64):
+        val columns = glyph_columns(cp)
+        if columns == 0:
+            self._mark(cp)
+        if columns <= 0:
+            return
+        self._wrap_if_due()
+        if columns > self.grid.cols:
+            return
+        if self.cursor_col + columns > self.grid.cols:
+            if not self.autowrap:
+                return
+            self.wrap_next = true
+            self._wrap_if_due()
+        if self.insert:
+            self.grid.insert_blanks(self.cursor_row, self.cursor_col, columns, self._erase_style())
+        self.grid.put_wide_safe(self.cursor_row, self.cursor_col, cp, columns, self.style())
+        self.last_glyph = cp
+        self._advance(columns)
+
+    # A combining mark joins the character before the cursor.
+    me _mark(cp: i64):
+        var col = if self.wrap_next: self.cursor_col else: self.cursor_col - 1
+        if col < 0:
+            return
+        if col > 0 and self.grid.glyph_at(self.cursor_row, col) == CELL_CONTINUATION:
+            col = col - 1
+        val glyph = glyph_with_mark(self.grid.glyph_at(self.cursor_row, col), cp)
+        self.grid.put(self.cursor_row, col, glyph, self.grid.style_at(self.cursor_row, col))
+
+    # A line feed of the program. It leaves the join mark alone, except on the
+    # region's last row: there it scrolls, and that row moves away from the
+    # row that continued it.
+    me _line_feed():
+        if self.cursor_row == self.bottom:
+            self.grid.clear_joined(self.bottom)
+        self._next_row()
+
+    me _next_row():
+        self.wrap_next = false
+        if self.cursor_row == self.bottom:
+            self.grid.scroll_up(self.top, self.bottom, 1, self._erase_style(), true)
+        elif self.cursor_row < self.grid.rows - 1:
+            self.cursor_row = self.cursor_row + 1
+
+    me _reverse_line_feed():
+        self.wrap_next = false
+        if self.cursor_row == self.top:
+            self.grid.scroll_down(self.top, self.bottom, 1, self._erase_style())
+        elif self.cursor_row > 0:
+            self.cursor_row = self.cursor_row - 1
+
+    me _tab(count: i64):
+        var left = _clamp(count, 0, self.grid.cols)
+        while left > 0 and self.cursor_col < self.grid.cols - 1:
+            self.cursor_col = self.cursor_col + 1
+            if self.tabs[self.cursor_col] == 1:
+                left = left - 1
+
+    me _back_tab(count: i64):
+        var left = _clamp(count, 0, self.grid.cols)
+        self.wrap_next = false
+        while left > 0 and self.cursor_col > 0:
+            self.cursor_col = self.cursor_col - 1
+            if self.tabs[self.cursor_col] == 1:
+                left = left - 1
+
+    # ----------------------------------------------------- escape sequences
+
+    me _escape(c: i64):
+        self.state = PARSE_NORMAL
+        match c:
+            case 91:                          # [
+                self.state = PARSE_CSI
+                self.param_count = 0
+                self.private_mark = 0
+                self.intermediate = 0
+            case 93:                          # ]
+                self.state = PARSE_OSC
+                self.osc_len = 0
+            case 80 | 88 | 94 | 95: self.state = PARSE_STRING   # P X ^ _
+            case 40 | 41 | 42 | 43:           # ( ) * +
+                self.charset_slot = c - 40
+                self.state = PARSE_CHARSET
+            case 35: self.state = PARSE_ESCAPE_HASH
+            case 32 | 37 | 45 | 46 | 47: self.state = PARSE_ESCAPE_SKIP
+            case 55: self._save_cursor()
+            case 56: self._restore_cursor()
+            case 61: self.application_keypad = true
+            case 62: self.application_keypad = false
+            case 68: self._line_feed()
+            case 69:
+                self.cursor_col = 0
+                self._line_feed()
+            case 72: self.tabs[self.cursor_col] = 1
+            case 77: self._reverse_line_feed()
+            case 90: self._answer(_ANSWER_ATTRIBUTES)
+            case 99: self.reset()
+            case _: pass_dn
+
+    me _save_cursor():
+        val now = SavedCursor(row: self.cursor_row, col: self.cursor_col, fg: self.fg, bg: self.bg,
+            attrs: self.attrs, origin: self.origin, graphics0: self.graphics0, graphics1: self.graphics1,
+            shifted: self.shifted, wrap_next: self.wrap_next)
+        if self.grid.alt:
+            self.saved_alt = now
+        else:
+            self.saved_main = now
+
+    me _restore_cursor():
+        val was = if self.grid.alt: self.saved_alt else: self.saved_main
+        # A saved row can lie outside a region that was set later. With origin
+        # mode the cursor lives inside the region, and a report counts from its top.
+        self.cursor_row = if was.origin: _clamp(was.row, self.top, self.bottom) else: _clamp(was.row, 0, self.grid.rows - 1)
+        self.cursor_col = _clamp(was.col, 0, self.grid.cols - 1)
+        self.fg = was.fg
+        self.bg = was.bg
+        self.attrs = was.attrs
+        self.origin = was.origin
+        self.graphics0 = was.graphics0
+        self.graphics1 = was.graphics1
+        self.shifted = was.shifted
+        self.wrap_next = was.wrap_next and self.cursor_col == self.grid.cols - 1
+
+    # Everything but the scrollback, the title and pending replies.
+    me reset():
+        self.grid.use_alternate(false, STYLE_DEFAULT)
+        self.soft_reset()
+        self.reverse_video = false
+        self.newline_mode = false
+        self.bracketed_paste = false
+        self.saved_alt = _home()
+        self._default_tabs()
+        self.cursor_row = 0
+        self.cursor_col = 0
+        self._erase_rows(0, self.grid.rows - 1)
+
+    me soft_reset():
+        self.fg = 0
+        self.bg = 0
+        self.attrs = 0
+        self.top = 0
+        self.bottom = self.grid.rows - 1
+        self.wrap_next = false
+        self.insert = false
+        self.autowrap = true
+        self.origin = false
+        self.cursor_visible = true
+        self.application_cursor = false
+        self.application_keypad = false
+        self.cursor_style = 0
+        self.graphics0 = false
+        self.graphics1 = false
+        self.shifted = false
+        self.saved_main = _home()
+
+    # The program is gone, perhaps in the middle of a sequence. Its text stays;
+    # its modes, colours, title and screen must not touch what is shown next.
+    me end_program():
+        self.state = PARSE_NORMAL
+        self.utf8_left = 0
+        if self.grid.alt:
+            self._alternate(false)
+            self._restore_cursor()
+        self.soft_reset()
+        self.reverse_video = false
+        self.newline_mode = false
+        self.bracketed_paste = false
+        self.reply_len = 0
+        self.title_len = 0
+        if self.cursor_col > 0:
+            self.feed_text("\r\n")
+        self.grid.touch_all()
+
+    me _alignment_pattern():
+        # One span per row: three bytes must not cost a loop over every cell.
+        var row = 0
+        while row < self.grid.rows:
+            self.grid.fill_row(row, 69, STYLE_DEFAULT)
+            row = row + 1
+        self.top = 0
+        self.bottom = self.grid.rows - 1
+        self._move_to(0, 0)
+
+    # ------------------------------------------------------------ OSC, DCS
+
+    me _string_byte(c: i64):
+        val osc = self.state == PARSE_OSC or self.state == PARSE_OSC_END
+        val ending = self.state == PARSE_OSC_END or self.state == PARSE_STRING_END
+        if ending:
+            # ESC \ ends the string; any other escape ends it and counts itself.
+            if osc and c == 92:
+                self._osc_done()
+            self.state = PARSE_NORMAL
+            if c != 92:
+                self.state = PARSE_ESCAPE
+                self._byte(c)
+        elif c == 27:
+            self.state = if osc: PARSE_OSC_END else: PARSE_STRING_END
+        elif c == 24 or c == 26:
+            self.state = PARSE_NORMAL
+        elif osc and c == 7:
+            self.state = PARSE_NORMAL
+            self._osc_done()
+        elif osc and self.osc_len < self.osc.len():
+            self.osc[self.osc_len] = c.to_u8()
+            self.osc_len = self.osc_len + 1
+
+    # Only "0;title" and "2;title" do something.
+    me _osc_done():
+        if self.osc_len < 2 or self.osc[1] != 59u8 or (self.osc[0] != 48u8 and self.osc[0] != 50u8):
+            return
+        self.title_len = self.osc_len - 2
+        var i = 0
+        while i < self.title_len:
+            self.title_bytes[i] = self.osc[i + 2]
+            i = i + 1
+        self.title_changes = self.title_changes + 1
+
+    # The title for display: printable characters only, no control or
+    # direction characters, invalid bytes as "?".
+    fn title() -> text:
+        var probe = TerminalTitle(value: 0, left: 0, least: 0, out: [])
+        var i = 0
+        while i < self.title_len:
+            probe.take(self.title_bytes[i].to_i64())
+            i = i + 1
+        bytes_to_text(probe.out)
+
+    # -------------------------------------------------------------- replies
+
+    # Replies wait here until the owner sends them. When the program asks
+    # faster than that, the reply is dropped. Nothing is allocated for a reply:
+    # compiled code would keep it, and the program decides how many it wants.
+    me _answer(reply: [u8]):
+        if reply.len() > self.reply.len() - self.reply_len:
+            return
+        var i = 0
+        while i < reply.len():
+            self._answer_byte(reply[i].to_i64())
+            i = i + 1
+
+    # True while an escape sequence, a control string or a character of
+    # several bytes is not finished: the next byte is not plain text yet.
+    # The server controls this (an unterminated ESC P keeps it true for ever):
+    # never wait for it to become false.
+    fn mid_sequence() -> bool:
+        self.state != PARSE_NORMAL or self.utf8_left > 0
+
+    # The replies that wait, handed over once. The caller sends them to the
+    # program. This makes one list per call that has something to hand over.
+    me take_reply() -> [u8]:
+        if self.reply_len == 0:
+            return []
+        val out = self.reply[0:self.reply_len]
+        self.reply_len = 0
+        out
+
+    me _answer_byte(c: i64):
+        self.reply[self.reply_len] = c.to_u8()
+        self.reply_len = self.reply_len + 1
+
+    me _answer_number(n: i64):
+        if n >= 10:
+            self._answer_number(n / 10)
+        self._answer_byte(48 + n % 10)
+
+    # ------------------------------------------------------------------ CSI
+
+    me _csi_byte(c: i64):
+        if c >= 64:
+            val ignore = self.state == PARSE_CSI_IGNORE
+            self.state = PARSE_NORMAL
+            if not ignore:
+                self._csi_done(c)
+        elif self.state == PARSE_CSI_IGNORE:
+            pass_dn
+        elif c >= 60:                         # < = > ?
+            if self.state == PARSE_CSI and self.private_mark == 0 and self.intermediate == 0:
+                self.private_mark = c
+            else:
+                self.state = PARSE_CSI_IGNORE
+        elif c >= 48:
+            if self.intermediate != 0:
+                self.state = PARSE_CSI_IGNORE
+            else:
+                self._csi_param(c)
+        elif self.intermediate == 0:
+            self.intermediate = c
+        else:
+            self.state = PARSE_CSI_IGNORE
+
+    me _csi_param(c: i64):
+        if self.state == PARSE_CSI:
+            self.state = PARSE_CSI_PARAM
+            self.param_count = 1
+            self.params[0] = _OMITTED
+            self.joined[0] = 0
+        if c >= 58:                           # : ;
+            # Counts one past the limit, so that later digits are dropped too.
+            if self.param_count <= SCREEN_MAX_PARAMS:
+                self.param_count = self.param_count + 1
+            if self.param_count <= SCREEN_MAX_PARAMS:
+                self.params[self.param_count - 1] = _OMITTED
+                self.joined[self.param_count - 1] = if c == 58: 1 else: 0
+            return
+        if self.param_count > SCREEN_MAX_PARAMS:
+            return
+        val at = self.param_count - 1
+        val so_far = if self.params[at] < 0: 0 else: self.params[at]
+        self.params[at] = _clamp(so_far * 10 + c - 48, 0, SCREEN_MAX_PARAM)
+
+    fn _given() -> i64:
+        if self.param_count > SCREEN_MAX_PARAMS: SCREEN_MAX_PARAMS else: self.param_count
+
+    # A parameter, or `missing` when it was left out.
+    fn _param(index: i64, missing: i64) -> i64:
+        if index >= self._given() or self.params[index] < 0: missing else: self.params[index]
+
+    # A count: left out and 0 both mean 1.
+    fn _count(index: i64) -> i64:
+        val n = self._param(index, 1)
+        if n == 0: 1 else: n
+
+    me _csi_done(c: i64):
+        if self.intermediate != 0:
+            if self.intermediate == 33 and c == 112 and self.private_mark == 0:
+                self.soft_reset()
+            elif self.intermediate == 32 and c == 113 and self.private_mark == 0:
+                self.cursor_style = _clamp(self._param(0, 0), 0, 6)
+            return
+        if self.private_mark == 63:
+            self._csi_private(c)
+        elif self.private_mark == 62:
+            if c == 99:
+                self._answer(_ANSWER_VERSION)
+        elif self.private_mark == 0:
+            self._csi_plain(c)
+
+    me _csi_private(c: i64):
+        match c:
+            case 104: self._set_modes(true)
+            case 108: self._set_modes(false)
+            case 74: self._erase_display()
+            case 75: self._erase_line()
+            case 110:
+                if self._param(0, 0) == 6:
+                    self._report_cursor(true)
+            case _: pass_dn
+
+    me _set_modes(on: bool):
+        var i = 0
+        while i < self._given():
+            self._set_mode(self._param(i, 0), on)
+            i = i + 1
+
+    me _set_mode(mode: i64, on: bool):
+        match mode:
+            case 1: self.application_cursor = on
+            case 5:
+                if self.reverse_video != on:
+                    self.reverse_video = on
+                    self.grid.touch_all()
+            case 6:
+                self.origin = on
+                self._move_to(0, 0)
+            case 7:
+                self.autowrap = on
+                self.wrap_next = false
+            case 25: self.cursor_visible = on
+            case 47 | 1047: self._alternate(on)
+            case 1048:
+                if on: self._save_cursor() else: self._restore_cursor()
+            case 1049:
+                if on and not self.grid.alt:
+                    self._save_cursor()
+                    self._alternate(true)
+                elif self.grid.alt and not on:
+                    self._alternate(false)
+                    self._restore_cursor()
+            case 2004: self.bracketed_paste = on
+            case _: pass_dn
+
+    me _alternate(on: bool):
+        if on == self.grid.alt:
+            return
+        if on:
+            self.main_row = self.cursor_row
+        self.grid.use_alternate(on, self._erase_style())
+        self.wrap_next = false
+
+    me _csi_plain(c: i64):
+        match c:
+            case 109: self._sgr()
+            case 72 | 102: self._move_to(self._count(0) - 1, self._count(1) - 1)
+            case 65: self._move_rows(0 - self._count(0))
+            case 66 | 101: self._move_rows(self._count(0))
+            case 67 | 97: self._move_col(self.cursor_col + self._count(0))
+            case 68: self._move_col(self.cursor_col - self._count(0))
+            case 69:
+                self._move_rows(self._count(0))
+                self._move_col(0)
+            case 70:
+                self._move_rows(0 - self._count(0))
+                self._move_col(0)
+            case 71 | 96: self._move_col(self._count(0) - 1)
+            case 100: self._move_to(self._count(0) - 1, self.cursor_col)
+            case 73: self._tab(self._count(0))
+            case 90: self._back_tab(self._count(0))
+            case 74: self._erase_display()
+            case 75: self._erase_line()
+            case 76:
+                if self.cursor_row >= self.top and self.cursor_row <= self.bottom:
+                    self.grid.scroll_down(self.cursor_row, self.bottom, self._count(0), self._erase_style())
+                    self._move_col(0)
+            case 77:
+                if self.cursor_row >= self.top and self.cursor_row <= self.bottom:
+                    # The last row of the region moves away from the row below it.
+                    self.grid.clear_joined(self.bottom)
+                    self.grid.scroll_up(self.cursor_row, self.bottom, self._count(0), self._erase_style(), false)
+                    self._move_col(0)
+            case 64:
+                self.wrap_next = false
+                self.grid.insert_blanks(self.cursor_row, self.cursor_col, self._count(0), self._erase_style())
+            case 80:
+                self.wrap_next = false
+                self.grid.delete_cells(self.cursor_row, self.cursor_col, self._count(0), self._erase_style())
+            case 88:
+                self.wrap_next = false
+                val to = _clamp(self.cursor_col + self._count(0), 0, self.grid.cols)
+                self.grid.erase(self.cursor_row, self.cursor_col, to, self._erase_style())
+            case 83:
+                self.grid.clear_joined(self.bottom)
+                self.grid.scroll_up(self.top, self.bottom, self._count(0), self._erase_style(), true)
+            case 84:
+                if self._given() <= 1:
+                    self.grid.scroll_down(self.top, self.bottom, self._count(0), self._erase_style())
+            case 98: self._repeat(self._count(0))
+            case 114: self._set_region()
+            case 115: self._save_cursor()
+            case 117: self._restore_cursor()
+            case 104: self._set_ansi_modes(true)
+            case 108: self._set_ansi_modes(false)
+            case 103:
+                if self._param(0, 0) == 0:
+                    self.tabs[self.cursor_col] = 0
+                elif self._param(0, 0) == 3:
+                    self._clear_tabs()
+            case 110:
+                if self._param(0, 0) == 5:
+                    self._answer(_ANSWER_READY)
+                elif self._param(0, 0) == 6:
+                    self._report_cursor(false)
+            case 99:
+                if self._param(0, 0) == 0:
+                    self._answer(_ANSWER_ATTRIBUTES)
+            case _: pass_dn
+
+    # ESC [ row ; column R, with a question mark when the question had one.
+    me _report_cursor(marked: bool):
+        if self.reply.len() - self.reply_len < _LONGEST_REPORT:
+            return
+        self._answer_byte(27)
+        self._answer_byte(91)
+        if marked:
+            self._answer_byte(63)
+        self._answer_number((if self.origin: self.cursor_row - self.top else: self.cursor_row) + 1)
+        self._answer_byte(59)
+        self._answer_number(self.cursor_col + 1)
+        self._answer_byte(82)
+
+    me _set_ansi_modes(on: bool):
+        var i = 0
+        while i < self._given():
+            if self._param(i, 0) == 4:
+                self.insert = on
+            elif self._param(i, 0) == 20:
+                self.newline_mode = on
+            i = i + 1
+
+    me _clear_tabs():
+        var i = 0
+        while i < GRID_MAX_COLS:
+            self.tabs[i] = 0
+            i = i + 1
+
+    # Repeat the last character, at most to the end of the row.
+    me _repeat(count: i64):
+        if self.last_glyph == 0:
+            return
+        var left = _clamp(count, 0, self.grid.cols - self.cursor_col)
+        while left > 0:
+            self._print(self.last_glyph)
+            left = left - 1
+
+    # --------------------------------------------------------------- cursor
+
+    # Rows count from the top of the scroll region in origin mode.
+    me _move_to(row: i64, col: i64):
+        self.wrap_next = false
+        if self.origin:
+            self.cursor_row = _clamp(self.top + row, self.top, self.bottom)
+        else:
+            self.cursor_row = _clamp(row, 0, self.grid.rows - 1)
+        self.cursor_col = _clamp(col, 0, self.grid.cols - 1)
+
+    me _move_col(col: i64):
+        self.wrap_next = false
+        self.cursor_col = _clamp(col, 0, self.grid.cols - 1)
+
+    # Stops at the scroll region when it starts inside it.
+    me _move_rows(by: i64):
+        self.wrap_next = false
+        val low = if self.cursor_row >= self.top: self.top else: 0
+        val high = if self.cursor_row <= self.bottom: self.bottom else: self.grid.rows - 1
+        self.cursor_row = _clamp(self.cursor_row + by, low, high)
+
+    me _set_region():
+        val top = self._count(0) - 1
+        val last = self._param(1, 0)
+        val bottom = if last == 0 or last > self.grid.rows: self.grid.rows - 1 else: last - 1
+        if top < bottom:
+            self.top = top
+            self.bottom = bottom
+            self._move_to(0, 0)
+
+    # -------------------------------------------------------------- erasing
+
+    me _erase_rows(from: i64, to: i64):
+        var row = from
+        while row <= to:
+            self.grid.erase(row, 0, self.grid.cols, self._erase_style())
+            row = row + 1
+
+    # Where erasing to the right starts. With a wrap due the cursor stands behind
+    # the last column, so that column is kept, as tmux does; xterm erases it.
+    fn _erase_from() -> i64:
+        if self.wrap_next: self.grid.cols else: self.cursor_col
+
+    me _erase_display():
+        val what = self._param(0, 0)
+        if what == 0:
+            self.grid.erase(self.cursor_row, self._erase_from(), self.grid.cols, self._erase_style())
+            self._erase_rows(self.cursor_row + 1, self.grid.rows - 1)
+        elif what == 1:
+            self._erase_rows(0, self.cursor_row - 1)
+            self.grid.erase(self.cursor_row, 0, self.cursor_col + 1, self._erase_style())
+        elif what == 2:
+            self._erase_rows(0, self.grid.rows - 1)
+        elif what == 3:
+            self.grid.clear_history()
+
+    me _erase_line():
+        val what = self._param(0, 0)
+        if what == 0:
+            self.grid.erase(self.cursor_row, self._erase_from(), self.grid.cols, self._erase_style())
+        elif what == 1:
+            self.grid.erase(self.cursor_row, 0, self.cursor_col + 1, self._erase_style())
+        elif what == 2:
+            self.grid.erase(self.cursor_row, 0, self.grid.cols, self._erase_style())
+
+    # --------------------------------------------------------------- colour
+
+    me _sgr():
+        if self.param_count == 0:
+            self._sgr_one(0, false)
+            return
+        var i = 0
+        while i < self._given():
+            val p = self._param(i, 0)
+            if p == 38 or p == 48 or p == 58:
+                i = self._extended_colour(p, i)
+            else:
+                val underline_off = p == 4 and i + 1 < self._given() and self.joined[i + 1] == 1 and
+                    self._param(i + 1, 0) == 0
+                self._sgr_one(p, underline_off)
+                i = self._after_joined(i + 1)
+
+    fn _after_joined(from: i64) -> i64:
+        var i = from
+        while i < self._given() and self.joined[i] == 1:
+            i = i + 1
+        i
+
+    # 38;5;n  38;2;r;g;b  38:5:n  38:2:r:g:b  38:2:space:r:g:b
+    # Returns the index of the next parameter.
+    me _extended_colour(which: i64, at: i64) -> i64:
+        val colon = at + 1 < self._given() and self.joined[at + 1] == 1
+        val kind = self._param(at + 1, 0)
+        val next = if colon: self._after_joined(at + 1) elif kind == 5: at + 3 elif kind == 2: at + 5 else: at + 2
+        var first = at + 2
+        if colon and kind == 2 and next - at >= 6:
+            first = at + 3
+        var colour = -1
+        if kind == 5 and first < next and first < self._given() and self._param(first, 0) < 256:
+            colour = 1 + self._param(first, 0)
+        elif kind == 2 and first + 3 <= next and first + 3 <= self._given():
+            val r = self._param(first, 0)
+            val g = self._param(first + 1, 0)
+            val b = self._param(first + 2, 0)
+            if r < 256 and g < 256 and b < 256:
+                colour = CELL_RGB | (r << 16) | (g << 8) | b
+        if colour >= 0 and which == 38:
+            self.fg = colour
+        elif colour >= 0 and which == 48:
+            self.bg = colour
+        next
+
+    me _sgr_one(p: i64, underline_off: bool):
+        if p >= 30 and p <= 37:
+            self.fg = p - 29
+        elif p >= 40 and p <= 47:
+            self.bg = p - 39
+        elif p >= 90 and p <= 97:
+            self.fg = p - 81
+        elif p >= 100 and p <= 107:
+            self.bg = p - 91
+        else:
+            match p:
+                case 0:
+                    self.fg = 0
+                    self.bg = 0
+                    self.attrs = 0
+                case 1: self._attr(CELL_ATTR_BOLD, true)
+                case 2: self._attr(CELL_ATTR_DIM, true)
+                case 3: self._attr(CELL_ATTR_ITALIC, true)
+                case 4: self._attr(CELL_ATTR_UNDERLINE, not underline_off)
+                case 5 | 6: self._attr(CELL_ATTR_BLINK, true)
+                case 7: self._attr(CELL_ATTR_INVERSE, true)
+                case 8: self._attr(CELL_ATTR_HIDDEN, true)
+                case 9: self._attr(CELL_ATTR_STRIKE, true)
+                case 21: self._attr(CELL_ATTR_UNDERLINE, true)
+                case 22: self._attr(CELL_ATTR_BOLD | CELL_ATTR_DIM, false)
+                case 23: self._attr(CELL_ATTR_ITALIC, false)
+                case 24: self._attr(CELL_ATTR_UNDERLINE, false)
+                case 25: self._attr(CELL_ATTR_BLINK, false)
+                case 27: self._attr(CELL_ATTR_INVERSE, false)
+                case 28: self._attr(CELL_ATTR_HIDDEN, false)
+                case 29: self._attr(CELL_ATTR_STRIKE, false)
+                case 39: self.fg = 0
+                case 49: self.bg = 0
+                case _: pass_dn
+
+    me _attr(bits: i64, on: bool):
+        self.attrs = if on: self.attrs | bits else: self.attrs & (255 - bits)
+
+    # ----------------------------------------------------------------- size
+
+    me resize(cols: i64, rows: i64):
+        val main_row = if self.grid.alt: self.main_row else: self.cursor_row
+        self.grid.resize(cols, rows, main_row, self.cursor_row)
+        val gone = if self.grid.alt: self.grid.gone_alt else: self.grid.gone_main
+        self.cursor_row = _clamp(self.cursor_row - gone, 0, self.grid.rows - 1)
+        self.main_row = _clamp(main_row - self.grid.gone_main, 0, self.grid.rows - 1)
+        self.saved_main.row = _clamp(self.saved_main.row - self.grid.gone_main, 0, self.grid.rows - 1)
+        self.saved_alt.row = _clamp(self.saved_alt.row - self.grid.gone_alt, 0, self.grid.rows - 1)
+        self.cursor_col = _clamp(self.cursor_col, 0, self.grid.cols - 1)
+        self.wrap_next = false
+        self.top = 0
+        self.bottom = self.grid.rows - 1
+
+# Collects the displayable part of a title.
+class TerminalTitle:
+    value: i64
+    left: i64
+    least: i64
+    out: [u8]
+
+    me take(c: i64):
+        if self.left > 0:
+            if (c & 0xC0) == 0x80:
+                self.value = (self.value << 6) | (c & 63)
+                self.left = self.left - 1
+                if self.left == 0:
+                    self._emit()
+                return
+            self.left = 0
+            self.out.push(63u8)
+        if c < 0x80:
+            self.value = c
+            self.least = 0
+            self._emit()
+        elif c >= 0xC2 and c <= 0xDF:
+            self._begin(1, c & 31, 0x80)
+        elif c >= 0xE0 and c <= 0xEF:
+            self._begin(2, c & 15, 0x800)
+        elif c >= 0xF0 and c <= 0xF4:
+            self._begin(3, c & 7, 0x10000)
+        else:
+            self.out.push(63u8)
+
+    me _begin(left: i64, value: i64, least: i64):
+        self.left = left
+        self.value = value
+        self.least = least
+
+    me _emit():
+        val cp = self.value
+        val shown = cp >= self.least and glyph_columns(cp) >= 0 and cp <= 0x10FFFF and
+            (cp < 0xD800 or cp > 0xDFFF)
+        glyph_push_utf8(self.out, if shown: cp else: 63)
+
+export TerminalScreen, SCREEN_MAX_PARAMS, SCREEN_MAX_PARAM, SCREEN_MAX_TITLE, SCREEN_MAX_REPLY

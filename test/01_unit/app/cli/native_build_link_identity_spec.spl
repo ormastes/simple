@@ -1,11 +1,13 @@
 use std.spec
 use std.nogc_sync_mut.io_runtime.{env_set, env_get_nullable}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
 use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, file_write, file_read}
 use app.io.time_ops.{time_now_unix_micros}
 use app.cli.native_build_warm_receipt.{native_build_link_identity_v1}
 use compiler.driver.cache.native_build_environment_identity.{NATIVE_BUILD_LINK_FIELDS_V1,
     NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1, NATIVE_BUILD_FOREIGN_TOOL_FIELDS_V1,
     native_build_unlisted_environment_field_v1, native_build_module_environment_field_allowed_v1}
+use compiler.driver.driver_build.incremental.{native_build_tool_content_sha256_v1, native_build_tool_digest_table_v1}
 
 val ARGS: [text] = ["--entry", "a.spl", "-o", "out"]
 
@@ -117,5 +119,30 @@ describe "native build link identity":
         expect(names.len() > 100).to_equal(true)
         expect(native_build_unlisted_environment_field_v1("SIMPLE_NATIVE_LIBRARY_UNITS")).to_equal(true)
         expect(native_build_unlisted_environment_field_v1("SIMPLE_LINKER")).to_equal(false)
+        # Names and log files of a run: new for each run, so they must not refuse a reuse.
+        for name in ["SIMPLE_EVIDENCE_RUN_ID", "SIMPLE_BUILD_ID", "SIMPLE_BUILD_PROGRESS_SNAPSHOT"]:
+            expect(native_build_unlisted_environment_field_v1(name)).to_equal(false)
+        # A time limit, the lint cache, a test filter and the place of the digest memo change no byte.
+        for name in ["SIMPLE_TIMEOUT_SECONDS", "SIMPLE_LINT_CACHE", "SIMPLE_TEST_FILTER", "SIMPLE_BIN_FP_CACHE_DIR",
+                "SIMPLE_WARM_LINK_INPUT_STAT_MEMO"]:
+            expect(native_build_unlisted_environment_field_v1(name)).to_equal(false)
         # Host facts and test hooks of the source inventory, not build settings.
         expect(unknown.sorted()).to_equal(["CI", "SCV_FAULT_AFTER", "SCV_FORCE_FALLBACK"])
+
+    it "hashes a tool once within one key and again for the next key":
+        val root = runtime_fixture()
+        val tool = root + "/provider/tool"
+        expect(file_write(tool, "one")).to_equal(true)
+        val one = native_build_tool_content_sha256_v1(tool)
+        expect(one.len()).to_equal(64)
+        native_build_tool_digest_table_v1(true)
+        expect(native_build_tool_content_sha256_v1(tool)).to_equal(one)
+        expect(file_write(tool, "two")).to_equal(true)
+        # Compiled code has no such table: its memo on disk compares the file each time.
+        expect(native_build_tool_content_sha256_v1(tool) == one).to_equal(not process_runtime_is_aot_native_v1())
+        native_build_tool_digest_table_v1(true)
+        val two = native_build_tool_content_sha256_v1(tool)
+        expect(two).to_not_equal(one)
+        expect(file_write(tool, "three")).to_equal(true)
+        native_build_tool_digest_table_v1(false)
+        expect(native_build_tool_content_sha256_v1(tool)).to_not_equal(two)

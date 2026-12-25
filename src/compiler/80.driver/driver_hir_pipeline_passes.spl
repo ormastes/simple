@@ -27,6 +27,7 @@ use compiler.semantics.resolve.{resolve_methods, resolve_methods_quiet, resolve_
 use compiler.semantics.critical_alloc_closure.{CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES, critical_alloc_nodes_from_hir_v1, critical_alloc_closure_check_v1, critical_alloc_format_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
+use compiler.semantics.param_write.write_without_mut_v1.{ParamWriteCensusV1}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use compiler.driver.driver_safety_severity.{
@@ -42,7 +43,7 @@ use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use compiler.driver.driver_pass_receipt.{PassReceipt, record_pass_receipt}
 use compiler.common.cache.reverse_reference_facts.{reverse_reference_module_begin_v1,
     reverse_reference_module_seal_v1, reverse_reference_module_publish_v1,
-    reverse_reference_module_abort_v1}
+    reverse_reference_module_abort_v1, reverse_reference_note_scope_v1}
 
 impl CompilerDriver:
     fn resolve_methods_impl() -> (CompileContext, bool):
@@ -275,6 +276,25 @@ pub fn run_fn_value_typecheck_gate_pass(
         print_gate_warnings_v1(name, receipt.warnings)
     out
 
+pub fn run_param_write_pass(ctx: CompileContext, hir_modules: Dict<text, HirModule>):
+    """W-PARAM-WRITE-NO-MUT over all modules of the run; it fails nothing."""
+    var census = ParamWriteCensusV1.empty()
+    var texts: Dict<text, text> = {}
+    for source in ctx.sources: texts[source.module_name] = source.content
+    for name in hir_modules.keys(): census.add(hir_modules[name], texts[name] ?? "")
+    publish_param_writes(ctx, census)
+
+pub fn publish_param_writes(ctx: CompileContext, census: ParamWriteCensusV1):
+    val lines = census.lines()
+    for line in lines: ctx.add_warning(line)
+    for line in printed_param_writes(lines, mir_verify_warning_cap()): eprint(line)
+
+fn printed_param_writes(lines: [text], cap: i64) -> [text]:
+    """What one run prints: the first `cap` lines, then how many are left out."""
+    if lines.len() <= cap: return lines
+    val rest = "[W-PARAM-WRITE-NO-MUT] {lines.len() - cap} more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit"
+    lines.slice(0, cap) + [rest]
+
 pub fn run_safety_warn_pass(ctx: CompileContext,
         hir_modules: Dict<text, HirModule>) -> [text]:
     # Keep the existing warning-phase downgrade and shared transfer policy.
@@ -327,6 +347,7 @@ fn hir_pass_scope_skipped_v1(skip_list: text, pass_name: text) -> bool:
 
 # SIMPLE_HIR_SEMANTIC_PASS_TRACE=1 prints the module entering each scoped pass,
 # so the last line before E-HIR-VISIT-UNHANDLED names the failing module.
+# `pass_name`: pass a literal, the pointer is kept without a copy.
 fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
     if not hir_semantic_pass_scope_enabled_v1(): return false
     if (env_get("SIMPLE_HIR_SEMANTIC_PASS_TRACE") ?? "") == "1":
@@ -335,6 +356,7 @@ fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         eprint("[hir-pass-scope] WARNING transient scope refused; running {pass_name} UNSCOPED, arena retained: module={name}")
         return false
+    reverse_reference_note_scope_v1(pass_name)
     true
 
 # Promotion stays in the frame that owns the receipt (a struct passed by value
@@ -352,6 +374,10 @@ fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
     if not _hir_pass_scope_open_v1("typecheck", name):
         return collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
     val reverse_token = reverse_reference_module_begin_v1()
+    if reverse_token < 0:
+        val ended_unbatched = transient_scope_end()
+        _hir_pass_scope_failed_v1("typecheck", name, false, false, ended_unbatched)
+        return collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
     val receipt: HirTypecheckReceiptV1 = collect_module_typecheck_receipt_v1(
         name, module, severity, collect_signatures, script_mode, project_modules)
     val paused = transient_scope_pause()
@@ -377,6 +403,10 @@ fn _fn_value_receipt_scoped_v1(name: text, module: HirModule,
     if not _hir_pass_scope_open_v1("typecheck_fn_value", name):
         return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val reverse_token = reverse_reference_module_begin_v1()
+    if reverse_token < 0:
+        val ended_unbatched = transient_scope_end()
+        _hir_pass_scope_failed_v1("typecheck_fn_value", name, false, false, ended_unbatched)
+        return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val paused = transient_scope_pause()
     val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and

@@ -3,9 +3,13 @@
 Status: OPEN. `run` has a source fix: the Stage 2 of 92c632e24ed runs a `std`
 program from another directory and from a Git project with `SIMPLE_ASSET_ROOT`
 set to the rc.82 linux-aarch64 package; rc.82 itself fails in both.
-`native-build` has a source fix with seed-run specs only; it needs a rebuilt
-compiler and a newly assembled SDK to verify. No published package has either
-fix. Found 2026-12-23.
+`native-build` (#20539, and #20560 for the default closure route) is verified on an
+installed package (2026-12-25): with a compiler built
+from the local commit 58302380f35, which carries both fixes,
+`test-installed-package.shs` builds and runs a library program in a
+Git project (unpublished linux-x86_64 test package), so that test no longer accepts
+a failure here. No published package has either fix yet; this record stays open until
+one does. Found 2026-12-23.
 
 Project: a Git repository holding only `src/p.spl` (prints a line) and
 `src/s.spl` (`use std.common.string_core.{*}`), both committed. Measured with
@@ -42,11 +46,11 @@ from the executable.
 The package is a second source authority with the same checks, not an exemption
 (`src/compiler/80.driver/driver_build/package_stdlib_authority_v1.spl`):
 
-- The SDK ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
-  `simple.sdn` below `src/lib`. Its own sha256 is the package identity.
-- Only listed files below `<package>/src/lib/` are admitted, with content and
-  `__init__.spl` policy checks. Symlinks, `..`, `src/app` and `src/compiler`
-  are refused. Each directory below the package root must be a real one, which
+- Every package ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
+  `simple.sdn` below `src/lib` and `src/compiler/00.common`, and of
+  `src/compiler/__init__.spl` if it is shipped. Its own sha256 is the package identity.
+- Only listed files are admitted, with content and `__init__.spl` policy checks.
+  Symlinks, `..`, `src/app` and the rest of `src/compiler` are refused. Each directory below the package root must be a real one, which
   also refuses Windows junctions; that part has not run on Windows.
 - An installed package is not frozen, so the `__init__.spl` policies of every
   used module are compared with the inventory on disk: an edited, removed or
@@ -77,17 +81,37 @@ inventory. As for project sources, that route has no visibility evidence, so the
 frozen visibility rules are not applied there. `compile` without `--source`
 resolves imports in the driver, like `run`, and does not verify the package.
 
+Imports of a packaged module are looked up only below `<root>/src/`, the tree
+the inventory covers. Files elsewhere under the package root (`examples/`, or a
+project below a root such as `$HOME`) are user sources: only the user's own
+command line or imports reach them.
+
+Such an import is answered by the package even when the project has a file of
+that name (`src/json.spl` for a packaged `use json.*`). Only a declared
+composition overlay (`--source <..>/compositions/<overlay>`) replaces a module
+for packaged importers, and the hidden MC/DC probe import counts as packaged.
+Modules are still bound by name, so a project that imports its own `json` while a
+packaged module imports `json` is refused (`PACKAGE_MODULE_NAME_CONFLICT`).
+
 The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.
 
-Limit: 31 of 9,566 stdlib modules import `compiler.*` or `app.*`. In a Git
-project a native build that reaches one of those imports is refused, because
-only `src/lib` is admitted.
+Limit: 17 stdlib modules import `compiler.*` themselves. The 10 that need only
+`compiler.common` work (`std.spec`, the diagnostics formatters, the structural
+parse providers, the RISC-V ISA database). These 7 need layers that are not
+admitted, so a native build that reaches one is refused:
+- `compiler.mdsoc`: `security/aspects/{deny,auth,audit,validation}_advice`
+- `compiler.backend`: `script_cache/packed_lib_builder`
+- `compiler.loader`: `gc_async_mut/processing/processing_sdn_selection`
+- `compiler.mir_opt`: `compiler/mir_opt/optimizer_manifest`
+
+Three more reach such layers through `export use`: `compiler/mir_opt/__init__`,
+`compiler/mir_opt/optimization_passes`, `gc_async_mut/gpu/browser_simple_parser_host`.
 
 ## Workaround
 
-Copy the package's `src/lib` (and `src/compiler/00.common`) into the project.
+Copy the package's `src/lib` and `src/compiler/00.common` into the project.
 
 ## Done when
 

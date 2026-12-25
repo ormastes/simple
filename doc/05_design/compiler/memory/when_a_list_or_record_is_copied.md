@@ -68,7 +68,7 @@ Results of function values, externs, erased generics and `any` count as possibly
 ## 4. Behaviour today
 
 **own** = follows the rule, **shared** = a write shows on the other side, **–** = not measured. aarch64 Linux, 2026-12-24, unless marked. Every **shared** is a deviation, not the rule.
-There are two interpreters. "Self-hosted native" is rc.78; for (c) also the Phase 3 binary built from 1e7b1aa9402, with the same output in every line.
+There are two interpreters. "Self-hosted native" is rc.78; for (c) also the Phase 3 binary built from 55ee3c4b00e, with the same output in every line.
 
 | Lists, dictionaries, sets | Seed interpreter | Self-hosted interpreter | Seed JIT | Seed native | Self-hosted native |
 |---|---|---|---|---|---|
@@ -174,7 +174,7 @@ Loops `for x in xs` over records or lists where the proof fails are read by hand
 | 5. Builds other than AOT LLVM never free the copy | Make the release general first. Until then that build keeps the warning and stays unswitched |
 | 6. Depth: does copying a record copy its lists? | Yes, all the way down, one answer for records and lists. Class objects stay references. **The seed's copy stops at depth one for records in lists:** the copied record gets its own list, but the records in it stay shared; the same in an optional field and for `val zs = ys`. That is a fault of the seed, not the rule. The self-hosted native code copies one level: scalar and record fields, but the list in the record stays shared |
 | 7. Is the warning count enough to switch? | No, it is neither an upper nor a lower bound. It misses `me` methods, lambdas, second bindings and records shared by assignment or store. It also reports `var w = xs[i]; w.a = ..; xs[i] = w`, where only the cost changes, and a write and a read in different branches. Order: count, Stage 2 run, switch |
-| 8. A write through a parameter without `mut` | A write through a parameter without `mut`, at any depth (`p.push`, `p[i] = v`, `p.f = v`, `p.items.push`, `p.items[i] = v`, a `me` call on it or on a part of it, passing it or a part of it on as `mut`, for example to a wipe), gets a warning now and becomes a compile error after the count; add `mut` where the write is meant. No lane changes its passing before the error exists. Until then every lane's result for both shapes, the list itself and the list inside a record, stands in section 4 as measured; where a lane shows the write without `mut`, it is a deviation, not the rule. No compiler gives this warning yet. Its text and forms are in section 7. Order: warning in both compilers; count over `src` and simple-os; add `mut`; error. Before `mut` is added, it is measured that a `mut` list, dictionary and set parameter writes back in every lane, for push, element store and a nested list |
+| 8. A write through a parameter without `mut` | A write through a parameter without `mut`, at any depth (`p.push`, `p[i] = v`, `p.f = v`, `p.items.push`, `p.items[i] = v`, a `me` call on it or on a part of it, passing it or a part of it on as `mut`, for example to a wipe), gets a warning now and becomes a compile error after the count; add `mut` where the write is meant. No lane changes its passing before the error exists. Until then every lane's result for both shapes, the list itself and the list inside a record, stands in section 4 as measured; where a lane shows the write without `mut`, it is a deviation, not the rule. The self-hosted compiler gives this warning, the seed not yet. Its text and forms are in section 7. Order: warning in both compilers; count over `src` and simple-os; add `mut`; error. Before `mut` is added, it is measured that a `mut` list, dictionary and set parameter writes back in every lane, for push, element store and a nested list |
 | 9. `f(a, a)` where one parameter is `mut` | Compile error where both arguments are provably the same place. `f(xs[i], xs[j])` is no error: the side without `mut` is copied |
 | 10. Who copies at `return self.field`? | Direct call of a known function: the caller, and only if it needs to. Every other call: the callee. The caller never frees a result that was not copied. (a) If one path returns a field, parameter or module value and another a fresh one, the callee copies on the first kind and the function counts as returning an owned value. (b) This property is part of the function's interface digest, so a caller compiled separately is rebuilt when it changes |
 | 11. Reference counts instead of proofs? The contract allows copy-on-write | Not in this switch |
@@ -184,7 +184,7 @@ Loops `for x in xs` over records or lists where the proof fails are read by hand
 
 ## 7. The warning W-PARAM-WRITE-NO-MUT
 
-Both compilers are to give it for a write through a parameter without `mut` (point 8). It fails no build and no gate. After the count it becomes the error `E-PARAM-WRITE-NO-MUT`.
+The self-hosted compiler gives it for a write through a parameter without `mut` (point 8); the seed is to give the same lines. It fails no build and no gate. After the count it becomes the error `E-PARAM-WRITE-NO-MUT`.
 
 One line per place, for the last two forms with the called function (`through`):
 
@@ -193,9 +193,21 @@ src/a.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `xs` of `f` is changed withou
 src/a.spl: [W-PARAM-WRITE-NO-MUT] (pass_mut) parameter `xs` of `f` is changed without `mut` through `g`: by the rule the caller does not see this write, today that depends on the lane; write `mut xs` if the caller should see it, else change a copy (line 13, col 5)
 ```
 
+**What the line says about today** (native and interpreter of both compilers, measured 2026-12-25). A record is copied for the call, a list or dictionary inside it is not:
+
+| Write, `p` a record | Today | Text |
+|---|---|---|
+| `p.n = v`, `p.n += v`, `p.c.n = v`, `p.items = v` | the caller sees it in no lane; adding `mut` changes the program | `and today every lane loses it` |
+| `p.items.push(v)`, also `append`, `pop`, `extend`, `remove`, `sort`; `p.items[i] = v`, `p.items[i].n = v` | the caller sees it in every lane | `but today every lane shows it` |
+| `p.items.clear()`, `reverse`, `insert`, `fill`, `sort_by` and the other methods that change a list or dictionary | the interpreter of a Phase 3 binary loses `clear`, `reverse`, `fill` and `sort_by`, the JIT of the seed loses `insert`; the others were not measured in every lane | `today that depends on the lane` |
+| `p.step()`, where the record has only plain values | the caller sees it in no lane | `and today every lane loses it` |
+| `p` handed on to `g`, which writes it | a changed field is lost, a push into a list inside is seen, in every lane | `today every lane loses a changed field and shows a push into a list inside it` |
+| `p.items` or `p.rows[i]` handed on to `g`, a `me` call on `p.rows[i]`, or `p.step()` where the record has more than plain values | what `g` does decides; a whole list that a `me` stores is seen in the interpreter of a Phase 3 binary only | ``today that depends on `g` and on the lane`` |
+| `p.items += [v]`, `p.items = p.items + [v]`, and every write where `p` itself is a list or dictionary | the lanes differ | `today that depends on the lane` |
+
 **Compared between the compilers:** code, form, parameter, function, called function, file, line, column. The rest of the text may differ.
 - File: from the root of the repository, with `/`.
-- Place: the first character of the innermost statement that holds the write. For a condition that is the `if` or `while` statement; an `elif` arm has its own place, the `e` of `elif`. For a one-line body, a one-line `if` and a match arm it is the statement after the colon or arrow. If a statement goes on over several lines, it is still its first character: for `val q =` with `p.push(v)` on the next line, the `v` of `val`.
+- Place: the first character of the innermost statement that holds the write. For a condition that is the `if` or `while` statement; an `elif` arm has its own place, the `e` of `elif`. A `defer` and an `assert` at the end of a `while` or `if` body have no place of their own; the line names their first expression. For a one-line body, a one-line `if` and a match arm it is the statement after the colon or arrow. If a statement goes on over several lines, it is still its first character: for `val q =` with `p.push(v)` on the next line, the `v` of `val`.
 - Function: `f`, or `Type.f` for a method; no module, no type arguments. A nested function has its own name.
 - The same form, parameter and called function at one place give one line, also when a file is loaded twice or a generic function is built for several types. Two forms at one place give two lines: `p.items = p.items.push(v)` prints `field` and `push_result`.
 
@@ -213,6 +225,8 @@ src/a.spl: [W-PARAM-WRITE-NO-MUT] (pass_mut) parameter `xs` of `f` is changed wi
 | `pass_mut` | handed to a parameter declared `mut`, also of an extern | `wipe(p)`, `wipe(p.key)` |
 | `pass_on` | handed to a parameter without `mut` that the called function writes, by any of these forms | `fill(p)`, where `fill` does `o.push(1)` |
 
+Known misses: a part of a tuple (`p.0.push(1)`), `p.unwrap().push(1)`, a field whose type is a type parameter, a method the compiler did not resolve, a function value.
+
 Changing methods, a closed list, only on a list or a dictionary. A name is in it when it changes the receiver in at least one lane.
 - Lists: `push`, `append`, `prepend`, `insert`, `push_all`, `extend`, `set`, `fill`, `swap`, `write_span`, `fill_span`, `pop`, `remove`, `remove_at`, `drain`, `splice`, `truncate`, `resize`, `retain`, `dedup`, `clear`, `sort`, `sort_by`, `reverse`.
 - Dictionaries: `set`, `insert`, `remove`, `delete`, `merge`, `extend`, `clear`.
@@ -227,7 +241,7 @@ Measured with simple-p3 and rc.78 (`sort_reverse_plus.spl`), parameter without `
 
 With `mut`, `p += [9]` writes back in both. The seed is right for `+=`; its lanes for `sort` and `reverse` are not measured yet.
 
-**Open, a fault of native code (simple-p3), not of the rule** (row `native_sum_rewrite_changes_other_holder_2026-12-24`): the self-hosted frontend turns a sum of a list variable and new elements into a `push`, and that also changes other holders of the list. The seed and the self-hosted interpreter are right in all these cases.
+**A fault of native code (simple-p3), not of the rule** (row `native_sum_rewrite_changes_other_holder_2026-12-24`), repaired in the compiler source on 2026-12-25 (`sum_keeps_other_holders_native_spec`); a built compiler that contains the repair is not measured yet. The frontend of simple-p3 turns a sum of a list variable and new elements into a `push`, and that also changes other holders of the list. The seed and the self-hosted interpreter are right in all these cases.
 
 | Statement | simple-p3, native |
 |---|---|
@@ -237,7 +251,7 @@ With `mut`, `p += [9]` writes back in both. The seed is right for `+=`; its lane
 | `var b = a`, then `b = b + [9]` | right |
 | `d[k] = d[k] + [9]` | right |
 
-`p = p + [9]` is still not reported: by the rule it is a new list, so the program is right and the compiler is to be repaired.
+`p = p + [9]` is still not reported: by the rule it is a new list, so the program is right.
 
 `sorted()` and `reversed()` always return a new list and are not reported.
 

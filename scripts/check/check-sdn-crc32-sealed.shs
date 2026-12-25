@@ -25,6 +25,8 @@
 #   MERGED_UNSEALED  more than one sidecar                      FAIL ("run reseal")
 #   MISSING          file a policy row covers, no sidecar       FAIL
 #   RESEAL_NEEDED    OK but algorithm differs from the policy   FAIL
+#   UNLOADABLE       seal OK, but a table header follows the table
+#                    above it with no blank line between         FAIL
 #   LEGACY           line-1 `#sdn-crc32:` header, matching       accepted (note)
 #   orphan seal      a .csm whose data file is absent            FAIL
 # Policy: config/check/sdn_seal_policy.sdn (path glob -> algo), read at --rev.
@@ -34,7 +36,7 @@
 #   FAIL  — <n> sealed .sdn file(s) checked at <rev>, <k> stale: <paths>  exit 1
 #   ERROR — nothing was checked (<reason>)                       exit 2
 # Non-vacuous: n is always > 0; a revision with no sealed .sdn at all is ERROR.
-# --selftest runs before every scan and is fatal (3 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
+# --selftest runs before every scan and is fatal (6 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, UNLOADABLE, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
 #
 # Usage:
 #   sh scripts/check/check-sdn-crc32-sealed.shs --rev <sha> [--root <repo>]
@@ -49,9 +51,17 @@
 # fail: one session that forgets to reseal must not fail every other PR. Use
 # --rev (full mode) on main and in the extended job, where all drift is visible.
 #
-# PRESENCE MODE (--presence): the same range rule, but it only asks whether each
-# policy-covered .sdn the range touches still HAS a seal. No hashing, so it fits
-# the push budget and can block there. A merge that deletes sidecars wholesale
+# CACHE (--cache <dir>, off by default; release-seals-range.shs uses it): one run that
+# judges many commits hashes each blob once. <dir> must be private to the run. An
+# entry is blob id + path + <algo>_<hex> of a file this script found good, so a
+# changed blob, path, algorithm or seal is hashed again. Bad files are never
+# recorded, and every rule that depends on the commit (seal count, policy, presence)
+# is judged again for each commit. A malformed cache is an ERROR.
+#
+# PRESENCE MODE (--presence): the same range rule, for the push budget. It asks
+# whether each policy-covered .sdn the range touches still HAS a seal, then runs
+# the full judgement (one seal, hash, layout) on the touched files only: --range
+# hashes every file of the tree, about 30 s, to print its drift notes. A merge that deletes sidecars wholesale
 # (77c51a411d1 dropped 3226 of 3227 bug shards' seals) stops at the push.
 
 set -u
@@ -66,12 +76,15 @@ ROOT=""
 SELFTEST_ONLY=0
 SKIP_SELFTEST=0
 PRESENCE=0
+TOUCHED_ONLY=0
+CACHE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --rev) REV=${2:-}; shift 2 ;;
         --range) RANGE=${2:-}; shift 2 ;;
         --presence) PRESENCE=1; RANGE=${2:-}; shift 2 ;;
         --root) ROOT=${2:-}; shift 2 ;;
+        --cache) CACHE=${2:-}; [ -n "$CACHE" ] || { echo "ERROR — nothing was checked (--cache needs a directory)"; exit 2; }; shift 2 ;;
         --selftest) SELFTEST_ONLY=1; shift ;;
         --no-selftest) SKIP_SELFTEST=1; shift ;;
         *) echo "unknown argument: $1" >&2; echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
@@ -182,10 +195,59 @@ _seal_inventory() {
     LC_ALL=C sort -u "$_work/owners.txt" "$_work/legacy.txt" "$_work/listed.txt" > "$_work/files.txt" || return 1
 }
 
+# Split the existing candidates into cached.tsv (index, digest) and todo_*. A
+# cached file skips checkout, hashing and the layout scan, nothing else. A file
+# without exactly one seal is never looked up.
+_seal_cache_lookup() {
+    : > "$_work/cached.tsv" && : > "$_work/good.tsv" || return 1
+    if [ -z "$CACHE" ]; then
+        cp "$_work/exist_paths.txt" "$_work/todo_paths.txt" && cp "$_work/exist_idx.tsv" "$_work/todo_idx.tsv"
+        return
+    fi
+    [ -d "$CACHE" ] && [ ! -L "$CACHE" ] && [ ! -L "$CACHE/good.tsv" ] || return 1
+    [ -e "$CACHE/good.tsv" ] || : > "$CACHE/good.tsv" || return 1
+    : > "$_work/todo_paths.txt" && : > "$_work/todo_idx.tsv" || return 1
+    git -C "$_root" -c core.quotePath=false ls-tree -r "$_tip_oid" > "$_work/oids.txt" || return 1
+    awk -v out="$_work" '
+        BEGIN { FS = "\t" }
+        FILENAME == ARGV[1] {
+            if (NF != 3 || $1 !~ /^[0-9a-f]+$/ || length($1) < 40 || $3 !~ /^[a-z0-9]+_[0-9a-f]+$/) { bad = 1; exit 1 }
+            good[$0] = 1; next
+        }
+        FILENAME == ARGV[2] { split($1, m, " "); if (m[2] == "blob") oid[$2] = m[3]; next }
+        FILENAME == ARGV[3] { cnt[$1]++; tag[$1] = $2; next }
+        {
+            if (cnt[$2] == 1 && ($2 in oid) && ((oid[$2] "\t" $2 "\t" tag[$2]) in good)) {
+                print $1 "\t" substr(tag[$2], index(tag[$2], "_") + 1) > (out "/cached.tsv")
+            } else {
+                print $2 > (out "/todo_paths.txt")
+                print $0 > (out "/todo_idx.tsv")
+            }
+        }
+        END { if (bad) exit 1 }
+    ' "$CACHE/good.tsv" "$_work/oids.txt" "$_work/seals.tsv" "$_work/exist_idx.tsv"
+}
+
+# Record the files the finished scan found good, by blob id.
+_seal_cache_store() {
+    [ -n "$CACHE" ] || return 0
+    awk '
+        BEGIN { FS = "\t" }
+        FILENAME == ARGV[1] { old[$0] = 1; next }
+        FILENAME == ARGV[2] { split($1, m, " "); if (m[2] == "blob") oid[$2] = m[3]; next }
+        ($1 in oid) { r = oid[$1] "\t" $1 "\t" $2; if (!(r in old)) print r }
+    ' "$CACHE/good.tsv" "$_work/oids.txt" "$_work/good.tsv" > "$_work/new.tsv" &&
+        cat "$_work/new.tsv" >> "$CACHE/good.tsv"
+}
+
 scan() {
     _root=$1; _rev=$2; _base=${3:-}
     _work=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
     _seal_inventory 0 || { _seal_pass_error "cannot enumerate committed seals at $_rev"; return 2; }
+    if [ "$TOUCHED_ONLY" -eq 1 ] && [ "$_all_scope" -eq 0 ]; then
+        awk 'NR == FNR { s[$0] = 1; next } $0 in s' "$_work/scope.txt" "$_work/files.txt" > "$_work/touched.txt" &&
+            mv "$_work/touched.txt" "$_work/files.txt" || { _seal_pass_error "cannot select the touched files"; return 2; }
+    fi
 
     # Vectorized existence partitioning + one-shot blob checkout (eliminates thousands of git cat-file / show forks)
     mkdir -p "$_work/h" "$_work/tree" || { _seal_pass_error "cannot create scan directories"; return 2; }
@@ -205,11 +267,12 @@ scan() {
         }
     ' "$_work/all_tree.txt" "$_work/files.txt" || { _seal_pass_error "cannot partition candidates"; return 2; }
 
-    if [ -s "$_work/exist_paths.txt" ]; then
+    _seal_cache_lookup || { _seal_pass_error "cannot use the seal cache $CACHE"; return 2; }
+    if [ -s "$_work/todo_paths.txt" ]; then
         GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" read-tree "$_tip_oid" 2>/dev/null ||
             { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot read tree $_rev)"; return 2; }
         GIT_INDEX_FILE="$_work/tmp.idx" git -C "$_root" -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false \
-            checkout-index -f --ignore-skip-worktree-bits --prefix="$_work/tree/" --stdin < "$_work/exist_paths.txt" 2>/dev/null ||
+            checkout-index -f --ignore-skip-worktree-bits --prefix="$_work/tree/" --stdin < "$_work/todo_paths.txt" 2>/dev/null ||
             { rm -rf "$_work"; echo "ERROR — nothing was checked (cannot checkout $_rev blobs)"; return 2; }
     fi
 
@@ -242,7 +305,7 @@ scan() {
         END {
             for (a in has_algo) print a > (outdir "/algos.list")
         }
-    ' "$_work/seals.tsv" "$_work/exist_idx.tsv" ||
+    ' "$_work/seals.tsv" "$_work/todo_idx.tsv" ||
         { _seal_pass_error "cannot group seal inputs"; return 2; }
 
     while IFS= read -r _a; do
@@ -272,10 +335,19 @@ scan() {
             { _seal_pass_error "invalid $_a digest count, format or known answer"; return 2; }
     done < "$_work/h/algos.list" || { _seal_pass_error "cannot read hash groups"; return 2; }
 
+    # A correct seal does not show that a file loads with all its tables.
+    csm_glued_tables "$_work/tree/" < "$_work/todo_paths.txt" > "$_work/glued.tsv" ||
+        { _seal_pass_error "cannot read table layout"; return 2; }
+
+    # A cached file was hashed and laid out correctly for this same seal.
+    cat "$_work/cached.tsv" >> "$_work/h/hashes.tsv" || { _seal_pass_error "cannot read cached hashes"; return 2; }
+
     # Git grep can match later lines. Only a header on line one is legacy.
     : > "$_work/legacy_states.tsv" || { _seal_pass_error "cannot initialize legacy states"; return 2; }
+    # A cached file has a seal, which decides; it is not in the tree directory.
     while IFS= read -r _lp; do
         [ -n "$_lp" ] || continue
+        [ -e "$_work/tree/$_lp" ] || grep -Fxq -- "$_lp" "$_work/todo_paths.txt" || continue
         _first=$(head -1 "$_work/tree/$_lp") ||
             { _seal_pass_error "cannot read legacy candidate $_lp"; return 2; }
         case "$_first" in
@@ -299,6 +371,8 @@ scan() {
         -v listed_file="$_work/listed.txt" \
         -v legacy_file="$_work/legacy_states.tsv" \
         -v exist_file="$_work/exist_idx.tsv" \
+        -v glued_file="$_work/glued.tsv" \
+        -v good_file="$_work/good.tsv" \
         -v hashes_file="$_work/h/hashes.tsv" '
         function glob_to_ere(pat,    i, c, out) {
             out = "^"
@@ -384,6 +458,12 @@ scan() {
             }
             if (rc < 0) { incomplete = 1; exit 2 }
             close(hashes_file)
+            while ((rc = getline line < glued_file) > 0) {
+                split(line, f, "\t")
+                if (f[1] != "") glued[f[1]] = "no blank line before table \047" f[2] "\047 at line " f[3]
+            }
+            if (rc < 0) { incomplete = 1; exit 2 }
+            close(glued_file)
             n = 0; k = 0; stale = ""; leg_n = 0; inrange = 0
         }
         {
@@ -403,7 +483,9 @@ scan() {
             if (sc == 0) {
                 if (has_leg) {
                     st = leg_state[p]
-                    if (st == "LEGACY") {
+                    if (st == "LEGACY" && (p in glued)) {
+                        flag(p, "UNLOADABLE " p ": " glued[p] " (the file does not load, or silently loses a table; add the line and reseal)")
+                    } else if (st == "LEGACY") {
                         leg_n++
                         print "note: " p " still carries a deprecated #sdn-crc32 header (accepted for one release; run scripts/check/reseal-sdn-crc32.shs to migrate)"
                     } else {
@@ -441,6 +523,10 @@ scan() {
                 want = policy_algo(p)
                 if (algo != want) {
                     flag(p, "RESEAL_NEEDED " p ": sealed with " algo ", policy says " want " (run scripts/check/reseal-sdn-crc32.shs)")
+                } else if (p in glued) {
+                    flag(p, "UNLOADABLE " p ": " glued[p] " (the file does not load, or silently loses a table; add the line and reseal)")
+                } else {
+                    print p "\t" t > good_file
                 }
             } else {
                 flag(p, "CORRUPT " p ": " algo " mismatch (want " hex " got " got ") (the loader reads this file as nil; run scripts/check/reseal-sdn-crc32.shs on it and commit)")
@@ -467,6 +553,7 @@ scan() {
         "0:PASS — "[1-9]*" sealed .sdn file(s) checked at "*", 0 stale"|"1:FAIL — "[1-9]*" sealed .sdn file(s) checked at "*|"2:ERROR — nothing was checked "*) ;;
         *) _seal_pass_error "incomplete seal verdict"; return 2 ;;
     esac
+    _seal_cache_store || { _seal_pass_error "cannot write the seal cache $CACHE"; return 2; }
     cat "$_work/verdict" || { _seal_pass_error "cannot print verdict"; return 2; }
     rm -rf "$_work"
     return "$_scan_rc"
@@ -487,8 +574,15 @@ presence_scan() {
         "0:PASS — "[1-9]*|"1:FAIL — "[1-9]*|"2:ERROR — nothing was checked "*) ;;
         *) _seal_pass_error "incomplete presence verdict"; return 2 ;;
     esac
+    _touched=1
+    if [ "$_scan_rc" -eq 0 ] && [ "$_all_scope" -eq 0 ]; then
+        _touched=$(awk 'NR == FNR { s[$0] = 1; next } $0 in s { n++ } END { print n + 0 }' "$_work/scope.txt" "$_work/files.txt") ||
+            { _seal_pass_error "cannot select the touched files"; return 2; }
+    fi
     cat "$_work/verdict" || { _seal_pass_error "cannot print verdict"; return 2; }
     rm -rf "$_work"
+    [ "$_scan_rc" -eq 0 ] && [ "$_touched" -gt 0 ] || return "$_scan_rc"
+    TOUCHED_ONLY=1; scan "$1" "$2" "$3"; _scan_rc=$?; TOUCHED_ONLY=0
     return "$_scan_rc"
 }
 
@@ -532,6 +626,7 @@ selftest() {
         fi
     }
 
+    _cache_opt=$CACHE; CACHE=""      # the fixtures below choose their own cache
     # --- repo A: every offending state in ONE repo (git init is the slow part)
     _mk "$_t/a"; mkdir -p "$_t/a/config/check" "$_t/a/doc"
     printf 'seal_policy |glob, algo|\n    doc/listed.sdn, crc32\n    doc/policy.sdn, xxh3\n    doc/shard/*.sdn, crc32\n' > "$_t/a/config/check/sdn_seal_policy.sdn"
@@ -605,6 +700,74 @@ selftest() {
     _out=$(scan "$_t/b" HEAD); _rc=$?
     [ "$_rc" -eq 0 ] || { echo "selftest FAIL b2: uncommitted edit changed the verdict"; _fails=$((_fails + 1)); }
 
+    # --- repo E: correct seals over a table header glued to the row above it.
+    # Such a file does not load, or silently loses a table (todo_db.sdn, 2026-12-24).
+    _mk "$_t/e"; mkdir -p "$_t/e/doc" "$_t/e/config/check"
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > "$_t/e/config/check/sdn_seal_policy.sdn"
+    printf 'todos |id|\n    1\n\n\nclaims |id|\n    1\n' > "$_t/e/doc/ok.sdn"
+    printf 'A note, no table.\nbugs |id|\n    1, "claims |id|"\n' > "$_t/e/doc/prose.sdn"
+    printf 'todos |id|\r\n    1\r\n\r\nclaims |id|\r\n    1\r\n' > "$_t/e/doc/crlf.sdn"
+    for _w in ok prose crlf; do csm_seal_file "$_t/e/doc/$_w.sdn" crc32 >/dev/null; done
+    _commit "$_t/e"; _e1=$(git -C "$_t/e" rev-parse HEAD)
+    _out=$(scan "$_t/e" HEAD); _rc=$?
+    _expect e-pass "$_rc" 0 "$_out" "PASS — 3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    printf 'todos |id|\n    1\nclaims |id|\n    1\n' > "$_t/e/doc/glued.sdn"
+    printf 'todos |id|\n    1\n  \nclaims |id|\n    1\n' > "$_t/e/doc/space.sdn"
+    printf 'todos |id|\r\n    1\r\nclaims |id|\r\n    1\r\n' > "$_t/e/doc/crlfglued.sdn"
+    _lc=$(gzip -c -n < "$_t/e/doc/glued.sdn" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
+    { printf '#sdn-crc32:%s\n' "$_lc"; cat "$_t/e/doc/glued.sdn"; } > "$_t/e/doc/legacy.sdn"
+    for _w in glued space crlfglued; do csm_seal_file "$_t/e/doc/$_w.sdn" crc32 >/dev/null; done
+    _commit "$_t/e"
+    _out=$(scan "$_t/e" HEAD); _rc=$?
+    _expect e-glued "$_rc" 1 "$_out" "7 sealed .sdn file(s) checked at HEAD, 4 stale: doc/crlfglued.sdn doc/glued.sdn doc/legacy.sdn doc/space.sdn"
+    _expect e-line "$_rc" 1 "$_out" "UNLOADABLE doc/glued.sdn: no blank line before table 'claims' at line 3"
+    _expect e-crlf "$_rc" 1 "$_out" "UNLOADABLE doc/crlfglued.sdn: no blank line before table 'claims' at line 3"
+    _expect e-legacy "$_rc" 1 "$_out" "UNLOADABLE doc/legacy.sdn: no blank line before table 'claims' at line 4"
+    _out=$(printf 'absent.sdn\n' | csm_glued_tables "$_t/e/doc/" 2>/dev/null; echo "rc=$?"); _expect e-unreadable 0 0 "$_out" "rc=2"
+    _out=$(scan "$_t/e" HEAD "$_e1"); _rc=$?
+    _expect e-range "$_rc" 1 "$_out" "4 stale: doc/crlfglued.sdn doc/glued.sdn doc/legacy.sdn doc/space.sdn"
+    printf 'x\n' > "$_t/e/x.txt"; _commit "$_t/e"
+    _out=$(scan "$_t/e" HEAD "HEAD~1"); _rc=$?
+    _expect e-note "$_rc" 0 "$_out" "NOTE drift (not in range): doc/glued.sdn"
+
+    # --- repo F: --cache. A hit must never hide a changed blob, seal or rule.
+    _mk "$_t/f"; mkdir -p "$_t/f/doc" "$_t/f/config/check" "$_t/cache"
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > "$_t/f/config/check/sdn_seal_policy.sdn"
+    for _w in a b; do printf 'bugs |id|\n    %s\n' "$_w" > "$_t/f/doc/$_w.sdn"; csm_seal_file "$_t/f/doc/$_w.sdn" crc32 >/dev/null; done
+    # a header text below line one makes a sealed file a legacy candidate too
+    printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/f/doc/later.sdn"; csm_seal_file "$_t/f/doc/later.sdn" crc32 >/dev/null
+    _commit "$_t/f"; CACHE="$_t/cache"
+    _out=$(scan "$_t/f" HEAD); _expect f-fill "$?" 0 "$_out" "PASS — 3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    _expect f-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 3
+    # a hit is not hashed again: with no hasher, only a cached file can pass
+    _out=$(csm_hash_batch() { [ $# -le 3 ] && : > "$2" && printf '00000000\n' > "$2"; }; scan "$_t/f" HEAD); _expect f-hit "$?" 0 "$_out" "3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    # neither a changed blob nor a glued table under a correct seal is recorded
+    printf 'bugs |id|\n    changed\n' > "$_t/f/doc/a.sdn"
+    printf 'todos |id|\n    1\nclaims |id|\n    1\n' > "$_t/f/doc/g.sdn"; csm_seal_file "$_t/f/doc/g.sdn" crc32 >/dev/null; _commit "$_t/f"
+    for _w in first again; do
+        _out=$(scan "$_t/f" HEAD); _expect "f-blob-$_w" "$?" 1 "$_out" "4 sealed .sdn file(s) checked at HEAD, 2 stale: doc/a.sdn doc/g.sdn"
+    done
+    _expect f-red-not-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 3
+    # the good blob of b under another name has another seal path: hashed again
+    cp "$_t/f/doc/b.sdn" "$_t/f/doc/c.sdn"; printf x > "$_t/f/doc/c.crc32_00000001.csm"; rm "$_t"/f/doc/g.*; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-path "$?" 1 "$_out" "2 stale: doc/a.sdn doc/c.sdn"
+    # same blob, other seal name; then two seals; then none; then another policy
+    csm_seal_file "$_t/f/doc/a.sdn" crc32 >/dev/null; csm_seal_file "$_t/f/doc/c.sdn" crc32 >/dev/null; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-repaired "$?" 0 "$_out" "PASS — 4 sealed"
+    for _w in "$_t"/f/doc/b.crc32_*.csm; do mv "$_w" "$_t/f/doc/b.crc32_00000002.csm"; done; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-seal "$?" 1 "$_out" "CORRUPT doc/b.sdn: crc32 mismatch (want 00000002"
+    csm_seal_file "$_t/f/doc/b.sdn" crc32 >/dev/null; printf x > "$_t/f/doc/b.crc32_00000002.csm"; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-two "$?" 1 "$_out" "MERGED_UNSEALED doc/b.sdn"
+    rm -f "$_t"/f/doc/b.*.csm; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-none "$?" 1 "$_out" "MISSING seal for policy-listed doc/b.sdn"
+    csm_seal_file "$_t/f/doc/b.sdn" crc32 >/dev/null
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, xxh3\n' > "$_t/f/config/check/sdn_seal_policy.sdn"; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-policy "$?" 1 "$_out" "RESEAL_NEEDED doc/a.sdn"
+    echo junk >> "$_t/cache/good.tsv"
+    _out=$(scan "$_t/f" HEAD); _expect f-malformed "$?" 2 "$_out" "ERROR — nothing was checked (cannot use the seal cache"
+    CACHE="$_t/absent"; _out=$(scan "$_t/f" HEAD); _expect f-nodir "$?" 2 "$_out" "ERROR — nothing was checked"
+    CACHE=$_cache_opt
+
     # --- repo C: nothing sealed => ERROR, never a pass
     _mk "$_t/c"; printf 'bugs |id|\n    a\n' > "$_t/c/plain.sdn"; printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/c/later.sdn"; _commit "$_t/c"
     _out=$(scan "$_t/c" HEAD); _rc=$?
@@ -641,12 +804,24 @@ selftest() {
     _out=$(presence_scan "$_t/d" HEAD "$_d5"); _rc=$?
     _expect d-presence-deleted "$_rc" 1 "$_out" "2 policy-covered .sdn file(s) checked at HEAD, 1 without a seal: doc/ok.sdn"
     _out=$(presence_scan "$_t/d" HEAD HEAD); _rc=$?     # the same loss, outside the range
+    printf 'bugs |id|\n    a\n' > "$_t/lc.txt"; _lc=$(printf "%d" "0x$(csm_hash_hex crc32 "$_t/lc.txt")")
     { printf '#sdn-crc32:%s\n' "$_lc"; printf 'bugs |id|\n    a\n'; } > "$_t/d/doc/ok.sdn"; _commit "$_t/d"
     _out2=$(presence_scan "$_t/d" HEAD "$_d5"); _expect d-presence-legacy "$?" 0 "$_out2" "0 in range without a seal"
     git -C "$_t/d" revert -n HEAD >/dev/null 2>&1; _commit "$_t/d"
     _expect d-presence-note "$_rc" 0 "$_out" "NOTE drift (not in range): doc/ok.sdn (no seal)"
     _out=$(presence_scan "$_t/d" "$_d5" "$_d3"); _rc=$?
     _expect d-presence-pass "$_rc" 0 "$_out" "PASS — 2 policy-covered .sdn file(s) checked"
+    # presence also judges the touched files: an old seal beside the new one, and a
+    # stale seal; the same two faults outside the range do not fail
+    git -C "$_t/d" checkout -q "$_d5"; _keep=$(cd "$_t/d/doc" && ls ok.crc32_*.csm); : > "$_t/d/doc/ok.crc32_00000001.csm"; _commit "$_t/d"
+    _out=$(presence_scan "$_t/d" HEAD "$_d5"); _rc=$?
+    _expect d-presence-two-seals "$_rc" 1 "$_out" "MERGED_UNSEALED doc/ok.sdn"
+    _d6=$(git -C "$_t/d" rev-parse HEAD); printf 'x\n' > "$_t/d/later.txt"; _commit "$_t/d"
+    _out=$(presence_scan "$_t/d" HEAD "$_d6"); _expect d-presence-untouched "$?" 0 "$_out" "0 in range without a seal"
+    rm "$_t/d/doc/$_keep"; _commit "$_t/d"
+    _out=$(presence_scan "$_t/d" HEAD "$_d6"); _rc=$?
+    _expect d-presence-stale "$_rc" 1 "$_out" "CORRUPT doc/ok.sdn"
+    git -C "$_t/d" checkout -q -
     _out=$(presence_scan "$_t/c" HEAD HEAD); _rc=$?
     _expect c-presence-empty "$_rc" 2 "$_out" "ERROR — nothing was checked"
     # a changed policy puts every file in scope
@@ -660,7 +835,7 @@ selftest() {
 
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 4 repos, 17 states + 8 range cases + 5 presence cases passed"
+    echo "selftest: 6 repos, 25 states + 10 range cases + 8 presence cases + 13 cache cases passed"
 }
 
 if [ "$SKIP_SELFTEST" -eq 0 ]; then
@@ -684,7 +859,7 @@ if [ "$SKIP_SELFTEST" -eq 0 ]; then
     fi
 fi
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 4 fixture repo(s) checked, selftest only"
+    echo "PASS — 6 fixture repo(s) checked, selftest only"
     exit 0
 fi
 if [ -n "$RANGE" ]; then

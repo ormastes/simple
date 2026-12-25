@@ -1,0 +1,102 @@
+# One terminal cell as two integers, so that drawing allocates nothing.
+#
+# glyph: base code point (21 bits), then up to two combining marks (18 bits
+#        each); 0 is the right half of a wide character.
+# style: foreground (25 bits), background (25 bits), attributes (8 bits).
+#        A colour is 0 for the default, 1 + index for the 256 colour palette,
+#        or CELL_RGB plus 24 bits of true colour.
+
+use std.common.layout.text_metrics.{codepoint_cells}
+use std.common.text_bytes.{bytes_to_text}
+
+val CELL_BLANK: i64 = 32
+val CELL_CONTINUATION: i64 = 0
+val CELL_REPLACEMENT: i64 = 0xFFFD
+val CELL_RGB: i64 = 0x1000000
+
+val STYLE_DEFAULT: i64 = 0
+val CELL_ATTR_BOLD: i64 = 1
+val CELL_ATTR_DIM: i64 = 2
+val CELL_ATTR_ITALIC: i64 = 4
+val CELL_ATTR_UNDERLINE: i64 = 8
+val CELL_ATTR_BLINK: i64 = 16
+val CELL_ATTR_INVERSE: i64 = 32
+val CELL_ATTR_HIDDEN: i64 = 64
+val CELL_ATTR_STRIKE: i64 = 128
+
+val _BASE_MASK: i64 = 0x1FFFFF
+val _MARK_MASK: i64 = 0x3FFFF
+val _COLOUR_MASK: i64 = 0x1FFFFFF
+
+fn style_pack(fg: i64, bg: i64, attrs: i64) -> i64:
+    fg | (bg << 25) | (attrs << 50)
+
+fn style_fg(style: i64) -> i64:
+    style & _COLOUR_MASK
+
+fn style_bg(style: i64) -> i64:
+    (style >> 25) & _COLOUR_MASK
+
+fn style_attrs(style: i64) -> i64:
+    (style >> 50) & 255
+
+# Characters that change how other text is shown instead of being shown:
+# zero-width characters, bidi overrides and isolates, tags. A server could use
+# them to disguise what is on the screen, so they are never kept.
+fn is_format_control(cp: i64) -> bool:
+    if cp < 0x200B:
+        return cp == 0xAD or cp == 0x61C or cp == 0x180E
+    (cp <= 0x200F and cp != 0x200D) or (cp >= 0x2028 and cp <= 0x202E) or (cp >= 0x2060 and cp <= 0x206F) or
+        cp == 0xFEFF or (cp >= 0xFFF9 and cp <= 0xFFFB) or (cp >= 0xE0000 and cp <= 0xE0FFF)
+
+# Columns a character takes: 2, 1, 0 for a combining mark, -1 for one to drop.
+fn glyph_columns(cp: i64) -> i64:
+    if cp < 32 or (cp >= 127 and cp < 160) or is_format_control(cp):
+        return -1
+    codepoint_cells(cp)
+
+# The third and later marks on one character are dropped.
+fn glyph_with_mark(glyph: i64, mark: i64) -> i64:
+    if glyph == CELL_CONTINUATION or mark > _MARK_MASK:
+        return glyph
+    if (glyph >> 21) == 0:
+        return glyph | (mark << 21)
+    if (glyph >> 39) == 0:
+        return glyph | (mark << 39)
+    glyph
+
+fn _push_utf8(mut out: [u8], cp: i64):
+    if cp < 0x80:
+        out.push(cp.to_u8())
+    elif cp < 0x800:
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+    elif cp < 0x10000:
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+    else:
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push((0x80 | (cp & 63)).to_u8())
+
+# Append the UTF-8 form of a cell; nothing for the right half of a wide one.
+fn glyph_push_utf8(mut out: [u8], glyph: i64):
+    if glyph == CELL_CONTINUATION:
+        return
+    _push_utf8(out, glyph & _BASE_MASK)
+    if (glyph >> 21) != 0:
+        _push_utf8(out, (glyph >> 21) & _MARK_MASK)
+        if (glyph >> 39) != 0:
+            _push_utf8(out, (glyph >> 39) & _MARK_MASK)
+
+fn glyph_text(glyph: i64) -> text:
+    var out: [u8] = []
+    glyph_push_utf8(out, glyph)
+    bytes_to_text(out)
+
+export CELL_BLANK, CELL_CONTINUATION, CELL_REPLACEMENT, CELL_RGB, STYLE_DEFAULT
+export CELL_ATTR_BOLD, CELL_ATTR_DIM, CELL_ATTR_ITALIC, CELL_ATTR_UNDERLINE, CELL_ATTR_BLINK, CELL_ATTR_INVERSE, CELL_ATTR_HIDDEN, CELL_ATTR_STRIKE
+export style_pack, style_fg, style_bg, style_attrs, is_format_control, glyph_columns, glyph_with_mark
+export glyph_push_utf8, glyph_text

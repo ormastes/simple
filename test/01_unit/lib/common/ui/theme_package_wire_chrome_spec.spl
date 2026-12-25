@@ -1,0 +1,416 @@
+use std.spec.*
+use nogc_sync_mut.ui.theme_package.{theme_package_render_snapshot, theme_desktop_chrome_from_css}
+use common.ui.theme_render_snapshot.{theme_light_layers_count, ThemeDesktopChrome, ThemeRenderSnapshot}
+use common.ui.theme_package_wire.{
+    theme_render_snapshot_wire_v1_encode,
+    theme_render_snapshot_wire_v1_decode,
+    theme_render_snapshot_wire_v2_encode,
+    theme_render_snapshot_wire_v2_decode
+}
+
+# Version 2 of the snapshot wire carries the semantic colours and the desktop chrome block
+# (doc/05_design/theme_pro_four_config.md, 17.17). Version 1 is unchanged.
+
+# The chrome block of a package that has these rules only.
+fn chrome_of(rules: text) -> ThemeDesktopChrome:
+    theme_desktop_chrome_from_css(":root {{\n  --ui-solid-shell: #101010;\n  --press: #0000aa;\n}}\n", "", rules)
+
+fn before(selector: text, color: text) -> text:
+    "{selector}::before {{ background: {color}; }}\n"
+
+fn dock(selector: text, color: text) -> text:
+    "{selector} {{ background-color: {color}; }}\n"
+
+# Every pointer state field with a value of its own.
+fn with_states(id: text) -> ThemeRenderSnapshot:
+    var s = theme_package_render_snapshot(id)
+    s.chrome.button_hover_overlay_rgba = 4294967001u32
+    s.chrome.button_pressed_overlay_rgba = 1002u32
+    s.chrome.button_close_hover_overlay_rgba = 1003u32
+    s.chrome.button_close_pressed_overlay_rgba = 1004u32
+    s.chrome.button_close_hover_glyph_rgba = 1005u32
+    s.chrome.button_pressed_scale_milli = 906
+    s.chrome.dock_hover_fill_rgba = 1007u32
+    s.chrome.dock_hover_border_rgba = 1008u32
+    s.chrome.dock_pressed_fill_rgba = 1009u32
+    s.chrome.dock_active_hover_fill_rgba = 1010u32
+    s.chrome.dock_active_hover_border_rgba = 1011u32
+    s.chrome.dock_active_pressed_fill_rgba = 1012u32
+    s.chrome.dock_hover_lift_px = 13
+    s.chrome.state_fade_ms = 114
+    s.chrome.state_curve_x1_milli = 15
+    s.chrome.state_curve_y1_milli = -16
+    s.chrome.state_curve_x2_milli = 17
+    s.chrome.state_curve_y2_milli = 1018
+    s.chrome.dock_pressed_lift_px = -19
+    s.chrome.dock_pressed_scale_milli = 920
+    s.chrome.dock_active_pressed_border_rgba = 1021u32
+    s.chrome.dock_active_hover_shadows = s.chrome.window_focused.shadows
+    s.chrome.state_move_ms = 122
+    s.chrome.state_move_curve_x1_milli = 23
+    s.chrome.state_move_curve_y1_milli = 24
+    s.chrome.state_move_curve_x2_milli = 25
+    s.chrome.state_move_curve_y2_milli = 1026
+    s.chrome.dock_pressed_ms = 27
+    s
+
+fn states_text(c: ThemeDesktopChrome) -> text:
+    val buttons = "{c.button_hover_overlay_rgba} {c.button_pressed_overlay_rgba} {c.button_close_hover_overlay_rgba} {c.button_close_pressed_overlay_rgba} {c.button_close_hover_glyph_rgba} {c.button_pressed_scale_milli}"
+    val items = "{c.dock_hover_fill_rgba} {c.dock_hover_border_rgba} {c.dock_pressed_fill_rgba} {c.dock_active_hover_fill_rgba} {c.dock_active_hover_border_rgba} {c.dock_active_pressed_fill_rgba} {c.dock_hover_lift_px}"
+    "{buttons} | {items} | {c.state_fade_ms} {c.state_curve_x1_milli} {c.state_curve_y1_milli} {c.state_curve_x2_milli} {c.state_curve_y2_milli}"
+
+fn more_states_text(c: ThemeDesktopChrome) -> text:
+    val item = "{c.dock_pressed_lift_px} {c.dock_pressed_scale_milli} {c.dock_active_pressed_border_rgba}"
+    "{item} | {c.state_move_ms} {c.state_move_curve_x1_milli} {c.state_move_curve_y1_milli} {c.state_move_curve_x2_milli} {c.state_move_curve_y2_milli} {c.dock_pressed_ms}"
+
+describe "The rule that wins in a pointer state":
+
+    it "is the more specific one, wherever it stands":
+        val button = before(".wm-traffic-lights .wm-btn-minimize:hover", "#000001") + before(".wm-traffic-lights button:active", "#000002")
+        # 0,3,1 beats 0,2,2 although it stands first
+        expect(chrome_of(button).button_hover_overlay_rgba).to_equal(0xFF000001u32)
+        expect(chrome_of(button).button_pressed_overlay_rgba).to_equal(0xFF000001u32)
+        val item = dock(".wm-taskbar-item.active:hover", "#000003") + dock(".wm-taskbar-item:hover", "#000004")
+        expect(chrome_of(item).dock_active_hover_fill_rgba).to_equal(0xFF000003u32)
+        expect(chrome_of(item).dock_hover_fill_rgba).to_equal(0xFF000004u32)
+
+    it "is the later one at equal specificity":
+        val rules = dock(".wm-taskbar-item:active", "#000001") + dock(".wm-taskbar-item:hover", "#000002")
+        expect(chrome_of(rules).dock_pressed_fill_rgba).to_equal(0xFF000002u32)
+        val turned = dock(".wm-taskbar-item:hover", "#000002") + dock(".wm-taskbar-item:active", "#000001")
+        expect(chrome_of(turned).dock_pressed_fill_rgba).to_equal(0xFF000001u32)
+        expect(chrome_of(turned).dock_hover_fill_rgba).to_equal(0xFF000002u32)
+
+    it "is the !important one before both":
+        val rules = dock(".wm-taskbar-item:active", "#000001 !important") + dock("#wm-taskbar .wm-taskbar-item:hover", "#000002")
+        expect(chrome_of(rules).dock_pressed_fill_rgba).to_equal(0xFF000001u32)
+        expect(chrome_of(rules).dock_hover_fill_rgba).to_equal(0xFF000002u32)
+
+    it "is found by hover and press written together, and by a token":
+        val rules = before(".wm-traffic-lights button:hover", "#000001") + before(".wm-traffic-lights button:hover:active", "var(--press)")
+        expect(chrome_of(rules).button_hover_overlay_rgba).to_equal(0xFF000001u32)
+        expect(chrome_of(rules).button_pressed_overlay_rgba).to_equal(0xFF0000AAu32)
+        expect(chrome_of(rules).button_close_pressed_overlay_rgba).to_equal(0xFF0000AAu32)
+
+    it "counts the strongest selector of :is and :not, and nothing for :where":
+        val is_rule = dock(":is(.wm-taskbar-item, #other):hover", "#000001") + dock(".wm-taskbar-item.active:hover", "#000002")
+        expect(chrome_of(is_rule).dock_active_hover_fill_rgba).to_equal(0xFF000001u32)
+        val not_rule = dock(".wm-taskbar-item:not(.active):hover", "#000003")
+        expect(chrome_of(not_rule).dock_hover_fill_rgba).to_equal(0xFF000003u32)
+        expect(chrome_of(not_rule).dock_active_hover_fill_rgba).to_equal(0u32)
+        val where_rule = dock(".wm-taskbar-item:hover", "#000004") + dock(":where(.wm-taskbar-item:hover)", "#000005")
+        expect(chrome_of(where_rule).dock_hover_fill_rgba).to_equal(0xFF000004u32)
+
+    it "must fit the ancestors":
+        val child = dock("#wm-taskbar > .wm-taskbar-item:hover", "#000001")
+        expect(chrome_of(child).dock_hover_fill_rgba).to_equal(0xFF000001u32)
+        val far_child = dock("#wm-desktop > .wm-taskbar-item:hover", "#000001")
+        expect(chrome_of(far_child).dock_hover_fill_rgba).to_equal(0u32)
+        val far = dock("#wm-desktop .wm-taskbar-item:hover", "#000001")
+        expect(chrome_of(far).dock_hover_fill_rgba).to_equal(0xFF000001u32)
+        val group = before(".wm-traffic-lights:hover button", "#000002")
+        expect(chrome_of(group).button_hover_overlay_rgba).to_equal(0xFF000002u32)
+
+    it "is no rule for another state, element, part or medium":
+        val rules = dock(".wm-taskbar-item:focus-visible", "#000001") + dock(".wm-taskbar-item + .wm-taskbar-item:hover", "#000002") + dock(".wm-taskbar-item:hover::after", "#000003") + "@media (forced-colors: active) {{ .x {{ color: red; }} .wm-taskbar-item:hover {{ background-color: #000004; }} }}\n"
+        expect(chrome_of(rules).dock_hover_fill_rgba).to_equal(0u32)
+
+    it "gives movement and the fade of the colour":
+        val rules = ".wm-traffic-lights button:active {{ transform: scale(0.9); }} .wm-taskbar-item:hover {{ transform: translateY(-3px); }} .wm-traffic-lights button::before {{ transition: opacity 1s, background-color 0.08s cubic-bezier(0.3, 0, 0.2, 1); }}"
+        val c = chrome_of(rules)
+        expect(c.button_pressed_scale_milli).to_equal(900)
+        expect(c.dock_hover_lift_px).to_equal(3)
+        expect("{c.state_fade_ms} {c.state_curve_x1_milli} {c.state_curve_y1_milli} {c.state_curve_x2_milli} {c.state_curve_y2_milli}").to_equal("80 300 0 200 1000")
+        val down = ".wm-taskbar-item:hover:active {{ transform: translateY(1px) scale(0.97); transition: transform 80ms linear, background-color 80ms; }} .wm-traffic-lights button {{ transition: background-color 90ms linear, transform 120ms cubic-bezier(0.22, 1, 0.36, 1); }}"
+        expect(more_states_text(chrome_of(down))).to_equal("-1 970 0 | 120 220 1000 360 1000 80")
+        val turned = ".wm-taskbar-item:hover {{ transform: rotate(3deg) scale(0.5); }}"
+        expect(chrome_of(turned).dock_hover_lift_px).to_equal(0)
+        val none = chrome_of("")
+        expect(none.button_pressed_scale_milli).to_equal(1000)
+        expect(none.dock_hover_lift_px).to_equal(0)
+        expect(none.state_fade_ms).to_equal(0)
+
+    it "can take away border and shadow when pressed":
+        val hover = ".wm-taskbar-item.active:hover {{ border-color: #000001; box-shadow: 0 1px 2px rgba(0,0,0,0.5), 0 2px 6px #000002; }} "
+        val c = chrome_of(hover + ".wm-taskbar-item.active:hover:active {{ border-color: transparent; box-shadow: none; }}")
+        expect(c.dock_active_hover_border_rgba).to_equal(0xFF000001u32)
+        expect(c.dock_active_pressed_border_rgba).to_equal(0u32)
+        expect(c.dock_active_hover_shadows.len()).to_equal(2)
+        expect(c.dock_active_hover_shadows[1].blur_radius_px).to_equal(6)
+
+    it "gives the colour of a glyph that is drawn, and of a letter":
+        val at_rest = ".wm-traffic-lights .wm-btn-close::after {{ color: #000001; background-image: linear-gradient(45deg, rgba(0,0,0,0) 45%, #000002 45%, #000002 55%, rgba(0,0,0,0) 55%), linear-gradient(135deg, #000009, #000009); }}\n"
+        expect(chrome_of(at_rest).button_close_hover_glyph_rgba).to_equal(0xFF000002u32)
+        val over = ".wm-traffic-lights .wm-btn-close:hover::after {{ background-image: linear-gradient(45deg, transparent 45%, rgb(0,0,3) 45%, transparent 55%); }}\n"
+        expect(chrome_of(at_rest + over).button_close_hover_glyph_rgba).to_equal(0xFF000003u32)
+        val letter = ".wm-traffic-lights .wm-btn-close:hover::after {{ background-image: none; color: #000004; }}\n"
+        expect(chrome_of(at_rest + letter).button_close_hover_glyph_rgba).to_equal(0xFF000004u32)
+
+describe "Pointer states of the packages":
+
+    it "come from the packages' own rules":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        val glass = theme_package_render_snapshot("glass_light").chrome
+        # white at 0.80 and 0.85
+        expect(liquid.button_hover_overlay_rgba).to_equal(3439329279u32)
+        expect(liquid.button_close_hover_glyph_rgba).to_equal(0xFFFFFFFFu32)
+        # .active:hover stands before the later :hover of all items and still wins
+        expect(liquid.dock_active_hover_fill_rgba == liquid.dock_hover_fill_rgba).to_equal(false)
+        expect(glass.dock_active_hover_fill_rgba == glass.dock_hover_fill_rgba).to_equal(false)
+        expect(liquid.dock_hover_border_rgba).to_equal(0u32)
+        expect(liquid.button_pressed_scale_milli).to_equal(940)
+        expect(glass.button_pressed_scale_milli).to_equal(1000)
+        expect(liquid.dock_hover_lift_px).to_equal(2)
+        expect(glass.dock_hover_lift_px).to_equal(0)
+        expect(liquid.state_fade_ms).to_equal(120)
+        expect(glass.state_fade_ms).to_equal(90)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.button_pressed_scale_milli).to_equal(1000)
+
+    it "cross the wire, each in its own field":
+        val sent = with_states("liquid_dark")
+        val wire = theme_render_snapshot_wire_v2_encode(sent).unwrap()
+        val got = theme_render_snapshot_wire_v2_decode(wire).unwrap()
+        expect(states_text(got.chrome)).to_equal("4294967001 1002 1003 1004 1005 906 | 1007 1008 1009 1010 1011 1012 13 | 114 15 -16 17 1018")
+        expect(more_states_text(got.chrome)).to_equal("-19 920 1021 | 122 23 24 25 1026 27")
+        expect(got.chrome.dock_active_hover_shadows.len() > 0).to_equal(true)
+        expect(got.chrome.dock_active_hover_shadows.len()).to_equal(sent.chrome.window_focused.shadows.len())
+        expect(theme_render_snapshot_wire_v2_encode(got).unwrap()).to_equal(wire)
+        val missing = wire.replace("chrome.dock_hover_lift_px=13\n", "")
+        expect(theme_render_snapshot_wire_v2_decode(missing).is_err()).to_equal(true)
+
+describe "Theme snapshot wire v2: semantic colours and desktop chrome":
+
+    it "gives liquid and glass a chrome block from their own rules, and no other theme":
+        expect(theme_package_render_snapshot("liquid_light").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("liquid_dark").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("glass_light").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("glass_dark").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("aetheric_dark").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("fluid_light").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("fluid_dark").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("aqua_light").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.present).to_equal(false)
+
+    it "reads lengths from the .wm rules, not from size tokens":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        val glass = theme_package_render_snapshot("glass_light").chrome
+        # .wm-window is 26px where --radius-lg says 20px
+        expect(liquid.window_idle.radius_px).to_equal(26)
+        expect(glass.window_idle.radius_px).to_equal(12)
+        expect(liquid.title_height_px).to_equal(40)
+        expect(glass.title_height_px).to_equal(36)
+        expect(liquid.button_width_px).to_equal(34)
+        expect(glass.button_width_px).to_equal(32)
+        expect(liquid.button_gap_px).to_equal(6)
+        expect(glass.button_gap_px).to_equal(0)
+        expect(liquid.content_radius_top_px).to_equal(20)
+        expect(glass.content_radius_top_px).to_equal(0)
+        expect(glass.content_radius_bottom_px).to_equal(11)
+        expect(liquid.bar_height_px).to_equal(40)
+        expect(liquid.dock_bottom_px).to_equal(16)
+        expect(glass.dock_bottom_px).to_equal(12)
+        expect(liquid.dock_item_px).to_equal(44)
+        expect(liquid.item_border_px).to_equal(1)
+        expect(liquid.dock_item_gap_px).to_equal(6)
+        expect(liquid.icon_radius_px).to_equal(999)
+        expect(glass.icon_radius_px).to_equal(4)
+        # the mark below a running dock item: a 4 px dot in liquid, a 12 x 2 px line in glass
+        expect(liquid.dock_dot_px).to_equal(4)
+        expect(liquid.dock_dot_width_px).to_equal(4)
+        expect(glass.dock_dot_px).to_equal(2)
+        expect(glass.dock_dot_width_px).to_equal(12)
+        expect(liquid.window_idle.blur_px).to_equal(28)
+        expect(liquid.window_idle.saturation_milli).to_equal(1600)
+        expect(glass.window_idle.blur_px).to_equal(44)
+        expect(glass.window_idle.saturation_milli).to_equal(1250)
+        expect(liquid.dock.blur_px).to_equal(40)
+        expect(liquid.button_glyph_idle_opacity_milli).to_equal(500)
+
+    it "lists the wallpaper layers topmost first":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        val glass = theme_package_render_snapshot("glass_dark").chrome
+        expect(liquid.wallpaper.len()).to_equal(6)
+        expect(glass.wallpaper.len()).to_equal(4)
+        # the veil of --ui-desktop-backdrop-after
+        expect(liquid.wallpaper[0].radial).to_equal(false)
+        expect(liquid.wallpaper[0].angle_deg).to_equal(180)
+        expect(liquid.wallpaper[0].positions_permille[0]).to_equal(620)
+        expect(liquid.wallpaper[0].positions_permille[1]).to_equal(1000)
+        expect(liquid.wallpaper[1].radial).to_equal(true)
+        expect(liquid.wallpaper[1].circle).to_equal(true)
+        expect(liquid.wallpaper[1].center_x_permille).to_equal(140)
+        expect(liquid.wallpaper[1].center_y_permille).to_equal(160)
+        expect(liquid.wallpaper[5].radial).to_equal(false)
+        expect(liquid.wallpaper[5].angle_deg).to_equal(160)
+        expect(glass.wallpaper[1].circle).to_equal(false)
+
+    it "keeps the focused window apart from the idle one":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        expect(liquid.window_focused.shadows.len()).to_equal(4)
+        expect(liquid.window_idle.shadows.len()).to_equal(3)
+        expect(liquid.window_focused.border_rgba == liquid.window_idle.border_rgba).to_equal(false)
+        expect(liquid.window_focused.fill_rgba).to_equal(liquid.window_idle.fill_rgba)
+
+    it "gives glass a capsule around the three window buttons and liquid none":
+        expect(theme_package_render_snapshot("glass_light").chrome.button_group.radius_px).to_equal(999)
+        expect(theme_package_render_snapshot("liquid_light").chrome.button_group.radius_px).to_equal(0)
+        expect(theme_package_render_snapshot("liquid_light").chrome.button.radius_px).to_equal(999)
+
+    it "carries sheen, glint and caustic of the liquid window from its own rules":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        # --ui-sheen: circle at 0% 0% with px stops, then an ellipse at 18% 0%
+        expect(theme_light_layers_count(liquid.window_focused.sheen)).to_equal(2)
+        expect(liquid.window_focused.sheen[0]).to_equal(1)
+        expect(liquid.window_focused.sheen[11]).to_equal(1)
+        expect(liquid.window_focused.sheen[16]).to_equal(110)
+        expect(liquid.window_focused.sheen[17]).to_equal(2)
+        expect(liquid.window_focused.sheen[19]).to_equal(180)
+        # the glint: a 1 px line 26 px from both sides at the top, and a 9 px glow
+        expect(theme_light_layers_count(liquid.window_focused.glint)).to_equal(2)
+        expect(liquid.window_focused.glint[1]).to_equal(90)
+        expect(liquid.window_focused.glint[6]).to_equal(1)
+        expect(liquid.window_focused.glint[7]).to_equal(26)
+        expect(liquid.window_focused.glint[9]).to_equal(1)
+        expect(liquid.window_focused.glint[12]).to_equal(4)
+        expect(liquid.window_focused.glint[25]).to_equal(260)
+        expect(liquid.window_focused.glint[30]).to_equal(9)
+        # the caustic: at the bottom edge, 12 px glow
+        expect(theme_light_layers_count(liquid.window_focused.caustic)).to_equal(2)
+        expect(liquid.window_focused.caustic[6]).to_equal(2)
+        expect(liquid.window_focused.caustic[15]).to_equal(1292528358)
+        expect(liquid.window_focused.caustic[28]).to_equal(12)
+
+    it "takes the sheen from an idle window and halves its glint":
+        val liquid = theme_package_render_snapshot("liquid_dark").chrome
+        expect(liquid.window_idle.sheen.len()).to_equal(0)
+        expect(liquid.window_focused.glint[10]).to_equal(1000)
+        expect(liquid.window_idle.glint[10]).to_equal(500)
+        expect(liquid.window_idle.caustic[10]).to_equal(1000)
+
+    it "gives bars the line only, without the glow":
+        val liquid = theme_package_render_snapshot("liquid_dark").chrome
+        expect(theme_light_layers_count(liquid.bar.glint)).to_equal(1)
+        expect(liquid.bar.glint[7]).to_equal(18)
+        expect(theme_light_layers_count(liquid.dock.caustic)).to_equal(1)
+        expect(theme_light_layers_count(liquid.dock.sheen)).to_equal(2)
+
+    it "lights the focused title strip of glass and gives glass no caustic":
+        val glass = theme_package_render_snapshot("glass_light").chrome
+        # 36 px strip without its 1 px separator
+        expect(theme_light_layers_count(glass.window_focused.sheen)).to_equal(1)
+        expect(glass.window_focused.sheen[6]).to_equal(1)
+        expect(glass.window_focused.sheen[9]).to_equal(35)
+        expect(glass.window_idle.sheen.len()).to_equal(0)
+        expect(glass.dock.sheen.len()).to_equal(0)
+        expect(theme_light_layers_count(glass.window_focused.glint)).to_equal(1)
+        expect(glass.window_focused.glint[7]).to_equal(12)
+        expect(glass.window_focused.caustic.len()).to_equal(0)
+        expect(glass.bar.caustic.len()).to_equal(0)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.window_focused.sheen.len()).to_equal(0)
+
+    it "counts light layers and refuses a list that breaks the record":
+        val none: [i64] = []
+        val good: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 2, 4294967295, 0, 0, 1000]
+        val cut: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 2, 4294967295, 0, 0]
+        val kind: [i64] = [3, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 1, 0, 0]
+        val stopless: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 0]
+        val negative: [i64] = [0, 90, 500, 500, 0, 0, 1, -1, 12, 1, 1000, 0, 1, 0, 0]
+        expect(theme_light_layers_count(none)).to_equal(0)
+        expect(theme_light_layers_count(good)).to_equal(1)
+        expect(theme_light_layers_count(cut)).to_equal(-1)
+        expect(theme_light_layers_count(kind)).to_equal(-1)
+        expect(theme_light_layers_count(stopless)).to_equal(-1)
+        expect(theme_light_layers_count(negative)).to_equal(-1)
+
+    it "round-trips the light layers and refuses a broken list on the wire":
+        val before = theme_package_render_snapshot("liquid_light")
+        val wire = theme_render_snapshot_wire_v2_encode(before).unwrap()
+        val after = theme_render_snapshot_wire_v2_decode(wire).unwrap()
+        expect(after.chrome.window_focused.sheen.len()).to_equal(before.chrome.window_focused.sheen.len())
+        expect(after.chrome.window_focused.glint[15]).to_equal(before.chrome.window_focused.glint[15])
+        expect(after.chrome.dock.caustic[15]).to_equal(before.chrome.dock.caustic[15])
+        expect(after.chrome.window_idle.sheen.len()).to_equal(0)
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire)
+        val broken = wire.replace("chrome.window_focused.caustic=0,", "chrome.window_focused.caustic=9,")
+        expect(broken == wire).to_equal(false)
+        expect(theme_render_snapshot_wire_v2_decode(broken).is_err()).to_equal(true)
+
+    it "leaves the material and its hash as they were":
+        val snapshot = theme_package_render_snapshot("liquid_light")
+        # the material still carries the token radius; the chrome block carries the rule
+        expect(snapshot.material.corner_radius_px).to_equal(20)
+        expect(snapshot.material_sha256.len()).to_equal(64)
+
+    it "round-trips a snapshot with a chrome block through wire v2":
+        val before = theme_package_render_snapshot("glass_dark")
+        val wire = theme_render_snapshot_wire_v2_encode(before)
+        expect(wire.is_ok()).to_equal(true)
+        val decoded = theme_render_snapshot_wire_v2_decode(wire.unwrap())
+        expect(decoded.is_ok()).to_equal(true)
+        val after = decoded.unwrap()
+        expect(after.id).to_equal(before.id)
+        expect(after.material_sha256).to_equal(before.material_sha256)
+        expect(after.composed_css).to_equal(before.composed_css)
+        expect(after.semantic.info_rgba).to_equal(before.semantic.info_rgba)
+        expect(after.semantic.error_rgba).to_equal(before.semantic.error_rgba)
+        expect(after.chrome.present).to_equal(true)
+        expect(after.chrome.wallpaper.len()).to_equal(before.chrome.wallpaper.len())
+        expect(after.chrome.wallpaper[1].colors[0]).to_equal(before.chrome.wallpaper[1].colors[0])
+        expect(after.chrome.wallpaper[3].positions_permille[1]).to_equal(before.chrome.wallpaper[3].positions_permille[1])
+        expect(after.chrome.window_focused.shadows.len()).to_equal(before.chrome.window_focused.shadows.len())
+        expect(after.chrome.window_focused.shadows[1].blur_radius_px).to_equal(before.chrome.window_focused.shadows[1].blur_radius_px)
+        expect(after.chrome.window_idle.fill_rgba).to_equal(before.chrome.window_idle.fill_rgba)
+        expect(after.chrome.button_group.radius_px).to_equal(before.chrome.button_group.radius_px)
+        expect(after.chrome.title_separator_rgba).to_equal(before.chrome.title_separator_rgba)
+        expect(after.chrome.icon_radius_px).to_equal(before.chrome.icon_radius_px)
+        expect(after.chrome.item_border_px).to_equal(before.chrome.item_border_px)
+        expect(after.chrome.dock_item_gap_px).to_equal(before.chrome.dock_item_gap_px)
+        expect(after.chrome.dock_dot_width_px).to_equal(before.chrome.dock_dot_width_px)
+        expect(after.chrome.dock.blur_px).to_equal(before.chrome.dock.blur_px)
+        expect(after.chrome.dock_dot_running_rgba).to_equal(before.chrome.dock_dot_running_rgba)
+        expect(after.chrome.glyph_rgba).to_equal(before.chrome.glyph_rgba)
+        expect(after.chrome.glyph_stroke_256).to_equal(before.chrome.glyph_stroke_256)
+        expect(after.chrome.glyph_px).to_equal(before.chrome.glyph_px)
+        # encoding the decoded snapshot gives the same bytes
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire.unwrap())
+
+    it "gives the app glyphs the stroke of the glyph tokens and the size of the round icon rule":
+        # stroke='%23...' and stroke-width='1.5' of --ui-glyph-files; background-size 16px of .wm-round-icon
+        expect(theme_package_render_snapshot("liquid_dark").chrome.glyph_rgba).to_equal(0xFFF3F7FFu32)
+        expect(theme_package_render_snapshot("liquid_light").chrome.glyph_rgba).to_equal(0xFF0A1428u32)
+        expect(theme_package_render_snapshot("glass_dark").chrome.glyph_rgba).to_equal(0xFFEEEEF1u32)
+        expect(theme_package_render_snapshot("glass_light").chrome.glyph_rgba).to_equal(0xFF111318u32)
+        expect(theme_package_render_snapshot("liquid_dark").chrome.glyph_stroke_256).to_equal(384)
+        expect(theme_package_render_snapshot("glass_light").chrome.glyph_stroke_256).to_equal(384)
+        expect(theme_package_render_snapshot("liquid_light").chrome.glyph_px).to_equal(16)
+        expect(theme_package_render_snapshot("glass_dark").chrome.glyph_px).to_equal(16)
+        # no chrome block, no glyphs: a reader keeps the first letter
+        expect(theme_package_render_snapshot("aqua_dark").chrome.glyph_px).to_equal(0)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.glyph_stroke_256).to_equal(0)
+
+    it "round-trips a snapshot without a chrome block":
+        val before = theme_package_render_snapshot("aetheric_dark")
+        val wire = theme_render_snapshot_wire_v2_encode(before).unwrap()
+        val after = theme_render_snapshot_wire_v2_decode(wire).unwrap()
+        expect(after.chrome.present).to_equal(false)
+        expect(after.chrome.wallpaper.len()).to_equal(0)
+        expect(after.chrome.glyph_px).to_equal(0)
+        expect(after.semantic.success_rgba).to_equal(before.semantic.success_rgba)
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire)
+
+    it "keeps version 1 as it was and refuses to mix the versions":
+        val snapshot = theme_package_render_snapshot("liquid_dark")
+        val v1 = theme_render_snapshot_wire_v1_encode(snapshot).unwrap()
+        val v2 = theme_render_snapshot_wire_v2_encode(snapshot).unwrap()
+        expect(v1.contains("chrome.")).to_equal(false)
+        expect(v1.contains("semantic.")).to_equal(false)
+        # a version 1 reader gives the defaults for what it does not carry
+        expect(theme_render_snapshot_wire_v1_decode(v1).unwrap().chrome.present).to_equal(false)
+        expect(theme_render_snapshot_wire_v1_decode(v2).is_err()).to_equal(true)
+        expect(theme_render_snapshot_wire_v2_decode(v1).is_err()).to_equal(true)
+
+    it "rejects a cut or padded version 2 wire":
+        val v2 = theme_render_snapshot_wire_v2_encode(theme_package_render_snapshot("liquid_light")).unwrap()
+        expect(theme_render_snapshot_wire_v2_decode(v2 + "chrome.extra=1\n").is_err()).to_equal(true)
+        val cut = v2.slice(0, v2.byte_len() - "chrome.dock_pressed_ms=".byte_len() - 1)
+        expect(theme_render_snapshot_wire_v2_decode(cut).is_err()).to_equal(true)

@@ -1,0 +1,243 @@
+"""One normal form of the request path: a guard, the router and the file or
+handler behind them see the same path, over HTTP/1.1 and HTTP/2 of both servers."""
+
+use std.spec
+use std.common.net.http_core.{request_path_form, request_path_refusal}
+use std.concurrent.channel.{channel_new}
+use std.http_server.embedded.{EmbeddedHttpServer}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.proxy.{async_proxy_parse_header_request, async_proxy_target_path}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.shared.{parse_http_request}
+use std.http_server.types.{HttpRequestData, LocationConfig, Phase, PhaseResult, ServerConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.http_server.h2_server.{H2ServerPolicy, h2_serve_connection_with_policy}
+use std.nogc_sync_mut.http_server.proxy.{reverse_proxy_target_path}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
+use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ROOT = "build/test-artifacts/request_path_form"
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+
+# The guard refuses every path that starts with /secret.
+val GUARDED = ["/secret/a", "/%73ecret/a", "/%73%65%63%72%65%74/a", "/secret%2fa", "/secret%2Fa", "/secret;x/a"]
+# Not a normal path: 400, nobody else sees it.
+val REFUSED = ["/./secret/a", "/%2e/secret/a", "/%2E/secret/a", "/secret/./a", "/public/.", "/.;x/secret/a", "/;x/secret/a",
+    "//secret/a", "/public//a", "/\\secret/a", "/x%2f.%2fsecret/a", "/x%5c..%5csecret/a", "/public/../secret/a", "/public/..;/secret/a",
+    "/public/%2e%2e/secret/a", "/public/%", "/public/%4", "/public/%zz", "/%2%65/secret/a", "/public/a#x", "/public/a%00", "public/a"]
+
+fn wire_bytes(values: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes.push(value as u8)
+    bytes
+
+fn h2_requests(paths: [text]) -> [u8]:
+    """GET for each path, on the streams 1, 3, 5 ..."""
+    var wire = PREFACE.bytes() + wire_bytes(SETTINGS)
+    var stream_id = 1
+    for path in paths:
+        wire = wire + wire_bytes([0, 0, path.byte_len() + 7, 1, 5, 0, 0, 0, stream_id, 130, 134, 4, path.byte_len()]) + path.bytes() + wire_bytes([1, 1, 97])
+        stream_id = stream_id + 2
+    wire
+
+fn seen_as(answer: text) -> text:
+    """What an answer says: the file or handler, the guard, or a status."""
+    for word in ["public file", "hidden file", "secret file", "guard", "path=", "400", "404", "431", "500"]:
+        val at = answer.index_of(word) ?? -1
+        if at >= 0:
+            return if word == "path=": answer.slice(at, answer.byte_len()) else: word
+    "nothing: {answer.slice(0, 60)}"
+
+fn h2_answers(wire: [u8]) -> [text]:
+    """The bodies by DATA frame, one for each stream here."""
+    var seen: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        if wire[at + 3] == 0u8:
+            seen.push(seen_as(text.from_bytes(wire.slice(at + 9, at + 9 + length))))
+        at = at + 9 + length
+    seen
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn exchange(worker: Worker, address: text, wire: [u8]) -> [u8]:
+    """The bytes a new client gets for `wire`."""
+    val client = TcpStream.connect(address).unwrap()
+    client.set_read_timeout(20)
+    client.write_all(wire)
+    var got: [u8] = []
+    var quiet = 0
+    while quiet < 8:
+        turn(worker)
+        match client.read(65536):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 8 else: 0
+                got = got + chunk
+            Err(_): quiet = quiet + 1
+    client.close()
+    got
+
+fn guard(req: HttpRequestData) -> PhaseResult:
+    if req.path.starts_with("/secret"): PhaseResult.Respond(403, "Forbidden", [], "guard") else: PhaseResult.Continue
+
+fn async_answers(paths: [text], http2: bool) -> [text]:
+    """What the asynchronous worker answers, with the files of ROOT behind a guard."""
+    for folder in ["public", "secret", "secret%2fa", ".hidden"]:
+        dir_create_all(ROOT + "/" + folder)
+    file_write_bytes(ROOT + "/public/a", "public file".bytes())
+    file_write_bytes(ROOT + "/secret/a", "secret file".bytes())
+    file_write_bytes(ROOT + "/.hidden/a", "hidden file".bytes())
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.http2 = true
+    val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: ROOT, proxy_pass: "", middlewares: [])])
+    var pipeline = MiddlewarePipeline.new()
+    pipeline.add(Phase.Access, 100, "guard", \req, cfg: guard(req))
+    var worker = Worker.create(0, config, router, pipeline, HandlerRegistry.new(), channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    var seen: [text] = []
+    if http2:
+        seen = h2_answers(exchange(worker, config.listen_addr, h2_requests(paths)))
+    else:
+        for path in paths:
+            seen.push(seen_as(text.from_bytes(exchange(worker, config.listen_addr, "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes()))))
+    worker.abort_start()
+    seen
+
+fn show_path(req: HttpRequest) -> HttpResponse:
+    if req.path.starts_with("/secret"): HttpResponse.ok("guard") else: HttpResponse.ok("path={req.path}")
+
+fn stream_guard(req: HttpRequest, stream: TcpStream) -> bool:
+    if req.path.starts_with("/secret"):
+        stream.write_text("HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\n\r\nguard")
+        return true
+    false
+
+fn sync_wire(router: Router, wire: [u8], http2: bool) -> [u8]:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    client.set_read_timeout(2000)
+    client.write_all(wire)
+    client.shutdown(Shutdown.Write)
+    val accepted = listener.accept().unwrap()
+    if http2:
+        h2_serve_connection_with_policy(accepted, router, H2ServerPolicy.production())
+    else:
+        SimpleHttpServer.new("127.0.0.1", 0, router).with_stream_handler(stream_guard).handle_connection(accepted)
+    var got: [u8] = []
+    while val chunk = client.read(65536).ok():
+        if chunk.len() == 0:
+            break
+        got = got + chunk
+    client.close()
+    listener.close()
+    got
+
+fn sync_answers(paths: [text], http2: bool) -> [text]:
+    """What the synchronous server answers: its handler shows the path it gets."""
+    var router = Router.new()
+    router.mount("/", show_path)
+    if http2:
+        return h2_answers(sync_wire(router, h2_requests(paths), true))
+    var seen: [text] = []
+    for path in paths:
+        seen.push(seen_as(text.from_bytes(sync_wire(router, "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes(), false))))
+    seen
+
+fn paired(paths: [text], answers: [text]) -> [text]:
+    var lines: [text] = []
+    for index in 0..paths.len():
+        lines.push("{paths[index]} {if index < answers.len(): answers[index] else: "missing"}")
+    lines
+
+fn all(paths: [text], answer: text) -> [text]:
+    paths.map(\path: "{path} {answer}")
+
+describe "the path of a request to the asynchronous server":
+    for http2 in [false, true]:
+        val protocol = if http2: "HTTP/2" else: "HTTP/1.1"
+        it "is guarded in every spelling, {protocol}":
+            expect(paired(GUARDED, async_answers(GUARDED, http2))).to_equal(all(GUARDED, "guard"))
+
+        it "gets 400 when it is not in normal form, {protocol}":
+            expect(paired(REFUSED, async_answers(REFUSED, http2))).to_equal(all(REFUSED, "400"))
+
+        it "leads to the file otherwise, {protocol}":
+            val paths = ["/public/a", "/public/%61", "/%70ublic/a?x=/./%2e#", "/.hidden/a", "/", "/public/", "/public/a..b", "/public%2fa"]
+            expect(async_answers(paths, http2)).to_equal(["public file", "public file", "public file", "hidden file", "404", "404", "404", "404"])
+
+describe "the path of a request to the synchronous server":
+    for http2 in [false, true]:
+        val protocol = if http2: "HTTP/2" else: "HTTP/1.1"
+        it "is guarded in every spelling, {protocol}":
+            expect(paired(GUARDED, sync_answers(GUARDED, http2))).to_equal(all(GUARDED, "guard"))
+
+        it "gets 400 when it is not in normal form, {protocol}":
+            expect(paired(REFUSED, sync_answers(REFUSED, http2))).to_equal(all(REFUSED, "400"))
+
+        it "reaches the handler in one form, an encoded slash stays encoded, {protocol}":
+            val paths = ["/", "/a/", "/%41%7e%2D/b", "/a%2fb%20c", "/a%2Fb", "/.well-known/x", "/v1..v2", "/a;b/c", "/%252e/a"]
+            expect(sync_answers(paths, http2)).to_equal(["path=/", "path=/a/", "path=/A~-/b", "path=/a%2Fb%20c", "path=/a%2Fb", "path=/.well-known/x", "path=/v1..v2", "path=/a;b/c", "path=/%252e/a"])
+
+    it "takes the same target to the server behind a proxy":
+        var router = Router.new()
+        router.mount("/", \req: HttpResponse.ok("path={reverse_proxy_target_path(req)}"))
+        for target in [("/%70ublic%2fa?q=%2f%61", "/public%2Fa?q=%2f%61"), ("/a//?u=http://b/./c", "")]:
+            val head = "GET {target.0} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            val seen = if target.1 == "": "400" else: "path={target.1}"
+            expect(seen_as(text.from_bytes(sync_wire(router, head.bytes(), false)))).to_equal(seen)
+            expect(h2_answers(sync_wire(router, h2_requests([target.0]), true))).to_equal([seen])
+            val parsed = async_proxy_parse_header_request(head, "127.0.0.1")
+            if target.1 != "":
+                expect(async_proxy_target_path(parsed.request)).to_equal(target.1)
+
+    for form in [("OPTIONS *", "path=*"), ("GET http://a/public/a", "400"), ("CONNECT a:443", "400")]:
+        it "answers {form.0} as {form.1}":
+            var router = Router.new()
+            router.route(HttpMethod.Options, "*", show_path)
+            router.mount("/", show_path)
+            val wire = sync_wire(router, "{form.0} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes(), false)
+            expect(seen_as(text.from_bytes(wire))).to_equal(form.1)
+
+describe "the path of a request to the embedded server":
+    it "gets 400 when it is not in normal form":
+        dir_create_all(ROOT + "/secret")
+        file_write_bytes(ROOT + "/secret/a", "secret file".bytes())
+        val server = EmbeddedHttpServer.new(":0")
+        server.set_static_root(ROOT)
+        for path in REFUSED + ["/%73ecret/a", "/secret%2fa"]:
+            val request = parse_http_request("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap()
+            val status = if path == "/%73ecret/a": 200 elif path == "/secret%2fa": 404 else: 400
+            expect("{path} {server._dispatch_request(request).status}").to_equal("{path} {status}")
+
+describe "request_path_form":
+    it "writes an escaped plain character plainly and keeps the other escapes":
+        for pair in [("/a", "/a"), ("/%41%7a%30%2d%2E%5f%7E", "/Az0-._~"), ("/%2f%3b%c3%a9%20", "/%2F%3B%C3%A9%20"), ("/\u00e9%61", "/\u00e9a"), ("/%2541", "/%2541"), ("/%", "/%"), ("/%61%g1", "/%61%g1")]:
+            expect(request_path_form(pair.0)).to_equal(pair.1)
+            expect(request_path_form(pair.1)).to_equal(pair.1)
+
+    it "is refused in no form that has one meaning":
+        for path in ["*", "/", "/a/", "/a/b.c", "/...", "/.a/b", "/a..b/", "/a;v=1/b", "/a%2Fb", "/a%2F", "/%25", "/a%2541"]:
+            expect("{path} {request_path_refusal(path)}").to_equal("{path} ")

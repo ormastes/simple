@@ -1,0 +1,196 @@
+"""
+Output of a hostile server. Every sequence must cost at most about one screen
+of work, keep the emulator's memory fixed, and never put text chosen by the
+server into the input that goes back to it.
+"""
+use std.spec
+use std.common.term.cell.{style_fg}
+use std.common.term.grid.{CellGrid}
+use std.common.term.screen.{TerminalScreen, SCREEN_MAX_PARAM, SCREEN_MAX_REPLY, SCREEN_MAX_TITLE}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+
+fn _screen(cols: i64, rows: i64, input: text) -> TerminalScreen:
+    var made = TerminalScreen.sized(cols, rows, 10)
+    made.feed_text(input)
+    made
+
+fn _reply(screen: TerminalScreen) -> text:
+    bytes_to_text(screen.reply[0:screen.reply_len])
+
+fn _times(s: text, n: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        parts.push(s)
+        i = i + 1
+    parts.join("")
+
+describe "Hostile parameters":
+    it "stops a value at the limit instead of overflowing":
+        val screen = _screen(9, 5, "\x1b[99999999999999999999999999999999999999H")
+        expect(screen.params[0]).to_equal(SCREEN_MAX_PARAM)
+        expect(screen.cursor_row).to_equal(4)
+    it "drops parameters past the limit":
+        val screen = _screen(9, 5, "\x1b[{_times("1;", 5000)}31mx")
+        expect(screen.params.len()).to_equal(32)
+        expect(style_fg(screen.grid.style_at(0, 0))).to_equal(0)
+        expect(screen.grid.row_text(0)).to_equal("x")
+    it "reads colours with missing or wrong parts without an index error":
+        val screen = _screen(9, 1, "\x1b[38m\x1b[38;5m\x1b[38;2;1m\x1b[38;5;999m\x1b[38:2:1m\x1b[48;2;300;1;1mx")
+        expect(screen.grid.style_at(0, 0)).to_equal(0)
+        expect(screen.grid.row_text(0)).to_equal("x")
+
+# Every slot belongs to exactly one row, scrollback line or the free list.
+fn _slots_in_order(grid: CellGrid) -> bool:
+    var seen: [i64] = []
+    for slot in grid.slot_end:
+        seen.push(0)
+    var i = 0
+    while i < grid.row_slot.len():
+        if grid.row_slot[i] >= seen.len():
+            return false
+        if grid.row_slot[i] >= 0 and _is_used(grid, i):
+            seen[grid.row_slot[i]] = seen[grid.row_slot[i]] + 1
+        i = i + 1
+    i = 0
+    while i < grid.history_len:
+        seen[grid._history_slot(i)] = seen[grid._history_slot(i)] + 1
+        i = i + 1
+    i = 0
+    while i < grid.free_count:
+        seen[grid.free[i]] = seen[grid.free[i]] + 1
+        i = i + 1
+    for count in seen:
+        if count != 1:
+            return false
+    true
+
+# Whether a row shown now, or a row of the other screen, is kept at this place.
+fn _is_used(grid: CellGrid, place: i64) -> bool:
+    var row = 0
+    while row < grid.rows:
+        if grid._place(false, row) == place or grid._place(true, row) == place:
+            return true
+        row = row + 1
+    false
+
+fn _rows_text(screen: TerminalScreen) -> text:
+    var out: [text] = []
+    var row = 0
+    while row < screen.grid.rows:
+        out.push(screen.grid.row_text(row))
+        row = row + 1
+    out.join("")
+
+describe "Hostile counts":
+    it "moves the lines of a region by any count at once":
+        # The rows as a list: a b c d e f, region 2 to 5.
+        val start = "a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[2;5r"
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[S"))).to_equal("acdef")
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[3S"))).to_equal("aef")
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[4S"))).to_equal("af")
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[2T\x1b[2;1HX\x1b[3;1HY"))).to_equal("aXYbcf")
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[3;1H\x1b[128L\x1b[3;1HX"))).to_equal("abXf")
+        expect(_rows_text(_screen(3, 6, "{start}\x1b[3;1H\x1b[2M"))).to_equal("abef")
+        val kept = _screen(3, 4, "a\r\nb\r\nc\r\nd\x1b[1;3r\x1b[2S")
+        expect(_rows_text(kept)).to_equal("cd")
+        expect("{kept.grid.history_text(0)}{kept.grid.history_text(1)}").to_equal("ab")
+        expect(_slots_in_order(kept.grid)).to_equal(true)
+    it "ends a huge repeat at the end of the row":
+        val screen = _screen(9, 3, "ab\x1b[65535bc")
+        expect(screen.grid.row_text(0)).to_equal("abbbbbbbb")
+        expect(screen.grid.row_text(1)).to_equal("c")
+    it "limits huge scroll, insert and delete counts to the screen":
+        val screen = _screen(9, 3, "a\r\nb\r\nc\x1b[65535S\x1b[65535T\x1b[65535L\x1b[65535M\x1b[65535@\x1b[65535P\x1b[65535X\x1b[65535I\x1b[65535Z")
+        expect(screen.grid.history_len <= 10).to_equal(true)
+        expect(screen.grid.slot_end.len() <= 13).to_equal(true)
+        expect(screen.cursor_col).to_equal(0)
+    it "ignores a scroll region that is empty or outside":
+        val screen = _screen(9, 3, "\x1b[3;2r\x1b[900;901r")
+        expect("{screen.top} {screen.bottom}").to_equal("0 2")
+    it "keeps memory fixed however often the screens are switched":
+        val screen = _screen(9, 3, _times("\x1b[?1049hx\x1b[?1049l\n", 300))
+        expect(screen.grid.slot_end.len() <= 16).to_equal(true)
+        expect(screen.grid.free.len() <= 16).to_equal(true)
+
+describe "Hostile strings":
+    it "keeps a bounded title":
+        val screen = _screen(9, 1, "\x1b]0;{_times("A", 20000)}\x07ok")
+        expect(screen.title().len()).to_equal(SCREEN_MAX_TITLE)
+        expect(screen.grid.row_text(0)).to_equal("ok")
+    it "shows no control or direction characters of a title":
+        val screen = _screen(9, 1, "\x1b]0;a\nb\u{202E}c\u{85}d\u{200B}e\x07")
+        expect(screen.title()).to_equal("a?b?c?d?e")
+    it "drops strings that never end without storing them":
+        val screen = _screen(9, 1, "\x1bP{_times("q", 20000)}\x1b\\ok\x1b_{_times("z", 20000)}\x18!")
+        expect(screen.grid.row_text(0)).to_equal("ok!")
+        expect(screen.osc_len).to_equal(0)
+    it "ignores clipboard access and answers nothing":
+        val screen = _screen(9, 1, "\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07x")
+        expect(screen.reply_len).to_equal(0)
+        expect(screen.title()).to_equal("")
+        expect(screen.grid.row_text(0)).to_equal("x")
+
+describe "Hostile questions":
+    it "never sends server text back":
+        val screen = _screen(9, 1, "\x1b]0;rm -rf ~\r\x07\x1b[21t\x1b[20t\x1bP$qm\x1b\\\x1bP+q544e\x1b\\\x1b[?2004$p\x1b]4;1;?\x07\x1b[>q\x05")
+        expect(_reply(screen)).to_equal("")
+    it "answers with fixed bytes and drops an answer that does not fit whole":
+        val screen = _screen(9, 5, "\x1b[3;4H\x1b[6n\x1b[?6n\x1b[5n\x1b[c\x1b[>c\x1bZ")
+        expect(_reply(screen)).to_equal("\x1b[3;4R\x1b[?3;4R\x1b[0n\x1b[?62;22c\x1b[>1;10;0c\x1b[?62;22c")
+        val far = _screen(256, 128, "\x1b[128;256H{_times("\x1b[?6n", 1000)}")
+        expect(_reply(far)).to_equal(_times("\x1b[?128;256R", 23))
+    it "drops answers when nobody takes them":
+        val screen = _screen(9, 1, _times("\x1b[6n\x1b[c", 1000))
+        expect(screen.reply_len <= SCREEN_MAX_REPLY).to_equal(true)
+        expect(_reply(screen).starts_with("\x1b[1;1R\x1b[?62;22c")).to_equal(true)
+
+describe "Hostile characters":
+    it "keeps two marks on a character":
+        val screen = _screen(9, 1, "e{_times("\u{301}", 5000)}x")
+        expect(screen.grid.row_text(0)).to_equal("e\u{301}\u{301}x")
+    it "drops characters that reverse or hide text":
+        val screen = _screen(9, 1, "a\u{202E}b\u{2066}c\u{200B}d\u{E0041}e")
+        expect(screen.grid.row_text(0)).to_equal("abcde")
+    it "ignores window size requests":
+        val screen = _screen(9, 3, "\x1b[8;100;200t\x1b[?3h")
+        expect("{screen.grid.cols} {screen.grid.rows}").to_equal("9 3")
+    it "draws nothing for a range outside the data":
+        var screen = _screen(9, 3, "ab")
+        val data = text_to_bytes("xyz")
+        screen.feed(data, 0, 4)
+        screen.feed(data, -1, 2)
+        screen.feed(data, 4, 1)
+        screen.feed(data, 9223372036854775807, 9223372036854775807)
+        expect(screen.grid.row_text(0)).to_equal("ab")
+        screen.feed(data, 1, 2)
+        expect(screen.grid.row_text(0)).to_equal("abyz")
+    it "keeps a character cut at every buffer end":
+        # Each sequence and character arrives one byte at a time.
+        var screen = TerminalScreen.sized(20, 2, 0)
+        for b in text_to_bytes("\x1b[38;2;1;2;3mé漢\x1b[0m\x1b]0;t\x07😀!"):
+            val one: [u8] = [b]
+            screen.feed(one, 0, 1)
+        expect(screen.grid.row_text(0)).to_equal("é漢😀!")
+        expect(screen.title()).to_equal("t")
+    it "survives random bytes while the window changes its size":
+        var screen = TerminalScreen.sized(17, 5, 10)
+        var bad = 0
+        var seed = 12345
+        var data: [u8] = []
+        var i = 0
+        while i < 30000:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            val pick = (seed / 65536) % 8
+            if data.len() == 100:
+                screen.feed(data, 0, 100)
+                data = []
+                screen.resize(1 + (seed / 65536) % 60, 1 + (seed / 4096) % 20)
+                if not _slots_in_order(screen.grid) or screen.cursor_row >= screen.grid.rows or
+                    screen.cursor_col >= screen.grid.cols or screen.cursor_row < 0 or screen.cursor_col < 0 or
+                    screen.bottom >= screen.grid.rows or screen.top < 0:
+                    bad = bad + 1
+            data.push((if pick == 0: 27 elif pick == 1: 91 elif pick == 2: 48 + (seed / 256) % 12 else: (seed / 256) % 256).to_u8())
+            i = i + 1
+        expect(bad).to_equal(0)
+        expect(screen.grid.slot_end.len() <= 2 * 20 + 10 + 1).to_equal(true)

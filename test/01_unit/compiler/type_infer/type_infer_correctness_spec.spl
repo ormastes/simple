@@ -23,14 +23,14 @@ use compiler.types.type_infer.core.*
 use compiler.types.type_infer.generalization.*
 use compiler.types.dim_constraints.*
 use compiler.hir.hir.*
-use compiler.frontend.core.lexer.*
+use compiler.common.diagnostics.span.{Span}
 
 # ============================================================================
 # Fixtures / observation helpers
 # ============================================================================
 
 fn sp() -> Span:
-    lex_span_empty()
+    Span(start: 0, end: 0, line: 0, col: 0)
 
 fn t_i64() -> HirType:
     HirType(kind: HirTypeKind.Int(bits: 64, signed: true), span: sp())
@@ -311,15 +311,28 @@ describe "Type inference correctness":
             solver.add_equal(dim_lit(4), dim_lit(4), sp())
             expect(solver.solve().is_ok()).to_equal(true)
 
-            # RED: the mismatch path calls `e1.span.merge(e2.span)`, but the lexer
-            # Span has no `merge` -- it resolves to the diagnostics Span's method,
-            # which reads a field `end` that the lexer Span does not have. Every
-            # dimension-mismatch error in dim_constraints.spl aborts instead of
-            # reporting. See
-            # doc/08_tracking/bug/dim_solver_mismatch_path_calls_span_merge_2026-08-10.md
             var bad = DimSolver.new()
             bad.add_equal(dim_lit(4), dim_lit(8), sp())
             expect(bad.solve().is_ok()).to_equal(false)
+
+        # One case for each place of DimSolver.unify that reports a mismatch. The
+        # two spans differ, so the error has to cover both.
+        for row in [
+            ("two literals", DimExprKind.Literal(4), DimExprKind.Literal(8)),
+            ("two names", DimExprKind.Named("batch", None, None), DimExprKind.Named("width", None, None)),
+            ("two const parameters", DimExprKind.ConstParam("N"), DimExprKind.ConstParam("M")),
+            ("a sum with another value", DimExprKind.Add(dim_lit(2), dim_lit(3)), DimExprKind.Literal(6)),
+            ("a value with a name", DimExprKind.Literal(6), DimExprKind.Named("batch", None, None)),
+            ("a name with a value", DimExprKind.Named("batch", None, None), DimExprKind.Literal(6))]:
+            it "reports the mismatch of {row.0} over both spans":
+                step("Verify: the mismatch of {row.0}")
+                val left = DimExpr(kind: row.1, span: Span(start: 10, end: 20, line: 1, col: 5))
+                val right = DimExpr(kind: row.2, span: Span(start: 25, end: 35, line: 2, col: 1))
+                var solver = DimSolver.new()
+                match solver.unify(left, right):
+                    case Ok(_): expect("no error").to_equal("a mismatch")
+                    case Err(found):
+                        expect("{found.error_code} {found.span.start} {found.span.end}").to_equal("E0501 10 35")
 
         it "binds a dimension variable through unification":
             step("Verify: binds a dimension variable through unification")

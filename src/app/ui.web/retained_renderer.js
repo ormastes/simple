@@ -7,7 +7,6 @@
 
 // Known prop keys applied as direct element properties (not data-* attributes).
 const DIRECT_PROPS = new Set(['text', 'value', 'disabled', 'placeholder', 'title']);
-const WM_EXIT_ANIMATION_MS = 210;
 
 // Map widget kind to element tag + class.
 const KIND_MAP = {
@@ -89,9 +88,23 @@ function _applyProp(el, key, value) {
   }
 }
 
+// Without a window manager nothing is animated: a state is over at once.
+function _finishAtOnce(el, state, onEnd) {
+  if (state === 'closing') el.remove();
+  if (state === 'restoring') el.classList.remove('minimized');
+  if (state === 'restoring') el.style.display = '';
+  if (state === 'minimizing') el.classList.add('minimized');
+  if (state === 'minimizing') el.style.display = 'none';
+  if (onEnd) onEnd();
+}
+
 export class RetainedRenderer {
-  constructor(rootEl) {
+  // lifecycle(el, state, onEnd) plays 'opening', 'restoring', 'minimizing' or
+  // 'closing' on el and then shows, hides or removes it (wm.js).
+  constructor(rootEl, lifecycle = _finishAtOnce) {
     this.root = rootEl;
+    this.lifecycle = lifecycle;
+    this.leaving = new WeakSet();        // removed nodes that still play their exit
     this.nodes = new Map();              // canonical_id -> HTMLElement
     this.surfaces = new Map();           // surface_id -> root HTMLElement
     this.surfaceRoots = new Map();       // surface_id -> root canonical id
@@ -210,12 +223,17 @@ export class RetainedRenderer {
   // Patch ops — shapes from patch_wire.spl
   // -------------------------------------------------------------------------
 
+  // The children the server counts: without those that only play their exit.
+  _childrenOf(parentEl) {
+    return Array.from(parentEl.children).filter((el) => !this.leaving.has(el));
+  }
+
   // { op:"insert_child", parent:"surf#wid", index:N, node:{canonical_id,...} }
   _opInsertChild(p) {
     const parentEl = this.nodes.get(p.parent);
     if (!parentEl) return;
     const el = this._materializeNode(p.node);
-    const children = Array.from(parentEl.children);
+    const children = this._childrenOf(parentEl);
     const idx = p.index ?? children.length;
     if (idx >= children.length) {
       parentEl.appendChild(el);
@@ -228,7 +246,7 @@ export class RetainedRenderer {
   _opRemoveChild(p) {
     const parentEl = this.nodes.get(p.parent);
     if (!parentEl) return;
-    const children = Array.from(parentEl.children);
+    const children = this._childrenOf(parentEl);
     const idx = p.index ?? -1;
     if (idx >= 0 && idx < children.length) {
       const removed = children[idx];
@@ -292,50 +310,27 @@ export class RetainedRenderer {
     const el = this.nodes.get(p.id);
     if (!el) return;
     const vis = p.visible === true || p.visible === 'true';
-    if (vis) {
-      el.classList.remove('minimized', 'minimizing');
-      el.style.display = '';
-      this._markLifecycle(el, 'restoring');
-    } else {
-      this._markLifecycle(el, 'minimizing');
-      setTimeout(() => {
-        if (el.classList.contains('minimizing')) {
-          el.classList.remove('minimizing');
-          el.classList.add('minimized');
-          el.style.display = 'none';
-        }
-      }, WM_EXIT_ANIMATION_MS);
-    }
     const surfaceWindow = this._surfaceWindowForCanonical(p.id);
-    if (surfaceWindow && this._isRootCanonical(p.id)) {
-      if (vis) {
-        surfaceWindow.classList.remove('minimized', 'minimizing');
-        surfaceWindow.style.display = '';
-        this._markLifecycle(surfaceWindow, 'restoring');
-      } else {
-        this._markLifecycle(surfaceWindow, 'minimizing');
-        setTimeout(() => {
-          if (surfaceWindow.classList.contains('minimizing')) {
-            surfaceWindow.classList.remove('minimizing');
-            surfaceWindow.classList.add('minimized');
-            surfaceWindow.style.display = 'none';
-          }
-        }, WM_EXIT_ANIMATION_MS);
-      }
+    if (!surfaceWindow || !this._isRootCanonical(p.id)) {
+      this._markLifecycle(el, vis ? 'restoring' : 'minimizing');
+      return;
     }
+    // The root node goes and comes with its window, not before the window's exit is over.
+    if (vis) _finishAtOnce(el, 'restoring');
+    this._markLifecycle(surfaceWindow, vis ? 'restoring' : 'minimizing', vis ? null : () => _finishAtOnce(el, 'minimizing'));
   }
 
   // { op:"move_child", parent:"surf#wid", from:N, to:N }
   _opMoveChild(p) {
     const parentEl = this.nodes.get(p.parent);
     if (!parentEl) return;
-    const children = Array.from(parentEl.children);
+    const children = this._childrenOf(parentEl);
     const from = p.from ?? 0;
     const to   = p.to   ?? 0;
     if (from < 0 || from >= children.length) return;
     const child = children[from];
     child.remove();
-    const updated = Array.from(parentEl.children);
+    const updated = this._childrenOf(parentEl);
     if (to >= updated.length) {
       parentEl.appendChild(child);
     } else {
@@ -537,16 +532,12 @@ export class RetainedRenderer {
 
   _animateRemoveElement(el) {
     if (!el) return;
-    el.classList.remove('opening', 'restoring', 'minimizing');
-    el.classList.add('closing');
-    setTimeout(() => el.remove(), WM_EXIT_ANIMATION_MS);
+    this.leaving.add(el);
+    this._markLifecycle(el, 'closing');
   }
 
-  _markLifecycle(el, className) {
-    if (!el) return;
-    el.classList.remove('opening', 'restoring', 'closing', 'minimizing', 'minimized');
-    el.classList.add(className);
-    setTimeout(() => el.classList.remove(className), WM_EXIT_ANIMATION_MS + 80);
+  _markLifecycle(el, className, onEnd = null) {
+    if (el) this.lifecycle(el, className, onEnd);
   }
 
   _markFocusAcquired(el) {

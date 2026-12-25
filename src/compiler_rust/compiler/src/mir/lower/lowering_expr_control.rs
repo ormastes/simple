@@ -178,6 +178,8 @@ impl<'a> MirLowerer<'a> {
         })?;
 
         // Lower then branch
+        let saved_zero_int_locals = self.zero_int_locals.clone();
+        let saved_capacity_sources = self.array_capacity_local_sources.clone();
         self.set_current_block(then_id)?;
         let then_raw = self.lower_expr(then_branch)?;
         let then_plain_call = self.last_plain_call.clone();
@@ -200,6 +202,8 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
 
         // Lower else branch
+        self.zero_int_locals = saved_zero_int_locals;
+        self.array_capacity_local_sources = saved_capacity_sources;
         self.set_current_block(else_id)?;
         let (else_raw, else_wrapped_proof, else_scalar_ok) = if let Some(else_expr) = else_branch {
             let ev = self.lower_expr(else_expr)?;
@@ -257,6 +261,8 @@ impl<'a> MirLowerer<'a> {
         if then_scalar_ok && else_scalar_ok && then_value == then_raw && else_value == else_raw {
             self.last_fresh_scalar_option_if = Some((dest, expr_ty));
         }
+        self.zero_int_locals.clear();
+        self.array_capacity_local_sources.clear();
         Ok(dest)
     }
 
@@ -269,6 +275,8 @@ impl<'a> MirLowerer<'a> {
     ) -> MirLowerResult<VReg> {
         // Store the value into the local variable, then evaluate body
         let val_reg = self.lower_expr(value)?;
+        self.zero_int_locals.remove(&local_idx);
+        self.record_array_capacity_local_source(local_idx, None);
         let value_ty = value.ty;
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -374,9 +382,13 @@ impl<'a> MirLowerer<'a> {
 
         let mut merged_wrapped_proof: Option<Option<super::lowering_core::WrappedConfirmProof>> = None;
         let mut all_scalar_ok = true;
+        let saved_zero_int_locals = self.zero_int_locals.clone();
+        let saved_capacity_sources = self.array_capacity_local_sources.clone();
 
         // Lower each arm body into its block, store result, jump to merge.
         for ((_, arm_body), (_, arm_block)) in cases.iter().zip(case_blocks.iter()) {
+            self.zero_int_locals = saved_zero_int_locals.clone();
+            self.array_capacity_local_sources = saved_capacity_sources.clone();
             self.set_current_block(*arm_block)?;
             let v = self.lower_expr(arm_body)?;
             let arm_plain_call = self.last_plain_call.clone();
@@ -401,6 +413,8 @@ impl<'a> MirLowerer<'a> {
         }
 
         // Default arm.
+        self.zero_int_locals = saved_zero_int_locals;
+        self.array_capacity_local_sources = saved_capacity_sources;
         self.set_current_block(default_id)?;
         let v = self.lower_expr(default)?;
         let default_plain_call = self.last_plain_call.clone();
@@ -424,6 +438,8 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
 
         // Merge block: load the result and return it.
+        self.zero_int_locals.clear();
+        self.array_capacity_local_sources.clear();
         self.set_current_block(merge_id)?;
         let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();

@@ -8,6 +8,7 @@ use compiler.common.driver_core_modes.{CompileMode}
 use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
 use compiler.driver.driver_mem_snapshot.{mem_snapshot_record, mem_snapshot_record_promotion}
 use compiler.hir.hir.*
+use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
 use compiler.hir.hir_lowering.items.{
     bootstrap_hir_module_count,
     bootstrap_hir_modules_rollback_last,
@@ -34,6 +35,7 @@ use compiler.semantics.value_struct_layout.{ValueStructLayoutModuleV1,
     value_struct_layout_declarations_v1}
 use std.nogc_async_mut.io.env_ops.{env_get}
 use std.io_runtime.{env_get_opt}
+use compiler.frontend.desugar.collection_desugar.{list_sum_copy_warnings_rest}
 use compiler.semantics.layer_eq_validation.{validate_layer_eq_types}
 use compiler.semantics.effect_validation.{validate_effect_contracts}
 use compiler.semantics.rt_criticality.{rt_bound_manifest_clear}
@@ -249,11 +251,34 @@ pub fn driver_shown_fatal_count(total: i64, unbounded: bool) -> i64:
         return 10
     total
 
+# W-MUT-PARAM-REPLACE lines of this run, printed or not; where each source is
+# lowered in a transaction of its own, of this source.
+var _replaced_mut_parameters: i64 = 0
+
+@allow(primitive_api)  # reason: warning text of the build log
+pub fn driver_hir_replace_warning_prints_v1(message: text) -> bool:
+    """Count one W-MUT-PARAM-REPLACE; the first `mir_verify_warning_cap` print."""
+    if not message.contains("[W-MUT-PARAM-REPLACE]"): return false
+    _replaced_mut_parameters = _replaced_mut_parameters + 1
+    _replaced_mut_parameters <= mir_verify_warning_cap()
+
+@allow(primitive_api)  # reason: warning text of the build log
+pub fn driver_hir_replace_warnings_rest_v1() -> text:
+    """At the end of a run or transaction: the line for those not printed, or ""; the count starts again."""
+    val rest = _replaced_mut_parameters - mir_verify_warning_cap()
+    _replaced_mut_parameters = 0
+    if rest <= 0: return ""
+    "[W-MUT-PARAM-REPLACE] {rest} more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit"
+
+pub fn driver_hir_print_replace_warnings_rest_v1():
+    for rest in [driver_hir_replace_warnings_rest_v1(), list_sum_copy_warnings_rest()]:
+        if rest != "": eprint(rest)
+
 pub fn driver_collect_hir_errors(ctx: CompileContext, name: text, errors: [LoweringError]):
     for err in errors:
         val formatted = format_hir_lowering_error(name, err)
         if err.kind == LoweringErrorKind.Recovered:
-            if formatted.contains("[W-HIR-PRIVATE-IMPORT-001]"):
+            if formatted.contains("[W-HIR-PRIVATE-IMPORT-001]") or driver_hir_replace_warning_prints_v1(formatted):
                 eprint(formatted)
             ctx.add_warning(formatted)
         else:

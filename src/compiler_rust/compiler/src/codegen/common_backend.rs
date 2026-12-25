@@ -786,6 +786,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_any_to_int"
             | "rt_any_to_int_opt"
             | "rt_any_cast_int"
+            | "rt_any_cast_int_checked"
             | "rt_string_to_float"
             | "rt_string_to_int"
             | "rt_value_eq"

@@ -3,22 +3,45 @@ name: Published release seals
 on:
   push:
     branches: ['release/**', release_phase3]
+  # The way out when a commit can never be checked: judge only what follows
+  # `base`. The skipped commits are named in a warning, and the success is the
+  # base of the next run.
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full sha to start after (an ancestor of the branch head)
+        required: true
+        type: string
 
 permissions:
   contents: read
+  # Reads the head of this workflow's last successful run.
+  actions: read
 
-# Every published commit needs its own result, including owner merges.
-# Do not cancel a pending audit when another PR lands on this branch.
+# Every published commit is judged, including owner merges, but not by a run of
+# its own: one run per branch works, one waits, and GitHub cancels an older
+# waiting run. The run that starts judges all commits since the last successful
+# one (scripts/check/release-seals-range.shs), so a cancelled run loses nothing.
+concurrency:
+  # A push must not cancel a waiting manual run, so each event has its own group.
+  group: release-seals-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   published-seals:
-    if: github.event.deleted == false
+    if: >-
+      github.event.deleted != true &&
+      (startsWith(github.ref, 'refs/heads/release/') || github.ref == 'refs/heads/release_phase3')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.after }}
+          ref: ${{ github.event.after || github.sha }}
           persist-credentials: false
+          # The whole commit history, for the range and its ancestry checks.
+          fetch-depth: 0
+          filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             *.sdn
@@ -30,12 +53,18 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y xxhash b3sum
           fi
-      - name: Verify the published release commit
+      - name: Verify the published release commits
         shell: sh
         env:
-          PUBLISHED: ${{ github.event.after }}
+          PUBLISHED: ${{ github.event.after || github.sha }}
+          BEFORE: ${{ github.event.before }}
+          START_AFTER: ${{ inputs.base }}
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           [ "$(git rev-parse HEAD)" = "$PUBLISHED" ]
           [ "$PUBLISHED" = "$GITHUB_SHA" ]
-          sh scripts/check/check-sdn-crc32-sealed.shs --no-selftest --rev "$PUBLISHED"
+          sh scripts/check/release-seals-range.shs --head "$PUBLISHED" \
+            --before "$BEFORE" --base "$START_AFTER" --branch "$BRANCH" --repo "$REPOSITORY"

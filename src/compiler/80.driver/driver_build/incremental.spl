@@ -40,6 +40,8 @@ use std.nogc_sync_mut.io.process_ops.{eprint, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded,
     file_is_regular_no_follow, file_atomic_write, file_lock, file_unlock}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_async_mut.io.dir_entry_ops.{directory_create_private}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
 use std.common.cpu_tier.{tier_parse, tier_alias, tier_rank}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1, digest_v1_new, digest_v1_text, digest_v1_parse}
@@ -137,6 +139,8 @@ var _stdlib_src_fingerprint_memo: text = "@@unset@@"
 var _compiler_exe_hash_path_memo: text = "@@unset@@"
 var _compiler_exe_hash_memo: text = "@@unset@@"
 var _running_image_hash_memo: text = "@@unset@@"
+var _tool_digest_table_on_v1: bool = false
+var _tool_digest_table_values_v1: Dict<text, text> = {}
 var _dynlib_closure_term_memo_v1: text = "@@unset@@"
 var _runtime_provider_fp_memo_path: text = "@@unset@@"
 var _runtime_provider_fp_memo: text = ""
@@ -429,10 +433,13 @@ pub fn native_build_frontend_portable_source_digest_v1(source_root: text,
     _frontend_portable_digest_memo_v1 = identity
     identity
 
-fn _native_build_bin_fp_cache_dir_v1() -> text:
+# Where the digests of unchanged binaries are kept: in the user's own cache
+# directory, never in a place that other users share. "" = keep none and hash
+# the file each time.
+fn native_build_bin_fp_cache_dir_v1() -> text:
     val override_dir = sosix_env_get_nullable("SIMPLE_BIN_FP_CACHE_DIR") ?? ""
     if override_dir != "":
-        return override_dir.replace("\\", "/")
+        return _native_build_own_dir_v1(override_dir.replace("\\", "/"))
     if host_is_windows_host():
         val local_app = sosix_env_get_nullable("LOCALAPPDATA") ?? ""
         if local_app != "":
@@ -440,10 +447,28 @@ fn _native_build_bin_fp_cache_dir_v1() -> text:
         val tmp = sosix_env_get_nullable("TEMP") ?? sosix_env_get_nullable("TMP") ?? ""
         if tmp != "":
             return tmp.replace("\\", "/") + "/simple-bin-fp-v1"
-    val xdg = sosix_env_get_nullable("XDG_CACHE_HOME") ?? ""
-    if xdg != "":
-        return xdg.replace("\\", "/") + "/simple/bin-fp-v1"
-    "/tmp/simple-bin-fp-v1"
+    var base = sosix_env_get_nullable("XDG_CACHE_HOME") ?? ""
+    if base == "":
+        val home = sosix_env_get_nullable("HOME") ?? ""
+        if home == "":
+            return ""
+        base = home + "/.cache"
+    # Not below `simple/`: that directory is often writable by the group.
+    _native_build_own_dir_v1(base.replace("\\", "/") + "/simple-bin-fp-v1")
+
+# `dir`, created when absent, or "" when another user owns it or can write to
+# it or to a directory above it. The check exists on Linux only.
+fn _native_build_own_dir_v1(dir: text) -> text:
+    @when(os="linux"):
+    if not directory_create_private(dir):
+        return ""
+    match retained_directory_open_trusted_v1(dir):
+        case Err(_): return ""
+        case Ok(owner):
+            var held = owner
+            val _closed = held.close()
+    @end
+    dir
 
 fn _native_build_store_binary_row_v1(cache_dir: text, memo_path: text, seal_path: text, ref_ns: i64, row: text):
     if dir_create_all(cache_dir):
@@ -456,7 +481,7 @@ fn _native_build_cached_binary_sha256_v1(path: text) -> text:
     if _compiler_exe_hash_path_memo == norm and native_build_canonical_sha256_v1(_compiler_exe_hash_memo):
         return _compiler_exe_hash_memo
     val use_memo = process_runtime_is_aot_native_v1()
-    val cache_dir = if use_memo: _native_build_bin_fp_cache_dir_v1() else: ""
+    val cache_dir = if use_memo: native_build_bin_fp_cache_dir_v1() else: ""
     val memo_path = if cache_dir != "": cache_dir + "/" + sha256_text(norm) + ".memo" else: ""
     val seal_path = if memo_path != "": memo_path + ".sha256" else: ""
     val ref_ns = if use_memo: rt_time_now_unix_micros() * 1000 else: 0
@@ -549,6 +574,26 @@ fn native_build_compiler_exe_candidates_v1(simple_bin: text, argv0: text) -> [te
             if not raw.ends_with(".exe"):
                 out.push(raw + ".exe")
     out
+
+# The content digest of a tool a build starts, "" when unreadable. An unchanged
+# file costs a stat and two small reads after its first use.
+fn native_build_tool_content_sha256_v1(path: text) -> text:
+    if not _tool_digest_table_on_v1:
+        return _native_build_cached_binary_sha256_v1(path)
+    if _tool_digest_table_values_v1.contains_key(path):
+        return _tool_digest_table_values_v1[path]
+    val digest = _native_build_cached_binary_sha256_v1(path)
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _tool_digest_table_values_v1[path] = digest
+    digest
+
+# Turned on for the time of ONE key: a tool that several rows name is hashed
+# once. Each call empties the table, so the next key sees a replaced tool.
+# Compiled code has the memo on disk and needs none.
+fn native_build_tool_digest_table_v1(on: bool):
+    _tool_digest_table_on_v1 = on and not process_runtime_is_aot_native_v1()
+    if _tool_digest_table_values_v1.len() > 0:
+        _tool_digest_table_values_v1 = {}
 
 fn _native_build_compiler_executable_hash_uncached() -> text:
     # Under `simple run <script>` rt_cli_get_args()[0] is the SCRIPT, not the
@@ -3033,3 +3078,4 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
     moved
 
 export build_cache_rebind_scv_snapshot_all_v1
+export native_build_tool_content_sha256_v1, native_build_tool_digest_table_v1, native_build_bin_fp_cache_dir_v1

@@ -5,6 +5,7 @@ not decode (RFC 9113 4.3): the header table is no longer the client's."""
 use std.spec
 use std.nogc_sync_mut.http_server.h2_server.{H2ServerPolicy, h2_serve_connection_with_policy}
 use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus}
 use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
 
 # HEADERS with END_STREAM and END_HEADERS.
@@ -24,6 +25,9 @@ fn frames_for(requests: [i64]) -> [text]:
     frames_with(requests, H2ServerPolicy.production())
 
 fn frames_with(requests: [i64], policy: H2ServerPolicy) -> [text]:
+    frames_of(Router.new(), requests, policy)
+
+fn frames_of(router: Router, requests: [i64], policy: H2ServerPolicy) -> [text]:
     """The frames the server sends, "type:stream:first payload bytes"."""
     var wire: [u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
     for value in [0, 0, 0, 4, 0, 0, 0, 0, 0] + requests:
@@ -36,7 +40,7 @@ fn frames_with(requests: [i64], policy: H2ServerPolicy) -> [text]:
                 val sent = client.write_all(wire)
                 val ended = client.shutdown(Shutdown.Write)
                 if val accepted = listener.accept().ok():
-                    h2_serve_connection_with_policy(accepted, Router.new(), policy)
+                    h2_serve_connection_with_policy(accepted, router, policy)
                     while val head = client.read_exact(9).ok():
                         val length = (head[0].to_i64() * 256 + head[1].to_i64()) * 256 + head[2].to_i64()
                         var payload: [u8] = []
@@ -116,3 +120,192 @@ describe "a HEADERS frame that must not be served":
         expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:3", "1:5"])
         # RST_STREAM with STREAM_CLOSED (5).
         expect(of_type(frames, "3")).to_equal(["3:3:0 0 0 5", "3:1:0 0 0 5"])
+
+    it "is refused when its block comes in too many frames: GOAWAY ENHANCE_YOUR_CALM":
+        val empty = [0, 0, 0, 9, 0, 0, 0, 0, 1]
+        var wire = headers_frame_with(1, 1, GOOD)
+        for index in 0..63:
+            wire = wire + empty
+        val end = [0, 0, 0, 9, 4, 0, 0, 0, 1]
+        expect(of_type(frames_for(wire + end), "1").len()).to_equal(1)
+        expect(of_type(frames_for(wire + empty + end), "7")).to_equal(["7:0:0 0 0 1 0 0 0 11"])
+
+fn data_frame(stream_id: i64, flags: i64, payload: [i64]) -> [i64]:
+    [0, payload.len() / 256, payload.len() % 256, 0, flags, 0, 0, 0, stream_id] + payload
+
+fn letters(count: i64) -> [i64]:
+    var bytes: [i64] = []
+    for index in 0..count:
+        bytes.push(97)
+    bytes
+
+describe "the flow control of the synchronous HTTP/2 server":
+    it "gives the connection its window back for every body, also the last, refused and late part":
+        val open = headers_frame_with(4, 1, GOOD)
+        # 300 = 1 * 256 + 44. The stream gets its window back only while it goes on.
+        val connection = "8:0:0 0 1 44"
+        expect(of_type(frames_for(open + data_frame(1, 1, letters(300))), "8")).to_equal([connection])
+        expect(of_type(frames_for(open + data_frame(1, 0, letters(300))), "8")).to_equal([connection, "8:1:0 0 1 44"])
+        expect(of_type(frames_with(open + data_frame(1, 0, letters(300)) + data_frame(1, 1, letters(300)), policy_with(100, 2)), "8")).to_equal([connection, connection])
+
+    it "does not send an increment of zero":
+        expect(of_type(frames_for(headers_frame_with(4, 1, GOOD) + data_frame(1, 0, [])), "8").len()).to_equal(0)
+
+    it "ends the connection for data on a stream that was never opened, and for a frame above its window":
+        expect(of_type(frames_for(data_frame(1, 1, [97])), "7")).to_equal(["7:0:0 0 0 0 0 0 0 1"])
+        # Stream 0 is the connection, also when a request is open.
+        val after_request = headers_frame_with(4, 1, GOOD) + data_frame(0, 0, [97])
+        expect(of_type(frames_for(after_request), "7")).to_equal(["7:0:0 0 0 1 0 0 0 1"])
+        var policy = policy_with(100, 1000000)
+        policy.max_frame_payload = 100000
+        # 65536 bytes: one more than the window.
+        val wire = headers_frame_with(4, 1, GOOD) + [1, 0, 0, 0, 1, 0, 0, 0, 1] + letters(65536)
+        expect(of_type(frames_with(wire, policy), "7")).to_equal(["7:0:0 0 0 1 0 0 0 3"])
+
+    it "does not take padding for a body":
+        # PADDED (8): the length of the padding, the body, the padding. Two bytes fit, five do not.
+        val padded = headers_frame_with(4, 1, GOOD) + data_frame(1, 9, [2, 97, 98, 0, 0])
+        val frames = frames_with(padded, policy_with(100, 2))
+        expect(of_type(frames, "3").len()).to_equal(0)
+        expect(of_type(frames, "1").len()).to_equal(1)
+        expect(of_type(frames, "8")).to_equal(["8:0:0 0 0 5"])
+
+# The body "0123456789" for GET /.
+fn digits(req: HttpRequest) -> HttpResponse:
+    HttpResponse.bytes(HttpStatus.Ok, "text/plain", "0123456789".bytes())
+
+fn answers_of(requests: [i64]) -> [text]:
+    """DATA (as text), RST_STREAM and GOAWAY of a server that answers with "0123456789"."""
+    var router = Router.new()
+    router.get("/", digits)
+    var seen: [text] = []
+    for frame in frames_of(router, requests, H2ServerPolicy.production()):
+        val parts = frame.split(":")
+        if parts[0] == "0":
+            var body = ""
+            for value in parts[2].split(" "):
+                body = body + "{(value.to_int() ?? 0) - 48}"
+            seen.push("0:{parts[1]}:{body}")
+        elif parts[0] == "3" or parts[0] == "7":
+            seen.push(frame)
+    seen
+
+# SETTINGS with INITIAL_WINDOW_SIZE.
+fn window_setting(high: i64, low: i64) -> [i64]:
+    [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, high, 0, 0, low]
+
+fn window_update(stream_id: i64, high: i64, low: i64) -> [i64]:
+    [0, 0, 4, 8, 0, 0, 0, 0, stream_id, high, 255 * (high / 127), 255 * (high / 127), low]
+
+fn reset_frame(stream_id: i64) -> [i64]:
+    [0, 0, 4, 3, 0, 0, 0, 0, stream_id, 0, 0, 0, 8]
+
+describe "the client's window at the synchronous HTTP/2 server":
+    it "holds a body back until the client gives more":
+        val open = window_setting(0, 4) + headers_frame(1, GOOD)
+        expect(answers_of(open)).to_equal(["0:1:0123"])
+        expect(answers_of(open + window_update(1, 0, 3))).to_equal(["0:1:0123", "0:1:456"])
+        expect(answers_of(open + window_update(1, 0, 3) + window_update(1, 0, 100))).to_equal(["0:1:0123", "0:1:456", "0:1:789"])
+
+    it "finishes the answer of a client that leaves, and then ends":
+        val leave = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        val open = window_setting(0, 4) + headers_frame(1, GOOD) + leave
+        # The request on stream 3 comes after the end.
+        expect(answers_of(open + window_update(1, 0, 100) + headers_frame(3, GOOD))).to_equal(["0:1:0123", "0:1:456789"])
+
+    it "follows a later INITIAL_WINDOW_SIZE, also below what was sent":
+        val open = window_setting(0, 4) + headers_frame(1, GOOD)
+        expect(answers_of(open + window_setting(0, 6))).to_equal(["0:1:0123", "0:1:45"])
+        expect(answers_of(open + window_setting(0, 0) + window_update(1, 0, 4) + window_update(1, 0, 1))).to_equal(["0:1:0123", "0:1:4"])
+
+    it "ends the connection with FLOW_CONTROL_ERROR when it is above 2147483647, and a stream only its own":
+        expect(answers_of(window_update(0, 127, 255))).to_equal(["7:0:0 0 0 0 0 0 0 3"])
+        expect(answers_of(window_setting(128, 0))).to_equal(["7:0:0 0 0 0 0 0 0 3"])
+        expect(answers_of(window_setting(0, 0) + headers_frame_with(4, 1, GOOD) + window_update(1, 127, 255) + window_update(1, 0, 1) + headers_frame(3, GOOD))).to_equal(["3:1:0 0 0 3"])
+
+    it "keeps the place of a stream that waits for it; a reset frees the place":
+        val policy = policy_with(1, 100)
+        val open = window_setting(0, 0) + headers_frame(1, GOOD)
+        expect(of_type(frames_with(open + headers_frame(3, GOOD), policy), "3")).to_equal(["3:3:0 0 0 7"])
+        expect(of_type(frames_with(open + reset_frame(1) + headers_frame(3, GOOD), policy), "3").len()).to_equal(0)
+        # A second request on the waiting stream: STREAM_CLOSED.
+        expect(answers_of(open + headers_frame(1, GOOD) + window_update(1, 0, 100))).to_equal(["3:1:0 0 0 5"])
+
+    it "takes no more than 65535 bytes for the whole connection at first":
+        var router = Router.new()
+        router.get("/", \req: HttpResponse.bytes(HttpStatus.Ok, "text/plain", "x".repeat(40000).bytes()))
+        val frames = frames_of(router, headers_frame(1, GOOD) + headers_frame(3, GOOD), H2ServerPolicy.production())
+        # 40000 = 2 * 16384 + 7232, and 25535 = 16384 + 9151.
+        expect(of_type(frames, "0:1").len()).to_equal(3)
+        expect(of_type(frames, "0:3").len()).to_equal(2)
+
+# WINDOW_UPDATE of 256 for the connection.
+val GIVE_BACK_256 = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+
+describe "frames that cost the client nothing":
+    it "end the connection of the synchronous server when too many come without a request: ENHANCE_YOUR_CALM":
+        var policy = H2ServerPolicy.production()
+        policy.max_idle_frames = 10
+        # Stream 1 has ended, 3 is open. PING, SETTINGS, its ACK, WINDOW_UPDATE of more than the answer, PRIORITY, an unknown type, RST_STREAM, empty
+        # DATA, a request and data on the ended stream.
+        for frame in [[0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 4, 0, 0, 0, 0, 0], [0, 0, 0, 4, 1, 0, 0, 0, 0],
+            GIVE_BACK_256, [0, 0, 5, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0], [0, 0, 0, 20, 0, 0, 0, 0, 3], reset_frame(1),
+            data_frame(3, 0, []), headers_frame(1, GOOD), data_frame(1, 0, [97])]:
+            var wire = headers_frame(1, GOOD) + headers_frame_with(4, 3, GOOD)
+            for index in 0..10:
+                wire = wire + frame
+            expect("{frame}: {of_type(frames_with(wire, policy), "7")}").to_equal("{frame}: []")
+            expect("{frame}: {of_type(frames_with(wire + frame, policy), "7")}").to_equal("{frame}: [7:0:0 0 0 3 0 0 0 11]")
+
+    it "are not those that give back the bytes of an answer":
+        var policy = H2ServerPolicy.production()
+        policy.max_idle_frames = 10
+        var router = Router.new()
+        router.get("/", \req: HttpResponse.bytes(HttpStatus.Ok, "text/plain", "x".repeat(5120).bytes()))
+        var wire = headers_frame(1, GOOD)
+        for index in 0..20:
+            wire = wire + GIVE_BACK_256 + GIVE_BACK_256.slice(0, 8) + [1] + GIVE_BACK_256.slice(9, 13)
+        expect(of_type(frames_of(router, wire, policy), "7").len()).to_equal(0)
+        # Nothing was sent for these.
+        for index in 0..11:
+            wire = wire + GIVE_BACK_256
+        expect(of_type(frames_of(router, wire, policy), "7")).to_equal(["7:0:0 0 0 1 0 0 0 11"])
+
+    it "are counted from the last request":
+        var policy = H2ServerPolicy.production()
+        policy.max_idle_frames = 10
+        var pings: [i64] = []
+        for index in 0..8:
+            pings = pings + [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        val frames = frames_with(headers_frame(1, GOOD) + pings + headers_frame(3, GOOD) + pings, policy)
+        expect(of_type(frames, "7").len()).to_equal(0)
+        expect(of_type(frames, "6").len()).to_equal(16)
+
+describe "frames of a wrong length":
+    it "end the connection with FRAME_SIZE_ERROR, and those on a wrong stream with PROTOCOL_ERROR":
+        # SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY, PRIORITY.
+        for frame in [[0, 0, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 6, 4, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0], [0, 0, 7, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 3, 8, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0]]:
+            expect("{frame}: {of_type(frames_for(frame), "7")}").to_equal("{frame}: [7:0:0 0 0 0 0 0 0 6]")
+        for frame in [[0, 0, 0, 4, 0, 0, 0, 0, 1], [0, 0, 8, 6, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]]:
+            expect("{frame}: {of_type(frames_for(frame), "7")}").to_equal("{frame}: [7:0:0 0 0 0 0 0 0 1]")
+
+describe "the bodies of one connection":
+    it "have a limit together: the stream that goes above it is refused, the others are served":
+        var policy = policy_with(100, 4)
+        policy.max_connection_body = 5
+        val first = headers_frame_with(4, 1, GOOD) + data_frame(1, 0, letters(3))
+        val frames = frames_with(first + headers_frame_with(4, 3, GOOD) + data_frame(3, 0, letters(3)) + data_frame(1, 1, letters(1)), policy)
+        expect(of_type(frames, "3")).to_equal(["3:3:0 0 0 11"])
+        expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:1"])
+
+    it "do not add up when each request is served before the next":
+        var policy = policy_with(100, 4)
+        policy.max_connection_body = 5
+        var wire: [i64] = []
+        for id in [1, 3, 5, 7]:
+            wire = wire + headers_frame_with(4, id, GOOD) + data_frame(id, 1, letters(4))
+        val frames = frames_with(wire, policy)
+        expect(of_type(frames, "3").len()).to_equal(0)
+        expect(of_type(frames, "1").len()).to_equal(4)

@@ -3046,13 +3046,47 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Array merge/concat/extend: in-place append the other array's elements
+        // Array concat answers a new array and leaves its receiver alone, like `+`.
+        if method == "concat" && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
+            // Two lists of one known element type need no check. Freestanding and
+            // WASM runtimes do not define the checked entry.
+            let types = self.type_registry;
+            let element = |ty| match types.and_then(|registry| registry.get(ty)) {
+                Some(HirType::Array { element, .. }) if *element != TypeId::ANY => Some(*element),
+                _ => None,
+            };
+            let left = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
+            let right = element(args[0].ty).or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
+            let floats = matches!(left, Some(TypeId::F32 | TypeId::F64));
+            let checked = self.signed_word_lane && (left.is_none() || right.is_none() || (floats && left != right));
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let mut call_args = vec![receiver_reg, arg_regs[0]];
+                let flag = checked.then(|| func.new_vreg());
+                let block = func.block_mut(current_block).unwrap();
+                if let Some(flag) = flag {
+                    block.instructions.push(MirInst::ConstInt { dest: flag, value: i64::from(floats) });
+                    call_args.push(flag);
+                }
+                block.instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name(if checked {
+                        "rt_array_concat_checked"
+                    } else {
+                        "rt_array_concat"
+                    }),
+                    args: call_args,
+                });
+                dest
+            });
+        }
+
+        // Array merge/extend: in-place append the other array's elements
         // (mirrors codegen's `("Array","merge")` arm — rt_array_len + extend).
         // Without this the call falls through to a static `Array.merge` symbol
         // call → rt_function_not_found at runtime. Latent in the compiled path;
         // exposed when adaa700d4e5 routed `run` through JIT/compiled by default.
-        // Gated on receiver_is_array so String.concat is unaffected.
-        if matches!(method, "merge" | "concat" | "extend")
+        if matches!(method, "merge" | "extend")
             && args.len() == 1
             && self.receiver_is_array(receiver, receiver_local_ty)
         {

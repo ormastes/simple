@@ -1,0 +1,56 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/match_desugaring.spl
+# Bug: hir_match_if_chain_bare_none_arm_takes_present_2026-12-24
+"""
+MIR half of the bare `None` arm of an if-chain match. The None test must not be
+ambiguous when a user enum also declares `None`, and a slot of a plain scalar
+type never takes the None arm: natively it is raw, so a 3 would read as nil.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.expressions.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+fn bna_exec(mir: MirModule, name: text) -> i64:
+    var table: {text: MirFunction} = {}
+    var target: MirFunction? = None
+    for function in mir.functions.values():
+        table[function.name] = function
+        if function.name == name or function.name.ends_with("." + name):
+            target = Some(function)
+    var interp = MirInterpreter.create()
+    interp.set_function_table(table)
+    val res = interp.execute_function(target.unwrap())
+    res.0 ?? -999
+
+fn bna_errors(src: text) -> text:
+    val parsed = parse_full_frontend(src, "testdata/bna.spl", "bna", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/bna.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    lowering.lower_module(hir)
+    lowering.errors.map(\e: e.message).filter(\m: m.contains("ambiguous")).join("; ")
+
+fn bna_run(src: text) -> i64:
+    val parsed = parse_full_frontend(src, "testdata/bna.spl", "bna", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/bna.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    bna_exec(lowering.lower_module(hir), "probe")
+
+describe "bare None arm of an if-chain match, MIR":
+    it "is not ambiguous beside a user enum that declares None":
+        expect(bna_errors("enum A:\n    None\n    X\nfn q(p) -> text:\n    match p:\n        case (None, \"b\"): \"none_b\"\n        case (_, \"b\"): \"any_b\"\n        case _: \"other\"\n")).to_equal("")
+        expect(bna_errors("enum A:\n    None\n    X\nenum B:\n    None\n    Y\nfn q(p) -> text:\n    match p:\n        case \"b\": \"bee\"\n        case None: \"none\"\n        case _: \"other\"\n")).to_equal("")
+    it "a plain scalar slot never takes it, whatever its value":
+        for n in ["0", "3", "7"]:
+            expect(bna_run("fn pick(p: (i64, i64)) -> i64:\n    match p:\n        case (None, 1): 1\n        case (_, 1): 2\n        case _: 9\nfn probe() -> i64:\n    pick((" + n + ", 1))\n")).to_equal(2)

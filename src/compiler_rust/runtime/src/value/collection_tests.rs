@@ -429,6 +429,9 @@ fn test_any_cast_int_text_is_code_point() {
     assert_eq!(super::rt_any_to_int(digit), 6);
     let accent = unsafe { super::rt_string_new("é".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(accent), 233);
+    assert_eq!(super::rt_any_cast_int_checked(digit, 64), 54);
+    assert_eq!(super::rt_any_cast_int_checked(accent, -64), 233);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_float(2.9), 32), 2);
     let text = unsafe { super::rt_string_new(b"42".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(text), 42);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_int(-7)), -7);
@@ -618,6 +621,35 @@ fn test_typed_words_i64_push_uses_signed_heap_int_when_unpacked() {
     assert_eq!(crate::value::rt_typed_words_i64_at(arr, 1), i64::MAX);
     assert_eq!(crate::value::rt_typed_words_i64_at(arr, 2), i64::MIN);
     rt_array_free(arr);
+}
+
+#[test]
+fn extend_re_encodes_every_element_when_the_layouts_differ() {
+    use super::{rt_array_new_with_cap_u64, rt_typed_words_u64_push};
+    // 0: tagged values, 1: raw bytes, 2: raw words
+    let list = |layout: i64, items: &[i64]| {
+        let array = match layout {
+            1 => rt_byte_array_new(1),
+            2 => rt_array_new_with_cap_u64(1),
+            _ => rt_array_new(1),
+        };
+        for item in items {
+            if layout == 2 {
+                assert!(rt_typed_words_u64_push(array, *item));
+            } else {
+                assert!(rt_array_push(array, RuntimeValue::from_int(*item)));
+            }
+        }
+        array
+    };
+    for dst_layout in 0..3 {
+        for src_layout in 0..3 {
+            let dst = list(dst_layout, &[9]);
+            assert!(rt_array_extend_i64(dst, list(src_layout, &[8, 195, 255, 0, 16]), 5));
+            let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+            assert_eq!(got, [9, 8, 195, 255, 0, 16], "layouts {dst_layout} <- {src_layout}");
+        }
+    }
 }
 
 #[test]
@@ -5165,6 +5197,181 @@ mod packed_f64_tests {
             assert!(!stdout.contains("NO-TRAP"), "{op}: extend returned: {stdout}");
             assert_eq!(out.status.code(), Some(70), "{op}: status {:?}: {stderr}", out.status);
             assert!(stderr.lines().any(|line| line == F64_INTO_WORDS_PANIC_LINE), "{op}: {stderr}");
+        }
+    }
+
+    fn tagged(values: &[i64]) -> RuntimeValue {
+        let array = rt_array_new(1);
+        for v in values {
+            assert!(rt_array_push(array, RuntimeValue::from_int(*v)));
+        }
+        array
+    }
+
+    /// `[f64]` in both directions, and integers that do not fit the inline form.
+    /// A `[u8]` keeps the low byte of an integer above 255, as push does.
+    #[test]
+    fn extend_mixed_layouts_keeps_floats_and_wide_integers() {
+        let floats = edge_values();
+        let count = floats.len() as i64;
+        let into_boxed = boxed(&[7.5]);
+        assert!(rt_array_extend_i64(into_boxed, packed(&floats), count));
+        let into_packed = packed(&[7.5]);
+        assert!(rt_array_extend_i64(into_packed, boxed(&floats), count));
+        assert_packed_f64(into_packed);
+        let want = render(boxed(&[&[7.5], floats.as_slice()].concat()));
+        assert_eq!(render(into_boxed), want);
+        assert_eq!(render(into_packed), want);
+
+        let wide = [300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX];
+        for source in [tagged(&wide), words(&wide)] {
+            for dst in [tagged(&[9]), words(&[9])] {
+                assert!(rt_array_extend_i64(dst, source, 5));
+                let got: Vec<i64> = (0..rt_array_len(dst)).map(|i| rt_array_get(dst, i).as_int()).collect();
+                assert_eq!(got, [9, 300, -1, (1i64 << 62) + 3, i64::MIN, i64::MAX]);
+            }
+            let bytes = rt_byte_array_new(1);
+            let pushed = rt_byte_array_new(1);
+            assert!(rt_array_extend_i64(bytes, source, 5));
+            for v in wide {
+                assert!(rt_array_push(pushed, RuntimeValue::from_int(v)));
+            }
+            let got: Vec<i64> = (0..5).map(|i| rt_array_get(bytes, i).as_int()).collect();
+            assert_eq!(got, [44, 255, 3, 0, 255]);
+            assert_eq!(render(bytes), render(pushed));
+        }
+    }
+
+    /// A u64 above the i64 maximum is a boxed number; its slot is an address.
+    #[test]
+    fn extend_takes_the_low_byte_of_a_boxed_u64() {
+        let source = rt_array_new(1);
+        for v in [u64::MAX, (1u64 << 63) + 5] {
+            assert!(rt_array_push(source, RuntimeValue::from_u64(v)));
+        }
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_extend_i64(bytes, source, 2));
+        let got: Vec<i64> = (0..2).map(|i| rt_array_get(bytes, i).as_int()).collect();
+        assert_eq!(got, [255, 5]);
+    }
+
+    /// Every way one value gets into a byte list: push, push without growing,
+    /// index store, and insert at the front and at the end.
+    fn stored_bytes(value: RuntimeValue) -> [i64; 5] {
+        let bytes = rt_byte_array_new(8);
+        assert!(rt_array_push(bytes, value));
+        assert!(rt_array_push_no_grow(bytes, value));
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(1)));
+        assert!(rt_array_set(bytes, 2, value));
+        assert!(rt_array_insert(bytes, 0, value));
+        assert!(rt_array_insert(bytes, 4, value));
+        assert_eq!(rt_array_len(bytes), 5);
+        std::array::from_fn(|i| rt_array_get(bytes, i as i64).as_int())
+    }
+
+    #[test]
+    fn byte_list_stores_the_low_byte_of_every_integer() {
+        for v in [0i64, 7, 255, 300, -1, (1 << 61) + 3, i64::MIN + 4] {
+            assert_eq!(stored_bytes(RuntimeValue::from_int(v)), [v & 0xff; 5], "{v}");
+        }
+        for v in [u64::MAX, (1u64 << 63) + 5, 1u64 << 63] {
+            assert_eq!(stored_bytes(RuntimeValue::from_u64(v)), [(v & 0xff) as i64; 5], "{v}");
+        }
+    }
+
+    /// Values that are no integer are stored as before the boxed u64 repair.
+    #[test]
+    fn byte_list_store_of_a_non_integer_is_unchanged() {
+        let text = rt_string_new(b"a".as_ptr(), 1);
+        for v in [text, RuntimeValue::from_float(1.5), RuntimeValue::from_bool(true), RuntimeValue::NIL] {
+            assert_eq!(stored_bytes(v), [((v.to_raw() as i64) >> 3) & 0xff; 5]);
+        }
+    }
+
+    const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
+
+    fn byte_list() -> RuntimeValue {
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(7)));
+        bytes
+    }
+
+    fn joined(op: &str, left: RuntimeValue, right: RuntimeValue, floats: i64) {
+        println!("NO-TRAP {op} {}", render(rt_array_concat_checked(left, right, floats)));
+    }
+
+    /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
+    /// and the destination when the extend returns.
+    #[test]
+    fn extend_type_trap_child() {
+        let Ok(op) = std::env::var(EXTEND_TRAP_ENV) else {
+            return;
+        };
+        let bytes = rt_byte_array_new(1);
+        let texts = tagged(&[1]);
+        assert!(rt_array_push(texts, rt_string_new(b"a".as_ptr(), 1)));
+        let (dst, src) = match op.as_str() {
+            "bytes_from_text" => (bytes, texts),
+            "words_from_text" => (words(&[7]), texts),
+            "bytes_from_f64" => (bytes, packed(&[1.5, 2.5])),
+            "f64_from_ints" => (packed(&[1.5]), tagged(&[1, 2])),
+            "control" => (bytes, tagged(&[1, 2])),
+            "concat_f64_ints" => return joined(&op, packed(&[1.5]), tagged(&[1, 2]), 0),
+            "concat_f64_bytes" => return joined(&op, packed(&[1.5]), byte_list(), 0),
+            "concat_boxed_floats_words" => return joined(&op, tagged(&[]), words(&[7]), 1),
+            "concat_boxed_floats_texts" => return joined(&op, tagged(&[]), texts, 1),
+            "concat_text" => return joined(&op, tagged(&[1]), rt_string_new(b"ab".as_ptr(), 2), 0),
+            "concat_int" => return joined(&op, tagged(&[1]), RuntimeValue::from_int(5), 0),
+            "concat_nil" => return joined(&op, tagged(&[1]), RuntimeValue::NIL, 0),
+            "concat_control" => return joined(&op, packed(&[1.5]), packed(&[2.5]), 1),
+            "concat_empty_control" => return joined(&op, packed(&[1.5]), words(&[]), 1),
+            other => panic!("unknown op {other}"),
+        };
+        let _ = rt_array_extend_i64(dst, src, 2);
+        println!("NO-TRAP {op} {}", render(dst));
+    }
+
+    /// The trap ends the process, so each case runs in a child of its own. The
+    /// control shows that the child returns when the elements do fit.
+    #[test]
+    fn extend_by_an_element_of_another_type_traps() {
+        let exe = std::env::current_exe().expect("test binary");
+        let not_an_integer = "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
+        let not_an_array = "Runtime error: array concat expects an array argument.";
+        for (op, line) in [
+            ("bytes_from_text", Some(not_an_integer)),
+            ("words_from_text", Some(not_an_integer)),
+            ("bytes_from_f64", Some(not_an_integer)),
+            ("f64_from_ints", Some(F64_STORE_PANIC_LINE)),
+            ("control", None),
+            ("concat_f64_ints", Some(F64_STORE_PANIC_LINE)),
+            ("concat_f64_bytes", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_words", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_texts", Some(F64_STORE_PANIC_LINE)),
+            ("concat_text", Some(not_an_array)),
+            ("concat_int", Some(not_an_array)),
+            ("concat_nil", Some(not_an_array)),
+            ("concat_control", None),
+            ("concat_empty_control", None),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "value::collections::tests::packed_f64_tests::extend_type_trap_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(EXTEND_TRAP_ENV, op)
+                .output()
+                .expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stdout.contains("NO-TRAP"), line.is_none(), "{op}: {stdout}");
+            let status = if line.is_some() { 70 } else { 0 };
+            assert_eq!(out.status.code(), Some(status), "{op}: {stderr}");
+            if let Some(line) = line {
+                assert!(stderr.lines().any(|l| l == line), "{op}: {stderr}");
+            }
         }
     }
 

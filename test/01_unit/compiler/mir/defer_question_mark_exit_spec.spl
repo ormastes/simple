@@ -1,0 +1,103 @@
+"""
+## Purpose and audience
+Purpose: The exit of `expr?` runs the pending `defer`s as an explicit `return` does:
+after the operand is evaluated, last one first, once. Row
+question_mark_err_return_skips_defer_pure_simple_2026-12-24.
+Audience: maintainers of the AST bridge, the HIR interpreter and MIR lowering.
+
+`?` inside a deferred block (`in_defer` of exits.spl) has no older reference: the seed
+overflows its stack there. Order decided here: the rest of that block is skipped, the
+defers registered BEFORE it still run once, and the function returns the value of the
+new exit. A deferred block is not pending while it runs, so it cannot run again, and
+the older defers must not be lost because a later one failed.
+"""
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/30.types/type_infer/inference_expr_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.inference_control.*
+use test.helpers.native_program_run.{native_program_output}
+
+fn fixture(name: text) -> text:
+    file_read("test/fixtures/compiler/defer_question_mark/" + name)
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source, "dq.spl", "dq", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("dq.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "not a text"
+        case Err(e): "error: " + e.message
+
+fn type_errors_naming(method: text, source: text) -> i64:
+    val module = parse_full_frontend(source, "dq.spl", "dq", Logger(level: 0))
+    var lowering = HirLowering.with_filename("dq.spl")
+    val hir = lowering.lower_module(module)
+    var types = HmInferContext.with_builtins()
+    types.infer_module(hir)
+    types.errors.filter(\e: e.message().contains(method)).len()
+
+fn in_interpreter(name: text) -> text:
+    interpreted(fixture(name + ".spl") + "fn main() -> text: all()\n")
+
+fn in_native(name: text) -> text:
+    # `print` adds the last newline.
+    native_program_output(fixture(name + ".spl") + "fn main() -> i64:\n    print all().trim_end()\n    0\n", "defer_question_mark_" + name)
+
+describe "the exit of `?` runs the pending defers":
+    it "at every place of `?`, in the interpreter":
+        expect(in_interpreter("exits")).to_equal(fixture("exits.txt"))
+
+    it "at every place of `?`, natively":
+        expect(in_native("exits")).to_equal(fixture("exits.txt"))
+
+    it "once for every payload, also for Ok(None), in the interpreter":
+        expect(in_interpreter("payloads")).to_equal(fixture("payloads.txt"))
+
+    it "once for every payload, also for Ok(None), natively":
+        expect(in_native("payloads")).to_equal(fixture("payloads.txt"))
+
+    it "before the owned locals they read are released":
+        expect(in_interpreter("owned")).to_equal(fixture("owned.txt"))
+        expect(in_native("owned")).to_equal(fixture("owned.txt"))
+
+    it "without a type error for the exit test":
+        expect(type_errors_naming("__simple$", fixture("exits.spl"))).to_equal(0)
+        expect(type_errors_naming("__simple$", fixture("payloads.spl"))).to_equal(0)
+        # Any other unknown method of a Result is reported.
+        expect(type_errors_naming("frob", fixture("exits.spl") + "fn wrong() -> i64: bad(1).frob()\n")).to_equal(1)
+
+describe "a `return` inside an expression":
+    it "runs the pending defers, and one inside a lambda does not":
+        expect(in_interpreter("returns")).to_equal(fixture("returns.txt"))
+        expect(in_native("returns")).to_equal(fixture("returns.txt"))
+
+describe "a deferred statement":
+    it "reads the names it was written with, not a later binding, in the interpreter":
+        expect(in_interpreter("shadows")).to_equal(fixture("shadows.txt"))
+
+    it "reads the names it was written with, not a later binding, natively":
+        expect(in_native("shadows")).to_equal(fixture("shadows.txt"))
+
+    it "keeps them behind a pattern, a loop, a block value, a lambda and in a method":
+        expect(in_interpreter("shadow_forms")).to_equal(fixture("shadow_forms.txt"))
+        expect(in_native("shadow_forms")).to_equal(fixture("shadow_forms.txt"))

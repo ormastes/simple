@@ -186,8 +186,8 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
                 var ai: i64 = 0
                 while ai < items.len():
                     val item = items[ai]
-                    if item.data.len() > 0:
-                        if (item.stream_id & 0x03) == 0x02:
+                    if (item.stream_id & 0x03) == 0x02:
+                        if item.data.len() > 0:
                             val fr = h3_decode_frame(item.data, if item.data[0] == 0: 1 else: 0)
                             if fr.is_some() and fr.0.frame_type == H3_FRAME_SETTINGS:
                                 match h3_settings_decode_strict(fr.0.payload):
@@ -197,32 +197,33 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
                                         live.socket.close()
                                         _H3_LIVE[server.udp_fd] = live
                                         return (_h3_closed_server(server.bind_addr, server.port), [])
+                    else:
+                        var hs = if live.h3_streams.contains(item.stream_id):
+                            live.h3_streams[item.stream_id]
                         else:
-                            var hs = if live.h3_streams.contains(item.stream_id):
-                                live.h3_streams[item.stream_id]
-                            else:
-                                H3Stream.create(item.stream_id, "h3")
-                            if hs.request.is_none() and hs.on_data(item.data):
-                                val req_opt = hs.try_decode_request()
-                                if req_opt.is_some():
-                                    val req = req_opt
-                                    var hdrs: [(text, text)] = [
-                                        (":method", req.method),
-                                        (":path", req.path),
-                                        (":scheme", req.scheme),
-                                        (":authority", req.authority)
-                                    ]
-                                    var hi: i64 = 0
-                                    while hi < req.headers.len():
-                                        hdrs.push(req.headers[hi])
-                                        hi = hi + 1
-                                    events.push(H3ServerEvent.Request(H3RequestEvent { stream_id: item.stream_id, headers: hdrs }))
-                                    if req.body.len() > 0:
-                                        val body_txt = match bytes_to_text_checked(req.body):
-                                            case Ok(t): t
-                                            case Err(_): ""
-                                        events.push(H3ServerEvent.Data(H3DataEvent { stream_id: item.stream_id, data: body_txt }))
-                            live.h3_streams[item.stream_id] = hs
+                            H3Stream.create(item.stream_id, "h3")
+                        # The request is complete when its stream has ended.
+                        if hs.request.is_none() and hs.on_data(item.data) and item.fin:
+                            val req_opt = hs.try_decode_request()
+                            if req_opt.is_some():
+                                val req = req_opt
+                                var hdrs: [(text, text)] = [
+                                    (":method", req.method),
+                                    (":path", req.path),
+                                    (":scheme", req.scheme),
+                                    (":authority", req.authority)
+                                ]
+                                var hi: i64 = 0
+                                while hi < req.headers.len():
+                                    hdrs.push(req.headers[hi])
+                                    hi = hi + 1
+                                events.push(H3ServerEvent.Request(H3RequestEvent { stream_id: item.stream_id, headers: hdrs }))
+                                if req.body.len() > 0:
+                                    val body_txt = match bytes_to_text_checked(req.body):
+                                        case Ok(t): t
+                                        case Err(_): ""
+                                    events.push(H3ServerEvent.Data(H3DataEvent { stream_id: item.stream_id, data: body_txt }))
+                        live.h3_streams[item.stream_id] = hs
                     if item.closed:
                         events.push(H3ServerEvent.Finished(H3FinishedEvent { stream_id: item.stream_id }))
                     ai = ai + 1

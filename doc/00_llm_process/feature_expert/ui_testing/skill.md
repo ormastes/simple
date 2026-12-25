@@ -78,6 +78,16 @@ diagnostics primitives, `std.diag`) is implemented** — see the
   execution — every lane phase ships its own evidence-gate `.shs` that greps
   spec output rather than trusting the aggregate `Passed/Failed` summary.
 
+## The served test API (`/api/test/`)
+
+- `src/app/ui.test_api/mount.spl` has the guard of ui.web, ui.tui_web,
+  ui.standalone and Simple Lab: loopback `Host` only, no `Origin`. `simple ui web` mounts it only with `--test-api` and wants the
+  printed `SIMPLE_UI_TOKEN` as a bearer; `UITestClient` and
+  `simple ui` send it.
+- A ui.web page needs the printed start URL (`#login=...`, valid once); the
+  login of all four servers is `src/app/ui.web/web_access.spl`. A spec logs in
+  as `test/01_unit/app/ui/ui_web_login_fixture.spl` does it.
+
 ## Update Rule
 
 After research, requirements, architecture, design, implementation,

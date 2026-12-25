@@ -77,6 +77,7 @@ impl HirLowering:
             case HirPatternKind.Wildcard:
                 []
             case Binding(sym, _):
+                if self.bare_none_binding(sym): return []
                 [self.match_binding_statement(sym, value_expr, span)]
             case Tuple(elements):
                 var stmts: [HirStmt] = []
@@ -307,6 +308,11 @@ impl HirLowering:
     me array_len_expr(value_expr: HirExpr, span: Span) -> HirExpr:
         HirExpr(kind: HirExprKind.MethodCall(value_expr, "len", [], MethodResolution.Unresolved), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
+    me bare_none_binding(sym: SymbolId) -> bool:
+        """A bare `None` arm over a scrutinee whose static type is no declared
+        option arrives as a binding of that name; it is still the None test."""
+        self.symbols.symbol_name_scalar_raw(sym.id) == "None"
+
     me pattern_test_condition(value_expr: HirExpr, pat: HirPattern, span: Span) -> HirExpr?:
         """The boolean runtime test for a pattern, or nil ONLY when the
         pattern is genuinely irrefutable (Wildcard, Binding -- HIR's Binding
@@ -324,7 +330,16 @@ impl HirLowering:
         match pat.kind:
             case HirPatternKind.Wildcard:
                 None
-            case Binding(_, _):
+            case Binding(sym, _):
+                if self.bare_none_binding(sym):
+                    # A projected slot of a plain scalar type holds no absent value,
+                    # and natively it is raw: a present 3 would read as nil.
+                    if value_expr.has_type_ and cn_scalar_label(value_expr.type_) != "":
+                        return Some(HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span))
+                    # Optional, not Error: an unowned `None` is ambiguous in MIR
+                    # as soon as a user enum declares a variant of that name.
+                    val none_type = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Error, span: span)), span: span)
+                    return Some(self.enum_variant_test(value_expr, none_type, "None", None, span))
                 None
             case Literal(lit_expr):
                 Some(self.literal_test_condition(value_expr, lit_expr, span))
