@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs the real rt_array_insert of the arm64 boot runtime, in both array layouts.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "$root"
+work=$(mktemp -d "${TMPDIR:-/tmp}/arm64-insert.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+src=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
+
+# One top-level definition, signature line to closing brace.
+fn() {
+    awk -v n="$1" '
+        !on && $0 ~ ("^[A-Za-z_].*[ *]" n "\\(") && $0 !~ /;[ \t]*$/ { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$src" > "$work/fn"
+    [ -s "$work/fn" ] || { echo "FAIL $1 has no definition in $src" >&2; exit 1; }
+    cat "$work/fn"
+}
+{
+    printf '#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
+    printf 'typedef int64_t RuntimeValue;\nstatic uintptr_t g_array_ctor_caller_lr;\n'
+    printf 'static void serial_puts(const char *s) { (void)s; abort(); }\n'
+    printf '#define serial_put_dec(v) ((void)(v))\n#define serial_puthex(v) ((void)(v))\n'
+    printf 'static int arm64_heap_contains(const void *p, size_t n) { (void)n; return p != 0; }\n'
+    printf 'static RuntimeValue arm_string_pin(RuntimeValue v) { return v; }\n'
+    grep -m1 -E '^#define HEAP_ARRAY ' "$src"
+    awk '/^#define TAG_MASK/ { on = 1 } /^static inline int _arm64_arr_has_items/ { exit } on { print }' "$src"
+    for name in _arm64_array_alloc rt_array_new rt_array_push rt_array_insert; do fn "$name"; done
+    cat test/01_unit/os/kernel/boot/arm64_array_insert_contract_test.c
+} > "$work/test.c"
+# The program stops itself on a wrong path: the stop of the kernel is arm64 code.
+sed -i 's/__asm__ volatile("wfe")/abort()/' "$work/test.c"
+for layout in "" -DSIMPLEOS_ARM64_HOSTED_ARRAY_ABI; do
+    ${CC:-clang} -std=gnu11 -O1 -g -Wno-everything -fsanitize=address,undefined $layout "$work/test.c" -o "$work/test"
+    ASAN_OPTIONS=detect_leaks=0 "$work/test"
+done
+echo 'PASS arm64 rt_array_insert in both array layouts'
