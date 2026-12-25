@@ -1255,6 +1255,14 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if method == "concat"
+                && args.len() == 1
+                && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                    .is_some_and(|kind| kind.float_element().is_some())
+            {
+                let other = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                return collections::float_array_concat(arr, &other);
+            }
             if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
                 if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
                     .and_then(|kind| kind.float_element())
