@@ -1,0 +1,93 @@
+# The bytes of one connection that its socket has not taken yet.
+#
+# A socket takes only what fits in its buffer, so one send may take a part.
+# The owner keeps one send in flight for each connection, tells the queue how
+# much was taken, and sends the rest. The bytes are never changed or made
+# again: over TLS they are records that are already sealed.
+
+use std.nogc_async_mut.io.file_ops.{file_stat}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
+
+# Each send of a rest cuts its piece out of the buffer, and a large file is
+# read in pieces of this size, so a slow client costs one piece.
+pub(package) val SEND_PIECE_BYTES: i64 = 262144
+
+class SendQueue:
+    """What is left to send on a connection, in order."""
+    buffers: [[u8]]
+    # Bytes of the first buffer that the socket has taken.
+    sent: i64
+    # All bytes ever queued here, for the time limit.
+    total: i64
+    started_at: i64
+    progress_at: i64
+    # Close the connection when everything is sent.
+    close_after: bool
+    # The part of a file that follows the buffers, read when it is needed.
+    file_path: text
+    file_offset: i64
+    file_left: i64
+    file_modified: i64
+
+    static fn of(bytes: [u8], now: i64) -> SendQueue:
+        SendQueue(buffers: [bytes], sent: 0, total: bytes.len(), started_at: now, progress_at: now,
+            close_after: false, file_path: "", file_offset: 0, file_left: 0, file_modified: 0)
+
+    me add(bytes: [u8]):
+        self.buffers.push(bytes)
+        self.total = self.total + bytes.len()
+
+    me add_file(path: text, offset: i64, length: i64, modified: i64):
+        self.file_path = path
+        self.file_offset = offset
+        self.file_left = length
+        self.file_modified = modified
+        self.total = self.total + length
+
+    fn next_length() -> i64:
+        """Bytes to offer to the socket next.
+
+        A whole buffer goes without a copy; the rest of one goes in pieces.
+        """
+        val rest = self.buffers[0].len() - self.sent
+        if self.sent == 0 or rest < SEND_PIECE_BYTES: rest else: SEND_PIECE_BYTES
+
+    me took(count: i64, now: i64) -> bool:
+        """Records what the socket took. False: the rest cannot be sent."""
+        if count <= 0 or self.buffers.len() == 0:
+            return false
+        self.progress_at = now
+        self.sent = self.sent + count
+        if self.sent >= self.buffers[0].len():
+            self.buffers = self.buffers.slice(1, self.buffers.len())
+            self.sent = 0
+        if self.buffers.len() == 0 and self.file_left > 0:
+            return self._read_file_piece()
+        true
+
+    # The head has announced the length, so a file that has changed since
+    # cannot be answered any more.
+    me _read_file_piece() -> bool:
+        val length = if self.file_left < SEND_PIECE_BYTES: self.file_left else: SEND_PIECE_BYTES
+        val piece = file_read_bytes_at(self.file_path, self.file_offset, length) ?? []
+        if piece.len() != length or file_stat(self.file_path) != self.file_modified:
+            return false
+        self.buffers.push(piece)
+        self.file_offset = self.file_offset + length
+        self.file_left = self.file_left - length
+        true
+
+    fn is_done() -> bool:
+        self.buffers.len() == 0
+
+    fn is_stalled(now: i64, timeout_ms: i64) -> bool:
+        """The client takes nothing for `timeout_ms`, or takes the whole for too long.
+
+        As for a request body, a slow client has one more timeout and 1 ms for
+        each byte (1000 bytes a second).
+        """
+        if timeout_ms <= 0:
+            return false
+        now - self.progress_at > timeout_ms or now - self.started_at > 2 * timeout_ms + self.total
+
+export SendQueue, SEND_PIECE_BYTES
