@@ -172,6 +172,40 @@ fn flat_capture_write_level() -> text:
         eprint(note)
     "error"
 
+# SIMPLE_DUPLICATE_FUNCTION_CHECK=error refuses a function defined twice; every
+# other value warns. The warning is the default only until the last duplicate
+# pairs in the tree are gone:
+# duplicate_top_level_function_lane_divergence_2026-12-22.
+fn flat_duplicate_function_is_error() -> bool:
+    flat_module_env_get("SIMPLE_DUPLICATE_FUNCTION_CHECK") == "error"
+
+# Written parameter types of a flat fn decl; "_" for a parameter without one.
+fn flat_function_param_types_text(idx: i64) -> text:
+    var types_text = ""
+    val type_tags = decl_get_param_types(idx)
+    for i in 0..decl_get_param_names(idx).len():
+        val tag = if i < type_tags.len(): type_tags[i] else: 0
+        types_text = types_text + (if tag > 0: parser_type_signature_text_v1(convert_flat_type(tag)) else: "_") + ","
+    types_text
+
+# The definition before module decl `di` with the same name and the same
+# parameter types, or -1. A declaration without a body is a forward declaration
+# and an `extern fn` has its own tag; neither is a second definition.
+# ponytail: types are compared as written, so `f<T>(x: T)` and `f<U>(x: U)` count
+# as different; number the type parameters before comparing if that ever occurs.
+fn flat_earlier_function_definition(di: i64) -> i64:
+    val idx = module_decl_at(di)
+    if decl_get_body(idx).len() == 0:
+        return -1
+    val name = decl_get_name(idx)
+    var earlier_di = 0
+    while earlier_di < di:
+        val earlier = module_decl_at(earlier_di)
+        if decl_get_tag(earlier) == 1 and decl_get_name(earlier) == name and decl_get_body(earlier).len() > 0 and flat_function_param_types_text(earlier) == flat_function_param_types_text(idx):
+            return earlier
+        earlier_di = earlier_di + 1
+    -1
+
 fn flat_decl_tag_text(idx: i64) -> text:
     val tag = decl_get_tag(idx)
     if tag > 0:
@@ -504,6 +538,16 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             eprint("[flat-bridge] decl:start {di} tag {tag_text}")
         if tag_text == "1":
             val fn_: ParserFunction = convert_decl_fn(idx)
+            # Only a repeated name costs a second look at the declarations.
+            if functions.contains(fn_.name):
+                val earlier = flat_earlier_function_definition(di)
+                if earlier >= 0:
+                    val duplicate_text = "function `" + fn_.name + "` is defined twice with the same parameter types: " + path + ":" + decl_span_for(earlier).line.to_text() +
+                        " and " + path + ":" + fn_.span.line.to_text() + "; remove or rename one"
+                    if flat_duplicate_function_is_error():
+                        parser_error_at(fn_.span.line, fn_.span.col, duplicate_text)
+                    else:
+                        eprint("warning: " + duplicate_text)
             flat_module_trace_function("before", fn_)
             declaration_target_ids["function:" + fn_.name] = idx
             functions[fn_.name] = fn_
