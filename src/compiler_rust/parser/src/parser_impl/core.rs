@@ -81,7 +81,7 @@ pub struct Parser<'a> {
     pub(crate) skip_is_name: bool,
     /// `skip_is_name` before the innermost `if`, for its `elif` and `else` arms.
     pub(crate) skip_is_name_outside_if: bool,
-    /// Unbalanced `@when`/`@elif`/`@else`/`@end` directives: `parse()` fails
+    /// Malformed `@when`/`@elif`/`@else`/`@end`/`@cfg` directives: `parse()` fails
     /// closed with this message instead of compiling both branches (the same
     /// contract as the text-level strip path in the compiler crate).
     pub(crate) cond_structural_error: Option<String>,
@@ -184,7 +184,7 @@ impl<'a> Parser<'a> {
         let cond_diagnostics = std::mem::take(&mut lexer.cond_diagnostics);
         let cond_structural_error = (!lexer.cond_balanced).then(|| {
             format!(
-                "unbalanced conditional compilation directives: {}",
+                "invalid conditional compilation: {}",
                 cond_diagnostics.join("; ")
             )
         });
@@ -233,16 +233,6 @@ impl<'a> Parser<'a> {
         };
 
         parser.cond_structural_error = cond_structural_error;
-        for message in cond_diagnostics {
-            parser.error_hints.push(ErrorHint {
-                level: crate::error_recovery::ErrorHintLevel::Warning,
-                message: format!("conditional compilation: {message}"),
-                span: Span::new(0, 0, 1, 1),
-                suggestion: None,
-                help: None,
-            });
-        }
-
         // Check for common mistakes in the initial token
         // (since it was loaded via lexer.next_token() bypassing advance())
         let next = parser.lexer.next_token();

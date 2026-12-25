@@ -1135,14 +1135,11 @@ System Test (SPipe)
 ### Starting UI Servers
 
 ```bash
-# Web backend (test API on localhost by default)
-bin/simple ui web app.ui.sdn --port 9001
+# Web backend (test API off by default; --test-api turns it on and it then needs the session token)
+bin/simple ui web app.ui.sdn --port 9001 --test-api
 
 # TUI over web (headless-friendly terminal emulator view)
 bin/simple ui tui_web app.ui.sdn --port 9000
-
-# Allow external access to test API
-bin/simple ui web app.ui.sdn --port 9001 --test-api-external
 ```
 
 ### UITestClient
@@ -1273,9 +1270,9 @@ bin/simple test test/03_system/gui/ui/shared_ui_contract_spec.spl --tag slow
 
 ### Security
 
-- Test API binds to `127.0.0.1` (localhost) by default on both backends
-- Use `--test-api-external` flag to bind to `0.0.0.0` for remote access
-- No authentication — intended for local/CI testing only
+- `simple ui web` and the TUI web proxy listen on 127.0.0.1; `simple ui web --host <address>` chooses another address. Their test API refuses a request whose Host is not a loopback name, and any request that carries an Origin header.
+- The test API is for local and CI testing only. On ui.web the test API is off unless --test-api is given, and then needs the session bearer (SIMPLE_UI_TOKEN for simple ui and UITestClient).
+- With --host the ui.web test API also answers the configured address, still only with the bearer.
 
 ---
 

@@ -45,7 +45,7 @@ deprecated and non-authorizing, including when
 
 - Missing/disallowed origin: `403`.
 - Missing/invalid bearer on protected routes: `403`.
-- Missing login grant: `400`.
+- Neither a login grant nor the session cookie: `403`.
 - Oversized unauthenticated login: `413`.
 - Unknown `/ui/*`: `404`.
 

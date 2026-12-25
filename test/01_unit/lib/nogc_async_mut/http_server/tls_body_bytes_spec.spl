@@ -43,16 +43,15 @@ fn head(length: i64) -> [u8]:
 fn sealed(plain: [u8], sequence: i64) -> [u8]:
     tls12_gcm_seal_record(plain, CLIENT_KEY, CLIENT_SALT, sequence)
 
-fn with_worker(port: i64, check: fn(Worker, i64, TcpStream)):
+fn with_worker(check: fn(Worker, i64, TcpStream)):
     """Runs `check` with a worker, a descriptor of its own and the peer of that descriptor."""
     var config = default_server_config()
-    config.listen_addr = "127.0.0.1:{port}"
+    config.listen_addr = "127.0.0.1:0"
     match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
         Ok(created):
             var worker = created
-            val pair_addr = "127.0.0.1:{port + 1}"
-            val listener = TcpListener.bind(pair_addr).unwrap()
-            val peer = TcpStream.connect(pair_addr).unwrap()
+            val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+            val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
             val accepted = listener.accept().unwrap()
             check(worker, accepted.fd, peer)
             peer.close()
@@ -104,7 +103,7 @@ fn sent(worker: Worker, fd: i64, peer: TcpStream) -> [u8]:
 
 describe "a request body over TLS":
     it "arrives whole when it is not text":
-        with_worker(18981, \w, fd, _peer:
+        with_worker(\w, fd, _peer:
             val whole = "body {PNG} text '' records"
             # Head and body in one record, then the body in a record of its own.
             expect(received(w, fd, one_read_each([joined([head(6), PNG])]))).to_equal("{whole} 1")
@@ -116,22 +115,22 @@ describe "a request body over TLS":
         )
 
     it "arrives as text when a character is split between two records":
-        with_worker(18983, \w, fd, _peer:
+        with_worker(\w, fd, _peer:
             for cut in [1, 5]:
                 val records = one_read_each([joined([head(6), KOREAN.slice(0, cut)]), KOREAN.slice(cut, 6)])
                 expect(received(w, fd, records)).to_equal("body {KOREAN} text '한글' records 2")
         )
 
     it "never takes a record that does not decrypt for an empty one":
-        with_worker(18985, \w, fd, _peer:
+        with_worker(\w, fd, _peer:
             val empty = sealed([], 2)
             expect(received(w, fd, [sealed(head(6), 1), empty, sealed(PNG, 3)])).to_equal("body {PNG} text '' records 3")
             for place in [5, 13, empty.len() - 1]:
                 var forged = sealed(PNG, 2)
                 forged[place] = (255 - forged[place].to_i64()).to_u8()
                 # A refused connection closes its descriptor, so each case has a pair of its own.
-                val listener = TcpListener.bind("127.0.0.1:18987").unwrap()
-                val client = TcpStream.connect("127.0.0.1:18987").unwrap()
+                val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+                val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
                 val accepted = listener.accept().unwrap()
                 expect("{place} {received(w, accepted.fd, [sealed(head(6), 1), forged])}").to_equal("{place} closed")
                 expect(w.tls_sessions.contains_key(accepted.fd)).to_equal(false)
@@ -141,7 +140,7 @@ describe "a request body over TLS":
 
 describe "a response over TLS":
     it "is sent whole when it is not text":
-        with_worker(18988, \w, fd, peer:
+        with_worker(\w, fd, peer:
             start_tls(w, fd)
             var image = default_response_data(200, "OK", "")
             image.body_bytes = PNG
@@ -150,4 +149,22 @@ describe "a response over TLS":
             expect(plain.len() > PNG.len()).to_equal(true)
             expect(plain).to_equal(w.connections[fd].get_response_bytes_buf())
             expect(plain.slice(plain.len() - PNG.len(), plain.len())).to_equal(PNG)
+        )
+
+    it "is cut into records by bytes, not by characters":
+        with_worker(\w, fd, peer:
+            start_tls(w, fd)
+            val records = w._seal_records(fd, KOREAN, 4)
+            expect(w.tls_sessions[fd].server_seq).to_equal(3)
+            expect(w.driver.submit_send_bytes(fd, records) >= 0).to_equal(true)
+            expect(sent(w, fd, peer)).to_equal(KOREAN)
+        )
+
+    it "refuses a record size that no record can have":
+        with_worker(\w, fd, peer:
+            start_tls(w, fd)
+            for limit in [-1, 0, 16385]:
+                expect(w._seal_records(fd, PNG, limit).len()).to_equal(0)
+            expect(w.tls_sessions[fd].server_seq).to_equal(1)
+            expect(w.op_to_fd.len()).to_equal(0)
         )

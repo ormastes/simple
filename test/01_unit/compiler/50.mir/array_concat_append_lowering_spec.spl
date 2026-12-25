@@ -30,6 +30,7 @@ struct LowerProbe:
     extend_calls: i64
     concat_elem_kinds: [text]
     concat_dest_is_owned_array: bool
+    int_decode_calls: i64
 
 fn probe_mir_lowering(src: text) -> LowerProbe:
     val file = "testdata/array_concat_append_probe.spl"
@@ -49,6 +50,7 @@ fn probe_mir_lowering(src: text) -> LowerProbe:
     var concat_calls = 0
     var push_calls = 0
     var extend_calls = 0
+    var int_decode_calls = 0
     var concat_elem_kinds: [text] = []
     var concat_dest_is_owned_array = true
     for function in mir.functions.values():
@@ -88,6 +90,8 @@ fn probe_mir_lowering(src: text) -> LowerProbe:
                                 push_calls = push_calls + 1
                             case MirOperandKind.Const(MirConstValue.Str("rt_array_extend_i64"), _):
                                 extend_calls = extend_calls + 1
+                            case MirOperandKind.Const(MirConstValue.Str("rt_value_as_int_wide"), _):
+                                int_decode_calls = int_decode_calls + 1
                             case _: ()
                     case _: ()
     LowerProbe(
@@ -96,7 +100,8 @@ fn probe_mir_lowering(src: text) -> LowerProbe:
         push_calls: push_calls,
         extend_calls: extend_calls,
         concat_elem_kinds: concat_elem_kinds,
-        concat_dest_is_owned_array: concat_dest_is_owned_array
+        concat_dest_is_owned_array: concat_dest_is_owned_array,
+        int_decode_calls: int_decode_calls
     )
 
 fn has_message(messages: [text], needle: text) -> bool:
@@ -106,6 +111,30 @@ fn has_message(messages: [text], needle: text) -> bool:
     false
 
 describe "MIR array .concat(...) lowering across receiver and argument shapes":
+    it "hands the items of an [any] concat on unchanged, like the items of the list itself":
+        val head = "fn see(x: any) -> i64:\n    1\nfn f(a: [any], b: [any]) -> i64:\n    var s = 0\n"
+        val each = ":\n        s = s + see(x)\n    s\n"
+        var concats: [i64] = []
+        var decodes: [i64] = []
+        for body in [
+            "    for x in a" + each,
+            "    see(a[1])\n",
+            "    for x in a.concat(b)" + each,
+            "    val c = a.concat(b)\n    for x in c" + each,
+            "    val c = a.concat(b)\n    see(c[1])\n",
+            "    for x in a + b" + each,
+            "    val c = a + b\n    for x in c" + each,
+            "    val c = a + b\n    see(c[1])\n"
+        ]:
+            val p = probe_mir_lowering(head + body)
+            # The only messages are the notes that `any` is a tagged word.
+            for message in p.messages:
+                expect(message).to_start_with("mir: E-MIR-TYPE-Any")
+            concats.push(p.concat_calls)
+            decodes.push(p.int_decode_calls)
+        expect(concats).to_equal([0, 0, 1, 1, 1, 1, 1, 1])
+        expect(decodes).to_equal([0, 0, 0, 0, 0, 0, 0, 0])
+
     it "lowers struct-field .concat(struct-field) for [text] and [Struct] (async.spl pattern)":
         val src =
             "struct AsyncErr:\n" +
