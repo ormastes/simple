@@ -22,10 +22,29 @@ fn _pp_current_os() -> text:
 fn _pp_current_arch() -> text:
     if pp_state._pp_target_mode: pp_state._pp_target_arch else: cfg_detect_arch()
 
+# A word that no table knows is an error, never a silent "false": `not(typo)`
+# would be true. The first one of a source is reported.
 fn _pp_unsupported(message: text) -> bool:
-    if pp_state._pp_target_mode:
+    if pp_state._pp_target_error == "":
         pp_state._pp_target_error = message
+        pp_state._pp_error_line = pp_state._pp_line
     false
+
+val PP_KNOWN_WORDS = "known are windows, linux, macos, freebsd, openbsd, netbsd, android, simpleos, baremetal, unix; x86_64, x86, arm64, arm32, riscv64, riscv32, ppc64le, thumbv6m, thumbv7m, thumbv7em, thumbv8m.main; feature=<name>; true, false. Code for SimpleOS and for no operating system: `baremetal or simpleos`"
+
+# A condition error for the user: an unknown word with the words that exist.
+fn _pp_condition_message(error: text) -> text:
+    if error.starts_with("unsupported "): error + "; " + PP_KNOWN_WORDS else: error
+
+# The message of a refused target selection, with its line when it has one.
+pub fn pp_target_condition_message(error: text) -> text:
+    val line = pp_state._pp_error_line
+    (if line > 0: "line {line}: " else: "") + _pp_condition_message(error)
+
+# Line and message of what is wrong with the conditions of the source that was
+# selected last without a named target; (0, "") when nothing is.
+pub fn pp_condition_error() -> (i64, text):
+    (pp_state._pp_error_line, _pp_condition_message(pp_state._pp_target_error))
 
 # Canonical atom set shared with the Rust seed (`parser/src/cond_compile.rs`;
 # the module doc there is the normative table). Values are case-insensitive;
@@ -79,7 +98,6 @@ fn _pp_eval_atom(token: text) -> bool:
     val lowered = t.to_lower()
     if lowered == "true" or lowered == "compiled" or lowered == "debug": return true
     if lowered == "false" or lowered == "interpreter" or lowered == "release": return false
-    if not pp_state._pp_target_mode and t == "": return false
     if _pp_os_name(t) != "": return _pp_os_match(t)
     if _pp_arch_name(t) != "": return _pp_arch_match(t)
     val parts = if t.contains("=="): t.split("==") else: t.split("=")
@@ -248,12 +266,10 @@ fn _pp_eval_condition(condition: text) -> bool:
     pp_state._pp_tokens = _pp_tokenize_condition(condition)
     pp_state._pp_pos = 0
     if pp_state._pp_tokens.len() == 0:
-        if pp_state._pp_target_mode:
-            pp_state._pp_target_error = "empty target cfg condition"
-        return false
+        return _pp_unsupported("empty target cfg condition")
     val result = _pp_parse_or()
-    if pp_state._pp_target_mode and pp_state._pp_pos != pp_state._pp_tokens.len():
-        pp_state._pp_target_error = "malformed target cfg condition: {condition}"
+    if pp_state._pp_pos != pp_state._pp_tokens.len():
+        _pp_unsupported("malformed target cfg condition: {condition}")
     result
 
 fn _pp_extract_paren_condition(line: text) -> text:
@@ -328,34 +344,95 @@ fn _pp_target_indent(line: text) -> i64:
         i = i + 1
     count
 
-fn _pp_line_brace_delta(line: text) -> i64:
-    """Net curly-brace depth change across one line for multi-line @cfg brace skips."""
-    var delta: i64 = 0
-    var i: i64 = 0
-    val line_len = line.byte_len()
-    while i < line_len:
-        val ch = line.substring(i, i + 1)
-        if ch == "{{":
-            delta = delta + 1
-        elif ch == "}":
-            delta = delta - 1
-        i = i + 1
-    delta
-
-# Net bracket-depth change of one source line across (), [] and {}. String
-# literals inside the line are not stripped: decorator/declaration lines do
-# not carry bracket characters inside string payloads in practice, and the
-# skip logic only needs a conservative "is this declaration complete" signal.
+# Net bracket-depth change of one source line across (), [] and {}. Brackets in
+# strings and comments do not count: `val a = "("` opens nothing. A backslash
+# in a raw string (`r"\"`) escapes nothing.
 fn _pp_line_bracket_delta(line: text) -> i64:
     var depth = 0
+    var quote = ""
+    var escaped = false
+    var raw = false
+    var before = ""
+    var last = ""
     # `len()` counts UTF-8 bytes while `line[i]` counts code points. Iterate
     # code points directly so non-ASCII declaration text cannot overrun it.
     for ch in line:
-        if ch == "(" or ch == "[" or ch == "{{":
-            depth = depth + 1
-        elif ch == ")" or ch == "]" or ch == "}":
-            depth = depth - 1
+        if quote != "":
+            if escaped: escaped = false
+            elif ch == "\\" and not raw: escaped = true
+            elif ch == quote: quote = ""
+        elif ch == "\"" or ch == "'":
+            quote = ch
+            raw = last == "r" and not _pp_is_word_char(before)
+        elif ch == "#": return depth
+        elif ch == "(" or ch == "[" or ch == "{{": depth = depth + 1
+        elif ch == ")" or ch == "]" or ch == "}": depth = depth - 1
+        before = last
+        last = ch
     depth
+
+fn _pp_is_word_char(ch: text) -> bool:
+    ch != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch)
+
+# What follows the bracket that closes `depth` open ones, "" when that is only
+# a comment, nothing, or in a later line.
+fn _pp_behind_close(line: text, depth: i64) -> text:
+    val line_len = line.byte_len()
+    for i in 0..line_len:
+        if line.substring(i, i + 1) == ")" and depth + _pp_line_bracket_delta(line.substring(0, i + 1)) == 0:
+            val rest = line.substring(i + 1, line_len).trim()
+            return if rest.starts_with("#"): "" else: rest
+    ""
+
+# The same for the attribute at the start of a line.
+fn _pp_behind_attribute(line: text) -> text:
+    val line_len = line.byte_len()
+    for i in 1..line_len:
+        val ch = line.substring(i, i + 1)
+        if ch == "(": return _pp_behind_close(line, 0)
+        if ch == " " or ch == "\t" or ch == "@":
+            val rest = line.substring(i, line_len).trim()
+            return if rest.starts_with("#"): "" else: rest
+    ""
+
+# What follows all attributes at the start of a line. In
+# `@inline fn part() -> i64: 1` it is the declaration.
+fn _pp_after_attributes(line: text) -> text:
+    var rest = line.trim()
+    while rest.starts_with("@"):
+        rest = _pp_behind_attribute(rest)
+    rest
+
+# An evaluated @cfg starts its line: behind another attribute nothing reads it.
+fn _pp_check_cfg_position(attributes: text, line: i64):
+    var rest = attributes
+    while rest.starts_with("@"):
+        if rest.starts_with("@cfg("):
+            pp_state._pp_line = line
+            _pp_unsupported("a @cfg must be the first on its line")
+            return
+        rest = _pp_behind_attribute(rest)
+
+# First line at or after `start` that is no attribute, comment or empty line:
+# the declaration that the attributes from `start` on belong to, and its text.
+# It may stand on the line that closes an attribute.
+fn _pp_attributed_declaration(lines: [text], start: i64) -> (i64, text):
+    var i = start
+    while i < lines.len():
+        val line = lines[i].trim()
+        if line.starts_with("@") and _pp_after_attributes(line) == "":
+            var depth = _pp_line_bracket_delta(line)
+            while depth > 0 and i + 1 < lines.len():
+                i = i + 1
+                val behind = _pp_behind_close(lines[i], depth)
+                _pp_check_cfg_position(behind, i + 1)
+                if _pp_after_attributes(behind) != "":
+                    return (i, " ".repeat(_pp_target_indent(lines[start])) + behind)
+                depth = depth + _pp_line_bracket_delta(lines[i])
+        elif line != "" and not line.starts_with("#"):
+            return (i, lines[i])
+        i = i + 1
+    (lines.len(), "")
 
 fn _pp_target_decl_end(lines: [text], start: i64) -> i64:
     if start < 0 or start >= lines.len(): return start + 1
@@ -570,7 +647,13 @@ fn pp_ensure_marker_strip_decisions(source: text, native_target: text) -> ():
 fn _pp_preprocess_conditionals(source: text) -> text:
     pp_strip_log = ""
     pp_strip_count = 0
+    if not pp_state._pp_target_mode: pp_state._pp_target_error = ""
+    pp_state._pp_error_line = 0
     val out = _pp_preprocess_conditionals_body(source)
+    # Nothing is selected from a source with a faulty condition. The parser
+    # runs this pass again on what it is given and reports the fault.
+    if not pp_state._pp_target_mode and pp_state._pp_target_error != "":
+        return source
     if pp_state._pp_target_mode:
         val tgt = pp_scope_target + "|{pp_state._pp_target_os}/{pp_state._pp_target_arch}"
         val k = _pp_memo_key(rt_hash_text(source), tgt, "target")
@@ -603,6 +686,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
     var source_line: i64 = 0
     for line in lines:
         source_line = source_line + 1
+        pp_state._pp_line = source_line
         val trimmed = line.trim()
 
         val is_when = trimmed.starts_with("@when(")
@@ -756,26 +840,11 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
     # `) -> R:`) are blanked whole. The skip only consults the indentation
     # rule once the brackets have closed.
     var skip_bracket_depth: i64 = 0
-    var skip_until_close_brace: bool = false
-    var brace_depth: i64 = 0
     var i: i64 = 0
     for _ in out_lines:
         if i >= out_lines.len(): break
         val ol = out_lines[i]
         val ot = ol.trim()
-
-        if skip_until_close_brace:
-            # Multi-line brace-delimited declaration (e.g. a multi-line
-            # `use module.{...}` import) gated by a false @cfg — blank every
-            # continuation line until the braces opened by the declaration
-            # line close back to depth 0.
-            brace_depth = brace_depth + _pp_line_brace_delta(ol)
-            final_lines.push("")
-            i = i + 1
-            if brace_depth <= 0:
-                skip_until_close_brace = false
-                brace_depth = 0
-            continue
 
         if skip_until_dedent:
             if ot == "":
@@ -796,15 +865,10 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
             # ending, e.g. `) -> R:`) is consumed too -- the declaration body
             # (deeper indent) still follows and keeps the skip alive.
             val depth_before = skip_bracket_depth
-            # Dedent with no header bracket open: the excluded declaration ended
-            # on the previous line and this line starts the NEXT declaration,
-            # so its brackets are not part of the skip. Counting them first let
-            # a following multi-line header (`pub fn _map_user_process_image(`)
-            # reopen the depth and silently blank the whole next function
-            # (scheduler_types.spl after the false @cfg(x86) variant). Without
-            # the accumulation the final branch below ends the skip and the
-            # line falls through to normal processing (including @cfg).
-            if depth_before > 0 or cur_indent > skip_indent:
+            # Only brackets that the header opened count. Below it, indentation
+            # alone decides: a bracket in the text of the body or in the next
+            # declaration (`pub fn next(`) must not keep the skip alive.
+            if depth_before > 0:
                 skip_bracket_depth = skip_bracket_depth + _pp_line_bracket_delta(ol)
             val brackets_just_closed = depth_before > 0 and skip_bracket_depth <= 0
             val header_just_closed = brackets_just_closed and
@@ -832,21 +896,33 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 skip_indent = -1
                 skip_bracket_depth = 0
 
-        if ot.starts_with("@cfg("):
-            # In target mode adjacent decorators jointly gate one declaration.
-            # The ambient path retains its existing single-decorator behavior.
-            var declaration_index = i + 1
-            if pp_state._pp_target_mode:
-                while declaration_index < out_lines.len() and
-                        out_lines[declaration_index].trim().starts_with("@cfg("):
-                    declaration_index = declaration_index + 1
+        if ot.starts_with("@"): _pp_check_cfg_position(_pp_behind_attribute(ot), i + 1)
+        if ot.starts_with("@cfg(") and _pp_after_attributes(ot) != "":
+            pp_state._pp_line = i + 1
+            _pp_unsupported("the declaration stands on the line of its @cfg: write it on the line below")
+        elif ot.starts_with("@") and _pp_after_attributes(ot) == "":
+            # The attributes of one declaration belong together, in any order:
+            # a false @cfg removes the others with it. Left behind, an @export
+            # would name the next declaration.
+            val (declaration_index, declaration_text) = _pp_attributed_declaration(out_lines, i)
             var cfg_ok = true
-            var cfg_index = i
-            while cfg_index < declaration_index:
+            var cfg_line = 0
+            for cfg_index in i..declaration_index:
+                pp_state._pp_line = cfg_index + 1
+                # `lines`: a directive that became empty is no empty line.
+                if cfg_line > 0 and lines[cfg_index].trim() == "":
+                    _pp_unsupported("empty line after the @cfg of line {cfg_line}: a @cfg belongs to the one declaration below it; for several use `@when(<condition>):` ... `@end`")
+                val attributes = out_lines[cfg_index].trim()
+                if attributes.starts_with("@"): _pp_check_cfg_position(_pp_behind_attribute(attributes), cfg_index + 1)
+                if not attributes.starts_with("@cfg("):
+                    continue
+                cfg_line = cfg_index + 1
                 val cfg_cond = _pp_extract_cfg_condition(out_lines[cfg_index].trim())
                 val condition_result = _pp_eval_condition(cfg_cond)
                 val parent = cfg_ok
                 cfg_ok = cfg_ok and condition_result
+                if not cfg_ok and declaration_index < out_lines.len():
+                    out_lines[declaration_index] = declaration_text
                 val excluded_start = if not cfg_ok and declaration_index < out_lines.len():
                     declaration_index + 1
                 else:
@@ -856,49 +932,28 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 else:
                     0
                 val excluded_kind = if excluded_start > 0:
-                    _pp_target_decl_kind(out_lines[declaration_index])
+                    _pp_target_decl_kind(_pp_after_attributes(out_lines[declaration_index]))
                 else:
                     ""
                 _pp_target_record(cfg_index + 1, "cfg", cfg_cond, parent,
                     condition_result, cfg_ok, excluded_kind,
                     excluded_start, excluded_end)
                 _pp_strip_note("cfg", cfg_cond, condition_result)
+            for line_index in i..declaration_index:
+                val attribute = out_lines[line_index]
+                val removed = not cfg_ok or attribute.trim().starts_with("@cfg(")
+                final_lines.push(if removed: "" else: attribute)
+            i = declaration_index
+            if not cfg_ok and declaration_index < out_lines.len():
+                # The declaration line, then everything indented below it and
+                # everything up to the close of the brackets it opens
+                # (`pub fn name(`, `use m.{`), whatever its indentation.
+                val declaration = out_lines[declaration_index]
+                val opened = _pp_line_bracket_delta(declaration)
                 final_lines.push("")
-                cfg_index = cfg_index + 1
-            if cfg_ok:
-                # Conditions true: decorators are blank; keep declaration.
-                i = declaration_index
-            else:
-                # Conditions false: blank decorators and their declaration.
-                if declaration_index < out_lines.len():
-                    val next_line = out_lines[declaration_index]
-                    val next_trimmed = next_line.trim()
-                    val next_indent = _pp_target_indent(next_line)
-                    # Blank the declaration line
-                    final_lines.push("")
-                    # If declaration ends with ':', blank its body too. A
-                    # declaration whose line OPENS brackets (multi-line
-                    # param list `pub fn name(`, multi-line `use m.{`)
-                    # also blanks its continuation lines: the bracket depth
-                    # seeded here keeps them excluded until the header
-                    # closes even when their indentation dedents to the
-                    # declaration's own level.
-                    if next_trimmed.ends_with(":") or _pp_line_bracket_delta(next_line) > 0:
-                        skip_until_dedent = true
-                        skip_indent = next_indent
-                        skip_bracket_depth = _pp_line_bracket_delta(next_line)
-                    elif next_trimmed.ends_with("{{") and not next_trimmed.ends_with("}"):
-                        # Multi-line brace-delimited declaration (e.g. a
-                        # multi-line `use module.{ a, b, c }` import spanning
-                        # several lines). @cfg does not otherwise gate `use`
-                        # statements at all — the import-closure walker would
-                        # still see the (now-syntactically-broken) dangling
-                        # continuation lines as unconditional imports. Track
-                        # brace depth and blank through the matching close.
-                        val depth0 = _pp_line_brace_delta(next_line)
-                        if depth0 > 0:
-                            skip_until_close_brace = true
-                            brace_depth = depth0
+                skip_until_dedent = true
+                skip_indent = _pp_target_indent(declaration)
+                skip_bracket_depth = if opened > 0: opened else: 0
                 i = declaration_index + 1
             continue
 
@@ -964,7 +1019,7 @@ fn preprocess_conditionals(source: text) -> text:
 
 export _pp_preprocess_conditionals, preprocess_conditionals, _pp_cfg_select_flag
 export pp_scan_diagnostic_state_v1
-export pp_declared_target, pp_last_strip_decision_count, pp_last_strip_decision_log, pp_declare_parse_scope, pp_strip_memo_size, pp_strip_memo_release_v1, pp_marker_strip_count, pp_marker_strip_log, pp_target_strip_count, pp_ensure_marker_strip_decisions
+export pp_condition_error, pp_target_condition_message, pp_declared_target, pp_last_strip_decision_count, pp_last_strip_decision_log, pp_declare_parse_scope, pp_strip_memo_size, pp_strip_memo_release_v1, pp_marker_strip_count, pp_marker_strip_log, pp_target_strip_count, pp_ensure_marker_strip_decisions
 export _pp_preprocess_conditionals_target_receipted_v1, pp_release_parse_scratch
 
 # ===== PreprocessorState snapshot (ParseContext stage 1) =====
@@ -978,10 +1033,12 @@ pub struct PreprocessorState:
     _pp_target_os: text
     _pp_target_arch: text
     _pp_target_error: text
+    _pp_error_line: i64
+    _pp_line: i64
     _pp_target_decisions: [FrontendCfgDecisionV1]
 
 fn preprocessor_state_fresh() -> PreprocessorState:
-    PreprocessorState(_pp_tokens: [], _pp_pos: 0, _pp_target_mode: false, _pp_target_os: "", _pp_target_arch: "", _pp_target_error: "", _pp_target_decisions: [])
+    PreprocessorState(_pp_tokens: [], _pp_pos: 0, _pp_target_mode: false, _pp_target_os: "", _pp_target_arch: "", _pp_target_error: "", _pp_error_line: 0, _pp_line: 0, _pp_target_decisions: [])
 
 var pp_state: PreprocessorState = preprocessor_state_fresh()
 

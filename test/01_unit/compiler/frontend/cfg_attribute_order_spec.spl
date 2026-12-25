@@ -1,0 +1,165 @@
+# `@cfg` among other attributes: a false condition removes the declaration and
+# every attribute that belongs to it, in whatever order they are written.
+use std.spec
+use std.spec.step
+use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
+use compiler.core.parser_preprocessor.{pp_condition_error, pp_target_condition_message, _pp_preprocess_conditionals, _pp_preprocess_conditionals_target_receipted_v1}
+
+val DECLARATIONS: [text] = [
+    "fn gone() -> i64:\n    1", "pub fn gone(\n    a: i64\n) -> i64:\n    a", "extern fn gone(a: i64) -> i64",
+    "fn gone() -> i64: 1", "fn gone() -> i64:  # with a comment\n    1",
+    "fn gone() -> text:\n    \"(\"", "fn gone() -> i64:\n    1  # one (of two", "fn gone() -> i64:\n    \"\"\"One (don't) two.\n\n    More (text.\"\"\"\n    1",
+    "struct Gone:\n    a: i64", "class Gone:\n    a: i64\n\n    fn get() -> i64: self.a",
+    "@inline fn gone() -> i64: 1", "@inline @allow(\"a) b\") fn gone(\n    a: i64\n) -> i64:\n    val x = a\n    x",
+    "fn gone(d: text = r\"\\\") -> i64:\n    1",
+    "val gone = 1", "val gone = \"(\"", "val gone = 1  # (", "var gone: [i64] = [\n    1,\n    2\n]", "val gone =\n    1", "use some.module.{\n    gone\n}"]
+
+val KEPT = "fn kept() -> i64: 7"
+
+# The non-empty lines that are left, and the number of lines before and after.
+fn left_of(source: text) -> [text]:
+    val selected = _pp_preprocess_conditionals(source).split("\n")
+    expect(selected.len()).to_equal(source.split("\n").len())
+    var left: [text] = []
+    for line in selected:
+        if line.trim() != "": left.push(line)
+    left
+
+# `head` and a declaration, between two functions that always stay.
+fn expect_removed(head: text):
+    for declaration in DECLARATIONS:
+        val left = left_of("fn first() -> i64: 5\n" + head + declaration + "\n" + KEPT)
+        expect(left).to_equal(["fn first() -> i64: 5", KEPT])
+
+# `head` without its `@cfg` lines stays, line by line, at the same place.
+fn expect_kept(head: text):
+    for declaration in DECLARATIONS:
+        val source = "fn first() -> i64: 5\n" + head + declaration + "\n" + KEPT
+        val selected = _pp_preprocess_conditionals(source).split("\n")
+        val lines = source.split("\n")
+        expect(selected.len()).to_equal(lines.len())
+        for i in 0..lines.len():
+            expect(selected[i]).to_equal(if lines[i].starts_with("@cfg("): "" else: lines[i])
+
+describe "a false `@cfg`":
+    it "removes the declaration when other attributes follow":
+        expect_removed("@cfg(false)\n")
+        expect_removed("@cfg(false)\n@export(\"x\")\n")
+        expect_removed("@cfg(not(true))\n@export(\"C\")\n@noreturn\n")
+        expect_removed("@cfg(false)\n@allow(\n    primitive_api\n)\n")
+
+    it "removes attributes that stand before it":
+        expect_removed("@export(\"x\")\n@cfg(false)\n")
+        expect_removed("@export(\"x\")\n@cfg(false)\n@noreturn\n")
+        expect_removed("@export(\n    \"x\"\n)\n@cfg(false)\n")
+
+    it "finds the declaration behind comments":
+        expect_removed("@cfg(false)\n# why\n")
+        expect_removed("@cfg(false)\n# why\n@export(\"x\")\n# more\n")
+
+    it "leaves a declaration alone that has its attribute on the same line":
+        val before = ["@inline fn before() -> i64: 1", KEPT]
+        expect(left_of(before[0] + "\n@cfg(false)\nfn gone() -> i64: 2\n" + KEPT)).to_equal(before)
+        expect(left_of("@inline\n" + before[0] + "\n@cfg(false)\n@inline\nfn gone() -> i64: 2\n" + KEPT)).to_equal(["@inline"] + before)
+
+    it "removes a declaration on the line that closes an attribute":
+        for declaration in ["fn gone() -> i64: 1", "@inline fn gone(\n    a: i64\n) -> i64:\n    val x = a\n    x", "val gone = [\n    1\n]"]:
+            for head in ["@cfg(false)\n@allow(\n    a\n) ", "@allow(\n    a\n) @doc(\"(\")\n@cfg(false)\n@allow(a,\n    b) "]:
+                expect(left_of(head + declaration + "\n" + KEPT)).to_equal([KEPT])
+        val active = "@cfg(true)\n@allow(\n    a\n) fn part() -> i64: 1\n" + KEPT
+        expect(left_of(active)).to_equal(["@allow(", "    a", ") fn part() -> i64: 1", KEPT])
+
+    it "removes methods inside a class":
+        val source = "class Box:\n    a: i64\n    @cfg(false)\n    @inline\n    fn gone() -> i64:\n        1\n    fn kept() -> i64: 7"
+        expect(left_of(source)).to_equal(["class Box:", "    a: i64", "    fn kept() -> i64: 7"])
+
+describe "several `@cfg` lines":
+    it "keep the declaration only when all are true":
+        for between in ["", "@inline\n", "# why\n"]:
+            for (first, second) in [("true", "false"), ("false", "true"), ("false", "false")]:
+                expect_removed("@cfg(" + first + ")\n" + between + "@cfg(" + second + ")\n")
+            expect_kept("@cfg(true)\n" + between + "@cfg(true)\n")
+        expect_removed("@cfg(true)\n@cfg(true)\n@cfg(false)\n@export(\"x\")\n")
+
+    it "choose one of two variants":
+        val source = "@cfg(false)\n@export(\"a\")\nfn part() -> i64: 1\n\n@cfg(not(false))\n@export(\"b\")\nfn part() -> i64: 2"
+        expect(left_of(source)).to_equal(["@export(\"b\")", "fn part() -> i64: 2"])
+
+describe "a true `@cfg`":
+    it "keeps every other line where it was":
+        expect_kept("@cfg(true)\n")
+        expect_kept("@cfg(true)\n@export(\"x\")\n@noreturn\n")
+        expect_kept("@export(\"x\")\n@cfg(true)\n")
+        expect_kept("@cfg(true)\n# why\n@export(\"x\")\n")
+
+describe "attributes without `@cfg`":
+    it "are not touched, also when a later declaration has a false one":
+        val source = "@inline\nfn one() -> i64: 1\n\n@cfg(false)\n@inline\nfn gone() -> i64:\n    2\n@inline\nfn two() -> i64: 2"
+        expect(left_of(source)).to_equal(["@inline", "fn one() -> i64: 1", "@inline", "fn two() -> i64: 2"])
+
+describe "a build with a named target":
+    it "selects the same lines and records where the declaration is":
+        val source = "@cfg(baremetal)\n@export(\"a\")\nfn part() -> i64:\n    1\n@cfg(not(baremetal))\n@export(\"b\")\nfn part() -> i64:\n    2"
+        for (os, wanted, start) in [("none", "@export(\"a\")\nfn part() -> i64:\n    1", 7), ("linux", "@export(\"b\")\nfn part() -> i64:\n    2", 3)]:
+            match _pp_preprocess_conditionals_target_receipted_v1(source, os, "aarch64"):
+                case Err(message): expect(message).to_equal("")
+                case Ok(result):
+                    var left: [text] = []
+                    for line in result.source.split("\n"):
+                        if line.trim() != "": left.push(line)
+                    expect(left.join("\n")).to_equal(wanted)
+                    var starts: [i64] = []
+                    for decision in result.decisions:
+                        if not decision.effective_active: starts.push(decision.excluded_start_line)
+                    expect(starts).to_equal([start])
+
+# A faulty source is passed on unchanged and is a parse error at `line`.
+fn expect_error(source: text, line: i64, part: text):
+    expect(_pp_preprocess_conditionals(source)).to_equal(source)
+    expect(pp_condition_error().0).to_equal(line)
+    expect(pp_condition_error().1).to_contain(part)
+    parse_module(source, "faulty.spl")
+    expect(parser_has_errors()).to_equal(true)
+    expect(parser_get_errors().len()).to_equal(1)
+    expect(parser_get_errors()[0]).to_start_with("line {line}:1: ")
+    expect(parser_get_errors()[0]).to_contain(part)
+    val refused = _pp_preprocess_conditionals_target_receipted_v1(source, "linux", "x86_64")
+    expect(refused.is_err()).to_equal(true)
+    expect(pp_target_condition_message(refused.unwrap_err())).to_start_with("line {line}: ")
+    expect(pp_target_condition_message(refused.unwrap_err())).to_contain(part)
+
+describe "a condition that cannot be right":
+    it "is an error when a word is unknown":
+        val rest = "fn part() -> i64: 1"
+        for word in ["no_such_word", "not(no_such_word)", "linux or no_such_word", "os=no_such_word", "arch=no_such_word", "family=no_such_word", "vendor=no_such_word"]:
+            expect_error("fn first() -> i64: 5\n@cfg(" + word + ")\n" + rest, 2, "no_such_word")
+            expect_error("fn first() -> i64: 5\n\n@when(" + word + "):\n" + rest + "\n@end", 3, "no_such_word")
+        for word in ["", "linux windows", "not"]:
+            expect_error("@cfg(" + word + ")\n" + rest, 1, "target cfg condition")
+        expect_error("@cfg(baremtal)\n" + rest, 1, "`baremetal or simpleos`")
+
+    it "is an error when an empty line follows the `@cfg`":
+        for head in ["@cfg(true)\n\n", "@cfg(false)\n\n", "@cfg(true)\n@inline\n\n", "@cfg(true)\n# all of this file\n\n"]:
+            expect_error(head + "fn one() -> i64: 1\nfn two() -> i64: 2", head.split("\n").len() - 1, "@when(")
+
+    it "is an error when the declaration stands on the line of its `@cfg`":
+        for head in ["@cfg(true) ", "@cfg(false) ", "@cfg(false) @inline "]:
+            expect_error("@inline\n" + head + "fn one() -> i64: 1\nfn two() -> i64: 2", 2, "on the line below")
+
+    it "is an error when a `@cfg` is not the first on its line":
+        val rest = "\nfn part() -> i64: 1"
+        for line in ["@cfg(true) @cfg(false)", "@inline @cfg(false)", "@inline@cfg(false)", "@allow(\"@\") @inline @cfg(true)", "@inline @cfg(false) fn one() -> i64: 1"]:
+            expect_error("@inline\n" + line + rest, 2, "must be the first on its line")
+            expect_error("@cfg(true)\n" + line + rest, 2, "must be the first on its line")
+        expect_error("@allow(\n    a\n) @cfg(false)" + rest, 3, "must be the first on its line")
+        for line in ["@inline  # @cfg(false)", "@doc(\" @cfg(false)\")"]:
+            expect(left_of(line + rest)).to_equal([line, "fn part() -> i64: 1"])
+
+    it "does not take a line of another directive for an empty one":
+        val source = "@cfg(true)\n@when(true):\n@inline\n@end\nfn part() -> i64: 1"
+        expect(left_of(source)).to_equal(["@inline", "fn part() -> i64: 1"])
+
+    it "does not stay behind for the next source":
+        parse_module("@cfg(no_such_word)\nfn part() -> i64: 1", "faulty.spl")
+        parse_module("@cfg(true)\nfn part() -> i64: 1", "right.spl")
+        expect(parser_has_errors()).to_equal(false)

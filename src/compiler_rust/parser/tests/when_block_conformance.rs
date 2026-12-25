@@ -84,7 +84,7 @@ fn rows() -> Vec<Row> {
             expected: if c[3] == "-" { BTreeSet::new() } else { c[3].split(',').map(str::to_string).collect() },
             warn: match c[4].as_str() {
                 "-" => false,
-                "warn" => true,
+                "error" => true,
                 other => panic!("expectations.tsv: unknown diag class {other:?}"),
             },
         })
