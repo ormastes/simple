@@ -2,7 +2,7 @@
 
 Canonical ID: `phase2_crc32_i64_width_spill_2026_10_27`. Owner: compiler/runtime CRC boundary. Created: 2026-10-27.
 
-- Status: fix-implemented-verification-pending (waiting_verify: Cranelift AOT native KAT; Linux ARM64 seed spec + Stage-3 LLVM KAT verified 2026-12-07).
+- Status: FIXED (2026-12-26; evidence: doc/08_tracking/evidence/bootstrap_verification_x86_64_2026-12-26.md). The mask in gzip/crc.spl stays; the removal condition below is still open.
 
 A native append-only registry copy preserved all original payload bytes but wrote CRC header -2292158518 while independent unsigned zlib computed2002808778. The values differ by2^32. This proves a CRC width or ABI boundary discrepancy; the exact widening or complement cause is not isolated. Masking public i64 CRC outputs to their low32bits preserves the actual CRC register contract.
 

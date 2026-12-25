@@ -1,6 +1,6 @@
 # An operator inside a generic body computes on the boxes
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** FIXED (2026-12-26; evidence: doc/08_tracking/evidence/bootstrap_verification_x86_64_2026-12-26.md)
 **Date:** 2026-12-23
 
 A generic function has one erased body; its `T` values are tagged words. Native code applied `+ - * %`, unary `-` and `< <= > >=` to the words themselves and boxed the result a second time. The program is `test/fixtures/repro/rel100_value_gaps/generic_body_operators.spl`.
