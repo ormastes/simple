@@ -54,18 +54,27 @@ impl MirLowering:
 
     me common_dict_types_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> (HirType, HirType)?:
         """The key and value types that both dictionaries are known to have."""
+        # No loop over optional records in this file: see optional_inner_eq_type_v1.
         var lk: HirType? = None
         var lv: HirType? = None
-        for known in [self.receiver_declared_or_result_type(left, left_local), self.find_local_hir_type(left_local.id)]:
-            if val t = known:
-                if not lk.?: lk = self.runtime_dict_key_hir_type(t)
-                if not lv.?: lv = self.runtime_dict_value_hir_type(t)
+        val left_declared = self.receiver_declared_or_result_type(left, left_local)
+        val left_held = self.find_local_hir_type(left_local.id)
+        if val left_first = left_declared:
+            lk = self.runtime_dict_key_hir_type(left_first)
+            lv = self.runtime_dict_value_hir_type(left_first)
+        if val left_second = left_held:
+            if not lk.?: lk = self.runtime_dict_key_hir_type(left_second)
+            if not lv.?: lv = self.runtime_dict_value_hir_type(left_second)
         var rk: HirType? = None
         var rv: HirType? = None
-        for known in [self.receiver_declared_or_result_type(right, right_local), self.find_local_hir_type(right_local.id)]:
-            if val t = known:
-                if not rk.?: rk = self.runtime_dict_key_hir_type(t)
-                if not rv.?: rv = self.runtime_dict_value_hir_type(t)
+        val right_declared = self.receiver_declared_or_result_type(right, right_local)
+        val right_held = self.find_local_hir_type(right_local.id)
+        if val right_first = right_declared:
+            rk = self.runtime_dict_key_hir_type(right_first)
+            rv = self.runtime_dict_value_hir_type(right_first)
+        if val right_second = right_held:
+            if not rk.?: rk = self.runtime_dict_key_hir_type(right_second)
+            if not rv.?: rv = self.runtime_dict_value_hir_type(right_second)
         if val lk_t = lk:
             if val lv_t = lv:
                 if val rk_t = rk:
@@ -79,15 +88,24 @@ impl MirLowering:
         """Proof that `local`, the value of `expression`, is a native `element`.
         An `any` or an erased value is a tagged word: reading its fields as those
         of a record crashes, so without proof the runtime comparison stays."""
-        for known in [self.receiver_declared_or_result_type(expression, local), self.enum_match_expr_type(expression)]:
-            if val type_ = known:
-                match type_.kind:
-                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
-                    case HirTypeKind.Nil:
-                        match element.kind:
-                            case HirTypeKind.Optional(_): return true
-                            case _: return false
-                    case _: return hir_types_equal(type_, element)
+        val declared = self.receiver_declared_or_result_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        if val declared_type = declared:
+            match declared_type.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Nil:
+                    match element.kind:
+                        case HirTypeKind.Optional(_): return true
+                        case _: return false
+                case _: return hir_types_equal(declared_type, element)
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Nil:
+                    match element.kind:
+                        case HirTypeKind.Optional(_): return true
+                        case _: return false
+                case _: return hir_types_equal(scrutinee_type, element)
         match element.kind:
             case HirTypeKind.Tuple(members): self.tuple_eq_arity_v1(expression, local, None) == members.len()
             case HirTypeKind.Optional(_):
@@ -112,10 +130,18 @@ impl MirLowering:
 
     me trait_value_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
         """`Trait` or `Trait?` when that is the static type of `expression`."""
-        for known in [self.nil_compare_operand_hir_type(expression, local), self.enum_match_expr_type(expression), self.declared_container_read_type(expression)]:
-            if val type_ = known:
-                if self.native_trait_value_type(type_):
-                    return Some(type_)
+        val compared = self.nil_compare_operand_hir_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        val container_read = self.declared_container_read_type(expression)
+        if val compared_type = compared:
+            if self.native_trait_value_type(compared_type):
+                return Some(compared_type)
+        if val scrutinee_type = scrutinee:
+            if self.native_trait_value_type(scrutinee_type):
+                return Some(scrutinee_type)
+        if val container_read_type = container_read:
+            if self.native_trait_value_type(container_read_type):
+                return Some(container_read_type)
         None
 
     me trait_eq_side_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
