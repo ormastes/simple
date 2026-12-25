@@ -265,6 +265,12 @@ describe "shared TLS application record stream":
         expect(zero_level.ingest(_client_record(0u64, 21u8, [0u8, 0u8])).status).to_equal(Tls13ApplicationIngressStatusV1.UnexpectedContentType)
         var invalid_level = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
         expect(invalid_level.ingest(_client_record(0u64, 21u8, [255u8, 0u8])).status).to_equal(Tls13ApplicationIngressStatusV1.UnexpectedContentType)
+        var unexpected_after_data = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
+        expect(unexpected_after_data.ingest(
+            _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [11u8, 12u8]) +
+            _client_record(1u64, 21u8, [0u8, 0u8])).status).to_equal(
+                Tls13ApplicationIngressStatusV1.UnexpectedContentType)
+        expect(unexpected_after_data.last_rejected_plaintext_nonzero_byte_count).to_equal(0i64)
         var trailing = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
         val coalesced = _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [11u8, 12u8]) + _client_record(1u64, 21u8, [1u8, 0u8]) + _client_record(2u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [13u8])
         expect(trailing.ingest(coalesced).status).to_equal(Tls13ApplicationIngressStatusV1.Malformed)
@@ -280,15 +286,12 @@ describe "shared TLS application record stream":
     it "deep-copies context secrets and zeroizes every owned key and IV slot":
         val context = _context()
         var session = Tls13ApplicationRecordSessionV1.from_context(context).unwrap()
-        val owned_client_key = session.client_key.key
-        val owned_client_iv = session.client_key.iv
-        val owned_server_key = session.server_key.key
-        val owned_server_iv = session.server_key.iv
         session.close()
-        expect(_nonzero(owned_client_key)).to_equal(0i64)
-        expect(_nonzero(owned_client_iv)).to_equal(0i64)
-        expect(_nonzero(owned_server_key)).to_equal(0i64)
-        expect(_nonzero(owned_server_iv)).to_equal(0i64)
+        # A local bound to a key is a copy, here and in compiled code. That the
+        # keys themselves are cleared is checked in compiled code (simple-os
+        # test/03_system/os/tls_native_check.spl).
+        expect(session.client_key.key.len() + session.client_key.iv.len()).to_equal(0u64)
+        expect(session.server_key.key.len() + session.server_key.iv.len()).to_equal(0u64)
         expect(session.last_secret_zeroization_attempted_slots).to_equal(56i64)
         expect(session.last_secret_zeroization_overwritten_slots).to_equal(56i64)
         expect(session.last_secret_zeroization_residual_slots).to_equal(0i64)
