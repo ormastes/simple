@@ -333,6 +333,16 @@ pub(super) fn eval_call_expr(
             if let Some(root_name) = receiver_root_identifier(receiver) {
                 refresh_stale_module_global_receiver(env, root_name);
             }
+            // `xs.map(f)` runs a lambda held in a variable without the publish
+            // step of a call. A lambda literal publishes when it is created,
+            // but `f` may be older than this frame's last global write.
+            if env.nonlocal_overlay_len() != 0
+                && args.iter().any(|arg| {
+                    matches!(&arg.value, Expr::Identifier(name) if matches!(env.get(name), Some(Value::Lambda { .. })))
+                })
+            {
+                crate::interpreter::interpreter_call::publish_before_block_clone(env);
+            }
             if let Some(presence) = crate::interpreter::interpreter_method::try_declared_optional_presence(
                 receiver,
                 method,

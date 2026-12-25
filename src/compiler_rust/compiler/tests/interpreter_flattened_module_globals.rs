@@ -367,6 +367,96 @@ fn flattened_same_named_global_arrays_insert_pop_remain_owner_isolated() {
     assert_eq!(evaluate_loaded(&main_path), 1211);
 }
 
+/// Runs `body` as the function `change()` on a module list that still holds
+/// `[9, 8]` in the owner's store, twice, and compares the list with `want`.
+fn assert_list_after(body: &str, want: &[i64]) {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    let body: String = body.lines().map(|line| format!("    {line}\n")).collect();
+    let mut checks = format!("    if rows.len() != {}:\n        return 1\n", want.len());
+    for (index, value) in want.iter().enumerate() {
+        checks.push_str(&format!("    if rows[{index}] != {value}:\n        return {}\n", index + 2));
+    }
+    fs::write(
+        &main_path,
+        format!(
+            "var rows: [i64] = []\n\nfn spoil():\n    rows = [8, 8]\n    rows[0] = 9\n\nfn change():\n{body}\nfn check() -> i32:\n{checks}    return 0\n\nfn main() -> i32:\n    spoil()\n    change()\n    val first = check()\n    if first != 0:\n        return first\n    spoil()\n    change()\n    return check()\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0, "wrong list after:\n{body}");
+}
+
+/// A frame's `rows = [..]` reaches the owner's store only when the frame calls
+/// out or returns. The next change in the same frame must start from the
+/// assigned list, not from the store's older one.
+/// seed_module_variable_assignment_undone_by_next_change_2026-12-26
+#[test]
+fn module_list_assignment_survives_the_next_change_in_the_frame() {
+    assert_list_after("rows = []\nrows.push(7)", &[7]);
+    assert_list_after("rows = [1, 2]\nrows.push(7)", &[1, 2, 7]);
+    assert_list_after("rows = [1, 2]\nrows.pop()", &[1]);
+    assert_list_after("rows = [4]\nval last = rows.pop()\nrows.push(last + 1)", &[5]);
+    assert_list_after("rows = [1, 2]\nrows.insert(0, 5)", &[5, 1, 2]);
+    assert_list_after("rows = [2, 1]\nrows.sort()", &[1, 2]);
+    assert_list_after("rows = [2, 1]\nrows.clear()\nrows.push(3)", &[3]);
+    assert_list_after("rows = [1]\nrows.extend([2, 3])", &[1, 2, 3]);
+    assert_list_after("rows = [1]\nrows = rows + [2]", &[1, 2]);
+    assert_list_after("rows = [1]\nrows += [2]", &[1, 2]);
+    assert_list_after("rows = [1]\nrows[0] = 4\nrows.push(5)", &[4, 5]);
+    assert_list_after("rows = []\nfor i in 0..3:\n    if i != 1:\n        rows.push(i)", &[0, 2]);
+}
+
+/// The other direction: what a callee or a lambda did to the list after the
+/// assignment is newer than the frame's value and must not be lost.
+#[test]
+fn module_list_change_by_a_callee_survives_the_next_change_in_the_frame() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var rows: [i64] = []\n\nfn add(x: i64) -> bool:\n    rows.push(x)\n    true\n\nfn by_call():\n    rows = [1]\n    add(5)\n    rows.push(3)\n\nfn by_map():\n    rows = [1]\n    val r = [5].map(\\x: rows.push(x))\n    rows.push(3)\n\nfn by_filter():\n    rows = [1]\n    val r = [5].filter(\\x: add(x))\n    rows += [3]\n\nfn by_early_lambda():\n    val f = \\x: rows.push(x)\n    rows = [1]\n    val r = [5].map(f)\n    rows.push(3)\n\nfn right() -> bool:\n    rows.len() == 3 and rows[0] == 1 and rows[1] == 5 and rows[2] == 3\n\nfn main() -> i32:\n    rows = [8, 8]\n    by_call()\n    if not right():\n        return 1\n    by_map()\n    if not right():\n        return 2\n    by_filter()\n    if not right():\n        return 3\n    rows = [8, 8]\n    by_early_lambda()\n    if not right():\n        return 4\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// Numbers and text go through the same refresh in `x += y` and `x = x + y`.
+#[test]
+fn module_scalar_assignment_survives_the_next_change_in_the_frame() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "var n: i64 = 50\nvar s = \"old\"\n\nfn n_op():\n    n = 5\n    n += 1\n\nfn n_plain():\n    n = 6\n    n = n + 1\n\nfn s_op():\n    s = \"a\"\n    s += \"b\"\n\nfn s_plain():\n    s = \"c\"\n    s = s + \"d\"\n\nfn main() -> i32:\n    n_op()\n    if n != 6:\n        return 1\n    n_plain()\n    if n != 7:\n        return 2\n    s_op()\n    if s != \"ab\":\n        return 3\n    s_plain()\n    if s != \"cd\":\n        return 4\n    n = 9\n    n += 1\n    if n != 10:\n        return 5\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
+/// The same reset in an imported module, beside a second module whose list has
+/// the same name, and with a list in a record and in a dict of the module.
+#[test]
+fn imported_module_list_assignment_survives_the_next_change_and_stays_isolated() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for side in ["left", "right"] {
+        fs::write(
+            dir.path().join(format!("{side}.spl")),
+            format!(
+                "struct {side}_Box:\n    items: [i64]\n\nvar values: [i64] = [1]\nvar {side}_box = {side}_Box(items: [1])\nvar {side}_tab: Dict<text, [i64]> = {{}}\n\nfn {side}_store(value: i64):\n    values[0] = value\n\nfn {side}_reset(value: i64):\n    values = []\n    values.push(value)\n    {side}_box.items = []\n    {side}_box.items.push(value)\n    {side}_tab[\"a\"] = []\n    {side}_tab[\"a\"].push(value)\n\nfn {side}_sum() -> i64:\n    val listed = {side}_tab[\"a\"]\n    return values.len() * 100000 + values[0] * 10000 + {side}_box.items.len() * 1000 + {side}_box.items[0] * 100 + listed.len() * 10 + listed[0]\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &main_path,
+        "use left.{left_store, left_reset, left_sum}\nuse right.{right_store, right_reset, right_sum}\n\nfn main() -> i32:\n    left_reset(6)\n    right_reset(7)\n    left_store(9)\n    right_store(8)\n    left_reset(2)\n    if left_sum() != 121212:\n        return 1\n    right_reset(3)\n    if right_sum() != 131313:\n        return 2\n    if left_sum() != 121212:\n        return 3\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}
+
 #[test]
 fn nested_local_shadow_reveals_latest_owner_global() {
     let dir = tempdir().unwrap();
