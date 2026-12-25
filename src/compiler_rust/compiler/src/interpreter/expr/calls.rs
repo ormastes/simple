@@ -446,6 +446,23 @@ pub(super) fn eval_call_expr(
                 field,
             } = receiver.as_ref()
             {
+                // `obj.floats.concat(ys)` must see the declared element type, which
+                // the temporary binding below does not have.
+                if method == "concat"
+                    && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .is_some_and(|kind| kind.float_element().is_some())
+                {
+                    return Ok(Some(evaluate_method_call(
+                        receiver,
+                        method,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?));
+                }
                 // Handle nested field access like self.instructions.push()
                 // where self.instructions needs to be updated after a mutating method call
                 if let Expr::Identifier(var_name) = outer_receiver.as_ref() {

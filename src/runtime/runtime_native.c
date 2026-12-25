@@ -14183,6 +14183,23 @@ static void spl_core_f64_into_words_trap(void) {
     exit(70);
 }
 
+/* The first `n` elements of `src`, extended into a packed list of integers,
+ * must all be integers. Twin of the Rust runtime's int_list_extend_trap (same
+ * message, exit 70); called before the destination changes. */
+static void spl_core_check_integer_source(const RtCoreArray* src, int64_t n) {
+    int refused = (src->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (!(src->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        for (int64_t i = 0; i < n && !refused; i++) {
+            int64_t slot = ((const int64_t*)src->data)[i];
+            refused = !rt_core_is_int(slot) && !rt_core_as_heap_int(slot) && !rt_core_as_heap_uint(slot);
+        }
+    }
+    if (!refused) return;
+    fprintf(stderr,
+            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.\n");
+    exit(70);
+}
+
 /* The double a generic store carries, or the trap. Callers decode BEFORE they
  * change the array, so a trapped store leaves it untouched. */
 static inline double spl_core_f64_store_arg(int64_t val) {
@@ -14521,6 +14538,25 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     }
     out->len = total;
     return result;
+}
+
+/* `a.concat(b)` where the compiler does not know that `b` is an array, or knows
+ * that the result is a list of floats (`floats != 0`). Another argument, or a
+ * non-float for a list of floats, is a runtime type error. Twin of the Rust
+ * runtime's rt_array_concat_checked (same messages, exit 70). */
+SplArray* rt_array_concat_checked(SplArray* a, SplArray* b, int64_t floats) {
+    RtCoreArray* left = rt_core_array_ptr(a);
+    RtCoreArray* right = rt_core_array_ptr(b);
+    if (!left || !right) {
+        fprintf(stderr, "Runtime error: array concat expects an array argument.\n");
+        exit(70);
+    }
+    if ((floats || (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) &&
+        !(right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) && right->len > 0) {
+        if (right->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) rt_typed_f64_store_type_trap();
+        for (int64_t i = 0; i < right->len; i++) (void)spl_core_f64_store_arg(((const int64_t*)right->data)[i]);
+    }
+    return rt_array_concat(a, b);
 }
 
 /* rt_array_copy: private shallow copy of an existing array's backing buffer,
@@ -28589,18 +28625,20 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
                 da->len += n;
                 return 1;
             }
-            /* Convert [u8] <-> generic tagged array element-wise, mirroring
-             * [u64] <-> generic below, while still refusing [u8] <-> [u64]/[f64]/tuple. */
-            if ((da->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) ||
-                (sa->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE))) {
-                return 0;
-            }
+            if ((da->flags | sa->flags) & RT_CORE_ARRAY_FLAG_TUPLE) return 0;
             if (n <= 0) return 1;
+            /* [u8] on one side only: element by element, as in the Rust runtime.
+             * A [u8] takes the low byte of every integer; everything else is a
+             * type error, found before the first append. */
+            if (da->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
+            if (d_bytes) spl_core_check_integer_source(sa, n);
             if (!rt_core_array_reserve(d, da->len + n)) return 0;
-            da = rt_core_array_ptr(d);
-            sa = rt_core_array_ptr(s);
             for (i = 0; i < n; i++) {
-                spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                if (d_bytes && (sa->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
+                    ((uint8_t*)da->data)[da->len] = (uint8_t)(((const int64_t*)sa->data)[i] & 0xff);
+                } else {
+                    spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                }
                 da->len++;
             }
             return 1;
@@ -28639,6 +28677,7 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
             }
             if (d_u64 || s_u64) {
                 if (n <= 0) return 1;
+                if (d_u64 && !s_u64) spl_core_check_integer_source(sa, n);
                 if (!rt_core_array_reserve(d, da->len + n)) return 0;
                 da = rt_core_array_ptr(d);
                 sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */

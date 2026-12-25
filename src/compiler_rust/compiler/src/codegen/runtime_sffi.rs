@@ -534,6 +534,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_array_copy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_new_with_cap", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_concat", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_concat_checked", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_take", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_sorted", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_sum", &[I64], &[I64]),

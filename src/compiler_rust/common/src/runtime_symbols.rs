@@ -1733,6 +1733,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_all_truthy",
     "rt_array_any_truthy",
     "rt_array_concat",
+    "rt_array_concat_checked",
     "rt_array_copy",
     "rt_array_count",
     "rt_array_data_ptr",
