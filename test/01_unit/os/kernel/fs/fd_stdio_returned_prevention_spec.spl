@@ -1,0 +1,50 @@
+"""The places of stdin, stdout and stderr come back when a program ends.
+
+They do not come from the open files, so they last only if every end gives them
+back: also the end of a parent while its child lives on. All open files are taken
+here, as in the fault.
+
+Prevention for simpleos_program_starts_without_stdio_when_descriptions_run_out_2026-12-24.
+"""
+# @cover src/os/kernel/fd_table.spl 40%
+use std.spec.{describe, it, expect}
+use os.posix.fd_table.{fd_table_init, fd_activate_task, fd_set, fd_alloc, fd_is_valid, fd_get_object_id, fd_prepare_fork_to_task, fd_release_task, FD_TYPE_FILE, O_RDONLY}
+
+# Opens files in the active table until it is refused; answers how many it got.
+fn _open_all() -> i64:
+    var opened = 0
+    while true:
+        val fd = fd_alloc()
+        if fd < 0 or fd_set(fd, FD_TYPE_FILE, O_RDONLY, 7u64) != 0:
+            return opened
+        opened = opened + 1
+    opened
+
+fn _every_file_is_taken():
+    fd_table_init()
+    fd_activate_task(11u64)
+    val _first = _open_all()
+    fd_activate_task(12u64)
+    val _rest = _open_all()
+
+# The open file descriptions behind 0, 1 and 2 of a program, 0 for a closed one.
+fn _stdio_of(owner: u64) -> [u64]:
+    fd_activate_task(owner)
+    var ids: [u64] = []
+    for fd in 0..3:
+        ids.push(if fd_is_valid(fd as i32): fd_get_object_id(fd as i32) else: 0u64)
+    ids
+
+describe "the places of stdin, stdout and stderr":
+    # One example: taking every open file is slow in the interpreter.
+    it "go to the next program at an end, and stay with a child when its parent ends":
+        _every_file_is_taken()
+        val parent = _stdio_of(13u64)
+        expect(parent.contains(0u64)).to_equal(false)
+        val _copied = fd_prepare_fork_to_task(14u64)
+        val _parent_ended = fd_release_task(13u64)
+        expect(_stdio_of(14u64)).to_equal(parent)
+        for id in _stdio_of(15u64):
+            expect(parent.contains(id)).to_equal(false)
+        val _child_ended = fd_release_task(14u64)
+        expect(_stdio_of(16u64)).to_equal(parent)

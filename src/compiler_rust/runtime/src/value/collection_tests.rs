@@ -429,6 +429,9 @@ fn test_any_cast_int_text_is_code_point() {
     assert_eq!(super::rt_any_to_int(digit), 6);
     let accent = unsafe { super::rt_string_new("é".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(accent), 233);
+    assert_eq!(super::rt_any_cast_int_checked(digit, 64), 54);
+    assert_eq!(super::rt_any_cast_int_checked(accent, -64), 233);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_float(2.9), 32), 2);
     let text = unsafe { super::rt_string_new(b"42".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(text), 42);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_int(-7)), -7);
@@ -5287,6 +5290,16 @@ mod packed_f64_tests {
 
     const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
 
+    fn byte_list() -> RuntimeValue {
+        let bytes = rt_byte_array_new(1);
+        assert!(rt_array_push(bytes, RuntimeValue::from_int(7)));
+        bytes
+    }
+
+    fn joined(op: &str, left: RuntimeValue, right: RuntimeValue, floats: i64) {
+        println!("NO-TRAP {op} {}", render(rt_array_concat_checked(left, right, floats)));
+    }
+
     /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
     /// and the destination when the extend returns.
     #[test]
@@ -5303,6 +5316,15 @@ mod packed_f64_tests {
             "bytes_from_f64" => (bytes, packed(&[1.5, 2.5])),
             "f64_from_ints" => (packed(&[1.5]), tagged(&[1, 2])),
             "control" => (bytes, tagged(&[1, 2])),
+            "concat_f64_ints" => return joined(&op, packed(&[1.5]), tagged(&[1, 2]), 0),
+            "concat_f64_bytes" => return joined(&op, packed(&[1.5]), byte_list(), 0),
+            "concat_boxed_floats_words" => return joined(&op, tagged(&[]), words(&[7]), 1),
+            "concat_boxed_floats_texts" => return joined(&op, tagged(&[]), texts, 1),
+            "concat_text" => return joined(&op, tagged(&[1]), rt_string_new(b"ab".as_ptr(), 2), 0),
+            "concat_int" => return joined(&op, tagged(&[1]), RuntimeValue::from_int(5), 0),
+            "concat_nil" => return joined(&op, tagged(&[1]), RuntimeValue::NIL, 0),
+            "concat_control" => return joined(&op, packed(&[1.5]), packed(&[2.5]), 1),
+            "concat_empty_control" => return joined(&op, packed(&[1.5]), words(&[]), 1),
             other => panic!("unknown op {other}"),
         };
         let _ = rt_array_extend_i64(dst, src, 2);
@@ -5315,12 +5337,22 @@ mod packed_f64_tests {
     fn extend_by_an_element_of_another_type_traps() {
         let exe = std::env::current_exe().expect("test binary");
         let not_an_integer = "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
+        let not_an_array = "Runtime error: array concat expects an array argument.";
         for (op, line) in [
             ("bytes_from_text", Some(not_an_integer)),
             ("words_from_text", Some(not_an_integer)),
             ("bytes_from_f64", Some(not_an_integer)),
             ("f64_from_ints", Some(F64_STORE_PANIC_LINE)),
             ("control", None),
+            ("concat_f64_ints", Some(F64_STORE_PANIC_LINE)),
+            ("concat_f64_bytes", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_words", Some(F64_STORE_PANIC_LINE)),
+            ("concat_boxed_floats_texts", Some(F64_STORE_PANIC_LINE)),
+            ("concat_text", Some(not_an_array)),
+            ("concat_int", Some(not_an_array)),
+            ("concat_nil", Some(not_an_array)),
+            ("concat_control", None),
+            ("concat_empty_control", None),
         ] {
             let out = std::process::Command::new(&exe)
                 .args([
