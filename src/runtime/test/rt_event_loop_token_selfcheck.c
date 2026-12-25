@@ -4,7 +4,7 @@
  *   - deregister + re-register replaces the token; an unknown fd reports fd;
  *   - a mode-2 fd that is both readable and writable is ONE entry, ready == 2
  *     (epoll and kqueue alike).
- * Uses real epoll/kqueue on a socketpair. Other platforms exit 77 (skip). */
+ * Uses real epoll/kqueue on a socketpair; FreeBSD needs -pthread to link it. Other platforms exit 77 (skip). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif

@@ -56,6 +56,11 @@ On other platforms, written but not run there:
 
 - On Windows the Rust `rt_event_loop_poll` always returned 0. It now calls
   WSAPoll, as the C runtime does. Type-checked for x86_64-pc-windows-gnu only.
+- WSAPoll sets POLLHUP without a write bit, so a waiting send was never tried
+  after a hangup. The Rust and C loops now report a failure for whatever the
+  handle waits for, and an empty loop without a limit pauses instead of
+  spinning. The interpreter loop (`interpreter_event_loop.rs`) still has both
+  faults on Windows. The C change is syntax-checked only.
 - The kqueue lane of `runtime_native.c` (macOS, FreeBSD) kept the results in
   plain statics, shared by all threads, and turned a negative timeout into an
   invalid `timespec`. `rt_event_loop_token_selfcheck.c` covers both; it was run

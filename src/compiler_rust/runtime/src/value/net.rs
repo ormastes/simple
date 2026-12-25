@@ -568,12 +568,13 @@ pub extern "C" fn rt_event_loop_deregister(loop_fd: i64, fd: i64) -> bool {
     true
 }
 
-/// `poll` of the operating system: `READABLE` also holds the bits that say only
-/// by themselves that a reader has something to learn.
+/// `poll` of the operating system. `FAILED`: an error, a hangup or a bad socket.
 #[cfg(unix)]
 mod event_loop_sys {
-    pub use libc::{pollfd as PollFd, POLLIN as READ, POLLIN as READABLE, POLLOUT as WRITE};
+    pub use libc::{pollfd as PollFd, POLLIN as READ, POLLOUT as WRITE};
     pub use std::os::unix::io::AsRawFd as AsRaw;
+
+    pub const FAILED: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
     pub fn raw(socket: &impl AsRaw) -> libc::c_int {
         socket.as_raw_fd()
@@ -599,8 +600,7 @@ mod event_loop_sys {
 
     pub const READ: i16 = 0x0100; // POLLRDNORM
     pub const WRITE: i16 = 0x0010; // POLLWRNORM
-    /// WSAPoll reports a closed connection as POLLHUP without POLLRDNORM.
-    pub const READABLE: i16 = READ | 0x0001 | 0x0002 | 0x0004; // POLLERR, POLLHUP, POLLNVAL
+    pub const FAILED: i16 = 0x0001 | 0x0002 | 0x0004; // POLLERR, POLLHUP, POLLNVAL
 
     #[link(name = "ws2_32")]
     extern "system" {
@@ -613,25 +613,42 @@ mod event_loop_sys {
 
     pub fn wait(poll_fds: &mut [PollFd], timeout_ms: i32) -> i32 {
         if poll_fds.is_empty() {
-            // WSAPoll refuses an empty array.
-            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(0) as u64));
+            // WSAPoll refuses an empty array. Without a limit, return now and
+            // then: another thread may have registered a handle.
+            let pause_ms = if timeout_ms < 0 { 100 } else { timeout_ms as u64 };
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
             return 0;
         }
         unsafe { WSAPoll(poll_fds.as_mut_ptr(), poll_fds.len() as u32, timeout_ms) }
     }
 }
 
+/// What an event is reported as: 0=Read, 1=Write, 2=ReadWrite. A failure is
+/// ready for whatever the handle waits for, so that its owner tries and learns
+/// of it; WSAPoll does not set `READ` or `WRITE` with it.
+#[cfg(any(unix, windows))]
+fn event_loop_ready(interest: i64, revents: i16) -> i64 {
+    use event_loop_sys::{FAILED, READ, WRITE};
+    let failed = revents & FAILED != 0;
+    let readable = revents & READ != 0 || (failed && interest != 1);
+    let writable = revents & WRITE != 0 || (failed && matches!(interest, 1 | 2));
+    match (readable, writable) {
+        (true, true) => 2,
+        (false, true) => 1,
+        _ => 0,
+    }
+}
+
 /// Waits up to `timeout_ms` (-1: no limit) for a registered handle, also when
 /// none is registered, and returns the number of events. A handle closed since
-/// its registration leaves the loop. An event with only an error or a hangup counts
-/// as readable, so that its owner reads and learns of it.
+/// its registration leaves the loop.
 #[no_mangle]
 pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: i64) -> i64 {
     EVENT_LOOP_POLL_RESULTS.with(|results| results.borrow_mut().clear());
 
     #[cfg(any(unix, windows))]
     {
-        use event_loop_sys::{raw, wait, PollFd, READ, READABLE, WRITE};
+        use event_loop_sys::{raw, wait, PollFd, READ, WRITE};
 
         if max_events <= 0 {
             return 0;
@@ -677,14 +694,7 @@ pub extern "C" fn rt_event_loop_poll(loop_fd: i64, max_events: i64, timeout_ms: 
             .filter(|(_, poll_fd)| poll_fd.revents != 0)
             .take(limit)
             .map(|(entry, poll_fd)| {
-                let readable = poll_fd.revents & READABLE != 0;
-                let writable = poll_fd.revents & WRITE != 0;
-                let ready = match (readable, writable) {
-                    (true, true) => 2,
-                    (false, true) => 1,
-                    _ => 0,
-                };
-                (entry.handle, ready, entry.token)
+                (entry.handle, event_loop_ready(entry.interest, poll_fd.revents), entry.token)
             })
             .collect();
         if (rc as usize) > limit {
@@ -1083,6 +1093,18 @@ mod tests {
             unregister_socket(refused);
         }
         rt_event_loop_close(event_loop);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn event_loop_reports_a_failure_for_what_the_handle_waits_for() {
+        use event_loop_sys::{FAILED, READ, WRITE};
+        for bit in (0..15).map(|shift| 1i16 << shift).filter(|bit| FAILED & bit != 0) {
+            assert_eq!([0, 1, 2].map(|interest| event_loop_ready(interest, bit)), [0, 1, 2]);
+        }
+        for interest in [0, 1, 2] {
+            assert_eq!([READ, WRITE, READ | WRITE].map(|revents| event_loop_ready(interest, revents)), [0, 1, 2]);
+        }
     }
 
     #[cfg(any(unix, windows))]

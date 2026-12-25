@@ -26397,10 +26397,9 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     if (!lp || max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     if (lp->len == 0) {
-        if (timeout_ms > 0) {
-            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
-            Sleep(wait_ms);
-        }
+        /* No limit: return now and then, a handle may have been registered. */
+        DWORD wait_ms = timeout_ms < 0 ? 100 : timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+        if (wait_ms > 0) Sleep(wait_ms);
         return 0;
     }
     WSAPOLLFD stack_pfds[256];
@@ -26429,8 +26428,12 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     for (int64_t i = 0; i < lp->len && out < max_events; i++) {
         short rev = pfds[i].revents;
         if (rev == 0) continue;
-        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
-        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        /* A failure is ready for whatever the socket waits for: WSAPoll does
+         * not set POLLRDNORM or POLLWRNORM with it. */
+        int64_t mode = lp->entries[i].mode;
+        int failed = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int readable = (rev & (POLLRDNORM | POLLIN)) != 0 || (failed && mode != 1);
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0 || (failed && (mode == 1 || mode == 2));
         poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
         poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
         poll_tokens[out] = lp->entries[i].token;
