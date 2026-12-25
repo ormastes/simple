@@ -2890,6 +2890,18 @@ impl MirLowering:
                 case _: false
         false
 
+    fn list_element_is_known_v1(list: LocalId) -> bool:
+        """False for an empty literal, whose items have no type of their own."""
+        if self.noted_runtime_elem_type(list).?: return true
+        if val list_type = self.find_local_hir_type(list.id):
+            return match list_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Infer(_, _): false
+                        case _: true
+                case _: false
+        false
+
     me lower_unresolved_array_concat_v1(concat_left: LocalId, concat_right: LocalId, authority: LocalId? = None, resolved_element: HirType? = None) -> LocalId:
         """Allocate a fresh concatenation; never write back either input handle."""
         # Result element/array MIR type: prefer whichever
@@ -2899,7 +2911,11 @@ impl MirLowering:
         # and finally generic i64-element Array type (matches
         # decode_runtime_value's own Array/Slice fallback convention) when
         # neither operand's MIR type is known -- e.g. `[] + [1]`.
-        val metadata_source = authority ?? concat_left
+        var metadata_source = authority ?? concat_left
+        val right_decides = not authority.? and not self.list_element_is_known_v1(concat_left) and self.list_element_is_known_v1(concat_right)
+        if right_decides:
+            # `[] + a`: only the right side says what the items are.
+            metadata_source = concat_right
         var array_result_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
         var array_result_type_known = false
         if val left_arr_ty = self.local_mir_type_of(metadata_source):
@@ -2951,7 +2967,7 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
         var array_cat_res: LocalId? = None
-        if self.array_receiver_is_u64_v1(concat_left) and self.array_receiver_is_u64_v1(concat_right):
+        if self.array_receiver_is_u64_v1(concat_right) and (right_decides or self.array_receiver_is_u64_v1(concat_left)):
             # A `[u64]` is packed or, from a branch, a dict or an outer list,
             # tagged. rt_array_concat gives an empty list for one of each; the
             # copy keeps the form of the left list and the append converts.
