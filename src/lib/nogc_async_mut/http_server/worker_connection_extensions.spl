@@ -5,10 +5,10 @@
 
 # close_connection and cancel_async_handler live in worker.spl.
 use std.nogc_async_mut.http_server.worker
+use std.nogc_async_mut.http_server.worker_websocket
 use std.common.types.{Timestamp}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tcp_backend.{
-    tcp_backend_close,
     tcp_backend_peer_addr,
     tcp_backend_set_nodelay,
     tcp_backend_set_nonblocking
@@ -43,9 +43,7 @@ use std.http_server.worker_owner.{
 }
 use std.tls.types.{
     ALERT_DESC_BAD_RECORD_MAC,
-    ALERT_DESC_CLOSE_NOTIFY,
-    ALERT_LEVEL_FATAL,
-    ALERT_LEVEL_WARNING
+    ALERT_LEVEL_FATAL
 }
 
 # Answers of one HTTP/2 connection before the others have their turn.
@@ -76,18 +74,12 @@ impl Worker:
                 if open_file.?:
                     self.driver.submit_close(open_file)
                     self.sendfile_open_files.remove(fd)
-            if is_h2:
-                self.close_h2_connection(fd)
-            else:
-                self.close_connection(fd)
+            self.close_wire_connection(fd)
             return
 
         if typ == OP_RECV:
             if result == 0:
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
             else:
                 # Never poll_data: it is "" when one byte is not UTF-8.
                 self.handle_recv(fd, self.driver.poll_recv_bytes(completion_index), now)
@@ -104,8 +96,7 @@ impl Worker:
             else:
                 if not is_h2 and self.h1_evidence_reported_at.value == 0:
                     self.h1_evidence_reported_at = Timestamp(value: if now > 0: now else: 1)
-                    if val status = self.status:
-                        status.send(if self.tls_sessions.contains_key(fd): "protocol:https-h1" else: "protocol:http-h1")
+                    self.report(if self.tls_sessions.contains_key(fd): "protocol:https-h1" else: "protocol:http-h1")
                 self.handle_send_complete(fd, now)
 
         elif typ == OP_OPEN_SENDFILE:
@@ -113,10 +104,7 @@ impl Worker:
             # .get() returns a corrupt payload under native codegen.
             if not self.sendfile_pending.contains_key(fd):
                 self.driver.submit_close(result)
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
                 return
             val pending = self.sendfile_pending[fd]
             val offset = pending.1
@@ -144,8 +132,7 @@ impl Worker:
         elif typ == OP_CLOSE_SENDFILE:
             if not is_h2 and self.h1_evidence_reported_at.value == 0:
                 self.h1_evidence_reported_at = Timestamp(value: if now > 0: now else: 1)
-                if val status = self.status:
-                    status.send("protocol:http-h1")
+                self.report("protocol:http-h1")
             self.handle_send_complete(fd, now)
 
     pub(package) me handle_recv(fd: i64, raw_bytes: [u8], now: i64):
@@ -156,6 +143,9 @@ impl Worker:
         and the plaintext is fed to the connection parser. Partial records are
         held in the accumulator until the next recv completes them.
         """
+        if self.ws_connections.contains_key(fd) and not self.tls_sessions.contains_key(fd):
+            self.receive_websocket(fd, raw_bytes, now)
+            return
         # H2 connections are routed separately — feed raw bytes to avoid UTF-8 corruption
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
@@ -261,6 +251,9 @@ impl Worker:
             if self.h2_connections.contains_key(fd):
                 self.handle_h2_recv(fd, plaintext_all, now)
                 return
+            if self.ws_connections.contains_key(fd):
+                self.receive_websocket(fd, plaintext_all, now)
+                return
             # Feed decrypted plaintext into the connection parser
             # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
             # returns a corrupt payload under native codegen.
@@ -326,6 +319,9 @@ impl Worker:
 
     pub(package) me handle_send_complete(fd: i64, now: i64):
         """Handle write completion on a connection."""
+        if self.ws_connections.contains_key(fd):
+            self.websocket_sent(fd, now)
+            return
         # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
         if self.h2_connections.contains_key(fd):
@@ -435,10 +431,15 @@ impl Worker:
             self.h2_held.hold(fd, self.connections[fd].peer_addr, held)
 
     me _h1_takes_too_slowly(fd: i64, now: i64, timeout_ms: i64) -> bool:
-        if not self.connections.contains_key(fd) or not self.h2_held.by_connection.contains_key(fd):
+        var peer_addr = ""
+        if self.ws_connections.contains_key(fd):
+            peer_addr = self.ws_connections[fd].peer.peer_addr
+        elif self.connections.contains_key(fd) and self.h2_held.by_connection.contains_key(fd):
+            peer_addr = self.connections[fd].peer_addr
+        else:
             return false
         var queue = self.send_queues[fd]
-        val slow = queue.is_slow(now, timeout_ms, self.h2_held.share.is_scarce_and_large(self.connections[fd].peer_addr))
+        val slow = queue.is_slow(now, timeout_ms, self.h2_held.share.is_scarce_and_large(peer_addr))
         self.send_queues[fd] = queue
         slow
 
@@ -499,7 +500,9 @@ impl Worker:
 
     pub(package) me close_wire_connection(fd: i64):
         """Close the active protocol owner without leaking TLS/H2 state."""
-        if self.h2_connections.contains_key(fd):
+        if self.ws_connections.contains_key(fd):
+            self.close_websocket(fd)
+        elif self.h2_connections.contains_key(fd):
             self.close_h2_connection(fd)
         else:
             self.close_connection(fd)
@@ -541,7 +544,7 @@ impl Worker:
         SETTINGS, and starts reading.
         """
         if self.active_count >= self.config.max_connections:
-            tcp_backend_close(fd)
+            self.close_client(fd)
             return
 
         tcp_backend_set_nonblocking(fd, true)
@@ -696,23 +699,18 @@ impl Worker:
         """Close an H2 connection and clean up tracking state."""
         if not self.h2_connections.contains_key(fd):
             return
-        self.cancel_async_handler(fd)
         self.cancel_h2_async_handlers(fd)
-        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
-        self.driver.cancel_fd(fd)
-        self.release_fd_operations(fd)
-        tcp_backend_close(fd)
+        self.close_socket(fd)
         self.h2_held.hold(fd, self.h2_connections[fd].peer_addr, 0)
         self.h2_connections.remove(fd)
-        if self.active_count > 0:
-            self.active_count = self.active_count - 1
 
     pub fn resource_snapshot() -> WorkerResourceSnapshot:
         """Return bounded read-only ownership counts after cancellation/close."""
         WorkerResourceSnapshot(
             active_count: self.active_count,
-            active_connections: self.connections.len() + self.h2_connections.len(),
+            active_connections: self.connections.len() + self.h2_connections.len() + self.ws_connections.len(),
             h2_connections: self.h2_connections.len(),
+            ws_connections: self.ws_connections.len(),
             pending_operations: self.op_to_fd.len(),
             pending_sendfiles: self.sendfile_pending.len(),
             open_sendfiles: self.sendfile_open_files.len(),

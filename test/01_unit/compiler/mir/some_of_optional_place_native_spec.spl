@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `Some(x)` with an `x` that is optional already, in a place of type `T?`
+
+`d = Some(p)` with a `p: i64?` built two levels; native code read the inner
+option as an address and the interpreter took an absent `p` for a present nil.
+The place holds one level: `x` is stored, absent stays absent. The type checker
+counts such a place (W-SOME-OF-OPTIONAL) until it is an error. A written `T??`
+and the `T?` of a generic keep both levels.
+Bug: native_some_of_optional_into_optional_slot_is_address_2026-12-25
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+use test.fixtures.compiler.some_of_optional.programs.{SO_TYPES, SO_KEPT, SO_KEPT_TEXT, SO_WRITTEN, SO_WRITTEN_TEXT, so_braces, so_program, so_expected}
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: all()\n", "some_of_optional.spl", "some_of_optional", Logger(level: 0))
+    var lowering = HirLowering.with_filename("some_of_optional.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"): return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(shown))): shown
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn compiled(source: text) -> text:
+    native_program_output(source + "fn main(): print all()\n", "some_of_optional")
+
+describe "`Some(x)` with an optional x in an optional place":
+    for (type_, make, read, declarations, shown) in SO_TYPES:
+        val source = so_program(type_, make, read, declarations)
+        it "{type_}: one level in every place, interpreted":
+            step("Assignment, binding, field, argument, element, dictionary, tuple, payload, return, tail, arm")
+            expect(interpreted(source)).to_equal(so_expected(shown))
+        if host_os() != "linux":
+            skip("{type_}: one level in every place, native", "the link line uses Linux linker flags")
+        else:
+            it "{type_}: one level in every place, native":
+                step("The same places")
+                expect(compiled(source)).to_equal(so_expected(shown) + "\n")
+
+    it "keeps both levels of a written `T??` and of a generic, interpreted":
+        expect(interpreted(so_braces(SO_KEPT))).to_equal(SO_KEPT_TEXT)
+    if host_os() != "linux":
+        skip("keeps both levels of a written `T??` and of a generic, native", "the link line uses Linux linker flags")
+    else:
+        it "keeps both levels of a written `T??` and of a generic, native":
+            expect(compiled(so_braces(SO_KEPT))).to_equal(SO_KEPT_TEXT + "\n")
+
+    it "keeps `Some(None)` present in a written `Option<i64?>`, interpreted":
+        step("Return, tail, field, element, argument, binding, assignment")
+        expect(interpreted(so_braces(SO_WRITTEN))).to_equal(SO_WRITTEN_TEXT)
+    if host_os() != "linux":
+        skip("keeps `Some(None)` present in a written `Option<i64?>`, native", "the link line uses Linux linker flags")
+    else:
+        it "keeps `Some(None)` present in a written `Option<i64?>`, native":
+            expect(compiled(so_braces(SO_WRITTEN))).to_equal(SO_WRITTEN_TEXT + "\n")

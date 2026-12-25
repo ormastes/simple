@@ -2315,8 +2315,12 @@ pub(crate) fn exec_assignment(
             if let Expr::Identifier(lname) = left.as_ref() {
                 if lname == name {
                     // A function may have written this module variable since
-                    // `env` took its copy; append to the current value.
-                    super::place::refresh_module_global_root(env, name);
+                    // `env` took its copy; append to the current value. A frame
+                    // without a copy (a method) reads the live value anyway, and
+                    // one put there would count as a new immutable name below.
+                    if !is_first_assignment {
+                        super::place::refresh_module_global_root(env, name);
+                    }
                     let items: Option<&[Expr]> = match right.as_ref() {
                         Expr::Array(v) | Expr::VecLiteral(v) => Some(v.as_slice()),
                         _ => None,

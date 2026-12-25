@@ -1,0 +1,241 @@
+# ssod is killed at each step of a save and of a fold: every state of the files
+# that a kill can leave opens again, with everything that was acknowledged.
+# @req REQ-SSOD-HARDENING-COST
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+use std.spec.*
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_create_exclusive, file_delete, file_exists, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+
+val _T: i64 = 1800000000
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-kill-spec-").unwrap()
+
+fn _started(path: text) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv
+
+fn _read(path: text) -> text:
+    file_read_regular_no_follow_bounded(path, 16777216).unwrap()
+
+# A log that was made and got nothing yet.
+val _EMPTY = "an empty file"
+
+# The files as a kill leaves them; without a text the log is missing.
+fn _left(path: text, image: text, log: text, folding: bool):
+    for name in [path + ".wal", path + ".fold"]:
+        if file_exists(name): file_delete(name)
+    expect(file_atomic_write(path, image)).to_equal(true)
+    if log == _EMPTY:
+        expect(file_create_exclusive(path + ".wal", "")).to_equal(true)
+    elif log != "":
+        expect(file_atomic_write(path + ".wal", log)).to_equal(true)
+    if folding: expect(file_atomic_write(path + ".fold", "folding\n")).to_equal(true)
+
+# What a start finds: "live" or "revoked" for the session, and the operations.
+fn _found(path: text, sid: text) -> text:
+    match SsodAuthorityDbV1.open(path):
+        case Ok(db):
+            val store = db.load("corp.local").unwrap()
+            val state = if store.session_rows.at(sid).revoked: "revoked" else: "live"
+            state + " {store.operation_ledger.len()}"
+        case Err(reason): reason
+
+# An alice with a session, and one operation.
+fn _with_session(path: text) -> (SsodServerV1, text):
+    var srv = _started(path)
+    srv.store.register_principal("alice")
+    val sid = srv.store.create_session("alice", "dev", "test", _T * 1000, 28800000).unwrap().session_id.value
+    srv.store.record_idempotent_op("op-1", "digest", "result")
+    srv.save_v1().unwrap()
+    (srv, sid)
+
+fn _fold_soon(srv: SsodServerV1):
+    match srv.db:
+        case Some(db): db.fold_at = 1
+        case None: ()
+
+describe "ssod after a kill":
+    it "has every acknowledged change, wherever a save was cut off":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        val made = _with_session(path)
+        var srv = made.0
+        val sid = made.1
+        val before = _read(path + ".wal")
+        srv.store.revoke_session(sid)
+        srv.save_v1().unwrap()
+        val image = _read(path)
+        val log = _read(path + ".wal")
+        expect(log.starts_with(before)).to_equal(true)
+        var cut = before.byte_len()
+        while cut < log.byte_len():
+            _left(path, image, log.slice(0, cut), false)
+            # Not acknowledged: the answer goes out after the whole line is synced.
+            expect("{cut} " + _found(path, sid)).to_equal("{cut} live 1")
+            cut = cut + 29
+        _left(path, image, log.slice(0, log.byte_len() - 1), false)
+        expect(_found(path, sid)).to_equal("live 1")
+        # And it goes on from there.
+        var next = _started(path)
+        next.store.revoke_session(sid)
+        next.save_v1().unwrap()
+        expect(_found(path, sid)).to_equal("revoked 1")
+        _left(path, image, log, false)
+        expect(_found(path, sid)).to_equal("revoked 1")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "has every acknowledged change, wherever a fold was cut off":
+        # From the files, as at a stop, and from the lines the server holds.
+        for held in [false, true]:
+            val dir = _dir()
+            val path = dir + "/authority.db"
+            val made = _with_session(path)
+            var srv = made.0
+            val sid = made.1
+            srv.store.revoke_session(sid)
+            srv.save_v1().unwrap()
+            val old_image = _read(path)
+            val old_log = _read(path + ".wal")
+            srv.db.unwrap()._fold(srv.store, held).unwrap()
+            expect(srv.db.unwrap().log.unwrap().holds_lines()).to_equal(true)
+            val image = _read(path)
+            val log = _read(path + ".wal")
+            expect(image == old_image).to_equal(false)
+            expect(file_exists(path + ".fold")).to_equal(false)
+            val header = log.split("\n")[0] + "\n"
+            srv.store.record_idempotent_op("op-2", "digest", "result")
+            srv.save_v1().unwrap()
+            val longer_log = _read(path + ".wal")
+            val steps = [(old_image, old_log), (image, old_log), (image, ""), (image, _EMPTY), (image, header.slice(0, 20)), (image, header),
+                (image, log.slice(0, log.byte_len() - 5)), (image, log)]
+            # And what a power failure adds: a length without its blocks, and a marker
+            # whose deletion was lost.
+            val lost_blocks = [(image, "\0".repeat(header.byte_len())), (image, header + "\0".repeat(40)), (image, log)]
+            for step in steps + lost_blocks:
+                _left(path, step.0, step.1, true)
+                expect(_found(path, sid)).to_equal("revoked 1")
+                # The next start finishes it, and what it saves is there as well.
+                var next = _started(path)
+                expect(file_exists(path + ".fold")).to_equal(false)
+                next.store.record_idempotent_op("op-2", "digest", "result")
+                next.save_v1().unwrap()
+                expect(_found(path, sid)).to_equal("revoked 2")
+            # The marker is back after further saves.
+            _left(path, image, longer_log, true)
+            expect(_found(path, sid)).to_equal("revoked 2")
+            _started(path)
+            expect(_found(path, sid)).to_equal("revoked 2")
+            # The marker is synced before anything else changes and deleted last.
+            for step in [(old_image, old_log), (image, log)]:
+                _left(path, step.0, step.1, false)
+                expect(_found(path, sid)).to_equal("revoked 1")
+            # Without the marker nobody was folding: a log that is gone or belongs to
+            # another image is a loss, and refused.
+            for lost in ["", _EMPTY]:
+                _left(path, image, lost, false)
+                expect(_found(path, sid)).to_equal("SSOD_STORE_LOG_MISSING")
+            _left(path, image, old_log, false)
+            expect(_found(path, sid)).to_equal("SSOD_STORE_LOG_FOREIGN")
+            expect(dir_remove_all(dir)).to_equal(true)
+
+    it "drops a last line whose blocks were never written, and refuses zeros elsewhere":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        val made = _with_session(path)
+        var srv = made.0
+        val sid = made.1
+        val before = _read(path + ".wal").byte_len()
+        # Long enough for whole blocks inside the last line.
+        srv.store.record_idempotent_op("op-long", "digest", "r".repeat(2000))
+        srv.store.revoke_session(sid)
+        srv.save_v1().unwrap()
+        val image = _read(path)
+        val log = _read(path + ".wal")
+        val end = log.byte_len()
+        val first = (before / 512 + 1) * 512
+        val last = end / 512 * 512
+        expect(first + 512 < last).to_equal(true)
+        # A disk writes whole blocks of 512 bytes: one, the first part, the end, all.
+        for hole in [(first, first + 512), (before, first), (last, end), (first, end), (before, end)]:
+            _left(path, image, log.slice(0, hole.0) + "\0".repeat(hole.1 - hole.0) + log.slice(hole.1, end), false)
+            expect("{hole.0} " + _found(path, sid)).to_equal("{hole.0} live 1")
+            var next = _started(path)
+            next.store.revoke_session(sid)
+            next.save_v1().unwrap()
+            expect(_found(path, sid)).to_equal("revoked 1")
+        # Zeros that no disk leaves so are damage to a change that was confirmed:
+        # inside a block of the last line, in an earlier line, in the header.
+        for hole in [(first + 40, first + 80), (first, first + 80), (before - 9, before - 8), (20, 21)]:
+            _left(path, image, log.slice(0, hole.0) + "\0".repeat(hole.1 - hole.0) + log.slice(hole.1, end), false)
+            expect("{hole.0} " + _found(path, sid)).to_equal("{hole.0} SSOD_STORE_CORRUPT")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps the log and says so when it cannot be folded":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        val made = _with_session(path)
+        var srv = made.0
+        val sid = made.1
+        # The marker cannot be written over a directory.
+        expect(dir_create_all(path + ".fold/x")).to_equal(true)
+        _fold_soon(srv)
+        srv.store.revoke_session(sid)
+        srv.save_v1().unwrap()
+        expect(srv.store_failed_v1()).to_equal(false)
+        val notes = srv.store.take_notices_v1()
+        expect(notes.len()).to_equal(1)
+        expect(notes[0].action).to_equal("fold-failed")
+        # Not again with every save.
+        srv.store.record_idempotent_op("op-2", "digest", "result")
+        srv.save_v1().unwrap()
+        expect(srv.store.take_notices_v1().len()).to_equal(0)
+        expect(dir_remove_all(path + ".fold")).to_equal(true)
+        expect(_found(path, sid)).to_equal("revoked 2")
+        # The next time it works.
+        _fold_soon(srv)
+        srv.store.record_idempotent_op("op-3", "digest", "result")
+        srv.save_v1().unwrap()
+        expect(_read(path + ".wal").split("\n").len()).to_equal(3)
+        expect(_found(path, sid)).to_equal("revoked 3")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "takes over a store that the version before has written":
+        # That one held the database and wrote single cells to the log.
+        val dir = _dir()
+        val source = _with_session(dir + "/source.db")
+        val sid = source.1
+        val path = dir + "/authority.db"
+        var db = PureDatabase.open_deferred(path).unwrap()
+        db.exec("CREATE TABLE authority (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+        db.checkpoint().unwrap()
+        val rows = PureDatabase.open_deferred(dir + "/source.db").unwrap().query("SELECT k, v FROM authority WHERE k <> 'x-save'", []).unwrap()
+        for row in rows:
+            db.put("authority", row.values).unwrap()
+        db.put("authority", [DbValue.Text("x-save"), DbValue.Text("save-1-")]).unwrap()
+        db.checkpoint().unwrap()
+        db.update_value_by_key("authority", "k", DbValue.Text("x-save"), "v", DbValue.Text("save-2-")).unwrap()
+        db.commit_wal().unwrap()
+        expect(_found(path, sid)).to_equal("live 1")
+        db.delete_by_key("authority", "k", DbValue.Text("operation/op-1")).unwrap()
+        db.update_value_by_key("authority", "k", DbValue.Text("x-save"), "v", DbValue.Text("save-3-")).unwrap()
+        db.commit_wal().unwrap()
+        expect(_found(path, sid)).to_equal("live 0")
+        val old = SsodAuthorityDbV1.open(path).unwrap()
+        var srv = _started(path)
+        # Nothing but the row of this server's own key is new.
+        expect(srv.store.session_rows.keys()).to_equal([sid])
+        val now = SsodAuthorityDbV1.open(path).unwrap()
+        for key in old.saved.keys():
+            if key != "x-save" and key != "x-oidc":
+                expect(key + "=" + now.saved[key]).to_equal(key + "=" + old.saved[key])
+        expect(now.saved.len()).to_equal(old.saved.len())
+        expect(now.saves).to_equal(4)
+        expect(dir_remove_all(dir)).to_equal(true)

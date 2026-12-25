@@ -8,7 +8,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_operators.{narrow_int_wrap}
-use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.hir_definitions.{hir_narrow_int_code, hir_type_is_u64}
 use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
 use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
@@ -41,7 +41,7 @@ use compiler.backend.spy_hir_interp_hook_v1.{
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_present_inner}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_open_operand, interp_present_inner}
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use compiler.backend.interpreter_places.{interp_opened_base}
@@ -1603,7 +1603,64 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
         case Value.Float(_): true
         case Value.Array(_): interp_builds_wide_elements(init)
         case Value.Tuple(_): true
+        case Value.Option(present):
+            if val held = present:
+                match held:
+                    case Value.Option(_) | Value.Nil: true
+                    case _: false
+            else:
+                false
         case _: false
+
+# True for a `U?` that is no `U??`, and for a type that holds one. A type
+# parameter can stand for an option: `Some(x)` with an `x: T` keeps its level.
+@allow(primitive_api)  # reason: a yes-or-no question about a type
+pub fn interp_takes_one_level_v1(slot: HirType) -> bool:
+    match slot.kind:
+        case HirTypeKind.Optional(payload):
+            match payload.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: interp_takes_one_level_v1(payload)
+                case HirTypeKind.Named(_, type_args): type_args.len() == 0
+                case _: true
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): interp_takes_one_level_v1(element)
+        case HirTypeKind.Result(ok_slot, err_slot): interp_takes_one_level_v1(ok_slot) or interp_takes_one_level_v1(err_slot)
+        case HirTypeKind.Tuple(slots):
+            for part in slots:
+                if interp_takes_one_level_v1(part): return true
+            false
+        case _: false
+
+# `Some(p)` with a `p: U?` in a place of type `U?` is `p`, so an absent `p` stays
+# absent; `Some(nil)` is absence too (decision 25). Interim, until the type
+# checker refuses it (W-SOME-OF-OPTIONAL). Native: some_of_optional_v1.
+pub fn interp_one_level_v1(value: Value, slot: HirType) -> Value:
+    match slot.kind:
+        case HirTypeKind.Optional(payload):
+            match value:
+                case Value.Option(present):
+                    if val held = present:
+                        match payload.kind:
+                            case HirTypeKind.Optional(_): return backend_value_option_v1(Some(interp_one_level_v1(held, payload)))
+                            case _: ()
+                        match held:
+                            case Value.Option(_) | Value.Nil:
+                                if interp_takes_one_level_v1(slot):
+                                    if held == Value.Nil:
+                                        val absent: Value? = None
+                                        return backend_value_option_v1(absent)
+                                    return held
+                            case _: ()
+                case _: ()
+        case HirTypeKind.Result(ok_slot, err_slot):
+            match value:
+                case Value.Result(ok_value, err_value):
+                    if val held_ok = ok_value:
+                        return backend_value_result_v1(Some(interp_one_level_v1(held_ok, ok_slot)), err_value)
+                    if val held_err = err_value:
+                        return backend_value_result_v1(ok_value, Some(interp_one_level_v1(held_err, err_slot)))
+                case _: ()
+        case _: ()
+    value
 
 # `interp_narrow_to_slot` for an initializer, also inside the array or tuple it
 # builds. An optional slot is left alone: native code keeps the wide value there.
@@ -1611,7 +1668,7 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-            if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
+            if not interp_builds_wide_elements(init) or not (interp_admits_narrow_int_slot(element) or interp_takes_one_level_v1(element)):
                 return value
             match value:
                 case Value.Array(items):
@@ -1634,15 +1691,22 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
         # f32 values only: a narrow integer in a dict or an optional keeps its
         # wide value here, as before.
         case HirTypeKind.Dict(_, dict_value):
+            val one_level = interp_takes_one_level_v1(dict_value)
+            val is_literal = match init.kind:
+                case HirExprKind.DictLit(_, _, _): true
+                case _: false
+            # Every other dictionary took its values one by one.
+            if one_level and not is_literal: return value
             match value:
                 case Value.Dict(entries):
                     val wide: Dict<text, Value> = entries
                     var rounded: Dict<text, Value> = {}
                     for key in wide.keys():
-                        rounded[key] = interp_round_f32_slot(wide[key], dict_value)
+                        rounded[key] = if one_level: interp_narrow_init(init, wide[key], dict_value) else: interp_round_f32_slot(wide[key], dict_value)
                     Value.Dict(rounded)
                 case _: value
-        case HirTypeKind.Optional(payload): interp_round_f32_slot(value, payload)
+        case HirTypeKind.Optional(payload): interp_round_f32_slot(interp_one_level_v1(value, slot), payload)
+        case HirTypeKind.Result(_, _): interp_one_level_v1(value, slot)
         case _: value
 
 # `value` rounded when `slot` is f32; every other slot keeps it.
@@ -1702,7 +1766,7 @@ impl InterpreterBackendImpl:
             if arg.has_name:
                 break
             val builds = match args[i]:
-                case Value.Array(_) | Value.Tuple(_): interp_may_need_narrowing(arg.value, args[i])
+                case Value.Array(_) | Value.Tuple(_) | Value.Option(_): interp_may_need_narrowing(arg.value, args[i])
                 case _: false
             if builds:
                 if not copied:
@@ -2719,7 +2783,7 @@ impl InterpreterBackendImpl:
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
         val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
-        val active_ret_ty: HirType? = if has_return_type and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
+        val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(fn_.return_type) or interp_takes_one_level_v1(fn_.return_type)): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -3780,6 +3844,10 @@ impl InterpreterBackendImpl:
                 Err(e)
 
     fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, target: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+        # `x += v` with a `T?` on a side reads its `T`; the place stays a `T?`.
+        if interp_is_option(left) or interp_is_option(right):
+            val opened = self.apply_assign_op(op, interp_open_operand(left, span)?, interp_open_operand(right, span)?, target, span, ctx)?
+            return Ok(if interp_is_option(left): backend_value_option_v1(Some(opened)) else: opened)
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
         # pre-existing behavior. Mixed u64/float compound assignment is not part
@@ -3805,19 +3873,16 @@ impl InterpreterBackendImpl:
                     return on_units
                 if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
                     return dunder_res
+        # As `x / y`: a narrower unsigned value fits in the word, so only a u64
+        # divides unsigned.
         var unsigned_div_mod = false
         match op:
             case HirAssignOp.Div | HirAssignOp.Mod:
                 if left.is_int() and right.is_int():
-                    if target.has_type_:
-                        match target.type_.kind:
-                            case HirTypeKind.Int(_, signed): unsigned_div_mod = not signed
-                            case _: ()
+                    unsigned_div_mod = target.has_type_ and hir_type_is_u64(target.type_)
                     if not unsigned_div_mod:
                         if val slot_ty = self.resolve_assign_slot_type(target, ctx):
-                            match slot_ty.kind:
-                                case HirTypeKind.Int(_, signed): unsigned_div_mod = not signed
-                                case _: ()
+                            unsigned_div_mod = hir_type_is_u64(slot_ty)
             case _: ()
         val combined = match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)

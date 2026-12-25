@@ -855,6 +855,12 @@ impl Lowerer {
         } else {
             Box::new(self.lower_expr(operand, ctx)?)
         };
+        // A `&mut T` parameter is lowered as a `T`, so `*p` is `p`.
+        if matches!(op, ast::UnaryOp::Deref)
+            && matches!(operand_hir.kind, HirExprKind::Local(i) if ctx.locals[i].borrowed_mut)
+        {
+            return Ok(*operand_hir);
+        }
         let ty = match op {
             ast::UnaryOp::Not => TypeId::BOOL,
             ast::UnaryOp::Ref | ast::UnaryOp::RefMut => {
