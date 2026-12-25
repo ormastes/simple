@@ -1,6 +1,6 @@
 # `todo_db.sdn` does not load: the blank line before `todo_work_claims` is missing
 
-Status: open. Found 2026-12-25 on release `865e737ea64`.
+Status: verification pending, repaired 2026-12-25. Found the same day on release `865e737ea64`.
 
 ## Observed
 
@@ -27,7 +27,11 @@ they do not notice.
 
 ## Repair
 
-1. Add the blank line and reseal with `scripts/check/reseal-sdn-crc32.shs`. This conflicts with every open pull request
-   that reseals the file, so it belongs in one short pull request of its own.
-2. The seal gate checks only the hash. A gate that every pull request runs should refuse a table header that does not
-   follow a blank line, or it will come back a third time.
+1. `e86a002ce1a` put the blank line back and resealed the file.
+2. `83417e95a2f` makes `scripts/check/check-sdn-crc32-sealed.shs` refuse a table header glued to a row (`UNLOADABLE`).
+   It runs in the required `fast-gates` job for the sealed files a pull request touches.
+
+Specs: `test/01_unit/app/tracking/todo_db_loads_spec.spl` (the loader) and
+`test/01_unit/scripts/sdn_glued_table_gate_spec.spl` (the gate).
+
+Closing the row needs a reviewed classification and an acceptance criterion (`check-bug-close-evidence.shs`).

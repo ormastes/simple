@@ -213,6 +213,88 @@ fn typed_array_push_tail_capacity_receiver_is_not_dead() {
 }
 
 #[test]
+fn append_bound_proof_requires_zero_start_unit_last_increment_and_immutable_cap() {
+    let uses_unchecked_append = |mir: &crate::mir::MirModule| {
+        has_inst(mir, |inst| {
+            matches!(
+                inst,
+                MirInst::Call { target, .. }
+                    if matches!(
+                        target.name(),
+                        "rt_typed_words_u64_store_known_data_at"
+                            | "rt_typed_words_u64_push_known_at"
+                            | "rt_array_set_len_known"
+                    )
+            )
+        })
+    };
+
+    let valid = "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    while i < cap:\n        arr.push(v)\n        i = i + 1u64\n    return arr\n";
+    let valid_mir = compile_to_mir(valid).unwrap();
+    assert!(
+        has_inst(&valid_mir, |inst| matches!(
+            inst,
+            MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_words_u64_store_known_data_at")
+        )),
+        "well-formed 0..cap append loop should still hoist known-data store"
+    );
+
+    let rejected = [
+        (
+            "nonzero_start",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 1u64\n    while i < cap:\n        arr.push(v)\n        i = i + 1u64\n    return arr\n",
+        ),
+        (
+            "step_three",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    while i < cap:\n        arr.push(v)\n        i = i + 3u64\n    return arr\n",
+        ),
+        (
+            "increment_before_push",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    while i < cap:\n        i = i + 1u64\n        arr.push(v)\n    return arr\n",
+        ),
+        (
+            "cap_mutated_in_body",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    var cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    while i < cap:\n        cap = cap + 1u64\n        arr.push(v)\n        i = i + 1u64\n    return arr\n",
+        ),
+        (
+            "cap_mutated_before_loop",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    var cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    cap = 8u64\n    var i: u64 = 0u64\n    while i < cap:\n        arr.push(v)\n        i = i + 1u64\n    return arr\n",
+        ),
+        (
+            "pushed_before_loop",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    arr.push(9u64)\n    var i: u64 = 0u64\n    while i < cap:\n        arr.push(v)\n        i = i + 1u64\n    return arr\n",
+        ),
+        (
+            "index_modified_by_if",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(flag: bool, v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    if flag:\n        i = 2u64\n    while i < cap:\n        arr.push(v)\n        i = i + 1u64\n    return arr\n",
+        ),
+        (
+            "for_range_outer_loop_leaks_proof",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 0u64\n    for k in 0..2:\n        while i < cap:\n            arr.push(v)\n            i = i + 1u64\n        arr.push(99u64)\n        i = 1u64\n    return arr\n",
+        ),
+        (
+            "if_expr_cross_arm_zero_init",
+            "extern fn rt_array_new_with_cap(cap: u64) -> [u64]\n\nfn test(flag: bool, v: u64) -> [u64]:\n    val cap: u64 = 4u64\n    var arr: [u64] = rt_array_new_with_cap(cap)\n    var i: u64 = 2u64\n    val _x = if flag:\n        i = 0u64\n        0\n    else:\n        while i < cap:\n            arr.push(v)\n            i = i + 1u64\n        0\n    return arr\n",
+        ),
+    ];
+
+    for (name, source) in rejected {
+        let mir = compile_to_mir(source).unwrap();
+        assert!(
+            !uses_unchecked_append(&mir),
+            "case {name} must not emit unchecked append-bound store or set_len_known"
+        );
+        assert!(
+            has_inst(&mir, |inst| matches!(
+                inst,
+                MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_words_u64_push")
+            )),
+            "case {name} should fall back to rt_typed_words_u64_push"
+        );
+    }
+}
+
+#[test]
 fn struct_array_parameter_push_uses_array_runtime() {
     let mir = compile_to_mir(
         "struct Item:\n    value: i64\n\nfn append(items: [Item], item: Item) -> [Item]:\n    items.push(item)\n    return items\n",
