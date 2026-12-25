@@ -1,6 +1,6 @@
 # The Results line of a single-file run hides the child's error
 
-**Status:** Open (P3), 2026-12-25
+**Status:** CLOSED (Fixed, P3), 2026-12-25
 **Date:** 2026-12-25
 
 `simple test <file>` on a file whose example passes and whose process then ends with a failure prints:

@@ -1,0 +1,107 @@
+# @req ctor_misspelt_argument_name_dropped_in_silence_2026-12-24
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 80%
+"""
+# Constructor unknown named argument reproducer
+
+Reproducer for `ctor_misspelt_argument_name_dropped_in_silence_2026-12-24`:
+a constructor call or struct literal with an unknown named argument (such as
+`S(b: 1, vv: Some(k + 5))` or `U(n: 1, bb: 7)`) must report
+`E_CTOR_UNKNOWN_FIELD` naming the unknown argument and the declared fields,
+even when the intended field is optional or has a default value.
+"""
+
+use std.spec.*
+use std.env.variables.{env_set, env_get}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.required_field_init_v1.*
+
+fn check_hir(source: text, name: text) -> RequiredInitReportV1:
+    val filename = "ctor_unknown_" + name + ".spl"
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    hir_required_field_init_check_v1(hir.name, hir.path, hir.symbols, module.classes,
+        hir.classes, hir.structs, hir.functions)
+
+fn lowering_errors(source: text, name: text, mode: text) -> [text]:
+    val filename = "ctor_unknown_gate_" + name + ".spl"
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_mode = env_get(REQUIRED_INIT_CHECK_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, mode)
+    required_init_check_mode_reload_v1()
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val _hir = hir_lowering.lower_module(module)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_mode)
+    required_init_check_mode_reload_v1()
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    var out: [text] = []
+    for e in hir_lowering.errors:
+        out.push(e.message)
+    out
+
+describe "constructor unknown named field reproducer":
+    it "reports E_CTOR_UNKNOWN_FIELD for misspelt optional and defaulted fields":
+        val src = """
+struct S:
+    b: i64
+    v: i64?
+
+struct U:
+    n: i64
+    b: i64 = 9
+
+pub fn answer(k: i64) -> i64:
+    val s = S(b: 1, vv: Some(k + 5))
+    val u = U(n: 1, bb: 7)
+    if k % 2 == 0:
+        return (s.v ?? 40) + s.b * 100
+    u.b * 10 + u.n
+"""
+        val report = check_hir(src, "optional_and_default")
+        expect(report.rows.len()).to_equal(2)
+        expect(report.rows[0].code).to_equal(E_CTOR_UNKNOWN_FIELD)
+        expect(report.rows[0].field).to_equal("vv")
+        expect(report.rows[0].message).to_contain("`vv`")
+        expect(report.rows[0].message).to_contain("declared fields: b, v")
+        expect(report.rows[1].code).to_equal(E_CTOR_UNKNOWN_FIELD)
+        expect(report.rows[1].field).to_equal("bb")
+        expect(report.rows[1].message).to_contain("`bb`")
+        expect(report.rows[1].message).to_contain("declared fields: n, b")
+
+    it "fails HIR lowering as an error even under warning required-init mode":
+        val src = """
+struct S:
+    b: i64
+    v: i64?
+
+fn make() -> S:
+    S(b: 1, vv: Some(5))
+"""
+        val errs = lowering_errors(src, "warn_mode", "warning")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("E_CTOR_UNKNOWN_FIELD")
+        expect(errs[0]).to_contain("`vv`")
+        expect(errs[0]).to_contain("declared fields: b, v")
+
+    it "reports E_CTOR_UNKNOWN_FIELD on class constructors too":
+        val src = """
+class Config:
+    host: text
+    port: i64 = 8080
+
+fn make() -> Config:
+    Config(host: "localhost", prot: 9090)
+"""
+        val report = check_hir(src, "class_ctor")
+        expect(report.rows.len()).to_equal(1)
+        expect(report.rows[0].code).to_equal(E_CTOR_UNKNOWN_FIELD)
+        expect(report.rows[0].field).to_equal("prot")
+        expect(report.rows[0].message).to_contain("declared fields: host, port")
