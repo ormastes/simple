@@ -235,11 +235,11 @@ fn soft_keywords_are_names_at_every_binding_place() {
         for source in [
             format!("fn f({word}: i64) -> i64:\n    1 + {word}"),
             format!("fn f(a: i64, {word}: i64 = 2) -> i64:\n    a + {word}"),
-            format!("fn f():\n    val {word} = 2\n    print {word}"),
+            format!("fn f():\n    val {word} = 2\n    print({word})"),
             format!("fn f():\n    var {word}: i64 = 2\n    {word} = {word} + 1"),
             format!("struct Q:\n    {word}: i64\nfn f(q: Q) -> i64:\n    q.{word}"),
             format!("class Q:\n    a: i64\n    {word}: i64\nfn f() -> Q:\n    Q(a: 1, {word}: 2)"),
-            format!("fn f():\n    for {word} in [1, 2]:\n        print {word}"),
+            format!("fn f():\n    for {word} in [1, 2]:\n        print({word})"),
             format!("fn f() -> i64:\n    [1].map(\\{word}: {word} + 1)[0]"),
         ] {
             if let Err(err) = Parser::new(&source).parse() {
