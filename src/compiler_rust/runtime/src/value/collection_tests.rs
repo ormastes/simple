@@ -429,6 +429,9 @@ fn test_any_cast_int_text_is_code_point() {
     assert_eq!(super::rt_any_to_int(digit), 6);
     let accent = unsafe { super::rt_string_new("é".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(accent), 233);
+    assert_eq!(super::rt_any_cast_int_checked(digit, 64), 54);
+    assert_eq!(super::rt_any_cast_int_checked(accent, -64), 233);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_float(2.9), 32), 2);
     let text = unsafe { super::rt_string_new(b"42".as_ptr(), 2) };
     assert_eq!(super::rt_any_cast_int(text), 42);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_int(-7)), -7);
