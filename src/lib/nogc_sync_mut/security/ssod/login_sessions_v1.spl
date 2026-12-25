@@ -17,6 +17,7 @@ use std.common.account.{AccountPasswordWorkspace, AccountStore, account_find, ac
 use std.common.contracts.security.authority_v1.{PrincipalId}
 use std.common.net.peer_address.{peer_is_loopback, peer_limit_key}
 use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
 use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1}
 use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodBrowserTableV1, SsodFailedTableV1, SsodKnownTableV1, ssod_small_limits_v1}
 
@@ -41,6 +42,14 @@ pub fn ssod_name_throttle_v1(secret: [u8] = []) -> AuthThrottle:
 struct _Counted:
     source: text
     name: text
+
+# A password check that is out: what the checker needs, and what counts for its answer.
+pub struct SsodLoginAskV1:
+    account: text
+    # Of the account as it was then; "" when nobody can log in by this name. The
+    # checker takes as long for "", so its time tells nothing.
+    verifier: text
+    counted: _Counted
 
 pub struct SsodLoginFloodV1:
     account: text
@@ -81,31 +90,54 @@ pub class SsodLoginSessionsV1:
 
     # `device_cookie` is "" or a value that new_device_v1 gave to this browser.
     pub me login_from_device_v1(accounts: AccountStore, throttle: AuthThrottle, name: text, password: [u8], peer_addr: text, device_cookie: text, now_ms: i64) -> Result<text, text>:
+        # Run password checks on one thread only: the hash frees its 64 MB through
+        # a process-wide scope, and leaks the block when another thread holds it.
+        val busy = match self.workspace:
+            case Some(ws): ws.in_use()
+            case None: false
+        if busy:
+            # Nothing is checked, so nothing is counted.
+            return Err(if self.throttled_v1(throttle, name, peer_addr, device_cookie, now_ms): "SSOD_LOGIN_THROTTLED" else: "SSOD_LOGIN_BUSY")
+        val asked = self.ask_password_v1(accounts, throttle, name, peer_addr, device_cookie, now_ms)?
+        val verified = match self.workspace:
+            case Some(ws): account_verify_password_with(ws, accounts, asked.account, password)
+            case None: account_verify_password(accounts, asked.account, password)
+        self.told_password_v1(accounts, throttle, asked, if verified: PasswordAnswer.Match else: PasswordAnswer.NoMatch, now_ms)
+
+    # The first half of a login, for a server whose checks run elsewhere: takes a place
+    # for the check, or answers SSOD_LOGIN_THROTTLED. Each place ends in told_password_v1.
+    pub me ask_password_v1(accounts: AccountStore, throttle: AuthThrottle, name: text, peer_addr: text, device_cookie: text, now_ms: i64) -> Result<SsodLoginAskV1, text>:
         # Over-long names share one throttle entry instead of filling the table.
         val account = if name.byte_len() > _MAX_NAME_BYTES: "" else: name
         self._drop_old_devices(account, now_ms)
         val counted = self._counted_as(account, peer_addr, device_cookie)
-        if self._wait_ms(throttle, counted, now_ms) != 0:
+        if self._wait_ms(throttle, counted, now_ms) != 0 or not self._granted(throttle, counted, now_ms):
             return Err("SSOD_LOGIN_THROTTLED")
-        # Run password checks on one thread only: the hash frees its 64 MB through
-        # a process-wide scope, and leaks the block when another thread holds it.
-        val verified = match self.workspace:
-            case Some(ws):
-                # Nothing was checked, so nothing is counted.
-                if ws.in_use():
-                    return Err("SSOD_LOGIN_BUSY")
-                if not self._granted(throttle, counted, now_ms):
-                    return Err("SSOD_LOGIN_THROTTLED")
-                account_verify_password_with(ws, accounts, account, password)
-            case None:
-                if not self._granted(throttle, counted, now_ms):
-                    return Err("SSOD_LOGIN_THROTTLED")
-                account_verify_password(accounts, account, password)
+        Ok(SsodLoginAskV1(account: account, verifier: _verifier_of(accounts, account), counted: counted))
+
+    # The second half: the new cookie, SSOD_LOGIN_FAILED or _FULL, or SSOD_LOGIN_BUSY
+    # when there is no result. `accounts` are those of now: who was disabled, removed or
+    # given another password while the check was out is not logged in.
+    pub me told_password_v1(accounts: AccountStore, throttle: AuthThrottle, asked: SsodLoginAskV1, answer: PasswordAnswer, now_ms: i64) -> Result<text, text>:
+        val counted = asked.counted
+        var matched = false
+        match answer:
+            case PasswordAnswer.Match: matched = true
+            case PasswordAnswer.NoMatch | PasswordAnswer.Damaged: pass
+            case PasswordAnswer.Busy | PasswordAnswer.Unavailable:
+                if counted.source != "": throttle.release(counted.source, counted.source, now_ms)
+                if counted.name != "": self.names.release(counted.name, counted.name, now_ms)
+                return Err("SSOD_LOGIN_BUSY")
+            case PasswordAnswer.WorkerEnded:
+                if counted.source != "": throttle.record_cancelled(counted.source, now_ms)
+                return Err("SSOD_LOGIN_BUSY")
+            case PasswordAnswer.NoResult: return Err("SSOD_LOGIN_BUSY")
+        val verified = matched and asked.verifier != "" and _verifier_of(accounts, asked.account) == asked.verifier
         # Invented names share one count: they take no room, and the audit entry
         # after a hundred failures does not tell them from an account.
         if not verified:
-            self._count_failure(if account_find(accounts, account).is_some(): account else: "", now_ms)
-        _finish_login(self, throttle, account, counted, now_ms, verified)
+            self._count_failure(if account_find(accounts, asked.account).is_some(): asked.account else: "", now_ms)
+        _finish_login(self, throttle, asked.account, counted, now_ms, verified)
 
     me _count_failure(account: text, now_ms: i64):
         val count = self.failures.count(account, now_ms, _HOUR_MS)
@@ -199,6 +231,12 @@ pub class SsodLoginSessionsV1:
 
     pub me logout(cookie: text):
         self.sessions.remove(ssod_secret_digest_v1(cookie))
+
+# "" for a name that cannot log in: unknown, disabled or without a password.
+fn _verifier_of(accounts: AccountStore, account: text) -> text:
+    match account_find(accounts, account):
+        case Some(record): if record.disabled: "" else: record.password_verifier
+        case None: ""
 
 # Everything after the password check, apart so that specs need no Argon2 run.
 fn _finish_login(mut logins: SsodLoginSessionsV1, mut throttle: AuthThrottle, account: text, counted: _Counted, now_ms: i64, verified: bool) -> Result<text, text>:
