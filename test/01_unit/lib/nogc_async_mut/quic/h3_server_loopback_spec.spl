@@ -179,7 +179,7 @@ describe "H3Server authenticated loopback UDP exchange":
         srv = h3_server_close(srv)
         expect(_is_closed_state(srv.state)).to_be(true)
 
-    it "reports a request once, also when its stream brings more data":
+    it "reports a request once and with its whole body, when its stream has ended":
         val now = QuicUnixTime(seconds: 1735689600)
         val fx = quic_build_ed25519_cert_fixture(
             _h3_ca(), _h3_leaf(), "localhost",
@@ -201,13 +201,33 @@ describe "H3Server authenticated loopback UDP exchange":
         val block = QpackCodec.create().encode_headers([
             (":method", "POST"), (":path", "/pay"), (":scheme", "https"), (":authority", "localhost")
         ])
-        var requests = 0
-        for frame in [h3_encode_frame(H3_FRAME_HEADERS, block), h3_encode_frame(H3_FRAME_DATA, text_to_bytes("one")), h3_encode_frame(H3_FRAME_DATA, text_to_bytes("two"))]:
-            expect(cli_t.send_stream_bytes(ckey, 0, frame, false) > 0).to_be(true)
+        val head = h3_encode_frame(H3_FRAME_HEADERS, block)
+        val one = h3_encode_frame(H3_FRAME_DATA, text_to_bytes("one"))
+        val two = h3_encode_frame(H3_FRAME_DATA, text_to_bytes("two"))
+        # Every piece is sent again, as a client does that sees no answer; the end comes alone.
+        val pieces = [("head", head, 0, false), ("one", one, head.len(), false), ("one again", one, head.len(), false),
+            ("two too early", two.slice(2, 5), head.len() + one.len() + 2, false), ("two", two, head.len() + one.len(), false),
+            ("head again", head, 0, false), ("end", [], head.len() + one.len() + two.len(), true), ("end again", two, head.len() + one.len(), true)]
+        var seen = ""
+        for piece in pieces:
+            var transport = cli_t.transport
+            var conn = transport.connections[ckey]
+            if conn.streams.contains(0):
+                var sending = conn.streams[0]
+                sending.send_offset = piece.2
+                conn.streams[0] = sending
+                transport.connections[ckey] = conn
+                cli_t.transport = transport
+            cli_t.send_stream_bytes(ckey, 0, piece.1, piece.3)
             for event in h3_server_process(srv).1:
                 match event:
-                    case Request(_): requests = requests + 1
-                    case _: pass
-        expect(requests).to_equal(1)
+                    case Request(_): seen = seen + "{piece.0}: request "
+                    case Data(piece_data): seen = seen + piece_data.data
+                    case Finished(_): seen = seen + " finished"
+        expect(seen).to_equal("end: request onetwo")
+
+        # A request that ends inside a frame is none.
+        cli_t.send_stream_bytes(ckey, 4, head + one.slice(0, 3), true)
+        expect(h3_server_process(srv).1.len()).to_equal(0)
         cli_t.close()
         srv = h3_server_close(srv)
