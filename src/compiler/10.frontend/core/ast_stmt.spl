@@ -390,7 +390,8 @@ fn stmt_lazy_val_decl(name: text, type_tag: i64, init_expr: i64, span_id: i64) -
     stmt_i64_set(idx, "EXPR", init_expr)
     idx
 
-fn stmt_var_decl(name: text, type_tag: i64, init_expr: i64, span_id: i64) -> i64:
+@allow(primitive_api)  # reason: flat AST statement and expression arena indices
+pub fn stmt_var_decl(name: text, type_tag: i64, init_expr: i64, span_id: i64) -> i64:
     val idx = stmt_alloc(STMT_VAR_DECL, span_id)
     stmt_name[idx] = name
     stmt_text_set(idx, "NAME", name)
@@ -414,7 +415,8 @@ fn stmt_return_stmt(value_expr: i64, span_id: i64) -> i64:
     stmt_i64_set(idx, "EXPR", value_expr)
     idx
 
-fn stmt_if_stmt(cond_expr: i64, then_stmts: [i64], elif_idx: i64, span_id: i64) -> i64:
+@allow(primitive_api)  # reason: flat AST statement and expression arena indices
+pub fn stmt_if_stmt(cond_expr: i64, then_stmts: [i64], elif_idx: i64, span_id: i64) -> i64:
     stmt_if_stmt_with_single_else(cond_expr, then_stmts, elif_idx, -1, span_id)
 
 fn stmt_if_stmt_with_single_else(cond_expr: i64, then_stmts: [i64], elif_idx: i64, single_else_stmt: i64, span_id: i64) -> i64:
@@ -571,17 +573,20 @@ fn stmt_labeled_loop(label: text, inner_stmt: i64, span_id: i64) -> i64:
 var stmt_gpu_grid_exprs: [[i64]] = []   # grid dimension expression indices
 var stmt_gpu_block_exprs: [[i64]] = []  # block dimension expression indices
 
-fn stmt_gpu_launch(grid_exprs: [i64], block_exprs: [i64], body_stmts: [i64], span_id: i64) -> i64:
-    """Create gpu_launch statement with grid/block dimensions and body."""
-    val idx = stmt_alloc(STMT_GPU_LAUNCH, span_id)
-    stmt_body_store(idx, body_stmts)
-    stmt_list_set(idx, "BODY", body_stmts)
+fn stmt_gpu_store(idx: i64, grid_exprs: [i64], block_exprs: [i64]) -> ():
     # Grow GPU storage arrays to match
     while stmt_gpu_grid_exprs.len() <= idx:
         stmt_gpu_grid_exprs.push(stmt_empty_i64)
         stmt_gpu_block_exprs.push(stmt_empty_i64)
     stmt_gpu_grid_exprs[idx] = grid_exprs
     stmt_gpu_block_exprs[idx] = block_exprs
+
+fn stmt_gpu_launch(grid_exprs: [i64], block_exprs: [i64], body_stmts: [i64], span_id: i64) -> i64:
+    """Create gpu_launch statement with grid/block dimensions and body."""
+    val idx = stmt_alloc(STMT_GPU_LAUNCH, span_id)
+    stmt_body_store(idx, body_stmts)
+    stmt_list_set(idx, "BODY", body_stmts)
+    stmt_gpu_store(idx, grid_exprs, block_exprs)
     idx
 
 fn stmt_contract_clause(tag: i64, binding: text, clause_stmts: [i64], span_id: i64) -> i64:
@@ -721,6 +726,26 @@ fn stmt_set_name(idx: i64, name: text) -> ():
     stmt_name[idx] = name
     stmt_text_set(idx, "NAME", name)
 
+@allow(primitive_api)  # reason: flat AST statement arena indices
+pub fn stmt_put_before(idx: i64, first: i64) -> ():
+    """Make statement `idx` a block of `first` and what it was; whoever lists `idx` then runs both."""
+    val moved = stmt_alloc(stmt_get_tag(idx), stmt_get_span(idx))
+    stmt_name[moved] = stmt_name[idx]
+    stmt_expr[moved] = stmt_expr[idx]
+    stmt_type_tag[moved] = stmt_type_tag[idx]
+    stmt_if_single_else[moved] = stmt_if_single_else[idx]
+    stmt_if_val_marker[moved] = stmt_if_val_marker[idx]
+    stmt_body_store(moved, stmt_get_body(idx))
+    if stmt_get_tag(idx) == STMT_GPU_LAUNCH:
+        stmt_gpu_store(moved, stmt_get_gpu_grid(idx), stmt_get_gpu_block(idx))
+    stmt_set_tag(idx, STMT_BLOCK)
+    stmt_name[idx] = ""
+    stmt_expr[idx] = -1
+    stmt_type_tag[idx] = 0
+    stmt_if_single_else[idx] = -1
+    stmt_if_val_marker[idx] = false
+    stmt_body_store(idx, [first, moved])
+
 fn stmt_owner_len() -> i64:
     stmt_tag.len()
 
@@ -788,7 +813,7 @@ export STMT_LABELED_LOOP, STMT_STATIC_FOR, STMT_COMPTIME, STMT_RECEIVE, STMT_BIN
 export STMT_LAZY_VAL_DECL, STMT_GPU_LAUNCH
 export STMT_CONTRACT_IN, STMT_CONTRACT_INVARIANT, STMT_CONTRACT_OUT
 export STMT_CONTRACT_OUT_ERR, STMT_CONTRACT_DECREASES, STMT_CONTRACT_PROOF_USES
-export stmt_count, stmt_set_expr, stmt_set_span, stmt_set_tag, stmt_set_name, stmt_owner_len
+export stmt_count, stmt_set_expr, stmt_set_span, stmt_set_tag, stmt_set_name, stmt_put_before, stmt_owner_len
 export stmt_body_len, stmt_body_at
 export stmt_parse_i64, stmt_i64_list_join, stmt_i64_list_split
 export stmt_count_env, stmt_count_set, stmt_key
