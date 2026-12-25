@@ -159,7 +159,7 @@ by proving the live browser server boundary is production-hardened on this host.
 use std.spec.*
 use std.spec.step
 use std.nogc_sync_mut.io.tcp.{TcpStream}
-use app.io.mod.{process_spawn_async, process_kill, thread_sleep, getpid, current_time_ms, file_read}
+use app.io.mod.{process_spawn_async, process_is_running, process_kill, thread_sleep, getpid, current_time_ms, file_read}
 use app.ui.web.auth_params.{UI_WEB_LOGIN_RATE_MAX_ATTEMPTS, UI_WEB_MAX_AUTH_JSON_BYTES, UI_WEB_MAX_REQUEST_HEAD_BYTES, UI_WEB_MAX_REQUEST_LINE_BYTES, UI_WEB_MAX_HEADER_LINE_BYTES}
 
 fn hardening_free_port(extra: i32) -> i32:
@@ -176,23 +176,29 @@ fn hardening_start_web_server_with_query_tokens(port: i32) -> i64:
 fn hardening_start_shared_wm_server(port: i32) -> i64:
     return hardening_start_web_server_env(port, "SIMPLE_UI_WEB_SHARED_WM=1 SIMPLE_UI_WEB_PORT={port}")
 
+# With a login window that does not end during the test, see the server program.
+val OPEN_LOGIN_WINDOW = "SIMPLE_WEB_HARDENING_OPEN_LOGIN_WINDOW=1"
+
+# Without the access store of the user: opening it can take longer than all the rest of the start.
 fn hardening_start_web_server_env(port: i32, extra_env: text) -> i64:
     val extra = if extra_env == "": "" else: "{extra_env} "
-    val cmd = "exec env SIMPLE_LIB=src SIMPLE_UI_WEB_TOKEN_SECRET=simple-web-hardening-test-secret SIMPLE_UI_WEB_ALLOWED_ORIGINS=http://127.0.0.1:{port} SIMPLE_WEB_HARDENING_PORT={port} {extra}src/compiler_rust/target/release/simple run test/03_system/gui/ui_browser/simple_web_hardening_server.spl --mode=interpreter >/tmp/simple_web_hardening_{port}.log 2>&1"
+    val cmd = "exec env SIMPLE_LIB=src SIMPLE_UI_ACCESS_DB_PATH=off SIMPLE_UI_WEB_TOKEN_SECRET=simple-web-hardening-test-secret SIMPLE_UI_WEB_ALLOWED_ORIGINS=http://127.0.0.1:{port} SIMPLE_WEB_HARDENING_PORT={port} {extra}src/compiler_rust/target/release/simple run test/03_system/gui/ui_browser/simple_web_hardening_server.spl --mode=interpreter >/tmp/simple_web_hardening_{port}.log 2>&1"
     val pid = process_spawn_async("sh", ["-c", cmd])
-    hardening_wait_for_server(port)
+    hardening_wait_for_server(pid, port)
     return pid
 
-fn hardening_wait_for_server(port: i32):
-    var attempt = 0
-    while attempt < 600:
+fn hardening_wait_for_server(pid: i64, port: i32):
+    """A busy host needs a minute or more to load the server; one that has ended never answers."""
+    val end = current_time_ms() + 300000
+    while current_time_ms() < end and process_is_running(pid):
         match TcpStream.connect_timeout("127.0.0.1:{port}", 100):
             Ok(stream):
                 stream.close()
                 return
             Err(_):
                 thread_sleep(100)
-                attempt = attempt + 1
+    val state = if process_is_running(pid): "does not listen after 300 seconds" else: "has ended"
+    fail("The server on port {port} {state}: {file_read("/tmp/simple_web_hardening_{port}.log")}")
 
 fn hardening_stop_web_server(pid: i64):
     if pid > 0:
@@ -629,7 +635,7 @@ describe "Simple web browser production hardening live endpoints":
         """The production login endpoint must bound wrong login secrets even when the Origin is allowed, and still take the right one."""
         val port = hardening_free_port(200)
         step("Start a fresh production-configured Simple Web server")
-        val pid = hardening_start_web_server(port)
+        val pid = hardening_start_web_server_env(port, OPEN_LOGIN_WINDOW)
 
         step("Spend the budget of wrong login secrets from an allowed loopback origin")
         var attempts = 0
@@ -709,20 +715,24 @@ describe "Simple web browser production hardening live endpoints":
         val shared_retained_renderer_script = raw_http_request(port, retained_renderer_script_request(port))
         val shared_unknown_route = raw_http_request(port, unknown_route_request(port))
 
-        step("Spend the shared-WM budget of wrong login secrets from an allowed loopback origin")
         val cookie = session_cookie(raw_http_request(port, login_allowed_request(port)))
         val shared_native_window = raw_http_request(port, native_window_request(port, cookie))
+        hardening_stop_web_server(pid)
+
+        step("Spend the shared-WM budget of wrong login secrets from an allowed loopback origin")
+        val burst_port = hardening_free_port(450)
+        val burst_pid = hardening_start_web_server_env(burst_port, "SIMPLE_UI_WEB_SHARED_WM=1 {OPEN_LOGIN_WINDOW}")
         var attempts = 0
         var last_refused = ""
         while attempts < UI_WEB_LOGIN_RATE_MAX_ATTEMPTS:
-            last_refused = raw_http_summary(port, login_wrong_secret_request(port), "forbidden_login_grant")
+            last_refused = raw_http_summary(burst_port, login_wrong_secret_request(burst_port), "forbidden_login_grant")
             attempts = attempts + 1
 
         step("Send one more wrong secret, then the right one, to the shared-WM server")
-        val limited = raw_http_summary(port, login_wrong_secret_request(port), "login_rate_limited")
-        val right_secret = raw_http_summary(port, login_allowed_request(port), "\"token\"")
+        val limited = raw_http_summary(burst_port, login_wrong_secret_request(burst_port), "login_rate_limited")
+        val right_secret = raw_http_summary(burst_port, login_allowed_request(burst_port), "\"token\"")
 
-        hardening_stop_web_server(pid)
+        hardening_stop_web_server(burst_pid)
 
         step("Verify the shared-WM request-head cap and burst budget")
         expect(oversized_head).to_equal("HTTP/1.1 413 Payload Too Large|present")
