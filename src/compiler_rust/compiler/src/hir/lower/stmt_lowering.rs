@@ -2604,7 +2604,6 @@ impl Lowerer {
                     ctx.tested_accessor_locals.insert(local_index);
                 }
                 if is_user_val {
-                    ctx.immutable_val_locals.insert(local_index);
                     // `val r = @address(a) @volatile var: u32` names a device
                     // register: `r = 1` writes to it.
                     let device = matches!(let_stmt.value, Some(Expr::VolatileAccess { mutable: true, .. }));
@@ -6617,7 +6616,6 @@ impl Lowerer {
                 let is_user_val = !mutability.is_mutable() && !name.starts_with('$') && !name.starts_with("__");
                 let local_idx = ctx.add_local(name, elem_ty, mutability);
                 if is_user_val {
-                    ctx.immutable_val_locals.insert(local_idx);
                     ctx.initialized_val_locals.insert(local_idx);
                 }
                 stmts.push(HirStmt::Let {

@@ -2498,8 +2498,9 @@ pub fn reject_captured_local_writes(module: &Module, path: &Path) -> Result<(), 
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(path, None);
     // W-CAPTURE-MUTATION (staged warning): a receiver-mutating call on a
     // captured local is dropped with the by-value snapshot.
-    for m in simple_parser::capture_write_check::find_captured_local_mutations(module) {
-        eprintln!("{}: {}", crate::display_path::display_path(path), m.message());
+    // W-MUT-PARAM-REPLACE: compiled code loses `r = v` on a `mut` parameter.
+    for line in simple_parser::capture_write_check::warnings(module) {
+        eprintln!("{}: {line}", crate::display_path::display_path(path));
     }
     match simple_parser::capture_write_check::find_captured_local_writes(module).into_iter().next() {
         Some(write) => Err(CompileError::semantic(
