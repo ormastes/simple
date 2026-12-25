@@ -331,6 +331,10 @@ fn apply_array_mutation_in_place(
         "extend" => {
             match item {
                 Some(Value::Array(other)) => vec.extend(other.iter().cloned()),
+                // A `[u8]` that holds a wider integer is boxed; its operand arrives packed.
+                Some(Value::ByteArray(other)) | Some(Value::FrozenByteArray(other)) => {
+                    vec.extend(Value::byte_array_values(&other));
+                }
                 _ => {
                     let ctx = ErrorContext::new()
                         .with_code(codes::TYPE_MISMATCH)
@@ -3770,6 +3774,16 @@ mod array_set_kernel_tests {
         apply_array_mutation_in_place("set", &mut v, None, Some(1usize), Some(Value::Int(9))).unwrap();
         apply_array_mutation_in_place("set", &mut v, None, Some((-1i64) as usize), Some(Value::Int(7))).unwrap();
         assert_eq!(v, ints(&[1, 9, 7]));
+    }
+
+    #[test]
+    fn extend_of_a_boxed_byte_list_takes_packed_bytes() {
+        let mut v = ints(&[1, 300]);
+        let packed = Value::ByteArray(Arc::new(vec![3, 4]));
+        apply_array_mutation_in_place("extend", &mut v, Some(packed), None, None).unwrap();
+        let mut want = ints(&[1, 300]);
+        want.extend(Value::byte_array_values(&[3, 4]));
+        assert_eq!(v, want);
     }
 
     #[test]
