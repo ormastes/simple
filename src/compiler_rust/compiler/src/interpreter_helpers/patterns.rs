@@ -331,6 +331,10 @@ fn apply_array_mutation_in_place(
         "extend" => {
             match item {
                 Some(Value::Array(other)) => vec.extend(other.iter().cloned()),
+                // A `[u8]` that holds a wider integer is boxed; its operand arrives packed.
+                Some(Value::ByteArray(other)) | Some(Value::FrozenByteArray(other)) => {
+                    vec.extend(Value::byte_array_values(&other));
+                }
                 _ => {
                     let ctx = ErrorContext::new()
                         .with_code(codes::TYPE_MISMATCH)
@@ -389,16 +393,19 @@ fn eval_array_mutator_args(
             enums,
             impl_methods,
         )?),
-        "extend" => Some(eval_arg(
-            args,
-            0,
-            Value::array(vec![]),
-            env,
-            functions,
-            classes,
-            enums,
-            impl_methods,
-        )?),
+        "extend" => {
+            use crate::interpreter::numeric_array::NumericKind;
+            let other = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
+            Some(match (super::super::interpreter_method::collections::generic_array_values(&other), other.byte_array_view()) {
+                // A byte in a list of wider integers is a plain integer there,
+                // as in compiled code; as a `u8` it would wrap at 256.
+                (_, Some(bytes)) if element == Some(NumericKind::INTEGER) => {
+                    Value::array(bytes.iter().map(|byte| Value::Int(i64::from(*byte))).collect::<Vec<_>>())
+                }
+                (Some(values), _) if !matches!(other, Value::Array(_)) => Value::array(values),
+                _ => other,
+            })
+        }
         _ => None,
     };
     let (idx, second) = match method {
@@ -449,6 +456,16 @@ fn eval_array_mutator_args(
         return Ok((item, idx, second));
     }
     Ok((item, idx, second))
+}
+
+/// `extend` of a boxed `[u8]` field: the same refusal as a packed `[u8]`.
+fn check_byte_list_extend(method: &str, item: &Option<Value>) -> Result<(), CompileError> {
+    match item {
+        Some(Value::Array(items)) if method == "extend" => {
+            super::super::interpreter_method::collections::check_integer_items(&items.to_vec())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Mutate a copy of a floating array expression that has no writable place.
@@ -694,11 +711,17 @@ pub(crate) fn try_field_array_mutation_in_place(
         }
     }
 
-    let element = env.declared_binding_class(obj_name)
+    let field_ty = env.declared_binding_class(obj_name)
         .and_then(|owner| owner.fields.iter().find(|f| f.name == field))
-        .and_then(|f| crate::interpreter::numeric_array::NumericKind::from_type(&f.ty))
-        .and_then(|kind| kind.float_element());
+        .map(|f| &f.ty);
+    let bytes = field_ty.is_some_and(crate::interpreter::numeric_array::is_byte_list);
+    let element = field_ty.filter(|_| !bytes)
+        .and_then(crate::interpreter::numeric_array::NumericKind::from_type)
+        .and_then(|kind| kind.scalar_element());
     let (item, idx, second) = eval_array_mutator_args(method, args, element, env, functions, classes, enums, impl_methods)?;
+    if bytes {
+        check_byte_list_extend(method, &item)?;
+    }
 
     if let Some(instance) = class_instance {
         // Re-read after argument evaluation (an argument may have replaced the
@@ -880,7 +903,7 @@ pub(crate) fn try_place_mutation_in_place(
                 let (item, idx, second) =
                     eval_array_mutator_args(method, args,
                         crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
-                            .and_then(|kind| kind.float_element()),
+                            .and_then(|kind| kind.scalar_element()),
                         env, functions, classes, enums, impl_methods)?;
                 let mutated = instance.field_mut(&field, |v| match v {
                     Value::Array(arc) => {
@@ -927,11 +950,18 @@ pub(crate) fn try_place_mutation_in_place(
 
     let result = match kind {
         PlaceMutation::Array => {
+            let bytes = crate::interpreter::numeric_array::is_byte_list_field(receiver, env, functions, classes);
+            let element = if bytes {
+                None
+            } else {
+                crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                    .and_then(|kind| kind.scalar_element())
+            };
             let (item, idx, second) =
-                eval_array_mutator_args(method, args,
-                        crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
-                            .and_then(|kind| kind.float_element()),
-                        env, functions, classes, enums, impl_methods)?;
+                eval_array_mutator_args(method, args, element, env, functions, classes, enums, impl_methods)?;
+            if bytes {
+                check_byte_list_extend(method, &item)?;
+            }
             // Re-read after argument evaluation: an argument may have replaced the
             // leaf or the root, in which case the shape no longer applies and the
             // caller's previous path re-evaluates the arguments — the same
@@ -2109,10 +2139,12 @@ fn handle_method_call_with_self_update_inner(
                     // (no duplicated argument side effects) — the previous path re-entered
                     // `evaluate_expr`, which re-cloned the whole backing Vec on every call.
                     let m = method.as_str();
-                    let element = env.numeric_kind(obj_name).and_then(|kind| kind.float_element());
+                    let element = env.numeric_kind(obj_name).and_then(|kind| kind.scalar_element());
                     let (item, idx, second) = eval_array_mutator_args(
                         m, args, element, env, functions, classes, enums, impl_methods,
                     )?;
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let (item, second) = (item.map(&to_element), second.map(&to_element));
 
                     // Ownership-gated IN-PLACE mutation — the durable fix for the O(N)-per-call
                     // whole-array clone that made `arr.push(x)` list-building O(N^2). `Arc::make_mut`
@@ -2374,6 +2406,8 @@ fn handle_method_call_with_self_update_inner(
                         _ => (None, None),
                     };
 
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let (item, second) = (item.map(&to_element), second.map(&to_element));
                     if let Some(Value::ByteArray(arc)) = env.get_mut(obj_name) {
                         let byte_value = |value: &Value| match value {
                             Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
@@ -2429,34 +2463,32 @@ fn handle_method_call_with_self_update_inner(
                                         width: 8,
                                     });
                                 }
-                                "extend" => match item {
-                                    // `[u8]` is a first-class array representation.  Preserve the
-                                    // packed fast path when extending with packed mutable or frozen
-                                    // bytes; accepting only `Value::Array` made `a.extend(b)` fail
-                                    // solely because `b` used the compact representation.
-                                    Some(Value::ByteArray(other)) | Some(Value::FrozenByteArray(other)) => {
-                                        bytes.extend(other.iter().copied());
-                                    }
-                                    Some(Value::Array(other)) => {
-                                        let mut values = Value::byte_array_values(bytes);
-                                        values.extend(other.iter().cloned());
-                                        let packed: Option<Vec<u8>> = values.iter().map(byte_value).collect();
-                                        if let Some(packed) = packed {
-                                            *bytes = packed;
+                                // As in `apply_array_mutation_in_place`: a negative
+                                // index counts from the end, out of range is `false`.
+                                "set" => {
+                                    let raw = idx.unwrap_or(0) as i64;
+                                    let len = bytes.len() as i64;
+                                    let index = if raw < 0 { len + raw } else { raw };
+                                    let in_range = (0..len).contains(&index);
+                                    if in_range {
+                                        let value = second.unwrap_or(Value::Nil);
+                                        if let Some(byte) = byte_value(&value) {
+                                            bytes[index as usize] = byte;
                                         } else {
+                                            let mut values = Value::byte_array_values(bytes);
+                                            values[index as usize] = value;
                                             widened = Some(Value::array(values));
                                         }
                                     }
-                                    _ => {
-                                        let ctx = ErrorContext::new()
-                                            .with_code(codes::TYPE_MISMATCH)
-                                            .with_help("concat/extend/merge expects an array argument");
-                                        return Err(CompileError::semantic_with_context(
-                                            "concat/extend/merge expects array argument",
-                                            ctx,
-                                        ));
-                                    }
-                                },
+                                    element_result = Some(Value::Bool(in_range));
+                                }
+                                "extend" => {
+                                    widened = super::super::interpreter_method::collections::byte_array_extend(
+                                        bytes,
+                                        &item.unwrap_or(Value::Nil),
+                                    )?
+                                    .map(Value::array);
+                                }
                                 "clear" => bytes.clear(),
                                 _ => {}
                             }
@@ -3742,6 +3774,16 @@ mod array_set_kernel_tests {
         apply_array_mutation_in_place("set", &mut v, None, Some(1usize), Some(Value::Int(9))).unwrap();
         apply_array_mutation_in_place("set", &mut v, None, Some((-1i64) as usize), Some(Value::Int(7))).unwrap();
         assert_eq!(v, ints(&[1, 9, 7]));
+    }
+
+    #[test]
+    fn extend_of_a_boxed_byte_list_takes_packed_bytes() {
+        let mut v = ints(&[1, 300]);
+        let packed = Value::ByteArray(Arc::new(vec![3, 4]));
+        apply_array_mutation_in_place("extend", &mut v, Some(packed), None, None).unwrap();
+        let mut want = ints(&[1, 300]);
+        want.extend(Value::byte_array_values(&[3, 4]));
+        assert_eq!(v, want);
     }
 
     #[test]

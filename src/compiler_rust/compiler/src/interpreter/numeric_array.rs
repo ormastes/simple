@@ -60,6 +60,10 @@ impl NumericKind {
         self.element().filter(|elem| matches!(*elem, Self::F32 | Self::F64))
     }
 
+    pub(crate) fn scalar_element(self) -> Option<Self> {
+        self.element().filter(|elem| matches!(*elem, Self::INTEGER | Self::F32 | Self::F64))
+    }
+
     /// Context supplied to an array literal assigned after a binding's
     /// declaration. Integer widths have their own coercion rules.
     pub(crate) fn float_or_erased_array_type(self) -> Option<Type> {
@@ -130,6 +134,23 @@ fn method_result<'a>(class: &'a super::ClassDef, method: &str) -> Option<&'a Typ
     let mut candidates = class.methods.iter().filter(|f| f.name == method);
     let result = candidates.next()?.return_type.as_ref()?;
     candidates.all(|f| f.return_type.as_ref() == Some(result)).then_some(result)
+}
+
+/// True when `receiver` is a field that its class declares as `[u8]`. The kind
+/// marks do not tell `u8` from the wider integers.
+pub(crate) fn is_byte_list_field(
+    receiver: &Expr,
+    env: &Env,
+    functions: &std::collections::HashMap<String, std::sync::Arc<super::FunctionDef>>,
+    classes: &std::collections::HashMap<String, std::sync::Arc<super::ClassDef>>,
+) -> bool {
+    let Expr::FieldAccess { receiver, field } = receiver else { return false };
+    static_class(receiver, env, functions, classes)
+        .is_some_and(|class| class.fields.iter().any(|f| &f.name == field && is_byte_list(&f.ty)))
+}
+
+pub(crate) fn is_byte_list(ty: &Type) -> bool {
+    matches!(ty, Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(name) if name == "u8"))
 }
 
 /// Resolve a declared receiver class without consulting its current runtime

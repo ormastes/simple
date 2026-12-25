@@ -728,6 +728,45 @@ pass_dn                               # Alias for pass_do_nothing
 
 ---
 
+## Conditional Compilation
+
+`@cfg(<condition>)` belongs to the one declaration below it. The other
+attributes of that declaration may stand in any order, comments may stand
+between, and all its `@cfg` lines must be true. When one is false, the
+declaration goes together with all its attributes. The declaration must not
+stand on the line of its `@cfg`; behind another attribute it may
+(`@inline fn first() -> i64: 1`). A `@cfg` must be the first on its line, so
+two of them need two lines.
+
+```simple
+@cfg(arm64)
+@export("read_counter")
+fn read_counter() -> i64: 1
+```
+
+An empty line after a `@cfg` is an error: it reads like a condition for the
+whole file, and it never was one. For several declarations use a block:
+
+```simple
+@when(baremetal or simpleos):
+fn first() -> i64: 1
+fn second() -> i64: 2
+@else:
+fn first() -> i64: 3
+fn second() -> i64: 4
+@end
+```
+
+Conditions know `or`, `and`, `not`, parentheses, operating systems (`linux`,
+`windows`, `macos`, `freebsd`, `simpleos`, ...), architectures (`x86_64`,
+`arm64`, `riscv64`, ...) and `feature=<name>`; the full table is at the top of
+`src/compiler_rust/parser/src/cond_compile.rs`. `baremetal` means a target
+without an operating system and is false for SimpleOS targets. A word that is
+not in the table is an error.
+
+Directives are found line by line, before the text is split into words. A line
+inside a `"""` text that starts with `@cfg(` or `@when(` counts as one too.
+
 ## Struct, Class, and Type Aliases
 
 In this interpreter example, assigning to a class field through a function

@@ -57,7 +57,7 @@ int main(void) {
     CHECK(rt_array_get(r, 0) == 5);
     CHECK(rt_array_get(r, 1) == 0x10);
 
-    /* [u8] -> [u8] stays a raw byte copy; [u8] with [u64] is refused. */
+    /* [u8] -> [u8] stays a raw byte copy; [u8] -> [u64]: a byte is a word. */
     SplArray* b = rt_byte_array_new(2);
     SplArray* c = rt_byte_array_new(2);
     CHECK(b && c);
@@ -65,8 +65,8 @@ int main(void) {
     CHECK(rt_array_push(b, rt_value_int(0x78)));
     CHECK(rt_array_extend_i64(H(c), H(b), 2));
     CHECK(rt_array_get(c, 0) == 0x10 && rt_array_get(c, 1) == 0x78);
-    CHECK(!rt_array_extend_i64(H(r), H(b), 2));
-    CHECK(rt_array_len(r) == 2);
+    CHECK(rt_array_extend_i64(H(r), H(b), 2));
+    CHECK(rt_array_len(r) == 4 && rt_array_get(r, 2) == 0x10 && rt_array_get(r, 3) == 0x78);
 
     /* A boxed u64 (2^63 or more) keeps its low byte, not one of its address;
      * inline and signed wide integers and other values are stored as before. */

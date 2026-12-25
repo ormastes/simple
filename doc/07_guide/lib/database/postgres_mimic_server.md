@@ -42,6 +42,9 @@ simple run $MAIN --pgwire 127.0.0.1:5432 --db data/company.pdb --auth-file users
   in or compared with. An integer is reported as `bigint`, a real as `float8`.
 - A computed column without a value is reported as `text` when a driver asks
   for the types before it binds values.
+- A driver can cancel a running SELECT, UPDATE or DELETE (57014); nothing it
+  changed is kept. Everything runs in one loop, so a long statement still makes
+  the other clients wait: set a query timeout that cancels in the driver.
 - `SHOW server_stats` returns the counters since the start: connections, logins,
   refusals, protocol errors, timeouts, statements, errors, commits, rollbacks.
   Other `SHOW` and all `SET` commands are refused.

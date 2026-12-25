@@ -1,0 +1,172 @@
+"""An AsyncTlsStream ends when the peer says so, and only the peer can say it.
+
+Alerts after the handshake are sealed like data (RFC 5246 6, 7.2). A clear one
+used to be taken for the peer's, `close` sent a clear one, and a sealed one was
+not opened.
+
+Row: async_tls_stream_trusts_clear_alerts_2026-12-25."""
+
+use std.spec
+use std.io.types.{IoError}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsStream, stream_after_handshake}
+use std.nogc_async_mut.io.tls12_gcm_record.{
+    build_aead_aad_hex, build_gcm_explicit_nonce_hex, bytes_to_hex_text, hex_text_to_bytes, tls12_gcm_open_record, tls12_gcm_seal_record
+}
+use std.nogc_async_mut.io.tls_common.{TlsHandshakeState, TlsSessionKeys, tls_aes_gcm_encrypt_hex}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+val DATA: [u8] = [137, 80, 0, 255]
+
+fn alert(level: u8, description: u8, key: text, salt: text, sequence: i64) -> [u8]:
+    """A sealed alert record, made here without the stream's own helpers."""
+    val nonce = build_gcm_explicit_nonce_hex(sequence)
+    val sealed = tls_aes_gcm_encrypt_hex(bytes_to_hex_text(key.bytes()), bytes_to_hex_text(salt.bytes()) + nonce,
+        bytes_to_hex_text([level, description]), build_aead_aad_hex(sequence, 21, 771, 2))
+    [21, 3, 3, 0, 26] + hex_text_to_bytes(nonce + sealed).unwrap()
+
+fn data(plain: [u8], sequence: i64) -> [u8]:
+    tls12_gcm_seal_record(plain, CLIENT_KEY, CLIENT_SALT, sequence)
+
+fn with_stream(client_seq: i64, server_seq: i64, check: fn(AsyncTlsStream, TcpStream)):
+    """Runs `check` with the stream of a finished handshake, and its peer."""
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val accepted = listener.accept().unwrap()
+    val _limited = peer.set_read_timeout(2000)
+    val state = TlsHandshakeState(client_random: [], server_random: [], cipher_suite: 156, master_secret: [], handshake_messages: "",
+        session_keys: Some(TlsSessionKeys(client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY, client_write_iv: CLIENT_SALT,
+            server_write_iv: SERVER_SALT, client_write_mac_key: "", server_write_mac_key: "")),
+        client_seq: client_seq, server_seq: server_seq, alpn: "")
+    check(stream_after_handshake(IoDriver.new(), accepted.fd, state).unwrap(), peer)
+    peer.close()
+    listener.close()
+
+fn problem(error: IoError) -> text:
+    "{error.kind.to_string()}: {error.message}"
+
+fn next(stream: AsyncTlsStream) -> text:
+    match stream.read_bytes(100):
+        Ok(plain): if plain.len() == 0: "end" else: "bytes {plain}"
+        Err(error): problem(error)
+
+fn closing(stream: AsyncTlsStream) -> text:
+    match stream.close():
+        Ok(_): "closed"
+        Err(error): problem(error)
+
+describe "an AsyncTlsStream after the handshake":
+    it "goes on with the sequence numbers of the handshake, in both directions":
+        with_stream(5, 9, \stream, peer:
+            val _first = peer.write_all(data(DATA, 5))
+            val _second = peer.write_all(data(DATA, 6))
+            expect(next(stream)).to_equal("bytes {DATA}")
+            expect(next(stream)).to_equal("bytes {DATA}")
+            for sequence in [9, 10]:
+                expect(stream.write_bytes(DATA).unwrap()).to_equal(4)
+                # 5 header, 8 nonce, 4 data, 16 tag
+                val record = peer.read_exact(33).unwrap()
+                expect(tls12_gcm_open_record(record, SERVER_KEY, SERVER_SALT, sequence).unwrap()).to_equal(DATA)
+        )
+
+describe "the end of an AsyncTlsStream":
+    it "comes with the peer's sealed close_notify, and stays":
+        with_stream(1, 1, \stream, peer:
+            val _data = peer.write_all(data(DATA, 1))
+            val _end = peer.write_all(alert(1, 0, CLIENT_KEY, CLIENT_SALT, 2))
+            val _late = peer.write_all(data(DATA, 3))
+            expect(next(stream)).to_equal("bytes {DATA}")
+            expect(next(stream)).to_equal("end")
+            expect(stream.client_seq).to_equal(3)
+            expect(next(stream)).to_equal("end")
+            expect(stream.read(100).unwrap()).to_equal("")
+        )
+
+    it "is an error when the connection just stops, also inside a record":
+        for arrived in [0, 3, 20]:
+            with_stream(1, 1, \stream, peer:
+                val _part = peer.write_all(data(DATA, 1).slice(0, arrived))
+                peer.close()
+                expect(next(stream)).to_equal("unexpected end of file: connection ended without close_notify")
+            )
+
+    it "does not come with an alert that is not sealed":
+        for record in [[21, 3, 3, 0, 2, 1, 0], [21, 3, 3, 0, 2, 2, 40], [21, 3, 3, 0, 0]]:
+            with_stream(1, 1, \stream, peer:
+                val _clear = peer.write_all(record)
+                expect(next(stream)).to_equal("invalid data: TLS alert is not authentic")
+                expect(stream.is_closed).to_equal(true)
+            )
+
+    it "does not come with an alert of another place in the stream, or one that was changed":
+        var changed = alert(1, 0, CLIENT_KEY, CLIENT_SALT, 1)
+        changed[13] = (255 - changed[13].to_i64()).to_u8()
+        for record in [alert(1, 0, CLIENT_KEY, CLIENT_SALT, 2), changed]:
+            with_stream(1, 1, \stream, peer:
+                val _wrong = peer.write_all(record)
+                expect(next(stream)).to_equal("invalid data: TLS alert is not authentic")
+            )
+
+    it "is an error with any other alert of the peer":
+        with_stream(1, 1, \stream, peer:
+            val _alert = peer.write_all(alert(2, 20, CLIENT_KEY, CLIENT_SALT, 1))
+            expect(next(stream)).to_equal("connection aborted: TLS alert 20 received")
+            expect(stream.is_closed).to_equal(true)
+        )
+
+    it "is not an empty record, and a peer that sends only those is refused":
+        with_stream(1, 1, \stream, peer:
+            val _empty = peer.write_all(data([], 1))
+            val _data = peer.write_all(data(DATA, 2))
+            expect(next(stream)).to_equal("bytes {DATA}")
+            for sequence in 3..35:
+                val _more = peer.write_all(data([], sequence))
+            expect(next(stream)).to_equal("invalid data: too many empty TLS records")
+            expect(stream.is_closed).to_equal(true)
+        )
+
+    it "is not near with 31 empty records in a row, also when that happens twice":
+        with_stream(1, 1, \stream, peer:
+            for sequence in 1..65:
+                val plain: [u8] = if sequence == 32: [7] elif sequence == 64: DATA else: []
+                val _sent = peer.write_all(data(plain, sequence))
+            expect(next(stream)).to_equal("bytes [7]")
+            expect(next(stream)).to_equal("bytes {DATA}")
+        )
+
+    it "is only the peer's: what is written after it still goes out":
+        with_stream(1, 1, \stream, peer:
+            val _end = peer.write_all(alert(1, 0, CLIENT_KEY, CLIENT_SALT, 1))
+            expect(next(stream)).to_equal("end")
+            expect(stream.write_bytes(DATA).unwrap()).to_equal(4)
+            expect(tls12_gcm_open_record(peer.read_exact(33).unwrap(), SERVER_KEY, SERVER_SALT, 1).unwrap()).to_equal(DATA)
+            expect(closing(stream)).to_equal("closed")
+            expect(peer.read_exact(31).unwrap()).to_equal(alert(1, 0, SERVER_KEY, SERVER_SALT, 2))
+        )
+
+describe "closing an AsyncTlsStream":
+    it "sends a sealed close_notify after the data, once":
+        with_stream(1, 1, \stream, peer:
+            val _data = stream.write_bytes(DATA).unwrap()
+            expect(closing(stream)).to_equal("closed")
+            expect(closing(stream)).to_equal("closed")
+            val _record = peer.read_exact(33).unwrap()
+            expect(peer.read_exact(31).unwrap()).to_equal(alert(1, 0, SERVER_KEY, SERVER_SALT, 2))
+            expect(peer.read(1).unwrap().len()).to_equal(0)
+        )
+
+    it "says so when the peer cannot be told, unless the peer has closed first":
+        for first in [false, true]:
+            with_stream(1, 1, \stream, peer:
+                if first:
+                    val _end = peer.write_all(alert(1, 0, CLIENT_KEY, CLIENT_SALT, 1))
+                    expect(next(stream)).to_equal("end")
+                stream.driver.cancel_fd(stream.fd)
+                stream.fd = -1
+                expect(closing(stream)).to_equal(if first: "closed" else: "broken pipe: failed to send close_notify")
+                expect(stream.is_closed).to_equal(true)
+            )

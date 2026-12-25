@@ -1,9 +1,33 @@
-use app.ui.web.server.{run_web}
+use app.ui.web.server.{WebServer, run_web, web_server_time_ms, _make_wm_session, _wm_serve_loop}
+use app.ui.web.web_access.{UiWebAccess}
+use std.nogc_sync_mut.atomic.{MemoryOrdering}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
 use app.io.mod.{env_get}
 
 fn hardening_server_port() -> i32:
     val raw = env_get("SIMPLE_WEB_HARDENING_PORT") ?? "3000"
     raw.to_int() ?? 0
 
+val HELLO_UI = "test/03_system/gui/ui_browser/fixtures/hello.ui.sdn"
+
+# The login window starts in an hour and so does not end during a test, however slow
+# the host is. The number of attempts stays that of production.
+fn keep_login_window_open(access: UiWebAccess):
+    access.rate_window.store((web_server_time_ms() + 3600000u64) as i64, MemoryOrdering.SeqCst)
+
+fn serve_with_open_login_window(port: i32) -> i64:
+    if env_get("SIMPLE_UI_WEB_SHARED_WM") == "1":
+        val access = UiWebAccess.from_args("http", port as i64).unwrap()
+        keep_login_window_open(access)
+        access.announce()
+        _wm_serve_loop(TcpListener.bind(access.bind_address).unwrap(), _make_wm_session().unwrap(), access)
+        return 0
+    val server = WebServer.new(HELLO_UI, port, false).unwrap()
+    keep_login_window_open(server.access)
+    server.start()
+    0
+
 fn main() -> i64:
-    run_web("test/03_system/gui/ui_browser/fixtures/hello.ui.sdn", hardening_server_port())
+    if env_get("SIMPLE_WEB_HARDENING_OPEN_LOGIN_WINDOW") == "1":
+        return serve_with_open_login_window(hardening_server_port())
+    run_web(HELLO_UI, hardening_server_port())
