@@ -2151,9 +2151,12 @@ impl MirLowering:
                                     match declared_type.kind:
                                         case HirTypeKind.Optional(_):
                                             val keeps_exists_int = self.kept_exists_int_locals.contains(init_local.id)
+                                            val keeps_exists_scalar = self.exists_scalar_word_locals.contains(init_local.id)
                                             init_local = self.ensure_option_handle(init_local, declared_type)
                                             if keeps_exists_int:
                                                 self.kept_exists_int_locals[init_local.id] = true
+                                            if keeps_exists_scalar:
+                                                self.exists_scalar_word_locals[init_local.id] = true
                                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                             # any_slot_holds_untagged_scalar_2026-08-05
                                             # (pure-Simple parity gap): a scalar
@@ -3709,22 +3712,22 @@ impl MirLowering:
             element_index = element_index + 1
 
     fn binds_exists_payload_v1(initializer: HirExpr, declared: HirType, value: LocalId) -> bool:
-        """`if val v = x.?` (and `val v: i64 = x.?`) binds the integer itself:
+        """`if val v = x.?` (and `val v: T = x.?`) binds the payload itself:
         the word of `x.?`, whose presence the `v != nil` test reads. It is not
         unwrapped here, before that test."""
         val is_payload_binder = match initializer.kind:
             case HirExprKind.ExistsCheck(_):
                 match declared.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Infer(_, 1): true
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Named(_, _) | HirTypeKind.DynTrait(_) | HirTypeKind.Infer(_, 1): true
                     case _: false
             case _: false
-        if not is_payload_binder or self.presence_scalar_word_bit(value) < 0:
+        if not is_payload_binder or self.presence_word_bit(value.id) < 0:
             return false
         if val kept = self.find_local_hir_type(value.id):
             match kept.kind:
                 case HirTypeKind.Optional(inner):
                     match inner.kind:
-                        case HirTypeKind.Int(_, _): return true
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Named(_, _) | HirTypeKind.DynTrait(_): return true
                         case _: ()
                 case _: ()
         false
@@ -5137,22 +5140,28 @@ impl MirLowering:
                                             case HirTypeKind.Bool: bool_payload = true
                                             case _: ()
                                     case _: ()
-                            if not bool_payload:
+                            if not (bool_payload and value.implicit_option_binding):
                                 return self.lower_cond_operand(value)
                         case _: ()
                 case _: ()
         var thread_cond_slot = false
         var expected_enum_slot = false
+        var thread_match_slot = false
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Optional(optional_inner):
                     thread_cond_slot = hir_type_is_plain_scalar(optional_inner)
                     expected_enum_slot = true
+                    thread_match_slot = true
                 case HirTypeKind.Result(_, _):
                     thread_cond_slot = true
                     expected_enum_slot = true
+                    thread_match_slot = true
                 case HirTypeKind.Str:
                     thread_cond_slot = true
+                case HirTypeKind.Bool:
+                    thread_cond_slot = true
+                    thread_match_slot = true
                 case _: ()
         if thread_cond_slot:
             match value.kind:
@@ -5163,7 +5172,7 @@ impl MirLowering:
                     if else_ != None:
                         return self.lower_if_chain(arms, else_, Some(declared))
                 case HirExprKind.MatchCase(scrutinee, arms):
-                    if expected_enum_slot:
+                    if thread_match_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
                 case _: ()
         if expected_enum_slot:
@@ -6581,7 +6590,7 @@ impl MirLowering:
                                         case _: ()
                         case _:
                             ()
-                if self.kept_exists_int_locals.contains(cond_local.id) or (self.exists_scalar_word_locals.contains(cond_local.id) and self.presence_scalar_word_bit(cond_local) >= 0):
+                if self.kept_exists_int_locals.contains(cond_local.id) or (self.exists_scalar_word_locals.contains(cond_local.id) and (self.presence_scalar_word_bit(cond_local) >= 0 or cond_is_optional)):
                     # The kept value of `x.?`: its payload decides, and an
                     # absent one is false.
                     self.kept_exists_truth_v1(cond_local)
@@ -7287,16 +7296,33 @@ impl MirLowering:
             # void for a Some(..) ctor arm, which failed natively as
             # E-BACKEND-LLVM-CONST-TYPE "integer constant cannot define void".
             self.builder.set_local_type(dest, MirType.i64())
+            var all_kept_exists_int = true
+            var all_exists_scalar = true
+            var any_non_absent = false
+            for kept_arm in arm_locals:
+                if not self.nil_locals.contains(kept_arm.id) and not self.option_none_locals.contains(kept_arm.id):
+                    any_non_absent = true
+                    if not self.kept_exists_int_locals.contains(kept_arm.id):
+                        all_kept_exists_int = false
+                    if not self.exists_scalar_word_locals.contains(kept_arm.id):
+                        all_exists_scalar = false
+            var joined_opt = dest
             if not saw_bare:
                 if saw_flat_rv_optional:
-                    return self.normalize_flat_rv_optional_handle(dest, opt_type)
-                # Every value arm is already the canonical handle and `nil`
-                # is the sentinel: type + mark the slot, no conversion.
-                self.remember_local_hir_type(dest.id, opt_type, 0, 0)
-                self.option_value_locals[dest.id] = true
-                self.mark_runtime_value_local(dest.id)
-                return dest
-            return self.normalize_option_handle(dest, opt_type)
+                    joined_opt = self.normalize_flat_rv_optional_handle(dest, opt_type)
+                else:
+                    # Every value arm is already the canonical handle and `nil`
+                    # is the sentinel: type + mark the slot, no conversion.
+                    self.remember_local_hir_type(dest.id, opt_type, 0, 0)
+                    self.option_value_locals[dest.id] = true
+                    self.mark_runtime_value_local(dest.id)
+            else:
+                joined_opt = self.normalize_option_handle(dest, opt_type)
+            if any_non_absent and all_kept_exists_int:
+                self.kept_exists_int_locals[joined_opt.id] = true
+            if any_non_absent and all_exists_scalar:
+                self.exists_scalar_word_locals[joined_opt.id] = true
+            return joined_opt
         dest
 
     fn present_collection_binding(cond: HirExpr) -> (i64, LocalId):
@@ -7436,7 +7462,10 @@ impl MirLowering:
 
     me lower_if_impl_v1(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower if expression, omitting an unused Unit join temp only when discarded by lower_stmt."""
-        val effective_expected = mir_expected_join_type_v1(expected_type)
+        var effective_expected = mir_expected_join_type_v1(expected_type)
+        if effective_expected == None:
+            if val bool_join_else = else_:
+                effective_expected = self.join_exists_bool_expected_v1([then_, bool_join_else], cond.span)
         var has_plain = false
         if effective_expected == None:
             if val plain_else = else_:
@@ -7568,7 +7597,8 @@ impl MirLowering:
             if then_result.?:
                 val then_local_fb = LocalId(id: 0)
                 self.builder = b3
-                val then_local = self.decode_scalar_call_arm_v1(then_result ?? then_local_fb, [], effective_expected, has_plain)
+                val then_promoted = self.promote_presence_join_arm_v1(then_result ?? then_local_fb, effective_expected)
+                val then_local = self.decode_scalar_call_arm_v1(then_promoted, [], effective_expected, has_plain)
                 b3 = self.builder
                 # A Unit/Never arm result or Unit/else-less join slot never copies
                 # into `result` (avoids `Copy` defining `void` / `Never` poisoning).
@@ -7710,14 +7740,16 @@ impl MirLowering:
         single result local and terminal merge.  Omits an unused Unit join temp
         only when discarded by lower_stmt.
         """
-        val effective_expected = mir_expected_join_type_v1(expected_type)
+        var effective_expected = mir_expected_join_type_v1(expected_type)
         var has_plain = false
         if effective_expected == None:
             if val plain_else = else_:
                 var arm_blocks: [HirBlock] = [plain_else]
                 for if_arm in arms:
                     arm_blocks.push(if_arm.then_)
-                has_plain = self.join_has_plain_arm_v1(arm_blocks)
+                effective_expected = self.join_exists_bool_expected_v1(arm_blocks, plain_else.span)
+                if effective_expected == None:
+                    has_plain = self.join_has_plain_arm_v1(arm_blocks)
         if arms == None or arms.len() == 0:
             self.error_fatal("empty HIR IfChain arms payload", None)
             var b_empty_chain = self.builder

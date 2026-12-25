@@ -934,9 +934,11 @@ impl MirLowering:
                     match found.kind:
                         case HirTypeKind.Optional(inner):
                             match inner.kind:
-                                case HirTypeKind.Int(_, _) | HirTypeKind.TypeParam(_, _): option_type = found
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Named(_, _) | HirTypeKind.DynTrait(_):
+                                    option_type = found
                                 case _: return local
-                        case HirTypeKind.Int(_, _): ()
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            option_type = HirType(kind: HirTypeKind.Optional(found), span: found.span)
                         case _: return local
             case None: ()
         var b = self.builder
@@ -998,9 +1000,39 @@ impl MirLowering:
         present
 
     me kept_exists_truth_v1(local: LocalId) -> LocalId:
-        """A kept `x.?` value as a condition: present and not 0."""
+        """A kept `x.?` value as a condition: present and payload truthy."""
         val present = self.kept_exists_is_present_v1(local)
-        val word = self.option_scalar_payload_of(local)
+        var word = self.option_scalar_payload_of(local)
+        var scalar_payload_kind = 0
+        if val found_hir = self.find_local_hir_type(local.id):
+            val inner_hir = match found_hir.kind:
+                case HirTypeKind.Optional(opt_inner): opt_inner
+                case _: found_hir
+            match inner_hir.kind:
+                case HirTypeKind.Bool: scalar_payload_kind = 1
+                case HirTypeKind.Float(64): scalar_payload_kind = 2
+                case HirTypeKind.Float(32): scalar_payload_kind = 3
+                case _: ()
+        if scalar_payload_kind == 1:
+            if val word_ty = self.local_mir_type_of(word):
+                if word_ty.kind != MirTypeKind.Bool:
+                    word = self.enum_payload_value(word, MirType.bool())
+            var b_bool = self.builder
+            val truth_bool = b_bool.emit_binop(MirBinOp.BitAnd, mir_operand_copy(present), mir_operand_copy(word), MirType.bool())
+            self.builder = b_bool
+            return truth_bool
+        if scalar_payload_kind == 2 or scalar_payload_kind == 3:
+            val float_mir = if scalar_payload_kind == 3: MirType.f32() else: MirType.f64()
+            if val word_ty = self.local_mir_type_of(word):
+                if word_ty.kind != float_mir.kind:
+                    word = self.enum_payload_value(word, float_mir)
+            var b_flt = self.builder
+            val zero_flt = b_flt.new_temp(float_mir)
+            b_flt.emit_const(zero_flt, MirConstValue.Float(0.0), float_mir)
+            val nonzero_flt = b_flt.emit_binop(MirBinOp.Ne, mir_operand_copy(word), mir_operand_copy(zero_flt), MirType.bool())
+            val truth_flt = b_flt.emit_binop(MirBinOp.BitAnd, mir_operand_copy(present), mir_operand_copy(nonzero_flt), MirType.bool())
+            self.builder = b_flt
+            return truth_flt
         var b = self.builder
         val zero_word = b.emit_const_int(0)
         val nonzero = b.emit_binop(MirBinOp.Ne, mir_operand_copy(word), mir_operand_copy(zero_word), MirType.bool())
@@ -1009,11 +1041,11 @@ impl MirLowering:
         truth
 
     me kept_exists_bool_slot_v1(local: LocalId, slot: HirType) -> LocalId:
-        """The kept value of `x.?` supplied to a `bool` parameter
+        """The kept value of `x.?` supplied to a `bool` parameter or field
         answers whether `x` is present, like `x.?` written there."""
         match slot.kind:
             case HirTypeKind.Bool:
-                if self.kept_exists_int_locals.contains(local.id):
+                if self.kept_exists_int_locals.contains(local.id) or (self.exists_scalar_word_locals.contains(local.id) and self.local_declared_hir_type_is_optional(local.id)):
                     return self.kept_exists_is_present_v1(local)
             case _: ()
         local
@@ -1340,6 +1372,11 @@ impl MirLowering:
                 case _: ()
         if self.is_runtime_value_local(local.id) or self.option_value_locals.has(local.id):
             return false
+        # A presence-word local (`x.?`, `d.get(k)`) may hold the raw RT_NIL
+        # sentinel (3) even when its recorded HIR type is a scalar; never
+        # wrap it statically as Some.
+        if self.exists_scalar_word_locals.has(local.id) or self.presence_word_bit(local.id) >= 0:
+            return false
         # An extern's declared scalar return may be the raw nil word.
         if self.extern_result_locals.has(local.id):
             return false
@@ -1654,6 +1691,89 @@ impl MirLowering:
             blocks.push(arm.body)
         self.join_has_plain_arm_v1(blocks)
 
+    me expr_is_plain_bool_v1(value: HirExpr) -> bool:
+        """True when `value` is statically a boolean expression (literal,
+        logical/comparison op, or bool-typed expression)."""
+        match value.kind:
+            case HirExprKind.BoolLit(_): return true
+            case HirExprKind.Unary(HirUnaryOp.Not, _): return true
+            case HirExprKind.Binary(op, _, _):
+                match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or:
+                        return true
+                    case _: ()
+            case _: ()
+        if value.has_type_ and value.type_ != None:
+            match value.type_.kind:
+                case HirTypeKind.Bool: return true
+                case _: ()
+        if val inferred = self.enum_match_expr_type(value):
+            match inferred.kind:
+                case HirTypeKind.Bool: return true
+                case _: ()
+        false
+
+    me join_exists_bool_expected_v1(blocks: [HirBlock], span: Span) -> HirType?:
+        """An untyped `if` / `match` that mixes an explicit `.?` arm with a
+        `bool` arm (`case Value.Option(v): v.?` / `case _: false`, or
+        `if c: a.? else: false`) joins as `bool`. Without this the `.?` arm
+        stores raw `RT_NIL` (3) into an untyped `i64` join slot and reads
+        `true` for an absent option.
+        Bug: dotq_match_arm_value_compiled_reads_true_2026-12-24"""
+        var saw_exists = false
+        var saw_bool = false
+        for block in blocks:
+            if block.has:
+                match block.value.kind:
+                    case HirExprKind.ExistsCheck(_):
+                        if block.value.implicit_option_binding:
+                            return None
+                        saw_exists = true
+                    case _:
+                        if self.expr_is_plain_bool_v1(block.value):
+                            saw_bool = true
+                        else:
+                            return None
+        if saw_exists and saw_bool:
+            return Some(HirType(kind: HirTypeKind.Bool, span: span))
+        None
+
+    me join_exists_bool_expected_for_match_v1(arms: [HirMatchArm], span: Span) -> HirType?:
+        var blocks: [HirBlock] = []
+        for arm in arms:
+            blocks.push(arm.body)
+        self.join_exists_bool_expected_v1(blocks, span)
+
+    me promote_presence_join_arm_v1(arm: LocalId, expected: HirType?) -> LocalId:
+        """Promote a branch arm carrying a block-local `presence_word_locals`
+        bit (`a.?`, `d.get(k)`) to a canonical Option handle BEFORE jumping to
+        the merge block. The presence bit is defined inside this arm only and
+        is dropped at the merge, so copying raw payload word 3 (`Some(3)`) into
+        an `option_value_locals` join slot otherwise made `rt_is_some(3)` read
+        false, and copying raw `RT_NIL` (3) into an untyped slot read true.
+        Bug: dotq_match_arm_value_compiled_reads_true_2026-12-24"""
+        if self.presence_word_bit(arm.id) < 0:
+            return arm
+        val arm_hir = self.find_local_hir_type(arm.id)
+        if arm_hir == None:
+            return arm
+        var is_optional = false
+        if val found_hir = arm_hir:
+            match found_hir.kind:
+                case HirTypeKind.Optional(_): is_optional = true
+                case _: ()
+        if not is_optional:
+            return arm
+        val was_kept_int = self.kept_exists_int_locals.contains(arm.id)
+        val was_exists_scalar = self.exists_scalar_word_locals.contains(arm.id)
+        val promoted = self.presence_word_as_option_handle(arm)
+        if promoted.id != arm.id:
+            if was_kept_int:
+                self.kept_exists_int_locals[promoted.id] = true
+            if was_exists_scalar:
+                self.exists_scalar_word_locals[promoted.id] = true
+        promoted
+
     me decode_scalar_call_arm_v1(arm: LocalId, earlier: [LocalId], expected: HirType?, has_plain: bool) -> LocalId:
         """An arm that is the result of a generic call which bound its `T` to a
         scalar (erased_scalar_result_types) is a tagged word beside plain arms:
@@ -1693,6 +1813,7 @@ impl MirLowering:
         join of a declared scalar type is decoded for it. A bare `T` is
         left alone: bound from an enum payload it may hold the plain word.
         Bug: native_list_element_untagged_twice_2026-12-23"""
+        val arm = self.promote_presence_join_arm_v1(arm, expected)
         val arm = self.decode_scalar_call_arm_v1(arm, earlier, expected, has_plain)
         if val declared = mir_expected_join_type_v1(expected):
             # The join has the declared type: a `list` element is decoded for it,
@@ -8632,33 +8753,15 @@ impl MirLowering:
                             return result
                         case _: ()
                 case HirTypeKind.Bool:
-                    # `.?` flowing into a declared `bool` struct field is the
-                    # presence predicate (mirroring `lower_expr_for_slot` in
+                    # `.?` (directly, via `match`/`if`, or from a kept `.?` local)
+                    # flowing into a declared `bool` struct field is the presence
+                    # predicate (mirroring `lower_expr_for_slot` in
                     # mir_lowering_stmts.spl). Falling through to plain
                     # `lower_expr` stored the raw 8-byte-aligned payload handle
                     # (LSB 0 -> false) or RT_NIL 3 (LSB 1 -> true), inverting
                     # `HostCapacityV1(cgroup_readable: cgroup_table.?)` and
-                    # trapping MIR fork admission at live=1 on Linux.
-                    match expression.kind:
-                        case HirExprKind.ExistsCheck(exists_base):
-                            var bool_payload = false
-                            if exists_base.has_type_:
-                                match exists_base.type_.kind:
-                                    case HirTypeKind.Optional(base_payload):
-                                        match base_payload.kind:
-                                            case HirTypeKind.Bool: bool_payload = true
-                                            case _: ()
-                                    case _: ()
-                            if expression.has_type_:
-                                match expression.type_.kind:
-                                    case HirTypeKind.Optional(exists_payload):
-                                        match exists_payload.kind:
-                                            case HirTypeKind.Bool: bool_payload = true
-                                            case _: ()
-                                    case _: ()
-                            if not bool_payload:
-                                return Some(self.lower_cond_operand(expression))
-                        case _: ()
+                    # `FlagBox(flag: match a: case _: a.?)`.
+                    return Some(self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(expression, expected), expected))
                 case _: ()
             # `x: f64` initialised from an int literal is a float constant.
             if val float_literal = self.lower_literal_for_typed_slot(expression, expected):
