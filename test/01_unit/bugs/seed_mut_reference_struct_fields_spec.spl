@@ -1,0 +1,96 @@
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Whole fields assigned through a `&mut` struct parameter
+
+`fn f(r: &mut Route): r.inner = Inner(n: 6)` changes the caller's struct. The
+seed interpreter lost it for a struct, list, dictionary, option, tuple or byte
+list field and kept it for numbers and text. A parameter without `&mut` keeps
+its value semantics, also when it lends the struct on.
+Bugs: seed_interp_mut_param_aggregate_field_write_lost_2026-12-25,
+seed_interp_lent_parameter_overwrites_module_variable_2026-12-25,
+mut_ref_parameter_whole_assignment_differs_by_lane_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_delete, file_read}
+
+val FIXTURES = "test/fixtures/compiler/param_write"
+
+fn output(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", "SIMPLE_JIT_STRICT=1", "SIMPLE_JIT_STRICT_ALL=1", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: "exit {code}: {err}" else: out.trim()
+
+fn native_output(name: text) -> text:
+    """The output of the fixture as a native program of the seed, module by module."""
+    val program = "build/{name}_probe"
+    val (built, build_err, build_code) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", "SIMPLE_BOOTSTRAP=1", simple_binary(), "native-build", "--entry-closure", "--entry", "{FIXTURES}/{name}.spl", "--output", program])
+    if build_code != 0:
+        return "build exit {build_code}: {built} {build_err}"
+    val (out, err, code) = process_run(program, [])
+    file_delete(program)
+    if code != 0: "exit {code}: {err}" else: out.trim()
+
+describe "whole fields assigned through a &mut struct parameter":
+    it "reach the caller in the interpreter, and a plain parameter does not":
+        expect(output("interpreter", "borrowed_struct_fields")).to_equal(file_read("{FIXTURES}/borrowed_struct_fields.txt").trim())
+
+    it "reach the caller in the JIT, and a plain parameter does not":
+        expect(output("jit", "borrowed_struct_fields")).to_equal(file_read("{FIXTURES}/borrowed_struct_fields.txt").trim())
+
+    it "reach the caller when made from a field of the same parameter, in the interpreter":
+        expect(output("interpreter", "borrowed_struct_fields_from_themselves")).to_equal("loop: 11 [1, 0, 1, 2, 3, 4]\nswapped: [2, 2] [1]")
+
+    it "leaves a module variable with the name of the lent parameter alone, in the interpreter":
+        expect(output("interpreter", "lent_parameter_named_like_a_module_variable")).to_equal(file_read("{FIXTURES}/lent_parameter_named_like_a_module_variable.txt").trim())
+
+    it "leaves a module variable with the name of the lent parameter alone, in the JIT":
+        expect(output("jit", "lent_parameter_named_like_a_module_variable")).to_equal(file_read("{FIXTURES}/lent_parameter_named_like_a_module_variable.txt").trim())
+
+describe "a new value for a &mut parameter":
+    it "replaces the caller's value of every type in the interpreter":
+        expect(output("interpreter", "mut_reference_replaced")).to_equal(file_read("{FIXTURES}/mut_reference_replaced.txt").trim())
+
+    it "replaces the caller's value of every type in the JIT":
+        expect(output("jit", "mut_reference_replaced")).to_equal(file_read("{FIXTURES}/mut_reference_replaced.txt").trim())
+
+    it "replaces it in a native program of the seed":
+        expect(native_output("mut_reference_replaced")).to_equal(file_read("{FIXTURES}/mut_reference_replaced.txt").trim())
+
+    it "replaces it for a function, alias or method of another module":
+        val answer = file_read("{FIXTURES}/mut_reference_imported.txt").trim()
+        expect(output("interpreter", "mut_reference_imported")).to_equal(answer)
+        expect(output("jit", "mut_reference_imported")).to_equal(answer)
+        expect(native_output("mut_reference_imported")).to_equal(answer)
+
+    it "replaces it when the function is called through its module's name":
+        val answer = file_read("{FIXTURES}/mut_reference_module_call.txt").trim()
+        expect(output("interpreter", "mut_reference_module_call")).to_equal(answer)
+        expect(output("jit", "mut_reference_module_call")).to_equal(answer)
+        expect(native_output("mut_reference_module_call")).to_equal(answer)
+
+    it "replaces it beside omitted defaults, named arguments and a second one":
+        val answer = file_read("{FIXTURES}/mut_reference_defaults.txt").trim()
+        expect(output("interpreter", "mut_reference_defaults")).to_equal(answer)
+        expect(output("jit", "mut_reference_defaults")).to_equal(answer)
+        expect(native_output("mut_reference_defaults")).to_equal(answer)
+
+    it "replaces it when the caller does not import the type":
+        val answer = file_read("{FIXTURES}/mut_reference_foreign_types.txt").trim()
+        expect(output("interpreter", "mut_reference_foreign_types")).to_equal(answer)
+        expect(output("jit", "mut_reference_foreign_types")).to_equal(answer)
+        expect(native_output("mut_reference_foreign_types")).to_equal(answer)
+
+    # The interpreter calls the wrong one of two functions with the same name:
+    # interp_module_call_takes_same_named_function_of_another_module_2026-12-25.
+    it "replaces it only for the one of two functions with the same name that borrows":
+        val answer = file_read("{FIXTURES}/mut_reference_same_name.txt").trim()
+        expect(output("jit", "mut_reference_same_name")).to_equal(answer)
+        expect(native_output("mut_reference_same_name")).to_equal(answer)
+
+describe "a parameter of a static method":
+    it "lends the caller's list and hands a new value back in the interpreter":
+        expect(output("interpreter", "static_method_parameters")).to_equal(file_read("{FIXTURES}/static_method_parameters.txt").trim())
+
+    it "lends the caller's list and hands a new value back in the JIT":
+        expect(output("jit", "static_method_parameters")).to_equal(file_read("{FIXTURES}/static_method_parameters.txt").trim())

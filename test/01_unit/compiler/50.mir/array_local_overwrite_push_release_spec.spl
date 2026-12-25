@@ -11,7 +11,8 @@ local, so its last buffer and every replaced one leaked. Now each plain `x = [..
 the buffer it replaces and the scope end frees the last one. A plain call to a function that
 returns a fresh primitive array (`x = fresh(n)`) is admitted the same way (todo 878). Not
 admitted: any other non-literal value (`x = ident(p)` hands back the caller's buffer), a
-struct / class element array, an array a `for e in x` iterates, an overwrite that is not a
+struct / class element array, an array a `for e in x` iterates (the loop frees its own copy, never
+a buffer of `x`), an overwrite that is not a
 statement of a block, `if` arm or loop body (a `match` arm is not entered).
 
 **Push value (#14463).** `x.push(v)` evaluates to the array itself. A push was counted as a
@@ -23,7 +24,7 @@ The tail of a value-returning function body counts as its result. A function dec
 nothing drops its tail value (todo 878), so a push there is released.
 
 Counts are `rt_array_free` calls in the named MIR function. Opt-in: `free_returned_structs`.
-MIR level only: not a native-build result. Narrower than the seed: `[v; n]` literals and lends to
+MIR level, and one run of the loop forms with the seed-run lowering: not a native-build result. Narrower than the seed: `[v; n]` literals and lends to
 borrowing callees are kept.
 """
 
@@ -34,13 +35,18 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
-use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_instructions.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_ir_output}
 
 val ARRAY_LOCAL_SOURCE = """
 struct Memo:
@@ -251,6 +257,91 @@ fn array_local_mir_with(enabled: bool) -> MirModule:
     mir_lowering.prescan_module_struct_names(providers, "app.main")
     mir_lowering.lower_module(hir)
 
+val LOOP_OVERWRITE_SOURCE = """
+fn after(n: i64) -> text:
+    var x: [i64] = [n, n + 1, n + 2]
+    var t = 0
+    for v in x:
+        x = [v, t]
+        t = t * 10 + v
+    "{t} {x}"
+
+fn grow(n: i64) -> text:
+    var x: [i64] = [n, n + 1, n + 2]
+    var t = 0
+    for v in x:
+        x = x + [v]
+        t = t * 10 + v
+    "{t} {x}"
+
+fn aliased(n: i64) -> text:
+    var x: [i64] = [n, n + 1, n + 2]
+    val y = x
+    var t = 0
+    for v in x:
+        x = [v]
+        t = t * 10 + v
+    "{t} {x} {y}"
+
+fn breaks(n: i64) -> text:
+    var x: [i64] = [n, n + 1, n + 2]
+    var t = 0
+    for v in x:
+        x = [v]
+        t = t * 10 + v
+        if v == n + 1: break
+    "{t} {x}"
+
+fn returns(n: i64) -> [i64]:
+    var x: [i64] = [n, n + 1, n + 2]
+    for v in x:
+        x = [v, v]
+        if v == n + 1: return x
+    x
+
+fn texts(n: i64) -> text:
+    var x: [text] = ["a{n}", "b{n}"]
+    val y = x
+    var t = ""
+    for v in x:
+        x = ["{v}!"]
+        t = t + v
+    "{t} {x} {y}"
+
+fn nested(n: i64) -> text:
+    var x: [[i64]] = [[n, 1], [n + 1, 2]]
+    val y = x
+    var t = 0
+    for v in x:
+        x = [v]
+        t = t * 10 + v[0] + v[1]
+    "{t} {x} {y}"
+
+fn all(n: i64) -> text:
+    "{after(n)} | {grow(n)} | {aliased(n)} | {breaks(n)} | {returns(n)} | {texts(n)} | {nested(n)}"
+
+fn main() -> i64:
+    val first = all(1)
+    print(first)
+    var same = 0
+    for i in 0..300:
+        if all(1) == first: same = same + 1
+    print("same {same}")
+    0
+"""
+
+fn loop_overwrite_output() -> text:
+    """The program built with both release passes on; 300 equal rounds, so a list freed too early is used again."""
+    var hir_lowering = HirLowering.with_filename("loop_overwrite.spl")
+    val hir = hir_lowering.lower_module(parse_full_frontend(LOOP_OVERWRITE_SOURCE, "loop_overwrite.spl", "loop_overwrite", Logger(level: 0)))
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = true
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names({"loop_overwrite": hir}, "loop_overwrite")
+    val mir = mir_lowering.lower_module(hir)
+    var llvm = MirToLlvm.create("loop_overwrite", CodegenTarget.Host, None)
+    native_ir_output([llvm.translate_module(mir)], "loop_overwrite")
+
 var _ARRAY_LOCAL_MIR: MirModule? = None
 var _ARRAY_LOCAL_OFF: MirModule? = None
 
@@ -264,23 +355,26 @@ fn array_local_off() -> MirModule:
         _ARRAY_LOCAL_OFF = Some(array_local_mir_with(false))
     _ARRAY_LOCAL_OFF.unwrap()
 
-fn array_frees_in(mir: MirModule, mir_function_name: text) -> i64:
-    """`rt_array_free` calls of the named function; -1 when missing."""
+fn array_calls_in(mir: MirModule, mir_function_name: text, runtime_name: text) -> i64:
+    """Calls of `runtime_name` in the named function; -1 when missing."""
     for function in mir.functions.values():
         if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
-            var array_free = 0
+            var found = 0
             for block in function.blocks:
                 for inst in block.instructions:
                     match inst.kind:
                         case MirInstKind.Call(_, callee, _):
                             match callee.kind:
                                 case MirOperandKind.Const(MirConstValue.Str(name), _):
-                                    if name == "rt_array_free":
-                                        array_free = array_free + 1
+                                    if name == runtime_name:
+                                        found = found + 1
                                 case _: ()
                         case _: ()
-            return array_free
+            return found
     -1
+
+fn array_frees_in(mir: MirModule, mir_function_name: text) -> i64:
+    array_calls_in(mir, mir_function_name, "rt_array_free")
 
 fn array_frees(mir_function_name: text) -> i64:
     array_frees_in(array_local_mir(), mir_function_name)
@@ -304,8 +398,15 @@ describe "primitive-array local overwritten by a fresh literal (#14446 twin)":
         for name in ["keep_aliased", "keep_nonfresh_call_overwrite", "keep_fresh_call_overwrite_returned", "keep_overwrite_captured"]:
             expect(array_frees(name)).to_equal(0)
 
-    it "keeps a local overwritten while a for loop iterates it":
-        expect(array_frees("keep_overwrite_iterated")).to_equal(0)
+    it "keeps a local overwritten while a for loop iterates it; the loop frees its own copy":
+        expect(array_calls_in(array_local_mir(), "keep_overwrite_iterated", "rt_array_copy")).to_equal(1)
+        expect(array_frees("keep_overwrite_iterated")).to_equal(1)
+
+    if host_os() == "linux":
+        it "keeps every value of a list that is overwritten inside its own loop":
+            expect(loop_overwrite_output()).to_equal("123 [3, 12] | 123 [1, 2, 3, 1, 2, 3] | 123 [3] [1, 2, 3] | 12 [2] | [2, 2] | a1b1 [b1!] [a1, b1] | 24 [[2, 2]] [[1, 1], [2, 2]]\nsame 300\n")
+    else:
+        skip("keeps every value of a list that is overwritten inside its own loop", "the link line uses Linux linker flags")
 
     it "keeps a struct-element array that is overwritten":
         expect(array_frees("keep_struct_overwrite")).to_equal(0)

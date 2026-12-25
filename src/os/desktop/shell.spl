@@ -37,6 +37,7 @@ use os.compositor.compositor.{
     WM_CONTENT_KIND_PIXEL_SURFACE,
 }
 use os.compositor.ps2_wm_key_decode.{ps2_wm_character, ps2_wm_key_name}
+use common.ui.key_code.{ps2_set1_to_canon}
 use os.compositor.pixel_content_store.{
     pixel_content_store_length,
     pixel_content_store_color,
@@ -44,7 +45,7 @@ use os.compositor.pixel_content_store.{
 use common.ui.pixel_surface_content_frame.{pixel_surface_content_frame}
 use os.compositor.simple_web_window_renderer.{
     content_paint_full_height,
-    simple_web_content_frame_cached,
+    simple_web_content_frame,
     simple_web_content_revision_with_theme
 }
 use os.compositor.wm_action_applier.{apply_wm_action_to_compositor, wm_action_with_app_id, wm_lifecycle_owner_allows_source}
@@ -53,6 +54,7 @@ use os.compositor.app_content.{app_state_new}
 use os.desktop.app_manifest.{AppManifest, load_app_manifests, search_apps}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
 use os.services.wm.wm_service.{WmService, WmAction}
+use os.services.wm.wm_service_protocol.{wm_key_log_enabled}
 use common.window_protocol.geometry.{WindowId, Px, Point, Size, Rect, KeyCode, Modifiers}
 use common.window_protocol.window_protocol.{WM_STATUS_ERROR, WmInputEvent}
 use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
@@ -80,7 +82,7 @@ use os.desktop.shell_process.{
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
 use os.compositor.rv64_process_owned_scene.{Rv64ProcessOwnedScene, rv64_process_owned_scene}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache}
-use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use os.desktop.kept_content_frames.{KeptContentFrames, KeptContentInputs}
 use os.desktop.wm_runtime_bridge.{simpleos_wm_pointer_runtime_command, simpleos_wm_apply_pointer}
 use os.desktop.wm_pointer_decode.{wm_pointer_button_from_code, wm_pointer_kind_from_code}
 use common.ui.host_input_event.{HostInputEvent}
@@ -353,8 +355,6 @@ class DesktopShell:
     wm_runtime_state: WmRuntimeShellState
     last_wm_loop_marker: text
     web_content_caches: Dict<i64, WebRenderPixelArtifactCache>
-    baremetal_web_cache_ids: [i64]
-    baremetal_web_caches: [WebRenderPixelArtifactCache]
     last_rendered_scene_revision: i64
     last_rendered_taskbar_revision: i64
     # Opaque scalar into the bounded architecture-owned ingress registry.
@@ -378,6 +378,7 @@ class DesktopShell:
     last_gui_content_action: text
     last_cursor_render_x: i32
     last_cursor_render_y: i32
+    kept_content: KeptContentFrames
 
 impl DesktopShell:
 
@@ -435,8 +436,6 @@ impl DesktopShell:
             wm_runtime_state: wm_runtime_shell_state_empty(),
             last_wm_loop_marker: "",
             web_content_caches: {},
-            baremetal_web_cache_ids: [],
-            baremetal_web_caches: [],
             last_rendered_scene_revision: 0,
             last_rendered_taskbar_revision: 0,
             baremetal_input_handle: 0,
@@ -462,7 +461,8 @@ impl DesktopShell:
             settings_tool: SettingsApp.new(),
             last_gui_content_action: "",
             last_cursor_render_x: -1,
-            last_cursor_render_y: -1
+            last_cursor_render_y: -1,
+            kept_content: KeptContentFrames.create()
         )
 
     me install_baremetal_event_poller(poll_event: fn() -> HostInputEvent?):

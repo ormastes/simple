@@ -1,0 +1,211 @@
+# The tables of ssod have a fixed number of rows. A full one refuses a new login
+# and harms nobody who is logged in.
+use std.spec.*
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, RefreshRotationOutcomeV1}
+use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginSessionsV1}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{RefreshFamilyRecordV1, SsodBrowserRowV1, SsodCodeRowV1, SsodCodeTableV1, SsodFailedRowV1, SsodKnownRowV1, SsodLimitsV1, SsodSessionRowV1, ssod_table_bytes_v1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{read_browser_row, read_code_row, read_failed_row, read_family_row, read_known_row, read_session_row, write_browser_row, write_code_row, write_failed_row, write_family_row, write_known_row, write_session_row}
+
+val _T: i64 = 1800000000000
+
+fn _store(sessions: i64, families: i64) -> AuthorityStoreV1:
+    var store = AuthorityStoreV1.sized("corp.local", SsodLimitsV1(sessions: sessions, families: families, codes: 4))
+    for name in ["alice", "bob", "carol", "dave", "erin"]:
+        store.register_principal(name)
+    store
+
+fn _made(mut store: AuthorityStoreV1, name: text, now_ms: i64) -> text:
+    match store.create_session(name, "dev", "test", now_ms, 1000000):
+        case Ok(session): session.session_id.value
+        case Err(reason): reason
+
+fn _code(number: i64, used: bool) -> SsodCodeRowV1:
+    SsodCodeRowV1(number: number, expires_at_sec: 1000, used: used, principal_id: "alice", client_id: "cli",
+        redirect_uri: "http://127.0.0.1:1/cb", nonce: "n", code_challenge: "c", session_id: "", scope: "openid")
+
+describe "ssod tables":
+    # Every field has a value of its own, so that no two can change places.
+    it "give back each field of a session row":
+        val out = KeptBytes.with_size(400)
+        write_session_row(SsodSessionRowV1(expires_at_ms: 11, revoked: true, principal: "p", session_id: "s", realm: "r", device_id: "d",
+            generation: 12, policy_revision: 13, assurance: "a"), out)
+        # From here on it is read, from its first byte.
+        out.open(0, out.at)
+        val row = read_session_row(out)
+        expect(out.finished()).to_equal(true)
+        expect("{row.expires_at_ms} {row.revoked} {row.principal} {row.session_id} {row.realm} {row.device_id} {row.generation} {row.policy_revision} {row.assurance}")
+            .to_equal("11 true p s r d 12 13 a")
+
+    it "give back each field of a family row":
+        val out = KeptBytes.with_size(400)
+        write_family_row(RefreshFamilyRecordV1(family_id: "f", client_id: "c", principal_id: "p", session_id: "s", current_token: "t",
+            shared_part: "h", revoked: true, generation: 21, scope: "o"), out)
+        # From here on it is read, from its first byte.
+        out.open(0, out.at)
+        val row = read_family_row(out)
+        expect(out.finished()).to_equal(true)
+        expect("{row.family_id} {row.client_id} {row.principal_id} {row.session_id} {row.current_token} {row.shared_part} {row.revoked} {row.generation} {row.scope}")
+            .to_equal("f c p s t h true 21 o")
+
+    it "give back each field of a code row":
+        val out = KeptBytes.with_size(400)
+        write_code_row(SsodCodeRowV1(number: 31, expires_at_sec: 32, used: true, principal_id: "p", client_id: "c", redirect_uri: "u",
+            nonce: "n", code_challenge: "h", session_id: "s", scope: "o"), out)
+        # From here on it is read, from its first byte.
+        out.open(0, out.at)
+        val row = read_code_row(out)
+        expect(out.finished()).to_equal(true)
+        expect("{row.number} {row.expires_at_sec} {row.used} {row.principal_id} {row.client_id} {row.redirect_uri} {row.nonce} {row.code_challenge} {row.session_id} {row.scope}")
+            .to_equal("31 32 true p c u n h s o")
+
+    it "give back each field of a browser login, a known browser and a failure row":
+        val login = KeptBytes.with_size(400)
+        write_browser_row(SsodBrowserRowV1(expires_at_ms: 41, principal: "p"), login)
+        login.open(0, login.at)
+        val login_row = read_browser_row(login)
+        expect(login.finished()).to_equal(true)
+        expect("{login_row.expires_at_ms} {login_row.principal}").to_equal("41 p")
+        val known = KeptBytes.with_size(400)
+        write_known_row(SsodKnownRowV1(entries: ["one", "two", "three"]), known)
+        known.open(0, known.at)
+        val known_row = read_known_row(known)
+        expect(known.finished()).to_equal(true)
+        expect(known_row.entries).to_equal(["one", "two", "three"])
+        val failed = KeptBytes.with_size(400)
+        write_failed_row(SsodFailedRowV1(count: 51, since_ms: 52), failed)
+        failed.open(0, failed.at)
+        val failed_row = read_failed_row(failed)
+        expect(failed.finished()).to_equal(true)
+        expect("{failed_row.count} {failed_row.since_ms}").to_equal("51 52")
+
+    it "keep every field of a session and of a family":
+        var store = _store(4, 4)
+        val sid = _made(store, "alice", _T)
+        val session = store.session_rows.at(sid)
+        expect(session.session_id.value).to_equal(sid)
+        expect(session.realm.value).to_equal("corp.local")
+        expect(session.principal.value).to_equal("alice")
+        expect(session.device_id.value).to_equal("dev")
+        expect(session.assurance).to_equal("test")
+        expect(session.expires_at_ms).to_equal(_T + 1000000)
+        expect(session.session_generation).to_equal(1)
+        expect(session.revoked).to_equal(false)
+        val family = store.issue_scoped_refresh_family_v1("cli", "alice", sid, "shared.one", "openid extra")
+        val held = store.refresh_families.at(family.family_id)
+        expect(held.scope).to_equal("openid extra")
+        expect(held.session_id).to_equal(sid)
+        expect(held.current_token).to_equal(family.current_token)
+        expect(held.shared_part).to_equal(family.shared_part)
+
+    it "refuse a new session when all rows live, say so once, and go on refreshing":
+        var store = _store(3, 3)
+        val first = _made(store, "alice", _T)
+        val family = store.issue_refresh_family("cli", "alice", first, "shared.one").family_id
+        _made(store, "bob", _T)
+        _made(store, "carol", _T)
+        expect(_made(store, "dave", _T)).to_equal("SSOD_FULL")
+        expect(_made(store, "erin", _T)).to_equal("SSOD_FULL")
+        val notes = store.take_notices_v1()
+        expect(notes.len()).to_equal(1)
+        expect(notes[0].action).to_equal("sessions-full")
+        expect(store.session_rows.len()).to_equal(3)
+        val rotated = match store.rotate_refresh_token(family, "cli", "shared.one", "two"):
+            case RefreshRotationOutcomeV1.Rotated(token, _): token
+            case _: "refused"
+        expect(rotated).to_equal("shared.two")
+
+    it "make room by what was revoked or has ended, with its families":
+        var store = _store(2, 2)
+        val first = _made(store, "alice", _T)
+        val family = store.issue_refresh_family("cli", "alice", first, "shared.one").family_id
+        val second = _made(store, "bob", _T)
+        store.revoke_session(first)
+        val third = _made(store, "carol", _T)
+        expect(store.session_rows.contains_key(third)).to_equal(true)
+        expect(store.session_rows.contains_key(first)).to_equal(false)
+        expect(store.refresh_families.contains_key(family)).to_equal(false)
+        expect(store.changed.contains_key("session/" + first)).to_equal(true)
+        expect(store.changed.contains_key("family/" + family)).to_equal(true)
+        # Both have ended by now.
+        val fourth = _made(store, "dave", _T + 1000001)
+        expect(store.session_rows.keys()).to_equal([fourth])
+        expect(store.session_rows.contains_key(second)).to_equal(false)
+        expect(store.take_notices_v1().len()).to_equal(0)
+
+    it "refuse a session as well when the families are full":
+        var store = _store(4, 1)
+        val first = _made(store, "alice", _T)
+        store.issue_refresh_family("cli", "alice", first, "shared.one")
+        expect(_made(store, "bob", _T)).to_equal("SSOD_FULL")
+
+    it "change nothing for a text that is too long":
+        var store = _store(4, 4)
+        var long = "x"
+        for _i in 0..10:
+            long = long + long
+        expect(store.create_session("alice", long, "test", _T, 1000).is_err()).to_equal(true)
+        expect(store.session_rows.len()).to_equal(0)
+        expect(store.next_seq).to_equal(1)
+
+    it "count open codes, and give up the oldest used one first":
+        var codes = SsodCodeTableV1.new(4)
+        codes.put("a", _code(1, false))
+        codes.put("b", _code(2, true))
+        codes.put("c", _code(3, true))
+        codes.put("d", _code(4, false))
+        expect(codes.full()).to_equal(true)
+        expect(codes.put("e", _code(5, false))).to_equal(false)
+        val held = codes.open_codes("cli", "alice")
+        expect(held.all).to_equal(2)
+        expect(held.of_client).to_equal(2)
+        expect(held.of_principal).to_equal(2)
+        expect(held.oldest_of_principal).to_equal("a")
+        expect(codes.drop_oldest_used()).to_equal(true)
+        expect(codes.contains_key("b")).to_equal(false)
+        codes.drop_ended(1000, 3600)
+        expect(codes.keys()).to_equal(["c"])
+        codes.drop_ended(4600, 3600)
+        expect(codes.len()).to_equal(0)
+
+    it "hold 64 browser logins of an account, and refuse one when full":
+        var logins = SsodLoginSessionsV1.sized(3)
+        for name in ["alice", "bob", "carol"]:
+            expect(logins.sessions.put("cookie of " + name, name, _T)).to_equal(true)
+        expect(logins.sessions.put("cookie of dave", "dave", _T)).to_equal(false)
+        expect(logins.sessions.make_room("alice", 2)).to_equal(false)
+        expect(logins.sessions.make_room("alice", 1)).to_equal(true)
+        expect(logins.sessions.principal_of("cookie of alice", 0)).to_equal("")
+        expect(logins.sessions.principal_of("cookie of bob", _T - 1)).to_equal("bob")
+        expect(logins.sessions.principal_of("cookie of bob", _T)).to_equal("")
+
+    it "are followed by the readable sessions, but not in a store made for a server":
+        var store = AuthorityStoreV1.new("corp.local")
+        var server = AuthorityStoreV1.sized("corp.local", SsodLimitsV1(sessions: 128, families: 64, codes: 64))
+        for user in ["alice", "bob"]:
+            store.register_principal(user)
+            server.register_principal(user)
+        for n in 0..90:
+            val user = if n % 3 == 0: "bob" else: "alice"
+            val id = store.create_session(user, "dev", "test", _T + n, 5000).unwrap().session_id.value
+            server.create_session(user, "dev", "test", _T + n, 5000).unwrap()
+            if n % 7 == 0: expect(store.revoke_session(id)).to_equal(true)
+            if n == 50: store.remove_principal_v1("bob")
+            if n == 50: store.register_principal("bob")
+            if n == 70: store.forget_ended_v1(_T + 5000 + 60)
+            if n == 80: store.prune_expired_v1(_T + 86400000 + 5000 + 75)
+            expect(store.sessions.keys().len()).to_equal(store.session_rows.keys().len())
+            for kept in store.session_rows.keys():
+                val row = store.session_rows.at(kept)
+                expect(store.sessions[kept].revoked).to_equal(row.revoked)
+                expect(store.sessions[kept].session_generation).to_equal(row.session_generation)
+                expect(store.sessions[kept].expires_at_ms).to_equal(row.expires_at_ms)
+        expect(server.sessions.keys().len()).to_equal(0)
+        expect(server.session_rows.keys().len()).to_be_greater_than(0)
+        store.forget_all_v1()
+        expect(store.sessions.keys().len()).to_equal(0)
+
+    it "tell their size before they are made":
+        val bytes = ssod_table_bytes_v1(SsodLimitsV1(sessions: 4096, families: 4096, codes: 2048))
+        expect(bytes > 8000000 and bytes < 48000000).to_equal(true)
+        expect(ssod_table_bytes_v1(SsodLimitsV1(sessions: 0, families: 1, codes: 1))).to_equal(-1)

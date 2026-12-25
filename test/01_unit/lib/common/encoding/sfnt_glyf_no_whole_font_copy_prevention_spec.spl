@@ -1,0 +1,142 @@
+"""
+Prevention for simpleos_font_library_copies_whole_font_per_glyph_2026-12-24.
+
+Pins both:
+1. Functional parity of zero-copy glyph decode, cmap lookup, outline memo
+   invalidation, and registered-face sharing across multiple bundled faces.
+2. Source-level guards preventing reintroduction of `val blob = font.blob`,
+   duplicate global `_sfnt_memo_blob`, or raw `[[u8]]` registered font tables
+   that emit whole-font `rt_array_copy` calls under compiled code.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.encoding.sfnt.{parse_offset_table, find_table}
+use std.common.encoding.sfnt_cmap.{parse_cmap_format4, parse_cmap_format12, sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{
+    SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX,
+    parse_sfnt_glyf_outline, sfnt_measure_glyph_into, sfnt_render_glyph_into,
+    sfnt_render_glyph_lcd
+}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    FontRenderer, font_renderer_register_selected_bytes
+}
+
+val _FONT_MONO: text = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val _FONT_NUNITO: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val _FONT_CAVEAT: text = "assets/fonts/google-fonts/ofl/caveat/Caveat[wght].ttf"
+
+fn _measure(blob: [u8], cp: i64, size_px: i64) -> [i64]:
+    var meta: [i64] = [0; 20]
+    sfnt_measure_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_px, meta)
+    meta
+
+fn _render_pixels(blob: [u8], cp: i64, size_px: i64) -> [u8]:
+    var meta: [i64] = [0; 20]
+    sfnt_measure_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_px, meta)
+    if meta[7] != 310031 or meta[5] <= 0:
+        return []
+    var pixels: [u8] = [0u8; meta[5]]
+    sfnt_render_glyph_into(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_px, meta, pixels)
+    if meta[8] != 310032:
+        return []
+    pixels
+
+fn _edited_upem(blob: [u8]) -> [u8]:
+    var out = blob
+    if val Some(font) = parse_offset_table(blob):
+        if val Some(head) = find_table(font, 1751474532):
+            val at = head.offset as i64 + 18
+            val upem = ((out[at] as i64) << 8) | (out[at + 1] as i64)
+            val raised = upem + 100
+            out[at] = ((raised >> 8) & 255) as u8
+            out[at + 1] = (raised & 255) as u8
+    out
+
+fn _has_code_pattern(src: text, pattern: text) -> bool:
+    for raw_line in src.split("\n"):
+        val line = raw_line.trim()
+        if line != "" and not line.starts_with("#") and line.contains(pattern):
+            return true
+    false
+
+describe "font library zero-copy glyph decode and memo invariants (prevention)":
+    it "decodes identical outlines, cmap ids, and raster bitmaps across repeated calls and font switches":
+        val mono = file_read_bytes(_FONT_MONO)
+        val nunito = file_read_bytes(_FONT_NUNITO)
+        val caveat = file_read_bytes(_FONT_CAVEAT)
+
+        val mono_meta_1 = _measure(mono, 65, 18)
+        val mono_px_1 = _render_pixels(mono, 65, 18)
+        expect(mono_meta_1[7]).to_equal(310031)
+        expect(mono_meta_1[6] > 0).to_equal(true)
+        expect(mono_px_1.len() > 0).to_equal(true)
+
+        # Measure by glyph index produces the exact same metrics as by codepoint.
+        var idx_meta: [i64] = [0; 20]
+        sfnt_measure_glyph_into(mono, SFNT_GLYPH_SELECTOR_INDEX, mono_meta_1[6], 18, idx_meta)
+        expect(idx_meta[0]).to_equal(mono_meta_1[0])
+        expect(idx_meta[1]).to_equal(mono_meta_1[1])
+        expect(idx_meta[2]).to_equal(mono_meta_1[2])
+
+        # Switch through two other faces and return to mono.
+        val nunito_meta = _measure(nunito, 103, 16)
+        val caveat_meta = _measure(caveat, 103, 16)
+        expect(nunito_meta[7]).to_equal(310031)
+        expect(caveat_meta[7]).to_equal(310031)
+
+        val mono_meta_2 = _measure(mono, 65, 18)
+        val mono_px_2 = _render_pixels(mono, 65, 18)
+        expect(mono_meta_2 == mono_meta_1).to_equal(true)
+        expect(mono_px_2 == mono_px_1).to_equal(true)
+
+        # Direct cmap + outline APIs agree with sfnt_measure_glyph_into.
+        val font = parse_offset_table(mono).unwrap()
+        val gid = sfnt_cmap_glyph_id(font, 65u32)
+        expect(gid as i64).to_equal(mono_meta_1[6])
+        expect(parse_cmap_format4(font).is_some()).to_equal(true)
+        expect(parse_cmap_format12(font).is_some()).to_equal(true)
+        val outline = parse_sfnt_glyf_outline(font, gid)
+        expect(outline.is_some()).to_equal(true)
+        expect(outline.unwrap().commands.len() > 0).to_equal(true)
+
+    it "invalidates the parse memo when a same-length blob is edited without keeping a duplicate _sfnt_memo_blob":
+        val nunito = file_read_bytes(_FONT_NUNITO)
+        val edited = _edited_upem(nunito)
+        expect(edited.len()).to_equal(nunito.len())
+
+        val m1 = _measure(nunito, 103, 16)
+        val m_edit = _measure(edited, 103, 16)
+        val m2 = _measure(nunito, 103, 16)
+        expect(m1 == m2).to_equal(true)
+        expect(m_edit == m1).to_equal(false)
+
+        val lcd1 = sfnt_render_glyph_lcd(nunito, SFNT_GLYPH_SELECTOR_CODEPOINT, 103, 16, 1)
+        val lcd_edit = sfnt_render_glyph_lcd(edited, SFNT_GLYPH_SELECTOR_CODEPOINT, 103, 16, 1)
+        expect(lcd1.is_some()).to_equal(true)
+        expect(lcd_edit.is_some()).to_equal(true)
+        expect(lcd1.unwrap().slg_rgb == lcd_edit.unwrap().slg_rgb).to_equal(false)
+
+    it "shares registered face bytes cleanly across FontRenderer loads":
+        val mono = file_read_bytes(_FONT_MONO)
+        expect(font_renderer_register_selected_bytes(_FONT_MONO, mono)).to_equal(true)
+        var r1 = FontRenderer.browser_default_for_family("monospace")
+        var r2 = FontRenderer.browser_default_for_family("monospace")
+        expect(r1.has_sffi_ttf()).to_equal(true)
+        expect(r2.has_sffi_ttf()).to_equal(true)
+        expect(r1.current_font_identity()).to_equal(r2.current_font_identity())
+        expect(r1.get_glyph_advance_milli(65, 16)).to_equal(r2.get_glyph_advance_milli(65, 16))
+
+    it "contains no whole-font local or global array-copy regressions in sfnt and font_renderer sources":
+        val cmap_src = file_read("src/lib/common/encoding/sfnt_cmap.spl")
+        val cff_src = file_read("src/lib/common/encoding/sfnt_cff.spl")
+        val glyf_src = file_read("src/lib/common/encoding/sfnt_glyf.spl")
+        val renderer_src = file_read("src/lib/nogc_sync_mut/text_layout/font_renderer.spl")
+
+        expect(_has_code_pattern(cmap_src, "val blob = font.blob")).to_equal(false)
+        expect(_has_code_pattern(cff_src, "val blob = font.blob")).to_equal(false)
+        expect(_has_code_pattern(glyf_src, "val blob = font.blob")).to_equal(false)
+        expect(_has_code_pattern(glyf_src, "var _sfnt_memo_blob")).to_equal(false)
+        expect(_has_code_pattern(glyf_src, "_sfnt_memo_holds(font.blob)")).to_equal(false)
+        expect(_has_code_pattern(glyf_src, "_parse_simple_slice(font.blob")).to_equal(false)
+        expect(_has_code_pattern(renderer_src, "var _registered_selected_font_blobs")).to_equal(false)

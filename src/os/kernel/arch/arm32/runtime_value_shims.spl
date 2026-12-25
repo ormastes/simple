@@ -5,7 +5,7 @@
 # examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c:
 #   tags: INT=0 HEAP=1 FLOAT=2 SPECIAL=3; NIL=3 TRUE=11 FALSE=19; int = v << 3
 #   HeapHeader {u32 type; u32 size}; HEAP_ARRAY=2, HEAP_ENUM=7
-#   RuntimeArray {HeapHeader 8; u32 len @8; u32 cap @12; items[] @16 (8 bytes each)}
+#   RuntimeArray {HeapHeader 8; u32 len @8; u32 cap @12; items pointer @16}, each item 8 bytes
 #   RuntimeEnum  {HeapHeader 8; u32 enum_id @8; u32 discriminant @12; u64 payload @16}
 # ABI: RuntimeValue is a 64-bit word on every arch (PR #10816; codegen/llvm/
 # backend_core.rs runtime_int_type is i64), so `i64` below is a true 64-bit value
@@ -28,7 +28,7 @@ extern fn rt_mmio_read_u32(addr: i64) -> u32
 @cfg(arm32)
 extern fn rt_mmio_read_u64(addr: i64) -> u64
 
-use os.kernel.arch.common.rt_value.{rv_truthy, rv_box_int, rv_any_to_int_scalar, rv_enum_id_offset, rv_enum_disc_offset, rv_enum_payload_offset, rv_array_item_addr, rv_array_len_offset}
+use os.kernel.arch.common.rt_value.{rv_truthy, rv_box_int, rv_any_to_int_scalar, rv_enum_id_offset, rv_enum_disc_offset, rv_enum_payload_offset, rv_array_items_offset, rv_array_item_addr, rv_array_len_offset}
 
 val A32_OPTION_ENUM_ID: i64 = 1
 # FNV-style variant hashes: plain u32 values (the discriminant is read zero-extended).
@@ -81,19 +81,21 @@ fn _a32_trap() -> i64:
         sink = sink + (rt_mmio_read_u32(4096) as i64)
     sink
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_for_iterable(v: i64) -> i64:
     v
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_value_truthy(v: i64) -> i8:
     if rv_truthy(v) != 0:
         return 1
     0
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_any_to_int(v: i64) -> i64:
     if (v & 7) == 0 or (v & 7) == 2:
@@ -105,28 +107,32 @@ fn rt_any_to_int(v: i64) -> i64:
     if v == 19:
         return 0
     v
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_value_u64(bits: i64) -> i64:
     rv_box_int(bits)
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_value_as_u64(v: i64) -> i64:
     if (v & 7) == 0:
         return (v >> 3) & 0x1fffffffffffffff
     v
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_enum_id(v: i64) -> i64:
     val p = _a32_enum_ptr(v)
     if p == 0:
         return 0 - 1
     (rt_mmio_read_u32(p + rv_enum_id_offset()) as i64)
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_enum_check_variant(v: i64, enum_id: i64, disc: i64) -> i8:
     val p = _a32_enum_ptr(v)
@@ -139,15 +145,17 @@ fn rt_enum_check_variant(v: i64, enum_id: i64, disc: i64) -> i8:
     if enum_id == 0 or id == 0 or id == enum_id:
         return 1
     0
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_is_present(v: i64) -> i8:
     if _a32_is_none(v) != 0:
         return 0
     1
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_unwrap_or_trap(v: i64) -> i64:
     val p = _a32_enum_ptr(v)
@@ -166,8 +174,9 @@ fn rt_unwrap_or_trap(v: i64) -> i64:
     if disc == A32_HASH_ERR:
         return _a32_trap()
     v
+@end
 
-@cfg(arm32)
+@when(arm32):
 @export(C)
 fn rt_numeric_contains_u64(array: i64, value: i64) -> i8:
     # Needle is raw (codegen contract); items are mixed raw / ENCODE_INT.
@@ -175,10 +184,12 @@ fn rt_numeric_contains_u64(array: i64, value: i64) -> i8:
     if p == 0:
         return 0
     val n = (rt_mmio_read_u32(p + rv_array_len_offset()) as i64)
+    val items = (rt_mmio_read_u32(p + rv_array_items_offset()) as i64)
     var i: i64 = 0
     while i < n:
-        val item = (rt_mmio_read_u64(rv_array_item_addr(p, i)) as i64)
+        val item = (rt_mmio_read_u64(rv_array_item_addr(items, i)) as i64)
         if item == value or ((item & 7) == 0 and (item >> 3) == value):
             return 1
         i = i + 1
     0
+@end

@@ -175,6 +175,36 @@ describe "the asynchronous worker with an HTTP/2 client":
                 expect("{stream_id}: {seen_by(worker, client)}").to_equal("{stream_id}: goaway 1 closed")
             )
 
+    it "does not offer WebSocket over HTTP/2, and refuses a client that tries":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS))
+            var wire: [u8] = []
+            for pass_index in 0..10:
+                turn(worker)
+                if val Ok(chunk) = client.read(65536):
+                    wire = wire + chunk
+            # Each setting has two bytes of name; 8 is SETTINGS_ENABLE_CONNECT_PROTOCOL.
+            expect(wire[3].to_i64()).to_equal(4)
+            var names: [i64] = []
+            for index in 0..wire[2].to_i64() / 6:
+                names.push(wire[9 + index * 6 + 1].to_i64())
+            expect(names.len()).to_be_greater_than(0)
+            expect(names.contains(8)).to_equal(false)
+            var block = [2, 7]
+            for byte in "CONNECT".bytes():
+                block.push(byte.to_i64())
+            block = block + [0, 9]
+            for byte in ":protocol".bytes():
+                block.push(byte.to_i64())
+            block.push(9)
+            for byte in "websocket".bytes():
+                block.push(byte.to_i64())
+            # http, /, authority "a"
+            block = block + [134, 132, 1, 1, 97]
+            client.write_all(bytes_of([0, 0, block.len(), 1, 5, 0, 0, 0, 1] + block))
+            expect(seen_by(worker, client)).to_equal("3:1")
+        )
+
     it "finishes the answer that waits for the window of a client that leaves":
         with_client(\worker, client:
             client.write_all(first_bytes(SETTINGS + request(1, "medium") + LEAVE))

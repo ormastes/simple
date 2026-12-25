@@ -1,0 +1,746 @@
+#![allow(primitive_api)] # clocks of the store, sizes and plain answers of fixed tables
+# What ssod holds per login, in tables of fixed size that are made before the
+# first request: a text in a Dict would stay allocated after its row is gone.
+#
+# Type tags of ssod in kept tables, 100 to 119; the number is part of the bytes
+# and is never used for something else:
+#   100 device requests (security/sso/device_flow_v1.spl)
+#   101 sessions   102 refresh families   103 authorization codes
+#   104 browser logins   105 known browsers of an account
+#   106 failed logins of an account   107 lines of the database image
+#   108 the signed trust bundle   109 DPoP proofs (security/sso/dpop_v1.spl)
+#   110 counts of device requests (security/sso/device_flow_v1.spl)
+#
+# The fields that a search reads come first in a form, so a walk over all rows
+# reads those and not the whole row.
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, DeviceId, PrincipalId, RealmId, SessionId}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes, KeptPut}
+use std.nogc_async_mut.net_service.kept_table.{KeptTable}
+
+val _TAG_BYTES: i64 = 3
+# Ids and digests; and names, which come from the accounts file or an admin.
+val _ID: i64 = 80
+val _NAME: i64 = 256
+val _LONG: i64 = 512
+
+# The rows of each table.
+pub struct SsodLimitsV1:
+    sessions: i64
+    families: i64
+    codes: i64
+
+# For a server that serves nobody but its caller, such as a spec.
+pub fn ssod_small_limits_v1() -> SsodLimitsV1:
+    SsodLimitsV1(sessions: 512, families: 512, codes: 512)
+
+# The memory that these tables take, all of it from the start; -1 when one of the
+# numbers cannot be a table.
+pub fn ssod_table_bytes_v1(limits: SsodLimitsV1) -> i64:
+    var total: i64 = 0
+    for size in [KeptTable.size_bytes(limits.sessions, _ID, _SESSION_BYTES), KeptTable.size_bytes(limits.families, _ID, _FAMILY_BYTES),
+            KeptTable.size_bytes(limits.codes, _ID, _CODE_BYTES), KeptTable.size_bytes(limits.sessions, _ID, _BROWSER_BYTES),
+            KeptTable.size_bytes(limits.sessions, _NAME, _KNOWN_BYTES), KeptTable.size_bytes(limits.sessions, _NAME, _FAILED_BYTES),
+            KeptTable.size_bytes(limits.sessions + limits.families + 1, _ID + _KIND, _LINE_BYTES),
+            KeptTable.size_bytes(limits.sessions + SSOD_MAX_CLIENTS_V1 + _OWN_ROWS, _NAME + _KIND, _LINE_BYTES)]:
+        if size < 0:
+            return -1
+        total = total + size
+    total
+
+# Opens a row for a search: the first field is next. False when it is not in use.
+fn _peek(table: KeptTable, row: i64) -> bool:
+    if not table.open_row(row):
+        return false
+    table.bytes.at = table.bytes.at + _TAG_BYTES
+    true
+
+fn _keys(table: KeptTable) -> [text]:
+    var keys: [text] = []
+    for row in 0..table.max_rows + 1:
+        val key = table.key_at(row)
+        if key != "":
+            keys.push(key)
+    keys
+
+# The read functions below take each field into a local of its own first: the
+# order in which the arguments of a constructor are evaluated is not promised.
+
+# ---- sessions ----
+
+pub struct SsodSessionRowV1:
+    expires_at_ms: i64
+    revoked: bool
+    policy_revision: i64
+    principal: text
+    session_id: text
+    realm: text
+    device_id: text
+    generation: i64
+    assurance: text
+
+val _SESSION_BYTES: i64 = 3 + 8 * 3 + 1 + 8 * 5 + _NAME * 3 + _ID * 2
+
+fn write_session_row(value: SsodSessionRowV1, out: KeptBytes):
+    out.tag(101, 2)    # form 09e175db
+    out.whole(value.expires_at_ms)
+    out.flag(value.revoked)
+    out.whole(value.policy_revision)
+    out.words(value.principal)
+    out.words(value.session_id)
+    out.words(value.realm)
+    out.words(value.device_id)
+    out.whole(value.generation)
+    out.words(value.assurance)
+
+fn read_session_row(source: KeptBytes) -> SsodSessionRowV1:
+    source.take_tag(101, 2)
+    val expires_at_ms = source.take_whole()
+    val revoked = source.take_flag()
+    val policy_revision = source.take_whole()
+    val principal = source.take_words()
+    val session_id = source.take_words()
+    val realm = source.take_words()
+    val device_id = source.take_words()
+    val generation = source.take_whole()
+    val assurance = source.take_words()
+    SsodSessionRowV1(expires_at_ms: expires_at_ms, revoked: revoked, principal: principal,
+        session_id: session_id, realm: realm, device_id: device_id, generation: generation,
+        policy_revision: policy_revision, assurance: assurance)
+
+# How many sessions one principal has, and the one to end for a new one: a
+# revoked one first, then the one that ends first, then the oldest.
+pub struct SsodCrowdV1:
+    count: i64
+    victim: text
+    revoked: bool
+
+# The number in "sess-<number>-<random>", which grows with every session.
+fn _number_of(id: text) -> i64:
+    val parts = id.split("-")
+    if parts.len() < 2: 0 else: parts[1].to_int() ?? 0
+
+pub class SsodSessionTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodSessionTableV1:
+        SsodSessionTableV1(rows: KeptTable.new(101, 2, max_rows, _ID, _SESSION_BYTES, \_why: ()))
+
+    pub fn contains_key(id: text) -> bool:
+        self.rows.has(id)
+
+    pub fn len() -> i64:
+        self.rows.len()
+
+    pub fn full() -> bool:
+        self.rows.len() >= self.rows.max_rows
+
+    pub fn keys() -> [text]:
+        _keys(self.rows)
+
+    # The session, a copy. Ask contains_key first: an unknown id stops the process.
+    pub fn at(id: text) -> AuthenticatedSessionV1:
+        val source = KeptBytes.over(self.rows.stored(id))
+        val row = read_session_row(source)
+        if not source.finished():
+            panic("no such session row, or a damaged one")
+        AuthenticatedSessionV1(session_id: SessionId(value: row.session_id), realm: RealmId(value: row.realm),
+            principal: PrincipalId(value: row.principal), device_id: DeviceId(value: row.device_id),
+            session_generation: row.generation, policy_revision: row.policy_revision, expires_at_ms: row.expires_at_ms,
+            revoked: row.revoked, assurance: row.assurance)
+
+    # False when the table is full or a text is too long; nothing is changed then.
+    pub me put(id: text, session: AuthenticatedSessionV1) -> bool:
+        write_session_row(SsodSessionRowV1(expires_at_ms: session.expires_at_ms, revoked: session.revoked,
+            principal: session.principal.value, session_id: session.session_id.value, realm: session.realm.value,
+            device_id: session.device_id.value, generation: session.session_generation,
+            policy_revision: session.policy_revision, assurance: session.assurance), self.rows.begin())
+        self.rows.put(id) == KeptPut.Stored
+
+    pub me remove(id: text) -> bool:
+        self.rows.remove(id)
+
+    pub me of_principal(principal: text) -> [text]:
+        val who = principal.bytes()
+        var found: [text] = []
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val _ends = self.rows.bytes.take_whole()
+                val _revoked = self.rows.bytes.take_flag()
+                val _revision = self.rows.bytes.take_whole()
+                if self.rows.bytes.take_same(who):
+                    found.push(self.rows.key_at(row))
+        found
+
+    pub me crowd(principal: text) -> SsodCrowdV1:
+        val who = principal.bytes()
+        var out = SsodCrowdV1(count: 0, victim: "", revoked: false)
+        var ends: i64 = 0
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val row_ends = self.rows.bytes.take_whole()
+                val row_revoked = self.rows.bytes.take_flag()
+                val _revision = self.rows.bytes.take_whole()
+                if self.rows.bytes.take_same(who):
+                    val id = self.rows.key_at(row)
+                    out.count = out.count + 1
+                    var sooner = row_revoked
+                    if row_revoked == out.revoked:
+                        sooner = row_ends < ends or (row_ends == ends and _number_of(id) < _number_of(out.victim))
+                    if out.victim == "" or sooner:
+                        out.victim = id
+                        out.revoked = row_revoked
+                        ends = row_ends
+        out
+
+    # The sessions that ended before `limit_ms`.
+    pub me ended(limit_ms: i64) -> [text]:
+        self._useless(limit_ms, -1)
+
+    # Those that nobody can use any more: also the revoked ones, and the ones of
+    # another policy revision than `revision`.
+    pub me unusable(now_ms: i64, revision: i64) -> [text]:
+        self._useless(now_ms, revision)
+
+    me _useless(limit_ms: i64, revision: i64) -> [text]:
+        var found: [text] = []
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val ends = self.rows.bytes.take_whole()
+                if ends < limit_ms or (revision >= 0 and (self.rows.bytes.take_flag() or self.rows.bytes.take_whole() != revision)):
+                    found.push(self.rows.key_at(row))
+        found
+
+# ---- the signed trust bundle ----
+
+pub struct SsodBundleRowV1:
+    revision: i64
+    hour: i64
+    body: text
+
+fn write_bundle_row(value: SsodBundleRowV1, out: KeptBytes):
+    out.tag(108, 1)    # form 46203e6b
+    out.whole(value.revision)
+    out.whole(value.hour)
+    out.words(value.body)
+
+fn read_bundle_row(source: KeptBytes) -> SsodBundleRowV1:
+    source.take_tag(108, 1)
+    val revision = source.take_whole()
+    val hour = source.take_whole()
+    val body = source.take_words()
+    SsodBundleRowV1(revision: revision, hour: hour, body: body)
+
+# The last bundle that was signed. Without room for it, each request signs its own.
+pub class SsodBundleKeeperV1:
+    rows: KeptTable
+
+    pub static fn new() -> SsodBundleKeeperV1:
+        SsodBundleKeeperV1(rows: KeptTable.new(108, 1, 1, 0, 4096, \_why: ()))
+
+    # "" when another one, or none, is kept.
+    pub me at(revision: i64, hour: i64) -> text:
+        if not self.rows.open(""):
+            return ""
+        val row = read_bundle_row(self.rows.bytes)
+        if row.revision == revision and row.hour == hour: row.body else: ""
+
+    pub me keep(row: SsodBundleRowV1):
+        write_bundle_row(row, self.rows.begin())
+        self.rows.put("")
+
+# ---- refresh families ----
+
+# `current_token` and `shared_part` hold digests, never the token or its part that
+# all tokens of the family share.
+pub struct RefreshFamilyRecordV1:
+    family_id: text
+    client_id: text
+    principal_id: text
+    session_id: text
+    current_token: text
+    shared_part: text
+    revoked: bool
+    generation: i64
+    scope: text
+
+val _FAMILY_BYTES: i64 = 3 + 8 + 1 + 8 * 7 + _ID * 4 + _NAME * 2 + _LONG
+
+fn write_family_row(value: RefreshFamilyRecordV1, out: KeptBytes):
+    out.tag(102, 1)    # form 62bcfbf9
+    out.words(value.session_id)
+    out.words(value.family_id)
+    out.words(value.client_id)
+    out.words(value.principal_id)
+    out.words(value.current_token)
+    out.words(value.shared_part)
+    out.flag(value.revoked)
+    out.whole(value.generation)
+    out.words(value.scope)
+
+fn read_family_row(source: KeptBytes) -> RefreshFamilyRecordV1:
+    source.take_tag(102, 1)
+    val session_id = source.take_words()
+    val family_id = source.take_words()
+    val client_id = source.take_words()
+    val principal_id = source.take_words()
+    val current_token = source.take_words()
+    val shared_part = source.take_words()
+    val revoked = source.take_flag()
+    val generation = source.take_whole()
+    val scope = source.take_words()
+    RefreshFamilyRecordV1(session_id: session_id, family_id: family_id, client_id: client_id,
+        principal_id: principal_id, current_token: current_token, shared_part: shared_part, revoked: revoked,
+        generation: generation, scope: scope)
+
+pub class SsodFamilyTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodFamilyTableV1:
+        SsodFamilyTableV1(rows: KeptTable.new(102, 1, max_rows, _ID, _FAMILY_BYTES, \_why: ()))
+
+    pub fn contains_key(id: text) -> bool:
+        self.rows.has(id)
+
+    pub fn len() -> i64:
+        self.rows.len()
+
+    pub fn full() -> bool:
+        self.rows.len() >= self.rows.max_rows
+
+    pub fn keys() -> [text]:
+        _keys(self.rows)
+
+    # A copy. Ask contains_key first, as for a session.
+    pub fn at(id: text) -> RefreshFamilyRecordV1:
+        val source = KeptBytes.over(self.rows.stored(id))
+        val row = read_family_row(source)
+        if not source.finished():
+            panic("no such family row, or a damaged one")
+        row
+
+    pub me put(id: text, family: RefreshFamilyRecordV1) -> bool:
+        write_family_row(family, self.rows.begin())
+        self.rows.put(id) == KeptPut.Stored
+
+    pub me remove(id: text) -> bool:
+        self.rows.remove(id)
+
+    pub me of_session(session_id: text) -> [text]:
+        val wanted = session_id.bytes()
+        var found: [text] = []
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row) and self.rows.bytes.take_same(wanted):
+                found.push(self.rows.key_at(row))
+        found
+
+    # Those whose session is gone.
+    pub me without_session(sessions: SsodSessionTableV1) -> [text]:
+        var found: [text] = []
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row) and not sessions.contains_key(self.rows.bytes.take_words()):
+                found.push(self.rows.key_at(row))
+        found
+
+# ---- authorization codes ----
+
+# The key is the digest of the code. `session_id` is "" until the code is used:
+# the session begins with the token exchange.
+pub struct SsodCodeRowV1:
+    number: i64
+    expires_at_sec: i64
+    used: bool
+    principal_id: text
+    client_id: text
+    redirect_uri: text
+    nonce: text
+    code_challenge: text
+    session_id: text
+    scope: text
+
+val _CODE_BYTES: i64 = 3 + 8 * 2 + 1 + 8 * 7 + _NAME * 3 + _LONG * 2 + _ID * 2
+
+fn write_code_row(value: SsodCodeRowV1, out: KeptBytes):
+    out.tag(103, 1)    # form 4eea76f9
+    out.whole(value.number)
+    out.whole(value.expires_at_sec)
+    out.flag(value.used)
+    out.words(value.principal_id)
+    out.words(value.client_id)
+    out.words(value.redirect_uri)
+    out.words(value.nonce)
+    out.words(value.code_challenge)
+    out.words(value.session_id)
+    out.words(value.scope)
+
+fn read_code_row(source: KeptBytes) -> SsodCodeRowV1:
+    source.take_tag(103, 1)
+    val number = source.take_whole()
+    val expires_at_sec = source.take_whole()
+    val used = source.take_flag()
+    val principal_id = source.take_words()
+    val client_id = source.take_words()
+    val redirect_uri = source.take_words()
+    val nonce = source.take_words()
+    val code_challenge = source.take_words()
+    val session_id = source.take_words()
+    val scope = source.take_words()
+    SsodCodeRowV1(number: number, expires_at_sec: expires_at_sec, used: used, principal_id: principal_id,
+        client_id: client_id, redirect_uri: redirect_uri, nonce: nonce, code_challenge: code_challenge,
+        session_id: session_id, scope: scope)
+
+# The unused codes that count against a new one.
+pub struct SsodOpenCodesV1:
+    all: i64
+    of_client: i64
+    of_principal: i64
+    oldest_of_principal: text
+
+pub class SsodCodeTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodCodeTableV1:
+        SsodCodeTableV1(rows: KeptTable.new(103, 1, max_rows, _ID, _CODE_BYTES, \_why: ()))
+
+    pub fn contains_key(digest: text) -> bool:
+        self.rows.has(digest)
+
+    pub fn len() -> i64:
+        self.rows.len()
+
+    pub fn full() -> bool:
+        self.rows.len() >= self.rows.max_rows
+
+    pub fn keys() -> [text]:
+        _keys(self.rows)
+
+    # A copy. Ask contains_key first, as for a session.
+    pub fn at(digest: text) -> SsodCodeRowV1:
+        val source = KeptBytes.over(self.rows.stored(digest))
+        val row = read_code_row(source)
+        if not source.finished():
+            panic("no such code row, or a damaged one")
+        row
+
+    pub me put(digest: text, code: SsodCodeRowV1) -> bool:
+        write_code_row(code, self.rows.begin())
+        self.rows.put(digest) == KeptPut.Stored
+
+    pub me remove(digest: text) -> bool:
+        self.rows.remove(digest)
+
+    # Forgets unused codes at their end, and used ones `keep_used_sec` later.
+    pub me drop_ended(now_sec: i64, keep_used_sec: i64):
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val _number = self.rows.bytes.take_whole()
+                val ends = self.rows.bytes.take_whole()
+                val used = self.rows.bytes.take_flag()
+                if now_sec >= (if used: ends + keep_used_sec else: ends):
+                    self.rows.remove(self.rows.key_at(row))
+
+    # Forgets the oldest used code, for a full table: trying it once more is then
+    # an unknown code, still refused, but does not end its session. False when
+    # there is none.
+    pub me drop_oldest_used() -> bool:
+        var oldest = ""
+        var least: i64 = 0
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val number = self.rows.bytes.take_whole()
+                val _ends = self.rows.bytes.take_whole()
+                if self.rows.bytes.take_flag() and (oldest == "" or number < least):
+                    oldest = self.rows.key_at(row)
+                    least = number
+        oldest != "" and self.rows.remove(oldest)
+
+    pub me drop_unused_of(principal: text):
+        val who = principal.bytes()
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val _number = self.rows.bytes.take_whole()
+                val _ends = self.rows.bytes.take_whole()
+                if not self.rows.bytes.take_flag() and self.rows.bytes.take_same(who):
+                    self.rows.remove(self.rows.key_at(row))
+
+    pub me open_codes(client: text, principal: text) -> SsodOpenCodesV1:
+        val who = principal.bytes()
+        val app = client.bytes()
+        var out = SsodOpenCodesV1(all: 0, of_client: 0, of_principal: 0, oldest_of_principal: "")
+        var oldest: i64 = 0
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val number = self.rows.bytes.take_whole()
+                val _ends = self.rows.bytes.take_whole()
+                if not self.rows.bytes.take_flag():
+                    val mine = self.rows.bytes.take_same(who)
+                    out.all = out.all + 1
+                    if self.rows.bytes.take_same(app):
+                        out.of_client = out.of_client + 1
+                    if mine:
+                        out.of_principal = out.of_principal + 1
+                        if out.oldest_of_principal == "" or number < oldest:
+                            out.oldest_of_principal = self.rows.key_at(row)
+                            oldest = number
+        out
+
+# ---- browser logins, known browsers, failed logins ----
+
+pub struct SsodBrowserRowV1:
+    expires_at_ms: i64
+    principal: text
+
+val _BROWSER_BYTES: i64 = 3 + 8 * 2 + _NAME
+
+fn write_browser_row(value: SsodBrowserRowV1, out: KeptBytes):
+    out.tag(104, 1)    # form 3ffbb2d0
+    out.whole(value.expires_at_ms)
+    out.words(value.principal)
+
+fn read_browser_row(source: KeptBytes) -> SsodBrowserRowV1:
+    source.take_tag(104, 1)
+    val expires_at_ms = source.take_whole()
+    val principal = source.take_words()
+    SsodBrowserRowV1(expires_at_ms: expires_at_ms, principal: principal)
+
+# Keyed by the digest of the cookie.
+pub class SsodBrowserTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodBrowserTableV1:
+        SsodBrowserTableV1(rows: KeptTable.new(104, 1, max_rows, _ID, _BROWSER_BYTES, \_why: ()))
+
+    pub fn len() -> i64:
+        self.rows.len()
+
+    pub fn full() -> bool:
+        self.rows.len() >= self.rows.max_rows
+
+    # Whose login it is, "" when it is unknown or has ended.
+    pub fn principal_of(digest: text, now_ms: i64) -> text:
+        if not self.rows.has(digest):
+            return ""
+        val source = KeptBytes.over(self.rows.stored(digest))
+        val row = read_browser_row(source)
+        if not source.finished() or now_ms >= row.expires_at_ms: "" else: row.principal
+
+    pub me put(digest: text, principal: text, expires_at_ms: i64) -> bool:
+        write_browser_row(SsodBrowserRowV1(expires_at_ms: expires_at_ms, principal: principal), self.rows.begin())
+        self.rows.put(digest) == KeptPut.Stored
+
+    pub me remove(digest: text) -> bool:
+        self.rows.remove(digest)
+
+    pub me drop_ended(now_ms: i64):
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row) and now_ms >= self.rows.bytes.take_whole():
+                self.rows.remove(self.rows.key_at(row))
+
+    pub me drop_of(principal: text):
+        val who = principal.bytes()
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val _ends = self.rows.bytes.take_whole()
+                if self.rows.bytes.take_same(who):
+                    self.rows.remove(self.rows.key_at(row))
+
+    # Ends the login of `principal` that ends first when it has `most` of them.
+    pub me make_room(principal: text, most: i64) -> bool:
+        val who = principal.bytes()
+        var count: i64 = 0
+        var first = ""
+        var first_ends: i64 = 0
+        for row in 0..self.rows.max_rows + 1:
+            if _peek(self.rows, row):
+                val ends = self.rows.bytes.take_whole()
+                if self.rows.bytes.take_same(who):
+                    count = count + 1
+                    if first == "" or ends < first_ends:
+                        first = self.rows.key_at(row)
+                        first_ends = ends
+        if count < most: false else: self.rows.remove(first)
+
+# "<digest of the cookie>:<time of its login>" for each browser, oldest first.
+pub struct SsodKnownRowV1:
+    entries: [text]
+
+val _KNOWN_BYTES: i64 = 3 + 8 + 8 * (8 + _ID + 20)
+
+fn write_known_row(value: SsodKnownRowV1, out: KeptBytes):
+    out.tag(105, 1)    # form 7b0f2161
+    out.whole(value.entries.len() as i64)
+    for entry in value.entries:
+        out.words(entry)
+
+fn read_known_row(source: KeptBytes) -> SsodKnownRowV1:
+    source.take_tag(105, 1)
+    val count = source.take_count()
+    var found: [text] = []
+    for _entry in 0..count:
+        found.push(source.take_words())
+    SsodKnownRowV1(entries: found)
+
+# Keyed by the account.
+pub class SsodKnownTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodKnownTableV1:
+        SsodKnownTableV1(rows: KeptTable.new(105, 1, max_rows, _NAME, _KNOWN_BYTES, \_why: ()))
+
+    pub fn contains_key(account: text) -> bool:
+        self.rows.has(account)
+
+    # Empty for an account without one.
+    pub fn at(account: text) -> [text]:
+        if not self.rows.has(account):
+            return []
+        val source = KeptBytes.over(self.rows.stored(account))
+        val row = read_known_row(source)
+        if source.finished(): row.entries else: []
+
+    # An empty list removes the row. False when there is no room.
+    pub me put(account: text, entries: [text]) -> bool:
+        if entries.len() == 0:
+            self.rows.remove(account)
+            return true
+        write_known_row(SsodKnownRowV1(entries: entries), self.rows.begin())
+        self.rows.put(account) == KeptPut.Stored
+
+    pub me remove(account: text) -> bool:
+        self.rows.remove(account)
+
+pub struct SsodFailedRowV1:
+    count: i64
+    since_ms: i64
+
+val _FAILED_BYTES: i64 = 3 + 8 * 2
+
+fn write_failed_row(value: SsodFailedRowV1, out: KeptBytes):
+    out.tag(106, 1)    # form 67fe3277
+    out.whole(value.count)
+    out.whole(value.since_ms)
+
+fn read_failed_row(source: KeptBytes) -> SsodFailedRowV1:
+    source.take_tag(106, 1)
+    val count = source.take_whole()
+    val since_ms = source.take_whole()
+    SsodFailedRowV1(count: count, since_ms: since_ms)
+
+pub class SsodFailedTableV1:
+    rows: KeptTable
+
+    pub static fn new(max_rows: i64) -> SsodFailedTableV1:
+        SsodFailedTableV1(rows: KeptTable.new(106, 1, max_rows, _NAME, _FAILED_BYTES, \_why: ()))
+
+    pub fn len() -> i64:
+        self.rows.len()
+
+    # Counts one more failure and returns how many there were since an hour began.
+    pub me count(account: text, now_ms: i64, hour_ms: i64) -> i64:
+        var row = SsodFailedRowV1(count: 0, since_ms: now_ms)
+        if self.rows.open(account):
+            val stored = read_failed_row(self.rows.bytes)
+            if self.rows.bytes.finished() and now_ms - stored.since_ms < hour_ms:
+                row = stored
+        row.count = row.count + 1
+        write_failed_row(row, self.rows.begin())
+        # ponytail: in a full table a further account is not counted, so its flood
+        # is not reported; the waits do not depend on this. Report under "" then.
+        if self.rows.put(account) == KeptPut.Stored: row.count else: 0
+
+# ---- the lines of the database image ----
+
+# "session/" and the like before an id, "x-device/" before a name.
+val _KIND: i64 = 16
+# The rows a server keeps beside the store: one per account with a known browser,
+# the clients, and a few of its own.
+pub val SSOD_MAX_CLIENTS_V1: i64 = 256
+val _OWN_ROWS: i64 = 8
+# The longest rows are a family and the browsers of an account.
+val _LINE_BYTES: i64 = 3 + 8 + 1536
+
+struct SsodLineRow:
+    line: text
+
+fn write_line_row(value: SsodLineRow, out: KeptBytes):
+    out.tag(107, 1)    # form 32e6e7ed
+    out.words(value.line)
+
+fn read_line_row(source: KeptBytes) -> SsodLineRow:
+    source.take_tag(107, 1)
+    val line = source.take_words()
+    SsodLineRow(line: line)
+
+# The line that each row of the database has in its image, as the last save left
+# it, so that a fold need not read the files. They hold what the rows hold, so
+# they are as secret as the tables above and the database file.
+pub class SsodLinesV1:
+    # Made before the first event and full of numbers, so the end of an event
+    # need not walk them: a server takes them out for that time (see app.ssod).
+    fixed: SsodFixedLinesV1?
+    # Rows whose number has no limit. Each change of one of them marks a whole
+    # walk, see mark_v1 of the store.
+    others: Dict<text, text>
+
+pub class SsodFixedLinesV1:
+    # The time and the numbers, sessions and refresh families.
+    rows: KeptTable
+    # What the server keeps beside the store; the keys start with "x-".
+    extra: KeptTable
+
+    # None for a row whose number has no limit.
+    fn table_of(key: text) -> KeptTable?:
+        if key.starts_with("x-"): return Some(self.extra)
+        if key == "meta" or key.starts_with("session/") or key.starts_with("family/"): return Some(self.rows)
+        None
+
+impl SsodLinesV1:
+    pub static fn new(limits: SsodLimitsV1) -> SsodLinesV1:
+        SsodLinesV1(others: {}, fixed: Some(SsodFixedLinesV1(
+            rows: KeptTable.new(107, 1, limits.sessions + limits.families + 1, _ID + _KIND, _LINE_BYTES, \_why: ()),
+            extra: KeptTable.new(107, 1, limits.sessions + SSOD_MAX_CLIENTS_V1 + _OWN_ROWS, _NAME + _KIND, _LINE_BYTES, \_why: ()))))
+
+    # False when there is no room.
+    pub me put(key: text, line: text) -> bool:
+        if val Some(fixed) = self.fixed:
+            if val Some(table) = fixed.table_of(key):
+                write_line_row(SsodLineRow(line: line), table.begin())
+                return table.put(key) == KeptPut.Stored
+            self.others[key] = line
+            return true
+        false
+
+    pub me remove(key: text):
+        if val Some(fixed) = self.fixed:
+            if val Some(table) = fixed.table_of(key):
+                table.remove(key)
+                return
+        self.others.remove(key)
+
+    # How many rows the server keeps beside the store. `fixed` is None only at the
+    # end of an event, when the store refuses to save and to fold.
+    pub fn extra_len() -> i64:
+        match self.fixed:
+            case Some(fixed): fixed.extra.len()
+            case None: 0
+
+    # Without a line that cannot be read: then their number is too small.
+    pub fn all() -> [text]:
+        var found: [text] = []
+        for key in self.others.keys(): found.push(self.others[key])
+        if val Some(fixed) = self.fixed:
+            for table in [fixed.rows, fixed.extra]:
+                for row in 0..table.max_rows + 1:
+                    if table.open_row(row):
+                        val row_line = read_line_row(table.bytes)
+                        if table.bytes.finished(): found.push(row_line.line)
+        found
+
+    pub me clear():
+        self.others = {}
+        if val Some(fixed) = self.fixed:
+            fixed.rows.clear()
+            fixed.extra.clear()
+
+export SsodLinesV1, SsodFixedLinesV1, SSOD_MAX_CLIENTS_V1
+export SsodLimitsV1, ssod_small_limits_v1, ssod_table_bytes_v1, SsodBundleRowV1, SsodBundleKeeperV1, SsodCrowdV1, SsodSessionTableV1, SsodFamilyTableV1
+export SsodCodeTableV1, SsodCodeRowV1, SsodOpenCodesV1, SsodBrowserTableV1, SsodKnownTableV1, SsodFailedTableV1, RefreshFamilyRecordV1

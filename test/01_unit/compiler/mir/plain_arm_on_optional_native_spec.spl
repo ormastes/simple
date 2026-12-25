@@ -1,0 +1,472 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/match_desugaring.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A literal, a range or a variant as a match arm on an optional value
+
+`native_plain_match_arm_on_optional_misses_2026-12-26`: on a `T?` such an arm
+takes the present, equal value. `case nil` and `case None` take the empty one,
+`_` the rest. When T has its own `None` variant, `case Own.None` is that
+variant only.
+With an arm for every variant and none for nil (`if e == nil: return` before the
+match), the match is over the value itself; an empty one stops the program.
+
+The last two programs are the nodes of the persistent map and vector, which
+stopped at the first `match node`.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val FORMS =
+    "enum Color:\n" +
+    "    Red\n" +
+    "    Green\n" +
+    "    Blue\n" +
+    "enum Shape:\n" +
+    "    Dot\n" +
+    "    Circle(i64)\n" +
+    "    Box(i64, text)\n" +
+    "enum Own:\n" +
+    "    None\n" +
+    "    Full\n" +
+    "fn t1(w: text?) -> text:\n" +
+    "    match w:\n" +
+    "        case \"a\": \"A\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn t2(w: text?) -> text:\n" +
+    "    match w:\n" +
+    "        case \"a\": \"A\"\n" +
+    "        case \"b\" | \"c\": \"BC\"\n" +
+    "        case _: \"other\"\n" +
+    "fn i1(w: i64?) -> text:\n" +
+    "    match w:\n" +
+    "        case 3: \"three\"\n" +
+    "        case 0: \"zero\"\n" +
+    "        case -1: \"minus\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn i2(w: i64?) -> text:\n" +
+    "    match w:\n" +
+    "        case 3 | 4: \"three\"\n" +
+    "        case None: \"none\"\n" +
+    "        case x: \"other\"\n" +
+    "fn i3(w: i64?, g: bool) -> text:\n" +
+    "    match w:\n" +
+    "        case 3 if g: \"guarded\"\n" +
+    "        case 1..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn f1(w: f64?) -> text:\n" +
+    "    match w:\n" +
+    "        case 2.5: \"hit\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn b1(w: bool?) -> text:\n" +
+    "    match w:\n" +
+    "        case true: \"yes\"\n" +
+    "        case false: \"no\"\n" +
+    "        case nil: \"nil\"\n" +
+    "fn c1(w: Color?) -> text:\n" +
+    "    match w:\n" +
+    "        case Red: \"red\"\n" +
+    "        case Color.Green: \"green\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn c2(w: Color?) -> text:\n" +
+    "    match w:\n" +
+    "        case Red: \"red\"\n" +
+    "        case Green | Blue: \"gb\"\n" +
+    "        case None: \"none\"\n" +
+    "fn c3(w: Color?) -> text:\n" +
+    "    if w == nil: return \"early\"\n" +
+    "    match w:\n" +
+    "        case Red: \"red\"\n" +
+    "        case Green: \"green\"\n" +
+    "        case Blue: \"blue\"\n" +
+    "fn c4(w: Color?) -> text:\n" +
+    "    match w:\n" +
+    "        case Color.Red: \"red\"\n" +
+    "        case _: \"other\"\n" +
+    "fn s1(w: Shape?) -> text:\n" +
+    "    if w == nil: return \"early\"\n" +
+    "    match w:\n" +
+    "        case Dot: \"dot\"\n" +
+    "        case Circle(r): \"circle \{r\}\"\n" +
+    "        case Box(n, t): \"box \{n\} \{t\}\"\n" +
+    "fn s2(w: Shape?) -> text:\n" +
+    "    match w:\n" +
+    "        case Circle(3): \"three\"\n" +
+    "        case Shape.Box(n, _): \"box \{n\}\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn o1(w: Own?) -> text:\n" +
+    "    match w:\n" +
+    "        case Own.None: \"own\"\n" +
+    "        case Full: \"full\"\n" +
+    "        case nil: \"nil\"\n" +
+    "fn o3(w: Own?) -> text:\n" +
+    "    match w:\n" +
+    "        case Full: \"full\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn i4(w: i64?) -> text:\n" +
+    "    match w:\n" +
+    "        case Some(3): \"three\"\n" +
+    "        case Some(1..5): \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn f2(w: f64?) -> text:\n" +
+    "    match w:\n" +
+    "        case 2.5: \"hit\"\n" +
+    "        case _: \"other\"\n" +
+    "struct Row:\n" +
+    "    c: i64?\n" +
+    "fn r1(r: Row) -> text:\n" +
+    "    match r.c:\n" +
+    "        case 3: \"three\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn half(n: i64) -> i64?:\n" +
+    "    if n % 2 == 0: return n / 2\n" +
+    "    nil\n" +
+    "fn h1(n: i64) -> text:\n" +
+    "    match half(n):\n" +
+    "        case 3: \"three\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn l1(i: i64) -> text:\n" +
+    "    val l: [i64?] = [3, nil, 4]\n" +
+    "    match l[i]:\n" +
+    "        case 3: \"three\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn stmt(w: text?) -> i64:\n" +
+    "    var n = 0\n" +
+    "    match w:\n" +
+    "        case \"a\": n = 1\n" +
+    "        case \"b\": n = 2\n" +
+    "        case _: n = 9\n" +
+    "    n\n" +
+    "fn main() -> i64:\n" +
+    "    val e: Color? = nil\n" +
+    "    val s: Shape? = nil\n" +
+    "    val o: Own? = nil\n" +
+    "    print(\"t \{t1(\"a\")\} \{t1(\"b\")\} \{t1(nil)\} \{t2(\"a\")\} \{t2(\"c\")\} \{t2(\"x\")\} \{t2(nil)\}\")\n" +
+    "    print(\"i \{i1(3)\} \{i1(0)\} \{i1(-1)\} \{i1(7)\} \{i1(nil)\} \{i2(4)\} \{i2(1)\} \{i2(nil)\}\")\n" +
+    "    print(\"g \{i3(3, true)\} \{i3(3, false)\} \{i3(9, true)\} \{i3(nil, true)\}\")\n" +
+    "    print(\"f \{f1(2.5)\} \{f1(1.0)\} \{f1(nil)\}\")\n" +
+    "    print(\"b \{b1(true)\} \{b1(false)\} \{b1(nil)\}\")\n" +
+    "    print(\"c1 \{c1(Color.Red)\} \{c1(Color.Green)\} \{c1(Color.Blue)\} \{c1(e)\}\")\n" +
+    "    print(\"c2 \{c2(Color.Red)\} \{c2(Color.Green)\} \{c2(Color.Blue)\} \{c2(e)\}\")\n" +
+    "    print(\"c3 \{c3(Color.Red)\} \{c3(Color.Green)\} \{c3(Color.Blue)\} \{c3(e)\}\")\n" +
+    "    print(\"c4 \{c4(Color.Red)\} \{c4(Color.Green)\} \{c4(e)\}\")\n" +
+    "    print(\"s1 \{s1(Shape.Dot)\} \{s1(Shape.Circle(3))\} \{s1(Shape.Box(1, \"q\"))\} \{s1(s)\}\")\n" +
+    "    print(\"s2 \{s2(Shape.Dot)\} \{s2(Shape.Circle(3))\} \{s2(Shape.Circle(4))\} \{s2(Shape.Box(1, \"q\"))\} \{s2(s)\}\")\n" +
+    "    print(\"o \{o1(Own.None)\} \{o1(Own.Full)\} \{o1(o)\} | \{o3(Own.None)\} \{o3(Own.Full)\} \{o3(o)\}\")\n" +
+    "    print(\"\{i4(3)\} \{i4(4)\} \{i4(9)\} \{i4(nil)\} | \{f2(2.5)\} \{f2(nil)\} | \{r1(Row(c: 3))\} \{r1(Row(c: nil))\} \{r1(Row(c: 5))\}\")\n" +
+    "    print(\"\{h1(6)\} \{h1(3)\} \{h1(8)\} | \{l1(0)\} \{l1(1)\} \{l1(2)\} | \{stmt(\"a\")\} \{stmt(\"b\")\} \{stmt(nil)\}\")\n" +
+    "    0\n"
+
+val FORMS_OUTPUT =
+    "t A other nil A BC other other\n" +
+    "i three zero minus other nil three other none\n" +
+    "g guarded range other nil\n" +
+    "f hit other nil\n" +
+    "b yes no nil\n" +
+    "c1 red green other nil\n" +
+    "c2 red gb gb none\n" +
+    "c3 red green blue early\n" +
+    "c4 red other other\n" +
+    "s1 dot circle 3 box 1 q early\n" +
+    "s2 other three other box 1 nil\n" +
+    "o own full nil | other full nil\n" +
+    "three range other nil | hit other | three nil other\n" +
+    "three nil other | three nil other | 1 2 9\n"
+
+val NOT_OPTIONAL =
+    "enum Grade:\n" +
+    "    None\n" +
+    "    Level(i64)\n" +
+    "fn g1(w: Grade) -> text:\n" +
+    "    match w:\n" +
+    "        case Level(1..5): \"low\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main() -> i64:\n" +
+    "    print(\"\{g1(Grade.None)\}\")\n" +
+    "    0\n"
+
+val EMPTY =
+    "enum Color:\n" +
+    "    Red\n" +
+    "    Green\n" +
+    "fn name(w: Color?) -> text:\n" +
+    "    match w:\n" +
+    "        case Red: \"red\"\n" +
+    "        case Green: \"green\"\n" +
+    "fn main() -> i64:\n" +
+    "    val e: Color? = nil\n" +
+    "    print(name(Color.Green))\n" +
+    "    print(name(e))\n" +
+    "    0\n"
+
+val MAP_MAIN =
+    "\n" +
+    "fn show(found: text?) -> text:\n" +
+    "    if val v = found: return v\n" +
+    "    \"-\"\n" +
+    "fn main() -> i64:\n" +
+    "    var root: HamtNode<text, text>? = nil\n" +
+    "    print(\"empty \{hamt_node_tag(root)\} \{hamt_node_count(root)\} \{show(hamt_get(root, \"k\", 1, 0))\}\")\n" +
+    "    for i in 0..40:\n" +
+    "        root = hamt_set(root, \"k\{i\}\", \"v\{i\}\", i * 7, 0)\n" +
+    "    root = hamt_set(root, \"same\", \"s\", 7, 0)\n" +
+    "    root = hamt_set(root, \"k3\", \"new\", 21, 0)\n" +
+    "    print(\"set \{hamt_node_tag(root)\} \{hamt_node_count(root)\} \{show(hamt_get(root, \"k1\", 7, 0))\} \{show(hamt_get(root, \"same\", 7, 0))\} \{show(hamt_get(root, \"k3\", 21, 0))\} \{show(hamt_get(root, \"k39\", 273, 0))\} \{show(hamt_get(root, \"no\", 7, 0))\}\")\n" +
+    "    for i in 0..40:\n" +
+    "        if i != 5: root = hamt_remove(root, \"k\{i\}\", i * 7, 0)\n" +
+    "    print(\"left \{hamt_node_count(root)\} \{hamt_node_entries(root).len()\} \{show(hamt_get(root, \"k5\", 35, 0))\} \{show(hamt_get(root, \"same\", 7, 0))\} \{show(hamt_get(root, \"k1\", 7, 0))\}\")\n" +
+    "    0\n"
+
+val VEC_MAIN =
+    "\n" +
+    "fn show(found: text?) -> text:\n" +
+    "    if val v = found: return v\n" +
+    "    \"-\"\n" +
+    "fn main() -> i64:\n" +
+    "    var root: RrbNode<text>? = nil\n" +
+    "    print(\"empty \{rrb_node_tag(root)\} \{rrb_count(root)\} \{show(rrb_get(root, 0, 5))\}\")\n" +
+    "    for block in 0..3:\n" +
+    "        var items: [text] = []\n" +
+    "        for i in 0..32: items.push(\"e\{block * 32 + i\}\")\n" +
+    "        root = rrb_push_tail(root, rrb_leaf(items), 5)\n" +
+    "    print(\"push \{rrb_node_tag(root)\} \{rrb_count(root)\} \{show(rrb_get(root, 0, 5))\} \{show(rrb_get(root, 70, 5))\} \{rrb_is_branch(root)\}\")\n" +
+    "    root = rrb_set(root, 70, \"changed\", 5)\n" +
+    "    print(\"set \{show(rrb_get(root, 70, 5))\} \{show(rrb_get(root, 71, 5))\}\")\n" +
+    "    if val last = rrb_rightmost_leaf(root): print(\"last \{rrb_leaf_count(last)\} \{rrb_leaf_get(last, 31)\}\")\n" +
+    "    var all: [text] = []\n" +
+    "    rrb_collect_elements(root, all)\n" +
+    "    root = rrb_pop_tail(root, 5)\n" +
+    "    print(\"pop \{rrb_count(root)\} \{show(rrb_get(root, 63, 5))\}\")\n" +
+    "    0\n"
+
+# 3 is also the word of nil, and `x.?` holds that word when x is empty.
+val THREE =
+    "struct Rec:\n" +
+    "    f: i64?\n" +
+    "fn mk(n: i64) -> i64?:\n" +
+    "    if n == 9: return nil\n" +
+    "    n\n" +
+    "fn p0(x: i64?) -> text:\n" +
+    "    match x:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn p1(x: i64?) -> text:\n" +
+    "    match x.?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn p2(x: i64?) -> text:\n" +
+    "    val v = x.?\n" +
+    "    match v:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn f0(r: Rec) -> text:\n" +
+    "    match r.f:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn f1(r: Rec) -> text:\n" +
+    "    match r.f.?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn f2(r: Rec) -> text:\n" +
+    "    val v = r.f.?\n" +
+    "    match v:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn c0(n: i64) -> text:\n" +
+    "    match mk(n):\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn c1(n: i64) -> text:\n" +
+    "    match mk(n).?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn c2(n: i64) -> text:\n" +
+    "    val v = mk(n).?\n" +
+    "    match v:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn l0(l: [i64?]) -> text:\n" +
+    "    match l[0]:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn l1(l: [i64?]) -> text:\n" +
+    "    match l[0].?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn l2(l: [i64?]) -> text:\n" +
+    "    val v = l[0].?\n" +
+    "    match v:\n" +
+    "        case 3: \"three\"\n" +
+    "        case -3: \"minus\"\n" +
+    "        case 0..5: \"range\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn only(x: i64?) -> text:\n" +
+    "    match x.?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case _: \"other\"\n" +
+    "fn only2(x: i64?) -> text:\n" +
+    "    val v = x.?\n" +
+    "    match v:\n" +
+    "        case 3: \"three\"\n" +
+    "        case _: \"other\"\n" +
+    "fn both(x: i64?) -> text:\n" +
+    "    match x.?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main() -> i64:\n" +
+    "    print(\"p0 \{p0(mk(3))\} \{p0(mk(-3))\} \{p0(mk(4))\} \{p0(mk(7))\} \{p0(mk(0))\} \{p0(mk(9))\}\")\n" +
+    "    print(\"p1 \{p1(mk(3))\} \{p1(mk(-3))\} \{p1(mk(4))\} \{p1(mk(7))\} \{p1(mk(0))\} \{p1(mk(9))\}\")\n" +
+    "    print(\"p2 \{p2(mk(3))\} \{p2(mk(-3))\} \{p2(mk(4))\} \{p2(mk(7))\} \{p2(mk(0))\} \{p2(mk(9))\}\")\n" +
+    "    print(\"only \{only(mk(3))\} \{only(mk(-3))\} \{only(mk(4))\} \{only(mk(7))\} \{only(mk(0))\} \{only(mk(9))\}\")\n" +
+    "    print(\"only2 \{only2(mk(3))\} \{only2(mk(-3))\} \{only2(mk(4))\} \{only2(mk(7))\} \{only2(mk(0))\} \{only2(mk(9))\}\")\n" +
+    "    print(\"both \{both(mk(3))\} \{both(mk(-3))\} \{both(mk(4))\} \{both(mk(7))\} \{both(mk(0))\} \{both(mk(9))\}\")\n" +
+    "    print(\"f0 \{f0(Rec(f: mk(3)))\} \{f0(Rec(f: mk(-3)))\} \{f0(Rec(f: mk(4)))\} \{f0(Rec(f: mk(7)))\} \{f0(Rec(f: mk(0)))\} \{f0(Rec(f: mk(9)))\}\")\n" +
+    "    print(\"f1 \{f1(Rec(f: mk(3)))\} \{f1(Rec(f: mk(-3)))\} \{f1(Rec(f: mk(4)))\} \{f1(Rec(f: mk(7)))\} \{f1(Rec(f: mk(0)))\} \{f1(Rec(f: mk(9)))\}\")\n" +
+    "    print(\"f2 \{f2(Rec(f: mk(3)))\} \{f2(Rec(f: mk(-3)))\} \{f2(Rec(f: mk(4)))\} \{f2(Rec(f: mk(7)))\} \{f2(Rec(f: mk(0)))\} \{f2(Rec(f: mk(9)))\}\")\n" +
+    "    print(\"c0 \{c0(3)\} \{c0(-3)\} \{c0(4)\} \{c0(7)\} \{c0(0)\} \{c0(9)\}\")\n" +
+    "    print(\"c1 \{c1(3)\} \{c1(-3)\} \{c1(4)\} \{c1(7)\} \{c1(0)\} \{c1(9)\}\")\n" +
+    "    print(\"c2 \{c2(3)\} \{c2(-3)\} \{c2(4)\} \{c2(7)\} \{c2(0)\} \{c2(9)\}\")\n" +
+    "    print(\"l0 \{l0([mk(3)])\} \{l0([mk(-3)])\} \{l0([mk(4)])\} \{l0([mk(7)])\} \{l0([mk(0)])\} \{l0([mk(9)])\}\")\n" +
+    "    print(\"l1 \{l1([mk(3)])\} \{l1([mk(-3)])\} \{l1([mk(4)])\} \{l1([mk(7)])\} \{l1([mk(0)])\} \{l1([mk(9)])\}\")\n" +
+    "    print(\"l2 \{l2([mk(3)])\} \{l2([mk(-3)])\} \{l2([mk(4)])\} \{l2([mk(7)])\} \{l2([mk(0)])\} \{l2([mk(9)])\}\")\n" +
+    "    0\n"
+
+val THREE_OUTPUT =
+    "p0 three minus range other range nil\n" +
+    "p1 three minus range other range nil\n" +
+    "p2 three minus range other range nil\n" +
+    "only three other other other other other\n" +
+    "only2 three other other other other other\n" +
+    "both three other other other other nil\n" +
+    "f0 three minus range other range nil\n" +
+    "f1 three minus range other range nil\n" +
+    "f2 three minus range other range nil\n" +
+    "c0 three minus range other range nil\n" +
+    "c1 three minus range other range nil\n" +
+    "c2 three minus range other range nil\n" +
+    "l0 three minus range other range nil\n" +
+    "l1 three minus range other range nil\n" +
+    "l2 three minus range other range nil\n"
+
+# A builtin read declares no type; the subject takes it from the list or the dictionary.
+val READS =
+    "fn number(xs: [i64]) -> text:\n" +
+    "    match xs.last().?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case _: \"other\"\n" +
+    "fn option(xs: [i64?]) -> text:\n" +
+    "    match xs.last().?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case _: \"other\"\n" +
+    "fn word(xs: [text]) -> text:\n" +
+    "    match xs.first().?:\n" +
+    "        case \"a\": \"a\"\n" +
+    "        case _: \"other\"\n" +
+    "fn half(xs: [f64]) -> text:\n" +
+    "    match xs.last().?:\n" +
+    "        case 2.5: \"half\"\n" +
+    "        case _: \"other\"\n" +
+    "fn entry(d: Dict<text, i64>) -> text:\n" +
+    "    match d.get(\"k\").?:\n" +
+    "        case 3: \"three\"\n" +
+    "        case nil: \"empty\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main() -> i64:\n" +
+    "    val d1 = \{\"k\": 3\}\n" +
+    "    val d2 = \{\"j\": 3\}\n" +
+    "    val d3 = \{\"k\": 4\}\n" +
+    "    val a = [\"a\"]\n" +
+    "    val b = [\"b\"]\n" +
+    "    print(\"number \{number([1, 3])\} \{number([])\} \{number([4])\}\")\n" +
+    "    print(\"option \{option([None, Some(3)])\} \{option([Some(3), None])\} \{option([Some(4)])\}\")\n" +
+    "    print(\"word \{word(a)\} \{word([])\} \{word(b)\}\")\n" +
+    "    print(\"half \{half([2.5])\} \{half([])\} \{half([1.5])\}\")\n" +
+    "    print(\"entry \{entry(d1)\} \{entry(d2)\} \{entry(d3)\}\")\n" +
+    "    0\n"
+
+val READS_OUTPUT =
+    "number three other other\n" +
+    "option three other other\n" +
+    "word a other other\n" +
+    "half half other other\n" +
+    "entry three empty other\n"
+
+describe "a plain match arm on an optional value":
+    if host_os() != "linux":
+        skip("takes the present value", "the link line uses Linux linker flags")
+    else:
+        it "takes the present, equal value and never nil":
+            expect(native_program_output(FORMS, "plain_arm")).to_equal(FORMS_OUTPUT)
+
+        it "tells a present 3 from an empty value":
+            expect(native_program_output(THREE, "plain_arm_three")).to_equal(THREE_OUTPUT)
+
+        it "takes the value of `xs.last().?` and of the other builtin reads":
+            expect(native_program_output(READS, "plain_arm_reads")).to_equal(READS_OUTPUT)
+
+        it "stops at an empty value that no arm takes":
+            val out = native_program_output(EMPTY, "plain_arm_empty")
+            expect(out.contains("green")).to_equal(true)
+            expect(out.contains("force unwrap failed")).to_equal(true)
+
+        it "leaves a nil arm beside a range alone when the subject is no optional":
+            # Refused so far; the variant None of the subject must not come out as nil.
+            expect(native_program_output(NOT_OPTIONAL, "plain_arm_enum").contains("nil")).to_equal(false)
+
+        it "runs the nodes of the persistent map":
+            val source = file_read("src/lib/nogc_async_immut/persistent_map/hamt_node.spl") + MAP_MAIN
+            expect(native_program_output(source, "plain_arm_map")).to_equal("empty 0 0 -\nset 2 41 v1 s new v39 -\nleft 2 2 v5 s -\n")
+
+        it "runs the nodes of the persistent vector":
+            val source = file_read("src/lib/nogc_async_immut/persistent_vec/rrb_node.spl") + VEC_MAIN
+            expect(native_program_output(source, "plain_arm_vec")).to_equal("empty 0 0 -\npush 2 96 e0 e70 true\nset changed e71\nlast 32 e95\npop 64 e63\n")

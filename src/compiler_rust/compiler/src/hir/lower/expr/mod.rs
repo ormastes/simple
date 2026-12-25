@@ -852,7 +852,10 @@ impl Lowerer {
             }
             Expr::Binary { op, left, right } => self.lower_binary(op, left, right, ctx),
             Expr::Unary { op, operand } => self.lower_unary(op, operand, ctx),
-            Expr::Call { callee, args } => self.lower_call(callee, args, ctx),
+            Expr::Call { callee, args } => {
+                let call = self.lower_call(callee, args, ctx)?;
+                Ok(self.write_back_borrowed_args(call, ctx))
+            }
             Expr::FieldAccess { receiver, field } => self.lower_field_access(receiver, field, ctx),
             Expr::TupleIndex { receiver, index } => self.lower_tuple_index(receiver, *index, ctx),
             Expr::Index { receiver, index } => self.lower_index(receiver, index, ctx),
@@ -900,7 +903,8 @@ impl Lowerer {
                 if let Some(lowered) = self.lower_trait_field_method_call(receiver, method, args, ctx)? {
                     return Ok(lowered);
                 }
-                self.lower_method_call_with_generics(receiver, method, args, generic_args, ctx)
+                let call = self.lower_method_call_with_generics(receiver, method, args, generic_args, ctx)?;
+                Ok(self.write_back_borrowed_args(call, ctx))
             }
             Expr::StructInit { name, fields, spread } => self.lower_struct_init(name, fields, spread.as_deref(), ctx),
             // Simple Math: Grid and Tensor literals (#1920-#1929)
@@ -2248,6 +2252,9 @@ impl Lowerer {
                     // while the same call in one module passed 3.0.
                     if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
                         self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
+                    }
+                    if let Some(row) = self.method_param_borrowed.get(&qualified).cloned() {
+                        self.method_param_borrowed.entry(target.clone()).or_insert(row);
                     }
                     let mut args_hir = self.lower_call_args(args, ctx)?;
                     if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))

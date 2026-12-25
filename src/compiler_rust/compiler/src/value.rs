@@ -2752,6 +2752,18 @@ impl CowEnv {
         self.scope.as_ref()?.live_owned(local_name)
     }
 
+    /// True when this frame wrote the global `local_name` and has not published
+    /// the value yet: a plain `name = value` reaches the owner's store only when
+    /// the frame calls out or returns, so until then the frame's copy is the
+    /// newest one and must not be replaced from the store. Same rule as the
+    /// identifier read (interpreter/expr/literals.rs).
+    pub fn holds_unpublished_global(&self, local_name: &str) -> bool {
+        self.has_overlay_entry(local_name)
+            && !self.is_local(local_name)
+            && !self.is_refreshed_global(local_name)
+            && self.global_binding(local_name).is_some()
+    }
+
     /// Every (local name, (owner, source)) pair this frame treats as a global
     /// alias. Materialized — O(globals) — so only for diagnostics.
     pub fn global_bindings(&self) -> Vec<(String, (Arc<str>, String))> {

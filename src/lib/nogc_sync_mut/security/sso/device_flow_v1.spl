@@ -3,6 +3,10 @@
 # Supports headless CLI login with explicit verification URI/code display,
 # bounded polling interval enforcement, explicit approval, and cancellation.
 
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes, KeptPut}
+use std.nogc_async_mut.net_service.kept_table.{KeptTable}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1, ssod_user_code_v1}
+
 pub enum DeviceAuthStatusV1:
     AuthorizationPending
     SlowDown
@@ -24,26 +28,179 @@ pub struct DeviceAuthRecordV1:
     status: DeviceAuthStatusV1
     consumed: bool
 
+# Anyone can open a request, so these bounds limit the memory, and what one caller
+# can take from the others: open requests of a caller, and rows per client and in
+# total.
+val _MAX_PER_CALLER: i64 = 8
+val _MAX_PER_CLIENT: i64 = 256
+val _MAX_TOTAL: i64 = 1024
+# An ended request still answers "expired_token" for this long.
+val _KEEP_ENDED_SEC: i64 = 60
+
+# What is kept of a request, under the digest of its device code: no code, and
+# not what only the first answer needs.
+struct DeviceRow:
+    user_digest: text
+    client_id: text
+    caller: text           # who opened it; "" when it counts for nobody
+    interval_sec: i64
+    expires_at_sec: i64
+    last_poll_sec: i64
+    state: i64
+    principal_id: text     # of an approval, or ""
+    consumed: bool
+
+val _PENDING: i64 = 0
+val _APPROVED: i64 = 1
+val _CANCELLED: i64 = 2
+val _EXPIRED: i64 = 3
+
+val _MAX_CLIENT_BYTES: i64 = 128
+val _MAX_PRINCIPAL_BYTES: i64 = 256
+val _MAX_CALLER_BYTES: i64 = 64
+# Tag, four numbers and four lengths, one flag, and the texts.
+val _MAX_ROW_BYTES: i64 = 3 + 8 * 8 + 1 + 64 + _MAX_CLIENT_BYTES + _MAX_CALLER_BYTES + _MAX_PRINCIPAL_BYTES
+
+fn write_device_row(value: DeviceRow, out: KeptBytes):
+    out.tag(100, 2)    # form 75d1f495
+    out.words(value.user_digest)
+    out.words(value.client_id)
+    out.words(value.caller)
+    out.whole(value.interval_sec)
+    out.whole(value.expires_at_sec)
+    out.whole(value.last_poll_sec)
+    out.whole(value.state)
+    out.words(value.principal_id)
+    out.flag(value.consumed)
+
+fn read_device_row(source: KeptBytes) -> DeviceRow:
+    source.take_tag(100, 2)
+    # Read in the order of the row, whatever the order of a constructor's arguments.
+    val user_digest = source.take_words()
+    val client_id = source.take_words()
+    val caller = source.take_words()
+    val interval_sec = source.take_whole()
+    val expires_at_sec = source.take_whole()
+    val last_poll_sec = source.take_whole()
+    val state = source.take_whole()
+    val principal_id = source.take_words()
+    val consumed = source.take_flag()
+    DeviceRow(user_digest: user_digest, client_id: client_id, caller: caller, interval_sec: interval_sec, expires_at_sec: expires_at_sec,
+        last_poll_sec: last_poll_sec, state: state, principal_id: principal_id, consumed: consumed)
+
+# How many rows one client, one caller or one user code has. The keys begin with
+# the kind, so none of them can stand for another.
+struct DeviceCount:
+    rows: i64
+
+fn write_device_count(value: DeviceCount, out: KeptBytes):
+    out.tag(110, 1)    # form 1db9418f
+    out.whole(value.rows)
+
+fn read_device_count(source: KeptBytes) -> DeviceCount:
+    source.take_tag(110, 1)
+    val rows = source.take_whole()
+    DeviceCount(rows: rows)
+
+fn _client_key(client_id: text) -> text: "client/" + client_id
+fn _caller_key(caller: text) -> text: "caller/" + caller
+fn _code_key(user_digest: text) -> text: "code/" + user_digest
+
+# Anyone can open a request, so its row is bytes in a table of fixed size: a text
+# in a Dict would stay allocated after the row is gone.
 pub class DeviceFlowStoreV1:
-    next_seq: i64
-    records: Dict<text, DeviceAuthRecordV1>
+    rows: KeptTable
+    counts: KeptTable
+    # No row goes before this time, so nothing is searched for before it.
+    first_end_sec: i64
 
     pub static fn new() -> DeviceFlowStoreV1:
-        DeviceFlowStoreV1(next_seq: 1, records: {})
+        DeviceFlowStoreV1(rows: KeptTable.new(100, 2, _MAX_TOTAL, 64, _MAX_ROW_BYTES, \_why: ()),
+            counts: KeptTable.new(110, 1, _MAX_TOTAL * 3, 7 + _MAX_CLIENT_BYTES, 3 + 8, \_why: ()), first_end_sec: 0)
 
+    me _count(key: text) -> i64:
+        if not self.counts.open(key):
+            return 0
+        read_device_count(self.counts.bytes).rows
+
+    me _count_by(key: text, more: i64):
+        val rows = self._count(key) + more
+        if rows <= 0:
+            self.counts.remove(key)
+        else:
+            write_device_count(DeviceCount(rows: rows), self.counts.begin())
+            self.counts.put(key)
+
+    # Every row leaves here, so that the counts stay right.
+    me _remove(key: text, row: DeviceRow):
+        if self.rows.remove(key):
+            self._count_by(_client_key(row.client_id), -1)
+            self._count_by(_code_key(row.user_digest), -1)
+            if row.caller != "":
+                self._count_by(_caller_key(row.caller), -1)
+
+    # Visits every row, but only when one of them has to go.
+    me _drop_ended(now_sec: i64):
+        if now_sec < self.first_end_sec:
+            return
+        var first: i64 = 0
+        for key in self._keys():
+            if val Some(row) = self._row(key):
+                val ends = row.expires_at_sec + _KEEP_ENDED_SEC
+                if now_sec >= ends:
+                    self._remove(key, row)
+                elif first == 0 or ends < first:
+                    first = ends
+        self.first_end_sec = first
+
+    me _at_bound(client_id: text, caller: text) -> bool:
+        self.rows.len() >= _MAX_TOTAL or self._count(_client_key(client_id)) >= _MAX_PER_CLIENT or
+            (caller != "" and self._count(_caller_key(caller)) >= _MAX_PER_CALLER)
+
+    me _put(key: text, row: DeviceRow) -> bool:
+        write_device_row(row, self.rows.begin())
+        self.rows.put(key) == KeptPut.Stored
+
+    # The row under `key`, or None.
+    me _row(key: text) -> DeviceRow?:
+        if not self.rows.open(key):
+            return None
+        val row = read_device_row(self.rows.bytes)
+        if self.rows.bytes.finished(): Some(row) else: None
+
+    # Every key in use. A number per row, so nothing may be put during the walk.
+    fn _keys() -> [text]:
+        var keys: [text] = []
+        for row in 0.._MAX_TOTAL + 1:
+            val key = self.rows.key_at(row)
+            if key != "":
+                keys.push(key)
+        keys
+
+    # `caller` is who asks, as peer_limit_key names him, or "" when nobody can
+    # tell: then only the bounds of the client and of all together hold.
     pub me begin_device_authorization(
         client_id: text,
         scope: text,
         verification_base_url: text,
         now_sec: i64,
-        ttl_sec: i64
+        ttl_sec: i64,
+        caller: text
     ) -> Result<DeviceAuthRecordV1, text>:
-        if client_id == "" or not verification_base_url.starts_with("https://"):
+        if client_id == "" or client_id.byte_len() > _MAX_CLIENT_BYTES or not verification_base_url.starts_with("https://"):
             return Err("device flow requires non-empty client_id and https verification_base_url")
-        val seq = self.next_seq
-        self.next_seq = self.next_seq + 1
-        val dc = "devcode-{seq}-{now_sec}"
-        val uc = "SMP-{1000 + seq}"
+        if ttl_sec <= 0 or now_sec < 0 or now_sec > 9223372036854775807 - _KEEP_ENDED_SEC - ttl_sec:
+            return Err("device flow expiry is out of range")
+        if caller.byte_len() > _MAX_CALLER_BYTES:
+            return Err("the name of the caller is too long")
+        self._drop_ended(now_sec)
+        if self._at_bound(client_id, caller):
+            return Err("temporarily_unavailable: too many open device requests")
+        val dc = ssod_secret_token_v1()?
+        val uc = ssod_user_code_v1()?
+        val uc_digest = ssod_secret_digest_v1(uc)
+        if self._count(_code_key(uc_digest)) > 0:
+            return Err("user_code collision; retry")
         val rec = DeviceAuthRecordV1(
             device_code: dc,
             user_code: uc,
@@ -57,29 +214,67 @@ pub class DeviceFlowStoreV1:
             status: DeviceAuthStatusV1.AuthorizationPending,
             consumed: false
         )
-        self.records[dc] = rec
+        if not self._put(ssod_secret_digest_v1(dc), DeviceRow(user_digest: uc_digest, client_id: client_id, caller: caller, interval_sec: 5,
+                expires_at_sec: rec.expires_at_sec, last_poll_sec: 0, state: _PENDING, principal_id: "", consumed: false)):
+            return Err("device request cannot be stored")
+        for key in [_client_key(client_id), _code_key(uc_digest)]:
+            self._count_by(key, 1)
+        if caller != "":
+            self._count_by(_caller_key(caller), 1)
+        val ends = rec.expires_at_sec + _KEEP_ENDED_SEC
+        if self.first_end_sec == 0 or ends < self.first_end_sec:
+            self.first_end_sec = ends
         Ok(rec)
+
+    # True when begin_device_authorization would refuse this caller for want of
+    # room; false also when it has to look for rows that have ended. Changes nothing.
+    @allow(primitive_api)  # RFC 8628 uses the existing Unix-second clock.
+    pub me is_full_v1(client_id: text, caller: text, now_sec: i64) -> bool:
+        now_sec < self.first_end_sec and self._at_bound(client_id, caller)
 
     pub me approve_user_code(user_code: text, principal_id: text, now_sec: i64) -> Result<(), text>:
         if principal_id == "":
             return Err("principal_id required to approve device code")
-        for dc in self.records.keys():
-            var rec = self.records[dc]
-            if rec.user_code == user_code:
-                if now_sec >= rec.expires_at_sec:
-                    rec.status = DeviceAuthStatusV1.Expired
-                    self.records[dc] = rec
-                    return Err("device authorization expired")
-                rec.status = DeviceAuthStatusV1.Approved(principal_id: principal_id)
-                self.records[dc] = rec
-                return Ok(())
+        val presented = ssod_secret_digest_v1(user_code)
+        for key in self._keys():
+            if val Some(found) = self._row(key):
+                if found.user_digest == presented:
+                    var row = found
+                    if now_sec >= row.expires_at_sec:
+                        row.state = _EXPIRED
+                        self._put(key, row)
+                        return Err("device authorization expired")
+                    if row.state != _PENDING:
+                        return Err("device authorization is no longer pending")
+                    row.state = _APPROVED
+                    row.principal_id = principal_id
+                    if not self._put(key, row):
+                        return Err("principal_id is too long")
+                    return Ok(())
         Err("unknown user_code")
 
+    # Forgets what `principal_id` approved and no device has fetched yet.
+    pub me drop_principal_v1(principal_id: text):
+        for key in self._keys():
+            if val Some(row) = self._row(key):
+                if row.state == _APPROVED and row.principal_id == principal_id:
+                    self._remove(key, row)
+
     pub me cancel_device_code(device_code: text):
-        if self.records.contains_key(device_code):
-            var rec = self.records[device_code]
-            rec.status = DeviceAuthStatusV1.Cancelled
-            self.records[device_code] = rec
+        val key = ssod_secret_digest_v1(device_code)
+        if val Some(found) = self._row(key):
+            var row = found
+            row.state = _CANCELLED
+            self._put(key, row)
+
+    # A login that is done is not an open request of its caller any more.
+    me _end_for_caller(key: text, done: DeviceRow):
+        if done.caller == "":
+            return
+        var row = done
+        row.caller = ""
+        if self._put(key, row):
+            self._count_by(_caller_key(done.caller), -1)
 
     # Approved preflight preserves the credential. Pending, throttled and
     # expired polls retain their ordinary state transitions.
@@ -91,44 +286,33 @@ pub class DeviceFlowStoreV1:
         self._poll_device_code(device_code, client_id, now_sec, true)
 
     me _poll_device_code(device_code: text, client_id: text, now_sec: i64, consume: bool) -> Result<text, text>:
-        if not self.records.contains_key(device_code):
-            return Err("invalid_grant: unknown device_code")
-        var rec = self.records[device_code]
-        if rec.client_id != client_id:
+        val key = ssod_secret_digest_v1(device_code)
+        var row = match self._row(key):
+            case Some(found): found
+            case None: return Err("invalid_grant: unknown device_code")
+        if row.client_id != client_id:
             return Err("unauthorized_client: client_id mismatch")
-        if rec.consumed:
+        if row.consumed:
             return Err("invalid_grant: device_code already consumed")
-        if now_sec >= rec.expires_at_sec:
-            rec.status = DeviceAuthStatusV1.Expired
-            self.records[device_code] = rec
+        if now_sec >= row.expires_at_sec:
+            row.state = _EXPIRED
+            self._put(key, row)
             return Err("expired_token")
-        if rec.last_poll_sec > 0 and (now_sec - rec.last_poll_sec) < rec.interval_sec:
-            rec.last_poll_sec = now_sec
-            rec.interval_sec = rec.interval_sec + 5
-            self.records[device_code] = rec
+        if row.last_poll_sec > 0 and (now_sec - row.last_poll_sec) < row.interval_sec:
+            row.last_poll_sec = now_sec
+            row.interval_sec = row.interval_sec + 5
+            self._put(key, row)
             return Err("slow_down")
-        if not consume:
-            match rec.status:
-                DeviceAuthStatusV1.Approved(principal_id): return Ok(principal_id)
-                _: pass_do_nothing
-        rec.last_poll_sec = now_sec
-        match rec.status:
-            DeviceAuthStatusV1.AuthorizationPending:
-                self.records[device_code] = rec
-                Err("authorization_pending")
-            DeviceAuthStatusV1.SlowDown:
-                self.records[device_code] = rec
-                Err("slow_down")
-            DeviceAuthStatusV1.Denied:
-                self.records[device_code] = rec
-                Err("access_denied")
-            DeviceAuthStatusV1.Cancelled:
-                self.records[device_code] = rec
-                Err("cancelled")
-            DeviceAuthStatusV1.Expired:
-                self.records[device_code] = rec
-                Err("expired_token")
-            DeviceAuthStatusV1.Approved(principal_id):
-                rec.consumed = true
-                self.records[device_code] = rec
-                Ok(principal_id)
+        if not consume and row.state == _APPROVED:
+            return Ok(row.principal_id)
+        row.last_poll_sec = now_sec
+        # Used up only when that is stored: a code must never work twice.
+        row.consumed = row.state == _APPROVED
+        if not self._put(key, row):
+            return Err("invalid_grant: device_code cannot be used")
+        if row.state == _APPROVED:
+            self._end_for_caller(key, row)
+            return Ok(row.principal_id)
+        if row.state == _PENDING: return Err("authorization_pending")
+        if row.state == _CANCELLED: return Err("cancelled")
+        Err("expired_token")

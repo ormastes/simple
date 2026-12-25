@@ -212,13 +212,6 @@ typedef struct {
     char       data[];
 } RuntimeString;
 
-typedef struct {
-    HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
-} RuntimeArray;
-
 #define HEAP_STRING 1
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
@@ -239,13 +232,19 @@ typedef struct {
 static char   _heap[4 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    __asm__ volatile("cli");
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("hlt");
+}
+
 void *malloc(size_t sz)
 {
+    if (sz > sizeof(_heap) - 15U) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) outb(0xF4, 0);
-    }
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -263,34 +262,31 @@ void *realloc(void *p, size_t sz)
     return n;
 }
 
+#define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+#include "../../common/boot/baremetal_arrays.h"
+
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
     return p;
 }
 
+/* The plain address of a new object, 0 when `sz` is 0. Compiled code stores the fields
+ * through it as it is. `sz` is plain too. */
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    return ENCODE_PTR(p);
+    if (sz == 0) return 0;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
+    void *p = malloc((size_t)sz);
+    __builtin_memset(p, 0, (size_t)sz);
+    return (RuntimeValue)(uintptr_t)p;
 }
 
-RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
-{
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    __builtin_memset(p, 0, bytes);
-    return ENCODE_PTR(p);
-}
+RuntimeValue rt_alloc_zeroed(RuntimeValue sz) { return rt_alloc(sz); }
 
 /* Raw (untagged) memory probes for the pure-Simple core runtime
  * (src/os/kernel/arch/x86_32/core_runtime.spl). rt_mmio_* carry tagged
@@ -2024,32 +2020,6 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
 }
 
 /* The freestanding array externs take raw capacities and indices. */
-RuntimeValue rt_array_new(RuntimeValue cap_val)
-{
-    if (cap_val > 0x100000) return NIL_VALUE;
-    uint32_t cap = cap_val < 64 ? 64 : (uint32_t)cap_val;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = cap;
-    for (uint32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
-    return ENCODE_PTR(a);
-}
-
-/* The bool-returning push ABI cannot publish a moved heap handle. */
-/* Compiled code passes the array handle of push, get and set as a 4-byte pointer. */
-int8_t rt_array_push(uintptr_t arr, RuntimeValue val)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len >= a->cap) return 0;
-    a->items[a->len++] = val;
-    return 1;
-}
-
 RuntimeValue rt_array_get(uintptr_t arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
@@ -2071,13 +2041,6 @@ int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
     return 1;
 }
 
-RuntimeValue rt_array_len(RuntimeValue arr)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    return (!a || a->hdr.type != HEAP_ARRAY) ? 0 : (RuntimeValue)a->len;
-}
-
 RuntimeValue rt_string_chars(RuntimeValue str)
 {
     RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : (RuntimeString *)0;
@@ -2090,7 +2053,7 @@ RuntimeValue rt_string_chars(RuntimeValue str)
         else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
         else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
         RuntimeValue ch = rt_string_new((uintptr_t)&s->data[i], (RuntimeValue)width);
-        if (ch == NIL_VALUE || !rt_array_push((uintptr_t)arr, ch)) return NIL_VALUE;
+        if (ch == NIL_VALUE || rt_array_push((uintptr_t)arr, ch) == NIL_VALUE) return NIL_VALUE;
         i += width;
     }
     return arr;
@@ -2100,12 +2063,14 @@ RuntimeValue rt_string_chars(RuntimeValue str)
  * 10. No-op stubs — macro-generated runtime function stubs
  * =================================================================== */
 
-#define S0(n) RuntimeValue n(void) { return 0; }
-#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; return 0; }
-#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return 0; }
-#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return 0; }
-#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; return 0; }
-#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+/* A function that has no body here must not answer: 0 would be taken for a result. */
+static __attribute__((noreturn, cold)) void not_written(const char *name);
+#define S0(n) RuntimeValue n(void) { not_written(#n); }
+#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; not_written(#n); }
+#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; not_written(#n); }
+#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; not_written(#n); }
+#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; not_written(#n); }
+#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; not_written(#n); }
 
 #define V0(n) void n(void) {}
 #define V1(n) void n(RuntimeValue a) { (void)a; }
@@ -2141,7 +2106,6 @@ S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 /* --- Array --- */
 S1(rt_array_pop)
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
-S2(rt_array_last_index_of) S2(rt_array_remove) S3(rt_array_insert)
 S1(rt_array_reverse) S1(rt_array_sort) S2(rt_array_sort_by)
 S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
@@ -2157,7 +2121,7 @@ S1(rt_map_entries) S1(rt_map_len) S1(rt_map_clear)
 S1(rt_map_clone) S2(rt_map_merge) S2(rt_map_for_each)
 
 /* --- File I/O --- */
-S1(rt_file_read) S2(rt_file_write) S1(rt_file_exists) S1(rt_file_delete)
+S1(rt_file_read) S2(rt_file_write) S1(rt_file_delete)
 S2(rt_file_append) S1(rt_file_size) S2(rt_file_copy) S2(rt_file_move)
 S2(rt_file_rename) S1(rt_file_is_dir) S1(rt_file_is_file)
 S1(rt_file_read_bytes) S2(rt_file_write_bytes) S1(rt_file_stat) S1(rt_file_realpath)
@@ -2171,7 +2135,7 @@ S0(rt_dir_cwd) S1(rt_dir_chdir) S0(rt_dir_home) S0(rt_dir_temp)
 S2(rt_process_run) S3(rt_process_run_timeout) S1(rt_process_spawn)
 S1(rt_process_kill) S1(rt_process_wait) S0(rt_process_pid)
 S1(rt_cli_get_args) S0(rt_cli_args) S0(rt_exit_code)
-S1(rt_exit) S1(rt_env_get) S2(rt_env_set) S0(rt_env_all)
+S1(rt_exit) S2(rt_env_set) S0(rt_env_all)
 
 /* --- Math --- */
 S1(rt_math_sqrt) S1(rt_math_sin) S1(rt_math_cos) S1(rt_math_tan)
@@ -2193,8 +2157,9 @@ _Bool rt_math_is_finite(double x) {
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
 /* --- Timer / Clock --- */
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 /* --- Network --- */
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
@@ -2227,13 +2192,28 @@ S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 /* --- Misc / Debug --- */
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
 #include "../../common/boot/baremetal_panic.h"
+
+static void not_written(const char *name)
+{
+    panic_begin("[PANIC] this kernel has no ");
+    serial_puts(name);
+    panic_halt();
+}
+
+/* These answer rightly without a body: nothing collects garbage, no file system of a host
+ * is there, and no environment. */
+RuntimeValue rt_gc_collect(void) { return 0; }
+RuntimeValue rt_gc_disable(void) { return 0; }
+RuntimeValue rt_gc_enable(void) { return 0; }
+RuntimeValue rt_file_exists(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_env_get(RuntimeValue name) { (void)name; return NIL_VALUE; }
 S0(rt_debug_break)
-S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
+S0(rt_gc_stats)
 S1(rt_typeof)
 
 /* --- Threading --- */
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -2446,19 +2426,30 @@ int32_t simpleos_x86_32_dispatch_int80_probe(
     return -38;
 }
 
+/* The program gets back every register but EAX, also those of the FPU and SSE, which
+ * the kernel uses for 8-byte values. */
 __attribute__((naked)) void x86_32_int80_probe_handler(void)
 {
     __asm__ volatile(
         "pusha\n\t"
+        "movl %esp, %ebx\n\t"                    /* the called function keeps EBX */
+        "subl $512, %esp\n\t"
+        "andl $-16, %esp\n\t"
+        "fxsave (%esp)\n\t"
+        "fninit\n\t"                             /* not the program's exception masks */
+        "pushl $0x1F80\n\t"
+        "ldmxcsr (%esp)\n\t"
         "pushl $0\n\t"
-        "pushl 4(%esp)\n\t"
-        "pushl 12(%esp)\n\t"
-        "pushl 32(%esp)\n\t"
-        "pushl 40(%esp)\n\t"
-        "pushl 36(%esp)\n\t"
-        "pushl 52(%esp)\n\t"
+        "pushl 0(%ebx)\n\t"
+        "pushl 4(%ebx)\n\t"
+        "pushl 20(%ebx)\n\t"
+        "pushl 24(%ebx)\n\t"
+        "pushl 16(%ebx)\n\t"
+        "pushl 28(%ebx)\n\t"
         "call simpleos_x86_32_dispatch_int80_probe\n\t"
-        "addl $28, %esp\n\t"
+        "addl $32, %esp\n\t"
+        "fxrstor (%esp)\n\t"
+        "movl %ebx, %esp\n\t"
         "movl %eax, 28(%esp)\n\t"
         "popa\n\t"
         "iret\n\t"
@@ -2997,11 +2988,12 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     return 1;
 }
 
+/* fpu_state names 512 bytes at a multiple of 16: the registers of the FPU and of SSE. */
 RuntimeValue rt_x86_32_fpu_save(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("fnsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
@@ -3009,7 +3001,7 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("frstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxrstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
