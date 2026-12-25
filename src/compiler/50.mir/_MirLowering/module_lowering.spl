@@ -162,13 +162,7 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
             if val owner = provider_symbols.get_symbol_raw(owner_symbol.id):
                 val owner_info: HirSymbol = owner
                 owner_kind = Some(owner_info.kind)
-                var bare = owner_info.name
-                val colon = bare.last_index_of("::")
-                if colon >= 0: bare = bare.substring(colon + 2)
-                val dot = bare.last_index_of(".")
-                if dot >= 0: bare = bare.substring(dot + 1)
-                owner_custom = custom_primitive_is_name(bare) or
-                    custom_primitive_underlying_type_tag_by_symbol(owner_symbol.id) >= 0
+                owner_custom = custom_primitive_tag_of_symbol_v1(provider_symbols, owner_symbol.id) >= 0
         case _: return false
     mir_method_receiver_handle_word_kind_v1(receiver.name, owner_kind, owner_custom)
 
@@ -183,15 +177,9 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
 fn mir_abi_named_param_stand_in_v1(type_: HirType, symbol_id: i64, provider_symbols: SymbolTable) -> HirType:
     if val owner = provider_symbols.get_symbol_raw(symbol_id):
         val owner_info: HirSymbol = owner
-        var bare = owner_info.name
-        val colon = bare.last_index_of("::")
-        if colon >= 0: bare = bare.substring(colon + 2)
-        val dot = bare.last_index_of(".")
-        if dot >= 0: bare = bare.substring(dot + 1)
-        val name_custom = custom_primitive_is_name(bare)
-        val symbol_tag = custom_primitive_underlying_type_tag_by_symbol(symbol_id)
-        if name_custom or symbol_tag >= 0:
-            if not name_custom or symbol_tag != custom_primitive_underlying_type_tag_by_name(bare):
+        if custom_primitive_tag_of_symbol_v1(provider_symbols, symbol_id) >= 0:
+            val symbol_tag = custom_primitive_tag_of_bound_symbol_v1(provider_symbols, symbol_id)
+            if symbol_tag < 0:
                 return type_
             if symbol_tag == TYPE_BOOL:
                 return HirType(kind: HirTypeKind.Bool, span: type_.span)
@@ -332,7 +320,7 @@ pub fn mir_dynamic_module_init_name(module_name_path: text, bootstrap_module_ind
     elif bootstrap_module_index >= 0:
         unique_name = unique_name + "_" + bootstrap_module_index.to_text()
     "__module_init_" + unique_name + "_dynamic"
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, custom_primitive_is_name}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, custom_primitive_tag_of_bound_symbol_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 
 # Import struct definitions from types module
@@ -973,6 +961,9 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         enum_runtime_id_names: {},
         lambda_bindings: {},
         lambda_capture_snapshot: {},
+        lambda_scope_body: [],
+        outside_function_body: false,
+        module_var_ids: {},
         current_has_vhdl_metadata: false,
         current_gpu_kernel_target: "",
         current_gpu_lowering_caps: gpu_kernel_lowering_caps_none(),
@@ -3187,6 +3178,7 @@ impl MirLowering:
             self.global_statics_by_id = {}
             self.global_constants_by_id = {}
             self.global_const_exprs = {}
+            self.module_var_ids = {}
             self.exact_extern_signatures = {}
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
@@ -3848,6 +3840,7 @@ impl MirLowering:
         self.global_statics_by_id = {}
         self.global_constants_by_id = {}
         self.global_const_exprs = {}
+        self.module_var_ids = {}
         val bootstrap_mode = self.ambient_bootstrap_enabled()
         val trace_enabled = mir_lower_trace_enabled()
         val bootstrap_trace = bootstrap_mode and trace_enabled
@@ -4465,6 +4458,7 @@ impl MirLowering:
                 val id = const_.symbol.id
                 if id >= 0:
                     self.global_symbol_ids[id] = true
+                    if const_.is_mutable: self.module_var_ids[id] = true
                     if hir_const_is_unit_typed(const_):
                         self.global_const_exprs[id] = HirExpr(kind: HirExprKind.UnitLit,
                             has_type_: true, type_: const_.type_, span: const_.value.span)
@@ -4855,7 +4849,7 @@ impl MirLowering:
         # A typed trait val (`val t: Tag = Alpha(..)`) converts here
         # exactly as an in-function typed let does (lower_let_stmt); a
         # no-op for every non-trait declared type.
-        val value = self.coerce_native_trait_assignment(self.lower_expr(self.list_slot_value_v1(const_.value, const_.type_)), const_.value.kind, const_.type_, const_.value.span)
+        val value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, const_.type_), const_.type_), const_.value.kind, const_.type_, const_.value.span)
         var value_type = self.lookup_local_type(value)
         # A dict initializer's SSA local is an i64 handle, but its MIR type
         # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing

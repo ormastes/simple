@@ -9,7 +9,7 @@
 # @tag:cache
 
 use std.spec
-use std.io_runtime.{dir_create_all, file_write, file_read, file_exists, file_delete}
+use std.io_runtime.{dir_create_all, dir_list_or_empty, file_write, file_read, file_exists, file_delete}
 use app.io.time_ops.{time_now_unix_micros}
 use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
@@ -19,7 +19,10 @@ use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
     file_worker_inc_source_digest_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1,
     file_worker_inc_finish_with_snapshot_v1, file_worker_inc_fast_restore_with_digest_v1,
     file_worker_inc_reuse_digest_v1, FileWorkerIncUnifiedPrepareV1,
-    file_worker_inc_prepare_unified_v1, FileWorkerIncSnapshotV1}
+    file_worker_inc_prepare_unified_v1, FileWorkerIncSnapshotV1,
+    file_worker_inc_link_ledger_path_v1, file_worker_inc_seed_link_ledger_v1}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_inputs_v1,
+    native_mir_shard_link_refused_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
     native_file_worker_deps_publish_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
@@ -448,3 +451,84 @@ describe "a build whose link failed" :
         val (path, _m) = file_worker_inc_prepare_v1(root + "/cache", "producer",
             [source], changed, "selected-root", "inventory-root", "")
         expect(path).to_equal("")
+
+fn fresh_queues(root: text, tag: text) -> [text]:
+    val mir = "{root}/{tag}-mir"
+    val hir = "{root}/{tag}-hir"
+    val _m = dir_create_all(mir)
+    val _h = dir_create_all(hir)
+    [mir, hir]
+
+fn seed(root: text, reuse_path: text, queues: [text]) -> bool:
+    file_worker_inc_seed_link_ledger_v1(root + "/cache", "producer", "selected-root", "inventory-root",
+        reuse_path, queues[0], queues[1])
+
+describe "a build with every object reusable" :
+    it "writes the ledger the link reads without a worker":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        val (reuse_path, _n) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        val queues = fresh_queues(root, "next")
+        expect(seed(root, reuse_path, queues)).to_equal(true)
+        val inputs = native_mir_shard_link_inputs_v1(queues[0], "inventory").unwrap()
+        expect(inputs.modules).to_equal(["pkg.compiled"])
+        expect(inputs.object_files).to_equal([root + "/cache/obj/" + sha256_text("pkg.compiled") + "." + sha256_text(file_read(root + "/compiled.o")) + ".o"])
+        expect(inputs.functions).to_equal(1)
+        # The finish step records the same rows again, so the start after a
+        # second failed link needs no worker either.
+        val fin = file_worker_inc_finish_v1(root + "/cache", "producer", queues[0], queues[1],
+            root + "/linked", 1, "", selected, "selected-root", "inventory-root")
+        expect(fin.reused).to_equal(1)
+        expect(fin.rebuilt).to_equal(0)
+        expect(fin.relink).to_equal(true)
+        val (again, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        expect(reused).to_equal(1)
+        expect(seed(root, again, fresh_queues(root, "third"))).to_equal(true)
+
+    it "leaves all units to the workers when the record is missing, cut or of another build":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        val (reuse_path, _n) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        val record = file_worker_inc_link_ledger_path_v1(root + "/cache")
+        val whole = file_read(record)
+        var queues = fresh_queues(root, "next")
+        for content in ["", whole.substring(0, whole.len() - 4), whole.replace("inventory-root", "other"),
+                whole.replace("producer", "other"), whole.replace(source, source + "x")]:
+            expect(file_write(record, content)).to_equal(true)
+            expect(seed(root, reuse_path, queues)).to_equal(false)
+            expect(dir_list_or_empty(queues[0])).to_equal([])
+        expect(file_delete(record)).to_equal(true)
+        expect(seed(root, reuse_path, queues)).to_equal(false)
+        expect(file_write(record, whole)).to_equal(true)
+        expect(seed(root, "", queues)).to_equal(false)
+        expect(seed(root, reuse_path, queues)).to_equal(true)
+
+    it "leaves all units to the workers when the link also needs SMF parts":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        expect(file_exists(file_worker_inc_link_ledger_path_v1(root + "/cache"))).to_equal(true)
+        val _part = file_write(root + "/mir/" + sha256_text("pkg.compiled") + ".smfpart", "part")
+        val _fin = file_worker_inc_finish_v1(root + "/cache", "producer", root + "/mir", root + "/mir",
+            root + "/linked", 0, "", selected, "selected-root", "inventory-root")
+        expect(pending_files(root).len()).to_equal(1)
+        expect(file_exists(file_worker_inc_link_ledger_path_v1(root + "/cache"))).to_equal(false)
+
+    it "drops the record when the link refuses the ledger made from it":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        val (reuse_path, _n) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        val queues = fresh_queues(root, "next")
+        expect(seed(root, reuse_path, queues)).to_equal(true)
+        expect(native_mir_shard_link_inputs_v1(queues[0], "other sources").is_err()).to_equal(true)
+        native_mir_shard_link_refused_v1(queues[0])
+        expect(seed(root, reuse_path, fresh_queues(root, "third"))).to_equal(false)
+        # A ledger that workers wrote names no record: nothing to drop.
+        native_mir_shard_link_refused_v1(root + "/mir")
