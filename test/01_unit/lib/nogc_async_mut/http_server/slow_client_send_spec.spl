@@ -1,0 +1,305 @@
+"""A client that reads slowly gets every byte of every response, in order.
+
+A socket takes only what fits in its buffer. The worker used to ignore how much
+that was: it went on as if the whole response was sent, and the client waited
+for the rest, or took the next response for it.
+
+The client is a real socket. It reads nothing until the socket is full, so the
+first send of a response of several MB is always a short one.
+
+Row: http_worker_ignores_short_sends_2026-12-25."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.http_server.send_queue.{SendQueue}
+use std.http_server.worker_owner.{OP_RECV, Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_delete, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+val BLOCK: i64 = 65536
+val BLOCKS: i64 = 96
+val ROOT = "build/test-artifacts/slow_client_send"
+
+fn block_text(index: i64) -> text:
+    """64 KiB that differ from every other block."""
+    val mark = "{100000 + index}"
+    mark + "abcdefghij".repeat(6552) + "0123456789"
+
+fn big_text() -> text:
+    var blocks: [text] = []
+    var i = 0
+    while i < BLOCKS:
+        blocks.push(block_text(i))
+        i = i + 1
+    blocks.join("")
+
+fn answer(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    if request.path == "/app/text":
+        return default_response_data(200, "OK", big_text())
+    if request.path == "/app/bytes":
+        var binary = default_response_data(200, "OK", "")
+        binary.body_bytes = big_text().bytes()
+        return binary
+    if request.path == "/app/chunked":
+        var chunked = default_response_data(200, "OK", "600000\r\n" + big_text() + "\r\n0\r\n\r\n")
+        chunked.chunked = true
+        chunked.headers = [("Transfer-Encoding", "chunked")]
+        return chunked
+    default_response_data(200, "OK", "small " + request.path)
+
+fn location(pattern: text, handler: text) -> LocationConfig:
+    LocationConfig(pattern: pattern, match_type: "prefix", handler_type: handler, root: ROOT, proxy_pass: "", middlewares: [])
+
+fn free_address() -> text:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val address = listener.local_addr().unwrap()
+    listener.close()
+    address
+
+fn with_client(check: fn(Worker, TcpStream)):
+    """Runs `check` with a worker that has accepted the client."""
+    var config = default_server_config()
+    config.listen_addr = free_address()
+    var registry = HandlerRegistry.new()
+    registry.register("app", answer)
+    val router = AsyncRouter.new([location("/app", "app"), location("/", "static")])
+    match Worker.create(0, config, router, build_default_pipeline(), registry, channel_new(), None):
+        Ok(created):
+            var worker = created
+            worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+            val client = TcpStream.connect(config.listen_addr).unwrap()
+            client.set_read_timeout(20)
+            turn(worker)
+            check(worker, client)
+            client.close()
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    var ids: [i64] = []
+    var i = 0
+    while i < count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+        i = i + 1
+
+fn fill(worker: Worker):
+    """Lets the worker send until the socket of the client is full."""
+    var passes = 0
+    while passes < 40:
+        turn(worker)
+        passes = passes + 1
+    # Else the first send was not a short one, and the case shows nothing.
+    expect(worker.send_queues.len()).to_equal(1)
+
+fn fill_until_closed(worker: Worker):
+    var passes = 0
+    while passes < 200 and worker.connections.len() > 0:
+        turn(worker)
+        passes = passes + 1
+
+fn only_fd(worker: Worker) -> i64:
+    worker.send_queues.keys()[0]
+
+fn ask(client: TcpStream, paths: [text]):
+    var wire = ""
+    for path in paths:
+        wire = wire + "GET {path} HTTP/1.1\r\nHost: a\r\n\r\n"
+    client.write_all(wire.bytes())
+
+fn read_slowly(worker: Worker, client: TcpStream) -> text:
+    """What arrives, until nothing has come for a while."""
+    var parts: [text] = []
+    var silent = 0
+    while silent < 12:
+        turn(worker)
+        match client.read(BLOCK):
+            Ok(bytes):
+                if bytes.len() == 0:
+                    parts.push("<closed>")
+                    break
+                parts.push(bytes_to_text_checked(bytes).unwrap_or("<not text>"))
+                silent = 0
+            Err(_): silent = silent + 1
+    parts.join("")
+
+fn verdict(wire: text, start: text, body: text, tail: text) -> text:
+    """"whole", or where the wire stops being a response with this body and tail."""
+    val head_end = wire.index_of("\r\n\r\n") ?? -1
+    if not wire.starts_with(start) or head_end < 0:
+        return "no head"
+    val rest = wire.slice(head_end + 4, wire.len())
+    if not rest.starts_with(body):
+        return "{rest.len()} bytes after the head, which are not the {body.len()} of the body"
+    val after = rest.slice(body.len(), rest.len())
+    if tail == "" and after == "" or tail != "" and after.starts_with("HTTP/1.1 200 OK") and after.ends_with(tail):
+        return "whole"
+    "after the body: " + after.slice(0, if after.len() > 80: 80 else: after.len())
+
+describe "a worker and a client that reads slowly":
+    it "sends the whole text response, and the pipelined one after it":
+        with_client(\w, client:
+            ask(client, ["/app/text", "/app/next"])
+            fill(w)
+            expect(verdict(read_slowly(w, client), "HTTP/1.1 200 OK", big_text(), "small /app/next")).to_equal("whole")
+        )
+
+    it "sends the whole binary response, and keeps the connection":
+        with_client(\w, client:
+            ask(client, ["/app/bytes"])
+            fill(w)
+            expect(verdict(read_slowly(w, client), "HTTP/1.1 200 OK", big_text(), "")).to_equal("whole")
+            ask(client, ["/app/again"])
+            expect(read_slowly(w, client).ends_with("small /app/again")).to_equal(true)
+        )
+
+    it "sends every chunk of a chunked response":
+        with_client(\w, client:
+            ask(client, ["/app/chunked", "/app/next"])
+            fill(w)
+            expect(verdict(read_slowly(w, client), "HTTP/1.1 200 OK", "600000\r\n" + big_text() + "\r\n0\r\n\r\n", "small /app/next")).to_equal("whole")
+        )
+
+    it "sends a whole static file":
+        dir_create_all(ROOT)
+        file_write_bytes(ROOT + "/big.txt", big_text().bytes())
+        with_client(\w, client:
+            ask(client, ["/big.txt", "/app/next"])
+            fill(w)
+            expect(verdict(read_slowly(w, client), "HTTP/1.1 200 OK", big_text(), "small /app/next")).to_equal("whole")
+        )
+        file_delete(ROOT + "/big.txt")
+
+    it "closes when the file changes while it is sent, and answers nothing after it":
+        dir_create_all(ROOT)
+        file_write_bytes(ROOT + "/changed.txt", big_text().bytes())
+        with_client(\w, client:
+            ask(client, ["/changed.txt", "/app/next"])
+            fill(w)
+            file_write_bytes(ROOT + "/changed.txt", "short".bytes())
+            val wire = read_slowly(w, client)
+            expect(wire.ends_with("<closed>")).to_equal(true)
+            expect(wire.contains("small /app/next")).to_equal(false)
+            expect(w.connections.len()).to_equal(0)
+        )
+        file_delete(ROOT + "/changed.txt")
+
+    it "closes when another answer comes while a file is sent":
+        dir_create_all(ROOT)
+        file_write_bytes(ROOT + "/big.txt", big_text().bytes())
+        with_client(\w, client:
+            ask(client, ["/big.txt"])
+            fill(w)
+            w._send_bytes(only_fd(w), "between".bytes(), false, 0)
+            expect(w.connections.len()).to_equal(0)
+            expect(read_slowly(w, client).contains("between")).to_equal(false)
+        )
+        file_delete(ROOT + "/big.txt")
+
+    it "forgets the rest when the client goes away":
+        with_client(\w, client:
+            ask(client, ["/app/text"])
+            fill(w)
+            client.close()
+            fill_until_closed(w)
+            expect(w.connections.len()).to_equal(0)
+            expect(w.send_queues.len()).to_equal(0)
+            expect(w.op_to_fd.len()).to_equal(0)
+        )
+
+    it "closes a client that takes nothing for the write timeout, and only that one":
+        with_client(\w, client:
+            ask(client, ["/app/text"])
+            fill(w)
+            val fd = only_fd(w)
+            val progress = w.send_queues[fd].progress_at
+            w.config.write_timeout_ms = 60000
+            # The idle timeout is for connections without a response.
+            w.config.idle_timeout_ms = 1000
+            w.reap_expired(progress + 60000)
+            expect(w.connections.len()).to_equal(1)
+            w.reap_expired(progress + 60001)
+            expect(w.connections.len()).to_equal(0)
+            expect(w.send_queues.len()).to_equal(0)
+        )
+
+    it "does not read more HTTP/2 requests while answers wait":
+        with_client(\w, client:
+            ask(client, ["/app/text"])
+            fill(w)
+            val fd = only_fd(w)
+            w.connections.remove(fd)
+            w.h2_connections[fd] = H2Connection.new(fd, "127.0.0.1", current_time_ms())
+            w._send_bytes(fd, "last".bytes(), false, current_time_ms())
+            fill(w)
+            expect(w.op_type.values().contains(OP_RECV)).to_equal(false)
+            expect(read_slowly(w, client).ends_with("0123456789last")).to_equal(true)
+            expect(w.op_type.values().contains(OP_RECV)).to_equal(true)
+        )
+
+    it "sends the rest of sealed records as they are":
+        with_client(\w, client:
+            ask(client, ["/app/text"])
+            fill(w)
+            val fd = only_fd(w)
+            w.driver.cancel_fd(fd)
+            w.send_queues.remove(fd)
+            w.tls_sessions[fd] = TlsSessionState(keys: TlsSessionKeys(client_write_key: "client-key-16-by", server_write_key: "server-key-16-by",
+                client_write_iv: "csal", server_write_iv: "ssal", client_write_mac_key: "", server_write_mac_key: ""),
+                cipher_suite: 156, client_seq: 1, server_seq: 1)
+            w._send_bytes(fd, "secret".bytes(), false, 0)
+            val records = w.send_queues[fd].buffers[0]
+            w._finish_send(fd, 5, 0)
+            expect(w.send_queues[fd].buffers[0]).to_equal(records)
+            expect(w.send_queues[fd].sent).to_equal(5)
+            expect(w.tls_sessions[fd].server_seq).to_equal(2)
+        )
+
+describe "the bytes that a socket has not taken":
+    it "go out in order, a large rest in pieces":
+        var queue = SendQueue.of([1, 2, 3], 0)
+        queue.add([4, 5])
+        expect(queue.next_length()).to_equal(3)
+        expect(queue.took(2, 0)).to_equal(true)
+        expect(queue.next_length()).to_equal(1)
+        expect(queue.took(1, 0)).to_equal(true)
+        expect(queue.buffers).to_equal([[4, 5]])
+        expect(queue.took(2, 0)).to_equal(true)
+        expect(queue.is_done()).to_equal(true)
+        var large = SendQueue.of(big_text().bytes(), 0)
+        expect(large.next_length()).to_equal(BLOCK * BLOCKS)
+        expect(large.took(1, 0)).to_equal(true)
+        expect(large.next_length()).to_equal(262144)
+
+    it "are lost when the socket takes nothing or fails":
+        var queue = SendQueue.of([1, 2, 3], 0)
+        expect(queue.took(0, 0)).to_equal(false)
+        expect(queue.took(-1, 0)).to_equal(false)
+
+    it "wait while the client takes some, but not for ever":
+        var queue = SendQueue.of([1, 2, 3, 4, 5, 6, 7, 8], 0)
+        queue.took(1, 900)
+        expect(queue.is_stalled(1900, 1000)).to_equal(false)
+        expect(queue.is_stalled(1901, 1000)).to_equal(true)
+        queue.took(1, 1800)
+        queue.took(1, 2000)
+        expect(queue.is_stalled(2008, 1000)).to_equal(false)
+        expect(queue.is_stalled(2009, 1000)).to_equal(true)
+        expect(queue.is_stalled(999999, 0)).to_equal(false)

@@ -1,5 +1,7 @@
 # Held Stage 2 / Stage 3 Switch: `text[i]` -> `char` Compiler Codegen (`text_index_char_compiler_codegen_switch_held_2026-11-03`)
 
+**Status:** OPEN: the switch is not written. The order of work was decided on 2026-12-23 and is in the blocker of the bug row.
+
 - **Bug ID:** `text_index_char_compiler_codegen_switch_held_2026-11-03`
 - **Severity:** `P1`
 - **Status:** `wait-verify` (2026-12-08 ARM64: `text_index_char_switch_readiness_spec.spl` 6/6, `text_index_ruby_semantics_spec.spl` 13/13, `char_int_context_spec.spl` 16/16 PASS; final `50.mir` `Opaque("str")` -> `Char` switch and `eval_builtins.spl:54,63` intentionally held pending Stage 3 completion)

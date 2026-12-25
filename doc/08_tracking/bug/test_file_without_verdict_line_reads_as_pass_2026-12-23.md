@@ -45,3 +45,9 @@ calls a file skipped: a file whose examples are all skipped is reported as faile
 
 In rc.78 the fixture itself stops with "unbound extern function: rt_exit", so the early end with code 0 was not seen
 there.
+
+## 2026-12-25: closed for a self-hosted child, open for the Rust seed
+
+The interpreter now binds `exit`, which would have made this false pass real for a self-hosted child. The run command
+therefore ends a spec that calls `exit(0)` early with status 1 (`_cli_spec_run_verdict`), and the runner counts it as
+failed without asking for the line. Step 2 is still needed for a child that is the Rust seed.

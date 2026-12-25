@@ -21,6 +21,7 @@ use std.nogc_async_mut.io.tcp_backend.{
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.connection.{Connection}
+use std.http_server.send_queue.{SendQueue}
 use std.http_server.shared.{parse_http_request, serialize_http_response}
 use std.http_server.types.{ConnectionAction, HttpRequestData, default_server_config}
 
@@ -190,9 +191,9 @@ impl HttpServer:
         var headers: Dict<text, text> = {}
         for pair in request_data.headers:
             headers[pair.0] = pair.1
-        var request = HttpRequest.create(request_data.method, request_data.path,
-                                         headers, request_data.body, request_data.query)
-        request.body_bytes = request_data.body_bytes
+        val request = HttpRequest(method: request_data.method, path: request_data.path, headers: headers,
+                                  body: request_data.body, query: request_data.query,
+                                  body_bytes: request_data.body_bytes)
         val handler = self.handler_fn ?? default_handler
         val response = handler(request)
         var out_headers: [(text, text)] = []
@@ -230,7 +231,10 @@ impl HttpServer:
         var op_is_recv: Dict<i64, bool> = {}
         # Connections whose request has not arrived completely.
         var reading: Dict<i64, Connection> = {}
+        # Answers that the client has not taken completely.
+        var sending: Dict<i64, SendQueue> = {}
         val read_timeout_ms = default_server_config().read_timeout_ms
+        val write_timeout_ms = default_server_config().write_timeout_ms
 
         while running:
             driver.flush()
@@ -248,7 +252,7 @@ impl HttpServer:
                         tcp_backend_set_nonblocking(client_fd, true)
                         tcp_backend_set_nodelay(client_fd, true)
                         reading[client_fd] = Connection.new(client_fd, "", current_time_ms())
-                        val recv_op = driver.submit_recv(client_fd, 8192)
+                        val recv_op = driver.submit_recv_raw(client_fd, 8192)
                         op_to_fd[recv_op] = client_fd
                         op_is_recv[recv_op] = true
                 else:
@@ -276,7 +280,7 @@ impl HttpServer:
                                         answer = error_response_text(status, message)
                                     _: ()
                             if more:
-                                val next_op = driver.submit_recv(fd, 8192)
+                                val next_op = driver.submit_recv_raw(fd, 8192)
                                 op_to_fd[next_op] = fd
                                 op_is_recv[next_op] = true
                             else:
@@ -284,18 +288,30 @@ impl HttpServer:
                                 if answer == "":
                                     tcp_backend_close(fd)
                                 else:
-                                    val send_op = driver.submit_send(fd, answer)
+                                    val queue = SendQueue.of(answer.bytes(), current_time_ms())
+                                    val send_op = driver.submit_send_span(fd, queue.buffers[0], 0, queue.next_length())
+                                    sending[fd] = queue
                                     op_to_fd[send_op] = fd
                                     op_is_recv[send_op] = false
                         else:
-                            tcp_backend_close(fd)
+                            var queue = sending[fd]
+                            sending.remove(fd)
+                            if queue.took(result, current_time_ms()) and not queue.is_done():
+                                val rest_op = driver.submit_send_span(fd, queue.buffers[0], queue.sent, queue.next_length())
+                                sending[fd] = queue
+                                op_to_fd[rest_op] = fd
+                                op_is_recv[rest_op] = false
+                            else:
+                                tcp_backend_close(fd)
                 idx = idx + 1
 
             val now = current_time_ms()
             for op_id in op_to_fd.keys():
                 val fd = op_to_fd[op_id]
-                if reading.contains_key(fd) and reading[fd].is_read_timeout(now, read_timeout_ms):
+                if (reading.contains_key(fd) and reading[fd].is_read_timeout(now, read_timeout_ms) or
+                    sending.contains_key(fd) and sending[fd].is_stalled(now, write_timeout_ms)):
                     val _cancelled = driver.cancel(op_id)
+                    sending.remove(fd)
                     op_to_fd.remove(op_id)
                     op_is_recv.remove(op_id)
                     reading.remove(fd)

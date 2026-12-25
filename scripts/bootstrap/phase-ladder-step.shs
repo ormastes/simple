@@ -89,11 +89,17 @@ have=$1 have_dir=${2:-}
 # seed: hosted runners were OOM-killed at the seed thread count (run
 # 40075571655, phase 2). Builds by a handed-over phase use this count.
 selfhost_threads=${PHASE_LADDER_SELFHOST_THREADS:-2}
+# <binary> [<source-dir>...]: call before running a binary for the first time.
+place_libunwind() {
+  [ "$platform" != windows-x86_64 ] || sh scripts/bootstrap/lib/place-libunwind.shs "$@"
+}
 emit() { # <phase> <binary> <climbed>
   dest=$out_dir/$platform-p$1
   mkdir -p "$dest"
   cp "$2" "$dest/simple$exe"
   chmod +x "$dest/simple$exe"
+  # The DLL this binary was checked with, or came with, is next to it.
+  place_libunwind "$dest/simple$exe" "$(dirname "$2")" || { rm -rf "$dest"; exit 1; }
   echo "$1" > "$dest/PHASE"
   { echo "phase=$1"; echo "climbed=$3"; } >> "${GITHUB_OUTPUT:-/dev/null}"
   echo "phase-ladder: $platform phase $1 (climbed=$3) -> $dest"
@@ -106,6 +112,9 @@ build_essentials() {
   ess=$(cd "$2" && pwd)/essentials
   mkdir -p "$ess"
   : > "$ess/STATUS"
+  # The essentials are linked by the same toolchain as the compiler.
+  dll=$(dirname "$compiler_bin")/libunwind.dll
+  [ ! -f "$dll" ] || cp "$dll" "$ess/"
   ok=0 total=0
   for spec in simple_cli:src/app/cli/main.spl \
               simple_test_runner:src/app/test_runner_new/main.spl \
@@ -227,6 +236,7 @@ if [ "$have" -gt 0 ]; then
   mkdir -p "build/bootstrap/stage$have"
   cp "$have_dir/simple$exe" "build/bootstrap/stage$have/simple$exe"
   chmod +x "build/bootstrap/stage$have/simple$exe"
+  place_libunwind "build/bootstrap/stage$have/simple$exe" "$have_dir"
 fi
 # build-next-phase-ci.shs only runs a pure-Simple compiler (local handoff or
 # released RC), never the Rust seed, so always pass the memory-sized
@@ -286,6 +296,7 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=$ladder_compiler sh scripts/bootstrap/build-next-
   esac
   git rev-parse HEAD > "$evidence_root/source-revision.txt"
   git show HEAD:config/bootstrap.sdn > "$evidence_root/bootstrap.sdn"
+  place_libunwind "src/compiler_rust/target/bootstrap/simple$exe"
   # The seed was just built above. Run the canonical readiness owner before
   # compiling Simple sources; report the redundant Cargo check as skipped.
   # This receipt is bootstrap preflight evidence, not phase admission.
@@ -347,6 +358,7 @@ retain_rejected_candidate() {
 }
 rm -rf "$probe" && mkdir -p "$probe"
 printf 'fn main():\n    print "phase-ladder-%s-ok"\n' "$next" > "$probe/hello.spl"
+place_libunwind "$bin"
 "./$bin" --version
 # SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 (call site only): Hello proves the new compiler builds
 # and runs a program, not the per-file pool. The pool admits >= 2 workers at a
@@ -373,6 +385,7 @@ if ! SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
   echo "phase-ladder: phase $next hello build failed" >&2
   exit 1
 fi
+place_libunwind "$probe/hello$exe"
 # POSIX sh has no pipefail: piping Hello to grep would hide its native exit
 # status and admit a program which prints the marker before failing. Preserve
 # the run independently and accept only the complete expected line.
