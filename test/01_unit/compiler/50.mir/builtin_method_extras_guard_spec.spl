@@ -14,8 +14,8 @@ Review findings on `_MirLoweringExpr/builtin_method_extras.spl`:
   return a value.
 - `reduce` rejects an accumulator whose numeric kind differs from the element
   kind instead of folding f64 elements through an i64 accumulator.
-- Packed `[u8]` / `[u64]` arrays hold RAW slots: the decoding lowerings reject
-  them; `reversed` / `index_of` / `sorted` go to the runtime, which handles the
+- Packed `[u8]` / `[u64]` arrays hold RAW slots: `find` and `reduce` read a
+  `[u8]` as raw bytes, the other decoding lowerings reject them; `reversed` / `index_of` / `sorted` go to the runtime, which handles the
   packed layouts itself.
 """
 
@@ -214,7 +214,8 @@ describe "native length calls preserve their declared owner":
         val lowered = guard_lower("fn g(items: [i64], label: text) -> i64:\n    items.len() + label.len()\n")
         expect(lowered.fatal.len()).to_equal(0)
         expect(guard_has(lowered.callees, "rt_array_len")).to_equal(true)
-        expect(guard_has(lowered.callees, "rt_string_len")).to_equal(true)
+        # `len` of a text counts characters.
+        expect(guard_has(lowered.callees, "rt_string_char_count")).to_equal(true)
 
 describe "builtin method extras: a user method is never hijacked":
     it "abs":
@@ -372,10 +373,11 @@ describe "builtin method extras: every rejection is fatal and leaves a panic pla
         expect(guard_has(low.callees, "rt_panic")).to_equal(true)
         expect(guard_has(low.callees, "rt_array_sorted")).to_equal(false)
 
-    it "find() with an unknown element type":
+    it "find() after filter() knows the element type":
         val low = guard_lower("fn f(xs: [text]) -> i64:\n    val kept = xs.filter(\\t: t.len() > 0)\n    val a = kept.find(\\t: t == \"a\") ?? \"\"\n    a.len()\n")
-        expect(guard_fatal_with(low, "element type is not statically known")).to_equal(true)
-        expect(guard_has(low.callees, "rt_panic")).to_equal(true)
+        expect(low.messages.len()).to_equal(0)
+        expect(guard_has(low.labels, "find_hit")).to_equal(true)
+        expect(guard_has(low.callees, "rt_panic")).to_equal(false)
 
     it "a comprehension over a dict":
         val low = guard_lower("fn f(d: Dict<text, i64>) -> i64:\n    val a = [k.len() for k in d]\n    a.len()\n")
@@ -520,13 +522,15 @@ describe "builtin method extras: reduce accumulator kind":
         expect(guard_has(low.labels, "reduce_body")).to_equal(true)
 
 describe "builtin method extras: packed [u8] / [u64] arrays":
-    it "find / reduce / enumerate on [u8] are rejected (raw byte slots)":
+    it "find and reduce on [u8] read raw bytes, enumerate is rejected":
         val found = guard_lower("fn f(bs: [u8]) -> i64:\n    val a = bs.find(\\b: b == 1)\n    0\n")
-        expect(guard_fatal_with(found, "packed")).to_equal(true)
-        expect(guard_has(found.labels, "find_hit")).to_equal(false)
+        expect(found.messages.len()).to_equal(0)
+        expect(guard_has(found.callees, "rt_bytes_u8_at")).to_equal(true)
+        expect(guard_has(found.labels, "find_hit")).to_equal(true)
         val folded = guard_lower("fn f(bs: [u8]) -> i64:\n    bs.reduce(0, \\acc, b: acc + 1)\n")
-        expect(guard_fatal_with(folded, "packed")).to_equal(true)
-        expect(guard_has(folded.labels, "reduce_body")).to_equal(false)
+        expect(folded.messages.len()).to_equal(0)
+        expect(guard_has(folded.callees, "rt_bytes_u8_at")).to_equal(true)
+        expect(guard_has(folded.labels, "reduce_body")).to_equal(true)
         val listed = guard_lower("fn f(bs: [u8]) -> i64:\n    var s = 0\n    for (i, b) in bs.enumerate():\n        s = s + i\n    s\n")
         expect(guard_fatal_with(listed, "packed")).to_equal(true)
         expect(guard_has(listed.callees, "rt_array_enumerate")).to_equal(false)
