@@ -267,6 +267,86 @@ pub(crate) fn wrap_narrow_unsigned_arith<M: Module>(
     }
 }
 
+/// The vregs of `func` that hold an integer literal: the dest of a `ConstInt`
+/// or a `Copy` of one (an inlined `-> u64` body returns its literal through a
+/// copy). A vreg with any other definition is left out. Keyed on MIR, not on
+/// Cranelift `iconst`, because a local read in the same block hands back its
+/// defining value. `Neg` is not followed: `-1` is a signed value, and an
+/// inlined `a: i64` parameter bound to it must take the mixed-sign path.
+pub(crate) fn literal_int_vregs(func: &crate::mir::MirFunction) -> std::collections::HashSet<VReg> {
+    use crate::mir::MirInst;
+    let mut literal = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    let mut copies: Vec<(VReg, VReg)> = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            match inst {
+                MirInst::ConstInt { dest, .. } => {
+                    literal.insert(*dest);
+                }
+                MirInst::Copy { dest, src } => copies.push((*dest, *src)),
+                _ => other.extend(inst.defs()),
+            }
+        }
+    }
+    // A vreg with any non-literal definition is out before copies spread.
+    literal.retain(|v| !other.contains(v));
+    // A copy can come before the definition it reads in block order.
+    loop {
+        let before = literal.len();
+        for (dest, src) in &copies {
+            if literal.contains(src) {
+                literal.insert(*dest);
+            }
+        }
+        if literal.len() == before {
+            break;
+        }
+    }
+    for (dest, src) in &copies {
+        if !literal.contains(src) {
+            other.insert(*dest);
+        }
+    }
+    literal.retain(|v| !other.contains(v));
+    literal
+}
+
+/// `==` / `!=` of a non-literal signed integer and an unsigned one compare by
+/// value: a negative signed side equals no unsigned value, even when the bit
+/// patterns match (`-1 == 18446744073709551615u64` is false).
+/// Bug: doc/08_tracking/bug/selfhosted_u64_divide_and_order_signed_2026-12-23.md
+fn compile_mixed_sign_equality<M: Module>(
+    ctx: &InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    is_eq: bool,
+    pre_lhs: cranelift_codegen::ir::Value,
+    pre_rhs: cranelift_codegen::ir::Value,
+    left_vreg: VReg,
+    right_vreg: VReg,
+) -> Option<cranelift_codegen::ir::Value> {
+    let lhs_signed = vreg_is_signed(ctx, left_vreg);
+    let rhs_signed = vreg_is_signed(ctx, right_vreg);
+    let signed_lhs = lhs_signed == Some(true) && rhs_signed == Some(false) && !ctx.literal_vregs.contains(&left_vreg);
+    let signed_rhs = lhs_signed == Some(false) && rhs_signed == Some(true) && !ctx.literal_vregs.contains(&right_vreg);
+    if !(signed_lhs || signed_rhs) {
+        return None;
+    }
+    let lhs = ensure_i64_typed(builder, pre_lhs, Some(signed_lhs));
+    let rhs = ensure_i64_typed(builder, pre_rhs, Some(signed_rhs));
+    let signed_side = if signed_lhs { lhs } else { rhs };
+    let cmp_i8 = if is_eq {
+        let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let non_neg = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, signed_side, 0);
+        builder.ins().band(non_neg, same)
+    } else {
+        let differ = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
+        let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, signed_side, 0);
+        builder.ins().bor(neg, differ)
+    };
+    Some(ensure_i64(builder, cmp_i8))
+}
+
 pub(crate) fn compile_binop<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -566,7 +646,49 @@ pub(crate) fn compile_binop<M: Module>(
                 // Native integer comparison. Works correctly for raw untagged
                 // integers (which is what native codegen uses). String ordering
                 // via < > operators is handled by the vreg_is_text arm above.
-                let use_unsigned = lhs_signed == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                let rhs_signed = vreg_is_signed(ctx, right_vreg);
+                let use_unsigned = lhs_signed == Some(false) || rhs_signed == Some(false);
+                // selfhosted_u64_divide_and_order_signed_2026-12-23: a signed
+                // value against an unsigned one (`a: i64 < b: u64`) must order
+                // by value, not by bit pattern: a negative signed side is below
+                // every unsigned value. An integer literal is typed i64 but
+                // stands for a u64 beside one (`x < 18446744073709551615`), so
+                // only a non-literal signed operand (literal_int_vregs) takes
+                // this path.
+                let mixed_signed_lhs =
+                    lhs_signed == Some(true) && rhs_signed == Some(false) && !ctx.literal_vregs.contains(&left_vreg);
+                let mixed_signed_rhs =
+                    lhs_signed == Some(false) && rhs_signed == Some(true) && !ctx.literal_vregs.contains(&right_vreg);
+                if mixed_signed_lhs || mixed_signed_rhs {
+                    let lhs = ensure_i64_typed(builder, pre_lhs, Some(mixed_signed_lhs));
+                    let rhs = ensure_i64_typed(builder, pre_rhs, Some(mixed_signed_rhs));
+                    let ucc = match op {
+                        BinOp::Lt => IntCC::UnsignedLessThan,
+                        BinOp::Gt => IntCC::UnsignedGreaterThan,
+                        BinOp::LtEq => IntCC::UnsignedLessThanOrEqual,
+                        BinOp::GtEq => IntCC::UnsignedGreaterThanOrEqual,
+                        _ => unreachable!(),
+                    };
+                    let ucmp = builder.ins().icmp(ucc, lhs, rhs);
+                    let signed_side = if mixed_signed_lhs { lhs } else { rhs };
+                    // A negative signed operand is below every unsigned value:
+                    // true when that makes the comparison hold (`s < u`,
+                    // `s <= u`, `u > s`, `u >= s`), false when it makes it fail.
+                    let holds_if_signed_negative = matches!(
+                        (op, mixed_signed_lhs),
+                        (BinOp::Lt | BinOp::LtEq, true) | (BinOp::Gt | BinOp::GtEq, false)
+                    );
+                    let cmp_i8 = if holds_if_signed_negative {
+                        // negative signed side => comparison holds
+                        let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, signed_side, 0);
+                        builder.ins().bor(neg, ucmp)
+                    } else {
+                        // negative signed side => comparison fails
+                        let non_neg = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, signed_side, 0);
+                        builder.ins().band(non_neg, ucmp)
+                    };
+                    return Ok(ensure_i64(builder, cmp_i8));
+                }
                 let lhs = ensure_i64_typed(builder, pre_lhs, Some(!use_unsigned));
                 let rhs = ensure_i64_typed(builder, pre_rhs, Some(!use_unsigned));
                 let cc = match (op, use_unsigned) {
@@ -593,12 +715,18 @@ pub(crate) fn compile_binop<M: Module>(
                 compile_text_eq_with_identity_fast_path(ctx, builder, lhs, rhs)
             } else if vreg_is_native_equality_scalar(ctx, left_vreg) && vreg_is_native_equality_scalar(ctx, right_vreg)
             {
-                let use_unsigned =
-                    vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
-                let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
-                let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
-                let cmp_i8 = builder.ins().icmp(IntCC::Equal, lhs, rhs);
-                ensure_i64(builder, cmp_i8)
+                if let Some(cmp) =
+                    compile_mixed_sign_equality(ctx, builder, true, pre_lhs, pre_rhs, left_vreg, right_vreg)
+                {
+                    cmp
+                } else {
+                    let use_unsigned =
+                        vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                    let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
+                    let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
+                    let cmp_i8 = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+                    ensure_i64(builder, cmp_i8)
+                }
             } else {
                 // Use rt_native_eq for safe equality of native codegen values.
                 // Handles both raw untagged integers (icmp fast path) and
@@ -618,12 +746,18 @@ pub(crate) fn compile_binop<M: Module>(
                 ensure_i64(builder, neq)
             } else if vreg_is_native_equality_scalar(ctx, left_vreg) && vreg_is_native_equality_scalar(ctx, right_vreg)
             {
-                let use_unsigned =
-                    vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
-                let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
-                let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
-                let cmp_i8 = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
-                ensure_i64(builder, cmp_i8)
+                if let Some(cmp) =
+                    compile_mixed_sign_equality(ctx, builder, false, pre_lhs, pre_rhs, left_vreg, right_vreg)
+                {
+                    cmp
+                } else {
+                    let use_unsigned =
+                        vreg_is_signed(ctx, left_vreg) == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+                    let lhs = ensure_i64_typed(builder, lhs, Some(!use_unsigned));
+                    let rhs = ensure_i64_typed(builder, rhs, Some(!use_unsigned));
+                    let cmp_i8 = builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
+                    ensure_i64(builder, cmp_i8)
+                }
             } else {
                 // Use rt_native_neq for safe inequality of native codegen values.
                 call_runtime_2(ctx, builder, "rt_native_neq", lhs, rhs)
