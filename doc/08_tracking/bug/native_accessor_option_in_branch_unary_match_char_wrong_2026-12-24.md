@@ -41,3 +41,23 @@ Still wrong natively, the interpreter is right:
 | `val s = Some(p)`, then `s.is_some()` | does not compile (unresolved method) | `true` |
 | `pl(p)` with a parameter `i64`, `p` absent | passes 3 | stops, "unwrap called on None" |
 | `use_(cs.pop())` with `fn use_(c: char)` | no output | `b` |
+
+The first and the third are P1, silent wrong numbers, and next to repair:
+
+```simple
+fn r(xs: [i64]) -> Result<i64, text>:
+    val p = xs.get(1)
+    if p.is_none(): return Err("none")
+    Ok(p)
+fn main():
+    print "{r([5, 6]).unwrap()}"      # 6; native 212529123214145
+```
+
+```simple
+fn pl(n: i64) -> i64: n + 1
+fn main():
+    val xs = [5, 6]
+    val p = xs.get(7)
+    val h = p.is_none()
+    print "{h} {pl(p)}"               # stops, "unwrap called on None"; native: true 4
+```
