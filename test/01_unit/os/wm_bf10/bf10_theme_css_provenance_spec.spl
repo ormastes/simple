@@ -3,6 +3,8 @@
 # and #5 (simpleos_wm_gate_provenance_reject_after_boot_chain_fixes_2026-08-04)
 
 use std.spec
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_color_any}
 use common.ui.taskbar_model.{TaskbarModel, empty_taskbar_model}
 use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
 use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
@@ -32,6 +34,16 @@ use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_pixel_artifact_cache}
 
+fn _hex_color(value: text) -> u32:
+    parse_color_any(value.split("'")[0])
+
+fn _differing(pixels: [u32], color: u32) -> i64:
+    var n = 0
+    for p in pixels:
+        if p != color:
+            n = n + 1
+    n
+
 describe "BF-10 guest theme CSS variable & provenance resolution":
     it "emits :root custom properties for theme aliases and empty theme id":
         val themes = ["", "dark", "obsidian_dark", "glass_dark", "glass_obsidian_dark", "light", "fluid", "fluid_light", "aetheric_dark"]
@@ -56,6 +68,30 @@ describe "BF-10 guest theme CSS variable & provenance resolution":
             expect(frame.theme_source_manifest_sha256.len()).to_equal(64)
             expect(frame.material_fallback_sha256.len()).to_equal(64)
             expect(wm_content_frame_web_provenance_valid(frame)).to_be(true)
+
+    # Themes whose window surface the CPU glass path cannot paint yet; such a window
+    # gets the theme's solid colour. This list may only shrink: when a theme is
+    # painted its case turns red here and it leaves the list.
+    val solid_until_painted = ["liquid_dark", "liquid_light", "aqua_dark", "aqua_light"]
+    for theme_id in ["liquid_dark", "liquid_light", "glass_dark", "glass_light", "aetheric_dark", "aqua_dark", "aqua_light", "fluid_dark", "fluid_light"]:
+        it "shows the content of a window with {theme_id}":
+            val req = simple_web_content_render_request_with_theme(theme_id, "App", "<p>hello</p>", 160, 80)
+            val solid = _hex_color(req.body_html.split("data-wm-theme-bg='")[1])
+            val ink = _hex_color(req.body_html.split("data-wm-theme-fg='")[1])
+            expect(liquid_wcag_contrast_milli(ink, solid)).to_be_greater_than(4499)
+            val cache = web_render_pixel_artifact_cache(160, 80, "software")
+            val rev = simple_web_content_revision_with_theme(theme_id, "App", "<p>hello</p>", 160, 80, 0)
+            val frame = simple_web_content_frame_cached(
+                cache, "win-1", 1, rev, theme_id, "App", "<p>hello</p>", 160, 80, 0
+            )
+            expect("{theme_id} accepted {wm_content_frame_web_provenance_valid(frame)}").to_equal("{theme_id} accepted true")
+            if solid_until_painted.contains(theme_id):
+                expect("{theme_id} {frame.material_fallback_kind}").to_equal("{theme_id} solid-material")
+                # An empty place of the window has the solid colour, and the text is on it.
+                expect(frame.pixels[60 * 160 + 80]).to_equal(solid)
+                expect(_differing(frame.pixels, solid)).to_be_greater_than(20)
+            else:
+                expect("{theme_id} {frame.material_fallback_kind}").to_equal("{theme_id} cpu-composited-material")
 
     it "rejects nested Simple Web child frames with missing provenance":
         val cache = web_render_pixel_artifact_cache(64, 32, "software")
