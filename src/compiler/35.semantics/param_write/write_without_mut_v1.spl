@@ -11,6 +11,7 @@
 #
 # ponytail: a field of a type parameter's type (`Box<T>.item`) is not known and
 # not reported; substitute the arguments of the named type if the count needs it.
+# Nor is a part of a tuple, `p.0.push(1)`.
 
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
@@ -33,7 +34,8 @@ struct PwFunction:
     mutable: [bool]
 
 # One place that may write. `form` is final for a store; "call" asks the type
-# of the path for its method, "pass" asks the called function.
+# of the path for its method, "pass" asks the called function. `sum`: the source
+# says `x = x + v` or `x += v`. `method` of a compound store is the field's name.
 struct PwSite:
     file: text
     function: text
@@ -43,6 +45,7 @@ struct PwSite:
     form: text
     method: text
     used: bool
+    sum: bool
     callee: text
     arg: i64
     arg_name: text
@@ -185,12 +188,30 @@ class ParamWriteCensusV1:
         keys.sort()
         keys.map(\k: rows[k])
 
+    fn shown_today(site: PwSite, form: text, through: text) -> text:
+        """What the four lanes (native and interpreter of both compilers) do with this write, as measured on
+        2026-12-25: a record is copied for the call, a list or dictionary inside it is not. For a list
+        parameter itself, and for a sum on a list field, they differ."""
+        val by_lane = "today that depends on the lane"
+        if not self.is_record(site.root): return by_lane
+        val t = self.type_at(site)
+        val inside = site.steps.contains("[]")
+        if form == "me_call" or form.starts_with("pass_"):
+            if self.is_record(t) and not inside: return "today every lane loses a changed field and shows a push into a list inside it"
+            val called = if through == "": site.method else: through
+            return "today that depends on `{called}` and on the lane"
+        if form == "compound" and self.is_record(t):
+            val field: PwType = self.fields["{t.name}.{site.method}"] ?? pw_unknown()
+            if field.tag != "scalar": return by_lane
+        elif site.sum or (form == "compound" and site.form == "extend"): return by_lane
+        if inside or not self.is_record(t): "but today every lane shows it" else: "and today every lane loses it"
+
     fn put_row(mut rows: Dict<text, text>, site: PwSite, form: text, through: text):
         val f: PwFunction = self.functions[site.function]
         val name = f.params[site.param]
         val by = if through == "": "" else: " through `{through}`"
         val at = "{100000000 + site.line}:{100000 + site.col}"
-        rows["{site.file}|{at}|{form}|{name}|{f.label}|{through}"] = "{site.file}: [W-PARAM-WRITE-NO-MUT] ({form}) parameter `{name}` of `{f.label}` is changed without `mut`{by}: by the rule the caller does not see this write, today that depends on the lane; write `mut {name}` if the caller should see it, else change a copy (line {site.line}, col {site.col})"
+        rows["{site.file}|{at}|{form}|{name}|{f.label}|{through}"] = "{site.file}: [W-PARAM-WRITE-NO-MUT] ({form}) parameter `{name}` of `{f.label}` is changed without `mut`{by}: by the rule the caller does not see this write, {self.shown_today(site, form, through)}; write `mut {name}` if the caller should see it, else change a copy (line {site.line}, col {site.col})"
 
 fn pw_skip_spaces_back(row: text, from_: i64) -> i64:
     """The end of what stands before `from_`, without trailing spaces."""
@@ -346,7 +367,7 @@ class PwWalk:
         if (sum != "" or assigned) and to.steps.len() > 0:
             val last = to.steps[to.steps.len() - 1]
             val form = if sum == "+=": "compound" elif last == "[]": "element" else: "field"
-            self.site(PwPath(symbol: to.symbol, steps: to.steps.slice(0, to.steps.len() - 1)), form, at)
+            self.site(PwPath(symbol: to.symbol, steps: to.steps.slice(0, to.steps.len() - 1)), form, at, sum: sum != "")
         elif sum == "+=": self.site(to, "extend", at)
         if sum == "": self.site(to, "call", at, method: "push", used: assigned)
         self.expression(receiver, at, true)
@@ -370,11 +391,11 @@ class PwWalk:
         val from = self.path(base)
         PwPath(symbol: from.symbol, steps: from.steps + [name])
 
-    me site(to: PwPath, form: text, at: PwPlace, method: text = "", used: bool = false, callee: text = "", arg: i64 = -1, arg_name: text = ""):
+    me site(to: PwPath, form: text, at: PwPlace, method: text = "", used: bool = false, sum: bool = false, callee: text = "", arg: i64 = -1, arg_name: text = ""):
         # Without a line the warning would send the reader nowhere.
         if to.symbol < 0 or at.line < 1: return
         self.sites.push(PwSite(file: self.module.path, function: self.function, param: self.live[to.symbol],
-            root: self.types[to.symbol], steps: to.steps, form: form, method: method, used: used,
+            root: self.types[to.symbol], steps: to.steps, form: form, method: method, used: used, sum: sum,
             callee: callee, arg: arg, arg_name: arg_name, line: at.line, col: at.col))
 
     me block(b: HirBlock, used: bool):
@@ -419,7 +440,7 @@ class PwWalk:
             case HirStmtKind.Assign(target, op, value):
                 match target.kind:
                     case HirExprKind.Index(base, _): self.site(self.path(base), if op.?: "compound" else: "element", at)
-                    case HirExprKind.Field(base, _, _): self.site(self.path(base), if op.?: "compound" else: "field", at)
+                    case HirExprKind.Field(base, name, _): self.site(self.path(base), if op.?: "compound" else: "field", at, method: name)
                     case _: if op.? or (self.made_of_sum(s, value) and not pw_is_empty_list(value)): self.site(self.path(target), "extend", at)
                 self.expression(target, at, true)
                 self.expression(value, at, true)
