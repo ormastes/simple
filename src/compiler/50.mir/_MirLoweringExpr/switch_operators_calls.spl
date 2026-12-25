@@ -1584,12 +1584,13 @@ impl MirLowering:
                     return self.decode_declared_enum_payload_slot(extracted, declared)
         local
 
-    me decode_erased_word_v1(local: LocalId, target: MirType, declared: bool = false) -> LocalId:
+    me decode_erased_word_v1(local: LocalId, target: MirType, declared: bool = false, float_only: bool = false) -> LocalId:
         """The scalar in the tagged word of a bare `T` or of a `list` element;
         any other local is returned unchanged. A `list` element says at run
         time what it is: an integer goes into a float place as a float, and a
         float or a text in an integer place stops the program. `declared`: the
-        program names the type of the place, so any other non-integer stops too."""
+        program names the type of the place, so any other non-integer stops too.
+        `float_only`: an element of a `[f64]`, where only a float passes."""
         if val word_hir = self.find_local_hir_type(local.id):
             if self.local_needs_erased_decode(local.id, word_hir):
                 val from_list = word_hir.kind == HirTypeKind.Any
@@ -1597,6 +1598,9 @@ impl MirLowering:
                     self.emit_integer_element_check_v1(local, declared)
                 if from_list and declared and target.kind == MirTypeKind.Bool:
                     self.emit_bool_element_check_v1(local)
+                if from_list and float_only and target.kind == MirTypeKind.F64:
+                    self.emit_float_element_check_v1(local)
+                    return self.emit_rt_value_as_float(local)
                 if from_list and (target.kind == MirTypeKind.F64 or target.kind == MirTypeKind.F32):
                     val wide = self.emit_runtime_any_float_decode(local, "rt_any_cast_int", false, false, true, "f64")
                     if target.kind == MirTypeKind.F64:
@@ -1841,7 +1845,7 @@ impl MirLowering:
             self.remember_local_hir_type(boxed.id, word_hir, 0, 0)
         boxed
 
-    me option_payload_for_int_sink(local: LocalId, sink_type: HirType) -> LocalId:
+    me option_payload_for_int_sink(local: LocalId, sink_type: HirType, float_only: bool = false) -> LocalId:
         """Payload-typed USE of an Optional local in a declared SCALAR sink
         (`-> i64` tail/return, `val y: i64 = ...`). The payload of an option of
         `Any` is a tagged word and is decoded for the sink, as a `list` element
@@ -1856,7 +1860,7 @@ impl MirLowering:
         if not hir_type_is_plain_scalar(sink_type):
             return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
         val sink_mir_type = self.lower_type(sink_type)
-        val decoded_word = self.decode_erased_word_v1(local, sink_mir_type, true)
+        val decoded_word = self.decode_erased_word_v1(local, sink_mir_type, true, float_only)
         if decoded_word.id != local.id:
             return decoded_word
         val scalar_payload = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
@@ -1878,7 +1882,7 @@ impl MirLowering:
         self.builder = b
         if val word = unwrapped:
             self.mark_any_word_v1(word)
-            val payload = self.decode_erased_word_v1(word, sink_mir_type, true)
+            val payload = self.decode_erased_word_v1(word, sink_mir_type, true, float_only)
             # A plain word: the following local_needs_erased_decode check
             # does not decode it a second time.
             self.remember_local_hir_type(payload.id, sink_type, 0, 0)
