@@ -1,0 +1,216 @@
+#!/bin/sh
+# Real native run of compiled SMF programs: compile each acceptance program to
+# an .smf, run it with the SMF runner, and compare exit status and output.
+# Then damage one image and require an error, not a crash.
+#
+#   sh scripts/check/check-smf-image-native.shs --runner <simple_smf_run> \
+#       --compiler <simple> [--obj2smf <obj2smf>] [--work <dir>]
+#
+# --compiler   a native `simple` (or bootstrap stage binary).
+#   Without --obj2smf it must be built from source that has the object-image
+#   SMF writer: `<simple> compile prog.spl -o prog.smf` is run as a user would.
+#   With --obj2smf the compiler only emits one object per module
+#   (`native-build --emit-object --cache-dir`) and <obj2smf> (built from
+#   test/fixtures/smf_image/obj2smf/main.spl) converts it with the new writer.
+#   That route is for a compiler older than the writer; it does not exercise
+#   the driver's own SMF packaging.
+# --runner     simple_smf_run built from src/app/smf_run/main.spl.
+# --work       scratch directory INSIDE the checkout (default build/smf_image_native).
+#
+#   sh scripts/check/check-smf-image-native.shs --check-table <simple_smf_run>
+# Only checks the UNSTRIPPED runner against the generated name table
+# (src/runtime/runtime_alloc_observer.c): every listed name must have an
+# address in the binary (or be a libc/libm import). Needs llvm-nm or nm. The
+# full run does the same check first.
+#
+# Run from the repository root. Verdict is the last line:
+# PASS — <n> check(s) ... exit 0 / FAIL — ... exit 1 / ERROR — nothing was checked exit 2.
+set -u
+RUNNER=""; COMPILER=""; OBJ2SMF=""; WORK="build/smf_image_native"; TABLE_ONLY=0
+TABLE_SOURCE=src/runtime/runtime_alloc_observer.c
+# check_table <runner>: prints one verdict line; 0 pass, 1 fail, 2 nothing checked.
+check_table() {
+    NM=$(command -v llvm-nm || command -v nm) || { echo "ERROR — nothing was checked (no llvm-nm or nm)"; return 2; }
+    [ -f "$TABLE_SOURCE" ] && [ -x "$1" ] || { echo "ERROR — nothing was checked (need $TABLE_SOURCE and an executable runner)"; return 2; }
+    t=$(mktemp) || return 2
+    /usr/bin/grep '^    SPL_HOST_SYMBOL_ROW(' "$TABLE_SOURCE" | sed -E 's/.*, ([A-Za-z0-9_]+)\).*/\1/' | LC_ALL=C sort -u > "$t.table"
+    # Defined symbols and strong imports (libc, libm). A weak undefined entry
+    # (w, v) is exactly a listed name with no address.
+    # A weak undefined entry counts only when a shared library the runner loads
+    # defines the name (libm's fmodf); otherwise it is 0 when the program runs.
+    { "$NM" "$1" 2>/dev/null | awk 'NF >= 2 && $(NF - 1) != "w" && $(NF - 1) != "v" { print $NF }'
+      for lib in $(ldd "$1" 2>/dev/null | awk '$3 ~ /^\// { print $3 }'); do
+          "$NM" -D --defined-only "$lib" 2>/dev/null | awk 'NF >= 3 { print $NF }'
+      done; } | sed 's/@.*//' | LC_ALL=C sort -u > "$t.have"
+    listed=$(wc -l < "$t.table" | tr -d ' ')
+    if [ "$listed" -eq 0 ] || ! /usr/bin/grep -qx 'spl_host_symbol_address_v1' "$t.have"; then
+        rm -f "$t" "$t.table" "$t.have"
+        echo "ERROR — nothing was checked (no table rows, or $1 is stripped or holds no loader)"; return 2
+    fi
+    lacking=$(LC_ALL=C comm -23 "$t.table" "$t.have" | tr '\n' ' ')
+    rm -f "$t" "$t.table" "$t.have"
+    if [ -n "$lacking" ]; then
+        echo "FAIL — $listed listed name(s) checked in $1, no address for: $lacking(root its runtime member in smf_mmap_native.spl, or run check-smf-host-symbol-table.shs --refresh-absent)"; return 1
+    fi
+    echo "PASS — $listed listed name(s) checked, each has an address in $1"
+}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --runner) RUNNER=$2; shift 2 ;;
+        --compiler) COMPILER=$2; shift 2 ;;
+        --obj2smf) OBJ2SMF=$2; shift 2 ;;
+        --work) WORK=$2; shift 2 ;;
+        --check-table) RUNNER=$2; TABLE_ONLY=1; shift 2 ;;
+        *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+done
+PROGRAMS=test/fixtures/smf_image/programs
+if [ "$TABLE_ONLY" -eq 1 ]; then check_table "$RUNNER"; exit $?; fi
+if [ ! -x "$RUNNER" ] || [ ! -x "$COMPILER" ] || [ ! -d "$PROGRAMS" ]; then
+    echo "ERROR — nothing was checked (need executable --runner and --compiler, run from the repository root)"; exit 2
+fi
+if [ -n "$OBJ2SMF" ] && [ ! -x "$OBJ2SMF" ]; then
+    echo "ERROR — nothing was checked (--obj2smf $OBJ2SMF is not executable)"; exit 2
+fi
+mkdir -p "$WORK" || { echo "ERROR — nothing was checked (cannot create $WORK)"; exit 2; }
+
+checked=0; failed=""
+checked=$((checked + 1))
+table_verdict=$(check_table "$RUNNER"); table_rc=$?
+echo "  name table: $table_verdict"
+[ $table_rc -eq 0 ] || failed="$failed name-table"
+# one <name> <entry file under programs/> <expected exit> <expected stdout line, or empty>
+# The entry's whole directory is copied, so files it imports come along.
+one() {
+    name=$1; entry=$2; want_rc=$3; want_out=$4
+    smf="$WORK/$name.smf"; rm -rf "$smf" "$WORK/$name.d" "$WORK/$name.cache"
+    mkdir -p "$WORK/$name.d"
+    if [ "$(dirname "$entry")" = "." ]; then
+        cp "$PROGRAMS/$entry" "$WORK/$name.d/"
+    else
+        cp "$PROGRAMS/$(dirname "$entry")"/*.spl "$WORK/$name.d/"
+    fi
+    src="$WORK/$name.d/$(basename "$entry")"
+    if [ -n "$OBJ2SMF" ]; then
+        # One object per module lands in the private cache directory.
+        "$COMPILER" native-build --emit-object "$src" --cache-dir "$WORK/$name.cache" -o "$WORK/$name.o" > "$WORK/$name.compile.log" 2>&1
+        rc=$?
+        if [ $rc -eq 0 ]; then
+            objects=$(find "$WORK/$name.cache" -name '*.o' | LC_ALL=C sort)
+            # shellcheck disable=SC2086
+            "$OBJ2SMF" "$smf" $objects >> "$WORK/$name.compile.log" 2>&1
+            rc=$?
+        fi
+    else
+        "$COMPILER" compile "$src" -o "$smf" > "$WORK/$name.compile.log" 2>&1
+        rc=$?
+    fi
+    checked=$((checked + 1))
+    if [ $rc -ne 0 ] || [ ! -s "$smf" ]; then
+        echo "  $name: compile to SMF failed (rc=$rc): $(tail -1 "$WORK/$name.compile.log" | cut -c1-200)"
+        failed="$failed $name(compile)"; return
+    fi
+    "$RUNNER" "$smf" > "$WORK/$name.out" 2> "$WORK/$name.err"
+    rc=$?
+    out=$(head -1 "$WORK/$name.out")
+    echo "  $name: exit=$rc stdout='$out' smf=$(wc -c < "$smf" | tr -d ' ') bytes"
+    if [ $rc -ne "$want_rc" ] || { [ "$want_out" != "(message)" ] && [ "$out" != "$want_out" ]; }; then
+        echo "  $name: expected exit=$want_rc stdout='$want_out'; stderr: $(head -1 "$WORK/$name.err" | cut -c1-200)"
+        failed="$failed $name"
+    fi
+}
+one a a.spl 3 ""
+one b b.spl 0 "hello-sdk"
+one c c.spl 42 ""
+one d d.spl 0 "n 4"
+one main main.spl 3 "smf 42"
+# Two modules: the program of the SDK install gate (qualify-sdk-install.shs).
+one two two/hello.spl 0 "hello-sdk"
+# Two modules with a generic, a lambda in each and a module initializer.
+one gen gen/app.spl 0 "gen 3 y 40"
+# Module values initialised from other modules' values, in both name orders:
+# the output must equal the native binary's ("init 40 14 7").
+one init init/app.spl 0 "init 40 14 7"
+# A runtime name outside the loader's table: fine while it is not called ...
+one lazy lazy.spl 0 "lazy 42"
+# ... and an error naming it, exit 1, when the call is reached.
+one lazycall lazycall.spl 1 "before"
+stopped() { # name: stderr names the symbol and stdout has no line after the stop
+    checked=$((checked + 1))
+    if ! /usr/bin/grep -q 'runtime symbol rt_smf_image_not_offered_probe_v1 is not offered to loaded code' "$WORK/$1.err" ||
+            /usr/bin/grep -q "$2" "$WORK/$1.out"; then
+        echo "  $1: expected the not-offered error on stderr and no '$2' on stdout"
+        failed="$failed $1(stop)"
+    fi
+}
+stopped lazycall after
+# std through the runtime's hash functions, and a compiler-emitted rt_any_lt.
+one sha sha.spl 0 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+one anylt anylt.spl 0 "anylt 3 apple"
+# A library module (no main) compiles to SMF; the runner refuses to run it.
+# "(message)": the runner's own error text, checked below on either stream.
+one lib lib/three.spl 1 "(message)"
+checked=$((checked + 1))
+if ! cat "$WORK/lib.out" "$WORK/lib.err" | /usr/bin/grep -q 'defines no main'; then
+    echo "  lib: expected the runner to say the file defines no main"; failed="$failed lib(message)"
+fi
+# A module initializer that fails: main must not run.
+one initfail initfail/app.spl 1 ""
+stopped initfail 'main ran'
+
+# A file for another architecture (header arch byte 7 set to aarch64): refused
+# before anything is mapped, relocations or not.
+checked=$((checked + 1))
+header=$(LC_ALL=C /usr/bin/grep -abo 'SMF' "$WORK/a.smf" 2>/dev/null | tail -1 | cut -d: -f1)
+if [ -n "$header" ]; then
+    cp "$WORK/a.smf" "$WORK/wrongarch.smf"
+    printf '\001' | dd of="$WORK/wrongarch.smf" bs=1 seek=$((header + 7)) conv=notrunc 2>/dev/null
+    "$RUNNER" "$WORK/wrongarch.smf" > "$WORK/wrongarch.out" 2> "$WORK/wrongarch.err"
+    rc=$?
+    message=$(cat "$WORK/wrongarch.out" "$WORK/wrongarch.err" | head -1 | cut -c1-160)
+    echo "  wrong architecture: exit=$rc message='$message'"
+    if [ $rc -ne 1 ] || ! echo "$message" | /usr/bin/grep -q 'another machine'; then failed="$failed wrongarch"; fi
+else
+    echo "  wrong architecture: a.smf has no header to patch"; failed="$failed wrongarch"
+fi
+
+# Damaged files: an error message and exit 1, never a signal.
+damaged() { # label file
+    checked=$((checked + 1))
+    # The message is accepted on either stream: a tool built by a compiler
+    # older than this check wrote its diagnostics to stdout.
+    "$RUNNER" "$2" > "$WORK/damaged.out" 2>&1
+    rc=$?
+    echo "  damaged ($1): exit=$rc message='$(head -1 "$WORK/damaged.out" | cut -c1-120)'"
+    if [ $rc -ne 1 ] || ! /usr/bin/grep -q '^error: ' "$WORK/damaged.out"; then
+        failed="$failed damaged-$1"
+    fi
+}
+if [ -s "$WORK/b.smf" ]; then
+    size=$(wc -c < "$WORK/b.smf" | tr -d ' ')
+    head -c $((size - 40)) "$WORK/b.smf" > "$WORK/truncated.smf"
+    damaged truncated "$WORK/truncated.smf"
+    head -c $((size / 2)) "$WORK/b.smf" > "$WORK/half.smf"
+    damaged half "$WORK/half.smf"
+    : > "$WORK/empty.smf"
+    damaged empty "$WORK/empty.smf"
+fi
+
+# A compiler older than the image writer still writes the code-only payload
+# (relocations dropped). The runner must refuse it by name, not run it.
+if [ -n "$OBJ2SMF" ]; then
+    "$COMPILER" compile "$WORK/main.d/main.spl" -o "$WORK/code_only.smf" > "$WORK/code_only.compile.log" 2>&1
+    if [ -s "$WORK/code_only.smf" ]; then
+        checked=$((checked + 1))
+        "$RUNNER" "$WORK/code_only.smf" > "$WORK/code_only.out" 2>&1
+        rc=$?
+        echo "  code-only file from the older compiler: exit=$rc message='$(head -1 "$WORK/code_only.out" | cut -c1-140)'"
+        if [ $rc -ne 1 ] || ! /usr/bin/grep -q 'holds code only' "$WORK/code_only.out"; then
+            failed="$failed code-only-not-refused"
+        fi
+    fi
+fi
+
+if [ "$checked" -eq 0 ]; then echo "ERROR — nothing was checked"; exit 2; fi
+if [ -n "$failed" ]; then echo "FAIL — $checked check(s) run, failed:$failed"; exit 1; fi
+echo "PASS — $checked check(s): 14 programs compiled to SMF and run natively; name table, library, wrong-architecture, damaged and code-only files checked"

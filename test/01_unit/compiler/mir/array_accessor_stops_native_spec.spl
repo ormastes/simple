@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/20.hir/presence_tested_symbols_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `pop`, `first`, `last` and `get` of an empty array stop at a plain place, native
+
+Decision 21, the other half of `array_accessor_absent_native_spec`: where nothing
+tests the value and no `T?` place receives it, the program stops with the words
+of the interpreter. The link line uses Linux linker flags, so other hosts skip.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run, aa_expect_stop}
+
+val AA_SHARED = "test/fixtures/compiler/seed_group2/empty_accessor/"
+val AA_SHARED_STOPS = [("pop_i64", "pop"), ("pop_u8", "pop"), ("pop_field", "pop"), ("pop_argument", "pop"), ("pop_annotated", "pop"), ("first_f64", "first"), ("first_annotated", "first"), ("last_text", "last"), ("last_closure", "last")]
+
+# A place, the statements that follow `val a: [i64] = []`, the message.
+val AA_PLACES = [
+    ("a typed binding", "    val p: i64 = a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("get into a typed binding", "    val p: i64 = a.get(0)\n    print \"bad\"\n", "get out of range"),
+    ("get into an untested binding", "    val p = a.get(0)\n    print \"bad\"\n", "get out of range"),
+    ("a left operand", "    print \"bad \{a.first() + 5\}\"\n", "first on empty array"),
+    ("a right operand", "    print \"bad \{5 * a.last()\}\"\n", "last on empty array"),
+    ("a comparison", "    print \"bad \{a.last() > 2\}\"\n", "last on empty array"),
+    ("an assignment", "    var x = 0\n    x = a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("a compound assignment", "    var x = 1\n    x += a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("an index", "    val b = [1, 2]\n    print \"bad \{b[a.last()]\}\"\n", "last on empty array"),
+    ("a literal element beside a number", "    val b = [a.last(), 1]\n    print \"bad\"\n", "last on empty array"),
+    ("a binding in a lambda", "    val f = \\k:\n        val p = a.last()\n        k + p\n    print \"bad \{f(1)\}\"\n", "last on empty array"),
+    ("expect with a message", "    val q = a.last().expect(\"no byte\")\n    print \"bad \{q\}\"\n", "expect() failed: no byte"),
+    ("a pushed value", "    var b: [i64] = [1]\n    b.push(a.last())\n    print \"bad\"\n", "last on empty array"),
+    ("a tested binding used as a number", "    val p = a.last()\n    if p.is_some(): print \"bad\"\n    print \"bad \{p + 5\}\"\n", "called on None")]
+
+describe "An empty array at a plain place, native":
+    if host_os() != "linux":
+        skip("stops or is absent like the interpreter", "the link line uses Linux linker flags")
+    else:
+        it "compiles the C runtime":
+            expect(aa_build_runtime("array_accessor_stops")).to_equal("")
+        for method in ["pop", "first", "last"]:
+            it "stops at an empty list and at an empty [T]: {method}":
+                step("The binding is not tested, so the program stops there")
+                aa_expect_stop("fn c(d: list) -> text:\n    var e = d\n    val x = e." + method + "()\n    \"\{x\}\"\nfn main():\n    print c([])\n", method + " on empty array")
+                aa_expect_stop("fn c<T>(d: [T]) -> T:\n    var e = d\n    val x = e." + method + "()\n    x\nfn main():\n    val z: [i64] = []\n    print \"\{c(z)\}\"\n", method + " on empty array")
+        for (name, method) in AA_SHARED_STOPS:
+            it "stops the shared program {name}":
+                step("Nothing tests the binding: the empty {method} stops the program")
+                aa_expect_stop(file_read(AA_SHARED + "stop_" + name + ".spl"), method + " on empty array")
+        it "refuses a program that tests a binding of type i64":
+            step("A compiled lane has no `is_some` on an i64 (SPL-PAT-001), so the program does not get to the empty array")
+            expect(aa_run("fn main():\n    val a: [i64] = []\n    val p: i64 = a.first()\n    print \"bad \{p.is_some()\}\"\n")).to_contain("unresolved method call: is_some")
+        for (place, body, message) in AA_PLACES:
+            it "stops at {place}":
+                step("The empty array stops the program with: {message}")
+                aa_expect_stop("fn main():\n    val a: [i64] = []\n" + body, message)

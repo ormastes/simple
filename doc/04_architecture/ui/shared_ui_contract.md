@@ -24,7 +24,7 @@ The shared UI contract has two layers:
 | Surface | Transport | Module | Stage | Notes |
 |---------|-----------|--------|-------|-------|
 | Native TUI | Direct terminal rendering | `app.ui.tui` | S1 target | Must expose the same semantic tree, command vocabulary, focus state, and captures through adapter helpers; it is not required to speak HTTP. |
-| Web Backend | HTTP + WebSocket | `app.ui.web` | S4 | Full HTML rendering, browser client, and `/api/test` endpoints. |
+| Web Backend | HTTP + WebSocket | `app.ui.web` | S4 | Full HTML rendering, browser client, and `/api/test` endpoints (off by default; --test-api, bearer-gated). |
 | TUI-Web Proxy | HTTP + WebSocket | `app.ui.tui_web` | S4 | TUI rendered as HTML over network. |
 | Simple Lab | HTTP + WebSocket | `app.simple_lab` | S4 | Notebook UI; `/api/test` mounted alongside the app-specific `/api/lab` routes (task L4). |
 | Electron | IPC stdin/stdout + WebView bridge | `app.ui.electron` | S2 target | Host IPC is adapter-private; render, snapshot, patch, input, capability, and host-window envelopes come from the shared API. |

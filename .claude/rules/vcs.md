@@ -427,6 +427,12 @@ script does not know, or a listed id that is not exactly one `tree` row of
 the local tier, refuses, so a new mode on the release line refuses moved-base PRs until
 the script learns it.
 
+**Shrunk baselines on a moved base (2026-12-25).** A PR that removes fixed
+rows from a ratchet baseline passes here as in the first pass: the live tip's
+`run-trusted-base-gate.shs --overlay-baselines` brings in the merge's
+private-import baseline and its removals from `SHRINK_ONLY_BASELINES`. A row
+the PR adds excuses nothing.
+
 **A listed row that is already red on the new base is not blamed on the PR.**
 When such a row plainly FAILs on the merge, it alone is run again on a
 checkout of the live tip. If it plainly FAILs there too (exit 1, a `FAIL` verdict as its last
@@ -447,7 +453,10 @@ only, and so do the job's direct steps that read the merged checkout (core-lib
 purity, `select-language-reference-examples --check-all`, and the other
 steps outside the tier). A defect one of them would find only in the
 combination with the base move passes, and no required check re-judges them
-on the landed tree (`release-seals.yml` audits seals only).
+on the landed tree (`release-seals.yml` audits seals only: every published commit
+since its last successful run, through `scripts/check/release-seals-range.shs`;
+one run works and one waits per branch, and the `base` input of a manual run
+skips a commit that can never be checked).
 Adding a row is one id in `TREE_IDS`. A PR that shrinks a baseline under
 `scripts/check` or `config/check` is judged against the live tip's copy and
 refused on a moved base; so is a merge that changes

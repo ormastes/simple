@@ -1,0 +1,47 @@
+"""Prevention for if_brace_branch_after_name_read_as_struct_2026-12-24: what is a
+struct literal stays one after the parser looks behind the brace."""
+use std.spec
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.core.parser.{parser_error_count}
+
+val POINT = "struct Point:\n    x: i64\n    y: i64\n"
+
+fn refused(body: text) -> i64:
+    val parsed = parse_full_frontend(POINT + body, "testdata/struct_brace.spl", "struct_brace", Logger(level: 0))
+    if parser_error_count() > 0:
+        return parser_error_count()
+    var hl = HirLowering.with_filename("testdata/struct_brace.spl")
+    val _hir = hl.lower_module(parsed)
+    hl.errors.len()
+
+describe "a struct literal with braces":
+    it "is read on one line and over several lines":
+        step("Parse both shapes")
+        expect(refused("fn make() -> Point:\n    Point {{ x: 1, y: 2 }}\n")).to_equal(0)
+        expect(refused("fn make() -> Point:\n    val p = Point {{\n        x: 1,\n        y: 2\n    }}\n    p\n")).to_equal(0)
+
+    it "is read inside the branches of an if with braces":
+        step("Parse a literal behind the brace of a branch")
+        expect(refused("fn make(a: i64, b: i64) -> Point:\n    val p = if a < b {{ Point {{ x: a, y: b }} }} else {{ Point {{ x: b, y: a }} }}\n    p\n")).to_equal(0)
+
+    it "is still refused without its colons":
+        step("Parse a literal that names no field")
+        expect(refused("fn make() -> Point:\n    val p = Point {{ 1, 2 }}\n    p\n") > 0).to_equal(true)
+
+    it "is read in parentheses at the end of the condition of an if with braces":
+        step("Parse a literal as the last operand")
+        expect(refused("fn same(p: Point) -> i64:\n    val r = if p == (Point {{ x: 1, y: 2 }}) {{ 1 }} else {{ 2 }}\n    r\n")).to_equal(0)
+
+    it "does not disturb a while and a match whose head ends with a name":
+        step("Parse both heads, with a literal in their blocks")
+        expect(refused("fn count(n: i64) -> i64:\n    var i = 0\n    while i < n:\n        val p = Point {{ x: i, y: n }}\n        i = i + p.y\n    match n:\n        case 1: 1\n        case _: i\n")).to_equal(0)
+
+    it "is read when empty, with a keyword as field and behind a comment":
+        step("Parse the shapes the look behind the brace must know")
+        expect(refused("struct Emp:\n    n: i64 = 0\nfn make() -> Emp:\n    Emp {{}}\n")).to_equal(0)
+        expect(refused("struct Kw:\n    type: i64\nfn make() -> Kw:\n    Kw {{ type: 1 }}\n")).to_equal(0)
+        expect(refused("fn make() -> Point:\n    val p = Point {{\n        # the first field\n        x: 1,\n        y: 2\n    }}\n    p\n")).to_equal(0)

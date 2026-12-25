@@ -751,10 +751,20 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
     if (*arr).is_f64_packed() {
         return f64_store_bits(value);
     }
-    if slot_is_int_like(value) {
-        slot_word(value) as u64
-    } else {
-        value.as_int() as u64
+    int_store_word(value) as u64
+}
+
+/// The word an integer-packed array stores for `value`; a byte array keeps its
+/// low byte. `as_int` decodes every integer except a boxed u64 (2^63 or more),
+/// for which it gives bits of the box's address.
+#[inline]
+fn int_store_word(value: RuntimeValue) -> i64 {
+    if value.is_int() {
+        return value.as_int();
+    }
+    match value.as_heap_u64() {
+        Some(wide) => wide as i64,
+        None => value.as_int(),
     }
 }
 
@@ -1719,23 +1729,29 @@ pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec
 ///
 /// In a mixed link the C runtime owns the arrays: `checked_byte_array_bytes`
 /// does not know them, and C's `rt_array_get` returns a packed byte raw where
-/// Rust's returns a tagged int. So the owner is asked for the layout and packed
-/// bytes are copied, never read through `rt_array_get`.
+/// Rust's returns a tagged int. So the owner is asked for the packed bytes and
+/// they are copied, never read through `rt_array_get`. Length and pointer are
+/// two calls: the array must not be resized by another thread meanwhile.
 pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
     if let Some(decided) = checked_byte_array_bytes(data) {
         return decided;
     }
-    let len = usize::try_from(rt_array_len(data)).ok()?;
-    // The C twin returns `int`, so only the low 32 bits are defined.
-    if rt_array_is_byte_packed(data) as i32 != 0 {
+    let raw = data.to_raw() as i64;
+    // -1 means "not byte-packed": a boxed or word-packed array, or no array.
+    if let Ok(len) = usize::try_from(rt_array_bytes_basis_len(raw)) {
         if len == 0 {
             return Some(Vec::new());
         }
-        let bytes = rt_array_data_ptr(data) as *const u8;
+        let bytes = rt_array_bytes_basis_ptr(raw) as *const u8;
         if bytes.is_null() {
             return None;
         }
         return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
+    }
+    let len = usize::try_from(rt_array_len(data)).ok()?;
+    // Nil reads as an empty array; any other value must be one.
+    if len == 0 && data.to_raw() & !7 != 0 && !is_owned_array(data) {
+        return None;
     }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -1746,6 +1762,15 @@ pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
         out.push(u8::try_from(value.as_int()).ok()?);
     }
     Some(out)
+}
+
+/// Whether the runtime that owns the arrays knows `data` as one. The length
+/// alone does not tell: C's `rt_array_len` answers 0 for a value that is none.
+pub(crate) fn is_owned_array(data: RuntimeValue) -> bool {
+    get_typed_ptr_packed::<RuntimeArray>(data, HeapObjectType::Array).is_some()
+        || rt_array_len(data) > 0
+        || rt_array_bytes_basis_len(data.to_raw() as i64) >= 0
+        || rt_array_data_ptr(data) != 0
 }
 
 /// Write bytes into either native representation of Simple `[u8]`.
@@ -1820,6 +1845,7 @@ pub unsafe extern "C" fn rt_array_bytes_copy_checked(raw: i64, out: *mut u8, cap
 /// Bytes-basis length (Rust twin of runtime_native.c): the logical byte count
 /// of a byte-packed `[u8]`, or -1 when the backing is not a contiguous byte span.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return -1;
@@ -1834,6 +1860,7 @@ pub extern "C" fn rt_array_bytes_basis_len(raw: i64) -> i64 {
 /// Bytes-basis address (Rust twin of runtime_native.c): the data pointer of a
 /// byte-packed `[u8]`, or 0 for non-packed or unallocated storage.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_basis_ptr(raw: i64) -> i64 {
     let Some(array) = get_typed_ptr::<RuntimeArray>(RuntimeValue(raw as u64), HeapObjectType::Array) else {
         return 0;
@@ -2067,6 +2094,7 @@ pub extern "C" fn rt_i64_array_alloc(len: i64) -> RuntimeValue {
 
 /// Get the length of an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_len(array: RuntimeValue) -> i64 {
     if array.to_raw() & !7 == 0 {
         return 0;
@@ -2115,6 +2143,7 @@ pub extern "C" fn rt_arm_array_get_byte_u32(array: RuntimeValue, index: i64) -> 
 
 /// Get an element from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -2233,7 +2262,7 @@ pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeVa
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add(idx as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add(idx as usize) = int_store_word(value) as u8;
             return true;
         }
         if (*arr).is_u64_packed() {
@@ -2856,6 +2885,13 @@ fn f64_into_words_trap() -> ! {
     std::process::exit(70);
 }
 
+/// An element that is no integer, extended into a packed list of integers.
+fn int_list_extend_trap() -> ! {
+    eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// Entry for compiled code that detects a non-float store into a packed
 /// `[f64]` array itself.
 #[no_mangle]
@@ -2871,21 +2907,22 @@ pub extern "C" fn rt_array_new_with_cap_f64(cap: i64) -> RuntimeValue {
 }
 
 /// Read element `index` (raw i64, negative counts from the end) of an
-/// `[f64]`-typed array as a raw double. A packed array answers from `data`
-/// (0.0 out of bounds); any other value takes the boxed path
-/// `rt_value_as_float(rt_array_get(..))`, since the static type does not prove
-/// the representation.
+/// `[f64]`-typed array as a raw double. Out of bounds is the index error under
+/// the JIT and 0.0 elsewhere. A packed array answers from `data`; any other
+/// value takes the boxed path `rt_value_as_float(rt_array_get(..))`, since the
+/// static type does not prove the representation.
 #[no_mangle]
 pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
     if let Some(arr) = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) {
         unsafe {
+            // Checked before the layout: a boxed `[f64]` has the same range.
+            let len = (*arr).len as i64;
+            let idx = normalize_index(index, len);
+            if idx < 0 || idx >= len {
+                report_index_oob_under_jit(array, index);
+                return 0.0;
+            }
             if (*arr).is_f64_packed() {
-                let len = (*arr).len as i64;
-                let idx = normalize_index(index, len);
-                if idx < 0 || idx >= len {
-                    report_index_oob_under_jit(array, index);
-                    return 0.0;
-                }
                 return (*arr).f64_at(idx as usize);
             }
         }
@@ -3253,7 +3290,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -3331,19 +3368,25 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         if n > src_len {
             return false;
         }
-        let dst_f64 = (*dst_arr).is_f64_packed();
-        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
-            // Exactly one side holds raw doubles: copy element by element
-            // through the generic accessors. A packed destination checks every
-            // source element first, so a non-float leaves it unchanged.
-            // A packed f64 source into a `[u64]` destination is a type error:
-            // no float is converted into an integer word.
-            if !dst_f64 && (*dst_arr).is_u64_packed() {
+        let layout =
+            |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if layout(dst_arr) != layout(src_arr) {
+            // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
+            // or a mapped list tagged values: re-encode element by element, as
+            // the C runtime does. A packed destination checks every element
+            // first, so a refusal leaves it unchanged; it stops the program,
+            // because no caller looks at a `false`.
+            let src_f64 = (*src_arr).is_f64_packed();
+            if src_f64 && (*dst_arr).is_int_word_packed() {
                 f64_into_words_trap();
             }
-            if dst_f64 {
-                for i in 0..n as usize {
+            for i in 0..n as usize {
+                if (*dst_arr).is_f64_packed() {
                     f64_store_bits((*src_arr).element_at(i));
+                } else if ((*dst_arr).is_byte_packed() || (*dst_arr).is_u64_packed())
+                    && !slot_is_int_like((*src_arr).element_at(i))
+                {
+                    int_list_extend_trap();
                 }
             }
             for i in 0..n as usize {
@@ -3353,10 +3396,7 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             }
             return true;
         }
-        if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
-            if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
-                return false;
-            }
+        if (*dst_arr).is_byte_packed() {
             let needed = (*dst_arr).len + n;
             if needed > (*dst_arr).capacity {
                 let old_cap = (*dst_arr).capacity;
@@ -3491,7 +3531,7 @@ pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -5488,6 +5528,7 @@ pub(crate) fn rt_string_new_with_len_hash(bytes: *const u8, len: u64) -> Runtime
 
 /// Get the length of a string in bytes
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_len(string: RuntimeValue) -> i64 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
     unsafe { (*str_ptr).len as i64 }
@@ -5510,6 +5551,7 @@ pub extern "C" fn rt_len(value: RuntimeValue) -> i64 {
 
 /// Get a pointer to the string data
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, std::ptr::null());
     unsafe { str_ptr.add(1) as *const u8 }

@@ -1,0 +1,120 @@
+"""
+# `r = v` on a `mut` parameter is a counted warning
+
+A `mut` parameter is the caller's place. Compiled code replaces a list, a
+dictionary or a struct there; for any other type the caller keeps the old value,
+and each such place is a warning that says so (decision 44).
+
+Bug: native_mut_parameter_replacement_lost_2026-12-24
+"""
+# @req REQ-SSPEC-COMPILER
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_hir_pipeline_lowering.{driver_hir_warning_is_printed_v1}
+use compiler.driver.driver_hir_pipeline_support.{driver_hir_replace_warnings_rest_v1}
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+fn replace_warnings(source: text) -> i64:
+    val module = parse_full_frontend("struct Row:\n    n: i64\nclass Box:\n    n: i64\n" + source, "p.spl", "p", Logger(level: 0))
+    var lowering = HirLowering.with_filename("p.spl")
+    val _hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    var count = 0
+    for warning in lowering.warnings:
+        if warning.message.contains("W-MUT-PARAM-REPLACE"): count = count + 1
+    count
+
+fn self_errors(source: text) -> i64:
+    """The refusals of a new value that may hold the parameter itself."""
+    val types = "struct Node:\n    n: i64\n    kids: [Node]\nstruct Link:\n    n: i64\n    next: Link?\nenum Tree:\n    Leaf\n    Pair(a: Twig)\nstruct Twig:\n    t: Tree\nstruct Flat:\n    n: i64\n    rows: [text]\n"
+    val help = "fn made(n: Node) -> Node: Node(n: 1, kids: [n])\nfn all(xs: [Node]) -> [Node]: [Node(n: 1, kids: xs)]\nfn flat(f: Flat) -> Flat: f\n"
+    val module = parse_full_frontend(types + help + source, "p.spl", "p", Logger(level: 0))
+    var lowering = HirLowering.with_filename("p.spl")
+    val _hir = lowering.lower_module(module)
+    var count = 0
+    for error in lowering.errors:
+        expect(error.message).to_contain("E-MUT-PARAM-SELF")
+        count = count + 1
+    count
+
+describe "replacing a mut parameter":
+    it "is refused where the new value may hold the parameter itself":
+        for body in ["n = Node(n: 1, kids: [n])", "n = made(n)", "val t = Node(n: 1, kids: [n])\n    n = t", "var ks: [Node] = []\n    ks.push(n)\n    n = Node(n: 1, kids: ks)", "n = if n.n > 0: Node(n: 1, kids: [n]) else: n"]:
+            step(body)
+            expect(self_errors("fn put(mut n: Node):\n    " + body + "\n")).to_equal(1)
+        expect(self_errors("fn put(mut l: Link):\n    l = Link(n: 1, next: Some(l))\n")).to_equal(1)
+        expect(self_errors("fn put(mut t: Twig):\n    t = Twig(t: Tree.Pair(a: t))\n")).to_equal(1)
+        expect(self_errors("fn put(mut r: [Node]):\n    r = [Node(n: 1, kids: r)]\n")).to_equal(1)
+        expect(self_errors("fn put(mut r: [Node]):\n    r = all(r)\n")).to_equal(1)
+        step("Another parameter can be the same place")
+        expect(self_errors("fn put(mut n: Node, m: Node):\n    n = Node(n: 1, kids: [m])\n")).to_equal(1)
+
+    it "is allowed where the new value cannot hold it":
+        for body in ["n = Node(n: 1, kids: [])", "n = Node(n: n.n + 1, kids: n.kids)", "n = n.kids[0]", "n = n", "n = Node(n: 1, kids: [Node(n: n.n, kids: n.kids)])"]:
+            step(body)
+            expect(self_errors("fn put(mut n: Node):\n    " + body + "\n")).to_equal(0)
+        for body in ["r = []", "r = r[1..]", "r = [r[1], r[0]]", "r = [r[0]] + r", "r = r.filter(\\x: x.n > 1)"]:
+            step(body)
+            expect(self_errors("fn put(mut r: [Node]):\n    " + body + "\n")).to_equal(0)
+        expect(self_errors("fn put(mut n: Node, k: i64):\n    n = Node(n: k, kids: [])\n")).to_equal(0)
+        step("A type that cannot contain itself")
+        expect(self_errors("fn put(mut f: Flat):\n    f = flat(f)\n")).to_equal(0)
+
+    it "warns where the caller does not see it":
+        for (type_name, value) in [("Box", "Box(n: 9)"), ("text", "\"9\""), ("i64", "9"), ("bool", "true"), ("i64?", "None"), ("Row?", "None"), ("f64", "1.5"), ("(i64, i64)", "(1, 2)")]:
+            step("Assign a whole new " + type_name)
+            expect(replace_warnings("fn put(mut r: " + type_name + "):\n    r = " + value + "\n")).to_equal(1)
+
+    it "is silent where it arrives":
+        for (type_name, value) in [("Row", "Row(n: 9)"), ("[i64]", "[9]"), ("Dict<text, i64>", "{{}}")]:
+            step("Assign a whole new " + type_name)
+            expect(replace_warnings("fn put(mut r: " + type_name + "):\n    r = " + value + "\n")).to_equal(0)
+        expect(replace_warnings("fn put(r: mut [i64]):\n    r = [9]\n")).to_equal(0)
+
+    it "names the older name of a dictionary that is read after the replacement":
+        val head = "fn put(mut r: Dict<text, i64>) -> i64:\n"
+        expect(replace_warnings(head + "    val old = r\n    r = {{}}\n    old.len()\n")).to_equal(1)
+        expect(replace_warnings(head + "    val old = r\n    val n = old.len()\n    r = {{}}\n    n\n")).to_equal(0)
+        expect(replace_warnings(head + "    r = {{}}\n    val now = r\n    now.len()\n")).to_equal(0)
+        step("A list is copied where it is bound")
+        expect(replace_warnings("fn put(mut r: [i64]) -> i64:\n    val old = r\n    r = [9]\n    old.len()\n")).to_equal(0)
+
+    it "warns at each place, also in a branch, for `r += 1` and in a method":
+        expect(replace_warnings("fn put(mut r: i64, c: bool) -> i64:\n    if c: r = 2\n    r += 1\n    r\n")).to_equal(2)
+        expect(replace_warnings("impl Row:\n    fn put(self, mut r: text):\n        r = \"9\"\n")).to_equal(1)
+
+    it "says which parameter and what to do":
+        val module = parse_full_frontend("fn put(mut total: i64):\n    total = 9\n", "p.spl", "p", Logger(level: 0))
+        var lowering = HirLowering.with_filename("p.spl")
+        val _hir = lowering.lower_module(module)
+        expect(lowering.warnings[0].message).to_contain("`total = ...` replaces a `mut` parameter")
+        expect(lowering.warnings[0].message).to_contain("return the value and assign it at the call (line 2, col ")
+
+    it "is silent where the caller sees the change or nothing is replaced":
+        step("Changes in place")
+        expect(replace_warnings("fn change(mut r: Row):\n    r.n = 9\n")).to_equal(0)
+        expect(replace_warnings("fn change(mut r: [i64]):\n    r[0] = 9\n    r.push(9)\n")).to_equal(0)
+        expect(replace_warnings("fn change(mut r: [i64]):\n    r += [9]\n    r = r.push(9)\n    r = r.append(9)\n")).to_equal(0)
+        step("`r: mut i64` passes an address")
+        expect(replace_warnings("fn put(r: mut i64):\n    r = 9\n")).to_equal(0)
+        step("A local, also one that hides the parameter")
+        expect(replace_warnings("fn put(mut r: i64) -> i64:\n    var n = r\n    n = 9\n    n\n")).to_equal(0)
+        expect(replace_warnings("fn put(mut r: i64, c: bool):\n    if c:\n        var r = 1\n        r = 9\n")).to_equal(0)
+
+    it "prints ten places per run, bootstrap or not, and says how many are left out":
+        val line = "HIR lowering warning in a.spl: [W-MUT-PARAM-REPLACE] `r = ...` x"
+        for bootstrap in [false, true]:
+            var printed = 0
+            for i in 0..12:
+                if driver_hir_warning_is_printed_v1(line, bootstrap): printed = printed + 1
+            expect(printed).to_equal(10)
+            expect(driver_hir_replace_warnings_rest_v1()).to_equal("[W-MUT-PARAM-REPLACE] 2 more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit")
+        step("The next run counts from zero, and the limit can be raised")
+        expect(driver_hir_replace_warnings_rest_v1()).to_equal("")
+        env_set("SIMPLE_MIR_VERIFY_WARNING_CAP", "100")
+        for i in 0..12: expect(driver_hir_warning_is_printed_v1(line, false)).to_equal(true)
+        expect(driver_hir_replace_warnings_rest_v1()).to_equal("")
+        env_set("SIMPLE_MIR_VERIFY_WARNING_CAP", "")

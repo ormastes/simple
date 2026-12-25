@@ -1,0 +1,77 @@
+# As a user running a program through the Simple interpreter, I expect
+# rt_cli_get_args to hand it its own argument vector and rt_exit to end that
+# program with the given status, never the process that hosts the interpreter.
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# doc/08_tracking/bug/interpreter_program_args_and_exit_unbound_2026-12-25.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
+use compiler.common.config.{Logger}
+
+val EXTERNS = "extern fn rt_exit(code: i64)\nextern fn rt_cli_exit(code: i64)\nextern fn rt_cli_get_args() -> [text]\nextern fn rt_no_such_binding_xyz() -> i64\n"
+
+fn run_program(src: text) -> text:
+    val module = parse_full_frontend(EXTERNS + src, "exit_main.spl", "exit_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("exit_main.spl")
+    val hir = lowering.lower_module(module)
+    val backend = InterpreterBackendImpl.with_program_args(["dir/prog.spl", "one", "--two=2"])
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "text:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "returned:" + n.to_text()
+        case Ok(_): "returned"
+        case Err(e):
+            if val status = interpreter_program_exit_status(e): "exit:" + status.to_text()
+            else: "error:" + e.message
+
+describe "interpreter rt_cli_get_args":
+    it "returns the script path, then the program's words":
+        expect(run_program("fn main() -> text:\n    unsafe(capabilities: [ffi]):\n        rt_cli_get_args().join(\"|\")\n")).to_equal("text:dir/prog.spl|one|--two=2")
+
+describe "interpreter rt_exit":
+    it "ends the program with the status and runs nothing after it":
+        expect(run_program("fn main() -> i64:\n    rt_exit(3)\n    9\n")).to_equal("exit:3")
+        expect(run_program("fn main() -> i64:\n    rt_exit(0)\n    9\n")).to_equal("exit:0")
+        expect(run_program("fn main() -> i64:\n    rt_cli_exit(4)\n    9\n")).to_equal("exit:4")
+
+    it "is what a bare exit(code) means":
+        expect(run_program("fn main() -> i64:\n    exit(8)\n    9\n")).to_equal("exit:8")
+
+    it "keeps the low byte of the status, as the process exit does":
+        expect(run_program("fn main() -> i64:\n    rt_exit(-1)\n    9\n")).to_equal("exit:255")
+        expect(run_program("fn main() -> i64:\n    rt_exit(256)\n    9\n")).to_equal("exit:0")
+
+    it "passes through calls, loops, matches and closures":
+        val src = "fn deep(n: i64) -> i64:\n    for i in 0..5:\n        while true:\n            if i == n:\n                rt_exit(20 + i)\n            break\n    1\n"
+        expect(run_program(src + "fn main() -> i64:\n    match deep(2):\n        case _: 9\n")).to_equal("exit:22")
+        expect(run_program(src + "fn main() -> i64:\n    val all = [1, 2, 3].map(\\x: deep(x))\n    all.len()\n")).to_equal("exit:21")
+
+    it "does not run deferred work, as the native exit does not":
+        expect(run_program("fn main() -> i64:\n    defer rt_exit(5)\n    rt_exit(6)\n    9\n")).to_equal("exit:6")
+
+    it "ends the program from a module initializer without a second try":
+        expect(run_program("fn stop() -> i64:\n    rt_exit(7)\n    1\nval FIRST = stop()\nfn main() -> i64:\n    FIRST\n")).to_equal("exit:7")
+
+    # An initializer that never binds is run three times by the passes and a
+    # fourth time to report its error. Exiting on the fifth run never happens,
+    # which shows that the fourth is the reporting run.
+    it "ends the program from the run that reports a stuck initializer":
+        val stuck = "var tries = 0\nfn stop(at: i64) -> i64:\n    tries = tries + 1\n    if tries == at:\n        rt_exit(7)\n    rt_no_such_binding_xyz()\n"
+        val rest = "fn main() -> i64:\n    STUCK\n"
+        expect(run_program(stuck + "val STUCK = stop(5)\n" + rest)).to_contain("exit_main.STUCK: unbound extern function")
+        expect(run_program(stuck + "val STUCK = stop(4)\n" + rest)).to_equal("exit:7")
+
+    it "rejects a status that is not an integer":
+        expect(run_program("fn main() -> i64:\n    rt_exit(\"x\")\n    9\n")).to_contain("rt_exit takes one integer status")
+
+describe "interpreter extern without a binding":
+    it "still raises":
+        expect(run_program("fn main() -> i64:\n    rt_no_such_binding_xyz()\n")).to_contain("unbound extern function: rt_no_such_binding_xyz")

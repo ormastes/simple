@@ -1081,3 +1081,13 @@ symbol-table index it names, never by name alone:
   A backend that calls an `i64` helper must widen them and narrow the answer.
   The llvm-lib plugin does this in `llvm_lib_int_pow`. Spec:
   `test/01_unit/compiler/backend/llvm_lib_int_pow_width_spec.spl`.
+
+## Simple interpreter: program arguments and exit (2026-12-25)
+
+- `rt_exit`, `rt_cli_exit` and a bare `exit(code)` never call the runtime: that would end the process that hosts the
+  interpreter. They unwind as a `ControlFlow` error named `exit` up to `interpret_pipeline`, which returns the status.
+  Code that handles an `Err` from evaluating a program must pass it on (`interpreter_program_exit_status`).
+- `CompileResult.Success(Some(status))` can now come back from any interpreted run. Do not read `Success(_)` as 0.
+- `rt_cli_get_args` and `sys_get_args` are one vector: the script path, then the words.
+- `src/app` calls 267 externs without a binding; the list is in
+  `doc/08_tracking/bug/interpreter_program_args_and_exit_unbound_2026-12-25.md`.

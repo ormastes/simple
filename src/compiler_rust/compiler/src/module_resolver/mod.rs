@@ -413,6 +413,36 @@ mod tests {
         assert_eq!(resolved.path, fixtures.join("adapter_fixture.spl"));
     }
 
+    /// `compiler.*` lives in the workspace's `src/`. A spec below a directory
+    /// with its own `src` folder has that directory as its project root, and
+    /// `std.spec` imports `compiler.common.assurance.policy`, so no such spec
+    /// could be compiled. A nested checkout must not bind to the outer one.
+    /// jit_spec_below_lib_family_cannot_import_compiler_2026-12-24
+    #[test]
+    fn test_resolve_compiler_namespace_through_an_enclosing_source_root() {
+        let dir = create_test_project();
+        fs::write(dir.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        let assurance = dir.path().join("src/compiler/00.common/assurance");
+        fs::create_dir_all(&assurance).unwrap();
+        fs::write(assurance.join("policy.spl"), "fn policy(): 0").unwrap();
+        let nested = dir.path().join("test/01_unit/lib/gc_async_mut");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        let spec = nested.join("one_spec.spl");
+        fs::write(&spec, "").unwrap();
+        let path = ModulePath::new(vec!["compiler".into(), "common".into(), "assurance".into(), "policy".into()]);
+
+        let resolver = ModuleResolver::single_file(&spec);
+        assert_eq!(resolver.project_root(), nested.as_path());
+        assert_eq!(resolver.resolve(&path, &spec).unwrap().path, assurance.join("policy.spl"));
+
+        let checkout = dir.path().join("scratch/checkout");
+        fs::create_dir_all(checkout.join("src")).unwrap();
+        fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+        let spec = checkout.join("one_spec.spl");
+        fs::write(&spec, "").unwrap();
+        assert!(ModuleResolver::single_file(&spec).resolve(&path, &spec).is_err());
+    }
+
     #[test]
     fn test_resolve_explicit_numbered_layer_segments() {
         let dir = create_test_project();

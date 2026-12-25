@@ -26,7 +26,6 @@
 #  - Server push (PUSH_PROMISE)
 #  - PRIORITY scheduling (the HEADERS priority envelope is parsed)
 #  - Full outbound flow-control back-pressure
-#  - Connection-scoped HPACK dynamic-table state (decode is per request)
 #  - Full pseudo-header ordering/duplication validation
 # =============================================================================
 
@@ -54,7 +53,7 @@ use std.nogc_sync_mut.http.h2.h2_stream.{
     h2_default_initial_window_size
 }
 use std.common.hpack.encoder.{HpackHeader, HpackEncoderState, hpack_encoder_new, hpack_encode}
-use std.common.hpack.decoder.{HpackDecoderState, hpack_decoder_new, hpack_decode}
+use std.common.hpack.decoder.{HpackDecoderState, hpack_decoder_new, hpack_decode_bounded}
 use std.nogc_sync_mut.http_server.h2_header_payload.{
     h2_header_payload_error, h2_header_payload_fragment
 }
@@ -64,6 +63,10 @@ val H2_DEFAULT_MAX_HEADER_BLOCK: i64 = 65536
 val H2_DEFAULT_MAX_BODY: i64 = 16777216
 val H2_DEFAULT_MAX_STREAMS: i64 = 100
 val H2_DEFAULT_MAX_RESPONSE_BODY: i64 = 16777216
+# The window of the connection and of each stream (INITIAL_WINDOW_SIZE below).
+val H2_RECV_WINDOW: i64 = 65535
+# CONTINUATION frames for one header block; four full ones hold the largest.
+val H2_MAX_CONTINUATIONS: i64 = 64
 
 class H2ServerPolicy:
     max_frame_payload: i64
@@ -225,19 +228,15 @@ class H2ByteBuilder:
 class H2StreamEntry:
     stream_id: i64
     state: i64         # h2_state_* via accessor functions
-    recv_hpack: H2ByteBuilder
+    headers: [HpackHeader]
     recv_data: H2ByteBuilder
-    end_headers: bool
-    end_stream: bool
 
 fn h2_stream_entry_new(stream_id: i64) -> H2StreamEntry:
     H2StreamEntry(
         stream_id: stream_id,
         state: h2_state_open(),
-        recv_hpack: H2ByteBuilder.new(),
-        recv_data: H2ByteBuilder.new(),
-        end_headers: false,
-        end_stream: false
+        headers: [],
+        recv_data: H2ByteBuilder.new()
     )
 
 # =============================================================================
@@ -426,66 +425,60 @@ fn _emit_response(stream: TcpStream, stream_id: i64, resp: HttpResponse, policy:
 # HPACK decode helpers — build HttpRequest from HEADERS frame block
 # =============================================================================
 
-fn _hpack_headers_to_request(hpack_bytes: [u8], body_bytes: [u8]) -> HttpRequest?:
-    val dec_state = hpack_decoder_new(4096)
-    val dec_result = hpack_decode(hpack_bytes, dec_state)
-    match dec_result:
-        Err(_): return nil
-        Ok(pair):
-            val headers = pair.0
-            var method_text = "GET"
-            var path_text = "/"
-            var scheme_text = "https"
-            var authority_text = ""
-            var app_headers: [(text, text)] = []
-            for hdr in headers:
-                val n = hdr.name
-                val v = hdr.value
-                if n == ":method":
-                    method_text = v
-                elif n == ":path":
-                    path_text = v
-                elif n == ":scheme":
-                    scheme_text = v
-                elif n == ":authority":
-                    authority_text = v
-                else:
-                    app_headers.push((n, v))
+fn _headers_to_request(headers: [HpackHeader], body_bytes: [u8]) -> HttpRequest:
+    var method_text = "GET"
+    var path_text = "/"
+    var scheme_text = "https"
+    var authority_text = ""
+    var app_headers: [(text, text)] = []
+    for hdr in headers:
+        val n = hdr.name
+        val v = hdr.value
+        if n == ":method":
+            method_text = v
+        elif n == ":path":
+            path_text = v
+        elif n == ":scheme":
+            scheme_text = v
+        elif n == ":authority":
+            authority_text = v
+        else:
+            app_headers.push((n, v))
 
-            # Extract query from path
-            var clean_path = path_text
-            var query_text = ""
-            var qi: i64 = 0
-            var found_q = false
-            while qi < path_text.byte_len():
-                if path_text.byte_at(qi) == 63:
-                    clean_path = path_text.substring(0, qi)
-                    query_text = path_text.substring(qi + 1, path_text.byte_len())
-                    found_q = true
-                    break
-                qi = qi + 1
+    # Extract query from path
+    var clean_path = path_text
+    var query_text = ""
+    var qi: i64 = 0
+    var found_q = false
+    while qi < path_text.byte_len():
+        if path_text.byte_at(qi) == 63:
+            clean_path = path_text.substring(0, qi)
+            query_text = path_text.substring(qi + 1, path_text.byte_len())
+            found_q = true
+            break
+        qi = qi + 1
 
-            val method_enum = http_method_from_text(method_text)
-            # The same body decision as the HTTP/1 parsers (text-ish types decode
-            # lossily, as the vector lane does); raw octets stay in body_bytes.
-            val body_text = match request_body_decode(body_bytes, request_content_type(app_headers), true):
-                Ok(decoded): decoded
-                Err(_): ""
+    val method_enum = http_method_from_text(method_text)
+    # The same body decision as the HTTP/1 parsers (text-ish types decode
+    # lossily, as the vector lane does); raw octets stay in body_bytes.
+    val body_text = match request_body_decode(body_bytes, request_content_type(app_headers), true):
+        Ok(decoded): decoded
+        Err(_): ""
 
-            # Inject Host header from :authority if present
-            if authority_text != "":
-                app_headers.push(("host", authority_text))
+    # Inject Host header from :authority if present
+    if authority_text != "":
+        app_headers.push(("host", authority_text))
 
-            return Some(HttpRequest(
-                method: method_enum,
-                path: clean_path,
-                query: query_text,
-                version: "HTTP/2",
-                headers: app_headers,
-                body: body_text,
-                remote_addr: "",
-                body_bytes: body_bytes
-            ))
+    HttpRequest(
+        method: method_enum,
+        path: clean_path,
+        query: query_text,
+        version: "HTTP/2",
+        headers: app_headers,
+        body: body_text,
+        remote_addr: "",
+        body_bytes: body_bytes
+    )
 
 # =============================================================================
 # Raw frame reading — read exactly one frame from the TCP stream
@@ -572,7 +565,15 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
 
     var session = _h2_session_new(router)
     var settings_acked = false
+    # The header block being received, and the RST_STREAM code it was refused with.
     var continuation_stream_id: i64 = 0
+    var block = H2ByteBuilder.new()
+    var block_ends_stream = false
+    var block_refused: i64 = 0
+    var continuations: i64 = 0
+    # One header table for the connection (RFC 9113 4.3): every block goes
+    # through it in the order of arrival, also those of refused streams.
+    var decoder = hpack_decoder_new(4096)
 
     # Main frame loop.
     while session.error == "":
@@ -625,89 +626,118 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
                     error: window_error)
                 continue
 
-        elif ft == _ft_headers():
-            # HEADERS — start or continue a stream.
+        elif ft == _ft_headers() or ft == _ft_continuation():
+            # HEADERS — start or continue a stream. CONTINUATION — the rest of its block.
             val stream_id = hdr.stream_id
-            if stream_id == 0:
-                val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "HEADERS on stream 0")
-                break
-            if stream_id > session.last_stream_id:
-                session = H2ServerSession(
-                    conn: session.conn,
-                    streams: session.streams,
-                    last_stream_id: stream_id,
-                    router: session.router,
-                    error: session.error
-                )
+            var fragment = payload
+            if ft == _ft_continuation():
+                if continuation_stream_id == 0 or continuation_stream_id != stream_id:
+                    session = H2ServerSession(conn: session.conn, streams: session.streams,
+                        last_stream_id: session.last_stream_id, router: session.router,
+                        error: "CONTINUATION did not match an active header block")
+                    continue
+                continuations = continuations + 1
+                if continuations > H2_MAX_CONTINUATIONS:
+                    session = H2ServerSession(conn: session.conn, streams: session.streams,
+                        last_stream_id: session.last_stream_id, router: session.router,
+                        error: H2_HEADER_BLOCK_TOO_LARGE)
+                    continue
+            else:
+                # A client opens odd streams only.
+                if stream_id % 2 == 0:
+                    val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "HEADERS on a stream of the server")
+                    break
+                val header_payload_error = h2_header_payload_error(payload, hdr.flags)
+                if header_payload_error != "":
+                    session = H2ServerSession(conn: session.conn, streams: session.streams,
+                        last_stream_id: session.last_stream_id, router: session.router,
+                        error: header_payload_error)
+                    continue
+                fragment = h2_header_payload_fragment(payload, hdr.flags)
+                block = H2ByteBuilder.new()
+                block_ends_stream = (hdr.flags & _flag_end_stream()) != 0
+                block_refused = 0
+                continuations = 0
+                if stream_id > session.last_stream_id:
+                    session = H2ServerSession(
+                        conn: session.conn,
+                        streams: session.streams,
+                        last_stream_id: stream_id,
+                        router: session.router,
+                        error: session.error
+                    )
+                    if session.streams.len() >= policy.max_streams:
+                        block_refused = 7 # REFUSED_STREAM
+                elif _h2_session_find_stream(session, stream_id).is_none():
+                    # The stream has ended, or a later one was opened first: never served again.
+                    block_refused = 5 # STREAM_CLOSED
+                if block_refused != 0:
+                    val _ = _emit_rst_stream(tcp_stream, stream_id, block_refused)
 
-            val header_payload_error = h2_header_payload_error(payload, hdr.flags)
-            if header_payload_error != "":
+            if not h2_accumulation_fits(block.size, fragment.len(), policy.max_header_block):
                 session = H2ServerSession(conn: session.conn, streams: session.streams,
                     last_stream_id: session.last_stream_id, router: session.router,
-                    error: header_payload_error)
+                    error: H2_HEADER_BLOCK_TOO_LARGE)
                 continue
-            val header_fragment = h2_header_payload_fragment(payload, hdr.flags)
-            val end_hdrs = (hdr.flags & _flag_end_headers()) != 0
-            val end_strm = (hdr.flags & _flag_end_stream()) != 0
-            if not end_hdrs:
+            block.append(fragment)
+            if (hdr.flags & _flag_end_headers()) == 0:
                 continuation_stream_id = stream_id
-
-            var entry_opt = _h2_session_find_stream(session, stream_id)
-            var entry = h2_stream_entry_new(stream_id)
-            if entry_opt != nil:
-                entry = entry_opt ?? h2_stream_entry_new(stream_id)
-            elif session.streams.len() >= policy.max_streams:
-                val _ = _emit_rst_stream(tcp_stream, stream_id, 7) # REFUSED_STREAM
                 continue
-
-            # Append header block bytes.
-            if not h2_accumulation_fits(entry.recv_hpack.size, header_fragment.len(), policy.max_header_block):
+            continuation_stream_id = 0
+            var entry = _h2_session_find_stream(session, stream_id) ?? h2_stream_entry_new(stream_id)
+            val list_limit = if block_refused != 0: 0 else: policy.max_header_block - _header_list_size(entry.headers)
+            val decoded = hpack_decode_bounded(block.bytes, decoder, list_limit)
+            if not decoded.is_ok():
+                session = H2ServerSession(conn: session.conn, streams: session.streams,
+                    last_stream_id: session.last_stream_id, router: session.router,
+                    error: H2_HEADER_BLOCK_REFUSED)
+                continue
+            val fields = decoded.unwrap()
+            decoder = fields.1
+            if block_refused != 0:
+                continue
+            if not fields.2:
                 val _ = _emit_rst_stream(tcp_stream, stream_id, 11) # ENHANCE_YOUR_CALM
+                session = h2_session_remove_stream(session, stream_id)
                 continue
-            entry.recv_hpack.append(header_fragment)
-            entry = H2StreamEntry(
-                stream_id: entry.stream_id,
-                state: entry.state,
-                recv_hpack: entry.recv_hpack,
-                recv_data: entry.recv_data,
-                end_headers: end_hdrs,
-                end_stream: end_strm
-            )
+            entry.headers = entry.headers + fields.0
             session = _h2_session_upsert_stream(session, entry)
-
-            # If END_HEADERS + END_STREAM both set, dispatch immediately.
-            if end_hdrs and end_strm:
+            if block_ends_stream:
                 session = _h2_dispatch_stream(tcp_stream, session, stream_id, policy)
 
         elif ft == _ft_data():
             # DATA — accumulate body bytes.
             val stream_id = hdr.stream_id
-            if stream_id == 0:
-                val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "DATA on stream 0")
+            if stream_id > session.last_stream_id:
+                val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "DATA on a stream that was not opened")
                 break
+            # Both windows are full before every frame: each is given back below at once.
+            if payload.len() > H2_RECV_WINDOW:
+                val _ = _emit_goaway(tcp_stream, session.last_stream_id, 3, "DATA above the window")
+                break
+            val padding_error = h2_header_payload_error(payload, hdr.flags & 8)
+            if padding_error != "":
+                val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "DATA with malformed padding")
+                break
+            # The connection gets its window back for every frame, whatever becomes of its stream.
+            if payload.len() > 0 and not _emit_window_update(tcp_stream, 0, payload.len()):
+                break
+            val body_part = h2_header_payload_fragment(payload, hdr.flags & 8)
             val end_strm = (hdr.flags & _flag_end_stream()) != 0
 
             var entry_opt2 = _h2_session_find_stream(session, stream_id)
             if entry_opt2 != nil:
                 var entry2 = entry_opt2 ?? h2_stream_entry_new(stream_id)
-                if not h2_accumulation_fits(entry2.recv_data.size, payload.len(), policy.max_body):
+                if not h2_accumulation_fits(entry2.recv_data.size, body_part.len(), policy.max_body):
                     val _ = _emit_rst_stream(tcp_stream, stream_id, 11) # ENHANCE_YOUR_CALM
+                    session = h2_session_remove_stream(session, stream_id)
                     continue
-                entry2.recv_data.append(payload)
-                entry2 = H2StreamEntry(
-                    stream_id: entry2.stream_id,
-                    state: entry2.state,
-                    recv_hpack: entry2.recv_hpack,
-                    recv_data: entry2.recv_data,
-                    end_headers: entry2.end_headers,
-                    end_stream: end_strm
-                )
+                entry2.recv_data.append(body_part)
                 session = _h2_session_upsert_stream(session, entry2)
-                if end_strm and entry2.end_headers:
+                if end_strm:
                     session = _h2_dispatch_stream(tcp_stream, session, stream_id, policy)
-                else:
-                    # Issue connection-level WINDOW_UPDATE to give flow credit back.
-                    val _ = _emit_window_update(tcp_stream, 0, payload.len())
+                elif payload.len() > 0 and not _emit_window_update(tcp_stream, stream_id, payload.len()):
+                    break
 
         elif ft == _ft_rst_stream():
             # RST_STREAM — reclaim all per-stream buffers immediately.
@@ -721,47 +751,31 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
             # PRIORITY — deprecated, ignore per RFC 9113 §5.3.2.
             pass_do_nothing("peer PRIORITY frame is intentionally ignored per RFC 9113 section 5.3.2")
 
-        elif ft == _ft_continuation():
-            # CONTINUATION — append to most recent HEADERS stream.
-            val stream_id = hdr.stream_id
-            if continuation_stream_id == 0 or continuation_stream_id != stream_id:
-                session = H2ServerSession(conn: session.conn, streams: session.streams,
-                    last_stream_id: session.last_stream_id, router: session.router,
-                    error: "CONTINUATION did not match an active header block")
-                continue
-            val end_hdrs = (hdr.flags & _flag_end_headers()) != 0
-            var entry_opt3 = _h2_session_find_stream(session, stream_id)
-            if entry_opt3 != nil:
-                var entry3 = entry_opt3 ?? h2_stream_entry_new(stream_id)
-                if not h2_accumulation_fits(entry3.recv_hpack.size, payload.len(), policy.max_header_block):
-                    val _ = _emit_rst_stream(tcp_stream, stream_id, 11) # ENHANCE_YOUR_CALM
-                    continue
-                entry3.recv_hpack.append(payload)
-                entry3 = H2StreamEntry(
-                    stream_id: entry3.stream_id,
-                    state: entry3.state,
-                    recv_hpack: entry3.recv_hpack,
-                    recv_data: entry3.recv_data,
-                    end_headers: end_hdrs,
-                    end_stream: entry3.end_stream
-                )
-                session = _h2_session_upsert_stream(session, entry3)
-                if end_hdrs:
-                    continuation_stream_id = 0
-                if end_hdrs and entry3.end_stream:
-                    session = _h2_dispatch_stream(tcp_stream, session, stream_id, policy)
-
         # else: unknown frame type — ignore per RFC 9113 §4.1
 
     if session.error != "":
-        val _ = _emit_goaway(tcp_stream, session.last_stream_id, 2, session.error)
+        # COMPRESSION_ERROR (9), ENHANCE_YOUR_CALM (11) or PROTOCOL_ERROR (1).
+        val code = if session.error == H2_HEADER_BLOCK_REFUSED: 9 elif session.error == H2_HEADER_BLOCK_TOO_LARGE: 11 else: 1
+        val _ = _emit_goaway(tcp_stream, session.last_stream_id, code, session.error)
 
     val _ = tcp_stream.close()
 
 # Request view of a decoded HEADERS block plus its DATA octets (None when the
-# header block does not decode).
+# header block does not decode or has too many fields).
 fn h2_request_from_hpack_v1(hpack_bytes: [u8], body_bytes: [u8]) -> HttpRequest?:
-    _hpack_headers_to_request(hpack_bytes, body_bytes)
+    match hpack_decode_bounded(hpack_bytes, hpack_decoder_new(4096), H2_DEFAULT_MAX_HEADER_BLOCK):
+        Err(_): None
+        Ok(decoded): if decoded.2: Some(_headers_to_request(decoded.0, body_bytes)) else: None
+
+val H2_HEADER_BLOCK_REFUSED = "header block does not decode"
+val H2_HEADER_BLOCK_TOO_LARGE = "header block is too large"
+
+# The size of a header list as RFC 9113 6.5.2 counts it.
+fn _header_list_size(headers: [HpackHeader]) -> i64:
+    var size: i64 = 0
+    for field in headers:
+        size = size + field.name.byte_len() + field.value.byte_len() + 32
+    size
 
 # Dispatch a fully-received stream (HEADERS + optional DATA) through the router.
 fn _h2_dispatch_stream(tcp_stream: TcpStream, session: H2ServerSession, stream_id: i64, policy: H2ServerPolicy) -> H2ServerSession:
@@ -770,15 +784,7 @@ fn _h2_dispatch_stream(tcp_stream: TcpStream, session: H2ServerSession, stream_i
         return session
     val entry = entry_opt ?? h2_stream_entry_new(stream_id)
 
-    val req_opt = _hpack_headers_to_request(entry.recv_hpack.bytes, entry.recv_data.bytes)
-    if req_opt == nil:
-        val _ = _emit_rst_stream(tcp_stream, stream_id, 1)  # PROTOCOL_ERROR
-        return session
-    val req = req_opt ?? HttpRequest(
-        method: HttpMethod.Get, path: "/", query: "", version: "HTTP/2",
-        headers: [], body: "", remote_addr: ""
-    )
-
+    val req = _headers_to_request(entry.headers, entry.recv_data.bytes)
     val resp = with_default_security_headers(refuse_header_injection(session.router.dispatch(req)), false)
     if not _emit_response(tcp_stream, stream_id, resp, policy):
         val _ = _emit_rst_stream(tcp_stream, stream_id, 2) # INTERNAL_ERROR

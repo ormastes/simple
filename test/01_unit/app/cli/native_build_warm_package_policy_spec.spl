@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A warm native build re-verifies the packaged stdlib
+
+The warm receipt lists compiled sources. Package `__init__.spl` policies decided
+what those sources may import, so a hit also needs them unchanged, and the key
+binds the package itself.
+"""
+
+# @tag: unit, cli, native-build, cache
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
+use app.cli.native_build_warm_receipt.*
+use app.cli.native_build_warm_receipt.{_warm_receipt_hit, _warm_write_atomic, _warm_frontend_identity, _warm_package_keyed_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.*
+
+val MODULE = "/src/lib/common/string_core.spl"
+val POLICY = "/src/lib/common/__init__.spl"
+var keyed_without_load = false
+
+fn row(root: text, identity: text) -> text:
+    val content = file_read(root + "/" + identity)
+    "{identity}|sha256_{sha256_text(content)}|{content.byte_len()}"
+
+fn inventory(root: text, identities: [text]):
+    file_write(root + "/STDLIB_INVENTORY", "simple-stdlib-inventory/1\n" +
+        identities.map(\i: row(root, i)).join("\n") + "\n")
+
+fn fixture(label: text) -> text:
+    package_stdlib_request_release_v1()
+    package_stdlib_prepare_v1("")
+    val root = path_absolute(".") + "/build/test-artifacts/package-warm-{label}-{getpid()}"
+    dir_create_all(root + "/src/lib/common")
+    dir_create_all(root + "-project")
+    file_write(root + MODULE, "pub fn len2() -> i64:\n    2\n")
+    file_write(root + POLICY, "pub mod string_core\n")
+    inventory(root, ["src/lib/common/__init__.spl", "src/lib/common/string_core.spl"])
+    root
+
+# The key, or with `lookup` the number of sources of a receipt hit after it.
+fn warm(root: text, lookup: bool) -> text:
+    val home = env_cwd_raw()
+    for name in ["REVISION_ID", "COMMIT_ID", "TREE_ID", "INVENTORY_DIGEST"]:
+        env_set("SIMPLE_SCV_" + name, "x")
+    env_set("SIMPLE_ASSET_ROOT", root)
+    env_set_cwd_raw(root + "-project")
+    val (value, _profile) = _warm_frontend_identity(["src/main.spl"], sha256_text("bin"), "", "none", "rt", "link")
+    keyed_without_load = package_stdlib_root_v1() == ""
+    val (count, _digest) = if lookup: _warm_receipt_hit(root + "/r.receipt", "key", root + "/r.artifact", "scv") else: (0, "")
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_ASSET_ROOT", "")
+    for name in ["REVISION_ID", "COMMIT_ID", "TREE_ID", "INVENTORY_DIGEST"]:
+        env_set("SIMPLE_SCV_" + name, "")
+    if lookup: "{count}" else: value
+
+fn hit(root: text) -> text: warm(root, true)
+fn key(root: text) -> text: warm(root, false)
+
+describe "a warm native build that uses the packaged stdlib":
+    it "hits only while the package policies on disk are the listed ones":
+        val root = fixture("hit")
+        file_write(root + "/r.artifact", "bin")
+        val source = root + MODULE + "\t" + sha256_text(file_read(root + MODULE))
+        val input = root + "/STDLIB_INVENTORY\t" + sha256_text(file_read(root + "/STDLIB_INVENTORY"))
+        expect(_warm_write_atomic(root + "/r.receipt", NATIVE_BUILD_WARM_RECEIPT_VERSION +
+            "\nkey=key\nscv=scv\nartifact=" + root + "/r.artifact\t" + sha256_text("bin") +
+            "\nsource_count=1\ninput_count=1\n" + source + "\n" + input)).to_equal(true)
+        expect(hit(root)).to_equal("1")
+        file_write(root + "/src/lib/__init__.spl", "pub mod common\n")
+        expect(hit(root)).to_equal("0")
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal(
+            "package-policy-not-listed: " + root + "/src/lib/__init__.spl")
+        process_run("rm", [root + "/src/lib/__init__.spl"])
+        expect(hit(root)).to_equal("1")
+        file_write(root + POLICY, "mod string_core\n")
+        expect(hit(root)).to_equal("0")
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal("package-policy-changed: " + root + POLICY)
+
+    it "is not recorded when the package was pinned after the key was made":
+        val root = fixture("late-pin")
+        val digest = package_stdlib_load_v1(root).unwrap().digest
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "/request.v1")
+        expect(key(root) == "").to_equal(false)
+        expect(_warm_package_keyed_v1()).to_equal(true)
+        expect(package_stdlib_pin_request_v1(root, digest)).to_equal("")
+        expect(_warm_package_keyed_v1()).to_equal(false)
+        expect(key(root) == "").to_equal(false)
+        expect(_warm_package_keyed_v1()).to_equal(true)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
+        package_stdlib_request_release_v1()
+
+    it "has another key after any change of the package or its location":
+        val root = fixture("key")
+        val before = key(root)
+        expect(before == "").to_equal(false)
+        expect(keyed_without_load).to_equal(true)
+        expect(key(root)).to_equal(before)
+        file_write(root + "/src/lib/common/extra.spl", "val x = 1\n")
+        inventory(root, ["src/lib/common/__init__.spl", "src/lib/common/extra.spl", "src/lib/common/string_core.spl"])
+        package_stdlib_prepare_v1("")
+        val after = key(root)
+        expect(after == before).to_equal(false)
+        val moved = fixture("moved")
+        process_run("cp", ["-r", root + "/src", root + "/STDLIB_INVENTORY", moved + "/"])
+        process_run("rm", ["-r", root + "-project"])
+        dir_create_all(root + "-project")
+        expect(key(moved) == after).to_equal(false)

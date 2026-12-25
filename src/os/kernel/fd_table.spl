@@ -55,94 +55,75 @@ struct FdEntry:
     path_hash: u64     # hash of the opened path (for debugging)
     ref_count: u32     # for dup/dup2
 
-# Per-process FD table
-var fd_types: [u8; 256] = [0; 256]
-var fd_flags: [u32; 256] = [0; 256]
-var fd_ports: [u64; 256] = [0; 256]
-var fd_offsets: [u64; 256] = [0; 256]
-var fd_refcounts: [u32; 256] = [0; 256]
-var fd_fd_flags: [u32; 256] = [0; 256]    # per-fd flags such as FD_CLOEXEC
-var fd_objects: [u64; 256] = [0; 256]     # open-file-description id, 0 when free
-
-# Backing storage for task-scoped descriptor tables. Public fd_* arrays above
-# remain the active table for compatibility with existing POSIX helpers.
+# The descriptor tables: MAX_FDS places for each of MAX_FD_CONTEXTS tasks, and one
+# table more for a task that found no free one. The active table is used where it
+# is, from fd_base on: a switch to another task copies nothing.
 var fd_context_initialized: [bool; 256] = [false; 256]
 var fd_context_owners: [u64; 256] = [0; 256]
-var fd_context_types: [u8; 65536] = [0; 65536]
-var fd_context_flags: [u32; 65536] = [0; 65536]
-var fd_context_ports: [u64; 65536] = [0; 65536]
-var fd_context_offsets: [u64; 65536] = [0; 65536]
-var fd_context_refcounts: [u32; 65536] = [0; 65536]
-var fd_context_fd_flags: [u32; 65536] = [0; 65536]
-var fd_context_objects: [u64; 65536] = [0; 65536]
+var fd_context_types: [u8; 65792] = [0; 65792]
+var fd_context_flags: [u32; 65792] = [0; 65792]
+var fd_context_ports: [u64; 65792] = [0; 65792]
+var fd_context_offsets: [u64; 65792] = [0; 65792]
+var fd_context_refcounts: [u32; 65792] = [0; 65792]
+var fd_context_fd_flags: [u32; 65792] = [0; 65792]    # per-fd flags such as FD_CLOEXEC
+var fd_context_objects: [u64; 65792] = [0; 65792]     # open-file-description id, 0 when free
+var fd_base: u64 = 0
 var fd_active_owner: u64 = 0
 var fd_context_enabled: bool = false
 
 # Open file descriptions. dup/dup2 share one object, including status flags
-# and file offset. fd_* arrays above stay as compatibility mirrors.
-var of_types: [u8; 256] = [0; 256]
+# and file offset. The tables above mirror them.
+# 1..255 are for what programs open. The rest are for the stdin, stdout and stderr
+# that a table starts with: three for each of the 257 tables. They cannot run out,
+# because a table never holds more than three of them.
+val _OF_STDIO_FIRST: u64 = 256
+val _OF_END: u64 = 1027
+var of_types: [u8; 1027] = [0; 1027]
 # Output provenance belongs to the open file description, not its fd number.
 # 0 = unobserved, 1 = original stdout sink, 2 = original stderr sink.
-var of_execution_output_roles_v1: [u8; 256] = [0; 256]
+var of_execution_output_roles_v1: [u8; 1027] = [0; 1027]
 
 pub(package) enum FdExecutionOutputRoleV1:
     Unobserved
     Stdout
     Stderr
-var of_flags: [u32; 256] = [0; 256]
-var of_ports: [u64; 256] = [0; 256]
-var of_offsets: [u64; 256] = [0; 256]
-var of_refcounts: [u32; 256] = [0; 256]
-var of_path_hashes: [u64; 256] = [0; 256]
-var of_ready_events: [i16; 256] = [0; 256]
-var of_read_notifs: [u64; 256] = [0; 256]
-var of_write_notifs: [u64; 256] = [0; 256]
-var of_error_notifs: [u64; 256] = [0; 256]
-var of_ready_generations: [u64; 256] = [0; 256]
+var of_flags: [u32; 1027] = [0; 1027]
+var of_ports: [u64; 1027] = [0; 1027]
+var of_offsets: [u64; 1027] = [0; 1027]
+var of_refcounts: [u32; 1027] = [0; 1027]
+var of_path_hashes: [u64; 1027] = [0; 1027]
+var of_ready_events: [i16; 1027] = [0; 1027]
+var of_read_notifs: [u64; 1027] = [0; 1027]
+var of_write_notifs: [u64; 1027] = [0; 1027]
+var of_error_notifs: [u64; 1027] = [0; 1027]
+var of_ready_generations: [u64; 1027] = [0; 1027]
 # Socket port provenance on the open-file description: the bound local port
 # and, for accepted descriptors, the listener port. FD_NET_PORT_NONE = unset.
 # Living on the object makes dup share it and every release path reset it.
 val FD_NET_PORT_NONE: u32 = 0x10000u32
-var of_net_bound_ports: [u32; 256] = [0x10000u32; 256]
-var of_net_server_ports: [u32; 256] = [0x10000u32; 256]
+var of_net_bound_ports: [u32; 1027] = [0x10000u32; 1027]
+var of_net_server_ports: [u32; 1027] = [0x10000u32; 1027]
 # AI-CLI manifest endpoint ("a.b.c.d:port") recorded at bind and read by the
 # listen grant decision. "" = unset. Same open-file ownership as the ports.
-var of_net_bound_endpoints: [text; 256] = [""; 256]
+var of_net_bound_endpoints: [text; 1027] = [""; 1027]
 
 pub fn fd_table_init():
     """Initialize FD table with stdin/stdout/stderr on serial."""
     var i: u64 = 0
-    while i < MAX_FDS:
-        fd_types[i] = FD_TYPE_FREE
-        fd_flags[i] = 0
-        fd_ports[i] = 0
-        fd_offsets[i] = 0
-        fd_refcounts[i] = 0
-        fd_fd_flags[i] = 0
-        fd_objects[i] = 0
-        of_types[i] = FD_TYPE_FREE
-        of_execution_output_roles_v1[i] = 0u8
-        of_flags[i] = 0
-        of_ports[i] = 0
-        of_offsets[i] = 0
-        of_refcounts[i] = 0
-        of_path_hashes[i] = 0
-        of_ready_events[i] = 0
-        of_read_notifs[i] = 0
-        of_write_notifs[i] = 0
-        of_error_notifs[i] = 0
-        of_ready_generations[i] = 0
-        of_net_bound_ports[i] = FD_NET_PORT_NONE
-        of_net_server_ports[i] = FD_NET_PORT_NONE
-        of_net_bound_endpoints[i] = ""
+    while i < _OF_END:
+        of_refcounts[i] = 0    # free; _fd_open_object sets the other fields
         i = i + 1
     i = 0
     while i < MAX_FD_CONTEXTS:
         fd_context_initialized[i] = false
         fd_context_owners[i] = 0
         i = i + 1
-    # The 65536 context slots need no reset: a context is found only once it is
-    # marked initialized, and that path writes all 256 of its slots.
+    # A table needs no reset: whoever is given it clears it first. The spare one
+    # gives back what it holds before that, so it has to start empty.
+    i = MAX_FD_CONTEXTS * MAX_FDS
+    while i < (MAX_FD_CONTEXTS + 1) * MAX_FDS:
+        fd_context_types[i] = FD_TYPE_FREE
+        i = i + 1
     fd_active_owner = 0
     fd_context_enabled = false
     fd_activate_task(0)
@@ -169,85 +150,49 @@ fn _fd_context_base_for_index(ctx: u64) -> u64:
 fn _fd_clear_active_descriptors():
     var i: u64 = 0
     while i < MAX_FDS:
-        fd_types[i] = FD_TYPE_FREE
-        fd_flags[i] = 0
-        fd_ports[i] = 0
-        fd_offsets[i] = 0
-        fd_refcounts[i] = 0
-        fd_fd_flags[i] = 0
-        fd_objects[i] = 0
+        fd_context_types[fd_base + i] = FD_TYPE_FREE
+        fd_context_flags[fd_base + i] = 0
+        fd_context_ports[fd_base + i] = 0
+        fd_context_offsets[fd_base + i] = 0
+        fd_context_refcounts[fd_base + i] = 0
+        fd_context_fd_flags[fd_base + i] = 0
+        fd_context_objects[fd_base + i] = 0
         i = i + 1
-
-fn _fd_store_active_context():
-    if not fd_context_enabled:
-        return
-    val ctx = _fd_find_context(fd_active_owner)
-    if ctx >= MAX_FD_CONTEXTS:
-        return
-    val base = _fd_context_base_for_index(ctx)
-    var i: u64 = 0
-    while i < MAX_FDS:
-        val dst = base + i
-        fd_context_types[dst] = fd_types[i]
-        fd_context_flags[dst] = fd_flags[i]
-        fd_context_ports[dst] = fd_ports[i]
-        fd_context_offsets[dst] = fd_offsets[i]
-        fd_context_refcounts[dst] = fd_refcounts[i]
-        fd_context_fd_flags[dst] = fd_fd_flags[i]
-        fd_context_objects[dst] = fd_objects[i]
-        i = i + 1
-
-fn _fd_load_context(owner: u64):
-    val ctx = _fd_find_context(owner)
-    if ctx >= MAX_FD_CONTEXTS:
-        return
-    val base = _fd_context_base_for_index(ctx)
-    var i: u64 = 0
-    while i < MAX_FDS:
-        val src = base + i
-        fd_types[i] = fd_context_types[src]
-        fd_flags[i] = fd_context_flags[src]
-        fd_ports[i] = fd_context_ports[src]
-        fd_offsets[i] = fd_context_offsets[src]
-        fd_refcounts[i] = fd_context_refcounts[src]
-        fd_fd_flags[i] = fd_context_fd_flags[src]
-        fd_objects[i] = fd_context_objects[src]
-        i = i + 1
-    fd_active_owner = owner
-    fd_context_enabled = true
 
 fn _fd_seed_stdio():
-    fd_set(0, FD_TYPE_SERIAL, O_RDONLY, 0)
-    if fd_set(1, FD_TYPE_SERIAL, O_WRONLY, 0) == 0:
-        of_execution_output_roles_v1[fd_objects[1]] = 1u8
-    if fd_set(2, FD_TYPE_SERIAL, O_WRONLY, 0) == 0:
-        of_execution_output_roles_v1[fd_objects[2]] = 2u8
+    """Give the active table, which is empty, its first three descriptors."""
+    var fd: i32 = 0
+    while fd < 3:
+        val obj = _fd_object_alloc(_OF_STDIO_FIRST, _OF_END)
+        if obj == 0:
+            return    # not reached; the program sees closed descriptors
+        _fd_open_object(fd, obj, FD_TYPE_SERIAL, if fd == 0: O_RDONLY else: O_WRONLY, 0)
+        of_execution_output_roles_v1[obj] = fd as u8
+        fd = fd + 1
 
 fn fd_activate_task(owner: u64):
-    """Make `owner` the active descriptor context for legacy fd_* helpers."""
-    if fd_context_enabled and fd_active_owner == owner and _fd_find_context(owner) < MAX_FD_CONTEXTS:
-        return
-    _fd_store_active_context()
-    val existing = _fd_find_context(owner)
-    if existing < MAX_FD_CONTEXTS:
-        _fd_load_context(owner)
-        return
-    val ctx = _fd_find_free_context()
-    if ctx >= MAX_FD_CONTEXTS:
-        fd_active_owner = owner
-        fd_context_enabled = false
-        _fd_clear_active_descriptors()
-        _fd_seed_stdio()
-        return
-    if not fd_context_initialized[ctx]:
+    """Make the descriptor table of `owner` the one that the fd_* functions use."""
+    if fd_context_enabled and fd_active_owner == owner:
+        val active = fd_base / MAX_FDS
+        if fd_context_initialized[active] and fd_context_owners[active] == owner:
+            return
+    var ctx = _fd_find_context(owner)
+    if ctx < MAX_FD_CONTEXTS:
         fd_active_owner = owner
         fd_context_enabled = true
+        fd_base = ctx * MAX_FDS
+        return
+    ctx = _fd_find_free_context()
+    fd_active_owner = owner
+    fd_context_enabled = ctx < MAX_FD_CONTEXTS
+    fd_base = ctx * MAX_FDS                  # without a free one: the table behind the last
+    if fd_context_enabled:
         fd_context_initialized[ctx] = true
         fd_context_owners[ctx] = owner
-        _fd_clear_active_descriptors()
-        _fd_seed_stdio()
-        _fd_store_active_context()
-        return
+    else:
+        fd_release_on_process_exit()
+    _fd_clear_active_descriptors()
+    _fd_seed_stdio()
 
 fn fd_current_task() -> u64:
     """Return the task id whose descriptor table is active."""
@@ -257,9 +202,9 @@ fn fd_task_context_exists(owner: u64) -> bool:
     """Return whether a descriptor context exists for `owner`."""
     _fd_find_context(owner) < MAX_FD_CONTEXTS
 
-fn _fd_object_alloc() -> u64:
-    var i: u64 = 1
-    while i < MAX_FDS:
+fn _fd_object_alloc(first: u64, end: u64) -> u64:
+    var i: u64 = first
+    while i < end:
         if of_refcounts[i] == 0:
             return i
         i = i + 1
@@ -267,24 +212,24 @@ fn _fd_object_alloc() -> u64:
 
 fn _fd_mirror_from_object(fd: i32):
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     if obj == 0:
-        fd_types[idx] = FD_TYPE_FREE
-        fd_flags[idx] = 0
-        fd_ports[idx] = 0
-        fd_offsets[idx] = 0
-        fd_refcounts[idx] = 0
+        fd_context_types[fd_base + idx] = FD_TYPE_FREE
+        fd_context_flags[fd_base + idx] = 0
+        fd_context_ports[fd_base + idx] = 0
+        fd_context_offsets[fd_base + idx] = 0
+        fd_context_refcounts[fd_base + idx] = 0
         return
-    fd_types[idx] = of_types[obj]
-    fd_flags[idx] = of_flags[obj]
-    fd_ports[idx] = of_ports[obj]
-    fd_offsets[idx] = of_offsets[obj]
-    fd_refcounts[idx] = of_refcounts[obj]
+    fd_context_types[fd_base + idx] = of_types[obj]
+    fd_context_flags[fd_base + idx] = of_flags[obj]
+    fd_context_ports[fd_base + idx] = of_ports[obj]
+    fd_context_offsets[fd_base + idx] = of_offsets[obj]
+    fd_context_refcounts[fd_base + idx] = of_refcounts[obj]
 
 fn _fd_refresh_object_mirrors(obj: u64):
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_objects[i] == obj:
+        if fd_context_objects[fd_base + i] == obj:
             _fd_mirror_from_object(i as i32)
         i = i + 1
 
@@ -315,7 +260,7 @@ fn fd_alloc() -> i32:
     """Find the lowest free FD. Returns -EMFILE if table full."""
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_types[i] == FD_TYPE_FREE:
+        if fd_context_types[fd_base + i] == FD_TYPE_FREE:
             return i as i32
         i = i + 1
     -24
@@ -327,18 +272,23 @@ fn fd_is_valid(fd: i32) -> bool:
     val idx: u64 = fd as u64
     if idx >= MAX_FDS:
         return false
-    fd_types[idx] != FD_TYPE_FREE
+    fd_context_types[fd_base + idx] != FD_TYPE_FREE
 
 fn fd_set(fd: i32, fd_type: u8, flags: u32, ipc_port: u64) -> i32:
     """Configure an FD entry."""
     val idx: u64 = fd as u64
     if idx >= MAX_FDS:
         return -9
-    if fd_objects[idx] != 0:
+    if fd_context_objects[fd_base + idx] != 0:
         fd_close(fd)
-    val obj = _fd_object_alloc()
+    val obj = _fd_object_alloc(1, _OF_STDIO_FIRST)
     if obj == 0:
         return -24
+    _fd_open_object(fd, obj, fd_type, flags, ipc_port)
+    0
+
+fn _fd_open_object(fd: i32, obj: u64, fd_type: u8, flags: u32, ipc_port: u64):
+    val idx: u64 = fd as u64
     val status_flags = flags & ~O_CLOEXEC
     of_types[obj] = fd_type
     of_execution_output_roles_v1[obj] = 0u8
@@ -355,24 +305,23 @@ fn fd_set(fd: i32, fd_type: u8, flags: u32, ipc_port: u64) -> i32:
     of_net_bound_ports[obj] = FD_NET_PORT_NONE
     of_net_server_ports[obj] = FD_NET_PORT_NONE
     of_net_bound_endpoints[obj] = ""
-    fd_objects[idx] = obj
-    fd_fd_flags[idx] = if (flags & O_CLOEXEC) != 0: FD_CLOEXEC else: 0
+    fd_context_objects[fd_base + idx] = obj
+    fd_context_fd_flags[fd_base + idx] = if (flags & O_CLOEXEC) != 0: FD_CLOEXEC else: 0
     _fd_mirror_from_object(fd)
-    0
 
 fn fd_close(fd: i32) -> i32:
     """Close an FD. Returns 0 on success, -EBADF on error."""
     if not fd_is_valid(fd):
         return -9
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
-    fd_objects[idx] = 0
-    fd_fd_flags[idx] = 0
-    fd_types[idx] = FD_TYPE_FREE
-    fd_flags[idx] = 0
-    fd_ports[idx] = 0
-    fd_offsets[idx] = 0
-    fd_refcounts[idx] = 0
+    val obj = fd_context_objects[fd_base + idx]
+    fd_context_objects[fd_base + idx] = 0
+    fd_context_fd_flags[fd_base + idx] = 0
+    fd_context_types[fd_base + idx] = FD_TYPE_FREE
+    fd_context_flags[fd_base + idx] = 0
+    fd_context_ports[fd_base + idx] = 0
+    fd_context_offsets[fd_base + idx] = 0
+    fd_context_refcounts[fd_base + idx] = 0
     _fd_release_object_ref(obj)
     0
 
@@ -385,9 +334,9 @@ fn fd_dup(old_fd: i32) -> i32:
         return new_fd
     val old_idx: u64 = old_fd as u64
     val new_idx: u64 = new_fd as u64
-    val obj = fd_objects[old_idx]
-    fd_objects[new_idx] = obj
-    fd_fd_flags[new_idx] = 0
+    val obj = fd_context_objects[fd_base + old_idx]
+    fd_context_objects[fd_base + new_idx] = obj
+    fd_context_fd_flags[fd_base + new_idx] = 0
     of_refcounts[obj] = of_refcounts[obj] + 1
     _fd_refresh_object_mirrors(obj)
     new_fd
@@ -403,9 +352,9 @@ fn fd_dup_from(old_fd: i32, min_fd: i32, cloexec: bool) -> i32:
         if not fd_is_valid(new_fd):
             val old_idx: u64 = old_fd as u64
             val new_idx: u64 = new_fd as u64
-            val obj = fd_objects[old_idx]
-            fd_objects[new_idx] = obj
-            fd_fd_flags[new_idx] = if cloexec: FD_CLOEXEC else: 0
+            val obj = fd_context_objects[fd_base + old_idx]
+            fd_context_objects[fd_base + new_idx] = obj
+            fd_context_fd_flags[fd_base + new_idx] = if cloexec: FD_CLOEXEC else: 0
             of_refcounts[obj] = of_refcounts[obj] + 1
             _fd_refresh_object_mirrors(obj)
             return new_fd
@@ -425,9 +374,9 @@ fn fd_dup2(old_fd: i32, new_fd: i32) -> i32:
         fd_close(new_fd)
     val old_idx: u64 = old_fd as u64
     val new_idx: u64 = new_fd as u64
-    val obj = fd_objects[old_idx]
-    fd_objects[new_idx] = obj
-    fd_fd_flags[new_idx] = 0
+    val obj = fd_context_objects[fd_base + old_idx]
+    fd_context_objects[fd_base + new_idx] = obj
+    fd_context_fd_flags[fd_base + new_idx] = 0
     of_refcounts[obj] = of_refcounts[obj] + 1
     _fd_refresh_object_mirrors(obj)
     new_fd
@@ -437,7 +386,7 @@ fn fd_get_cloexec(fd: i32) -> bool:
     if not fd_is_valid(fd):
         return false
     val idx: u64 = fd as u64
-    (fd_fd_flags[idx] & FD_CLOEXEC) != 0
+    (fd_context_fd_flags[fd_base + idx] & FD_CLOEXEC) != 0
 
 fn fd_set_cloexec(fd: i32, enabled: bool) -> i32:
     """Set or clear FD_CLOEXEC on a descriptor."""
@@ -445,9 +394,9 @@ fn fd_set_cloexec(fd: i32, enabled: bool) -> i32:
         return -9
     val idx: u64 = fd as u64
     if enabled:
-        fd_fd_flags[idx] = fd_fd_flags[idx] | FD_CLOEXEC
+        fd_context_fd_flags[fd_base + idx] = fd_context_fd_flags[fd_base + idx] | FD_CLOEXEC
     else:
-        fd_fd_flags[idx] = fd_fd_flags[idx] & ~FD_CLOEXEC
+        fd_context_fd_flags[fd_base + idx] = fd_context_fd_flags[fd_base + idx] & ~FD_CLOEXEC
     0
 
 fn fd_close_on_exec() -> u32:
@@ -455,7 +404,7 @@ fn fd_close_on_exec() -> u32:
     var closed: u32 = 0
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_types[i] != FD_TYPE_FREE and (fd_fd_flags[i] & FD_CLOEXEC) != 0:
+        if fd_context_types[fd_base + i] != FD_TYPE_FREE and (fd_context_fd_flags[fd_base + i] & FD_CLOEXEC) != 0:
             fd_close(i as i32)
             closed = closed + 1
         i = i + 1
@@ -476,18 +425,17 @@ fn fd_prepare_fork() -> u32:
     var inherited: u32 = 0
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_types[i] != FD_TYPE_FREE:
-            val obj = fd_objects[i]
+        if fd_context_types[fd_base + i] != FD_TYPE_FREE:
+            val obj = fd_context_objects[fd_base + i]
             if obj != 0:
                 of_refcounts[obj] = of_refcounts[obj] + 1
                 inherited = inherited + 1
         i = i + 1
     i = 0
     while i < MAX_FDS:
-        if fd_objects[i] != 0:
+        if fd_context_objects[fd_base + i] != 0:
             _fd_mirror_from_object(i as i32)
         i = i + 1
-    _fd_store_active_context()
     inherited
 
 fn fd_fork_inherit() -> u32:
@@ -496,7 +444,6 @@ fn fd_fork_inherit() -> u32:
 
 fn fd_prepare_fork_to_task(child_owner: u64) -> u32:
     """Clone the active descriptor table into a child task context."""
-    _fd_store_active_context()
     fd_release_task(child_owner)
     val child_ctx = _fd_find_free_context()
     if child_ctx >= MAX_FD_CONTEXTS:
@@ -507,14 +454,14 @@ fn fd_prepare_fork_to_task(child_owner: u64) -> u32:
     var inherited: u32 = 0
     var i: u64 = 0
     while i < MAX_FDS:
-        val obj = fd_objects[i]
-        if fd_types[i] != FD_TYPE_FREE and obj != 0:
+        val obj = fd_context_objects[fd_base + i]
+        if fd_context_types[fd_base + i] != FD_TYPE_FREE and obj != 0:
             of_refcounts[obj] = of_refcounts[obj] + 1
             inherited = inherited + 1
         i = i + 1
     i = 0
     while i < MAX_FDS:
-        if fd_objects[i] != 0:
+        if fd_context_objects[fd_base + i] != 0:
             _fd_mirror_from_object(i as i32)
         i = i + 1
 
@@ -522,15 +469,14 @@ fn fd_prepare_fork_to_task(child_owner: u64) -> u32:
     i = 0
     while i < MAX_FDS:
         val dst = child_base + i
-        fd_context_types[dst] = fd_types[i]
-        fd_context_flags[dst] = fd_flags[i]
-        fd_context_ports[dst] = fd_ports[i]
-        fd_context_offsets[dst] = fd_offsets[i]
-        fd_context_refcounts[dst] = fd_refcounts[i]
-        fd_context_fd_flags[dst] = fd_fd_flags[i]
-        fd_context_objects[dst] = fd_objects[i]
+        fd_context_types[dst] = fd_context_types[fd_base + i]
+        fd_context_flags[dst] = fd_context_flags[fd_base + i]
+        fd_context_ports[dst] = fd_context_ports[fd_base + i]
+        fd_context_offsets[dst] = fd_context_offsets[fd_base + i]
+        fd_context_refcounts[dst] = fd_context_refcounts[fd_base + i]
+        fd_context_fd_flags[dst] = fd_context_fd_flags[fd_base + i]
+        fd_context_objects[dst] = fd_context_objects[fd_base + i]
         i = i + 1
-    _fd_store_active_context()
     inherited
 
 fn fd_release_on_process_exit() -> u32:
@@ -538,11 +484,10 @@ fn fd_release_on_process_exit() -> u32:
     var released: u32 = 0
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_types[i] != FD_TYPE_FREE:
+        if fd_context_types[fd_base + i] != FD_TYPE_FREE:
             fd_close(i as i32)
             released = released + 1
         i = i + 1
-    _fd_store_active_context()
     released
 
 fn fd_release_task(owner: u64) -> u32:
@@ -554,7 +499,6 @@ fn fd_release_task(owner: u64) -> u32:
         val released = fd_release_on_process_exit()
         fd_context_initialized[ctx] = false
         fd_context_owners[ctx] = 0
-        _fd_store_active_context()
         return released
 
     val base = _fd_context_base_for_index(ctx)
@@ -583,15 +527,25 @@ fn fd_get_status_flags(fd: i32) -> u32:
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    of_flags[fd_objects[idx]]
+    of_flags[fd_context_objects[fd_base + idx]]
+
+# @allow(primitive_api) descriptor numbers are plain in this module
+pub fn fd_may_read(fd: i32) -> bool:
+    fd_is_valid(fd) and (fd_get_status_flags(fd) & 3u32) != O_WRONLY
+
+# @allow(primitive_api) descriptor numbers are plain in this module
+pub fn fd_may_write(fd: i32) -> bool:
+    val mode = fd_get_status_flags(fd) & 3u32
+    fd_is_valid(fd) and (mode == O_WRONLY or mode == O_RDWR)
 
 fn fd_set_status_flags(fd: i32, flags: u32) -> i32:
     """Replace shared open-file-description status flags."""
     if not fd_is_valid(fd):
         return -9
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
-    of_flags[obj] = flags & ~O_CLOEXEC
+    val obj = fd_context_objects[fd_base + idx]
+    # The access mode was authorized when the file was opened; it stays.
+    of_flags[obj] = (flags & ~(O_CLOEXEC | 3u32)) | (of_flags[obj] & 3u32)
     _fd_refresh_object_mirrors(obj)
     0
 
@@ -600,14 +554,14 @@ fn fd_get_offset(fd: i32) -> u64:
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    of_offsets[fd_objects[idx]]
+    of_offsets[fd_context_objects[fd_base + idx]]
 
 fn fd_set_offset(fd: i32, offset: u64) -> i32:
     """Set the shared open-file-description offset."""
     if not fd_is_valid(fd):
         return -9
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     of_offsets[obj] = offset
     _fd_refresh_object_mirrors(obj)
     0
@@ -617,14 +571,14 @@ fn fd_get_type(fd: i32) -> u8:
     if not fd_is_valid(fd):
         return FD_TYPE_FREE
     val idx: u64 = fd as u64
-    of_types[fd_objects[idx]]
+    of_types[fd_context_objects[fd_base + idx]]
 
 fn fd_get_backend_handle(fd: i32) -> u64:
     """Return the backend handle stored on the open file description."""
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    of_ports[fd_objects[idx]]
+    of_ports[fd_context_objects[fd_base + idx]]
 
 # @allow(primitive_api) POSIX descriptor boundary: fd is the kernel's existing native i32 descriptor key; the result is the owned stream-role enum
 pub(package) fn fd_execution_output_role_v1(fd: i32) -> FdExecutionOutputRoleV1:
@@ -635,7 +589,7 @@ pub(package) fn fd_execution_output_role_v1(fd: i32) -> FdExecutionOutputRoleV1:
     """
     if not fd_context_enabled or not fd_is_valid(fd):
         return FdExecutionOutputRoleV1.Unobserved
-    val obj = fd_objects[fd as u64]
+    val obj = fd_context_objects[fd_base + (fd as u64)]
     if obj == 0u64 or of_types[obj] != FD_TYPE_SERIAL:
         return FdExecutionOutputRoleV1.Unobserved
     match of_execution_output_roles_v1[obj]:
@@ -647,61 +601,61 @@ fn fd_set_net_bound_port(fd: i32, port: u16) -> i32:
     """Record the local port this descriptor's socket is bound to."""
     if not fd_is_valid(fd):
         return -9
-    of_net_bound_ports[fd_objects[fd as u64]] = port as u32
+    of_net_bound_ports[fd_context_objects[fd_base + (fd as u64)]] = port as u32
     0
 
 fn fd_get_net_bound_port(fd: i32) -> u32:
     """Bound local port, or FD_NET_PORT_NONE when unset or fd is invalid."""
     if not fd_is_valid(fd):
         return FD_NET_PORT_NONE
-    of_net_bound_ports[fd_objects[fd as u64]]
+    of_net_bound_ports[fd_context_objects[fd_base + (fd as u64)]]
 
 fn fd_set_net_server_port(fd: i32, port: u16) -> i32:
     """Record the listener port an accepted descriptor was produced by."""
     if not fd_is_valid(fd):
         return -9
-    of_net_server_ports[fd_objects[fd as u64]] = port as u32
+    of_net_server_ports[fd_context_objects[fd_base + (fd as u64)]] = port as u32
     0
 
 fn fd_get_net_server_port(fd: i32) -> u32:
     """Accepted-listener port, or FD_NET_PORT_NONE when unset or fd is invalid."""
     if not fd_is_valid(fd):
         return FD_NET_PORT_NONE
-    of_net_server_ports[fd_objects[fd as u64]]
+    of_net_server_ports[fd_context_objects[fd_base + (fd as u64)]]
 
 fn fd_set_net_bound_endpoint(fd: i32, endpoint: text) -> i32:
     """Record the AI-CLI endpoint text this descriptor's socket is bound to."""
     if not fd_is_valid(fd):
         return -9
-    of_net_bound_endpoints[fd_objects[fd as u64]] = endpoint
+    of_net_bound_endpoints[fd_context_objects[fd_base + (fd as u64)]] = endpoint
     0
 
 fn fd_get_net_bound_endpoint(fd: i32) -> text:
     """Bound endpoint text, or "" when unset or fd is invalid."""
     if not fd_is_valid(fd):
         return ""
-    of_net_bound_endpoints[fd_objects[fd as u64]]
+    of_net_bound_endpoints[fd_context_objects[fd_base + (fd as u64)]]
 
 fn fd_get_object_id(fd: i32) -> u64:
     """Return the shared open-file-description token for this descriptor."""
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    fd_objects[idx]
+    fd_context_objects[fd_base + idx]
 
 fn fd_get_refcount(fd: i32) -> u32:
     """Return the shared open-file-description reference count."""
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    of_refcounts[fd_objects[idx]]
+    of_refcounts[fd_context_objects[fd_base + idx]]
 
 pub fn fd_poll_ready(fd: i32, events: i16) -> i16:
     """Return current readiness for poll/select without blocking."""
     if not fd_is_valid(fd):
         return POLLNVAL
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     val fd_type = of_types[obj]
     var revents: i16 = 0
     if fd_type == 6 or fd_type == 1:
@@ -717,7 +671,7 @@ fn fd_set_poll_notification(fd: i32, events: i16, notif_id: u64) -> i32:
     if not fd_is_valid(fd):
         return -9
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     if (events & POLLIN) != 0:
         of_read_notifs[obj] = notif_id
     if (events & POLLOUT) != 0:
@@ -731,7 +685,7 @@ pub fn fd_poll_notification(fd: i32, events: i16) -> u64:
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     if (events & POLLIN) != 0 and of_read_notifs[obj] != 0:
         return of_read_notifs[obj]
     if (events & POLLOUT) != 0 and of_write_notifs[obj] != 0:
@@ -745,7 +699,7 @@ fn fd_update_ready(fd: i32, set_events: i16, clear_events: i16) -> i32:
     if not fd_is_valid(fd):
         return -9
     val idx: u64 = fd as u64
-    val obj = fd_objects[idx]
+    val obj = fd_context_objects[fd_base + idx]
     val before = of_ready_events[obj]
     of_ready_events[obj] = (of_ready_events[obj] | set_events) & ~clear_events
     if of_ready_events[obj] != before:
@@ -757,7 +711,7 @@ fn fd_update_ready_by_backend(fd_type: u8, backend_handle: u64, set_events: i16,
     var updated: u32 = 0
     var i: u64 = 0
     while i < MAX_FDS:
-        if fd_types[i] == fd_type and fd_ports[i] == backend_handle:
+        if fd_context_types[fd_base + i] == fd_type and fd_context_ports[fd_base + i] == backend_handle:
             fd_update_ready(i as i32, set_events: set_events, clear_events: clear_events)
             updated = updated + 1
         i = i + 1
@@ -768,4 +722,4 @@ fn fd_get_ready_generation(fd: i32) -> u64:
     if not fd_is_valid(fd):
         return 0
     val idx: u64 = fd as u64
-    of_ready_generations[fd_objects[idx]]
+    of_ready_generations[fd_context_objects[fd_base + idx]]

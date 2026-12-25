@@ -1,0 +1,148 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, typecheck
+#
+# Regression for native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24:
+# type inference registers trait facts in the process-wide reverse-reference
+# list while a transient scope is open. Without a module batch the texts were
+# freed with that scope and the build cache save read them (SIGSEGV).
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, driver_core_compile_options_default}
+use compiler.common.cache.reverse_reference_facts.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, run_typecheck_warn_pass}
+use compiler.driver.driver_hir_pipeline_lowering.{driver_streaming_typecheck_receipt_scoped_v1}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.*
+use compiler.types.units.unit_ops.{unit_op_default_profile, unit_op_take_warnings}
+use compiler.core.parser.{parser_init_with_path}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.core.unit_constraint.{unit_constraint_drain_conflicts, unit_constraint_drain_conflicts_for,
+    unit_constraint_requeue_conflicts, unit_constraint_conflicts_for}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end, transient_array_scope_state_v1}
+
+val TRAIT_SRC = "trait Poke:\n    me poke() -> i64\n\nstruct R:\n    n: i64\n\nimpl Poke for R:\n    me poke() -> i64:\n        self.n = self.n + 1\n        self.n\n\nfn main() -> i64:\n    var r = R(n: 1)\n    r.poke()\n"
+val TRAIT_FAMILY = "trait-type-implementation"
+
+fn _trait_module() -> HirModule:
+    val parsed = parse_full_frontend(TRAIT_SRC, "src/rr_scope.spl", "rr_scope", Logger(level: 0))
+    var lowering = HirLowering.with_filename("src/rr_scope.spl")
+    lowering.begin_module("rr_scope")
+    lowering.lower_module(parsed)
+
+fn _aot_context() -> CompileContext:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    CompileContext.create(opts)
+
+# The impl above has no resolvable consumer, so the solver marks its family
+# incomplete: a registration in the process-wide list like any fact. It must
+# arrive, and not as the "all families" answer of a refused registration.
+fn _trait_registration_kept() -> bool:
+    not reverse_reference_owner_family_complete_v1(TRAIT_FAMILY) and
+        reverse_reference_owner_family_complete_v1("any-family")
+
+describe "reverse-reference facts registered while a transient scope is open":
+    it "refuses a registration that no module batch would keep":
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        reverse_reference_owner_register_v1("fam", "kept", "consumer", "evidence")
+        expect(transient_scope_begin()).to_equal(true)
+        reverse_reference_owner_register_v1("fam", "scoped", "consumer", "evidence")
+        reverse_reference_owner_mark_known_v1("scoped-family")
+        reverse_reference_owner_register_source_alias_v1("scoped-id", "scoped-source")
+        expect(transient_scope_pause()).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+        val snapshot = reverse_reference_owner_snapshot_v1()
+        expect(snapshot.facts.len()).to_equal(1)
+        expect(snapshot.facts[0].subject_identity).to_equal("kept")
+        expect(reverse_reference_owner_source_aliases_v1("scoped-id").len()).to_equal(0)
+        # A lost dependency must widen invalidation, never read as "none".
+        expect(reverse_reference_owner_family_complete_v1("fam")).to_equal(false)
+        expect(snapshot.known_families.len()).to_equal(0)
+        reverse_reference_owner_end_v1()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        expect(reverse_reference_owner_family_complete_v1("fam")).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+    it "keeps the trait registration of the fn-value gate":
+        val ctx = _aot_context()
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_scope"] = _trait_module()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val _diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(_trait_registration_kept()).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+    it "keeps the trait registration of the full typecheck pass":
+        val ctx = _aot_context()
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_scope"] = _trait_module()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val _diags = run_typecheck_warn_pass(ctx, mods)
+        expect(_trait_registration_kept()).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+    it "keeps the trait registration of the streaming typecheck receipt":
+        val ctx = _aot_context()
+        val module = _trait_module()
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_scope"] = module
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val receipt = driver_streaming_typecheck_receipt_scoped_v1(ctx, "rr_scope", module, mods)
+        expect(receipt.errors.len()).to_equal(0)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(_trait_registration_kept()).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+    it "leaves a batch that is already open to its owner":
+        val ctx = _aot_context()
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_scope"] = _trait_module()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val outer = reverse_reference_module_begin_v1()
+        expect(outer >= 0).to_equal(true)
+        val _diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        # The registration is in the open batch: its owner can still drop it.
+        expect(_trait_registration_kept()).to_equal(true)
+        expect(reverse_reference_module_abort_v1(outer)).to_equal(true)
+        expect(reverse_reference_owner_family_complete_v1(TRAIT_FAMILY)).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+describe "unit queues written while a transient scope is open":
+    it "leaves no unit warning queued behind the fn-value gate":
+        val src = "unit Hertz: f64 as hz\n\nfn area(a: Hertz, b: Hertz) -> f64:\n    a * b\n"
+        val parsed = parse_full_frontend(src, "src/rr_unit.spl", "rr_unit", Logger(level: 0))
+        var lowering = HirLowering.with_filename("src/rr_unit.spl")
+        lowering.begin_module("rr_unit")
+        val module = lowering.lower_module(parsed)
+        # Lowering leaves the unit pool empty; fill it as a retained parse does.
+        parser_init_with_path(src, "src/rr_unit.spl")
+        parse_module_body()
+        unit_op_default_profile()
+        val _stale = unit_op_take_warnings()
+        # Control: inference of this source does queue a warning.
+        var ictx = HmInferContext.with_builtins()
+        ictx.infer_module(module)
+        expect(unit_op_take_warnings().len() > 0).to_equal(true)
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_unit"] = module
+        val _diags = run_fn_value_typecheck_gate_pass(_aot_context(), mods)
+        expect(unit_op_take_warnings().len()).to_equal(0)
+
+    it "takes one module's conflicts and keeps the others in order":
+        val _stale = unit_constraint_drain_conflicts()
+        unit_constraint_requeue_conflicts("a", ["a1"])
+        unit_constraint_requeue_conflicts("b", ["b1"])
+        unit_constraint_requeue_conflicts("a", ["a2"])
+        unit_constraint_requeue_conflicts("c", ["c1"])
+        expect(unit_constraint_drain_conflicts_for("a")).to_equal(["a1", "a2"])
+        expect(unit_constraint_conflicts_for("b")).to_equal(["b1"])
+        expect(unit_constraint_conflicts_for("a").len()).to_equal(0)
+        expect(unit_constraint_drain_conflicts()).to_equal(["b1", "c1"])

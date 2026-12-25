@@ -202,8 +202,16 @@ impl HirLowering:
         self.written_any_unsafe_depth = saved_written_any_depth
 
     me prescan_generic_function_return(symbol: SymbolId, fn_decl: ParserFunction):
-        """Record a local generic function's declared return type and ordered binders."""
-        if not symbol.is_valid() or fn_decl.type_params.len() == 0 or not fn_decl.has_return_type:
+        """Record a local generic function's declared return type and ordered
+        binders, and the parameter types when it takes a function: a call can
+        be lowered before the function itself."""
+        var callback = false
+        for raw_param in fn_decl.params:
+            if raw_param.has_type_:
+                match raw_param.type_.kind:
+                    case TypeKind.Function(_, _): callback = true
+                    case _: ()
+        if not symbol.is_valid() or fn_decl.type_params.len() == 0 or not (fn_decl.has_return_type or callback):
             return
         if self.registering_import_symbols:
             return
@@ -220,12 +228,23 @@ impl HirLowering:
             self.prescan_type_parameters[parameter.symbol.id] = HirType(
                 kind: HirTypeKind.TypeParam(parameter.name, parameter.bounds),
                 span: parameter.span)
-        val declared_return: Type = fn_decl.return_type
-        val lowered = self.lower_type(declared_return)
+        var places: [HirType] = []
+        if callback:
+            for raw_param in fn_decl.params:
+                val open_place = HirType(kind: HirTypeKind.Error, span: fn_decl.span)
+                places.push(if raw_param.has_type_: self.lower_type(raw_param.type_) else: open_place)
+        var lowered = HirType(kind: HirTypeKind.Error, span: fn_decl.span)
+        if fn_decl.has_return_type:
+            val declared_return: Type = fn_decl.return_type
+            lowered = self.lower_type(declared_return)
         self.symbols.pop_scope()
         self.prescan_type_parameters = saved_parameters
         self.written_any_unsafe_depth = saved_written_any_depth
         val sym_key = symbol.id.to_text()
+        if callback:
+            self.class_method_return_types_by_name["#fn_sig#" + sym_key] = HirType(kind: HirTypeKind.Function(places, lowered, []), span: fn_decl.span)
+        if not fn_decl.has_return_type:
+            return
         self.class_method_return_types_by_name["#fn_ret#" + sym_key] = lowered
         self.struct_type_param_names_by_name["#fn_tp#" + sym_key] = tp_names
 
@@ -1076,7 +1095,7 @@ impl HirLowering:
         # Uninstantiated generic signatures remain unknown, not erased guesses.
         if callable.type_params.len() > 0:
             return None
-        val errors_before = self.errors.len()
+        val errors_before = self.errors.len() + self.warnings.len()
         # A written `any` is diagnosed where it is declared. Diagnosed here
         # again it grew `errors` and discarded the whole parameter record.
         val saved_written_any_depth = self.written_any_unsafe_depth
@@ -1102,7 +1121,7 @@ impl HirLowering:
                 return None
             index = index + 1
         self.written_any_unsafe_depth = saved_written_any_depth
-        if self.errors.len() != errors_before:
+        if self.errors.len() + self.warnings.len() != errors_before:
             return None
         Some(params)
 
