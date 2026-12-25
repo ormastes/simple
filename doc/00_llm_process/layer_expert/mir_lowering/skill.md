@@ -2316,7 +2316,11 @@ and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_ad
 
 ## A list literal must not retype a struct field (2026-12-25)
 
-`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from the first construction of a
+`try_register_local_struct_type` (`20.hir/hir_lowering/statements.spl`) learns field types from every `val x = S(...)` of a
 struct. It may type a field `[i64]` from a list literal only when the declared type is not fully known: overwriting a known
 one made each element of a `[i64?]` field an `i64`, and `case None` was refused.
 Row: `native_match_none_on_optional_field_element_refused_2026-12-24`.
+
+`xs[a..b]` has the type of a list of the same elements (`expression_core.spl`). Untyped, a text list slice was taken for a
+text: `contains`, `index_of` and `len` gave wrong values. A changing method on a slice stores nothing back
+(`receiver_is_range_slice`): the slice is a new list. Test: `list_field_literal_element_type_native_spec`.
