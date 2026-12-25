@@ -1,0 +1,185 @@
+# Purpose and audience: password logins are throttled and give an unguessable, expiring cookie.
+# @req REQ-SSOD-HARDENING-LOGIN
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (sections 4.7 and D3)
+
+use std.spec.{describe, it, expect}
+use std.common.account.{AccountRecord, AccountStore}
+use std.common.account.account.{AccountKdfProfile, _password_workspace}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginSessionsV1, _Counted, _finish_login, ssod_login_throttle_v1}
+
+fn _accounts() -> AccountStore:
+    # An empty verifier never matches, so no hash cost is spent on success here.
+    AccountStore(records: [AccountRecord(name: "alice", password_verifier: "", authorized_keys: [], home: "/", roles: [], disabled: false)])
+
+# Only for a try that is refused before the hash: a check costs 64 MiB.
+fn _try(mut logins: SsodLoginSessionsV1, mut throttle: AuthThrottle, name: text, peer: text, device: text, now_ms: i64) -> text:
+    match logins.login_from_device_v1(_accounts(), throttle, name, crypto_text_to_bytes("x"), peer, device, now_ms):
+        case Ok(_): "ok"
+        case Err(reason): reason
+
+fn _in(mut logins: SsodLoginSessionsV1, name: text, now_ms: i64) -> text:
+    _finish_login(logins, ssod_login_throttle_v1(), name, _Counted(source: "p", name: "k"), now_ms, true).unwrap()
+
+fn _floods(mut logins: SsodLoginSessionsV1) -> [text]:
+    var shown: [text] = []
+    for flood in logins.take_floods_v1():
+        shown.push("{flood.account} {flood.count}")
+    shown
+
+describe "ssod login sessions":
+    it "gives a random cookie and keeps only its digest":
+        var logins = SsodLoginSessionsV1.new()
+        val one = _in(logins, "alice", 1000)
+        val two = _in(logins, "alice", 1000)
+        expect(one.byte_len()).to_equal(43)
+        expect(one == two).to_equal(false)
+        expect(logins.principal_for_cookie(one, 2000).unwrap().value).to_equal("alice")
+        expect(logins.sessions.rows.has(one)).to_equal(false)
+
+    it "ends on logout and after eight hours":
+        var logins = SsodLoginSessionsV1.new()
+        val one = _in(logins, "alice", 1000)
+        val two = _in(logins, "alice", 1000)
+        logins.logout(one)
+        expect(logins.principal_for_cookie(one, 2000).?).to_equal(false)
+        expect(logins.principal_for_cookie(two, 1000 + 28799999).?).to_equal(true)
+        expect(logins.principal_for_cookie(two, 1000 + 28800000).?).to_equal(false)
+        expect(logins.principal_for_cookie("", 2000).?).to_equal(false)
+        _in(logins, "alice", 1000 + 28800000)
+        expect(logins.sessions.len()).to_equal(1)
+
+    it "makes each failure for one account wait longer, and never locks it":
+        # The same for an account that does not exist.
+        for name in ["alice", "nobody"]:
+            var logins = SsodLoginSessionsV1.new()
+            var throttle = ssod_login_throttle_v1()
+            val counted = logins._counted_as(name, "127.0.0.1:5000", "")
+            var now: i64 = 1000
+            var waits: [i64] = []
+            for i in 0..8:
+                expect(_finish_login(logins, throttle, name, counted, now, false).unwrap_err()).to_equal("SSOD_LOGIN_FAILED")
+                expect(_try(logins, throttle, name, "127.0.0.1:5001", "", now)).to_equal("SSOD_LOGIN_THROTTLED")
+                val wait = logins._wait_ms(throttle, counted, now)
+                waits.push(wait)
+                now = now + wait
+                expect(logins._wait_ms(throttle, counted, now)).to_equal(0)
+            expect(waits).to_equal([1000, 2000, 4000, 4000, 4000, 4000, 4000, 4000])
+
+    it "makes an owner on a new device wait four seconds at most, however many hosts guess":
+        var logins = SsodLoginSessionsV1.new()
+        var throttle = ssod_login_throttle_v1()
+        val device = logins.new_device_v1("alice", 1000).unwrap()
+        for host in 1..20:
+            for port in 5000..5010:
+                _finish_login(logins, throttle, "alice", logins._counted_as("alice", "192.0.2.{host}:{port}", ""), 1000, false)
+        val fresh = logins._counted_as("alice", "198.51.100.1:5000", "")
+        expect(logins._wait_ms(throttle, fresh, 1000)).to_equal(4000)
+        expect(logins._wait_ms(throttle, fresh, 5000)).to_equal(0)
+        # A host that guesses is held back strictly, with any name.
+        for name in ["alice", "bob"]:
+            expect(logins._wait_ms(throttle, logins._counted_as(name, "192.0.2.1:6000", ""), 1000)).to_equal(32000)
+        # A known browser is held back by neither, from any address.
+        for peer in ["198.51.100.1:5000", "192.0.2.1:6000", "127.0.0.1:6000"]:
+            expect(logins._wait_ms(throttle, logins._counted_as("alice", peer, device), 1000)).to_equal(0)
+
+    it "does not count a login as a failure while the password check is in use":
+        val throttle = ssod_login_throttle_v1()
+        var logins = SsodLoginSessionsV1.new()
+        val ws = _password_workspace(AccountKdfProfile(m_cost_kib: 64, t_cost: 1, parallelism: 1)).unwrap()
+        ws.argon.busy = true
+        logins.workspace = Some(ws)
+        for _i in 0..30:
+            expect(logins.login_password(_accounts(), throttle, "alice", crypto_text_to_bytes("x"), "10.0.0.1:5", 1000).unwrap_err()).to_equal("SSOD_LOGIN_BUSY")
+        val counted = logins._counted_as("alice", "10.0.0.1:5", "")
+        expect(logins._wait_ms(throttle, counted, 1000)).to_equal(0)
+        ws.argon.busy = false
+        for _i in 0..30:
+            logins.login_password(_accounts(), throttle, "alice", crypto_text_to_bytes("x"), "10.0.0.1:5", 1000)
+        expect(logins._wait_ms(throttle, counted, 1000) > 0).to_equal(true)
+
+    it "counts one client by one key, and no two clients by the same":
+        var logins = SsodLoginSessionsV1.new()
+        var throttle = ssod_login_throttle_v1()
+        val one = logins._counted_as("alice", "[2001:db8::1]:80", "")
+        expect(logins._counted_as("alice", "[2001:db8::2]:81", "").source).to_equal(one.source)
+        expect(_finish_login(logins, throttle, "alice", one, 1000, false).unwrap_err()).to_equal("SSOD_LOGIN_FAILED")
+        expect(logins._wait_ms(throttle, one, 1000)).to_equal(1000)
+        # Another host with another name: the failure is not theirs.
+        for peer in ["[2001:db8:0:1::1]:80", "192.0.2.1:80", "127.0.0.1:80"]:
+            expect(logins._wait_ms(throttle, logins._counted_as("bob", peer, ""), 1000)).to_equal(0)
+
+    it "never refuses another account because of a shared address":
+        var logins = SsodLoginSessionsV1.new()
+        var throttle = ssod_login_throttle_v1()
+        for i in 0..40:
+            for peer in ["127.0.0.1:5000", "[::1]:5000"]:
+                val counted = logins._counted_as("guess{i}", peer, "")
+                _finish_login(logins, throttle, "guess{i}", counted, 1000, false)
+        for peer in ["127.0.0.1:6000", "[::1]:6000", "127.0.0.9:6000"]:
+            val alice = logins._counted_as("alice", peer, "")
+            expect(logins._wait_ms(throttle, alice, 1000)).to_equal(0)
+        # Another host is counted as a whole, and slowed down, not locked.
+        for i in 0..40:
+            val counted = logins._counted_as("guess{i}", "192.0.2.7:5000", "")
+            _finish_login(logins, throttle, "guess{i}", counted, 1000, false)
+        val far = logins._counted_as("alice", "192.0.2.7:6000", "")
+        expect(logins._wait_ms(throttle, far, 1000)).to_equal(32000)
+        val near = logins._counted_as("alice", "192.0.2.8:6000", "")
+        expect(logins._wait_ms(throttle, near, 1000)).to_equal(0)
+
+    it "lets a known browser in while its account is attacked":
+        var logins = SsodLoginSessionsV1.new()
+        var throttle = ssod_login_throttle_v1()
+        val device = logins.new_device_v1("alice", 1000).unwrap()
+        for i in 0..20:
+            val guess = logins._counted_as("alice", "127.0.0.1:5000", "")
+            _finish_login(logins, throttle, "alice", guess, 1000, false)
+        val stranger = logins._counted_as("alice", "127.0.0.1:5001", "wrong")
+        expect(logins._wait_ms(throttle, stranger, 1000)).to_equal(4000)
+        val own = logins._counted_as("alice", "127.0.0.1:5002", device)
+        expect(logins._wait_ms(throttle, own, 1000)).to_equal(0)
+        # It opens no other account, and its own failures count.
+        val other = logins._counted_as("bob", "127.0.0.1:5002", device)
+        expect(other.source == own.source).to_equal(false)
+        _finish_login(logins, throttle, "alice", own, 1000, false)
+        expect(_try(logins, throttle, "alice", "127.0.0.1:5002", device, 1000)).to_equal("SSOD_LOGIN_THROTTLED")
+        for i in 0..8:
+            logins.new_device_v1("alice", 1000).unwrap()
+        expect(logins.devices.at("alice").len()).to_equal(8)
+        expect(logins._counted_as("alice", "127.0.0.1:5002", device).source == own.source).to_equal(false)
+
+    it "forgets a browser that has not logged in for 180 days":
+        var logins = SsodLoginSessionsV1.new()
+        val day = 86400000
+        val old = logins.new_device_v1("alice", 0).unwrap()
+        val recent = logins.new_device_v1("alice", 100 * day).unwrap()
+        logins.changed_devices = {}
+        logins._drop_old_devices("alice", 180 * day - 1)
+        expect(logins._counted_as("alice", "192.0.2.1:5", old).name).to_equal("")
+        expect(logins.changed_devices.len()).to_equal(0)
+        logins._drop_old_devices("alice", 180 * day)
+        expect(logins._counted_as("alice", "192.0.2.1:5", old).name == "").to_equal(false)
+        expect(logins._counted_as("alice", "192.0.2.1:5", recent).name).to_equal("")
+        expect(logins.changed_devices.contains_key("alice")).to_equal(true)
+        # An entry without a readable time is not trusted.
+        logins.devices.put("alice", ["abc", "abc:x", "abc:1:2"])
+        logins._drop_old_devices("alice", day)
+        expect(logins.devices.at("alice").len()).to_equal(0)
+
+    it "reports an account with more than 100 failed logins in an hour":
+        var logins = SsodLoginSessionsV1.new()
+        for i in 0..100:
+            logins._count_failure("alice", i * 1000)
+        expect(_floods(logins)).to_equal([])
+        logins._count_failure("alice", 100000)
+        expect(_floods(logins)).to_equal(["alice 101"])
+        expect(_floods(logins)).to_equal([])
+        for i in 0..100:
+            logins._count_failure("alice", 200000 + i)
+        expect(_floods(logins)).to_equal(["alice 201"])
+        # A new hour starts at zero.
+        for i in 0..100:
+            logins._count_failure("alice", 3600000 + i)
+        expect(_floods(logins)).to_equal([])

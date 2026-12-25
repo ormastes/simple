@@ -23,10 +23,15 @@ use std.common.contracts.security.ssh_cert_v1.{
 }
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
-use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_MAX_REVOKED_SERIALS_V1, ssod_clock_ok_v1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{hex_to_bytes_strict}
 
 pub val DEFAULT_USER_SSH_CERT_TTL_SEC: i64 = 3600
 pub val DEFAULT_HOST_SSH_CERT_TTL_SEC: i64 = 604800
+
+# No certificate is signed for longer than these two; for a revocation.
+fn _longest_ttl_sec() -> i64:
+    if DEFAULT_HOST_SSH_CERT_TTL_SEC > DEFAULT_USER_SSH_CERT_TTL_SEC: DEFAULT_HOST_SSH_CERT_TTL_SEC else: DEFAULT_USER_SSH_CERT_TTL_SEC
 
 pub struct CaKeyPairV1:
     key_id: text
@@ -40,10 +45,12 @@ impl CaKeyPairV1:
         if seed_32.len() != 32u64:
             return Err("CA seed must be 32 bytes")
         val pub_bytes = ed25519_pubkey(seed_32)
+        # A copy: the caller wipes its own.
+        var own_seed = seed_32
         Ok(CaKeyPairV1(
             key_id: key_id,
             purpose_tag: purpose_tag,
-            seed_32: seed_32,
+            seed_32: own_seed,
             pubkey: pub_bytes,
             pubkey_hex: bytes_to_hex(pub_bytes)
         ))
@@ -102,7 +109,14 @@ pub class SshCaServiceV1:
         now_sec: i64,
         requested_ttl_sec: i64
     ) -> Result<SshCertificateV1, text>:
+        if not ssod_clock_ok_v1(now_sec):
+            return Err("clock out of range")
         if not session.is_active_at(now_sec * 1000, expected_session_gen, store.policy_revision):
+            return Err("active session required for SSH user certificate issuance")
+        # The caller's copy can predate a revocation; the store is the authority.
+        val live = store.session_snapshot_v1(session.session_id.value)?
+        if live.principal.value != session.principal.value or live.expires_at_ms != session.expires_at_ms or
+                not live.is_active_at(now_sec * 1000, expected_session_gen, store.policy_revision):
             return Err("active session required for SSH user certificate issuance")
         if subject_pubkey.len() != 32u64:
             return Err("subject Ed25519 public key must be 32 bytes")
@@ -111,6 +125,9 @@ pub class SshCaServiceV1:
         for p in requested_principals:
             if p == "*" or p == "":
                 return Err("wildcard or empty principal forbidden")
+            # Both are separators in the signed form.
+            if p.contains(",") or p.contains("|"):
+                return Err("principal contains a reserved character")
             if allowed_principal_template != "" and p != allowed_principal_template:
                 return Err("principal '{p}' violates template '{allowed_principal_template}'")
 
@@ -127,6 +144,7 @@ pub class SshCaServiceV1:
         val cert_class = if interactive_pty: SshCertificateClassV1.UserInteractive else: SshCertificateClassV1.UserGatewayOnly
         val subject_hex = bytes_to_hex(subject_pubkey)
         val valid_before = now_sec + ttl
+        store.note_signed_v1(valid_before)
         val msg = _cert_signing_bytes(
             serial,
             _class_tag(cert_class),
@@ -139,6 +157,7 @@ pub class SshCaServiceV1:
             valid_before,
             session.principal.value
         )
+        var own_principals = requested_principals
         val sig = pure_ed25519_sign(self.user_ca.seed_32, self.user_ca.pubkey, msg)
         Ok(SshCertificateV1(
             serial: serial,
@@ -146,7 +165,7 @@ pub class SshCaServiceV1:
             key_id: self.user_ca.key_id,
             subject_pubkey_hex: subject_hex,
             ca_pubkey_hex: self.user_ca.pubkey_hex,
-            principals: requested_principals,
+            principals: own_principals,
             allow_pty: interactive_pty,
             allow_port_forwarding: false,
             allow_agent_forwarding: false,
@@ -165,6 +184,8 @@ pub class SshCaServiceV1:
         now_sec: i64,
         requested_ttl_sec: i64
     ) -> Result<SshCertificateV1, text>:
+        if not ssod_clock_ok_v1(now_sec):
+            return Err("clock out of range")
         if host_pubkey.len() != 32u64 or hostnames.len() == 0:
             return Err("host pubkey and at least one hostname required")
         var ttl = requested_ttl_sec
@@ -173,6 +194,7 @@ pub class SshCaServiceV1:
         val serial = store.allocate_serial()
         val subject_hex = bytes_to_hex(host_pubkey)
         val valid_before = now_sec + ttl
+        store.note_signed_v1(valid_before)
         val msg = _cert_signing_bytes(
             serial,
             _class_tag(SshCertificateClassV1.HostIdentity),
@@ -185,6 +207,7 @@ pub class SshCaServiceV1:
             valid_before,
             hostnames[0]
         )
+        var own_hostnames = hostnames
         val sig = pure_ed25519_sign(self.host_ca.seed_32, self.host_ca.pubkey, msg)
         Ok(SshCertificateV1(
             serial: serial,
@@ -192,7 +215,7 @@ pub class SshCaServiceV1:
             key_id: self.host_ca.key_id,
             subject_pubkey_hex: subject_hex,
             ca_pubkey_hex: self.host_ca.pubkey_hex,
-            principals: hostnames,
+            principals: own_hostnames,
             allow_pty: false,
             allow_port_forwarding: false,
             allow_agent_forwarding: false,
@@ -221,24 +244,48 @@ pub class SshCaServiceV1:
             signature_hex: bytes_to_hex(sig)
         )
 
+    # Err for a serial that no certificate has, since no time would end its row, and
+    # for a wrong clock. Err for a new serial when as many as possible are revoked:
+    # then the certificate stays valid, and only a new CA key ends it.
     pub fn revoke_certificate_and_publish_krl(
         mut store: AuthorityStoreV1,
         serial: i64,
         now_sec: i64
-    ) -> KrlSnapshotV1:
-        store.revoked_serials = store.revoked_serials.push(serial)
+    ) -> Result<KrlSnapshotV1, text>:
+        if not ssod_clock_ok_v1(now_sec):
+            return Err("SSOD_CLOCK")
+        val time = store.clock_at_v1(now_sec)?
+        store.drop_ended_revocations_v1(time)
+        # Lists of their own: the snapshot must not change with the store.
+        var serials = store.revoked_serials
+        var fingerprints = store.revoked_fingerprints
+        if not serials.contains(serial):
+            if serial < 1 or serial >= store.next_serial:
+                return Err("no certificate has the serial {serial}")
+            if serials.len() as i64 >= SSOD_MAX_REVOKED_SERIALS_V1:
+                return Err("too many revoked certificates: {SSOD_MAX_REVOKED_SERIALS_V1} is the maximum; replace the CA key")
+            serials.push(serial)
+            # It was signed before now, and no certificate is signed for longer.
+            store.revoked_until["{serial}"] = store.time_without_steps_v1(time) + _longest_ttl_sec()
+        if serials.len() as i64 * 4 >= SSOD_MAX_REVOKED_SERIALS_V1 * 3:
+            store.note_v1("revocations-high", "", "{serials.len()} of at most {SSOD_MAX_REVOKED_SERIALS_V1} certificates are revoked")
+        store.revoked_serials = serials
         store.revocation_epoch = store.revocation_epoch + 1
-        val serial_text = _join_i64(store.revoked_serials)
+        store.mark_v1("revoked-serials")
+        store.mark_v1("meta")
+        val serial_text = _join_i64(serials)
         val canonical = "krl-v1|realm={self.realm}|rev={store.revocation_epoch}|serials={serial_text}|ts={now_sec}"
         val sig = pure_ed25519_sign(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))
-        KrlSnapshotV1(
+        # Copies again: the store keeps `serials`.
+        var published = serials
+        Ok(KrlSnapshotV1(
             realm: RealmId(value: self.realm),
             revision: store.revocation_epoch,
-            revoked_serials: store.revoked_serials,
-            revoked_key_fingerprints: store.revoked_fingerprints,
+            revoked_serials: published,
+            revoked_key_fingerprints: fingerprints,
             issued_at_sec: now_sec,
             signature_hex: bytes_to_hex(sig)
-        )
+        ))
 
 fn _join_i64(items: [i64]) -> text:
     var out = ""
@@ -249,29 +296,6 @@ fn _join_i64(items: [i64]) -> text:
         out = out + "{items[i]}"
         i = i + 1
     out
-
-pub fn hex_to_bytes_strict(hex_str: text) -> Result<[u8], text>:
-    if (hex_str.byte_len() % 2) != 0:
-        return Err("odd hex string length")
-    var out: [u8] = []
-    var i = 0
-    while i < hex_str.byte_len():
-        val hi = _hex_nibble(hex_str.byte_at(i) as i64)
-        val lo = _hex_nibble(hex_str.byte_at(i + 1) as i64)
-        if hi < 0 or lo < 0:
-            return Err("invalid hex character")
-        out.push(((hi << 4) | lo).to_u8())
-        i = i + 2
-    Ok(out)
-
-fn _hex_nibble(b: i64) -> i64:
-    if b >= 48 and b <= 57:
-        return b - 48
-    if b >= 97 and b <= 102:
-        return b - 87
-    if b >= 65 and b <= 70:
-        return b - 55
-    -1
 
 pub fn verify_ssh_certificate(
     cert: SshCertificateV1,
