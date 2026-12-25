@@ -1,6 +1,6 @@
 # u64 `/ % < <= > >=` are signed on the HIR interpreter
 
-**Status:** OPEN (P1). The seed JIT still orders a signed value against a u64 as unsigned (24 Dec 2026)
+**Status:** VERIFICATION_PENDING (P1). HIR interpreter compound `/=` `%=` fixed and parity verified with native LLVM + rebuilt seed JIT (25 Dec 2026); awaiting admitted Stage 2 `run` + Cranelift + LLVM check.
 **Date:** 2026-12-23
 
 The self-hosted HIR interpreter divides and orders two integers as `i64`, whatever their type. A `u64` of 2^63 or more is a negative number to it. The program is `test/fixtures/repro/rel100_value_gaps/u64_divide_order.spl`, with `wide = 16000000000000000000`.
@@ -81,6 +81,7 @@ Census, one file at a time through `parse_and_build_module`, HIR lowering and `H
 
 ## Verification
 
-- `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` on the Rust seed running `src/compiler` as source: 1 of 6 pass without the fix, 10 of 10 with it (the narrow signed, large literal, equality and refusal cases were added later; the literal case failed on both lanes with the first version of the fix). Each case runs on the HIR interpreter and as LLVM IR built with clang; one case at `OptLevel.Speed`.
-- `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl` pinned the single compare for `i32` against `u64`; it now pins the join for the four orderings.
-- Pending: the reproducer on a self-hosted compiler built from this source prints the header lines with `run`, `compile --backend=cranelift` and `native-build --backend llvm`. The self-hosted Cranelift backend was not run on the new MIR.
+- `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` on the Rust seed running `src/compiler` as source: 1 of 6 pass without the fix, 15 of 15 with it (the narrow signed, large literal, equality, narrow-unsigned-beside-u64, and refusal cases were added later).
+- `test/01_unit/compiler/mir/u64_divide_order_parity_repro_spec.spl` (2/2 PASS) and `test/01_unit/compiler/mir/u64_divide_order_parity_prevention_spec.spl` (2/2 PASS): verify HIR interpreter + native LLVM (`native_program_output`) parity across `0`, `1`, `-1`, `i64::MIN`, `i64::MAX`, `2^63`, `16000000000000000000u64`, `u64::MAX`, compound `/=` `%=` on locals/fields/array elements (fixed in `interpreter_calls.spl` + `interpreter_binop.spl` on 2026-12-25), and all 6 mixed-sign comparisons.
+- Rebuilt bootstrap seed (`448cdc015a51`) prints the expected lines of `u64_divide_order.spl` in both interpreter and `SIMPLE_EXECUTION_MODE=jit`.
+- Pending: run `u64_divide_order.spl` on a rebuilt admitted Stage 2 compiler with `run`, `compile --backend=cranelift`, and `native-build --backend llvm`.
