@@ -1,6 +1,6 @@
 # Native code stores integer literals in a float array as raw integer bits
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED 2026-12-25 (native build with the rc.83 compiler right, S2C without the repair wrong; `doc/08_tracking/evidence/vpclean_r3a_2026-12-25.md`)
 **Found:** 2026-12-23, review 74 of `work/rel100-typewarn-fix-c21f` (programs in the handover folder, `matrix74/`)
 
 ## What happens

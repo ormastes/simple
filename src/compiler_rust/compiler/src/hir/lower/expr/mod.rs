@@ -3743,26 +3743,6 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => Some(*element),
             _ => None,
         };
-        if self.enforce_val_array_immutability
-            && element_ty.is_some()
-            && crate::interpreter::ARRAY_MUTATING_METHODS.contains(&method)
-            && !self.body_diagnostic_file().replace('\\', "/").contains("src/compiler/")
-        {
-            if let HirExprKind::Local(local_idx) = receiver.kind {
-                if ctx.immutable_val_locals.contains(&local_idx) {
-                    let var_name = ctx
-                        .locals
-                        .get(local_idx)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or("<val>");
-                    self.locate_in_function(Err(LowerError::Unsupported(format!(
-                        "{}: cannot call mutating method '{method}' on immutable array '{var_name}'",
-                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
-                    ))))?;
-                    return Ok(None);
-                }
-            }
-        }
         // Array membership aliases share contextual numeric conversion,
         // boolean result typing and backend dispatch. Leave dictionaries,
         // user methods and other arities to their own resolution paths.

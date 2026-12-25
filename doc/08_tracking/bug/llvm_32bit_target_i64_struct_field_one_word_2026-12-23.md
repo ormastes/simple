@@ -1,6 +1,6 @@
 # LLVM backend: 64-bit struct fields do not fit on 32-bit targets
 
-- Status: verification pending, source changed 2026-12-23. Every field is one 64-bit
+- Status: CLOSED 2026-12-25 with the rc.83 compiler (`doc/08_tracking/evidence/vpclean_r3a_2026-12-25.md`); source changed 2026-12-23. Every field is one 64-bit
   slot on every target; see [the design, sections 11 and 13](../../04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md).
   A review then found that a field computed in the constructor call and followed by
   a nested struct, as in `Trio(k: p.k + extra, s: p.s)`, still lost its upper half,

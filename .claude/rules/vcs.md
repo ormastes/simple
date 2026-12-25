@@ -88,6 +88,11 @@ gh pr merge <n> --admin --merge                   # 4. lands past BEHIND / pendi
 git ls-remote origin refs/heads/main && git push origin --delete <branch>   # 5. verify + clean
 ```
 
+Directly before step 4 run `git fetch origin <base> && git merge-tree --write-tree origin/<base> <head>`
+and on exit 1 sync the PR first (`sh scripts/vcs/gh-pr-sdn-sync.shs <n>`): GitHub merged
+three PRs whose reseals crossed without reporting the conflict (#20533, #20649, #20655)
+and left two seals on the release line. `pr-fix-land.shs` does this itself.
+
 **Release lines too (2026-09-28).** `spipe-vcs-v3-release-lines` (`release/*`)
 carries the same owner PR-only bypass. `SPipe Self Review Admission` is a
 user/LLM review, not a hard lock: every push to `main` or `release/**`
@@ -619,8 +624,9 @@ own merge-tree + CRC + rt-delta checks. Details:
   a writer fills a new sidecar with the fixed line `seal-of <repo-relative path of X.sdn>`
   (`csm_anchor` / `csm_anchor_text`), so each reseal is an exact git rename and
   two of them meet as `CONFLICT (rename/rename)` on a git merge, rebase or
-  cherry-pick — GitHub marks the second PR DIRTY, which even `--admin` cannot
-  merge. Empty sidecars are never rename-detected: PR #17499's rebased commit
+  cherry-pick. **(2026-12-25)** GitHub does not reliably mark the second PR DIRTY:
+  #20533, #20649 and #20655 were merged with both seals, so check with
+  `git merge-tree` before merging (§ "Force-landing a PR"). Empty sidecars are never rename-detected: PR #17499's rebased commit
   kept its own new seal beside the base's, was admin-merged, and left release
   red (`tracking_seal_drift_after_release_merge_2026-12-11`, repaired by
   #17505). Resolve with `gh-pr-sdn-sync.shs <pr>` or `pr-fix-land.shs` (both
