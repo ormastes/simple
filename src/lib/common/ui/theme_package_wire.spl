@@ -21,7 +21,9 @@ pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES: i64 = 262144
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_SHADOWS: i64 = 32
 pub val THEME_PACKAGE_INSTALL_WIRE_V1_MAX_UTF8_BYTES: i64 = 1048576
 pub val THEME_PACKAGE_INSTALL_WIRE_V1_MAX_METADATA_BYTES: i64 = 4096
-pub val THEME_PACKAGE_INSTALL_WIRE_V1_MAX_SNAPSHOT_BYTES: i64 = 262144
+# The nested snapshot wire holds the composed CSS as hex (two bytes per byte) and is hex-encoded once more here.
+# 448 KiB leaves room for about 220 KB of CSS and still fits the 1 MiB install wire together with full metadata.
+pub val THEME_PACKAGE_INSTALL_WIRE_V1_MAX_SNAPSHOT_BYTES: i64 = 458752
 
 pub fn theme_package_install_wire_v1_utf8_byte_len(wire_text: text) -> i64:
     wire_text.byte_len()
@@ -75,8 +77,11 @@ fn _theme_wire_text_to_bytes(value: text) -> [u8]:
     result
 
 fn _theme_wire_hex_encode(value: text) -> Result<text, text>:
+    _theme_wire_hex_encode_within(value, THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES)
+
+fn _theme_wire_hex_encode_within(value: text, max_bytes: i64) -> Result<text, text>:
     val byte_len = value.byte_len()
-    if byte_len > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES:
+    if byte_len > max_bytes:
         return Err("theme wire: text field exceeds byte limit")
     val raw = value.bytes()
     val n = raw.len()
@@ -105,11 +110,14 @@ fn _theme_wire_hex_encode(value: text) -> Result<text, text>:
     Ok(encoded)
 
 fn _theme_wire_hex_decode(value: text) -> Result<text, text>:
+    _theme_wire_hex_decode_within(value, THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES)
+
+fn _theme_wire_hex_decode_within(value: text, max_bytes: i64) -> Result<text, text>:
     val hex_len = value.byte_len()
     if hex_len % 2 != 0:
         return Err("theme wire: hex field has odd length")
     val byte_count = hex_len / 2
-    if byte_count > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES:
+    if byte_count > max_bytes:
         return Err("theme wire: decoded text field exceeds byte limit")
     val raw = value.bytes()
     if raw.len() != hex_len:
@@ -448,7 +456,8 @@ fn _theme_wire_install_envelope(requested_id: text, default_id: text, registry_p
     builder.push(_theme_wire_text_field("requested_id", requested_id)?)
     builder.push(_theme_wire_text_field("default_id", default_id)?)
     builder.push(_theme_wire_text_field("registry_path", registry_path)?)
-    builder.push(_theme_wire_text_field("snapshot_wire", snapshot_wire)?)
+    val snapshot_hex = _theme_wire_hex_encode_within(snapshot_wire, THEME_PACKAGE_INSTALL_WIRE_V1_MAX_SNAPSHOT_BYTES)?
+    builder.push(_theme_wire_field("snapshot_wire", snapshot_hex))
     val out = builder.to_text()
     if not theme_package_install_wire_v1_within_bound(out):
         return Err("theme wire: encoded install exceeds wire limit")
@@ -468,14 +477,13 @@ pub fn theme_package_install_wire_v1_decode(wire: text) -> Result<ThemePackageIn
     val requested_id = _theme_wire_required_text(lines, 1, "requested_id")?
     val default_id = _theme_wire_required_text(lines, 2, "default_id")?
     val registry_path = _theme_wire_required_text(lines, 3, "registry_path")?
-    val snapshot_wire = _theme_wire_required_text(lines, 4, "snapshot_wire")?
+    val snapshot_hex = _theme_wire_required(lines, 4, "snapshot_wire")?
+    val snapshot_wire = _theme_wire_hex_decode_within(snapshot_hex, THEME_PACKAGE_INSTALL_WIRE_V1_MAX_SNAPSHOT_BYTES)?
     if lines.len() != 6:
         return Err("theme wire: install wire has trailing or duplicate field")
     _theme_wire_install_metadata_valid(requested_id)?
     _theme_wire_install_metadata_valid(default_id)?
     _theme_wire_install_metadata_valid(registry_path)?
-    if snapshot_wire.byte_len() > THEME_PACKAGE_INSTALL_WIRE_V1_MAX_SNAPSHOT_BYTES:
-        return Err("theme wire: snapshot is too large for install wire")
     val snapshot = theme_render_snapshot_wire_v1_decode(snapshot_wire)?
     Ok(ThemePackageInstallProjection(requested_id: requested_id, default_id: default_id, registry_path: registry_path, snapshot: snapshot))
 

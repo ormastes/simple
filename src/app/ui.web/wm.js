@@ -13380,6 +13380,8 @@ class SimpleWindowManager {
   // Plays a state of simpleElementLifecycle on a window or on another element.
   _markWindowLifecycle(winEl, className, onEnd = null) {
     if (!winEl) return;
+    // The snap settle would win over the animation of the new state.
+    this._clearSnapCommitted(winEl);
     const aimed = winEl.classList.contains('wm-window') && (className === 'restoring' || className === 'minimizing');
     this._lifecycle.mark(winEl, className, {
       onEnd,
@@ -13619,11 +13621,18 @@ class SimpleWindowManager {
     return this.desktop.querySelector(`.wm-window[data-surface-id="${escaped}"], .wm-window[data-canonical-id="${escaped}"]`);
   }
 
+  _clearSnapCommitted(winEl) {
+    if (!winEl._wmSnapCommitTimer) return;
+    winEl._wmSnapCommitTimer.stop();
+    winEl._wmSnapCommitTimer = 0;
+    winEl.classList.remove('snap-committed');
+    winEl.dataset.snapCommitZone = '';
+  }
+
   _markSnapCommitted(winEl, zone) {
     if (!winEl || !zone) return;
-    if (winEl._wmSnapCommitTimer) winEl._wmSnapCommitTimer.stop();
+    this._clearSnapCommitted(winEl);
     winEl.dataset.snapCommitZone = zone;
-    winEl.classList.remove('snap-committed');
     void winEl.offsetWidth;
     winEl._wmSnapCommitTimer = this._lifecycle.afterAnimations(winEl, () => winEl.classList.add('snap-committed'), WM_SNAP_COMMIT_MS, () => {
       winEl.classList.remove('snap-committed');

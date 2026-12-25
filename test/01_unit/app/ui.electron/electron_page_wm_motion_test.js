@@ -95,6 +95,17 @@ for (const [theme, minimize, restore] of BOTH) {
     assert(/\bminimized\b/.test(r.classes) && !/minimizing|wm-window-minimize/.test(r.classes), r.classes);
   });
 
+  for (const [type, name] of [['minimizeWindow', 'ui-window-minimize'], ['closeWindow', 'ui-window-close']]) {
+    test(`${theme}: ${type} right after a snap still plays ${name}`, async p => {
+      await open(p, theme);
+      await p.call(() => window.wm._markSnapCommitted(document.querySelector('.wm-window[data-surface-id="a"]'), 'left'));
+      await p.sleep(80);
+      await send(p, type);
+      const names = await p.call(() => document.querySelector('.wm-window[data-surface-id="a"]').getAnimations().map(a => a.animationName).filter(Boolean));
+      assert(names.includes(name), `plays: ${names}`);
+    });
+  }
+
   test(`${theme}: restore starts at the dock item and plays to its end`, async p => {
     await open(p, theme);
     const rest = (await look(p)).box;

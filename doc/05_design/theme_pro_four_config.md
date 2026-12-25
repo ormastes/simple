@@ -1452,7 +1452,7 @@ themes, so they keep the base weight until that is decided.
 
 ### 17.17 Desktop chrome block in the snapshots (2026-12-23)
 
-Design of the reader: `doc/05_design/ui/wm_chrome_from_theme_snapshot.md` (SimpleOS lane). `ThemeRenderSnapshot.chrome`
+Design of the reader: on the SimpleOS lane, not part of this change. `ThemeRenderSnapshot.chrome`
 (`ThemeDesktopChrome`, 51 fields; 54 since 17.20) carries wallpaper layers, the focused and idle window surface, title strip, window
 buttons, content well, top bar and dock. It is outside `material`; `material_sha256`, `source_manifest_sha256` and the
 composed CSS do not change.
@@ -1463,7 +1463,7 @@ composed CSS do not change.
 - **Switch:** a package gets the block when its own `base.css` declares `--ui-solid-shell`. Only the four configs do.
   A dedicated token is better and waits until the CSS is no longer frozen; a manifest key would change the
   fingerprint written into the served CSS.
-- **Code:** resolver `_desktop_chrome_from_css` in `theme_package.spl`; print code in `theme_sync.spl`; reference
+- **Code:** resolver `theme_desktop_chrome_from_css` in `theme_package.spl`; print code in `theme_sync.spl`; reference
   `tools/theme-four-config/chrome_model.js`; check and stand-in writer `snapshot_chrome.js`, also run by
   `verify_snapshots.js` (all 51 fields of the four, and no trace of the block in the other five files).
 - **Wire:** `theme_render_snapshot_wire_v2_*`: the version 1 fields, then `semantic.*` and `chrome.*`. Version 1 is

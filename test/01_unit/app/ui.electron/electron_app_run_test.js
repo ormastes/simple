@@ -140,7 +140,7 @@ if (APP) {
           pill: document.querySelector('#view_seg>.simple-tab-pill')?.getBoundingClientRect().width > 0 })`);
         assert.strictEqual(r.theme, theme);
         assert(/\bprimary\b/.test(r.submit), `submit button class: ${r.submit}`);
-        assert.deepStrictEqual(r.icons, [['', 'home'], ['', 'search'], ['', 'profile']]);
+        assert.deepStrictEqual(r.icons, [['home', 'home'], ['search', 'search'], ['profile', 'profile']]);
         assert(r.pill, 'the segmented control shows its selection');
         const fonts = await a.drawn('#submit_btn');
         assert(fonts.length && fonts.every(([name, custom]) => custom && name.startsWith('Nunito')), JSON.stringify(fonts));

@@ -32,7 +32,9 @@ function sync(file, fns, fields) {
     let body = s.slice(start, end);
     for (const [field, token] of Object.entries(fields)) {
       const want = resolve(theme, token);
-      body = body.replace(new RegExp(`(\\n +${field}: )"([^"]*)"`), (m, a, old) => { if (old !== want) { stale++; console.log(`${file} ${fn}.${field}: ${old} -> ${want}`); } return `${a}"${want}"`; });
+      let found = false;
+      body = body.replace(new RegExp(`(\\n +${field}: )"([^"]*)"`), (m, a, old) => { found = true; if (old !== want) { stale++; console.log(`${file} ${fn}.${field}: ${old} -> ${want}`); } return `${a}"${want}"`; });
+      if (!found) throw new Error(`${file} ${fn}: no text value for ${field}`);
     }
     s = s.slice(0, start) + body + s.slice(end);
   }

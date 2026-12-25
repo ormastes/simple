@@ -67,4 +67,4 @@ app.whenReady().then(async () => {
   }
   console.log(`${total - failed}/${total} passed`);
   app.exit(failed ? 1 : 0);
-});
+}).catch(e => { console.error(e); app.exit(1); });

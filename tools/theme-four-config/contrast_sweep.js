@@ -82,9 +82,10 @@ async function main() {
   const frames = () => js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
   const shot = async () => { await frames(); await sleep(120); const img = await win.webContents.capturePage(); const s = img.getSize(); return { w: s.width, h: s.height, b: img.toBitmap() }; };
   const report = [];
+  let skipped = 0;
   for (const page of pages) {
     const theme = (/(liquid_dark|liquid_light|glass_dark|glass_light)/.exec(path.basename(page)) || [])[1];
-    if (!theme) { console.error("no theme in the name: " + page); continue; }
+    if (!theme) { console.error("no theme in the name: " + page); skipped++; continue; }
     const backdrop = BACKDROP || (/dark/.test(theme) ? "#ffffff" : "#000000");
     win.setContentSize(1440, 900);
     await win.loadFile(page);
@@ -146,6 +147,8 @@ async function main() {
     for (const r of low) console.log(`  LOW ${r.value} (glyph ${r.glyph}, need ${r.need}) ${r.where} [${r.text}] ${r.kind}`);
   }
   if (outFile) fs.writeFileSync(outFile, JSON.stringify(report, null, 1));
+  // A page without a run, a skipped page or no page at all is no measurement, so it is no pass either.
+  if (skipped || !report.length || report.some(r => !r.runs)) { console.error("not every page was measured"); return app.exit(3); }
   app.exit(report.some(r => r.low.length || r.outside.length) ? 2 : 0);
 }
 main().catch(e => { console.error(e); app.exit(1); });
