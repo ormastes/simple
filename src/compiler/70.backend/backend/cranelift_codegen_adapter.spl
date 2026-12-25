@@ -1193,7 +1193,8 @@ fn cl_translate_instruction_with_promotion(
         val dest: LocalId = rt_tuple_get(payload, 0)
         val value: MirConstValue = rt_tuple_get(payload, 1)
         val type_: MirType = rt_tuple_get(payload, 2)
-        val cl_val = cl_translate_const_value(ctx, cl_module, value, type_, func.name, MirCallOrigin.Source)
+        val raw_cl_val = cl_translate_const_value(ctx, cl_module, value, type_, func.name, MirCallOrigin.Source)
+        val cl_val = cl_adapt_float_width(ctx, raw_cl_val, type_, local_type(dest.id, func))
         cl_record_local_write(ctx, dest.id, cl_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
         return
 
@@ -1201,13 +1202,15 @@ fn cl_translate_instruction_with_promotion(
         val payload = rt_enum_payload(inst_kind)
         val dest: LocalId = rt_tuple_get(payload, 0)
         val src: LocalId = rt_tuple_get(payload, 1)
-        val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+        val raw_src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+        val src_val = cl_adapt_float_width(ctx, raw_src_val, local_type(src.id, func), local_type(dest.id, func))
         cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
         return
 
     match inst_kind:
         case Move(dest, src):
-            val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+            val raw_src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+            val src_val = cl_adapt_float_width(ctx, raw_src_val, local_type(src.id, func), local_type(dest.id, func))
             cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case BinOp(dest, op, left, right):
@@ -1227,8 +1230,10 @@ fn cl_translate_instruction_with_promotion(
 
         case UnaryOp(dest, op, operand):
             val a = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
+            val dest_type = local_type(dest.id, func)
             val raw_result = cl_translate_unaryop(ctx, op, a, operand, func)
-            val result = cl_canonicalize_unsigned_narrow(ctx, raw_result, local_type(dest.id, func))
+            val width_result = cl_adapt_float_width(ctx, raw_result, operand_type(operand, func), dest_type)
+            val result = cl_canonicalize_unsigned_narrow(ctx, width_result, dest_type)
             cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
 
         case Alloc(dest, type_):
@@ -1311,7 +1316,7 @@ fn cl_translate_instruction_with_promotion(
                     val array = translate_runtime_import_call_i64(ctx, cl_module, "rt_array_new", [capacity])
                     for op in operands:
                         val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
-                        translate_runtime_import_call_i64(ctx, cl_module, "rt_array_push", [array, value])
+                        val _pushed = translate_runtime_import_call_i8(ctx, cl_module, "rt_array_push", [array, value])
                     value_map[dest.id] = array
                     if slot_map.has(dest.id):
                         val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
@@ -1965,12 +1970,22 @@ fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, r
                     float_type = right_type
                 elif right_is_float and right_type.size_bytes() > left_type.size_bytes():
                     float_type = right_type
+                # Keep arithmetic float SSA type aligned with `result_type` so a
+                # wider MIR destination local (e.g. F64 from `q.x += 1` on an
+                # f32 field) never holds an f32 SSA value that a subsequent
+                # Cast(..., F32) would fdemote.f32 a second time
+                # (bug cranelift_f32_value_demoted_again_verifier_error_2026-12-25).
+                match op:
+                    case Add | Sub | Mul | Div | Rem | Pow:
+                        if type_is_float(result_type) and result_type.size_bytes() > float_type.size_bytes():
+                            float_type = result_type
+                    case _: pass
                 a = cl_translate_cast(ctx, cl_module, a, left_operand, float_type, func)
                 b = cl_translate_cast(ctx, cl_module, b, right_operand, float_type, func)
         case _: pass
     val left_is_unsigned = operand_is_unsigned(left_operand, func)
     val is_unsigned = left_is_unsigned or operand_is_unsigned(right_operand, func)
-    match op:
+    val raw_bin = match op:
         case Add:
             if is_float: cranelift_fadd(ctx, a, b) else: cranelift_iadd(ctx, a, b)
         case Sub:
@@ -2040,6 +2055,12 @@ fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, r
             # corrupted operator value of the function being lowered.
             cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-BINOP: in {func.name}: unsupported binary operation")
             cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    if is_float and type_is_float(result_type) and result_type.size_bytes() < float_type.size_bytes():
+        match op:
+            case Add | Sub | Mul | Div | Rem | Pow:
+                return cranelift_fdemote(ctx, mir_type_to_cl(result_type), raw_bin)
+            case _: pass
+    raw_bin
 
 fn cl_translate_signed_div_or_rem(ctx: i64, a: i64, b: i64, result_type: MirType, is_rem: bool) -> i64:
     """Lower signed Div/Rem with an INT_MIN / -1 wrap guard matching seed core.rs.
@@ -2283,6 +2304,20 @@ fn cl_translate_cast(ctx: i64, cl_module: i64, src_val: i64, operand: MirOperand
         # zero-extend 65535. Only 64-bit destinations are already canonical.
         cl_normalize_cast_integer(ctx, src_val, target)
 
+fn cl_adapt_float_width(ctx: i64, val_: i64, src_type: MirType, dst_type: MirType) -> i64:
+    """Keep a float SSA value aligned with its destination MIR local width so
+    downstream fadd/fmul/fdemote never see an f32 SSA value in an F64 local (or
+    vice versa). Bug: cranelift_f32_value_demoted_again_verifier_error_2026-12-25."""
+    if not type_is_float(src_type) or not type_is_float(dst_type):
+        return val_
+    val src_sz = src_type.size_bytes()
+    val dst_sz = dst_type.size_bytes()
+    if dst_sz > src_sz:
+        return cranelift_fpromote(ctx, mir_type_to_cl(dst_type), val_)
+    if dst_sz < src_sz:
+        return cranelift_fdemote(ctx, mir_type_to_cl(dst_type), val_)
+    val_
+
 fn cl_cast_zero_extends(target: MirType) -> bool:
     match target.kind:
         case U8 | U16 | U32 | U64 | Bool | Char: true
@@ -2364,8 +2399,11 @@ fn cl_translate_call(
                             return cranelift_iconst(ctx, CL_TYPE_I64, 0)
                         val reference = cranelift_import_function(ctx, handle)
                         return cl_normalize_import_result(ctx, type_, cranelift_call(ctx, reference, arg_vals))
-                    if name == "rt_array_new" or name == "rt_array_push" or name == "rt_array_new_with_cap_f64" or name == "rt_array_new_with_cap_u64" or name == "rt_typed_words_u32_at" or name == "rt_typed_words_u64_at" or name == "rt_typed_words_i64_at":
+                    if name == "rt_array_new" or name == "rt_array_new_with_cap_f64" or name == "rt_array_new_with_cap_u64" or name == "rt_typed_words_u32_at" or name == "rt_typed_words_u64_at" or name == "rt_typed_words_i64_at":
                         return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    if name == "rt_array_push" and arg_vals.len() == 2:
+                        val raw_push = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_push)
                     if name == "rt_bytes_u8_at" and arg_vals.len() == 2:
                         return cl_inline_bytes_u8_at(ctx, cl_module, arg_vals[0], arg_vals[1])
                     if name == "rt_typed_f64_at" and arg_vals.len() == 2:
@@ -2410,9 +2448,9 @@ fn cl_translate_call(
                         return translate_runtime_import_call_f64_i64(ctx, cl_module, name, arg_vals[0])
                     if name == "rt_value_as_float" and arg_vals.len() == 1:
                         return translate_runtime_import_call_i64_f64(ctx, cl_module, name, arg_vals[0])
-                    if (name == "rt_value_is_float" or name == "rt_value_is_nil" or name == "rt_value_is_int" or name == "rt_value_is_bool") and arg_vals.len() == 1:
+                    if cl_runtime_returns_i8(name, arg_vals.len(), type_):
                         val raw_i8 = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
-                        return cranelift_sextend(ctx, CL_TYPE_I64, raw_i8)
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_i8)
                     if (name == "cranelift_fconst" or name == "rt_cranelift_fconst") and arg_vals.len() == 3:
                         return translate_runtime_import_call_i64_i64_f64_i64(ctx, cl_module, name, arg_vals[0], arg_vals[1], arg_vals[2])
                     # rt_free is `(i64) -> ()` in the provider table (literal-bound
@@ -2505,6 +2543,32 @@ fn cl_translate_call(
                 cranelift_sig_add_param(sig, CL_TYPE_I64)
             cranelift_sig_set_return(sig, CL_TYPE_I64)
             cranelift_call_indirect(ctx, sig, addr, arg_vals)
+
+fn cl_runtime_returns_i8(name: text, arg_count: i64, callee_type: MirType) -> bool:
+    """True when a runtime-origin symbol returns C `bool`/`int8_t` (`I8`) in
+    the runtime provider signature table (and C runtime) rather than `I64`.
+    Declaring it as `-> i8` and zero-extending to `i64` matches both the
+    Cranelift JIT provider's exact RuntimeFuncSpec table and the C ABI on AOT
+    (bug cranelift_jit_bool_runtime_calls_refused_2026-12-24)."""
+    if arg_count == 1:
+        if name == "rt_is_none" or name == "rt_is_some" or name == "rt_is_present" or name == "rt_is_none_variant" or name == "rt_value_is_float" or name == "rt_value_is_nil" or name == "rt_value_is_int" or name == "rt_value_is_bool" or name == "rt_value_is_array" or name == "rt_value_as_bool" or name == "rt_value_truthy" or name == "rt_array_clear" or name == "rt_array_reverse" or name == "rt_array_sort" or name == "rt_dict_clear" or name == "rt_rc_share" or name == "rt_rc_retain" or name == "rt_rc_release" or name == "rt_heap_ref_wellformed" or name == "rt_utf8_validate" or name == "rt_file_unlock" or name == "rt_thread_pin_current" or name == "rt_atomic_bool_load" or name == "rt_atomic_bool_fetch_not" or name == "rt_atomic_flag_test_and_set" or name == "rt_atomic_flag_load":
+            return true
+    elif arg_count == 2:
+        if name == "rt_dict_contains" or name == "rt_dict_remove" or name == "rt_contains" or name == "rt_enum_check_discriminant" or name == "rt_try_is_absent" or name == "rt_simd_str_equal" or name == "rt_array_reserve" or name == "rt_array_push_i64_raw" or name == "rt_munmap":
+            return true
+    elif arg_count == 3:
+        if name == "rt_enum_check_variant" or name == "rt_dict_set" or name == "rt_dict_set_i64_raw" or name == "rt_dict_insert" or name == "rt_index_set" or name == "rt_tuple_set" or name == "rt_array_set" or name == "rt_array_set_text" or name == "rt_array_extend_i64" or name == "rt_atomic_int_compare_exchange":
+            return true
+    if cl_declared_callee_signature_known(callee_type, arg_count):
+        if cl_declared_callee_return(callee_type).kind == MirTypeKind.Bool:
+            var all_i64_params = true
+            for param in cl_declared_callee_params(callee_type):
+                if sig_type_to_cl(param) != CL_TYPE_I64:
+                    all_i64_params = false
+                    break
+            if all_i64_params:
+                return true
+    false
 
 fn cl_is_lowering_owned_runtime(name: text) -> bool:
     name == "rt_array_len" or name == "rt_array_get" or name == "rt_array_get_text" or name == "rt_array_set" or name == "rt_array_set_text" or name == "rt_bytes_u8_at"

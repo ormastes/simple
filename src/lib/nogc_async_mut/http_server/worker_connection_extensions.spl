@@ -14,8 +14,10 @@ use std.nogc_async_mut.io.tcp_backend.{
 }
 
 use std.http_server.types.{
-    ConnectionAction, PhaseResult, default_response_data
+    ConnectionAction, HttpRequestData, HttpResponseData, PhaseResult, default_response_data
 }
+use std.http_server.compression.{compress_response}
+use std.http_server.error.{HttpServerError}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
 use std.http_server.h2_connection.{H2Connection}
 use std.http_server.send_queue.{SendQueue}
@@ -38,6 +40,12 @@ use std.common.net.tls_application_record_stream_v1.{
 use std.http_server.worker_owner.{
     Worker, WorkerResourceSnapshot, OP_RECV, OP_SEND, OP_SENDFILE, OP_OPEN_SENDFILE,
     OP_CLOSE_SENDFILE
+}
+use std.tls.types.{
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_DESC_CLOSE_NOTIFY,
+    ALERT_LEVEL_FATAL,
+    ALERT_LEVEL_WARNING
 }
 
 impl Worker:
@@ -192,6 +200,8 @@ impl Worker:
             var ingest = stream.ingest(raw_bytes)
             if (ingest.is_malformed() or ingest.is_overflow() or
                 ingest.is_sequence_exhausted() or ingest.is_proposal_pending()):
+                val alert_desc: u8 = if ingest.is_overflow(): 22u8 else: ALERT_DESC_BAD_RECORD_MAC.to_u8()
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), alert_desc)
                 self.close_wire_connection(fd)
                 return
             var plaintext_all: [u8] = []
@@ -216,6 +226,7 @@ impl Worker:
             if malformed:
                 if ingest.requires_commit():
                     stream.reject_authentication(ingest.proposal_token())
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), ALERT_DESC_BAD_RECORD_MAC.to_u8())
                 self.close_wire_connection(fd)
                 return
 
@@ -555,6 +566,7 @@ impl Worker:
         for pair in decoded:
             val stream_id = pair.0
             val request = pair.1
+            var handled_async = false
             var resp = build_not_found()
             match self.pipeline.run_all_phases(request, self.config):
                 PhaseResult.Respond(status, reason, headers, body):
@@ -564,12 +576,26 @@ impl Worker:
                 _:
                     match self.router.route(request):
                         Ok((location, params)):
-                            resp = self.inline_static_handler(location, request)
+                            if is_dynamic_handler(location.handler_type) and self.handler_registry.has_async(location.handler_type):
+                                if self.submit_h2_async_location(fd, stream_id, location, request):
+                                    handled_async = true
+                                else:
+                                    resp = build_error(503, "Async handler service unavailable")
+                            elif is_dynamic_handler(location.handler_type):
+                                resp = self.execute_handler_with_remote_security_context(location, request)
+                            else:
+                                resp = self.inline_static_handler(location, request)
                         Err(e):
-                            resp = build_not_found()
-            if resp.body_file.len() > 0:
-                resp = worker_static_file_fallback_response(resp)
-            conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+                            match e:
+                                HttpServerError.ParseError(msg):
+                                    resp = build_error(400, msg)
+                                _:
+                                    resp = build_not_found()
+            if not handled_async:
+                resp = compress_response(request, resp)
+                if resp.body_file.len() > 0:
+                    resp = worker_static_file_fallback_response(resp)
+                conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
             self.pipeline.run_log_phase(request, self.config)
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
@@ -584,11 +610,35 @@ impl Worker:
         else:
             self.close_h2_connection(fd)
 
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd, stream_id, and epoch-ms matching handle_h2_recv
+    pub(package) me deliver_h2_async_response(fd: i64, stream_id: i64,
+                                              request: HttpRequestData,
+                                              response: HttpResponseData,
+                                              now: i64):
+        """Queue and flush a completed async handler response on its HTTP/2 stream."""
+        if not self.h2_connections.contains_key(fd):
+            return
+        var resp = compress_response(request, response)
+        if resp.body_file.len() > 0:
+            resp = worker_static_file_fallback_response(resp)
+        var conn = self.h2_connections[fd]
+        self.h2_connections.remove(fd)
+        conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+        val out_bytes = conn.take_pending_writes()
+        val closing = conn.is_finished()
+        self.h2_connections[fd] = conn
+        if out_bytes.len() > 0:
+            self._send_bytes(fd, out_bytes, closing, now)
+        elif closing:
+            self.close_h2_connection(fd)
+
     pub(package) me close_h2_connection(fd: i64):
         """Close an H2 connection and clean up tracking state."""
         if not self.h2_connections.contains_key(fd):
             return
         self.cancel_async_handler(fd)
+        self.cancel_h2_async_handlers(fd)
+        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
         tcp_backend_close(fd)

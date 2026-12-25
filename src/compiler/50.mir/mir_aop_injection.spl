@@ -5,10 +5,13 @@
 
 use compiler.mir.mir_instructions.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir.mir_json.{serialize_mir_function}
 use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature, MirLocal, LocalKind}
 use compiler.hir.hir_types.{SymbolId, HirModule, HirType, HirTypeKind, HirAttrAccessV1, hir_attr_access_kind_name_v1}
 use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm, WeavingConfig, WeavingDiagnostic, weavingconfig_all_rules, AopTargetContext, aop_pointcut_matches_target, aop_is_semantic_artifact_attr}
 use compiler.frontend.core.aop_predicate_parser.{extract_selectors}
+use compiler.common.assurance.flight_rules.{assurance_text_hash}
+use compiler.common.assurance.formal_interfaces.{AspectCertificateV1, AspectEvidenceClassV1}
 use compiler.common.diagnostics.span.{Span}
 
 # ============================================================================
@@ -498,6 +501,40 @@ fn apply_weaving_result(func: MirFunction, result: WeavingResult) -> MirFunction
     # compiler driver consumes Result and emits an ordinary diagnostic instead.
     apply_weaving_result_checked_v1(func, result).unwrap()
 
+pub fn apply_weaving_result_verified(func: MirFunction,
+        result: WeavingResult,
+        certificates: [AspectCertificateV1]) -> Result<MirFunction, text>:
+    """Apply checked AOP weaving and verify a typed aspect certificate for every woven advice.
+
+    Refuses unsupported forms (including Around while proceed is unimplemented),
+    requires a valid noninterference or bounded-monitor certificate per woven
+    advice call, and binds each certificate to the exact base and woven MIR hashes.
+    """
+    val woven = apply_weaving_result_checked_v1(func, result)?
+    if result.advice_calls.len() == 0:
+        return Ok(woven)
+    val base_hash = assurance_text_hash(serialize_mir_function(func))
+    val woven_hash = assurance_text_hash(serialize_mir_function(woven))
+    for call in result.advice_calls:
+        var matched = false
+        for cert in certificates:
+            if cert.advice_id == call.advice_function:
+                val diag = cert.diagnostic()
+                if diag != "":
+                    return Err("AOP-E-CERTIFICATE: {diag}")
+                match cert.evidence_class:
+                    case AspectEvidenceClassV1.GhostNoninterference: ()
+                    case AspectEvidenceClassV1.BoundedRuntimeMonitor: ()
+                    case AspectEvidenceClassV1.BehaviorRefinement:
+                        return Err("AOP-E-CERTIFICATE: behavior refinement certificate requires around/proceed weaving")
+                if cert.base_program_hash != base_hash or cert.woven_program_hash != woven_hash:
+                    return Err("AOP-E-CERTIFICATE: certificate identity hash mismatch for '{call.advice_function}'")
+                matched = true
+                break
+        if not matched:
+            return Err("AOP-E-CERTIFICATE: missing typed noninterference or monitor certificate for '{call.advice_function}'")
+    Ok(woven)
+
 # ============================================================================
 # Helpers
 # ============================================================================
@@ -825,4 +862,4 @@ pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, mod
         woven_functions[func.symbol] = MirFunction(..woven, blocks: blocks)
     (MirModule(..mir_mod, functions: woven_functions), diags)
 
-export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1
+export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, apply_weaving_result_verified

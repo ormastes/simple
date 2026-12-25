@@ -238,14 +238,14 @@ class ConnStream:
                 Ok(_): return Ok(())
 
     me close():
-        """Close the underlying connection."""
-        if self.open:
-            self.open = false
-            if self.kind == "tcp":
-                val tcp = self.tcp_stream.unwrap()
-                tcp.close()
-            else:
-                val _ = tls_serve_loop_close_connection(self.tls_handle)
+        """Close the underlying connection, also after a read or write has failed."""
+        self.open = false
+        if self.kind == "tcp":
+            val tcp = self.tcp_stream.unwrap()
+            tcp.close()
+        elif self.tls_handle >= 0:
+            val _ = tls_serve_loop_close_connection(self.tls_handle)
+            self.tls_handle = -1
 
 # =========================================================================
 # TLS HTTP Server
@@ -332,13 +332,14 @@ class TlsWebServer:
             self.process_events()
 
     static fn handle_connection_thread(server: TlsWebServer, conn: ConnStream):
+        """Answer one connection and close it, whichever way the handler returned."""
         server.handle_connection(conn)
+        conn.close()
 
     me handle_connection(conn: ConnStream):
         """Handle a single incoming TLS HTTP connection."""
         match conn.read_line_bounded(8192):
             Err(_):
-                conn.close()
                 return
             Ok(request_line):
                 if ui_web_request_head_status(request_line, "") != "ok":
@@ -346,7 +347,6 @@ class TlsWebServer:
                     return
                 val parts = request_line.split(" ")
                 if parts.len() < 2:
-                    conn.close()
                     return
 
                 val method = parts[0]
@@ -372,7 +372,6 @@ class TlsWebServer:
                 val refusal = self.access.refusal(headers)
                 if refusal != "":
                     conn.write_all(ui_web_refused(refusal))
-                    conn.close()
                     return
 
                 # /ui/* routes come first so /ui/ws reaches `_handle_ws_route`
@@ -393,7 +392,6 @@ class TlsWebServer:
                     if path == "/ui/login" and method == "POST":
                         val answer = self.access.login(headers, body, tls_serve_loop_time_ms())
                         conn.write_all(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
-                        conn.close()
                         return
                     val handled = dispatch_ui_route(path, method, headers, body, conn, self.session, self.access.guard, self.access.secret)
                     if handled:
@@ -410,7 +408,6 @@ class TlsWebServer:
                     self.ws_clients = self.ws_clients.push(ws_handle)
                     handle_ws_upgrade(conn, path, headers, self.access.guard, self.access.secret)
                     self.ws_clients = self.ws_clients.filter(_ != ws_handle)
-                    conn.close()
                     return
 
                 # Read body if POST
@@ -442,7 +439,6 @@ class TlsWebServer:
                         _tls_http_response(404, "text/plain", "Not Found")
 
                 conn.write_all(response)
-                conn.close()
 
     me process_events():
         """Drain pending events from the event channel."""

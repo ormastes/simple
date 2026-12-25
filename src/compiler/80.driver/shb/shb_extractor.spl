@@ -27,14 +27,23 @@ use compiler.core.ast.{
 use compiler.core.types.{reset_all_pools}
 use compiler.core.parser.{parse_module_silent_checked, parser_get_errors}
 use compiler.common.visibility.{effective_visibility}
+use compiler.frontend.flat_ast_bridge.{convert_flat_type}
+use compiler.frontend.parser_types_expr.{parser_type_signature_text_v1}
 use std.common.text_advanced.{split_whitespace}
 use std.nogc_async_mut.io.file_meta.{file_modified_time}
+use std.io_runtime.{time_now_unix_micros}
 
 pub struct ShbPersistResult:
     ok: bool
     source_hash: i64
     interface_hash: i64
     error: text
+
+fn shb_settled_mtime_v1(source_path: text) -> i64:
+    """The file time of the source, or 0 (not recorded: compare by source hash) while it may still get
+    another edit with the same time; file times count whole seconds."""
+    val mtime = file_modified_time(source_path)
+    if mtime >= time_now_unix_micros() / 1_000_000: 0 else: mtime
 
 pub fn parse_extract_write_shb(source: text, source_path: text, shb_path: text) -> ShbPersistResult:
     """Parse source, extract its public SHB interface, and write the .shb file."""
@@ -46,8 +55,7 @@ pub fn parse_extract_write_shb(source: text, source_path: text, shb_path: text) 
         val msg = if errors.len() > 0: errors.join("; ") else: "parse error"
         return ShbPersistResult(ok: false, source_hash: 0, interface_hash: 0, error: msg)
     val iface = shb_extract(source, source_path)
-    val mtime = file_modified_time(source_path)
-    val wrote = shb_write_with_source_mtime(iface, shb_path, mtime)
+    val wrote = shb_write_with_source_mtime(iface, shb_path, shb_settled_mtime_v1(source_path))
     if not wrote:
         return ShbPersistResult(
             ok: false,
@@ -111,6 +119,11 @@ fn shb_extract(source: text, filename: text) -> ShbModuleInterface:
 
 # --- Individual extractors ---
 
+fn shb_type_text_v1(tag: i64) -> text:
+    """A parser type number as text: the interface hash is over these texts, so different types need different ones."""
+    if tag <= 0: return ""
+    parser_type_signature_text_v1(convert_flat_type(tag))
+
 fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     val name = decl_get_name(decl_idx)
     val param_names = decl_get_param_names(decl_idx)
@@ -125,7 +138,7 @@ fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     while pi < param_names.len():
         var ptype = ""
         if pi < param_types.len():
-            ptype = param_types[pi] ?? ""
+            ptype = shb_type_text_v1(param_types[pi])
         params.push(ShbParam(name: param_names[pi], type_name: ptype))
         pi = pi + 1
 
@@ -138,7 +151,7 @@ fn extract_fn(decl_idx: i64) -> ShbFnEntry:
     ShbFnEntry(
         name: name,
         params: params,
-        return_type: ret_type,
+        return_type: shb_type_text_v1(ret_type),
         flags: flags
     )
 
@@ -152,7 +165,7 @@ fn extract_struct(decl_idx: i64) -> ShbStructEntry:
     while fi < field_names.len():
         var ftype = ""
         if fi < field_types.len():
-            ftype = field_types[fi] ?? ""
+            ftype = shb_type_text_v1(field_types[fi])
         fields.push(ShbFieldEntry(
             name: field_names[fi],
             type_name: ftype,
@@ -172,7 +185,7 @@ fn extract_class(decl_idx: i64) -> ShbClassEntry:
     while fi < field_names.len():
         var ftype = ""
         if fi < field_types.len():
-            ftype = field_types[fi] ?? ""
+            ftype = shb_type_text_v1(field_types[fi])
         fields.push(ShbFieldEntry(
             name: field_names[fi],
             type_name: ftype,

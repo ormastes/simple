@@ -537,25 +537,38 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
         case U32: -3
         case U64: -4
         case _: 0
-    if first_int_code != 0:
-        val second_int_code = match second.kind:
-            case I8: 1
-            case I16: 2
-            case I32: 3
-            case I64: 4
-            case U8: -1
-            case U16: -2
-            case U32: -3
-            case U64: -4
-            case _: 0
-        if second_int_code != 0:
-            if first_int_code == second_int_code:
-                return first
-            if first_int_code == -4 and second_int_code < 0:
-                return first
-            if second_int_code == -4 and first_int_code < 0:
-                return second
-            return MirType.i64()
+    val second_int_code = match second.kind:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case I64: 4
+        case U8: -1
+        case U16: -2
+        case U32: -3
+        case U64: -4
+        case _: 0
+    if first_int_code != 0 and second_int_code != 0:
+        if first_int_code == second_int_code:
+            return first
+        if first_int_code == -4 and second_int_code < 0:
+            return first
+        if second_int_code == -4 and first_int_code < 0:
+            return second
+        return MirType.i64()
+    val first_float_code = match first.kind:
+        case F32: 1
+        case F64: 2
+        case _: 0
+    val second_float_code = match second.kind:
+        case F32: 1
+        case F64: 2
+        case _: 0
+    if first_float_code != 0 and second_float_code != 0:
+        if first_float_code == second_float_code:
+            return first
+        return MirType.f64()
+    if (first_int_code != 0 and second_float_code != 0) or (first_float_code != 0 and second_int_code != 0):
+        return MirType.f64()
     match first.kind:
         case I64:
             match second.kind:
@@ -594,6 +607,71 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
                 return MirType(kind: MirTypeKind.Slice(second_elem))
             first
         case _: first
+
+fn mir_narrow_int_code_v1(ty: MirType) -> i64:
+    match ty.kind:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case U8: -1
+        case U16: -2
+        case U32: -3
+        case _: 0
+
+fn mir_int_lit_fits_narrow_v1(value: i64, code: i64) -> bool:
+    if code == 1: return value >= -128 and value <= 127
+    if code == 2: return value >= -32768 and value <= 32767
+    if code == 3: return value >= -2147483648 and value <= 2147483647
+    if code == -1: return value >= 0 and value <= 255
+    if code == -2: return value >= 0 and value <= 65535
+    if code == -3: return value >= 0 and value <= 4294967295
+    false
+
+fn mir_block_unsuffixed_int_lit_v1(block: HirBlock) -> i64?:
+    if block.has:
+        return hir_unsuffixed_int_literal_value(block.value)
+    if block.stmts.len() > 0:
+        val last_stmt = block.stmts[block.stmts.len() - 1]
+        match last_stmt.kind:
+            case HirStmtKind.Expr(last_expr):
+                return hir_unsuffixed_int_literal_value(last_expr)
+            case _: ()
+    None
+
+fn mir_narrow_int_literal_join_v1(arm_types: [MirType], arm_lit_has: [bool], arm_lit_vals: [i64]) -> MirType?:
+    """Decision 22 narrow-integer literal join for direct `if`/`match` values:
+    when every reaching value arm is either the SAME narrow integer type
+    (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`) or an unsuffixed integer literal whose
+    value fits in that type, keep that narrow integer type instead of widening
+    to `i64` (bug `native_if_expression_integer_width_from_first_arm_2026-12-23`)."""
+    if arm_types.len() < 2:
+        return None
+    var target_code: i64 = 0
+    var target_ty = MirType.i64()
+    var lit_count: i64 = 0
+    var i = 0
+    while i < arm_types.len():
+        val code = mir_narrow_int_code_v1(arm_types[i])
+        if code != 0:
+            if target_code == 0:
+                target_code = code
+                target_ty = arm_types[i]
+            elif target_code != code:
+                return None
+        elif i < arm_lit_has.len() and arm_lit_has[i]:
+            lit_count = lit_count + 1
+        else:
+            return None
+        i = i + 1
+    if target_code == 0 or lit_count == 0:
+        return None
+    var j = 0
+    while j < arm_types.len():
+        if mir_narrow_int_code_v1(arm_types[j]) == 0:
+            if j >= arm_lit_vals.len() or not mir_int_lit_fits_narrow_v1(arm_lit_vals[j], target_code):
+                return None
+        j = j + 1
+    Some(target_ty)
 
 fn mir_stmt_symbol_id_value(symbol: SymbolId) -> i64:
     symbol.id
@@ -3344,6 +3422,7 @@ impl MirLowering:
                 val cur_local = b_cur.new_temp(g_type)
                 b_cur.emit(MirInst(kind: MirInstKind.LoadGlobal(cur_local, global_symbol), span: Some(span)))
                 self.builder = b_cur
+                self.propagate_compound_struct_owner_v1(cur_local, g_type, LocalId(id: -1))
                 val result = self.lower_compound_combine(assigned, cur_local, assign_op, value_local, g_type, value_kind)
                 var b_op = self.builder
                 b_op.emit(MirInst(kind: MirInstKind.StoreGlobal(global_symbol, mir_operand_copy(result)), span: Some(span)))
@@ -3406,6 +3485,10 @@ impl MirLowering:
                     if val combined_hir = self.find_local_hir_type(result.id):
                         self.remember_local_hir_type(local.id, combined_hir, 0, 0)
                     self.mark_runtime_value_local(local.id)
+                    return
+                if self.struct_value_syms.contains(result.id):
+                    self.struct_value_syms[local.id] = self.struct_value_syms[result.id]
+                    self.copy_local_hir_type_metadata(result.id, local.id)
                     return
                 self.unmark_runtime_value_local(local.id)
                 self.exists_collection_locals = marker_map_without(self.exists_collection_locals, local.id)
@@ -3866,6 +3949,7 @@ impl MirLowering:
                     elif self.field_is_declared_any_v1(base, receiver, field_index):
                         self.mark_runtime_value_local(current_local.id)
                         self.remember_local_hir_type(current_local.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
+                    self.propagate_compound_struct_owner_v1(current_local, current_type, LocalId(id: -1))
                     rhs_value = self.lower_compound_combine(target, current_local, op.unwrap(), value_local, current_type, value_kind)
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
@@ -3965,6 +4049,7 @@ impl MirLowering:
                         self.builder = b_dget
                         if val dict_raw = dict_get_res:
                             val dict_current = self.decode_runtime_value(dict_raw, dict_elem_type)
+                            self.propagate_compound_struct_owner_v1(dict_current, dict_elem_type, receiver)
                             dict_value = self.lower_compound_combine(target, dict_current, op.unwrap(), value_local, dict_elem_type, value_kind)
                     # Bug iso_transfer_sites_missing_move_return_assign_field
                     # (2026-08-06 follow-up), CONFLICT-FLAG (mir_lowering_stmts.spl
@@ -4074,6 +4159,7 @@ impl MirLowering:
                             self.builder = cur_builder
                         else:
                             elem_current = self.decode_runtime_value(array_raw, elem_type)
+                            self.propagate_compound_struct_owner_v1(elem_current, elem_type, receiver)
                         elem_value = self.lower_compound_combine(target, elem_current, op.unwrap(), value_local, elem_type, value_kind)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06 follow-up), CONFLICT-FLAG (mir_lowering_stmts.spl
@@ -4154,7 +4240,7 @@ impl MirLowering:
         match declared.kind:
             case HirTypeKind.Optional(payload):
                 match payload.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: true
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
                     case _: false
             case _: false
 
@@ -5183,7 +5269,7 @@ impl MirLowering:
             return slot_lowered
         self.lower_expr(value)
 
-    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64) -> LocalId:
+    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64, encode_erased_dict_opt: bool = false) -> LocalId:
         """Lower one explicit method-call argument for the declared parameter
         `param_types[param_index]` (an empty list or an out-of-range index
         means "unknown": the argument stays raw, as before).
@@ -5228,17 +5314,24 @@ impl MirLowering:
                     case _: ()
                 if erased_scalar_slot:
                     # Synthesized by erased_method_param_types_v1 (generic
-                    # class with Dict<K, T> storage): only an integer word is
-                    # encoded; text/records keep their existing representation.
+                    # class with Dict<K, T> storage): encode into the tagged
+                    # RuntimeValue ABI shared with free generic calls.
                     arg_local = self.box_erased_scalar_arg_v1(arg_local)
                 else:
-                    arg_local = self.box_runtime_value(arg_local)
+                    arg_local = self.box_runtime_generic_argument_v1(arg_local)
             case HirTypeKind.Optional(optional_inner):
-                val scalar_payload = match optional_inner.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
-                    case _: false
-                if scalar_payload:
-                    arg_local = self.ensure_option_handle(arg_local, declared_param_type)
+                var erased_opt_slot = false
+                match optional_inner.kind:
+                    case HirTypeKind.TypeParam(slot_name, _): erased_opt_slot = slot_name == "__erased_scalar_slot__"
+                    case _: ()
+                if erased_opt_slot or (encode_erased_dict_opt and self.hir_type_is_bare_type_param(optional_inner)):
+                    arg_local = self.encode_erased_scalar_opt_arg_v1(arg_local, arg.value, [], None)
+                else:
+                    val scalar_payload = match optional_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+                        case _: false
+                    if scalar_payload:
+                        arg_local = self.ensure_option_handle(arg_local, declared_param_type)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload.
@@ -5708,6 +5801,7 @@ impl MirLowering:
             if arg.has_name:
                 has_named = true
                 break
+        val encode_erased_dict_opt = self.method_owner_is_erased_dict_class_v1(callee_symbol)
         if not has_named:
             var explicit_index = 0
             for arg in args:
@@ -5724,7 +5818,7 @@ impl MirLowering:
                         operands = operands.push(adapted_tp_fn)
                         handled_mut_ref = true
                 if not handled_mut_ref:
-                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index)
+                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index, encode_erased_dict_opt)
                     operands = operands.push(mir_operand_copy(arg_local))
                 explicit_index = explicit_index + 1
             return MirMethodCallOperands(operands: operands, writebacks: writebacks)
@@ -5778,7 +5872,7 @@ impl MirLowering:
                     handled_mut_ref = true
             if not handled_mut_ref:
                 val positional_view = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
-                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index)
+                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index, encode_erased_dict_opt)
                 lowered_op = mir_operand_copy(arg_local)
             supplied_by_slot[target_slot] = lowered_op
             supplied_in_source_order = supplied_in_source_order.push(lowered_op)
@@ -5860,6 +5954,24 @@ impl MirLowering:
             case MirTypeKind.Bool | MirTypeKind.Char: true
             case _: false
 
+    me propagate_compound_struct_owner_v1(local: LocalId, slot_type: MirType, container_local: LocalId):
+        """Record the struct layout name on a compound-assign read temp so
+        `lower_compound_on_struct_v1` can dispatch `__add__`/`__sub__`/etc.
+        even when `rt_dict_get`/`rt_array_get` handed back an `i64` word."""
+        if self.struct_value_syms.contains(local.id):
+            return
+        var struct_name = ""
+        match slot_type.kind:
+            case MirTypeKind.Struct(struct_sym):
+                struct_name = self.mir_struct_symbol_name(struct_sym)
+            case _: ()
+        if struct_name == "" and container_local.id >= 0:
+            val container_struct = self.array_element_struct_syms.get(container_local.id) ?? ""
+            if container_struct != "" and container_struct != "__runtime_array__":
+                struct_name = container_struct
+        if struct_name != "":
+            self.struct_value_syms[local.id] = struct_name
+
     me lower_compound_combine(place: HirExpr, current: LocalId, op: HirAssignOp, rhs: LocalId, type_: MirType, rhs_kind: HirExprKind) -> LocalId:
         """Read-modify-write core of `place <op>= rhs`.
 
@@ -5900,6 +6012,8 @@ impl MirLowering:
             return dynamic_result
         if val on_units = self.lower_compound_on_units_v1(dynamic_op, place, current, rhs_kind, rhs):
             return on_units
+        if val on_struct = self.lower_compound_on_struct_v1(op, place, current, rhs_kind, rhs, type_):
+            return on_struct
         val is_add = match op:
             case HirAssignOp.Add: true
             case _: false
@@ -7549,6 +7663,9 @@ impl MirLowering:
         var inferred_known = false
         var inferred_ty = MirType.i64()
         var merged_arm_locals: [LocalId] = []
+        var narrow_arm_types: [MirType] = []
+        var narrow_arm_lit_has: [bool] = []
+        var narrow_arm_lit_vals: [i64] = []
         # bug=mir_lower_child_tasks_append_access_violation_2026-10-19:
         # arms copy into `result` only when they yield a non-unit value. In a
         # statement-position if (no expected type) one arm commonly ends in a
@@ -7613,6 +7730,13 @@ impl MirLowering:
                         else:
                             inferred_known = true
                             inferred_ty = then_ty_found
+                        narrow_arm_types = narrow_arm_types.push(then_ty_found)
+                        if val then_lit = mir_block_unsuffixed_int_lit_v1(then_):
+                            narrow_arm_lit_has = narrow_arm_lit_has.push(true)
+                            narrow_arm_lit_vals = narrow_arm_lit_vals.push(then_lit)
+                        else:
+                            narrow_arm_lit_has = narrow_arm_lit_has.push(false)
+                            narrow_arm_lit_vals = narrow_arm_lit_vals.push(0)
             b3.terminate_goto(merge_block)
             merge_has_incoming = true
         self.builder = b3
@@ -7647,6 +7771,13 @@ impl MirLowering:
                             else:
                                 inferred_known = true
                                 inferred_ty = else_ty_found
+                            narrow_arm_types = narrow_arm_types.push(else_ty_found)
+                            if val else_lit = mir_block_unsuffixed_int_lit_v1(else_block_value):
+                                narrow_arm_lit_has = narrow_arm_lit_has.push(true)
+                                narrow_arm_lit_vals = narrow_arm_lit_vals.push(else_lit)
+                            else:
+                                narrow_arm_lit_has = narrow_arm_lit_has.push(false)
+                                narrow_arm_lit_vals = narrow_arm_lit_vals.push(0)
                 b5.terminate_goto(merge_block)
                 merge_has_incoming = true
             self.builder = b5
@@ -7680,9 +7811,12 @@ impl MirLowering:
             var keep_declared_int = false
             if val exp_int = effective_expected:
                 match exp_int.kind:
-                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): keep_declared_int = true
                     case _: ()
             if not keep_declared_int:
+                if effective_expected == None:
+                    if val narrow_lit_ty = mir_narrow_int_literal_join_v1(narrow_arm_types, narrow_arm_lit_has, narrow_arm_lit_vals):
+                        inferred_ty = narrow_lit_ty
                 self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
@@ -7793,6 +7927,9 @@ impl MirLowering:
         var inferred_known = false
         var inferred_ty = MirType.i64()
         var merged_arm_locals: [LocalId] = []
+        var chain_narrow_types: [MirType] = []
+        var chain_narrow_lit_has: [bool] = []
+        var chain_narrow_lit_vals: [i64] = []
         var chain_has_merge_marks = false
         var merged_chain_tagged: Dict<i64, bool> = {}
         var merged_chain_rv: [i64] = []
@@ -7898,6 +8035,13 @@ impl MirLowering:
                             else:
                                 inferred_known = true
                                 inferred_ty = arm_ty
+                            chain_narrow_types = chain_narrow_types.push(arm_ty)
+                            if val arm_lit = mir_block_unsuffixed_int_lit_v1(arm.then_):
+                                chain_narrow_lit_has = chain_narrow_lit_has.push(true)
+                                chain_narrow_lit_vals = chain_narrow_lit_vals.push(arm_lit)
+                            else:
+                                chain_narrow_lit_has = chain_narrow_lit_has.push(false)
+                                chain_narrow_lit_vals = chain_narrow_lit_vals.push(0)
                 b_then.terminate_goto(merge_block)
                 merge_has_incoming = true
                 reaching_arms = reaching_arms + 1
@@ -7930,6 +8074,13 @@ impl MirLowering:
                             else:
                                 inferred_known = true
                                 inferred_ty = else_ty
+                            chain_narrow_types = chain_narrow_types.push(else_ty)
+                            if val else_lit = mir_block_unsuffixed_int_lit_v1(terminal_else):
+                                chain_narrow_lit_has = chain_narrow_lit_has.push(true)
+                                chain_narrow_lit_vals = chain_narrow_lit_vals.push(else_lit)
+                            else:
+                                chain_narrow_lit_has = chain_narrow_lit_has.push(false)
+                                chain_narrow_lit_vals = chain_narrow_lit_vals.push(0)
                 b_else.terminate_goto(merge_block)
                 merge_has_incoming = true
                 reaching_arms = reaching_arms + 1
@@ -7958,9 +8109,12 @@ impl MirLowering:
             var keep_declared_int = false
             if val exp_int = effective_expected:
                 match exp_int.kind:
-                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): keep_declared_int = true
                     case _: ()
             if not keep_declared_int:
+                if effective_expected == None:
+                    if val narrow_lit_ty = mir_narrow_int_literal_join_v1(chain_narrow_types, chain_narrow_lit_has, chain_narrow_lit_vals):
+                        inferred_ty = narrow_lit_ty
                 self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
@@ -9110,4 +9264,4 @@ impl MirLowering:
 # ============================================================================
 
 # Methods are attached to MirLowering via impl block above.
-export mir_join_slot_is_unit, mir_join_slot_is_payloadless, mir_merge_arm_types
+export mir_join_slot_is_unit, mir_join_slot_is_payloadless, mir_merge_arm_types, mir_block_unsuffixed_int_lit_v1, mir_narrow_int_literal_join_v1
