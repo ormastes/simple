@@ -133,8 +133,12 @@ resolve_rows() {
             } else if (++used[t, r] <= want(t, r)) print r
         }
     }
+    # A table must end with a blank line before the next header, also when the
+    # side it came from lost it: a file with a glued header does not load, or loses a table.
+    function head(h) { if (glued) print ""; print h; glued = 1 }
+    function tail(l) { print l; if (l == "") glued = 0 }
     function table(t,   i, k, r) {
-        print hdr[2, t]
+        head(hdr[2, t])
         for (i = 1; i <= nl[2, t]; i++) {
             r = line[2, t, i]
             if (!isrow[2, t, i]) { if (i <= last[2, t]) print r; continue }
@@ -144,7 +148,7 @@ resolve_rows() {
             if (i == last[2, t]) extras(t)
         }
         if (!last[2, t]) extras(t)
-        for (i = last[2, t] + 1; i <= nl[2, t]; i++) print line[2, t, i]
+        for (i = last[2, t] + 1; i <= nl[2, t]; i++) tail(line[2, t, i])
     }
     END {
         for (i = 1; i <= nt[2]; i++) {
@@ -157,7 +161,7 @@ resolve_rows() {
         for (i = 1; i <= nt[3]; i++) {
             t = tord[3, i]; if ((2, t) in seen) continue
             if ((1, t) in seen) { print "UNSUPPORTED table " t ": removed by base, kept by PR" > "/dev/stderr"; exit 3 }
-            print hdr[3, t]; for (j = 1; j <= nl[3, t]; j++) print line[3, t, j]
+            head(hdr[3, t]); for (j = 1; j <= nl[3, t]; j++) tail(line[3, t, j])
         }
         exit nconf > 0 ? 1 : 0
     }'
@@ -735,6 +739,18 @@ selftest() {
     if live_ref_sha "$_g" "$_bare" "release/missing" >/dev/null 2>&1; then
         fail "live_ref_sha accepted missing ref"
     fi
+
+    # 17-20 a table header glued to the row above it (no blank line) on either
+    #    side must not survive the row merge: the file does not load, or loses a table.
+    printf 'a |id|\n    1\n\nb |id|\n    2\n' > "$_t/good"
+    printf 'a |id|\n    1\nb |id|\n    2\n' > "$_t/glued"
+    printf 'a |id|\n    1\n' > "$_t/one"
+    for _c in "good glued good" "good good glued" "glued glued good" "one one good"; do
+        _n=$((_n+1))
+        set -- $_c
+        resolve_rows "$_t/$1" "$_t/$2" "$_t/$3" > "$_t/sep.out" 2>&1; _rc=$?
+        { [ $_rc -eq 0 ] && cmp -s "$_t/sep.out" "$_t/good"; } || fail "table separator lost ($_c, rc=$_rc)"
+    done
 
     cd / && rm -rf "$_t"
     if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi

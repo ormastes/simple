@@ -25,6 +25,8 @@
 #   MERGED_UNSEALED  more than one sidecar                      FAIL ("run reseal")
 #   MISSING          file a policy row covers, no sidecar       FAIL
 #   RESEAL_NEEDED    OK but algorithm differs from the policy   FAIL
+#   UNLOADABLE       seal OK, but a table header follows the table
+#                    above it with no blank line between         FAIL
 #   LEGACY           line-1 `#sdn-crc32:` header, matching       accepted (note)
 #   orphan seal      a .csm whose data file is absent            FAIL
 # Policy: config/check/sdn_seal_policy.sdn (path glob -> algo), read at --rev.
@@ -34,7 +36,7 @@
 #   FAIL  — <n> sealed .sdn file(s) checked at <rev>, <k> stale: <paths>  exit 1
 #   ERROR — nothing was checked (<reason>)                       exit 2
 # Non-vacuous: n is always > 0; a revision with no sealed .sdn at all is ERROR.
-# --selftest runs before every scan and is fatal (3 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
+# --selftest runs before every scan and is fatal (5 fixture repos covering OK, CORRUPT, MERGED_UNSEALED, MISSING, UNLOADABLE, LEGACY, CRLF, unknown algo, width, policy mismatch, orphan, empty).
 #
 # Usage:
 #   sh scripts/check/check-sdn-crc32-sealed.shs --rev <sha> [--root <repo>]
@@ -272,6 +274,10 @@ scan() {
             { _seal_pass_error "invalid $_a digest count, format or known answer"; return 2; }
     done < "$_work/h/algos.list" || { _seal_pass_error "cannot read hash groups"; return 2; }
 
+    # A correct seal does not show that a file loads with all its tables.
+    csm_glued_tables "$_work/tree/" < "$_work/exist_paths.txt" > "$_work/glued.tsv" ||
+        { _seal_pass_error "cannot read table layout"; return 2; }
+
     # Git grep can match later lines. Only a header on line one is legacy.
     : > "$_work/legacy_states.tsv" || { _seal_pass_error "cannot initialize legacy states"; return 2; }
     while IFS= read -r _lp; do
@@ -299,6 +305,7 @@ scan() {
         -v listed_file="$_work/listed.txt" \
         -v legacy_file="$_work/legacy_states.tsv" \
         -v exist_file="$_work/exist_idx.tsv" \
+        -v glued_file="$_work/glued.tsv" \
         -v hashes_file="$_work/h/hashes.tsv" '
         function glob_to_ere(pat,    i, c, out) {
             out = "^"
@@ -384,6 +391,12 @@ scan() {
             }
             if (rc < 0) { incomplete = 1; exit 2 }
             close(hashes_file)
+            while ((rc = getline line < glued_file) > 0) {
+                split(line, f, "\t")
+                if (f[1] != "") glued[f[1]] = "no blank line before table \047" f[2] "\047 at line " f[3]
+            }
+            if (rc < 0) { incomplete = 1; exit 2 }
+            close(glued_file)
             n = 0; k = 0; stale = ""; leg_n = 0; inrange = 0
         }
         {
@@ -403,7 +416,9 @@ scan() {
             if (sc == 0) {
                 if (has_leg) {
                     st = leg_state[p]
-                    if (st == "LEGACY") {
+                    if (st == "LEGACY" && (p in glued)) {
+                        flag(p, "UNLOADABLE " p ": " glued[p] " (the file does not load, or silently loses a table; add the line and reseal)")
+                    } else if (st == "LEGACY") {
                         leg_n++
                         print "note: " p " still carries a deprecated #sdn-crc32 header (accepted for one release; run scripts/check/reseal-sdn-crc32.shs to migrate)"
                     } else {
@@ -441,6 +456,8 @@ scan() {
                 want = policy_algo(p)
                 if (algo != want) {
                     flag(p, "RESEAL_NEEDED " p ": sealed with " algo ", policy says " want " (run scripts/check/reseal-sdn-crc32.shs)")
+                } else if (p in glued) {
+                    flag(p, "UNLOADABLE " p ": " glued[p] " (the file does not load, or silently loses a table; add the line and reseal)")
                 }
             } else {
                 flag(p, "CORRUPT " p ": " algo " mismatch (want " hex " got " got ") (the loader reads this file as nil; run scripts/check/reseal-sdn-crc32.shs on it and commit)")
@@ -605,6 +622,36 @@ selftest() {
     _out=$(scan "$_t/b" HEAD); _rc=$?
     [ "$_rc" -eq 0 ] || { echo "selftest FAIL b2: uncommitted edit changed the verdict"; _fails=$((_fails + 1)); }
 
+    # --- repo E: correct seals over a table header glued to the row above it.
+    # Such a file does not load, or silently loses a table (todo_db.sdn, 2026-12-24).
+    _mk "$_t/e"; mkdir -p "$_t/e/doc" "$_t/e/config/check"
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > "$_t/e/config/check/sdn_seal_policy.sdn"
+    printf 'todos |id|\n    1\n\n\nclaims |id|\n    1\n' > "$_t/e/doc/ok.sdn"
+    printf 'A note, no table.\nbugs |id|\n    1, "claims |id|"\n' > "$_t/e/doc/prose.sdn"
+    printf 'todos |id|\r\n    1\r\n\r\nclaims |id|\r\n    1\r\n' > "$_t/e/doc/crlf.sdn"
+    for _w in ok prose crlf; do csm_seal_file "$_t/e/doc/$_w.sdn" crc32 >/dev/null; done
+    _commit "$_t/e"; _e1=$(git -C "$_t/e" rev-parse HEAD)
+    _out=$(scan "$_t/e" HEAD); _rc=$?
+    _expect e-pass "$_rc" 0 "$_out" "PASS — 3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    printf 'todos |id|\n    1\nclaims |id|\n    1\n' > "$_t/e/doc/glued.sdn"
+    printf 'todos |id|\n    1\n  \nclaims |id|\n    1\n' > "$_t/e/doc/space.sdn"
+    printf 'todos |id|\r\n    1\r\nclaims |id|\r\n    1\r\n' > "$_t/e/doc/crlfglued.sdn"
+    _lc=$(gzip -c -n < "$_t/e/doc/glued.sdn" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
+    { printf '#sdn-crc32:%s\n' "$_lc"; cat "$_t/e/doc/glued.sdn"; } > "$_t/e/doc/legacy.sdn"
+    for _w in glued space crlfglued; do csm_seal_file "$_t/e/doc/$_w.sdn" crc32 >/dev/null; done
+    _commit "$_t/e"
+    _out=$(scan "$_t/e" HEAD); _rc=$?
+    _expect e-glued "$_rc" 1 "$_out" "7 sealed .sdn file(s) checked at HEAD, 4 stale: doc/crlfglued.sdn doc/glued.sdn doc/legacy.sdn doc/space.sdn"
+    _expect e-line "$_rc" 1 "$_out" "UNLOADABLE doc/glued.sdn: no blank line before table 'claims' at line 3"
+    _expect e-crlf "$_rc" 1 "$_out" "UNLOADABLE doc/crlfglued.sdn: no blank line before table 'claims' at line 3"
+    _expect e-legacy "$_rc" 1 "$_out" "UNLOADABLE doc/legacy.sdn: no blank line before table 'claims' at line 4"
+    _out=$(printf 'absent.sdn\n' | csm_glued_tables "$_t/e/doc/" 2>/dev/null; echo "rc=$?"); _expect e-unreadable 0 0 "$_out" "rc=2"
+    _out=$(scan "$_t/e" HEAD "$_e1"); _rc=$?
+    _expect e-range "$_rc" 1 "$_out" "4 stale: doc/crlfglued.sdn doc/glued.sdn doc/legacy.sdn doc/space.sdn"
+    printf 'x\n' > "$_t/e/x.txt"; _commit "$_t/e"
+    _out=$(scan "$_t/e" HEAD "HEAD~1"); _rc=$?
+    _expect e-note "$_rc" 0 "$_out" "NOTE drift (not in range): doc/glued.sdn"
+
     # --- repo C: nothing sealed => ERROR, never a pass
     _mk "$_t/c"; printf 'bugs |id|\n    a\n' > "$_t/c/plain.sdn"; printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/c/later.sdn"; _commit "$_t/c"
     _out=$(scan "$_t/c" HEAD); _rc=$?
@@ -660,7 +707,7 @@ selftest() {
 
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 4 repos, 17 states + 8 range cases + 5 presence cases passed"
+    echo "selftest: 5 repos, 25 states + 10 range cases + 5 presence cases passed"
 }
 
 if [ "$SKIP_SELFTEST" -eq 0 ]; then
@@ -684,7 +731,7 @@ if [ "$SKIP_SELFTEST" -eq 0 ]; then
     fi
 fi
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 4 fixture repo(s) checked, selftest only"
+    echo "PASS — 5 fixture repo(s) checked, selftest only"
     exit 0
 fi
 if [ -n "$RANGE" ]; then
