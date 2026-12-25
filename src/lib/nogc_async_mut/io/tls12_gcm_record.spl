@@ -16,7 +16,7 @@ use std.common.net.tls_application_record_stream_v1.{
     TLS_AEAD_TAG_LENGTH_V1,
     TLS_MAX_FRAGMENT_LENGTH_V1
 }
-use std.tls.types.{CONTENT_TYPE_APPLICATION_DATA, TLS_VERSION_1_2}
+use std.tls.types.{CONTENT_TYPE_ALERT, TLS_VERSION_1_2}
 
 # RFC 5288 3: the GCM nonce_explicit travels in the clear, 8 bytes per record.
 val TLS_GCM_EXPLICIT_NONCE_LENGTH: i64 = 8
@@ -32,10 +32,16 @@ fn tls12_gcm_open_record(raw_bytes: [u8], key_wire: text, salt_wire: text, seq: 
     shorter than explicit nonce + tag, oversize, key not 16 bytes, salt not
     4 bytes, or a failed tag check (bad_record_mac).
     """
+    _open_record(TLS_APPLICATION_DATA_TYPE_V1, raw_bytes, key_wire, salt_wire, seq)
+
+fn tls12_gcm_open_alert(raw_bytes: [u8], key_wire: text, salt_wire: text, seq: i64) -> [u8]?:
+    """`tls12_gcm_open_record` for an alert record: its level and description."""
+    _open_record(CONTENT_TYPE_ALERT, raw_bytes, key_wire, salt_wire, seq)
+
+fn _open_record(content_type: i64, raw_bytes: [u8], key_wire: text, salt_wire: text, seq: i64) -> [u8]?:
     if raw_bytes.len() < TLS_RECORD_HEADER_LENGTH_V1:
         return None
-    val content_type = raw_bytes[0].to_i64()
-    if content_type != TLS_APPLICATION_DATA_TYPE_V1:
+    if raw_bytes[0].to_i64() != content_type:
         return None
     if raw_bytes[1].to_i64() != TLS_VERSION_MAJOR_V1 or raw_bytes[2].to_i64() != TLS_VERSION_MINOR_V1:
         return None
@@ -79,6 +85,13 @@ fn tls12_gcm_seal_record(plain_bytes: [u8], key_wire: text, salt_wire: text, seq
     clear ahead of the ciphertext. Returns [] (fail closed) for an oversize
     fragment, a key that is not 16 bytes or a salt that is not 4 bytes.
     """
+    _seal_record(TLS_APPLICATION_DATA_TYPE_V1, plain_bytes, key_wire, salt_wire, seq)
+
+fn tls12_gcm_seal_alert(alert: [u8], key_wire: text, salt_wire: text, seq: i64) -> [u8]:
+    """`tls12_gcm_seal_record` for an alert: its level and description."""
+    _seal_record(CONTENT_TYPE_ALERT, alert, key_wire, salt_wire, seq)
+
+fn _seal_record(content_type: i64, plain_bytes: [u8], key_wire: text, salt_wire: text, seq: i64) -> [u8]:
     val data_len = plain_bytes.len()
     if data_len > TLS_MAX_FRAGMENT_LENGTH_V1:
         return []
@@ -92,11 +105,11 @@ fn tls12_gcm_seal_record(plain_bytes: [u8], key_wire: text, salt_wire: text, seq
     val nonce_hex = iv_hex + explicit_nonce_hex
     val record_len = TLS_GCM_EXPLICIT_NONCE_LENGTH + data_len + TLS_AEAD_TAG_LENGTH_V1
     # The AAD carries the plaintext length (AES-GCM appends a 16-byte tag).
-    val aad_hex = build_aead_aad_hex(seq, CONTENT_TYPE_APPLICATION_DATA, TLS_VERSION_1_2, data_len)
+    val aad_hex = build_aead_aad_hex(seq, content_type, TLS_VERSION_1_2, data_len)
     val ct_hex = tls_aes_gcm_encrypt_hex(key_hex, nonce_hex, bytes_to_hex_text(plain_bytes), aad_hex)
 
     var record: [u8] = []
-    record.push(TLS_APPLICATION_DATA_TYPE_V1.to_u8())
+    record.push(content_type.to_u8())
     record.push(TLS_VERSION_MAJOR_V1.to_u8())
     record.push(TLS_VERSION_MINOR_V1.to_u8())
     record.push((record_len / 256).to_u8())
@@ -189,4 +202,5 @@ fn hex_digit(n: i64) -> text:
 
 export TLS12_GCM_MAX_RECORD_PAYLOAD
 export tls12_gcm_open_record, tls12_gcm_seal_record
+export tls12_gcm_open_alert, tls12_gcm_seal_alert
 export build_gcm_explicit_nonce_hex, build_aead_aad_hex
