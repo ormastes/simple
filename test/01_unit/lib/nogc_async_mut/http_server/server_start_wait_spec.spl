@@ -1,0 +1,53 @@
+"""HttpServer.start waits for its workers as long as a loaded host needs.
+
+Row: http_server_start_limit_too_short_2026-12-25."""
+
+use std.spec
+use std.concurrent.channel.{Channel, channel_new}
+use std.http_server.error.{HttpServerError}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{default_server_config}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.concurrent.thread.{thread_join_by_id, thread_sleep, thread_spawn_with_i64_args_id}
+
+fn waiting(channels: [Channel]) -> HttpServer:
+    """A server whose workers run, but have not reported."""
+    var config = default_server_config()
+    config.worker_count = channels.len()
+    var server = HttpServer.new(config)
+    server.status_channels = channels
+    server.worker_started = [for _ in channels: false]
+    server
+
+fn outcome(server: HttpServer) -> text:
+    var s = server
+    match s._await_workers():
+        Ok(_): "ready"
+        Err(HttpServerError.Internal(reason)): reason
+        Err(other): "{other}"
+
+describe "the wait of HttpServer.start for its workers":
+    it "takes a worker that reports after two seconds, and ends with its report":
+        val quick = channel_new()
+        val slow = channel_new()
+        quick.send("ready")
+        val began = current_time_ms()
+        val thread = thread_spawn_with_i64_args_id(2000, 0, \delay, _u: late_report(slow, delay))
+        expect(outcome(waiting([quick, slow]))).to_equal("ready")
+        val took = current_time_ms() - began
+        val _joined = thread_join_by_id(thread)
+        expect(took >= 1900).to_equal(true)
+        expect(took < 20000).to_equal(true)
+
+    it "ends at once when a worker reports a failure":
+        val silent = channel_new()
+        val failed = channel_new()
+        failed.send("failed")
+        val began = current_time_ms()
+        expect(outcome(waiting([silent, failed]))).to_equal("worker initial accept registration failed")
+        expect(current_time_ms() - began < 900).to_equal(true)
+
+fn late_report(channel: Channel, delay: i64) -> i64:
+    thread_sleep(delay)
+    channel.send("ready")
+    0

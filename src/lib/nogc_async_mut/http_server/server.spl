@@ -106,6 +106,9 @@ val MAX_HTTP_SERVER_WORKERS: i64 = 256
 val MAX_HTTP_SERVER_QUEUE_BYTES: i64 = 268435456
 val MAX_HTTP_SERVER_RESULTS: i64 = 1048576
 val MAX_HTTP_SERVER_GENERATION: i64 = 9223372036854775807
+# A worker reports as soon as its thread runs, which takes seconds on a loaded
+# host. The wait ends with the last report, so only a silent worker costs this.
+val WORKER_REPORT_LIMIT_MS: i64 = 30000
 
 var _workers: Dict<i64, Worker> = {}
 var _free_worker_slots: [i64] = []
@@ -372,31 +375,12 @@ class HttpServer:
         self.running = true
         self.supervisor.start()
 
-        val ready_deadline = _http_time_now_ms() + 1000
-        var ready_count = 0
-        var startup_failed = false
-        while ready_count < worker_count and not startup_failed and _http_time_now_ms() < ready_deadline:
-            var ready_index = 0
-            while ready_index < worker_count:
-                if not self.worker_started[ready_index]:
-                    val status: text? = self.status_channels[ready_index].try_recv()
-                    if val status_text = status:
-                        if status_text == "ready":
-                            self.worker_started[ready_index] = true
-                            ready_count = ready_count + 1
-                        elif status_text == "failed":
-                            startup_failed = true
-                ready_index = ready_index + 1
-            if ready_count < worker_count:
-                unsafe(capabilities: [ffi]):
-                    spl_thread_sleep(1)
-        if startup_failed or ready_count != worker_count:
+        val ready = self._await_workers()
+        if ready.is_err():
             self.cancel_requested = true
             self.supervisor.stop()
             self.cleanup_failed_start(self.control_channels)
-            if startup_failed:
-                return Err(HttpServerError.Internal("worker initial accept registration failed"))
-            return Err(HttpServerError.Internal("worker readiness timeout"))
+            return ready
 
         self.bind_identity = self.config.listen_addr
         self.evidence_identity = "bind={self.bind_identity};generation={self.generation};workers={worker_count}"
@@ -415,6 +399,29 @@ class HttpServer:
                 return Err(error)
             Ok(_): pass
 
+        Ok(())
+
+    me _await_workers() -> Result<(), HttpServerError>:
+        """Waits until every worker has reported that it accepts connections."""
+        val deadline = _http_time_now_ms() + WORKER_REPORT_LIMIT_MS
+        var waiting = self.worker_started.len()
+        while waiting > 0:
+            if _http_time_now_ms() >= deadline:
+                return Err(HttpServerError.Internal("worker readiness timeout"))
+            var index = 0
+            while index < self.worker_started.len():
+                if not self.worker_started[index]:
+                    val status: text? = self.status_channels[index].try_recv()
+                    if val status_text = status:
+                        if status_text == "ready":
+                            self.worker_started[index] = true
+                            waiting = waiting - 1
+                        elif status_text == "failed":
+                            return Err(HttpServerError.Internal("worker initial accept registration failed"))
+                index = index + 1
+            if waiting > 0:
+                unsafe(capabilities: [ffi]):
+                    spl_thread_sleep(1)
         Ok(())
 
     me stop():
