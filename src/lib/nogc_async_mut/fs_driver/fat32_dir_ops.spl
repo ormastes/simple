@@ -22,7 +22,7 @@ use std.fs_driver.fat32_consts.{
     FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME
 }
 use std.fs_driver.fat32_dirent.{
-    Fat32DirRecord, fat32_next_record, fat32_entry_cluster, fat32_short_name_field, FAT32_ENTRY_BYTES
+    Fat32DirRecord, fat32_next_entry, fat32_entry_cluster, fat32_short_name_field, FAT32_ENTRY_BYTES
 }
 use std.fs_driver.fat32_parsers.{_split_path}
 
@@ -262,7 +262,7 @@ fn fat32_rmdir(mut core: Fat32Core, path: text) -> Result<(), text>:
         return Err("FAT32 directory entry is damaged")
     val chain = core.follow_chain(record.cluster)?
     val image = core._read_dir_image(chain)?
-    if not fat32_next_record(image, 0).at_end:
+    if not fat32_next_entry(image, 0).at_end:
         return Err("directory not empty")
     _fat32_remove(core, parent, record)
 
@@ -300,11 +300,11 @@ fn _fat32_has_directory(mut core: Fat32Core, parent: u32, cluster: u32) -> Resul
             return Err(read.unwrap_err())
         return Ok(false)
     val image = read.unwrap()
-    var record = fat32_next_record(image, 0)
+    var record = fat32_next_entry(image, 0)
     while not record.at_end:
         if record.cluster == cluster and (record.attr & FAT32_ATTR_DIRECTORY) != 0u8:
             return Ok(true)
-        record = fat32_next_record(image, record.entry_offset + FAT32_ENTRY_BYTES)
+        record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
     Ok(false)
 
 fn _fat32_remove(mut core: Fat32Core, parent: Fat32Parent, record: Fat32DirRecord) -> Result<(), text>:
@@ -539,7 +539,7 @@ fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<Fat32Sear
             complete = false
             continue
         val image = read.unwrap()
-        var record = fat32_next_record(image, 0)
+        var record = fat32_next_entry(image, 0)
         while not record.at_end:
             val marked = (image[record.entry_offset + 12].to_i64() & _FAT32_RENAME_SOURCE) != 0
             if marked or clusters.contains(record.cluster):
@@ -549,7 +549,7 @@ fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<Fat32Sear
             if is_dir and record.cluster >= 2u32 and not visited.contains_key(record.cluster.to_i64()):
                 visited[record.cluster.to_i64()] = true
                 directories.push(record.cluster)
-            record = fat32_next_record(image, record.entry_offset + FAT32_ENTRY_BYTES)
+            record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
     Ok(Fat32Search(entries: found, complete: complete))
 
 fn fat32_finish_cut_renames(mut core: Fat32Core):
@@ -559,7 +559,8 @@ fn fat32_finish_cut_renames(mut core: Fat32Core):
     that is marked as not clean is searched, and only entries that a rename
     marked are changed. A marked entry goes when exactly one other entry has
     the same data; else only its mark goes. An empty file has no data to
-    compare, so it stays.
+    compare, so it stays. When the other entry has no usable name, the marked
+    entry stays with its mark, which delete reads itself.
 
     The volume stays marked as not clean: clusters that no file uses can be left,
     and another system can have damaged it since. Only a disk checker knows. A
@@ -610,6 +611,10 @@ fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entrie
         if source.record.cluster >= 2u32 and entry.record.cluster == source.record.cluster:
             users = users + 1
             if not _fat32_is_rename_source(entry):
+                if entry.record.name == "":
+                    # Nobody can open the data by that name. This name stays, and
+                    # its mark protects the data when it is deleted.
+                    return Ok(())
                 other_directory = entry.directory
                 other_offset = entry.record.entry_offset
     if users == 2 and other_directory >= 2u32:
