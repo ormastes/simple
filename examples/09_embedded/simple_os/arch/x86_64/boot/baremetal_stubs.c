@@ -1589,8 +1589,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     return NIL_VALUE;
 }
 
-#define SIMPLEOS_PANIC_BOUNDS_ONLY
-#include "../../common/boot/baremetal_panic.h"
+#include "../../common/boot/baremetal_index_stop.h"
 
 RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
 {
