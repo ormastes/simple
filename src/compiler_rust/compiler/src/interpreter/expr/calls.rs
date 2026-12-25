@@ -156,6 +156,21 @@ pub(crate) fn refresh_stale_module_global_receiver(env: &mut Env, name: &str) {
     }
 }
 
+/// True when `arg` can be a function or lambda that a builtin method then runs.
+fn may_hold_callable(arg: &Expr, env: &Env) -> bool {
+    match arg {
+        // A function's own name need not be in the frame.
+        Expr::Identifier(name) => env.get(name).map_or(true, |value| {
+            matches!(
+                value,
+                Value::Lambda { .. } | Value::BlockClosure { .. } | Value::Function { .. } | Value::NativeFunction(_)
+            )
+        }),
+        Expr::FieldAccess { .. } | Expr::Index { .. } => true,
+        _ => false,
+    }
+}
+
 fn write_back_identifier_receiver(env: &mut Env, name: &str, value: Value) {
     let owned_binding = if env.is_local(name) {
         None
@@ -333,13 +348,13 @@ pub(super) fn eval_call_expr(
             if let Some(root_name) = receiver_root_identifier(receiver) {
                 refresh_stale_module_global_receiver(env, root_name);
             }
-            // `xs.map(f)` runs a lambda held in a variable without the publish
-            // step of a call. A lambda literal publishes when it is created,
-            // but `f` may be older than this frame's last global write.
+            // `xs.map(f)` runs `f` without the publish step of a call. A lambda
+            // literal publishes when it is created, but a named function or a
+            // stored lambda would read the globals from before this frame's
+            // last writes.
             if env.nonlocal_overlay_len() != 0
-                && args.iter().any(|arg| {
-                    matches!(&arg.value, Expr::Identifier(name) if matches!(env.get(name), Some(Value::Lambda { .. })))
-                })
+                && !crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS.contains(&method.as_str())
+                && args.iter().any(|arg| may_hold_callable(&arg.value, env))
             {
                 crate::interpreter::interpreter_call::publish_before_block_clone(env);
             }
