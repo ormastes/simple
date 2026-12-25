@@ -1,99 +1,170 @@
 #!/bin/sh
-# Fixture test: phase-ladder-step.shs hands over the libunwind.dll of the
-# llvm-mingw toolchain that linked simple.exe (or, for a handoff passed on
-# unchanged, the one next to it), never one that happens to be on PATH.
-# No compiler and no Windows: the "binaries" only carry the import name.
+# Fixture test: on windows-x86_64 every binary the ladder runs has the
+# libunwind.dll of the llvm-mingw toolchain that linked it (or, for a handed-over
+# compiler, the one it came with) next to it BEFORE it is run, so that no check
+# depends on a copy that happens to be on PATH.
+# No compiler and no Windows: the "binaries" are shell scripts that carry the
+# import name and refuse to start without the DLL in their own directory.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-step=$repo/scripts/bootstrap/phase-ladder-step.shs
 fx=$(mktemp -d)
 trap 'rm -rf "$fx"' EXIT
-fail() { echo "FAIL — $*" >&2; [ ! -s "$fx/log" ] || cat "$fx/log" >&2; exit 1; }
+fail() { echo "FAIL — $*" >&2; [ ! -s "$fx/log" ] || tail -30 "$fx/log" >&2; exit 1; }
 checked=0
 ok() { checked=$((checked + 1)); }
 
-mkdir -p "$fx/foreign" "$fx/bin" "$fx/home" "$fx/in"
-printf 'foreign\n' > "$fx/foreign/libunwind.dll"
-printf 'MZ\000libunwind.dll\000' > "$fx/bin/gnu.exe"
-printf 'MZ\000VCRUNTIME140.dll\000' > "$fx/bin/msvc.exe"
-
-# The production emit(), with everything defined just before it.
-sed -n '/^selfhost_threads=/,/^# <compiler> <handoff-dir>/p' "$step" > "$fx/emit.shs"
-grep -q '^emit() {' "$fx/emit.shs" || fail "emit() not found in $step"
-
-# The real toolchains of this host must not leak in.
-unset SIMPLE_LLVM_MINGW_ROOT SIMPLE_MINGW_ROOT GITHUB_OUTPUT
-HOME=$fx/home SIMPLE_TOOLCHAINS_ROOT="$fx/tool chains"
-PATH=$fx/foreign:$PATH
-export HOME SIMPLE_TOOLCHAINS_ROOT PATH
-
-run_emit() { # <platform> <binary>: a fresh climb into $fx/out
-  rm -rf "$fx/out"
-  exe=
-  case $1 in windows-*) exe=.exe ;; esac
-  (cd "$repo" && platform=$1 out_dir=$fx/out exe=$exe \
-    sh -euc '. "$1"; emit 1 "$2" true' emit "$fx/emit.shs" "$2") > "$fx/log" 2>&1
-}
-shipped() { cmp -s "$1" "$fx/out/windows-x86_64-p$2/libunwind.dll"; }
-
-# 1. No toolchain: refuse, name the directories, leave no handoff.
-if run_emit windows-x86_64 "$fx/bin/gnu.exe"; then
-  shipped "$fx/foreign/libunwind.dll" 1 && fail "took the foreign libunwind.dll on PATH"
-  fail "emitted a simple.exe without the libunwind.dll it needs"
-fi
+# The real toolchains and settings of this host must not leak in.
+unset SIMPLE_LLVM_MINGW_ROOT SIMPLE_MINGW_ROOT SIMPLE_WINDOWS_ABI SIMPLE_BOOTSTRAP_COMPILER \
+  SIMPLE_BOOTSTRAP_MIN_PHASE PHASE_LADDER_FIRST_COMPILER PHASE_LADDER_CRASH_CAPTURE_DIR \
+  SIMPLE_ASSET_ROOT GITHUB_OUTPUT GITHUB_ENV
+HOME=$fx/home TMPDIR=$fx/tmp SIMPLE_TOOLCHAINS_ROOT="$fx/tool chains"
+export HOME TMPDIR SIMPLE_TOOLCHAINS_ROOT
 pinned=$(sh "$repo/scripts/setup/bootstrap-prereqs.shs" print-llvm-mingw-root)
 case $pinned in "$SIMPLE_TOOLCHAINS_ROOT"/llvm-mingw-*-ucrt-x86_64) ;; *) fail "unexpected pinned root '$pinned'" ;; esac
-grep -Fq "$pinned/x86_64-w64-mingw32/bin" "$fx/log" || fail "refusal does not name the directories tried"
-[ ! -e "$fx/out/windows-x86_64-p1" ] || fail "a refused binary left a handoff"
+mkdir -p "$HOME" "$TMPDIR" "$pinned/bin" "$pinned/x86_64-w64-mingw32/bin" "$fx/tools" "$fx/foreign"
+printf 'pinned\n' > "$pinned/x86_64-w64-mingw32/bin/libunwind.dll"
+printf 'foreign\n' > "$fx/foreign/libunwind.dll"
+
+cat > "$fx/simple.exe" <<'BIN'
+#!/bin/sh
+# Imports libunwind.dll
+[ -f "$(dirname "$0")/libunwind.dll" ] || { echo "$0: libunwind.dll was not found" >&2; exit 127; }
+[ "${1:-}" = native-build ] || exit 0
+shift
+out= src=
+while [ "$#" -gt 0 ]; do
+  case $1 in -o|--output) out=$2; shift ;; *hello.spl) src=$1 ;; esac
+  shift
+done
+if [ -n "$src" ]; then
+  { sed -n 1,3p "$0"; printf 'echo "%s"\n' "$(sed -n 's/.*print "\(.*\)"/\1/p' "$src")"; } > "$out"
+else
+  cp "$0" "$out"
+fi
+chmod +x "$out"
+BIN
+chmod +x "$fx/simple.exe"
+printf '#!/bin/sh\nexit 1\n' > "$fx/tools/gh"   # no network
+# Stand-ins for the Windows-only parts of the hello check.
+printf '#!/bin/sh\nfor last; do :; done\nprintf "%%s\\n" "$last"\n' > "$fx/tools/cygpath"
+cat > "$fx/tools/python" <<'PY'
+#!/bin/sh
+[ "$1" != -c ] || exit 0
+for arg; do case $arg in --output-parent=*) dir=${arg#*=} ;; --helper-sha256=*) sha=${arg#*=} ;; esac; prog=$arg; done
+"$prog" > "$dir/combined-stdout-stderr.log" 2>&1 || exit 1
+log=$(sha256sum "$dir/combined-stdout-stderr.log")
+{
+  printf '%s\n' schema=simple-bounded-process-log-v1 status=complete reason=child-exit raw_status=0 \
+    native_exit_status=0 cleanup_status=not-needed cleanup_wait_code=not-observed \
+    cleanup_last_error=not-observed bound_raw_status=not-observed process_group=windows-job \
+    termination=job-terminate combined_stream=stdout-stderr artifact_limit=none \
+    root_exit_policy=wait-job job_remnants_terminated=no log_leaf=combined-stdout-stderr.log \
+    max_bytes=1048576 timeout_seconds=60 term_grace_seconds=5
+  echo "helper_sha256=$sha"
+  echo "log_sha256=${log%% *}"
+  echo "bytes_captured=$(wc -c < "$dir/combined-stdout-stderr.log" | tr -d ' ')"
+} > "$dir/native-exit.env"
+PY
+chmod +x "$fx/tools/gh" "$fx/tools/cygpath" "$fx/tools/python"
+
+# 1. The whole ladder step, phase 1 -> phase 2, with production scripts.
+work=$fx/work
+handoff=$work/in/windows-x86_64-p1
+mkdir -p "$handoff" "$work/config"
+ln -s "$repo/scripts" "$work/scripts"
+cp "$repo/config/bootstrap.sdn" "$work/config/"
+git -C "$work" init -q
+cp "$fx/simple.exe" "$handoff/simple.exe"
+echo 1 > "$handoff/PHASE"
+printf 'handed-over\n' > "$handoff/libunwind.dll"
+ladder() { # [<platform>]
+  (cd "$work" && PATH="$fx/tools:$fx/foreign:$PATH" PHASE_LADDER_ESSENTIALS_FROM=2 \
+    sh scripts/bootstrap/phase-ladder-step.shs "${1:-windows-x86_64}" in out 2) > "$fx/log" 2>&1
+}
+ladder || fail "a check could not start its binary without a libunwind.dll on PATH"
+same() { cmp -s "$1" "$2/libunwind.dll" || fail "wrong or missing libunwind.dll in $2"; }
+same "$handoff/libunwind.dll" "$work/build/bootstrap/stage1"
+for dir in build/bootstrap/stage2 build/ladder/evidence/hello out/windows-x86_64-p2; do
+  same "$pinned/x86_64-w64-mingw32/bin/libunwind.dll" "$work/$dir"
+done
+grep -Fxq simple_cli=ok "$work/out/windows-x86_64-p2/essentials/STATUS" || fail "simple_cli did not start"
 ok
 
-# 2. The pinned install directory, target directory before the host's bin/.
-mkdir -p "$pinned/bin"
-printf 'pinned-bin\n' > "$pinned/bin/libunwind.dll"
-run_emit windows-x86_64 "$fx/bin/gnu.exe" || fail "bin/ of the pinned toolchain not accepted"
-shipped "$pinned/bin/libunwind.dll" 1 || fail "did not take bin/ of the pinned toolchain"
-mkdir -p "$pinned/x86_64-w64-mingw32/bin"
-printf 'pinned-target\n' > "$pinned/x86_64-w64-mingw32/bin/libunwind.dll"
-run_emit windows-x86_64 "$fx/bin/gnu.exe" || fail "pinned toolchain not accepted"
-shipped "$pinned/x86_64-w64-mingw32/bin/libunwind.dll" 1 || fail "did not take the pinned toolchain's x86_64 DLL"
+# 2. A handed-over compiler without its DLL is refused by name, not run.
+rm -rf "$work/build" "$work/out" "$handoff/libunwind.dll"
+if ladder; then fail "climbed from a handoff that came without its libunwind.dll"; fi
+grep -Fq "needs libunwind.dll" "$fx/log" || fail "the refusal does not say what is missing"
 ok
 
-# 3. SIMPLE_LLVM_MINGW_ROOT wins, and never falls through to the pinned one.
-SIMPLE_LLVM_MINGW_ROOT=$fx/own
-export SIMPLE_LLVM_MINGW_ROOT
-if run_emit windows-x86_64 "$fx/bin/gnu.exe"; then fail "fell through from SIMPLE_LLVM_MINGW_ROOT"; fi
-mkdir -p "$fx/own/x86_64-w64-mingw32/bin"
-printf 'own\n' > "$fx/own/x86_64-w64-mingw32/bin/libunwind.dll"
-run_emit windows-x86_64 "$fx/bin/gnu.exe" || fail "SIMPLE_LLVM_MINGW_ROOT not accepted"
-shipped "$fx/own/x86_64-w64-mingw32/bin/libunwind.dll" 1 || fail "did not take SIMPLE_LLVM_MINGW_ROOT's DLL"
-ok
-
-# 4. Re-emit (the real script on a finished phase 4): the DLL next to the
-#    handed-over simple.exe, neither the toolchain's nor the one on PATH.
-handoff=$fx/in/windows-x86_64-p4
-mkdir -p "$handoff/essentials" "$fx/work"
-cp "$fx/bin/gnu.exe" "$handoff/simple.exe"
+# 3. Re-emit of a finished phase 4 passes on the DLL that came with it.
+rm -rf "$work/build" "$work/out" "$work/in"
+handoff=$work/in/windows-x86_64-p4
+mkdir -p "$handoff/essentials"
+cp "$fx/simple.exe" "$handoff/simple.exe"
 echo 4 > "$handoff/PHASE"
 echo simple_cli=ok > "$handoff/essentials/STATUS"
-reemit() {
-  rm -rf "$fx/out"
-  (cd "$fx/work" && sh "$step" windows-x86_64 "$fx/in" "$fx/out") > "$fx/log" 2>&1
-}
-if reemit; then fail "re-emitted a simple.exe that came without its libunwind.dll"; fi
-grep -Fq "$handoff" "$fx/log" || fail "re-emit refusal does not name the handoff directory"
+if ladder; then fail "re-emitted a simple.exe that came without its libunwind.dll"; fi
+grep -Fq "  in/windows-x86_64-p4" "$fx/log" || fail "the refusal does not name the handoff directory"
+[ ! -e "$work/out/windows-x86_64-p4" ] || fail "a refused binary left a handoff"
 printf 'handed-over\n' > "$handoff/libunwind.dll"
-reemit || fail "re-emit refused a complete handoff"
-shipped "$handoff/libunwind.dll" 4 || fail "re-emit did not pass on the handed-over libunwind.dll"
+ladder || fail "re-emit refused a complete handoff"
+same "$handoff/libunwind.dll" "$work/out/windows-x86_64-p4"
 ok
 
-# 5. Binaries that do not need it pass without any toolchain.
+# 4. Where the DLL comes from: SIMPLE_LLVM_MINGW_ROOT, else the pinned install;
+#    the target directory before the host's bin/; never PATH.
+place() { # <binary>
+  rm -rf "$fx/placed" && mkdir "$fx/placed" && cp "$1" "$fx/placed/simple.exe"
+  PATH="$fx/foreign:$PATH" sh "$repo/scripts/bootstrap/lib/place-libunwind.shs" "$fx/placed/simple.exe" > "$fx/log" 2>&1
+}
+printf 'pinned-bin\n' > "$pinned/bin/libunwind.dll"
+place "$fx/simple.exe" || fail "pinned toolchain not accepted"
+same "$pinned/x86_64-w64-mingw32/bin/libunwind.dll" "$fx/placed"
+rm "$pinned/x86_64-w64-mingw32/bin/libunwind.dll"
+place "$fx/simple.exe" || fail "bin/ of the pinned toolchain not accepted"
+same "$pinned/bin/libunwind.dll" "$fx/placed"
+SIMPLE_LLVM_MINGW_ROOT=$fx/own
+export SIMPLE_LLVM_MINGW_ROOT
+if place "$fx/simple.exe"; then fail "fell through from SIMPLE_LLVM_MINGW_ROOT to $(cat "$fx/placed/libunwind.dll")"; fi
+grep -Fq "$fx/own/x86_64-w64-mingw32/bin" "$fx/log" || fail "refusal does not name the directories tried"
+mkdir -p "$fx/own/bin"
+printf 'own\n' > "$fx/own/bin/libunwind.dll"
+place "$fx/simple.exe" || fail "SIMPLE_LLVM_MINGW_ROOT not accepted"
+same "$fx/own/bin/libunwind.dll" "$fx/placed"
+ok
+
+# 5. Without a toolchain a binary that imports it is refused, with the directories
+#    tried; one that does not, or of another platform, passes and gets no DLL.
 unset SIMPLE_LLVM_MINGW_ROOT
 SIMPLE_TOOLCHAINS_ROOT=$fx/none
-for case in windows-x86_64:msvc windows-x86_64-msvc:msvc linux-x86_64:gnu; do
+if place "$fx/simple.exe"; then fail "accepted without a toolchain: $(cat "$fx/placed/libunwind.dll")"; fi
+grep -Fq "$fx/none/${pinned##*/}/x86_64-w64-mingw32/bin" "$fx/log" || fail "refusal does not name the pinned directories"
+ok
+printf 'MZ\000VCRUNTIME140.dll\000' > "$fx/msvc.exe"
+place "$fx/msvc.exe" || fail "an MSVC binary must not need libunwind.dll"
+[ ! -e "$fx/placed/libunwind.dll" ] || fail "an MSVC binary was given a libunwind.dll"
+ok
+for case in windows-x86_64:msvc.exe windows-x86_64-msvc:msvc.exe linux-x86_64:simple.exe; do
   platform=${case%%:*}
-  run_emit "$platform" "$fx/bin/${case#*:}.exe" || fail "$case must not need libunwind.dll"
-  [ ! -e "$fx/out/$platform-p1/libunwind.dll" ] || fail "$case was given a libunwind.dll"
+  exe=
+  case $platform in windows-*) exe=.exe ;; esac
+  rm -rf "$work/build" "$work/out" "$work/in"
+  handoff=$work/in/$platform-p4
+  mkdir -p "$handoff/essentials"
+  cp "$fx/${case#*:}" "$handoff/simple$exe"
+  echo 4 > "$handoff/PHASE"
+  echo simple_cli=ok > "$handoff/essentials/STATUS"
+  ladder "$platform" || fail "$case must not need libunwind.dll"
+  cmp -s "$handoff/simple$exe" "$work/out/$platform-p4/simple$exe" || fail "$case was not handed over"
+  [ ! -e "$work/out/$platform-p4/libunwind.dll" ] || fail "$case was given a libunwind.dll"
   ok
 done
+
+# 6. A binary that is not there is an error, not "does not import the DLL".
+if sh "$repo/scripts/bootstrap/lib/place-libunwind.shs" "$fx/absent.exe" > "$fx/log" 2>&1; then
+  fail "a missing binary was accepted"
+fi
+grep -Fq "cannot read $fx/absent.exe" "$fx/log" || fail "the refusal does not name the missing binary"
+ok
 
 echo "PASS — $checked phase-ladder libunwind.dll case(s) checked (fixtures only, nothing ran on Windows)"
