@@ -1004,6 +1004,13 @@ EOF
     _overall_fail=1
   fi
 
+  _smf_run_waiver="none"
+  _qualification_exceptions="none"
+  if [ "$_without_smf_run" -eq 1 ]; then
+    _smf_run_waiver="without-smf-run"
+    _qualification_exceptions="without-smf-run"
+  fi
+
   cat > "$_out_abs/qualification_summary.sdn" <<EOF
 schema: simple-sdk-qualification-summary/1
 platform: $_platform
@@ -1017,6 +1024,8 @@ byte_length: $(host_stat_size "$_archive")
 source_revision: $_source_revision
 producer_digest: $_producer_digest
 environment: $_env_name
+smf_run_waiver: $_smf_run_waiver
+exceptions: $_qualification_exceptions
 gates_passed: ${_pass_count:-0}
 gates_failed: ${_fail_count:-0}
 state: $_status
@@ -1313,6 +1322,13 @@ run_selftest() {
   }
   grep -Fq 'route: relocated-standalone-spm' "$_st_tmp/out_good/receipts.sdn"
   grep -Fq 'relocated SPM identity: spm 1.0.0' "$_st_tmp/out_good/logs/spm_install.log"
+  [ -f "$_st_tmp/out_good/qualification_summary.sdn" ] || { echo "SELFTEST FAIL: missing qualification_summary.sdn" >&2; exit 1; }
+  grep -Fq 'smf_run_waiver: none' "$_st_tmp/out_good/qualification_summary.sdn" || {
+    echo "SELFTEST FAIL: non-waived qualification_summary.sdn missing smf_run_waiver: none" >&2; exit 1;
+  }
+  grep -Fq 'exceptions: none' "$_st_tmp/out_good/qualification_summary.sdn" || {
+    echo "SELFTEST FAIL: non-waived qualification_summary.sdn missing exceptions: none" >&2; exit 1;
+  }
 
   build_mock_sdk_archive "$_st_tmp/embedded_spm" "1.0.0-rc.77" "linux-x86_64" "$_sha" "embedded_spm"
   _spk_embedded="$_st_tmp/embedded_spm/pkg_out/$(basename "$_spk")"
@@ -1382,9 +1398,20 @@ run_selftest() {
       --source-revision "$_sha" --producer-digest "$_prod" --require-standalone-spm $_fl_sm --out-dir "$_d_sm/out" >/dev/null 2>&1 || _rc_sm=$?
     [ "$_rc_sm" -eq "$4" ] || { echo "SELFTEST FAIL: smf-run case '$_sm' exited $_rc_sm" >&2; exit 1; }
     case $4 in
-      0) grep -Fq 'route: self-hosted-native-and-interp-without-smf-run' "$_d_sm/out/receipts.sdn" ;;
-      1) [ "$(grep -c 'result: fail' "$_d_sm/out/receipts.sdn")" -eq 1 ] && grep -Eq '^FAIL: .*smf[-_]run' "$_d_sm/out/logs/native_interp_loader.log" ;;
-      2) [ ! -e "$_d_sm/out/receipts.sdn" ] ;;
+      0) grep -Fq 'route: self-hosted-native-and-interp-without-smf-run' "$_d_sm/out/receipts.sdn" &&
+         grep -Fq 'smf_run_waiver: without-smf-run' "$_d_sm/out/qualification_summary.sdn" &&
+         grep -Fq 'exceptions: without-smf-run' "$_d_sm/out/qualification_summary.sdn" &&
+         grep -Fq 'state: qualified' "$_d_sm/out/qualification_summary.sdn" ;;
+      1) [ "$(grep -c 'result: fail' "$_d_sm/out/receipts.sdn")" -eq 1 ] &&
+         grep -Eq '^FAIL: .*smf[-_]run' "$_d_sm/out/logs/native_interp_loader.log" &&
+         { if [ "$3" = 1 ]; then
+             grep -Fq 'smf_run_waiver: without-smf-run' "$_d_sm/out/qualification_summary.sdn" &&
+             grep -Fq 'exceptions: without-smf-run' "$_d_sm/out/qualification_summary.sdn"
+           else
+             grep -Fq 'smf_run_waiver: none' "$_d_sm/out/qualification_summary.sdn" &&
+             grep -Fq 'exceptions: none' "$_d_sm/out/qualification_summary.sdn"
+           fi; } ;;
+      2) [ ! -e "$_d_sm/out/receipts.sdn" ] && [ ! -e "$_d_sm/out/qualification_summary.sdn" ] ;;
     esac || { echo "SELFTEST FAIL: smf-run case '$_sm' has the wrong evidence" >&2; exit 1; }
   done
   for _wv in 1.0.0-rc.1:--without-smf-run 1.0.0-rc.2:--without-smf-run 1.0.0-rc.3: 1.0.0-rc.20: 1.0.0:; do
