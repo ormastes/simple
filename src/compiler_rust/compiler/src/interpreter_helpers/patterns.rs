@@ -1888,19 +1888,6 @@ fn handle_method_call_with_self_update_inner(
                         ctx,
                     ));
                 }
-                if place.projections.is_empty()
-                    && ARRAY_MUTATING_METHODS.contains(&method.as_str())
-                    && CONST_NAMES.with(|cell| cell.borrow().contains(&place.root))
-                {
-                    let ctx = ErrorContext::new().with_code(codes::INVALID_ASSIGNMENT);
-                    return Err(CompileError::semantic_with_context(
-                        format!(
-                            "cannot call mutating method '{}' on immutable byte array '{}'",
-                            method, place.root
-                        ),
-                        ctx,
-                    ));
-                }
                 let (result, updated_self) = evaluate_method_call_with_self_update(
                     receiver,
                     method,
@@ -2067,21 +2054,6 @@ fn handle_method_call_with_self_update_inner(
             }
             if let Some(Value::Array(_)) = env.get(obj_name) {
                 if ARRAY_MUTATING_METHODS.contains(&method.as_str()) {
-                    // Check if variable is mutable
-                    let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(obj_name));
-                    if is_const {
-                        let ctx = ErrorContext::new()
-                            .with_code(codes::INVALID_ASSIGNMENT)
-                            .with_help(format!("consider using '{obj_name}_' for a mutable variable"));
-                        return Err(CompileError::semantic_with_context(
-                            format!(
-                                "cannot call mutating method '{}' on immutable array '{}'",
-                                method, obj_name
-                            ),
-                            ctx,
-                        ));
-                    }
-
                     // `write_span(src, dst_off, src_off, count)` — bulk in-place span copy.
                     // Handled before the generic item/idx/second plumbing because it takes
                     // FOUR arguments. Same ownership-gated `Arc::make_mut` discipline as the
@@ -2268,20 +2240,6 @@ fn handle_method_call_with_self_update_inner(
             // an aliased binding gets an isolated COW copy.
             if let Some(Value::ByteArray(_)) = env.get(obj_name) {
                 if ARRAY_MUTATING_METHODS.contains(&method.as_str()) {
-                    let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(obj_name));
-                    if is_const {
-                        let ctx = ErrorContext::new()
-                            .with_code(codes::INVALID_ASSIGNMENT)
-                            .with_help(format!("consider using '{obj_name}_' for a mutable variable"));
-                        return Err(CompileError::semantic_with_context(
-                            format!(
-                                "cannot call mutating method '{}' on immutable byte array '{}'",
-                                method, obj_name
-                            ),
-                            ctx,
-                        ));
-                    }
-
                     // `fill_span` on a packed binding: the secure-memory owner's
                     // wipe of a `mut bytes: [u8]` parameter lands here. The fill
                     // runs on the binding's exclusive storage (`Arc::make_mut`)
@@ -2509,19 +2467,6 @@ fn handle_method_call_with_self_update_inner(
                 let member_call = dict_member_is_callable(dict_recv, method);
                 let dict_mutating = ["set", "insert", "remove", "delete", "merge", "extend", "clear"];
                 if !member_call && dict_mutating.contains(&method.as_str()) {
-                    let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(obj_name));
-                    if is_const {
-                        let ctx = ErrorContext::new()
-                            .with_code(codes::INVALID_ASSIGNMENT)
-                            .with_help(format!("consider using '{obj_name}_' for a mutable variable"));
-                        return Err(CompileError::semantic_with_context(
-                            format!(
-                                "cannot call mutating method '{}' on immutable dict '{}'",
-                                method, obj_name
-                            ),
-                            ctx,
-                        ));
-                    }
                     // Evaluate the method's argument(s) exactly ONCE, up front, exactly as
                     // the array fast path above does: the values are consumed by the single
                     // mutation call below, so an aliased dict is never double-evaluated.
