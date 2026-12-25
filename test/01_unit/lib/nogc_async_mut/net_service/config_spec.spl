@@ -7,7 +7,9 @@ Audience: authors of SimpleOS services built on std.nogc_async_mut.net_service.
 # @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
 
 use std.spec.*
-use std.nogc_async_mut.net_service.policy.{SvcConfig, svc_config_parse, svc_config_load}
+use std.io_runtime.{file_write, file_delete, getpid}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.policy.{SvcConfig, svc_config_parse, svc_config_load, svc_config_load_with}
 
 val GOOD: text = "listen: [\"127.0.0.1:2121\"]\nstate_dir: \"/var/lib/ftpd\"\ntls:\n  cert: \"/c.pem\"\n  key: \"/k.pem\"\n  required: true\nlimits:\n  max_connections: 9\nauth:\n  accounts: \"/etc/simple/accounts.sdn\"\naudit:\n  path: \"/var/log/a.log\"\npassive_ports: \"5000-5010\"\n"
 
@@ -40,10 +42,23 @@ describe "svc_config_parse":
         expect(error_of("listen: \"a:1\"\n")).to_equal("key listen must be a list of strings")
         expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_connections: \"9\"\n")).to_equal("key limits.max_connections must be an integer")
         expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_connections: 0\n")).to_equal("key limits.max_connections must be positive")
+        expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_send_queue_bytes: 65535\n")).to_equal("key limits.max_send_queue_bytes is 65535, must be at least 65536")
 
     it "refuses a missing listener and half a key pair":
         expect(error_of("state_dir: \"/x\"\n")).to_equal("missing key listen")
         expect(error_of("listen: [\"a:1\"]\ntls:\n  cert: \"/c\"\n")).to_equal("keys tls.cert and tls.key must be set together")
+
+    it "keeps the limits of the service for keys that the file does not set":
+        val path = "/tmp/svc_config_spec_{getpid()}.sdn"
+        var own = svc_limits_default()
+        own.max_send_queue_bytes = 131072
+        var seen: [i64] = []
+        for section in ["", "limits:\n  max_connections: 9\n", "limits:\n  max_send_queue_bytes: 65536\n"]:
+            file_write(path, "listen: [\"a:1\"]\n" + section)
+            seen.push(svc_config_load_with(path, [], own).unwrap().limits.max_send_queue_bytes)
+        seen.push(svc_config_load(path, []).unwrap().limits.max_send_queue_bytes)
+        file_delete(path)
+        expect(seen).to_equal([131072, 131072, 65536, 65536])
 
     it "reports a missing file":
         match svc_config_load("/nonexistent/ftpd.sdn", []):

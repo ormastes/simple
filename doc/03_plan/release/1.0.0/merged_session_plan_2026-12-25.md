@@ -7,6 +7,45 @@ active (the other five inspected sessions have `/goal` set: Phase 3 build peer
 `1609577`, Subsystem Plan 4 `1711306`, SimpleOS/seed peer `1857306`, PR-landing
 peer `2368206`, and bug/todo lane `3072833`).
 
+## Progress update (25 December 2026, Batches 1–3)
+
+All actionable non-overlapping items from both non-`/goal` sessions have been
+completed and landed. This section supersedes older statuses below.
+
+### Landed PRs
+
+| Repo | PR | Merge SHA | Summary |
+| --- | --- | --- | --- |
+| `ormastes/simple` | `#20699` | `73231084395` | Added this merged session plan document. |
+| `ormastes/simple` | `#20700` | `c7616aaa6c0` | Session A: generic-class dict `f64`/`f32` `T?` decode fix (`compiler_mir` `2.109.0`, `7/7` new spec, `24/24` related MIR specs, `131/131` local tier). Updated `native_generic_class_dict_get_float_or_record_2026-12-25.sdn` (remains `open` for remaining shapes) and added `native_generic_class_method_some_of_local_times_eight_2026-12-25.sdn`. |
+| `ormastes/simple-os` | `#300` | `b546999e` | Session B: replaced the two remaining `== nil` optional checks in `kernel/ipc/syscall_device_bar.spl` with `not .is_some()` (CI green). |
+| `ormastes/simple` | `#20702` | `6e67748a0df` | Session B: byte-identical frozen backport of `simple-os#300` (`Allow-Frozen-Legacy-Update: simple-os`, specs `5/5` and `1/1`). |
+| `ormastes/simple` | `#20701` | `9361c0b2246` | Tracking hygiene: repaired corrupted 235-char `bug_investigation_logs` in `native_int_into_f64_enum_payload_refused_2026-12-24.sdn` and closed `generic_decode_count_specs_red_on_release_2026-12-24.sdn` with verified receipts (`79/79` pass on `linux_aarch64` seed). |
+| `ormastes/simple` | `#20706` | `3f013313edd` | Session A: extended Result payload record check strictly in `mir_lowering_stmts.spl` to plain field, array-element, and dict-value assignments (`compiler_mir` `2.110.0`, `43/43` specs pass; `native_result_of_another_record_through_field_list_arg_return_2026-12-25.sdn` kept `open` for remaining call-arg/return/if-arm/namesake cases). |
+| `ormastes/simple-os` | `#306` | `2d5fe473` | Session B: call `release_task_devices` after all 11 `exit_task_by_id` sites in `arm32`, `arm64`, `riscv32`, `riscv64`, and `x86_32` spawn loaders, matching `x86_64_fs_exec_spawn.spl`. |
+| `ormastes/simple` | `#20708` | `449f9d3c84e` | Session B: byte-identical frozen backport of `simple-os#306` (`Allow-Frozen-Legacy-Update: simple-os`, `arm64_fs_exec_launch_capability_spec.spl` `5/5`; `riscv64_fs_exec_spawn_spec.spl` `0/1` identical on base). |
+| `ormastes/simple` | `#20713` | `eea73555e25` | Session A: recover concrete `TupleLit` payload witness in `untyped_result_ctor_payload_witness` (`switch_operators_calls.spl`, body-only change, no pack bump). `native_untyped_result_f32_tuple_payload_exits_97_2026-12-25.sdn` moved to `verification_pending` (`4/4` new spec, `2/4` failed with exit 97 on base; `46/46` specs pass). |
+
+### Resolved / closed-out without code changes
+
+- **Already-tracked Session B bug rows:** `simpleos_x86_64_server_start_missing_methods_2026-12-24.sdn` (`create_user_task_from_bytes_with_args_pid`) and `seed_match_arm_named_constant_takes_every_value_2026-12-25.sdn` (seed `match` on imported constants) already exist on `release/1.0.0`.
+- **Four pointer helpers visibility parity:** kept private and baselined in frozen `src/os` (`scripts/check/private_import_baseline.txt`). Exporting them as `pub fn` is blocked by `push-primitive-api-added` (10 bare primitive findings), and adding `@allow(primitive_api)` churn across both repos just to shrink 4 baseline lines was declined.
+- **Scratch worktree cleanup:** clean superseded worktrees `fx` (already merged in `#20346`, branch deleted) and `old` were removed; `bw` (modified local boot harness) was left untouched.
+
+### Remaining items (genuinely gated on peer, external, or owner dependencies)
+
+- **Peer `1609577` (`58ef0afdd37` and group I `27df63463d5` not yet merged on `release/1.0.0`):**
+  - `native_generic_class_method_some_of_local_times_eight_2026-12-25` (build on `58ef0afdd37` once landed)
+  - remaining cases of `native_generic_class_dict_get_float_or_record_2026-12-25` (records, direct `T` float/text returns, `u64`)
+  - remaining cases of `native_result_of_another_record_through_field_list_arg_return_2026-12-25` (call argument, return, untyped `if` arm, untyped var, cross-module namesakes)
+  - `native_generic_result_merge_leftovers_2026-12-24` cases (2) and (6)
+  - `native_int_into_f64_enum_payload_refused_2026-12-24` (log repaired; code fix touches `method_calls_literals.spl` + HIR interpreter)
+  - `work/rel100-array-lent-arg-20261224` (handed over to peer `1609577` after Stage 2 comparison)
+- **Decisions 29 & 43 / Memory model M6:** held `work/rel100-record-bind2-20261224` and `native_returned_array_param_aliases_caller`.
+- **Admitted compiler / cross-host CI:** Wave 3B `verification_pending` compiler rows (including `native_untyped_result_f32_tuple_payload_exits_97_2026-12-25`) await a newly admitted Phase 3 compiler containing the fixes; Wave 3C rows strictly await real cross-host/CI receipts.
+- **SimpleOS boot verification & wiki:** `simple#20540` boot test with newly deployed seed; full desktop QEMU boot (wait for peer `1857306`'s post-`#20577` compositor theme-heap fix); wiki note on fd-table selection around a turn.
+- **Owner approval (disk space):** deleting `$HOME/dev/shm-moved-20261224` (57 GB), `$HOME/.cache/simple-cargo` (26 GB), `$HOME/dev/p4clean-lane-20261201` (15 GB), `$HOME/dev/plans/handover_perf_followups_20261211/cargo-target-rel100-step2b` (127 GB).
+
 ## Session inventory
 
 | Session | ID (lineage) | PID / tmux | Original plans | Stop reason & state |
