@@ -1,0 +1,100 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A top-level function defined twice is reported with both places
+
+Reproducer for `duplicate_top_level_function_lane_divergence_2026-12-22`: two
+functions of one module with the same name and the same parameter types were
+both accepted without a message; the interpreter called the first, a native
+build the last.
+
+It is a warning for now. `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` refuses it.
+
+Accepted and pinned here: other parameter types, `@when` / `@cfg` variants, a
+forward declaration or an `extern fn` beside a definition, nested functions of
+one name, and a method with the name of a function.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set, platform_name, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+val PROBE = "test/fixtures/compiler/duplicate_function/parse_probe.spl"
+val FIXTURES = "test/fixtures/repro/rel100_c21f_b/"
+
+fn df_errors(source: text) -> text:
+    """Parser errors of the module in error mode, joined; "" when it is accepted."""
+    val _before = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "error")
+    val _module = parse_full_frontend(source, "src/df.spl", "df", Logger(level: 0))
+    val _after = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "")
+    if parser_has_errors(): parser_get_errors().join("; ") else: ""
+
+# What a separate process prints when it parses the fixture.
+fn df_printed(level: text, fixture: text) -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    val simple = if configured == "": "bin/simple" else: configured
+    val (out, err, code) = process_run_timeout("env", ["SIMPLE_LIB=src", "SIMPLE_DUPLICATE_FUNCTION_CHECK=" + level, simple, "run", PROBE, FIXTURES + fixture], 300000)
+    "exit={code}\n{out}{err}"
+
+describe "a top-level function defined twice":
+    it "names both places":
+        val errors = df_errors("fn pick(code: i64) -> i64:\n    1\n\nfn other() -> i64:\n    0\n\nfn pick(code: i64) -> i64:\n    2\n")
+        expect(errors).to_contain("function `pick` is defined twice")
+        expect(errors).to_contain("src/df.spl:1 and src/df.spl:7")
+
+    it "is found when only the parameter names or the return types differ":
+        expect(df_errors("fn pick(a: i64) -> i64:\n    1\n\nfn pick(b: i64) -> text:\n    \"2\"\n")).to_contain("src/df.spl:1 and src/df.spl:4")
+
+    it "is found without parameters and with generic parameter types":
+        expect(df_errors("fn a() -> i64:\n    1\n\nfn a() -> i64:\n    2\n")).to_contain("`a` is defined twice")
+        expect(df_errors("fn b(xs: Dict<text, [i64]>) -> i64:\n    1\n\nfn b(xs: Dict<text, [i64]>) -> i64:\n    2\n")).to_contain("`b` is defined twice")
+
+    it "is found when both definitions stand on one line":
+        expect(df_errors("fn o() -> i64: 1\nfn o() -> i64: 2\n")).to_contain("src/df.spl:1 and src/df.spl:2")
+
+    it "is found behind an overload and a forward declaration":
+        val errors = df_errors("fn c(a: i64) -> i64\n\nfn c(a: i64) -> i64:\n    1\n\nfn c(a: text) -> i64:\n    2\n\nfn c(a: i64) -> i64:\n    3\n")
+        expect(errors).to_contain("src/df.spl:3 and src/df.spl:9")
+        expect(errors.split("is defined twice").len()).to_equal(2)
+
+    it "is reported once for each further definition":
+        val errors = df_errors("fn d() -> i64:\n    1\n\nfn d() -> i64:\n    2\n\nfn d() -> i64:\n    3\n")
+        expect(errors.split("is defined twice").len()).to_equal(3)
+
+    it "is a printed warning by default and the file is accepted":
+        val printed = df_printed("", "duplicate_function.spl")
+        expect(printed).to_contain("exit=0")
+        expect(printed).to_contain("accepted")
+        expect(printed).to_contain("warning: function `pick` is defined twice")
+        expect(printed).to_contain("duplicate_function.spl:1 and " + FIXTURES + "duplicate_function.spl:4")
+
+    it "is an error on request":
+        expect(df_printed("error", "duplicate_function.spl")).to_contain("refused")
+
+describe "functions that are not duplicates":
+    it "accepts other parameter types and another parameter count":
+        expect(df_errors("fn a(v: i64) -> i64:\n    1\n\nfn a(v: text) -> i64:\n    2\n\nfn a(v: i64, w: i64) -> i64:\n    3\n\nfn a(v: [i64]) -> i64:\n    4\n\nfn a(v: i64?) -> i64:\n    5\n")).to_equal("")
+
+    it "accepts @when and @cfg variants":
+        expect(df_errors("@when(os=\"linux\"):\nfn w() -> i64:\n    1\n@else:\nfn w() -> i64:\n    2\n@end\n")).to_equal("")
+        expect(df_errors("@cfg(os = \"linux\")\nfn w() -> i64:\n    1\n\n@cfg(not(os = \"linux\"))\nfn w() -> i64:\n    2\n")).to_equal("")
+
+    it "does not compare with a definition for another platform":
+        for guard in ["@cfg(os = \"linux\")", "@cfg(not(os = \"linux\"))"]:
+            val errors = df_errors(guard + "\nfn p(a: i64) -> i64:\n    1\n\nfn p(a: text) -> i64:\n    2\n\nfn p(a: i64) -> i64:\n    3\n")
+            val selected = (guard == "@cfg(os = \"linux\")") == (platform_name() == "linux")
+            expect(errors.contains("is defined twice")).to_equal(selected)
+
+    it "accepts a forward declaration before or after the definition":
+        expect(df_errors("fn f(a: i64) -> i64\n\nfn f(a: i64) -> i64:\n    1\n")).to_equal("")
+        expect(df_errors("fn f(a: i64) -> i64:\n    1\n\npub fn f(a: i64) -> i64\n")).to_equal("")
+
+    it "accepts an extern fn beside a definition":
+        expect(df_errors("extern fn e(a: i64) -> i64\n\nfn e(a: i64) -> i64:\n    1\n")).to_equal("")
+        expect(df_errors("fn e(a: i64) -> i64:\n    1\n\nextern fn e(a: i64) -> i64\n")).to_equal("")
+
+    it "accepts nested functions of one name and a method with the name of a function":
+        expect(df_errors("fn a() -> i64:\n    fn n() -> i64:\n        1\n    n()\n\nfn b() -> i64:\n    fn n() -> i64:\n        2\n    n()\n")).to_equal("")
+        expect(df_errors("class Q:\n    v: i64\n    fn get() -> i64:\n        1\n\nfn get() -> i64:\n    2\n")).to_equal("")
