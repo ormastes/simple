@@ -225,9 +225,16 @@ landing run read them there. The difference is whose scripts run:
 The row list always comes from the base, so a PR cannot drop a row for itself.
 The limit of tier `job`: it catches a checker that the PR broke, not one that
 the PR weakened for itself. Choose the tier by that rule. A new row first runs
-on the PR after the one that adds it. Checks that need the data of the PR event
-(seals of the merge, size of the merged tree, traceability, changed guide
-links) are steps of the workflow and not rows.
+on the PR after the one that adds it. Taking a row out needs two landings,
+first the row and then its script, because the base's list still names it.
+Checks that need the data of the PR event (seals of the merge, size of the
+merged tree, traceability, changed guide links) are steps of the workflow and
+not rows.
+
+Four groups in tier `job` judge the product and still run the PR's copy: the C
+kernels of Engine2D, the ROCm provider, the end of a guarded child when its
+parent dies, and the bootstrap scripts. Checker and code change together there,
+and the base's copy would refuse such a PR.
 
 ```bash
 sh scripts/check/run-gate-tier.shs --tier job --range BASE..HEAD --ref HEAD --base BASE --manifest-rev HEAD --jobs 8 --budget 600
