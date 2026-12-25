@@ -27,7 +27,7 @@ use std.common.contracts.execution.simpleos_server_v1.{
     ServerLifecycleV1, ServerLifecycleState, ServerLifecycleReceipt
 }
 use std.common.text_ascii.{text_from_bytes_pure}
-use std.nogc_async_mut.io.driver.{IoDriver, IO_LISTENER_OVER}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
     tcp_backend_set_nodelay, tcp_backend_set_nonblocking
@@ -563,6 +563,10 @@ pub class ServicePump:
                 listener.accept_op = self.driver.submit_accept(listener.fd)
                 if result >= 0:
                     self._adopt(result, listener.listener_id, listener.parent_id, listener.kind, now_ms)
+                else:
+                    val local = self.listener_addr(listener.listener_id)
+                    val reason = if self.driver.poll_flags(index) == IO_REFUSED: "event_loop_refused" else: "accept_failed"
+                    self.core.accept_dropped(listener.listener_id, listener.parent_id, listener.kind, local, "", reason, now_ms)
                 return
             i = i + 1
         i = 0
@@ -608,13 +612,19 @@ pub class ServicePump:
 
     me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64):
         val peer_addr = _peer_addr_of(fd)
+        val local_addr = tcp_backend_local_addr(fd) ?? self.listener_addr(listener_id)
         # Without O_NONBLOCK one peer that stops reading would block the pump.
-        if peer_addr == "" or not tcp_backend_set_nonblocking(fd, true):
+        if peer_addr == "":
             tcp_backend_close(fd)
+            self.core.accept_dropped(listener_id, parent_id, kind, local_addr, "", "peer_gone_before_accept", now_ms)
+            return
+        if not tcp_backend_set_nonblocking(fd, true):
+            tcp_backend_close(fd)
+            self.core.accept_dropped(listener_id, parent_id, kind, local_addr, peer_addr, "set_nonblocking_failed", now_ms)
             return
         tcp_backend_set_nodelay(fd, true)
         self.core.accept_fd = fd
-        val conn_id = self.core.accepted(listener_id, parent_id, kind, peer_addr, tcp_backend_local_addr(fd) ?? "", now_ms)
+        val conn_id = self.core.accepted(listener_id, parent_id, kind, peer_addr, local_addr, now_ms)
         self.core.accept_fd = -1
         if conn_id == 0:
             tcp_backend_close(fd)
