@@ -13,7 +13,7 @@ use app.ui.web.html.{generate_css, generate_html_page, generate_wm_html_page, wm
 use app.ui.web.ws_handler.{handle_ws_upgrade, handle_ws_wm_upgrade, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed, extract_ws_key, compute_ws_accept}
 use app.ui.web.async_ws.{parse_ws_event}
 use app.ui.render.html_widgets.{render_html_tree}
-use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response}
+use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
 use std.nogc_sync_mut.io.tls_sffi.{tls_server_create_on}
 use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open_with_override}
@@ -267,12 +267,17 @@ class WebServer:
                     # local UI dev server and keeps the WS loop on a live fd.
                     # Keep the call on this instance so per-server state such
                     # as login rate counters and file-change state persists.
-                    self.handle_connection(stream)
+                    self.serve_connection(stream)
                 Err(e):
                     print "Accept error: {e}"
 
+    me serve_connection(stream: TcpStream):
+        """Answer one connection and close it, whichever way the handler returned."""
+        self.handle_connection(stream)
+        val closed = stream.close()
+
     static fn handle_connection_thread(server: WebServer, stream: TcpStream):
-        server.handle_connection(stream)
+        server.serve_connection(stream)
 
     fn send_http(stream: TcpStream, response: text):
         """Write an HTTP response in <=8KB chunks via write_all. A single large
@@ -375,6 +380,7 @@ class WebServer:
 
     me handle_connection(stream: TcpStream):
         """Handle a single HTTP connection."""
+        stream.limit_client_time()
         match self.read_head(stream):
             Err(e):
                 if e == "request_head_too_large":
@@ -443,7 +449,11 @@ class WebServer:
                         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
                         self.send_small_http(stream, too_large)
                         return
-                    ui_body = _wm_read_remaining_body(stream, headers, ui_body)
+                    if val arrived = _wm_read_remaining_body(stream, headers, ui_body):
+                        ui_body = arrived
+                    else:
+                        self.send_small_http(stream, ui_web_no_body())
+                        return
                     self.handle_resume(stream, path, headers, ui_body)
                     return
 
@@ -510,12 +520,6 @@ class WebServer:
                             Ok(()):
                                 pass_do_nothing("404 response written")
 
-                match stream.close():
-                    Err(e):
-                        print "Close error: {e}"
-                    Ok(()):
-                        pass_do_nothing("HTTP connection closed")
-
     me serve_ws_tcp(stream: TcpStream, path: text, headers: text):
         """Complete the WebSocket handshake on the raw TcpStream, then run the
         interactive loop: read client action frames, apply them via update_state,
@@ -550,6 +554,7 @@ class WebServer:
                 pass_do_nothing("WebSocket upgrade response flushed")
 
         # Initial snapshot, then process client events until disconnect.
+        stream.wait_for_messages()
         self.push_ws_render(stream)
         loop:
             val msg = ws_read_text_frame(stream)
@@ -580,7 +585,13 @@ class WebServer:
             val too_large = _simple_response_for_request(413, "application/json", "{\"error\": \"request_body_too_large\"}", headers)
             self.send_small_http(stream, too_large)
             return
-        val answer = self.access.login(headers, _wm_read_remaining_body(stream, headers, initial_body), web_server_time_ms())
+        var body = initial_body
+        if val arrived = _wm_read_remaining_body(stream, headers, initial_body):
+            body = arrived
+        else:
+            self.send_small_http(stream, ui_web_no_body())
+            return
+        val answer = self.access.login(headers, body, web_server_time_ms())
         val request_id = ui_web_request_id(headers, "uiweb")
         self.send_small_http(stream, ui_web_gate_response(answer.0, "application/json", answer.1, "X-Request-Id: {request_id}\r\n{answer.2}"))
 
@@ -772,10 +783,16 @@ fn _wm_serve_loop(listener: TcpListener, session: UISession, access: UiWebAccess
             Err(e):
                 print "Accept error: {e}"
             Ok(stream):
-                _wm_handle_connection(stream, session, access)
+                _wm_serve_connection(stream, session, access)
+
+fn _wm_serve_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
+    """Answer one connection and close it, whichever way the handler returned."""
+    _wm_handle_connection(stream, session, access)
+    val closed = stream.close()
 
 fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
     """Handle one HTTP connection in the shared WM server."""
+    stream.limit_client_time()
     match _wm_read_head(stream):
         Err(e):
             if e == "request_head_too_large":
@@ -841,7 +858,11 @@ fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAcc
                         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
                         stream.write_text(too_large)
                         return
-                    body = _wm_read_remaining_body(stream, headers, body)
+                    if val arrived = _wm_read_remaining_body(stream, headers, body):
+                        body = arrived
+                    else:
+                        stream.write_text(ui_web_no_body())
+                        return
                 if path == "/ui/resume" and method == "POST":
                     _wm_handle_resume(stream, path, headers, body, access)
                     return
@@ -910,7 +931,12 @@ fn _wm_handle_login(stream: TcpStream, headers: text, initial_body: text, access
         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
         stream.write_text(too_large)
         return
-    val body = _wm_read_remaining_body(stream, headers, initial_body)
+    var body = initial_body
+    if val arrived = _wm_read_remaining_body(stream, headers, initial_body):
+        body = arrived
+    else:
+        stream.write_text(ui_web_no_body())
+        return
     val answer = access.login(headers, body, web_server_time_ms())
     stream.write_text(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
 
@@ -935,14 +961,15 @@ fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, a
     val response = _simple_response(200, "application/json", body_json)
     stream.write_text(response)
 
-fn _wm_read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text:
+fn _wm_read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text?:
+    """The whole body. None: the rest of it did not arrive."""
     val content_length = ui_web_content_length(headers)
     if content_length <= initial_body.byte_len():
-        return initial_body
+        return Some(initial_body)
     # read_exact yields bytes
     match stream.read_bytes((content_length - initial_body.byte_len()) as i32):
-        Ok(b): return "{initial_body}{b}"
-        Err(_): return initial_body
+        Ok(b): return Some("{initial_body}{b}")
+        Err(_): return None
 
 fn _native_window_html(path: text) -> text:
     val app_id = _query_value(path, "app_id")

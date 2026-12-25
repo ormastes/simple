@@ -1,0 +1,101 @@
+"""Prevention spec for http_worker_closes_tls_without_close_notify_2026-12-25.
+
+Verifies:
+1. H2 TLS connections also send sealed close_notify on close_h2_connection.
+2. Sending close_notify uses an isolated driver and never consumes completions
+   queued for another connection on worker.driver.
+3. Forged TLS records trigger a fatal bad_record_mac(20) alert instead of
+   close_notify, and only one alert is sent before socket close.
+"""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_alert, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+
+fn make_session() -> TlsSessionState:
+    TlsSessionState(
+        keys: TlsSessionKeys(
+            client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY,
+            client_write_iv: CLIENT_SALT, server_write_iv: SERVER_SALT,
+            client_write_mac_key: "", server_write_mac_key: ""
+        ),
+        cipher_suite: 156, client_seq: 1, server_seq: 1
+    )
+
+describe "HTTP worker TLS close_notify prevention":
+    it "sends close_notify on H2 TLS close without stealing completions from other connections":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:0"
+        var worker = Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None).unwrap()
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val h2_peer = TcpStream.connect(addr).unwrap()
+        val h2_srv = listener.accept().unwrap()
+        val other_peer = TcpStream.connect(addr).unwrap()
+        val other_srv = listener.accept().unwrap()
+        val _to = h2_peer.set_read_timeout(2000)
+
+        # Register an unread completion on worker.driver for another connection.
+        val other_op = worker.driver.submit_recv_raw(other_srv.fd, 32)
+        val _sent = other_peer.write_all("keep".bytes())
+
+        worker.tls_sessions[h2_srv.fd] = make_session()
+        worker.h2_connections[h2_srv.fd] = H2Connection.new(h2_srv.fd, "127.0.0.1", 0)
+        worker.active_count = 1
+        worker.close_h2_connection(h2_srv.fd)
+
+        # H2 peer got sealed close_notify (seq 1).
+        val alert_raw = h2_peer.read_exact(31).unwrap()
+        expect(tls12_gcm_open_alert(alert_raw, SERVER_KEY, SERVER_SALT, 1).unwrap()).to_equal([1u8, 0u8])
+        expect(h2_peer.read(1).unwrap().len()).to_equal(0)
+
+        # Other connection's completion is still intact on worker.driver!
+        expect(worker.driver.poll_count(8, 500)).to_equal(1)
+        expect(worker.driver.poll_id(0)).to_equal(other_op)
+        expect(worker.driver.poll_recv_bytes(0)).to_equal("keep".bytes())
+
+        h2_peer.close()
+        other_peer.close()
+        other_srv.close()
+        listener.close()
+        worker.abort_start()
+
+    it "sends fatal bad_record_mac(20) once instead of close_notify on forged TLS record":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:0"
+        var worker = Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None).unwrap()
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val accepted = listener.accept().unwrap()
+        val _to = peer.set_read_timeout(2000)
+
+        worker.tls_sessions[accepted.fd] = make_session()
+        worker.connections[accepted.fd] = Connection.new(accepted.fd, "127.0.0.1", 0)
+        worker.active_count = 1
+
+        var forged = tls12_gcm_seal_record("GET / HTTP/1.1\r\n\r\n".bytes(), CLIENT_KEY, CLIENT_SALT, 1)
+        forged[forged.len() - 1] = (255 - forged[forged.len() - 1].to_i64()).to_u8()
+        worker.handle_recv(accepted.fd, forged, 0)
+
+        val alert_raw = peer.read_exact(31).unwrap()
+        expect(tls12_gcm_open_alert(alert_raw, SERVER_KEY, SERVER_SALT, 1).unwrap()).to_equal([2u8, 20u8])
+        expect(peer.read(1).unwrap().len()).to_equal(0)
+
+        peer.close()
+        listener.close()
+        worker.abort_start()
