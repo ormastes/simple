@@ -688,3 +688,15 @@ Proof on the GB10 host, `vulkan_strict_spec`:
 
 - **Checks run (WSL `ubuntu-p2`):** Confirmed headless WSL environment lacks `vulkaninfo`, GPU ICDs, and SimpleOS target boot image (`grub-mkstandalone` absent).
 - **Disposition:** Held honestly at `verification_pending` on `qmp_w3_stage4`.
+
+
+## Another instance (2026-12-24, lists lane, linux_aarch64, Rust seed)
+
+`test/01_unit/app/ui/backend_matrix_browser_spec.spl`, "keeps canonical Engine2D
+backend selection visible through the browser adapter": it asks
+`web_render_resolved_engine2d_backend_name(64, 48, "cuda")`, then creates a
+`BrowserBackend` and expects the same name. Red in 2 of 4 runs on one tree
+(`expected cuda to equal software`) and in none of 4 on another, on a busy
+machine; the code differs only in places the spec does not use. Priority P3.
+Not repaired: the expectation should come from the created backend, not from a
+second probe.

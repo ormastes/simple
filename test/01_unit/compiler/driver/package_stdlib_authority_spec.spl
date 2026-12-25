@@ -93,6 +93,31 @@ describe "the packaged stdlib inventory":
         write_inventory(root, ["src/lib/../app/tool.spl|sha256_{sha256_text("x")}|1"])
         expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-row-invalid: ")
 
+    it "admits the listed compiler.common files the stdlib imports, and no other layer":
+        val root = package_fixture("common")
+        dir_create_all(root + "/src/compiler/00.common/assurance")
+        dir_create_all(root + "/src/compiler/70.backend")
+        file_write(root + "/src/compiler/__init__.spl", "# layers\n")
+        file_write(root + "/src/compiler/00.common/assurance/policy.spl", "pub fn strict() -> i64:\n    1\n")
+        file_write(root + "/src/compiler/00.common/unlisted.spl", "val x = 1\n")
+        file_write(root + "/src/compiler/70.backend/b.spl", "val x = 1\n")
+        val rows = [inventory_row(root, "src/compiler/00.common/assurance/policy.spl"),
+            inventory_row(root, "src/compiler/__init__.spl"),
+            inventory_row(root, "src/lib/common/__init__.spl"),
+            inventory_row(root, "src/lib/common/string_core.spl")]
+        write_inventory(root, rows)
+        expect(package_stdlib_load_v1(root).is_ok()).to_equal(true)
+        package_stdlib_prepare_v1(root)
+        val policy = root + "/src/compiler/00.common/assurance/policy.spl"
+        expect(source_error(policy)).to_equal("")
+        expect(package_stdlib_visibility_reads_v1(policy).is_ok()).to_equal(true)
+        expect(source_error(root + "/src/compiler/00.common/unlisted.spl")).to_start_with("package-source-not-listed: ")
+        expect(source_error(root + "/src/compiler/70.backend/b.spl")).to_start_with("package-source-outside-stdlib: ")
+        file_write(policy, "pub fn strict() -> i64:\n    2\n")
+        expect(source_error(policy)).to_start_with("package-source-changed: ")
+        write_inventory(root, rows + [inventory_row(root, "src/compiler/70.backend/b.spl")])
+        expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-row-invalid: ")
+
     it "refuses symlinked modules and directories":
         val root = package_fixture("symlink")
         val twin = package_fixture("symlink-twin")
@@ -102,6 +127,16 @@ describe "the packaged stdlib inventory":
         expect(source_error(root + MODULE)).to_start_with("package-source-symlink: ")
         # Windows resolves no junction in the canonical spelling.
         expect(package_stdlib_source_error_v1(root + MODULE, root + MODULE)).to_start_with("package-source-symlink: ")
+
+    it "refuses a module file that is itself a symbolic link":
+        val root = package_fixture("symlink-file")
+        val twin = package_fixture("symlink-file-twin")
+        package_stdlib_prepare_v1(root)
+        process_run("rm", [root + MODULE])
+        process_run("ln", ["-s", twin + MODULE, root + MODULE])
+        # Same bytes and real directories: only the resolved spelling differs.
+        expect(file_read(root + MODULE)).to_equal(file_read(twin + MODULE))
+        expect(source_error(root + MODULE)).to_equal("package-source-symlink: " + root + MODULE)
 
     it "says why an older package without an inventory cannot be used":
         val root = package_fixture("old")
