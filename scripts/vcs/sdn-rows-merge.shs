@@ -27,6 +27,8 @@
 #   A key that repeats on some side (append-only logs: claims, difficulty)
 #   is merged as a multiset of whole row lines (appends from both sides kept,
 #   deletions honoured).
+#   Every table is separated from the next by a blank line, also when a side
+#   lost it: a file with a glued header does not load, or silently loses a table.
 #   Table headers must match on both sides; rows are copied verbatim, so column
 #   counts are preserved. The result is resealed by
 #   scripts/check/reseal-sdn-crc32.shs (the one CRC implementation).
@@ -159,7 +161,8 @@ row_merge() { # base ours theirs -> writes merged rows to stdout; rc 0 clean, 1 
     }
     function emit_table(t, pa, pb,   i, k, r) {
         delete doneb; delete useda; delete usedb
-        print hdr[pa ? 2 : 3, t]
+        if (glued) print ""      # the table before this one had no blank line at its end
+        print hdr[pa ? 2 : 3, t]; glued = 1
         if (pa) {
             for (i = 1; i <= nl[2, t]; i++) {
                 r = line[2, t, i]
@@ -177,10 +180,10 @@ row_merge() { # base ours theirs -> writes merged rows to stdout; rc 0 clean, 1 
                 if (i == lastrow[2, t] && pb) emit_extras(t)
             }
             if (!lastrow[2, t] && pb) emit_extras(t)
-            for (i = lastrow[2, t] + 1; i <= nl[2, t]; i++) print line[2, t, i]
+            for (i = lastrow[2, t] + 1; i <= nl[2, t]; i++) { print line[2, t, i]; if (line[2, t, i] == "") glued = 0 }
         } else {
             emit_extras(t)
-            print ""
+            print ""; glued = 0
         }
     }
     END {
@@ -350,6 +353,25 @@ selftest() {
         || ! grep -q '^    c, P2' "$_t/a10" || ! grep -q '^    d, P2' "$_t/a10"; then
         echo "selftest FAIL: interior whitespace-only line kept (rc=$_rc orphans=$_orph)"; _fails=$((_fails+1))
     fi
+
+    # 11-14 a side whose table header follows a row with no blank line must not
+    #    pass that on: the file does not load or loses a table (todo_db.sdn lost
+    #    its line on 2026-12-24 and the driver kept the loss).
+    # 15 theirs adds a table after ours' last one, which ends without a blank.
+    _good="$H\n$(r a open 2026-11-01)\n\n$L\n    a, claimed, s1, 2026-11-01, 2026-11-01, open, x\n"
+    _glued="$H\n$(r a open 2026-11-01)\n$L\n    a, claimed, s1, 2026-11-01, 2026-11-01, open, x\n"
+    _one="$H\n$(r a open 2026-11-01)\n"
+    for _c in ours theirs ours+base all added; do
+        _n=$((_n+1))
+        mk o11 "$_good"; mk a11 "$_good"; mk b11 "$_good"
+        case $_c in ours|ours+base|all) mk a11 "$_glued" ;; added) mk a11 "$_one" ;; esac
+        case $_c in ours+base|all) mk o11 "$_glued" ;; added) mk o11 "$_one" ;; esac
+        case $_c in theirs|all) mk b11 "$_glued" ;; esac
+        merge_files "$_t/o11" "$_t/a11" "$_t/b11" x 2>/dev/null; _rc=$?
+        if [ $_rc -ne 0 ] || [ "$(cat "$_t/a11")" != "$(printf '%b' "$_good")" ]; then
+            echo "selftest FAIL: table separator lost ($_c, rc=$_rc)"; _fails=$((_fails+1))
+        fi
+    done
 
     rm -rf "$_t"
     if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi
