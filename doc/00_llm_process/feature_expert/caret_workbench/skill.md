@@ -357,3 +357,6 @@ Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.s
   screen: no roster rect while maximized or narrow+remote (a click there must
   never `/switch`), full-width roster when minimized or narrow, and no header
   buttons while maximized (`cs_header_buttons(cols, pane_mode)`).
+- A new `cs` top-level option must be added to `cs_options.spl`: `cs` exits 2 on
+  an option it does not have. Words after `--ctl N`, `--monitor N`, `--screen N`
+  and `/launch` are not checked; an agent program's own `--sandbox` is real.
