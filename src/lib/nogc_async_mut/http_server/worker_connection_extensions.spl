@@ -6,6 +6,7 @@
 # close_connection and cancel_async_handler live in worker.spl.
 use std.nogc_async_mut.http_server.worker
 use std.common.types.{Timestamp}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_close,
     tcp_backend_peer_addr,
@@ -19,7 +20,7 @@ use std.http_server.types.{
 use std.http_server.compression.{compress_response}
 use std.http_server.error.{HttpServerError}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2_MAX_ANSWER_BYTES}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
@@ -584,7 +585,7 @@ impl Worker:
         while answered < H2_ANSWERS_PER_TURN and conn.takes_request(self.h2_held.connection_limit()):
             for pair in conn.take_decoded_requests(1):
                 val request = pair.1
-                if val resp = self._h2_answer_for(fd, pair.0, request):
+                if val resp = self._h2_answer_for(fd, pair.0, request, conn.held_answer_bytes()):
                     conn.queue_h2_response(pair.0, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
                     self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
                     answered = answered + 1
@@ -603,10 +604,10 @@ impl Worker:
         else:
             self._receive_h2(fd)
 
-    me _h2_answer_for(fd: i64, stream_id: i64, request: HttpRequestData) -> HttpResponseData?:
+    me _h2_answer_for(fd: i64, stream_id: i64, request: HttpRequestData, held: i64) -> HttpResponseData?:
         """The answer of the phases or of the handler. None: an async handler
         has taken the request and answers later."""
-        # The size is not known yet, so the last answer can go above the share.
+        # Without room for one byte the handler is not started.
         if not self.h2_held.share.admits(request.peer_addr, 1):
             return Some(self._refuse_h2_answer())
         match self.pipeline.run_all_phases(request, self.config):
@@ -626,13 +627,27 @@ impl Worker:
                     self.execute_handler_with_remote_security_context(location, request)
                 else:
                     self.inline_static_handler(location, request)
-                Some(compress_response(request, resp))
+                Some(self._bounded_h2_answer(held, request, resp))
             Err(e):
                 match e:
                     HttpServerError.ParseError(msg):
                         Some(build_error(400, msg))
                     _:
                         Some(build_not_found())
+
+    me _bounded_h2_answer(held: i64, request: HttpRequestData, response: HttpResponseData) -> HttpResponseData:
+        """The answer of a handler, compressed, or an error in place of one that is
+        too large by itself or with what the connection and its client hold.
+        The size counts before compression."""
+        var size = response.body.byte_len()
+        if response.body == "":
+            size = response.body_bytes.len()
+        if size > H2_MAX_ANSWER_BYTES:
+            self.h2_held.note_too_large(size, current_time_ms())
+            return build_error(500, "The answer is too large")
+        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(request.peer_addr, size):
+            return self._refuse_h2_answer()
+        compress_response(request, response)
 
     me _refuse_h2_answer() -> HttpResponseData:
         """Too many answers wait for clients that do not take them."""
@@ -647,8 +662,8 @@ impl Worker:
         """Queue and flush a completed async handler response on its HTTP/2 stream."""
         if not self.h2_connections.contains_key(fd):
             return
-        val resp = if self.h2_held.share.admits(request.peer_addr, 1): compress_response(request, response) else: self._refuse_h2_answer()
         var conn = self.h2_connections[fd]
+        val resp = self._bounded_h2_answer(conn.held_answer_bytes(), request, response)
         self.h2_connections.remove(fd)
         conn.last_activity = now
         conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
