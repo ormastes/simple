@@ -34,7 +34,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.hir_types.*
-use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD}
+use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal_constant_v1}
@@ -1805,7 +1805,7 @@ impl MirLowering:
             var uw_payload_is_int = false
             if val uw_inner_kind = inner_type_uw:
                 match uw_inner_kind.kind:
-                    case HirTypeKind.Int(_, _): uw_payload_is_int = true
+                    case HirTypeKind.Int(_, _) | HirTypeKind.TypeParam(_, _): uw_payload_is_int = true
                     case _: ()
             val uw_presence_bit = if uw_payload_is_int and not self.is_decoded_text_option_local(receiver_local.id): self.presence_word_bit(receiver_local.id) else: -1
             var is_some_uw_local = LocalId(id: uw_presence_bit)
@@ -2881,6 +2881,14 @@ impl MirLowering:
         self.builder = builder
         copied
 
+    fn local_list_holds_any_v1(list: LocalId) -> bool:
+        """Whether the source type of `list` is `[any]`, whose items are tagged words."""
+        if val list_type = self.find_local_hir_type(list.id):
+            return match list_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): element.kind == HirTypeKind.Any
+                case _: false
+        false
+
     me lower_unresolved_array_concat_v1(concat_left: LocalId, concat_right: LocalId, authority: LocalId? = None, resolved_element: HirType? = None) -> LocalId:
         """Allocate a fresh concatenation; never write back either input handle."""
         # Result element/array MIR type: prefer whichever
@@ -2983,7 +2991,9 @@ impl MirLowering:
                 self.runtime_elem_value_type[array_cat_local.id] = concat_element
             elif val concat_element = self.noted_runtime_elem_type(concat_right):
                 self.runtime_elem_value_type[array_cat_local.id] = concat_element
-            else:
+            elif not self.local_list_holds_any_v1(array_cat_local):
+                # `[any]` has the slot type i64 too. Noted as i64, a loop decoded
+                # its tagged items as integers.
                 match array_result_type.kind:
                     case MirTypeKind.Array(element, _):
                         self.runtime_elem_value_type[array_cat_local.id] = element
@@ -3022,7 +3032,8 @@ impl MirLowering:
         discarded), so this arm MUST extend the receiver through its stable
         handle exactly like `push` does -- returning a fresh rt_array_concat
         would be silently dropped. Mirrors the Rust seed
-        (`mir/lower/lowering_expr_method.rs` "merge"|"concat"|"extend" arm):
+        (`mir/lower/lowering_expr_method.rs` "merge"|"extend" arm; `concat`
+        answers a new array there, as lower_unresolved_array_concat_v1 does):
         `rt_array_extend_i64(dst, src, count)` with count = -1 (copy all;
         runtime_native.c treats a negative count as src.len()). Elements are
         copied slot-for-slot as already-tagged runtime values, so no
@@ -3948,6 +3959,10 @@ impl MirLowering:
         self.push_chain_copy_depth = 0
         if method == TRY_EXITS_METHOD:
             return self.lower_try_exits_v1(receiver)
+        if method == DEFER_CLEANUP_BEGIN_METHOD:
+            return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup")
+        if method == DEFER_CLEANUP_END_METHOD:
+            return self.lower_defer_cleanup_marker_v1("__simple_defer_cleanup_end")
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
         # bracket_slice (HirExpr flag, set only for the bracket form `x[a:b]`)
         # lowers exactly like `.slice` except that a TEXT receiver is cut by

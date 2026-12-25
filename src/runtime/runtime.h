@@ -973,6 +973,7 @@ void     rt_trap_negative_exponent(void);
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
 int8_t   rt_typed_f64_push(SplArray* array, double value);
+SplArray* rt_array_concat_checked(SplArray* a, SplArray* b, int64_t floats);
 int8_t   rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint);
 double   rt_float_array_numeric_input(int64_t value, int64_t bits);
 void     rt_typed_f64_store_type_trap(void);

@@ -6,6 +6,7 @@ flow only. The failing seed fixture models a strict unresolved-return link
 failure; it does not exercise actual alias resolution. The passing fixture does
 not compile Simple or qualify a compiler.
 """
+import itertools
 import os
 from pathlib import Path
 import re
@@ -354,7 +355,7 @@ exit 67
         sources = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--source"]
         assert sources == ordinary_roots + extra_roots, (platform, phase, sources)
         assert not (root / "github-output").exists()
-    print("PASS: CI wrapper includes src/os for Linux Phase 1 parents only", flush=True)
+    print("PASS: CI wrapper passes only the ordinary source roots", flush=True)
 
 
 def ladder_rung_budget_contract():
@@ -363,31 +364,54 @@ def ladder_rung_budget_contract():
     budget = re.search(r"^      max_rung:\n((?:        .*\n)+)", source, re.M).group(1)
     assert "type: choice" in budget and "default: '4'" in budget
     assert "options: ['1', '2', '3', '4']" in budget
-    assert "if: always() && (github.event_name != 'workflow_dispatch' || inputs.publish)" in source
+
+    def selected(text, job, **values):
+        block = re.search(r"^  " + job + r":\n((?:    .*\n)+)", text, re.M).group(1)
+        guard = re.search(r"^    if: (.*)$", block, re.M).group(1)
+        expression = guard.replace("always()", "True").replace("!inputs.", "not inputs.")
+        expression = expression.replace("fromJSON(inputs.max_rung)", "int(max_rung)")
+        expression = expression.replace("needs.rung2.outputs.recovery_verified", "verified")
+        expression = expression.replace("github.event_name", "event").replace("inputs.", "")
+        expression = expression.replace("&&", " and ").replace("||", " or ")
+        return bool(eval(expression, {"__builtins__": {}, "int": int}, values)), guard
 
     def check(text):
-        for rung in (2, 3, 4):
-            block = re.search(r"^  rung" + str(rung) + r":\n((?:    .*\n)+)", text, re.M).group(1)
-            guard = re.search(r"^    if: (.*)$", block, re.M).group(1)
-            expression = guard.replace("always()", "True")
-            expression = expression.replace("fromJSON(inputs.max_rung)", "int(limit)")
-            expression = expression.replace("github.event_name", "event").replace("inputs.max_rung", "limit")
-            expression = expression.replace("&&", " and ").replace("||", " or ")
-            for event in ("push", "schedule", "workflow_dispatch"):
-                for limit in ("", "1", "2", "3", "4"):
-                    selected = bool(eval(expression, {"__builtins__": {}, "int": int},
-                                         dict(event=event, limit=limit)))
-                    expected = (event != "workflow_dispatch" or not limit or rung <= int(limit))
-                    assert selected == expected, (rung, event, limit, guard)
+        for event, limit, recover, verified in itertools.product(
+                ("push", "schedule", "workflow_dispatch"), ("", "1", "2", "3", "4"),
+                ("", "123"), ("", "true")):
+            # Only a dispatch has inputs.
+            if event != "workflow_dispatch" and (limit or recover):
+                continue
+            case = dict(event=event, max_rung=limit, recover_rung2_cache_run=recover, verified=verified)
+            for rung in (2, 3, 4):
+                actual, guard = selected(text, "rung" + str(rung), **case)
+                # After a cache recovery the later rungs need its verification.
+                expected = ((not limit or rung <= int(limit)) and
+                            (rung == 2 or not recover or verified == "true"))
+                assert actual == expected, (rung, case, guard)
+        for event, publish, retain, recover in itertools.product(
+                ("push", "schedule", "workflow_dispatch"), (False, True), (False, True), ("", "123")):
+            case = dict(event=event, publish=publish, retain_handoff=retain, recover_rung2_cache_run=recover)
+            actual, guard = selected(text, "publish", **case)
+            # A private or recovered dispatch never publishes.
+            expected = event != "workflow_dispatch" or (publish and not retain and not recover)
+            assert actual == expected, ("publish", case, guard)
+
     check(source)
-    try:
-        check(source.replace("fromJSON(inputs.max_rung) >= 2", "fromJSON(inputs.max_rung) >= 1", 1))
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("budget contract accepted an extra rung for max_rung=1")
+    for name, old, new in (
+            ("an extra rung for max_rung=1", "fromJSON(inputs.max_rung) >= 2", "fromJSON(inputs.max_rung) >= 1"),
+            ("a rung after an unverified recovery",
+             " && (inputs.recover_rung2_cache_run == '' || needs.rung2.outputs.recovery_verified == 'true')", ""),
+            ("a published private handoff", " && !inputs.retain_handoff", ""),
+            ("a published recovery", " && !inputs.recover_rung2_cache_run))", "))")):
+        assert old in source, "no longer in the workflow: " + old
+        try:
+            check(source.replace(old, new, 1))
+        except AssertionError:
+            continue
+        raise RuntimeError("budget contract accepted " + name)
     print("PASS: workflow rung budget guard contract: manual 1-4, legacy default4, "
-          "push/schedule policy; no Actions/compiler execution", flush=True)
+          "push/schedule policy, cache recovery and publish; no Actions/compiler execution", flush=True)
 
 
 def main():

@@ -105,9 +105,12 @@ fn first_enum(xs: [Node]) -> Node:
     xs.first().unwrap()
 fn last_enum(xs: [Node]) -> Node:
     xs.last().unwrap()
+fn remove_enum(input: [Node]) -> Node:
+    var xs = input
+    xs.remove(0).unwrap()
 "#;
     let module = lower(source);
-    for name in ["pop_enum", "first_enum", "last_enum"] {
+    for name in ["pop_enum", "first_enum", "last_enum", "remove_enum"] {
         let function = module.functions.iter().find(|f| f.name == name).unwrap();
         assert_eq!(call_count(function, "rt_unwrap_or_trap"), 1, "{name}: {function:?}");
         assert_eq!(call_count(function, "rt_enum_payload"), 0, "{name}: {function:?}");
