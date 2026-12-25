@@ -96,6 +96,41 @@ fn using(expression: text) -> text:
 
 val REFUSED: [text] = ["a + n", "n - a", "n / a", "a % b", "a + s", "a < s", "a < n", "c + n", "c < n"]
 
+# A struct whose only field is `value` is no unit.
+val PLAIN: text = r"""
+struct Plain:
+    value: i64
+
+struct Own:
+    value: i64
+
+impl Own:
+    fn __add__(self, other: i64) -> Own:
+        Own(value: self.value + other * 100)
+    fn __lt__(self, other: Own) -> bool:
+        self.value > other.value
+
+impl Dist:
+    fn __mul__(self, other: i64) -> Dist:
+        Dist(value: self.value * other * 1000)
+
+fn owned(o: Own, p: Own, a: Dist, b: Dist) -> text:
+    val sum = o + 2
+    val long = a * 2
+    val area = a * b
+    "{sum.value} {o < p} {p < o} {long.value} {area.value}"
+"""
+
+val OWN_CALL: text = "owned(Own(value: 1), Own(value: 2), Dist(value: 3), Dist(value: 4))"
+val OWNED: text = "201 false true 6000 12"
+
+fn using_plain(expression: text) -> text:
+    PLAIN + "\nfn probe(a: Plain, b: Plain) -> text:\n    val r = " + expression + "\n    \"done\"\n"
+
+val REFUSED_PLAIN: [text] = ["a + b", "a / b", "a * 2", "2 * a", "a < b", "a >= b"]
+
+val PLAIN_CALL: text = "probe(Plain(value: 10), Plain(value: 5))"
+
 val CALL: text = "probe(Dist(value: 10), Dist(value: 3), 2, Secs(value: 2), Count(value: 4))"
 
 describe "operators on unit and newtype values":
@@ -109,6 +144,13 @@ describe "operators on unit and newtype values":
     it "refuse a quotient of integers that is no integer, and a zero divisor, in the interpreter":
         expect(interpreted(using("a / b") + "\nfn main() -> text:\n    " + CALL + "\n")).to_contain("SPL-UNIT-002")
         expect(interpreted(using("a / (b - b)") + "\nfn main() -> text:\n    " + CALL + "\n")).to_contain("division by zero")
+
+    it "leave a plain struct with the field `value` alone in the interpreter":
+        for expression in REFUSED_PLAIN:
+            expect(expression + ": " + interpreted(UNITS + using_plain(expression) + "\nfn main() -> text:\n    " + PLAIN_CALL + "\n")).to_contain(": error: invalid operands for ")
+
+    it "leave an operator that a type declares itself to the type in the interpreter":
+        expect(interpreted(UNITS + PLAIN + "\nfn main() -> text:\n    " + OWN_CALL + "\n")).to_equal(OWNED)
 
     if host_os() != "linux":
         skip("work on the field natively", "the link line uses Linux linker flags")
@@ -127,3 +169,15 @@ describe "operators on unit and newtype values":
         it "refuse a quotient of integers that is no integer, and a zero divisor, natively":
             expect(native_program_output(using("a / b") + "\nfn main() -> i64:\n    print " + CALL + "\n    0\n", "unit_operators_inexact")).to_contain("SPL-UNIT-002")
             expect(native_program_output(using("a / (b - b)") + "\nfn main() -> i64:\n    print " + CALL + "\n    0\n", "unit_operators_zero")).to_contain("division by zero")
+
+        it "leave a plain struct with the field `value` alone natively":
+            for expression in REFUSED_PLAIN:
+                expect(expression + ": " + native_program_output(UNITS + using_plain(expression) + "\nfn main() -> i64:\n    print " + PLAIN_CALL + "\n    0\n", "unit_operators_plain")).to_contain("operator overload for struct")
+
+        it "leave an operator that a type declares itself to the type natively":
+            expect(native_program_output(UNITS + PLAIN + "\nfn main() -> i64:\n    print " + OWN_CALL + "\n    0\n", "unit_operators_self")).to_equal(OWNED + "\n")
+
+        it "work natively on a unit that the module does not name":
+            expect(native_modules_output(["measures", "roads", "traveller"], [UNITS,
+                "use measures.\{Dist\}\n\nfn road(n: i64) -> Dist:\n    Dist(value: n)\n",
+                "use roads.\{road\}\n\nfn main() -> i64:\n    val far = road(10) + road(4)\n    print \"\{far.value\} \{road(10) < road(4)\} \{road(10) as i64\}\"\n    0\n"], "unit_operators_unnamed")).to_equal("14 false 10\n")

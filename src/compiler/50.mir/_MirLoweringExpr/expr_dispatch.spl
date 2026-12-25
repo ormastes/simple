@@ -2,7 +2,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1}
-use compiler.frontend.core.unit_constraint.{unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
+use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
 use std.common.text.{parse_i64}
 # Explicit payload owners survive import-surface projection.
 use compiler.mir.mir_instruction_kinds.{MirInstKind}
@@ -8767,12 +8767,30 @@ impl MirLowering:
                     return symbol.name
         ""
 
-    fn layout_is_unit_shaped_v1(layout_name: text) -> bool:
+    me layout_is_unit_v1(layout_name: text) -> bool:
+        """The layout of a struct declared as a `unit` or `newtype`."""
         if layout_name == "" or self.class_type_names.contains(layout_name) or not self.struct_field_order.contains(layout_name) or
                 not self.struct_field_hir_type.contains(layout_name):
             return false
         val fields = self.struct_field_order[layout_name]
-        fields.len() == 1 and fields[0] == "value"
+        fields.len() == 1 and fields[0] == "value" and
+            self.struct_method_key_present_v1(self.struct_owner_method_key(layout_name, unit_mark_method_v1()))
+
+    me unit_own_operator_v1(owner: text, dunder: text, other_symbol: SymbolId, other_layout: text) -> bool:
+        """Whether the type declares `dunder` for an operand of this kind: the
+        unit with layout `other_layout`, or a number when it is ""."""
+        val key = self.struct_owner_method_key(owner, dunder)
+        if not self.struct_method_key_present_v1(key):
+            return false
+        val params = self.resolved_call_hir_param_types(self.struct_method_syms[key])
+        if params.len() == 0:
+            return other_layout == owner
+        val wanted: HirType = params[params.len() - 1]
+        match wanted.kind:
+            case HirTypeKind.Named(wanted_symbol, _):
+                other_layout != "" and (wanted_symbol.id == other_symbol.id or self.struct_symbol_layout_v1(wanted_symbol) == other_layout)
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): other_layout == ""
+            case _: false
 
     me unit_record_v1(payload: LocalId, unit_type: HirType, unit_symbol: SymbolId, layout_name: text) -> LocalId:
         """The unit value whose field is `payload`, after its range check."""
@@ -8801,11 +8819,11 @@ impl MirLowering:
                 case HirTypeKind.Optional(_): return SymbolId(id: -1)
                 case _: ()
         if val type_symbol = self.receiver_type_symbol_v1(operand, local):
-            if self.layout_is_unit_shaped_v1(self.struct_symbol_layout_v1(type_symbol)):
+            if self.layout_is_unit_v1(self.struct_symbol_layout_v1(type_symbol)):
                 return type_symbol
         # A rewritten local may keep only the name of its layout.
         val layout_name = self.struct_value_syms.get(local.id) ?? ""
-        if self.layout_is_unit_shaped_v1(layout_name):
+        if self.layout_is_unit_v1(layout_name):
             if val named = self.symbols.lookup_exact_type(layout_name.split("::").last() ?? ""):
                 if self.struct_symbol_layout_v1(named) == layout_name:
                     return named
@@ -8842,10 +8860,10 @@ impl MirLowering:
         val is_product = op == HirBinOp.Mul or op == HirBinOp.Div
         var admitted = false
         var result_symbol = SymbolId(id: -1)
+        val owner = if left_layout != "": self.binary_struct_owner(left, left_local, left_layout) else: ""
+        if owner != "" and self.unit_own_operator_v1(owner, dunder, right_symbol, right_layout):
+            return None
         if left_layout == right_layout:
-            val owner = self.binary_struct_owner(left, left_local, unit_layout)
-            if self.struct_method_key_present_v1(self.struct_owner_method_key(owner, dunder)):
-                return None
             # A unit that declares `<` alone has no `<=` to fall back on.
             admitted = op != HirBinOp.Mod and (is_product or op == HirBinOp.Add or op == HirBinOp.Sub or not (
                 self.struct_method_key_present_v1(self.struct_owner_method_key(owner, "__lt__")) or
@@ -8872,7 +8890,7 @@ impl MirLowering:
         if is_product and left_layout != "" and right_layout != "":
             # `unit Speed = Meter / Second` declares `Meter::__div__Second`.
             val derived = dunder + self.symbols.symbol_name_scalar_raw(right_symbol.id)
-            if self.struct_method_key_present_v1(self.struct_owner_method_key(self.binary_struct_owner(left, left_local, unit_layout), derived)):
+            if self.struct_method_key_present_v1(self.struct_owner_method_key(owner, derived)):
                 val receiver = self.bound_operand_v1(left_local, HirType(kind: HirTypeKind.Named(left_symbol, []), span: span))
                 val factor = self.bound_operand_v1(right_local, HirType(kind: HirTypeKind.Named(right_symbol, []), span: span))
                 val args = [HirCallArg(has_name: false, name: "", value: factor, span: span)]
@@ -8925,9 +8943,7 @@ impl MirLowering:
     me unit_cast_operand_v1(operand: HirExpr, operand_local: LocalId, target: HirType) -> LocalId:
         """`d as i64` of a `unit`/`newtype` value reads its field, as `d.value`
         does (decision 48). The value is a record, so the cast used to hand
-        out its address. A unit is told by its shape, a struct whose only
-        field is `value`: the tables of declared units hold those of some
-        parsed files only."""
+        out its address."""
         match target.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
             case _: return operand_local
@@ -8937,7 +8953,7 @@ impl MirLowering:
         if layout_name == "":
             if val type_symbol = self.receiver_type_symbol_v1(operand, operand_local):
                 layout_name = self.struct_symbol_layout_v1(type_symbol)
-        if not self.layout_is_unit_shaped_v1(layout_name):
+        if not self.layout_is_unit_v1(layout_name):
             return operand_local
         self.unit_word_v1(operand_local, layout_name)
 
@@ -8948,7 +8964,7 @@ impl MirLowering:
             match target.kind:
                 case HirTypeKind.Named(unit_symbol, _):
                     val unit_layout = self.struct_symbol_layout_v1(unit_symbol)
-                    if self.layout_is_unit_shaped_v1(unit_layout):
+                    if self.layout_is_unit_v1(unit_layout):
                         val payload_type: HirType = self.struct_field_hir_type[unit_layout][0]
                         val payload = self.lower_cast_or_convert(operand, payload_type, span, false)
                         return self.unit_record_v1(payload, target, unit_symbol, unit_layout)

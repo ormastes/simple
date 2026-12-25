@@ -547,6 +547,10 @@ Operators work on the field, equally in the interpreter and in native code. A
 | unit and number | `u * n`, `n * u`, `u / n` | that unit |
 | anything else (`u + n`, `u < n`, `u % u`, `n / u`) | | refused; use `.value` |
 
+An operator that the type declares for the kind of operand comes first. Only a
+type declared as `unit` or `newtype` has these; a `struct` whose one field is
+`value` has none.
+
 A quotient of two integers must be exact: 7 / 2 stops with SPL-UNIT-002.
 
 Both forms register ONE `where` predicate (the range form is rewritten to
