@@ -17,7 +17,8 @@ use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
 use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_source_pipeline_loading.*
-use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release, driver_package_stdlib_prepare_v1}
+use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release, driver_package_stdlib_prepare_v1,
+    driver_packaged_name_conflict_v1}
 use compiler.common.driver_core_modes.{CompileMode}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 
@@ -137,10 +138,22 @@ describe "an import of a project module":
         expect(walk(root)).to_equal("")
         expect(load(root)).to_equal("PACKAGE_MODULE_NAME_CONFLICT: import 'json' in 'P/src/lib/common' is 'P/src/lib/common/json.spl', " +
             "but 'src/json.spl' is already imported by that name; the installed library and the project both have it, rename the project file")
-        # Another spelling of either file is no conflict.
-        put(root + "-project/src/main.spl",
-            "use std.common.string_core.*\nuse .json.*\nfn main() -> i64:\n    len2() + helper()\n")
-        expect(walk(root)).to_equal("src/main.spl P/" + CORE + " src/json.spl P/src/lib/common/json.spl")
+
+    it "is refused for any spelling of the package file":
+        val root = fixture("spelling", "json", ["src/lib/common/json.spl"])
+        put(root + "-project/src/json.spl", HELPER)
+        val saved = enter(root, "")
+        driver_package_stdlib_prepare_v1()
+        val library = root + "/src/lib/common"
+        var missed: [text] = []
+        for spelled in [library + "/json.spl", library + "/../common/json.spl", root + "/./src//lib/common/json.spl",
+                "../" + root.substring(root.rfind("/") + 1) + "/src/lib/common/json.spl"]:
+            for (file, owner) in [(spelled, "src/json.spl"), ("src/json.spl", spelled)]:
+                if driver_packaged_name_conflict_v1("json", library, file, owner) == "": missed.push(file + " " + owner)
+            # Two spellings of one file are no conflict.
+            if driver_packaged_name_conflict_v1("json", library, spelled, library + "/json.spl") != "": missed.push(spelled)
+        leave(saved)
+        expect(missed.join("; ")).to_equal("")
 
     it "keeps its order in a checkout, which has the library itself":
         val root = fixture("checkout", "json", ["src/lib/common/json.spl"])
