@@ -3032,7 +3032,8 @@ impl MirLowering:
         discarded), so this arm MUST extend the receiver through its stable
         handle exactly like `push` does -- returning a fresh rt_array_concat
         would be silently dropped. Mirrors the Rust seed
-        (`mir/lower/lowering_expr_method.rs` "merge"|"concat"|"extend" arm):
+        (`mir/lower/lowering_expr_method.rs` "merge"|"extend" arm; `concat`
+        answers a new array there, as lower_unresolved_array_concat_v1 does):
         `rt_array_extend_i64(dst, src, count)` with count = -1 (copy all;
         runtime_native.c treats a negative count as src.len()). Elements are
         copied slot-for-slot as already-tagged runtime values, so no
@@ -7544,7 +7545,7 @@ impl MirLowering:
                         if val copied_array = self.maybe_copy_array_value(unresolved_receiver_local, copy_type, true):
                             return copied_array
                     if method == "map" and args.len() == 1:
-                        match args[0].value.kind:
+                        match self.optional_element_callback_v1(unresolved_receiver_local, args[0].value).kind:
                             case Lambda(map_params, map_body, _):
                                 if map_params.len() == 1:
                                     return self.lower_array_map(unresolved_receiver_local, self.hof_elem_type_v1(receiver, unresolved_receiver_local), map_params, map_body)
@@ -7557,7 +7558,7 @@ impl MirLowering:
                             return self.lower_array_filter_core(unresolved_receiver_local, None, 0, false, false, filter_elem_type, Some(args[0].value))
                         if self.hof_float_lambda_returns_v1(args[0].value, filter_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
-                        val filter_lambda_operand = self.lower_lambda_value(args[0].value, false, [self.hof_element_param_v1(unresolved_receiver_local)])
+                        val filter_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)])
                         if val filter_lam_op = filter_lambda_operand:
                             return self.lower_array_filter(unresolved_receiver_local, filter_lam_op, filter_elem_type)
                         # A predicate held in a variable/param
@@ -7582,7 +7583,7 @@ impl MirLowering:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, None, method == "any")
                         if self.hof_float_lambda_returns_v1(args[0].value, any_all_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
-                        val any_all_lambda_operand = self.lower_lambda_value(args[0].value, false, [self.hof_element_param_v1(unresolved_receiver_local)])
+                        val any_all_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)])
                         if val any_all_lam_op = any_all_lambda_operand:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, Some(any_all_lam_op), method == "any")
                     if method == "fold" and args.len() == 2:
@@ -7599,12 +7600,12 @@ impl MirLowering:
                         val fold_init_raw = self.lower_expr(args[0].value)
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
-                                return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, args[1].value, None)
+                                return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None)
                             if not self.fold_word_call_right_v1(receiver, unresolved_receiver_local, fold_init_raw, fold_elem_type):
                                 return self.hof_return_refused_v1(method, args[1].value)
                         val fold_start = if self.array_receiver_is_u64_v1(unresolved_receiver_local) and self.builtin_numeric_expr_kind(args[0].value) == 2: "u64" else: self.struct_value_syms.get(fold_init_raw.id) ?? ""
                         val fold_elem_kind = if self.builtin_mir_value_class(fold_elem_type) == 5: "text" else: self.hof_element_param_v1(unresolved_receiver_local)
-                        val fold_lambda_operand = self.lower_lambda_value(args[1].value, false, [fold_start, fold_elem_kind])
+                        val fold_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), false, [fold_start, fold_elem_kind])
                         if val fold_lam_op = fold_lambda_operand:
                             return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, args[1].value, Some(fold_lam_op))
 
@@ -9711,6 +9712,36 @@ impl MirLowering:
         self.builder = b
         word
 
+    fn optional_list_element_v1(arr: LocalId) -> HirType?:
+        """The element type `T?` that `arr`'s recorded list type names, or None."""
+        if val list_type = self.find_local_hir_type(arr.id):
+            match list_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Optional(_): return Some(element)
+                        case _: ()
+                case _: ()
+        None
+
+    fn optional_element_callback_v1(arr: LocalId, callback: HirExpr) -> HirExpr:
+        """`callback` with its untyped element parameter, the last one, typed as
+        the optional element of `arr`. HIR types it for a declared `[T?]` only."""
+        if val element = self.optional_list_element_v1(arr):
+            match callback.kind:
+                case HirExprKind.Lambda(params, body, captures):
+                    if params.len() == 0:
+                        return callback
+                    var typed_params = params
+                    var typed_param: HirParam = params[params.len() - 1]
+                    match typed_param.type_.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                        case _: return callback
+                    typed_param.type_ = element
+                    typed_params[params.len() - 1] = typed_param
+                    return HirExpr(kind: HirExprKind.Lambda(typed_params, body, captures), has_type_: callback.has_type_, type_: callback.type_, span: callback.span)
+                case _: ()
+        callback
+
     me array_hof_element_record_owner(arr: LocalId) -> text:
         """Record owner of `arr`'s elements for an array-HOF lambda parameter, or "".
 
@@ -9723,6 +9754,9 @@ impl MirLowering:
         if self.array_element_struct_syms.has(arr.id):
             val published: text = self.array_element_struct_syms.get(arr.id) ?? ""
             if published == "__runtime_array__":
+                return ""
+            # An element of a `[T?]` is an option handle; the row names its payload.
+            if self.optional_list_element_v1(arr).is_some():
                 return ""
             return published
         if val arr_hir = self.find_local_hir_type(arr.id):
