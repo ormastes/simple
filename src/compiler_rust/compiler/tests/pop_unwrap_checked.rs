@@ -88,6 +88,19 @@ fn pop_unwrap_fixture_executes_in_jit() {
     assert_eq!(result, 0, "pop/unwrap/coalesce fixture failed at case {result}");
 }
 
+/// seed_unwrap_on_enum_list_element_returns_payload_2026-12-25
+#[test]
+fn enum_list_unwrap_and_expect_keep_the_element_in_jit() {
+    use simple_compiler::codegen::JitCompiler;
+
+    let source = include_str!("../../../../test/fixtures/compiler/enum_list_unwrap.spl");
+    let module = lower(source);
+    let mut jit = JitCompiler::new_static().expect("bootstrap Cranelift JIT");
+    jit.compile_module(&module).expect("fixture code generation");
+    let result = unsafe { jit.call_i64_void("main").expect("fixture execution") };
+    assert_eq!(result, 0, "enum list fixture failed at case {result}");
+}
+
 /// A user enum element is its own unwrapped value: its payload must not be read.
 /// Regression: doc/08_tracking/bug/seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25.md
 #[test]
