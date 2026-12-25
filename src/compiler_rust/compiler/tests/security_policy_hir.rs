@@ -52,6 +52,7 @@ fn capability_param(name: &str, type_name: &str) -> hir::LocalVar {
         type_name_hint: Some(type_name.to_string()),
         trait_dispatch_owner: None,
         mutability: simple_parser::ast::Mutability::Immutable,
+        borrowed_mut: false,
         inject: false,
         is_ghost: false,
     }

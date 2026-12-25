@@ -16,6 +16,8 @@ val FAT32_ATTR_VOLUME_LABEL: u8 = 0x08
 struct Fat32DirRecord:
     """One live entry and the slots that belong to it.
 
+    `name` is "" when the disk holds no usable name for the entry. Then nobody can
+    list or open it, but its clusters are still in use.
     `first_offset` is the first long-name slot, or the entry itself when it has
     no valid long name. Offsets count from the start of the directory image.
     """
@@ -37,7 +39,16 @@ fn _fat32_record_end(offset: i64) -> Fat32DirRecord:
         size: 0u32, first_offset: offset, entry_offset: offset)
 
 fn fat32_next_record(image: [u8], from: i64) -> Fat32DirRecord:
-    """The next live file or directory at or after `from`.
+    """The next live file or directory with a usable name at or after `from`."""
+    var record = fat32_next_entry(image, from)
+    while not record.at_end and record.name == "":
+        record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
+    record
+
+fn fat32_next_entry(image: [u8], from: i64) -> Fat32DirRecord:
+    """The next live file or directory at or after `from`, also without a usable
+    name. For callers that ask what the directory uses: may it go, may these
+    clusters be freed?
 
     Deleted slots, volume labels, "." and ".." are passed over. Long-name slots
     that do not fit the entry behind them are ignored: the entry then goes by
@@ -75,14 +86,15 @@ fn fat32_next_record(image: [u8], from: i64) -> Fat32DirRecord:
             continue
         val short_name = _parse_short_name(image, at)
         val has_long = (first_offset >= 0 and next_sequence == 0 and long_name != "" and
-            long_name.len() <= 255 and _lfn_short_name_checksum(image, at).to_i32() == checksum)
+            long_name.len() <= 255 and long_name != "." and long_name != ".." and
+            _lfn_short_name_checksum(image, at).to_i32() == checksum)
         val first_slot = if has_long: first_offset else: off
         val name = if has_long: long_name else: short_name
         first_offset = -1
         if (attr & FAT32_ATTR_VOLUME_LABEL) != 0u8 or name == "." or name == "..":
             off = off + FAT32_ENTRY_BYTES
             continue
-        return Fat32DirRecord(at_end: false, name: name, short_name: short_name, attr: attr,
+        return Fat32DirRecord(at_end: false, name: name, short_name: if short_name == "": name else: short_name, attr: attr,
             cluster: fat32_entry_cluster(image, at), size: _read_u32_le(image, at + 28),
             first_offset: first_slot, entry_offset: off)
     _fat32_record_end(off)
@@ -130,5 +142,5 @@ fn fat32_short_name_field(name: text) -> Result<[u8], text>:
         return Err(refused)
     Ok(field)
 
-export Fat32DirRecord, fat32_next_record, fat32_entry_cluster, fat32_short_name_field
+export Fat32DirRecord, fat32_next_record, fat32_next_entry, fat32_entry_cluster, fat32_short_name_field
 export FAT32_ENTRY_BYTES, FAT32_ATTR_VOLUME_LABEL
