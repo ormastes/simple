@@ -71,7 +71,7 @@ pub(crate) fn strip_os_when_blocks(source: &str, target: &CfgTarget) -> Result<S
 /// pair) -- those are intentionally left ungated rather than risk excluding a
 /// declaration that should build.
 pub(crate) fn cfg_name_to_arch(name: &str) -> Option<TargetArch> {
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" | "x64" => Some(TargetArch::X86_64),
         "x86" | "i386" | "i686" => Some(TargetArch::X86),
         "aarch64" | "arm64" => Some(TargetArch::Aarch64),

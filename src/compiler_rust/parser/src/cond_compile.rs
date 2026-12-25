@@ -749,21 +749,49 @@ fn cfg_condition(line: &str) -> String {
 /// (`pipeline::cfg_strip`)? They select functions, globals and imports by bare
 /// architecture names and also know `all(..)`/`any(..)`, the caller's own target
 /// and the hint for a call of a removed function.
-fn selected_by_arch_pass(condition: &str, declaration: &str) -> bool {
+fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> bool {
+    let mut has_arch = false;
     let arch_only = tokenize_condition(&condition.replace(',', " ")).iter().all(|token| {
-        matches!(
+        if matches!(
             token.as_str(),
             "(" | ")" | "!" | "&&" | "||" | "and" | "or" | "not" | "all" | "any"
-        ) || (!token.starts_with("thumb") && !normalize_arch(token).is_empty() && normalize_arch(token) != "ppc64le")
+        ) {
+            return true;
+        }
+        let norm = normalize_arch(token);
+        let is_arch = !token.starts_with("thumb") && !norm.is_empty() && norm != "ppc64le";
+        if is_arch {
+            has_arch = true;
+        }
+        is_arch
     });
-    let keyword = declaration
+    if !arch_only || !has_arch {
+        return false;
+    }
+    let mut is_extern = false;
+    let mut keyword = None;
+    for word in declaration
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .find(|word| !matches!(*word, "pub" | "async" | "extern" | "static" | "common" | "lazy" | ""));
-    arch_only
-        && matches!(
-            keyword,
-            Some("fn" | "me" | "val" | "var" | "let" | "const" | "use" | "import" | "from" | "export")
-        )
+        .filter(|word| !word.is_empty())
+    {
+        match word {
+            "extern" => is_extern = true,
+            "pub" | "async" | "static" | "common" | "lazy" => {}
+            _ => {
+                keyword = Some(word);
+                break;
+            }
+        }
+    }
+    if is_extern {
+        return false;
+    }
+    match keyword {
+        Some("fn" | "val" | "var" | "let" | "const") => indent == 0,
+        Some("use" | "import" | "from") => true,
+        Some("export") => declaration.contains(" from "),
+        _ => false,
+    }
 }
 
 /// `@cfg` on declarations: mark every line of a declaration whose condition is
@@ -826,6 +854,8 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
                         end + 1,
                         cfg + 1
                     ));
+                } else {
+                    break;
                 }
             } else if !t.starts_with('#') {
                 break;
@@ -840,7 +870,7 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
         let mut active = true;
         for cfg in cfgs {
             let condition = cfg_condition(lines[cfg].trim());
-            if selected_by_arch_pass(&condition, after_attributes(declaration)) {
+            if selected_by_arch_pass(&condition, after_attributes(declaration), indent) {
                 continue;
             }
             let (value, diags) = eval_condition(&condition, os, arch);
@@ -849,7 +879,11 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
             skip[cfg] = true;
             any = true;
         }
-        if active || end == lines.len() {
+        if active {
+            continue;
+        }
+        if end == lines.len() {
+            skip[start..end].fill(true);
             continue;
         }
         // The declaration line, everything up to the close of the brackets it

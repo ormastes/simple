@@ -288,3 +288,41 @@ fn env_driven_target_selection_matches_the_corpus() {
         assert_eq!(tags(&select_branches(&os_else, os, arch).source), BTreeSet::from([expected.to_string()]), "{label}");
     }
 }
+
+#[test]
+fn cfg_arch_pass_rejects_empty_and_handles_non_top_level_and_eof() {
+    for cond in ["", "not", "all", "any", "and", "or", "()"] {
+        let src = format!("@cfg({cond})\nfn gone() -> i64: 1\n");
+        let sel = select_branches(&src, "linux", "x86_64");
+        assert!(!sel.balanced && !sel.diagnostics.is_empty(), "@cfg({cond}) must error: {sel:?}");
+    }
+
+    // extern fn and indented methods are evaluated directly (not left to cfg_strip).
+    let ext = "@cfg(arm64)\nextern fn only_arm() -> i64\nfn kept() -> i64: 1\n";
+    let sel_ext = select_branches(ext, "linux", "x86_64");
+    assert!(sel_ext.balanced && sel_ext.diagnostics.is_empty(), "{sel_ext:?}");
+    assert!(!sel_ext.source.contains("only_arm") && sel_ext.source.contains("kept"));
+
+    let method = "class Box:\n    a: i64\n    @cfg(arm64)\n    fn only_arm() -> i64: 1\n    fn kept() -> i64: 2\n";
+    let sel_method = select_branches(method, "linux", "x86_64");
+    assert!(sel_method.balanced && sel_method.diagnostics.is_empty(), "{sel_method:?}");
+    assert!(!sel_method.source.contains("only_arm") && sel_method.source.contains("kept"));
+
+    // Blank line before any @cfg does not attach the earlier attribute to the false @cfg.
+    let separated = "@inline\n\n@cfg(false)\nfn gone() -> i64: 1\nfn kept() -> i64: 2\n";
+    let sel_sep = select_branches(separated, "linux", "x86_64");
+    assert!(sel_sep.balanced && sel_sep.diagnostics.is_empty(), "{sel_sep:?}");
+    assert!(sel_sep.source.contains("@inline") && !sel_sep.source.contains("gone") && sel_sep.source.contains("kept"));
+
+    // Dangling @cfg(false) + attribute at EOF removes both lines.
+    let eof = "fn kept() -> i64: 1\n@cfg(false)\n@export(\"x\")";
+    let sel_eof = select_branches(eof, "linux", "x86_64");
+    assert!(sel_eof.balanced && sel_eof.diagnostics.is_empty(), "{sel_eof:?}");
+    assert!(sel_eof.source.contains("kept") && !sel_eof.source.contains("@export"));
+
+    // Top-level bare `export foo` (without `from`) is evaluated directly.
+    let bare_exp = "@cfg(arm64)\nexport only_arm\nfn kept() -> i64: 1\n";
+    let sel_exp = select_branches(bare_exp, "linux", "x86_64");
+    assert!(sel_exp.balanced && sel_exp.diagnostics.is_empty(), "{sel_exp:?}");
+    assert!(!sel_exp.source.contains("only_arm") && sel_exp.source.contains("kept"));
+}

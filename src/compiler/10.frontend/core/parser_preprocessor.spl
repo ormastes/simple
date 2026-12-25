@@ -301,7 +301,7 @@ fn _pp_extract_cfg_condition(line: text) -> text:
     # Extract from @cfg(condition) or @cfg("key", "value")
     # For key-value form, convert to key=value for eval
     val raw = _pp_extract_paren_condition(line)
-    if raw.contains(","):
+    if raw.contains(",") and not raw.contains("("):
         val parts = raw.split(",")
         if parts.len() >= 2:
             val key = cfg_strip_quotes(parts[0].trim())
@@ -418,9 +418,11 @@ fn _pp_check_cfg_position(attributes: text, line: i64):
 # It may stand on the line that closes an attribute.
 fn _pp_attributed_declaration(lines: [text], start: i64) -> (i64, text):
     var i = start
+    var saw_cfg = false
     while i < lines.len():
         val line = lines[i].trim()
         if line.starts_with("@") and _pp_after_attributes(line) == "":
+            if line.starts_with("@cfg("): saw_cfg = true
             var depth = _pp_line_bracket_delta(line)
             while depth > 0 and i + 1 < lines.len():
                 i = i + 1
@@ -429,6 +431,8 @@ fn _pp_attributed_declaration(lines: [text], start: i64) -> (i64, text):
                 if _pp_after_attributes(behind) != "":
                     return (i, " ".repeat(_pp_target_indent(lines[start])) + behind)
                 depth = depth + _pp_line_bracket_delta(lines[i])
+        elif line == "" and not saw_cfg:
+            return (i, lines[i])
         elif line != "" and not line.starts_with("#"):
             return (i, lines[i])
         i = i + 1
@@ -907,7 +911,8 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
             val (declaration_index, declaration_text) = _pp_attributed_declaration(out_lines, i)
             var cfg_ok = true
             var cfg_line = 0
-            for cfg_index in i..declaration_index:
+            var cfg_index = i
+            while cfg_index < declaration_index:
                 pp_state._pp_line = cfg_index + 1
                 # `lines`: a directive that became empty is no empty line.
                 if cfg_line > 0 and lines[cfg_index].trim() == "":
@@ -915,6 +920,12 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 val attributes = out_lines[cfg_index].trim()
                 if attributes.starts_with("@"): _pp_check_cfg_position(_pp_behind_attribute(attributes), cfg_index + 1)
                 if not attributes.starts_with("@cfg("):
+                    if attributes.starts_with("@"):
+                        var attr_depth = _pp_line_bracket_delta(attributes)
+                        while attr_depth > 0 and cfg_index + 1 < declaration_index:
+                            cfg_index = cfg_index + 1
+                            attr_depth = attr_depth + _pp_line_bracket_delta(out_lines[cfg_index])
+                    cfg_index = cfg_index + 1
                     continue
                 cfg_line = cfg_index + 1
                 val cfg_cond = _pp_extract_cfg_condition(out_lines[cfg_index].trim())
@@ -939,6 +950,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                     condition_result, cfg_ok, excluded_kind,
                     excluded_start, excluded_end)
                 _pp_strip_note("cfg", cfg_cond, condition_result)
+                cfg_index = cfg_index + 1
             for line_index in i..declaration_index:
                 val attribute = out_lines[line_index]
                 val removed = not cfg_ok or attribute.trim().starts_with("@cfg(")
@@ -988,6 +1000,7 @@ pub fn _pp_preprocess_conditionals_target_receipted_v1(
     source: text, target_os: text, target_arch: text
 ) -> Result<FrontendTargetPreprocessV1, text>:
     if target_os == "" or target_arch == "":
+        pp_state._pp_error_line = 0
         return Err("explicit target cfg OS and architecture are required")
     pp_state._pp_target_mode = true
     pp_state._pp_target_os = target_os
