@@ -2660,6 +2660,42 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Leave the final value of every `p: &mut T` parameter for the caller
+    /// (`write_back_borrowed_args`). A list or a value struct was written in
+    /// the caller's own block; only the caller of a generic function, which
+    /// does not know that, takes it from here.
+    fn emit_borrowed_param_results(&mut self, func: &HirFunction) -> MirLowerResult<()> {
+        for (index, param) in func.params.iter().enumerate() {
+            let is_array = self
+                .type_registry
+                .and_then(|tr| tr.get_array_element(param.ty))
+                .is_some();
+            let in_place = is_array || self.copies_as_value_struct(param.ty);
+            if !param.borrowed_mut || in_place && !func.name.contains("$__spec_") {
+                continue;
+            }
+            for block_id in self.returning_blocks()? {
+                self.set_current_block(block_id)?;
+                let value = self.lower_local_expr(index, param.ty)?;
+                let boxed = self.box_scalar_for_tagged_slot(TypeId::ANY, param.ty, value)?;
+                self.with_func(|func, current_block| {
+                    let index_reg = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: index_reg,
+                        value: index as i64,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_mut_param_set"),
+                        args: vec![index_reg, boxed],
+                    });
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_mut_array_param_writebacks(&mut self, writebacks: &[MutArrayParamWriteback]) -> MirLowerResult<()> {
         if writebacks.is_empty() {
             return Ok(());
@@ -6206,6 +6242,7 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lends.clear();
         self.emit_mut_array_param_writebacks(&mut_array_writebacks)?;
         self.emit_param_copy_frees(&freed_param_copies)?;
+        self.emit_borrowed_param_results(func)?;
 
         self.drop_unused_collection_write_results()?;
         self.drop_unused_unit_tuples()?;

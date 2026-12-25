@@ -163,32 +163,18 @@ fn mir_method_receiver_is_handle_word_v1(receiver: HirParam, provider_symbols: S
             if val owner = provider_symbols.get_symbol_raw(owner_symbol.id):
                 val owner_info: HirSymbol = owner
                 owner_kind = Some(owner_info.kind)
-                owner_custom = custom_primitive_tag_of_symbol_v1(provider_symbols, owner_symbol.id) >= 0
+                owner_custom = false
         case _: return false
     mir_method_receiver_handle_word_kind_v1(receiver.name, owner_kind, owner_custom)
 
 # Symbol-free ABI stand-in for a provider-local `Named` parameter type, read
-# from the DEFINING module's symbols: the handle word for a plain
-# class/struct/enum, the underlying scalar for a unit/newtype -- the register
-# class lower_type's Named arm gives the real type. Returned UNCHANGED (still
-# Named, so the registry rejects it) when the provider's table does not prove
-# either: an unknown id, another symbol kind, or a unit/newtype whose name- and
-# symbol-keyed records disagree (the symbol-keyed record is bound per name, so
-# a foreign table's id may collide).
+# from the DEFINING module's symbols: the handle word for a class, struct
+# (including one-field unit/newtype records), or enum -- matching lower_type.
+# Returned UNCHANGED (still Named, so the registry rejects it) when the
+# provider's table does not prove one of those nominal kinds.
 fn mir_abi_named_param_stand_in_v1(type_: HirType, symbol_id: i64, provider_symbols: SymbolTable) -> HirType:
     if val owner = provider_symbols.get_symbol_raw(symbol_id):
         val owner_info: HirSymbol = owner
-        if custom_primitive_tag_of_symbol_v1(provider_symbols, symbol_id) >= 0:
-            val symbol_tag = custom_primitive_tag_of_bound_symbol_v1(provider_symbols, symbol_id)
-            if symbol_tag < 0:
-                return type_
-            if symbol_tag == TYPE_BOOL:
-                return HirType(kind: HirTypeKind.Bool, span: type_.span)
-            if symbol_tag == TYPE_I64:
-                return HirType(kind: HirTypeKind.Int(64, true), span: type_.span)
-            if symbol_tag == TYPE_F64:
-                return HirType(kind: HirTypeKind.Float(64), span: type_.span)
-            return type_
         match owner_info.kind:
             case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
                 return HirType(kind: HirTypeKind.Int(64, true), span: type_.span)
@@ -625,6 +611,9 @@ fn hir_type_is_array(type_: HirType) -> bool:
 fn runtime_module_initializer_supported(const_: HirConst) -> bool:
     # A top-level statement of any kind (`if`, `for`, `while`, a call).
     if hir_const_is_unit_typed(const_):
+        return true
+    # `val H: i64? = 3`: the option is made at run time, never a plain constant.
+    if hir_type_is_scalar_option_v1(const_.type_):
         return true
     match const_.value.kind:
         case IntLit(_, _) | FloatLit(_, _) | FloatLexeme(_, _) | BoolLit(_): false
@@ -2813,16 +2802,25 @@ impl MirLowering:
         plain: hir_type_mentions_type_param_v1 does not look into a function type."""
         match ty.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
-            case HirTypeKind.Named(_, args): args.len() == 0 and not self.hir_type_mentions_type_param_v1(ty, symbols)
-            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
-            case HirTypeKind.Dict(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
+            case HirTypeKind.Unit: true
+            case HirTypeKind.Named(_, args): self.hir_types_are_plainly_free_of_t_v1(args, symbols) and not self.hir_type_mentions_type_param_v1(ty, symbols)
+            case HirTypeKind.Tuple(items): self.hir_types_are_plainly_free_of_t_v1(items, symbols)
+            case HirTypeKind.Function(params, ret, _): self.hir_types_are_plainly_free_of_t_v1(params, symbols) and self.hir_type_is_plainly_free_of_t_v1(ret, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value) | HirTypeKind.Result(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
             case _: false
+
+    me hir_types_are_plainly_free_of_t_v1(types: [HirType], symbols: SymbolTable) -> bool:
+        for ty in types:
+            if not self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return false
+        true
 
     me hir_type_is_erased_dict_param_safe_v1(ty: HirType, symbols: SymbolTable) -> bool:
         """True when a parameter of an `#erased-dict-class` method can only
         carry values compatible with the tagged RuntimeValue `T` ABI (concrete
-        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). Function
-        parameters stay false because callbacks return concrete raw `T?`."""
+        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). A function
+        is one when each `T` in its type is bare: a callback returns a concrete
+        raw `T?`."""
         if self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return true
         if self.hir_type_is_bare_type_param_v1(ty, symbols): return true
         match ty.kind:
@@ -2838,6 +2836,10 @@ impl MirLowering:
                         if dict_info.name == "Dict":
                             return self.hir_type_is_plainly_free_of_t_v1(dict_args[0], symbols) and (self.hir_type_is_bare_type_param_v1(dict_args[1], symbols) or self.hir_type_is_plainly_free_of_t_v1(dict_args[1], symbols))
                 return false
+            case HirTypeKind.Function(params, ret, _):
+                for param in params + [ret]:
+                    if not self.hir_type_is_bare_type_param_v1(param, symbols) and not self.hir_type_is_plainly_free_of_t_v1(param, symbols): return false
+                return true
             case _: return false
 
     me hir_type_fn_mentions_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
@@ -2927,20 +2929,18 @@ impl MirLowering:
         if owner == "": return
         if (bootstrap_fn_ret_err_shape_lookup(class_marker) ?? "") != "1":
             return
-        # `-> T?` where every parameter is compatible with the tagged dict-class
-        # `T` ABI (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class
-        # whose other fields are plainly free of `T`: the payload is a tagged
-        # RuntimeValue word, which the caller decodes (decode_erased_dict_opt_result_v1).
-        match fn_return_type.kind:
-            case HirTypeKind.Optional(word_inner):
-                var stored_word = self.hir_type_is_bare_type_param_v1(word_inner, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
-                for word_param in fn_params:
-                    if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
-                        stored_word = false
-                if stored_word:
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
-            case _: ()
+        # A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) where
+        # every parameter is compatible with the tagged dict-class `T` ABI
+        # (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class whose
+        # other fields are plainly free of `T`: each `T` is a tagged
+        # RuntimeValue word, which the caller decodes (decode_erased_dict_result_v1).
+        var stored_word = self.hir_type_mentions_type_param_v1(fn_return_type, module_symbols) and not self.hir_type_is_bare_type_param_v1(fn_return_type, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
+        for word_param in fn_params:
+            if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
+                stored_word = false
+        if stored_word:
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
         var erased_flags = ""
         var erased_any = false
         for erased_param in fn_params:
@@ -4448,6 +4448,7 @@ impl MirLowering:
                 local_is_trait, local_is_inherent, local_is_trait or local_is_inherent)
 
         val bitfield_values = module.bitfields.values()
+        val current_mod_canon_bf = mir_layout_canonical_module_name(module.name)
         var bi = 0
         while bi < bitfield_values.len():
             val bitfield_def: HirBitfield = bitfield_values[bi]
@@ -4457,37 +4458,43 @@ impl MirLowering:
             # the whole map by nil.
             val bf_fields = self.hir_bitfield_fields(bitfield_def)
             self.bitfield_map[sym_id.id] = bf_fields
+            val canonical_bf_sym = self.canonical_mir_type_symbol(sym_id)
+            if canonical_bf_sym.id >= 0:
+                self.bitfield_map[canonical_bf_sym.id] = bf_fields
             if val bf_sym_info = module.symbols.get_symbol(Some(sym_id)):
-                var bf_backing = "other"
-                match bitfield_def.backing_type.kind:
-                    case HirTypeKind.Int(bits, signed):
-                        bf_backing = if signed: "i{bits}" else: "u{bits}"
-                    case HirTypeKind.Float(fbits):
-                        bf_backing = "f{fbits}"
-                    case HirTypeKind.Bool:
-                        bf_backing = "bool"
-                    case HirTypeKind.Char:
-                        bf_backing = "char"
-                    case HirTypeKind.Str:
-                        bf_backing = "text"
-                    case HirTypeKind.Unit:
-                        bf_backing = "()"
-                    case HirTypeKind.Nil:
-                        bf_backing = "nil"
-                    case HirTypeKind.Named(nsym, _):
-                        if val ninfo = module.symbols.get_symbol(Some(nsym)):
-                            bf_backing = "named:{ninfo.name}"
-                        else:
-                            bf_backing = "named#{nsym.id}"
-                    case HirTypeKind.Infer(infer_id, infer_level):
-                        bf_backing = "infer:{infer_id}:{infer_level}"
-                    case _:
-                        bf_backing = "other"
-                var bf_rows: [text] = ["bitfield={bitfield_def.name};backing={bf_backing}"]
-                for raw_bf_f in bf_fields:
-                    val bf_f: HirBitfieldField = raw_bf_f
-                    bf_rows.push("field={bf_f.name};offset={bf_f.bit_offset};width={bf_f.bit_width};reserved={bf_f.is_reserved}")
-                self.register_composite_layout_digest_v1(bf_sym_info, sha256_text(bf_rows.join("\n")))
+                val bf_owner_canon = mir_layout_canonical_module_name(bf_sym_info.defining_module ?? "")
+                val bf_owned_here = bf_owner_canon == "" or current_mod_canon_bf == "" or bf_owner_canon == current_mod_canon_bf
+                if bf_owned_here:
+                    var bf_backing = "other"
+                    match bitfield_def.backing_type.kind:
+                        case HirTypeKind.Int(bits, signed):
+                            bf_backing = if signed: "i{bits}" else: "u{bits}"
+                        case HirTypeKind.Float(fbits):
+                            bf_backing = "f{fbits}"
+                        case HirTypeKind.Bool:
+                            bf_backing = "bool"
+                        case HirTypeKind.Char:
+                            bf_backing = "char"
+                        case HirTypeKind.Str:
+                            bf_backing = "text"
+                        case HirTypeKind.Unit:
+                            bf_backing = "()"
+                        case HirTypeKind.Nil:
+                            bf_backing = "nil"
+                        case HirTypeKind.Named(nsym, _):
+                            if val ninfo = module.symbols.get_symbol(Some(nsym)):
+                                bf_backing = "named:{ninfo.name}"
+                            else:
+                                bf_backing = "named#{nsym.id}"
+                        case HirTypeKind.Infer(infer_id, infer_level):
+                            bf_backing = "infer:{infer_id}:{infer_level}"
+                        case _:
+                            bf_backing = "other"
+                    var bf_rows: [text] = ["bitfield={bitfield_def.name};backing={bf_backing}"]
+                    for raw_bf_f in bf_fields:
+                        val bf_f: HirBitfieldField = raw_bf_f
+                        bf_rows.push("field={bf_f.name};offset={bf_f.bit_offset};width={bf_f.bit_width};reserved={bf_f.is_reserved}")
+                    self.register_composite_layout_digest_v1(bf_sym_info, sha256_text(bf_rows.join("\n")))
             bi = bi + 1
 
         # Lower type definitions so headers/export wrappers can consume real MIR types.
@@ -4790,7 +4797,7 @@ impl MirLowering:
         # lower_runtime_module_initializers_named).
         if hir_const_is_unit_typed(const_):
             return
-        var folded = self.lower_const_expr(const_.value)
+        var folded = self.folded_binding_v1(const_)
         match const_.value.kind:
             case StringLit(_, _):
                 if runtime_module_initializer_supported(const_):
@@ -5026,7 +5033,7 @@ impl MirLowering:
             val folded_const: HirConst = raw_folded
             if self.script_init_steps.contains_key(folded_const.symbol.id) and
                     not runtime_module_initializer_supported(folded_const) and
-                    self.lower_const_expr(folded_const.value).?:
+                    self.folded_binding_v1(folded_const).?:
                 self.script_init_steps.remove(folded_const.symbol.id)
         var dynamic = runtime_module_initializers_in_declaration_order(consts, self.script_init_steps)
         # Function-pointer slots need the same runtime-initialized global

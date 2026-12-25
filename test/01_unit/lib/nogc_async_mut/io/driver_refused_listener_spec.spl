@@ -1,0 +1,229 @@
+# @cover src/lib/nogc_async_mut/io/driver.spl
+# @req REQ-NET-SERVICE-BASE-001
+"""# A listener that the event loop refuses
+
+Its owner submits the next accept after each completion. The driver tries the
+listener again after growing pauses, so the owner's loop does not run at full
+speed, and says after six refusals in a row that it is over. The owner ends it
+and says why.
+
+The refused descriptor is a closed socket: the event loop does not take it."""
+
+use std.spec
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.concurrent.channel.{Channel, channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{default_server_config}
+use std.http_server.worker.{Worker}
+use std.io_runtime.{file_delete}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
+use std.nogc_async_mut.io.file.{errno_to_io_error}
+use std.nogc_async_mut.io.quic.quic_server.{QuicServer, default_quic_server_config}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.io.udp_server.{AsyncUdpServer, default_udp_server_config}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+var _ends: [text] = []
+
+fn new_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: [],
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: _ends.push(reason),
+        pending_frame_bytes: \: 0
+    )
+
+fn closed_socket() -> i64:
+    val fd = tcp_backend_bind("127.0.0.1:0")
+    val closed = tcp_backend_close(fd)
+    fd
+
+fn with_pump(check: fn(ServicePump)):
+    val log = "/tmp/driver_refused_listener_{time_now_unix_micros()}.log"
+    expect(svc_audit_open(log, false).is_ok()).to_equal(true)
+    var pump = ServicePump.new("refused", svc_limits_default(),
+        server_lifecycle_v1_new("refused", server_lifecycle_default_quota()), new_session)
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    check(pump)
+    file_delete(log)
+
+fn text_messages(channel: Channel) -> [text]:
+    var all: [text] = []
+    var reading = true
+    while reading:
+        val message: text? = channel.try_recv()
+        if val one = message:
+            all.push(one)
+        else:
+            reading = false
+    all
+
+describe "the driver, for an owner that submits again at once":
+    it "tries a refused listener after growing pauses, and says at the sixth refusal that it is over":
+        var driver = IoDriver.new()
+        val fd = closed_socket()
+        val began = current_time_ms()
+        var op = driver.submit_accept(fd)
+        var flags: [i64] = []
+        var times: [i64] = []
+        var polls = 0
+        while polls < 40 and not flags.contains(IO_LISTENER_OVER):
+            polls = polls + 1
+            for index in 0..driver.poll_count(8, 1000):
+                expect(driver.poll_id(index)).to_equal(op)
+                expect(driver.poll_result(index)).to_equal(-1)
+                flags.push(driver.poll_flags(index))
+                times.push(current_time_ms() - began)
+                op = driver.submit_accept(fd)
+        driver.close()
+        expect(flags).to_equal([IO_REFUSED, IO_REFUSED, IO_REFUSED, IO_REFUSED, IO_REFUSED, IO_LISTENER_OVER])
+        val earliest = [0, 95, 290, 690, 1490, 3090]
+        var early: [text] = []
+        for index in 0..6:
+            if times[index] < earliest[index]:
+                early.push("refusal {index} after {times[index]} ms")
+        expect(early).to_equal([])
+
+    it "pauses also for an owner that takes the completions one by one":
+        var driver = IoDriver.new()
+        val fd = closed_socket()
+        for index in 0..4:
+            val op = driver.submit_udp_recv(fd, 64)
+        # Four operations end with each try, so the fifth and the ninth that end
+        # need a new one. A slow host makes more tries, never fewer.
+        var tries: [i64] = []
+        while tries.len() < 9:
+            for index in 0..driver.poll_count(1, 1000):
+                tries.push(driver._refused_counts[0])
+                val op = driver.submit_udp_recv(fd, 64)
+        driver.close()
+        expect(tries[4] >= 2).to_equal(true)
+        expect(tries[8] >= 3).to_equal(true)
+
+    it "forgets the refusals when the event loop takes the listener":
+        var driver = IoDriver.new()
+        # The first refusal is real, so the event loop exists.
+        val refused = driver.submit_accept(closed_socket())
+        expect(driver.poll_count(8, 0)).to_equal(1)
+        # A number of a closed socket is not given again here, so the spec
+        # writes down the two refusals of a listener that works by now.
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver._refused_fds.push(listener)
+        driver._refused_counts.push(2)
+        driver._refused_until_ms.push(driver._now_ms() + 200)
+        val at = driver._refused_at(listener)
+        driver._refused_before_id.push(0)
+        val op = driver.submit_accept(listener)
+        val client = TcpStream.connect(tcp_backend_local_addr(listener) ?? "").unwrap()
+        # The pause may be over by now on a slow host.
+        val tried = driver.registered_fds().contains(listener)
+        expect(tried and at < driver._refused_fds.len() and driver._refused_pause(at) > 0).to_equal(false)
+        var count = 0
+        var polls = 0
+        while count == 0 and polls < 100:
+            count = driver.poll_count(8, 1000)
+            polls = polls + 1
+        expect(count).to_equal(1)
+        expect(driver.poll_id(0)).to_equal(op)
+        expect(driver.poll_result(0) >= 0).to_equal(true)
+        expect(driver._refused_fds.contains(listener)).to_equal(false)
+        val peer_closed = tcp_backend_close(driver.poll_result(0))
+        val closed = client.close()
+        val listener_closed = tcp_backend_close(listener)
+        driver.close()
+
+describe "the owner of a refused listener":
+    it "is an HTTP worker: it reports the refusal and ends":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:0"
+        val status = channel_new()
+        match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), Some(status)):
+            Err(_): expect("worker").to_equal("created")
+            Ok(created):
+                var worker = created
+                val closed = tcp_backend_close(worker.listener_fd)
+                worker.run()
+                val lines = text_messages(status)
+                expect(lines[0]).to_start_with("loop ")
+                expect(lines.slice(1, lines.len())).to_equal(["ready", "listener refused", "drained", "loop -1", "ended"])
+
+    it "is a UDP server: it ends and says why":
+        var server = AsyncUdpServer.create(default_udp_server_config())
+        server.udp_fd = closed_socket()
+        server.running = true
+        server._arm_recv_ops()
+        var polls = 0
+        while server.is_running() and polls < 1000:
+            val datagrams = server.poll()
+            polls = polls + 1
+        expect(server.is_running()).to_equal(false)
+        expect(server.end_reason).to_equal("the event loop refuses the UDP socket")
+
+    it "is a QUIC server: it ends and says why":
+        var server = QuicServer.create(default_quic_server_config())
+        server.udp_fd = closed_socket()
+        server.running = true
+        server._arm_recv_ops()
+        var polls = 0
+        while server.is_running() and polls < 1000:
+            val events = server.poll()
+            polls = polls + 1
+        expect(server.is_running()).to_equal(false)
+        expect(server.end_reason).to_equal("the event loop refuses the UDP socket")
+
+    it "is a service pump: the caller gets an error, and the listener is gone":
+        with_pump(\pump:
+            var p = pump
+            var row = p.listeners[0]
+            p.driver.cancel_fd(row.fd)
+            val closed = tcp_backend_close(row.fd)
+            row.accept_op = p.driver.submit_accept(row.fd)
+            var error = ""
+            var turns = 0
+            while error == "" and turns < 1000:
+                turns = turns + 1
+                match p.run_once(8, 1000):
+                    Ok(_): pass_dn
+                    Err(message): error = message
+            expect(error).to_start_with("the event loop refuses the listener on 127.0.0.1:")
+            expect(p.listeners[0].active).to_equal(false)
+        )
+
+describe "what a refusal is called":
+    it "is not a reset by the peer, for a connection of a service":
+        with_pump(\pump:
+            var p = pump
+            _ends.clear()
+            val client = TcpStream.connect(p.listener_addr(1)).unwrap()
+            for turn in 0..200:
+                if p.core.active == 0:
+                    val ran = p.run_once(8, 10)
+            expect(p.core.active).to_equal(1)
+            var slot = 0
+            while p.core.conns[slot].sock_conn == 0:
+                slot = slot + 1
+            p.driver.cancel_fd(p.core.conns[slot].sock_fd)
+            val closed = tcp_backend_close(p.core.conns[slot].sock_fd)
+            p.core.conns[slot].sock_recv = p.driver.submit_recv_raw(p.core.conns[slot].sock_fd, 16)
+            for turn in 0..200:
+                if _ends.len() == 0:
+                    val ran = p.run_once(8, 10)
+            expect(_ends).to_equal(["event_loop_refused"])
+            val client_closed = client.close()
+        )
+
+    it "is not errno 1, for a file":
+        expect(errno_to_io_error(-1).message).to_equal("the operation failed")
+        expect(errno_to_io_error(-2).message).to_equal("file not found")

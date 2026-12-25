@@ -10503,6 +10503,39 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     exit(1);
 }
 
+/* Final values of `&mut` parameters, by parameter position: the callee leaves
+ * them right before it returns, the caller takes them before any other call.
+ * Twin: Rust runtime value/collections.rs. */
+#define RT_MUT_PARAM_MAX 64
+static _Thread_local int64_t rt_mut_param_values[RT_MUT_PARAM_MAX];
+static _Thread_local unsigned char rt_mut_param_left[RT_MUT_PARAM_MAX];
+
+static int64_t* rt_mut_param_slot(int64_t index) {
+    if (index < 0 || index >= RT_MUT_PARAM_MAX) {
+        fprintf(stderr, "Runtime error: a `&mut` parameter must be one of the first %d parameters.\n", RT_MUT_PARAM_MAX);
+        exit(70);
+    }
+    return &rt_mut_param_values[index];
+}
+
+void rt_mut_param_set(int64_t index, int64_t value) {
+    *rt_mut_param_slot(index) = value;
+    rt_mut_param_left[index] = 1;
+}
+
+/* Once per value. None means that the callee wrote in the caller's own block
+ * and the caller did not know it: the value of an earlier call must never be
+ * stored. */
+int64_t rt_mut_param_take(int64_t index) {
+    int64_t value = *rt_mut_param_slot(index);
+    if (!rt_mut_param_left[index]) {
+        fprintf(stderr, "Runtime error: the called function left no new value for `&mut` parameter %lld.\n", (long long)index + 1);
+        exit(70);
+    }
+    rt_mut_param_left[index] = 0;
+    return value;
+}
+
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR
  * lowering (switch_operators_calls.spl). rt_string_to_int above requires an
  * ALREADY-tagged receiver (rt_core_as_string-checked, 0 otherwise) -- the
@@ -18817,11 +18850,52 @@ static void rt_io_file_require_fd(int64_t fd, const char* symbol) {
 
 /* Canonical descriptor provider for std.nogc_sync_mut.io.FileHandle. Mode
  * encoding matches runtime/src/value/sffi/file_io/io_file.rs exactly:
- * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create. */
+ * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create,
+ * 4 read/write existing regular file (no-follow, no-create),
+ * 5 read-only existing regular file (no-follow, no-create). */
 int64_t rt_io_file_open(const uint8_t* path_ptr, uint64_t path_len, int64_t mode) {
     char path[RT_TEXT_PATH_MAX];
     int flags;
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return -1;
+    if (mode == 4 || mode == 5) {
+        if (path_len == 0 || path[path_len - 1] == '/' || path[path_len - 1] == '\\') return -1;
+#if defined(_WIN32)
+        wchar_t* wide_path = rt_widen_long_path_rc(path);
+        if (!wide_path) return -1;
+        DWORD access = (mode == 4) ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        HANDLE handle = CreateFileW(
+            wide_path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wide_path);
+        if (handle == INVALID_HANDLE_VALUE) return -1;
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileType(handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        int crt_flags = (mode == 4 ? _O_RDWR : _O_RDONLY) | _O_BINARY;
+        int fd = _open_osfhandle((intptr_t)handle, crt_flags);
+        if (fd < 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        return (int64_t)fd;
+#elif defined(O_NOFOLLOW)
+        flags = (mode == 4 ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        int fd = open(path, flags);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            rt_crt_close(fd);
+            return -1;
+        }
+        return (int64_t)fd;
+#else
+        return -1;
+#endif
+    }
     switch (mode) {
         case 0: flags = O_RDONLY; break;
         case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;

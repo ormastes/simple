@@ -2,6 +2,15 @@
 # Link only a minimal reference, using the firmware's section-GC settings.
 set -eu
 cd "$(dirname "$0")/../../.."
+# The first clang on PATH may be built without RISC-V: take one that has it,
+# with the linker beside it.
+bin=
+for cc in "${CLANG:-clang}" clang /usr/lib/llvm-*/bin/clang; do
+    cc=$(command -v "$cc") || continue
+    [ -x "$(dirname "$cc")/ld.lld" ] || continue
+    "$cc" --print-targets 2>/dev/null | grep -q riscv32 && { bin=$(dirname "$cc"); break; }
+done
+[ -n "$bin" ] || { echo "ERROR — nothing was checked (no clang with the riscv32 target and ld.lld beside it)"; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -r "$tmp"' EXIT
 script=src/os/kernel/arch/riscv32/linker.ld
@@ -15,8 +24,8 @@ for mode in kernel firmware; do
         echo '_start: ret'
         if [ "$mode" = firmware ]; then echo '.word _nandram_start'; fi
     } >"$tmp/$mode.s"
-    clang --target=riscv32-unknown-elf -march=rv32im -c "$tmp/$mode.s" -o "$tmp/$mode.o"
-    ld.lld -m elf32lriscv -T "$script" --no-relax --gc-sections -o "$tmp/$mode.elf" "$tmp/$mode.o"
+    "$bin/clang" --target=riscv32-unknown-elf -march=rv32im -c "$tmp/$mode.s" -o "$tmp/$mode.o"
+    "$bin/ld.lld" -m elf32lriscv -T "$script" --no-relax --gc-sections -o "$tmp/$mode.elf" "$tmp/$mode.o"
 done
 start=$(symbol firmware _nandram_start)
 end=$(symbol firmware _nandram_end)

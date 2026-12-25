@@ -71,17 +71,20 @@
 #     members are never checked, only counted. On this tree that is a large
 #     share of all imports, so "0 new" here is emphatically NOT "every symbol
 #     in the tree resolves".
-#   * Re-export following is ONE hop (the module's own file plus its
-#     `__init__.spl`). A symbol re-exported through two modules is accepted by
-#     the whole-word fallback rather than genuinely resolved.
+#   * Wildcard re-exports are followed at any depth, plain `use M.*` included,
+#     and a name mentioned anywhere behind the facade is accepted.
+#   * `unit.*` is opaque to the loader and is never reported: the loader
+#     answers such a path with UNIT_OPAQUE_SENTINEL when it finds no file
+#     (resolve_unit_module_path in interpreter_module/path_resolution.rs), so
+#     `use unit.length.km` never fails.
 #   * Conditional/platform-gated modules are not modelled.
 # The execution oracle (`check-dangling-imports`) remains the ground truth
-# for recall. This gate is the cheap ratchet that runs on every push.
+# for recall. This gate is the cheap ratchet of the extended CI job and land.shs.
 #
 # WHICH CLASSES THE RATCHET ACTS ON -- and why it is not all four
 # -----------------------------------------------------------------
-# All four classes are counted, printed, and frozen in the baseline. Only
-# MODULE_MISSING and MEMBER_MISSING can FAIL a push. This is an evidence-driven
+# All four classes are counted and printed; the baseline holds the enforced
+# two. Only MODULE_MISSING and MEMBER_MISSING can FAIL a push. This is an evidence-driven
 # narrowing, not a convenience:
 #   * MEMBER_NOT_VISIBLE was measured at 68,449 instances across the tree after
 #     both `pub`/`export` declaration forms AND bare `export a, b` re-export
@@ -95,7 +98,7 @@
 #   * UNRESOLVABLE (20,134) is by construction not a defect: a glob or
 #     whole-module import is legal Simple that a static reader cannot follow.
 #     Failing a push for adding one would punish correct code.
-# MODULE_MISSING (5,836) and MEMBER_MISSING (16,797) are the two classes where
+# MODULE_MISSING and MEMBER_MISSING are the two classes where
 # every hand-checked instance was real rename/move drift, so they are the two
 # the ratchet enforces.
 #
@@ -116,6 +119,11 @@
 #
 # `--selftest` runs before every scan and is fatal.
 #
+#   --list                print the enforced findings of this tree, compare nothing.
+#   --base=REV [--rev=REV]  delta: committed content of --rev (default HEAD)
+#                         against the merge base with --base. Only a finding
+#                         that is neither baselined nor present at the merge
+#                         base FAILs; stale entries are left to the full run.
 #   --generate-baseline   deliberate, REVIEWED baseline updates only. A FAIL
 #                         naming new offenders is real new drift; regenerating
 #                         hides it. Read the diff first.
@@ -138,6 +146,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd) || REPO_ROOT=""
 
 BASELINE="$REPO_ROOT/scripts/check/use_target_resolves_baseline.txt"
 MODE="scan"
+NEW_REV=HEAD
 SCAN_ROOT="$REPO_ROOT"
 
 for a in "$@"; do
@@ -146,7 +155,9 @@ for a in "$@"; do
         --generate-baseline) MODE="generate" ;;
         --root=*) SCAN_ROOT=${a#--root=} ;;
         --baseline=*) BASELINE=${a#--baseline=} ;;
-        --internal-scan) MODE="internal" ;;
+        --list) MODE="list" ;;
+        --base=*) MODE="delta"; BASE_REV=${a#--base=} ;;
+        --rev=*) NEW_REV=${a#--rev=} ;;
         *) ;;
     esac
 done
@@ -165,7 +176,7 @@ scan_tree() {
       # is far faster); plain find otherwise, so fixtures without a git repo
       # still work.
       if [ -d .git ] && command -v git >/dev/null 2>&1; then
-          git ls-files -- 'src/*.spl' 'src/**/*.spl' 'test/*.spl' 'test/**/*.spl' 2>/dev/null
+          git -c core.quotePath=false ls-files -- 'src/*.spl' 'src/**/*.spl' 'test/*.spl' 'test/**/*.spl' 2>/dev/null
       else
           find src test -name '*.spl' -type f 2>/dev/null
       fi |
@@ -179,13 +190,20 @@ scan_tree() {
         [ -f "$st_root/$st_path" ] || { echo "#ERROR tracked source is not materialized: $st_path"; st_missing=1; break; }
     done < "$TMP/files.txt"
     [ "$st_missing" -eq 0 ] || { echo "#COUNT 0"; return 0; }
+    # `src/app/<name>` entries that are symlinks: the loader resolves
+    # `app.<name>.*` to the link target. Targets only, their uses are not read.
+    ( cd "$st_root" || exit 0
+      for st_a in cmm_lsp:cmm_lsp t32_lsp_mcp:t32_lsp_mcp mcp_t32:t32_mcp t32_cli:t32_cli; do
+          st_d=examples/10_tooling/trace32_tools/${st_a#*:}
+          [ -d "$st_d" ] && find "$st_d" -name '*.spl' -type f | sed "s|^|@app.${st_a%%:*} $st_d |"
+      done ) >> "$TMP/files.txt"
 
     ( cd "$st_root" || exit 0
       awk '
       # ---- module key derivation -------------------------------------------
       function keyify(p,   k) {
           k = p
-          sub(/\/__init__\.spl$/, "", k)
+          sub(/(^|\/)__init__\.spl$/, "", k)
           sub(/\.spl$/, "", k)
           gsub(/\//, ".", k)
           return k
@@ -196,7 +214,14 @@ scan_tree() {
       # false MEMBER_MISSING reports, because the arbitrarily-chosen candidate
       # did not declare the members the importer asked for. All candidates are
       # kept, and a member resolves if ANY of them provides it.
-      function addkey(k, p) {
+      function addkey(k, p,    t) {
+          sub(/\.$/, "", k); if (k == "") return      # package file of a layer
+          # `use X` is X/mod.spl when X has no __init__.spl, which owns the
+          # exports otherwise (driver_entry_closure_core.spl).
+          if (k ~ /\.mod$/) {
+              t = p; sub(/mod\.spl$/, "__init__.spl", t)
+              if (!(t in MOD_PATHS)) addkey(substr(k, 1, length(k) - 4), p)
+          }
           if (!(k in MOD)) MOD[k] = p
           else if (index(" " MOD[k] " ", " " p " ") == 0) MOD[k] = MOD[k] " " p
       }
@@ -205,10 +230,28 @@ scan_tree() {
           else if (index(" " CR_MOD[k] " ", " " p " ") == 0) CR_MOD[k] = CR_MOD[k] " " p
       }
 
+      function addlib(rest, p) {
+          addkey("std." keyify(rest), p)
+          addkey("lib." keyify(rest), p)
+          addkey(keyify(rest), p)                 # bare form: common.ui.widget
+          # family-directory hop: src/lib/<family>/X -> std.X, and the bare
+          # root form X (e.g. `testing`).
+          if (rest ~ /\//) {
+              sub(/^[^\/]*\//, "", rest)
+              addkey("std." keyify(rest), p)
+              addkey("lib." keyify(rest), p)
+              addkey(keyify(rest), p)
+          }
+      }
+
       # ---- pass 1: build the module index ----------------------------------
       NR == FNR {
-          FILES[FNR] = $0
-          NFILES = FNR
+          if ($0 ~ /^@/) {                            # aliased app folder
+              MOD_PATHS[$3] = 1
+              addkey(keyify(substr($1, 2) substr($3, length($2) + 1)), $3)
+              next
+          }
+          FILES[++NFILES] = $0
           p = $0
           MOD_PATHS[p] = 1
           if (p ~ /^src\/compiler_rust\/lib\/std\/src\//) {
@@ -219,15 +262,8 @@ scan_tree() {
               addkey("compiler_rust.lib.std.src." keyify(rest), p)
           } else if (p ~ /^src\/lib\//) {
               rest = substr(p, 9)                     # after "src/lib/"
-              addkey("std." keyify(rest), p)
-              addkey(keyify(rest), p)                 # bare form: common.ui.widget
-              # family-directory hop: src/lib/<family>/X -> std.X, and the bare
-              # root form X (e.g. `testing`).
-              if (rest ~ /\//) {
-                  sub(/^[^\/]*\//, "", rest)
-                  addkey("std." keyify(rest), p)
-                  addkey(keyify(rest), p)
-              }
+              addlib(rest, p)
+              if (gsub(/\/[0-9]+\./, "/", rest)) addlib(rest, p)   # editor/70.backend
           } else if (p ~ /^src\/compiler\//) {
               rest = substr(p, 14)                    # after "src/compiler/"
               addkey("compiler." keyify(rest), p)     # compiler.10.frontend.core.ast
@@ -244,6 +280,12 @@ scan_tree() {
                   lname = layer; sub(/^[0-9]+\./, "", lname)
                   addkey("compiler." lname "." keyify(tail), p)
                   addkey("compiler." keyify(tail), p)
+                  addkey(lname "." keyify(tail), p)   # bare layer: hir.hir_types
+                  # numbered folders below the layer are optional as well
+                  if (gsub(/\/[0-9]+\./, "/", tail)) {
+                      addkey("compiler." lname "." keyify(tail), p)
+                      addkey("compiler." keyify(tail), p)
+                  }
               }
           } else if (p ~ /^src\//) {
               addkey(keyify(substr(p, 5)), p)
@@ -267,7 +309,7 @@ scan_tree() {
           printf("#COUNT %d\n", CHECKED)
       }
 
-      function scanfile(p, depth,   line, n, j, t, kw, nm, mod, fl, nc, C, ci) {
+      function scanfile(p,   line, n, j, t, kw, nm, mod, fl, nc, C, ci) {
           if (p in SCANNED) return
           SCANNED[p] = 1
           while ((getline line < p) > 0) {
@@ -304,26 +346,30 @@ scan_tree() {
                   }
               }
               # Public wildcard facades are part of the target module surface.
-              # Follow exactly one hop: enough for canonical
-              # `main.spl -> _Impl.*` facades without turning this cheap gate
-              # into a recursive loader or making cycles possible.
-              if (depth < 1 && line ~ /^[ \t]*(pub|export)[ \t]+use[ \t]+[A-Za-z_][A-Za-z_0-9.]*\.\*[ \t]*(#.*)?$/) {
+              if (line ~ /^[ \t]*export[ \t]+[*{].*[ \t]from[ \t]+[A-Za-z_.]/) {   # export * from M
+                  t = line; sub(/^.*[ \t]from[ \t]+/, "", t); sub(/[ \t#].*$/, "", t)
+                  line = "export use " t ".*"
+              }
+              # Facades stand on facades, so every hop is followed; SCANNED
+              # ends cycles. A plain `use M.*` counts too: the loader hands
+              # such names on, and a reader that denies them reports live code.
+              if (line ~ /^[ \t]*((pub|export)[ \t]+)?(use[ \t]+)?(lazy[ \t]+)?[A-Za-z_.][A-Za-z_0-9.]*(\*|\{[ \t]*\*[ \t]*\})[ \t]*(#.*)?$/ && line ~ /^[ \t]*(pub[ \t]+use|export|use)[ \t]/) {
                   mod = line
-                  sub(/^[ \t]*(pub|export)[ \t]+use[ \t]+/, "", mod)
-                  sub(/\.\*[ \t]*(#.*)?$/, "", mod)
+                  sub(/^[ \t]*((pub|export)[ \t]+)?(use[ \t]+)?(lazy[ \t]+)?/, "", mod)
+                  sub(/\.?(\*|\{[ \t]*\*[ \t]*\})[ \t]*(#.*)?$/, "", mod)
                   fl = resolved_modfile(p, mod)
                   if (fl != "") {
                       nc = split(fl, C, / /)
                       for (ci = 1; ci <= nc; ci++) {
                           if (index(" " REEXPORT_FILES[p] " ", " " C[ci] " ") == 0)
                               REEXPORT_FILES[p] = REEXPORT_FILES[p] " " C[ci]
-                          scanfile(C[ci], depth + 1)
+                          scanfile(C[ci])
                       }
                   }
               }
               # whole-word token set (the precision-preserving fallback)
               n = split(line, W, /[^A-Za-z_0-9]+/)
-              for (j = 1; j <= n; j++) if (W[j] != "") WORD[p SUBSEP W[j]] = 1
+              for (j = 1; j <= n; j++) if (W[j] != "") WORD[p SUBSEP W[j]]++
           }
           close(p)
       }
@@ -331,17 +377,38 @@ scan_tree() {
       # Resolve a module path to a space-separated candidate file list, or "".
       function modfile(m) { return (m in MOD) ? MOD[m] : "" }
 
-      # A bare module may name a sibling of the importing file (`use config`).
-      # Prefer explicit loader roots; use lexical fallback only for one segment
-      # so dotted and parent-relative paths are never guessed into existence.
-      function relative_modfile(p, m,   d, f, ini) {
-          if (m ~ /\./) return ""
-          d = p; sub(/\/[^\/]*$/, "", d)
-          f = d "/" m ".spl"
-          if (f in MOD_PATHS) return f
-          ini = d "/" m "/__init__.spl"
-          if (ini in MOD_PATHS) return ini
+      # The loader joins a module path to the folder of the importing file and
+      # then to each parent folder (path_resolution.rs). `std.` and `lib.` are
+      # anchored at the library and never climb. A leading `.` is the own
+      # folder, each further `.` one parent; such a path does not climb.
+      # `X.<locale>` names the translation file `X.<locale>.spl` beside X, and
+      # `X.__init__` the package file of X.
+      function in_folder(d, m,   r) {
+          r = m; gsub(/\./, "/", r)
+          if ((d "/" r ".spl") in MOD_PATHS) return d "/" r ".spl"
+          if ((d "/" r "/__init__.spl") in MOD_PATHS) return d "/" r "/__init__.spl"
+          if ((d "/" r "/mod.spl") in MOD_PATHS) return d "/" r "/mod.spl"
+          if ((d "/" m ".spl") in MOD_PATHS) return d "/" m ".spl"
           return ""
+      }
+      function relative_modfile(p, m,   d, f) {
+          if (m ~ /^(std|lib|std_lib)\./) return ""
+          d = p; sub(/\/[^\/]*$/, "", d)
+          if (m ~ /^\./) {
+              sub(/^\./, "", m)
+              while (m ~ /^\./) { sub(/^\./, "", m); sub(/\/[^\/]*$/, "", d) }
+              if (m == "") return ((d "/__init__.spl") in MOD_PATHS) ? d "/__init__.spl" : ""
+              return in_folder(d, m)
+          }
+          while (1) {
+              f = in_folder(d, m)
+              if (f != "") return f
+              if (d !~ /\//) break
+              sub(/\/[^\/]*$/, "", d)
+          }
+          gsub(/\./, "/", m)                          # from the repository root
+          if ((m ".spl") in MOD_PATHS) return m ".spl"
+          return ((m "/__init__.spl") in MOD_PATHS) ? m "/__init__.spl" : ""
       }
       function cr_relative_modfile(p, m,   d, rel, f, ini) {
           if (p !~ /^src\/compiler_rust\/lib\/std\//) return ""
@@ -364,35 +431,38 @@ scan_tree() {
           f = cr_relative_modfile(p, m)
           if (f != "") return f
           if (p ~ /^src\/compiler_rust\/lib\/std\// && (m in CR_MOD)) return CR_MOD[m]
-          f = modfile(m)
-          return (f != "") ? f : relative_modfile(p, m)
+          f = relative_modfile(p, m)
+          if (f == "") f = modfile(m)
+          if (f != "" || m !~ /[^.]\.__init__$/) return f
+          sub(/\.__init__$/, "", m)
+          return resolved_modfile(p, m)
       }
 
-      # Does file f (plus its __init__ sibling, one hop) mention name s?
-      function one_mentions(f, s,   d, ini, n, R, i) {
-          if ((f SUBSEP s) in WORD) return 1
+      # Files whose names f hands on: itself, its __init__ sibling and every
+      # wildcard target behind them, as a space-separated list.
+      function surface(f,   d, ini, q, n, R, i, k, seen, N) {
+          if (f in SURF) return SURF[f]
           d = f; sub(/\/[^\/]*$/, "", d); ini = d "/__init__.spl"
-          if (ini != f && (ini in SCANNED) && ((ini SUBSEP s) in WORD)) return 1
-          n = split(REEXPORT_FILES[f] " " REEXPORT_FILES[ini], R, / /)
-          for (i = 1; i <= n; i++) if (R[i] != "" && ((R[i] SUBSEP s) in WORD)) return 1
+          q = f; seen[f] = 1
+          if (ini != f && (ini in SCANNED)) { q = q " " ini; seen[ini] = 1 }
+          for (k = 1; k <= split(q, R, / /); k++) {
+              n = split(REEXPORT_FILES[R[k]], N, / /)
+              for (i = 1; i <= n; i++) if (N[i] != "" && !(N[i] in seen)) { seen[N[i]] = 1; q = q " " N[i] }
+          }
+          return SURF[f] = q
+      }
+      function one_in(f, s, what,   n, R, i) {
+          n = split(surface(f), R, / /)
+          for (i = 1; i <= n; i++) {
+              if (what == "word" && ((R[i] SUBSEP s) in WORD)) return 1
+              if (what == "pub" && ((R[i] SUBSEP s) in PUB)) return 1
+              if (what == "priv" && ((R[i] SUBSEP s) in PRIV)) return 1
+          }
           return 0
       }
-      function one_pub(f, s,   d, ini, n, R, i) {
-          if ((f SUBSEP s) in PUB) return 1
-          d = f; sub(/\/[^\/]*$/, "", d); ini = d "/__init__.spl"
-          if (ini != f && (ini SUBSEP s) in PUB) return 1
-          n = split(REEXPORT_FILES[f] " " REEXPORT_FILES[ini], R, / /)
-          for (i = 1; i <= n; i++) if (R[i] != "" && ((R[i] SUBSEP s) in PUB)) return 1
-          return 0
-      }
-      function one_priv(f, s,   d, ini, n, R, i) {
-          if ((f SUBSEP s) in PRIV) return 1
-          d = f; sub(/\/[^\/]*$/, "", d); ini = d "/__init__.spl"
-          if (ini != f && (ini SUBSEP s) in PRIV) return 1
-          n = split(REEXPORT_FILES[f] " " REEXPORT_FILES[ini], R, / /)
-          for (i = 1; i <= n; i++) if (R[i] != "" && ((R[i] SUBSEP s) in PRIV)) return 1
-          return 0
-      }
+      function one_mentions(f, s) { return one_in(f, s, "word") }
+      function one_pub(f, s) { return one_in(f, s, "pub") }
+      function one_priv(f, s) { return one_in(f, s, "priv") }
       # Across ALL candidate files for the module key.
       function any_pub(fl, s,   n, C, i) {
           n = split(fl, C, / /)
@@ -415,10 +485,13 @@ scan_tree() {
       }
 
       function resolvefile(p,   line, lno, buf, start, mod, members, n, j, s) {
-          buf = ""; lno = 0; start = 0
+          buf = ""; lno = 0; start = 0; intri = 0
           while ((getline line < p) > 0) {
               lno++
+              # A `use` line inside a triple-quoted text is not an import.
+              if (intri) { if (gsub(/\"\"\"/, "", line) % 2) intri = 0; continue }
               sub(/#.*$/, "", line)
+              if (line ~ /\"\"\"/) { if (gsub(/\"\"\"/, "", line) % 2) intri = 1; if (buf == "") continue }
               if (buf == "") {
                   if (line !~ /^[ \t]*(pub |export )?use[ \t]/) continue
                   start = lno
@@ -436,6 +509,7 @@ scan_tree() {
 
       function handle_use(p, lno, s,   mod, mem, n, j, nm, f) {
           sub(/^[ \t]*(pub |export )?use[ \t]+/, "", s)
+          sub(/^(lazy|type)[ \t]+/, "", s)
           gsub(/[ \t]+$/, "", s)
           if (s == "") return
 
@@ -455,13 +529,17 @@ scan_tree() {
 
           # glob import: module still checked, members unknowable
           isglob = 0
-          if (mod ~ /\.\*$/) { sub(/\.\*$/, "", mod); isglob = 1 }
+          if (mod ~ /\*$/) { sub(/\.?\*$/, "", mod); isglob = 1 }   # `M.*` and `M*`
           if (mod == "*" || mod == "") return
+          if (mod !~ /\./) sub(/<.*$/, "", mod)       # mixin in a class body: `use Box<i64>`
 
           # Record now; classify after the target files have been read.
           NREC++
           R_P[NREC] = p; R_L[NREC] = lno; R_M[NREC] = mod
           R_MEM[NREC] = mem; R_G[NREC] = isglob
+
+          # `pub use Name` with one segment can hand on a name of this file.
+          if (!isglob && mem == "" && mod !~ /\./ && resolved_modfile(p, mod) == "") NEED[p] = 1
 
           # Braceless single-symbol form `use M.Symbol`: the parent module
           # files must also be read, because classify() falls back to checking
@@ -504,6 +582,8 @@ scan_tree() {
           # a pure false positive, so the (short, explicit) list is named here
           # rather than silently absorbed by a wildcard.
           if (mod == "std.spec.step") return
+          # `unit.*` is opaque to the loader: it accepts a path without a file.
+          if (mod ~ /^unit(\.|$)/) return
           f = resolved_modfile(p, mod)
           if (f == "") {
               # `use M.Symbol` with NO braces is a legal single-symbol import,
@@ -513,8 +593,9 @@ scan_tree() {
               # have SUPPRESSED the member check that actually matters. Only
               # fall back when the parent really resolves; when it does not,
               # the original MODULE_MISSING stands and names the full path.
+              if (mod !~ /\./ && mem == "" && !R_G[i] && WORD[p SUBSEP mod] > 1) return
               par = mod
-              if (par ~ /\.[A-Za-z_][A-Za-z_0-9]*$/) {
+              if (mem == "" && !R_G[i] && par ~ /\.[A-Za-z_][A-Za-z_0-9]*$/) {
                   sym = par; sub(/^.*\./, "", sym)
                   sub(/\.[^.]*$/, "", par)
                   pf = resolved_modfile(p, par)
@@ -550,6 +631,7 @@ scan_tree() {
               if (nm == "" || nm !~ /^[A-Za-z_]/) continue
               CHECKED++
               if (any_pub(f, nm)) continue
+              if (resolved_modfile(p, mod "." nm) != "") continue   # a submodule
               if (any_mentions(f, nm)) {
                   if (any_priv(f, nm)) emit("MEMBER_NOT_VISIBLE", p, lno, mod, nm)
                   continue
@@ -583,6 +665,80 @@ normalize_enforced() {
         print $1 "\t" source "\t" $3 "\t" $4
       }
     ' "$1" | LC_ALL=C sort -u > "$2"
+}
+
+# export_rev <repo> <rev> <dest>: the committed .spl files the scanner reads,
+# never the working copy. A blob-filtered clone gets its blobs in one fetch.
+export_rev() {
+    er_abs=$3
+    mkdir -p "$er_abs" || return 1
+    git -C "$1" -c core.quotePath=false ls-tree -r "$2" -- src test examples/10_tooling/trace32_tools > "$er_abs.tree" 2>/dev/null || return 1
+    awk -F'\t' '$2 ~ /\.spl$/ && $2 !~ /\/vendor\// && $1 ~ / blob / { print $2 > P; split($1, a, " "); print a[3] > O }
+        ' P="$er_abs.paths" O="$er_abs.oids" "$er_abs.tree"
+    [ -s "$er_abs.paths" ] || return 1
+    er_rem=$(git -C "$1" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
+        awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
+    if [ -n "$er_rem" ]; then
+        LC_ALL=C sort -u "$er_abs.oids" > "$er_abs.want"
+        git -C "$1" cat-file --batch-all-objects --unordered --batch-check='%(objectname)' 2>/dev/null |
+            LC_ALL=C sort -u | LC_ALL=C comm -23 "$er_abs.want" - > "$er_abs.missing"
+        if [ -s "$er_abs.missing" ]; then
+            git -C "$1" -c fetch.negotiationAlgorithm=noop fetch "$er_rem" --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$er_abs.missing" >&2 || return 1
+        fi
+    fi
+    GIT_INDEX_FILE="$er_abs.index" git -C "$1" -c core.sparseCheckout=false read-tree "$2" 2>/dev/null || return 1
+    GIT_INDEX_FILE="$er_abs.index" git -C "$1" -c core.sparseCheckout=false -c core.autocrlf=false \
+        checkout-index --prefix="$er_abs/" --stdin < "$er_abs.paths" 2>/dev/null || return 1
+    [ "$(find "$er_abs" ! -type d | wc -l)" -eq "$(wc -l < "$er_abs.paths")" ]
+}
+
+# delta_scan <repo> <rev> <base>: prints the verdict, returns the exit status.
+delta_scan() {
+    ds_new=$(git -C "$1" rev-parse --verify --quiet "$2^{commit}") &&
+        ds_mb=$(git -C "$1" merge-base "$3" "$ds_new" 2>/dev/null) || {
+        echo "ERROR — nothing was checked (no merge base of $2 and $3)"; return 2; }
+    ds_n=$(git -C "$1" diff --name-only "$ds_mb" "$ds_new" -- 'src/*.spl' 'test/*.spl' | wc -l | tr -d ' ')
+    ds_all=$(git -C "$1" diff --name-only "$ds_mb" "$ds_new" | wc -l | tr -d ' ')
+    if [ "$ds_all" -eq 0 ]; then
+        echo "ERROR — nothing was checked (range changes 0 files)"; return 2
+    fi
+    if [ "$ds_n" -eq 0 ]; then
+        echo "PASS — $ds_all changed file(s) checked, none is .spl source under src/ or test/, 0 new"; return 0
+    fi
+    rm -rf "$TMP/dn" "$TMP/db"
+    export_rev "$1" "$ds_new" "$TMP/dn" || {
+        echo "ERROR — nothing was checked (cannot read committed sources of $ds_new)"; return 2; }
+    run_scan "$TMP/dn" "$TMP/dn.txt"
+    if [ -n "$RS_ERROR" ] || [ "$RS_COUNT" -eq 0 ]; then
+        echo "ERROR — nothing was checked (${RS_ERROR:-0 use targets found})"; return 2
+    fi
+    ds_c=$RS_COUNT
+    normalize_enforced "$TMP/dn.txt" "$TMP/dn.key"
+    git -C "$1" show "$ds_new:scripts/check/use_target_resolves_baseline.txt" > "$TMP/dn.bl" 2>/dev/null || : > "$TMP/dn.bl"
+    normalize_enforced "$TMP/dn.bl" "$TMP/dn.base"
+    LC_ALL=C comm -23 "$TMP/dn.key" "$TMP/dn.base" > "$TMP/dn.new"
+    ds_pre=0
+    if [ -s "$TMP/dn.new" ]; then
+        export_rev "$1" "$ds_mb" "$TMP/db" || {
+            echo "ERROR — nothing was checked (cannot read committed sources of $ds_mb)"; return 2; }
+        run_scan "$TMP/db" "$TMP/db.txt"
+        if [ -n "$RS_ERROR" ] || [ "$RS_COUNT" -eq 0 ]; then
+            echo "ERROR — nothing was checked (merge base: ${RS_ERROR:-0 use targets found})"; return 2
+        fi
+        normalize_enforced "$TMP/db.txt" "$TMP/db.key"
+        ds_pre=$(wc -l < "$TMP/dn.new" | tr -d ' ')
+        LC_ALL=C comm -23 "$TMP/dn.new" "$TMP/db.key" > "$TMP/dn.delta"
+        mv -f "$TMP/dn.delta" "$TMP/dn.new"
+        ds_pre=$(( ds_pre - $(wc -l < "$TMP/dn.new") ))
+    fi
+    ds_k=$(wc -l < "$TMP/dn.new" | tr -d ' ')
+    if [ "$ds_k" -ne 0 ]; then
+        echo "--- NEW unresolvable use(s) ---"; head -40 "$TMP/dn.new"
+        echo "FAIL — $ds_c use(s) checked, $ds_k new: $(head -5 "$TMP/dn.new" | awk -F'\t' '{ printf "%s %s %s;", $2, $3, $4 }')"
+        return 1
+    fi
+    echo "PASS — $ds_c use(s) checked, 0 new, $ds_pre unlisted one(s) already at the merge base $(printf %.11s "$ds_mb")"
 }
 
 TMP=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked (no temp dir)"; exit 2; }
@@ -775,16 +931,125 @@ EOF
         cat "$TMP/st13.txt" >&2; st_fail=1
     fi
 
+    # 14. Import forms the loader takes. Each line of ok.spl was once reported
+    # as missing; bad.spl keeps the same forms honest with an absent target.
+    rm -rf "$F/forms"; D="$F/forms/src"
+    mkdir -p "$D/app/pkg/sub" "$D/app/facade" "$D/lib/editor/70.backend" "$D/i18n" \
+        "$D/compiler/60.mir_opt/mir_opt" "$F/forms/test" \
+        "$F/forms/examples/10_tooling/trace32_tools/t32_mcp"
+    echo 'pub fn deep_name() -> i64: 1' > "$D/app/facade/impl.spl"
+    echo 'use app.facade.impl.*' > "$D/app/facade/one.spl"
+    echo 'pub use app.facade.one*' > "$D/app/facade/two.spl"
+    echo 'pub use app.facade.two.{*}' > "$D/app/facade/three.spl"
+    echo 'export * from app.facade.three' > "$D/app/facade/__init__.spl"
+    echo 'pub fn in_mod() -> i64: 1' > "$D/app/pkg/mod.spl"
+    echo 'pub fn in_sub() -> i64: 1' > "$D/app/pkg/sub/leaf.spl"
+    echo '# package' > "$D/app/pkg/sub/__init__.spl"
+    echo 'pub fn gui() -> i64: 1' > "$D/lib/editor/70.backend/gui.spl"
+    echo 'pub fn family() -> i64: 1' > "$D/compiler/60.mir_opt/__init__.spl"
+    echo 'pub fn inner() -> i64: 1' > "$D/compiler/60.mir_opt/mir_opt/x.spl"
+    echo 'val korean = 1' > "$D/i18n/strings.ko.spl"
+    echo 'use strings.ko' > "$D/i18n/__init__.ko.spl"
+    echo 'pub fn worker() -> i64: 1' > "$F/forms/examples/10_tooling/trace32_tools/t32_mcp/w.spl"
+    cat > "$D/app/pkg/ok.spl" <<'EOF'
+"""
+use text.in_a_docstring.{nothing}
+"""
+use lazy app.facade.impl.{deep_name}
+use app.facade.{deep_name}
+use app.facade.__init__.{deep_name}
+use app.pkg.{in_mod}
+use app.pkg.mod.{in_mod}
+use app.pkg.sub.{leaf}
+use sub.leaf.{in_sub}
+use .sub.leaf.{in_sub}
+use ..facade.impl.{deep_name}
+use pkg.sub.leaf.{in_sub}
+use src.app.pkg.mod.{in_mod}
+use std.editor.backend.gui.{gui}
+use compiler.mir_opt.{family}
+use app.mcp_t32.w.{worker}
+use unit.length.nm.{Nanometre}
+EOF
+    run_scan "$F/forms" "$TMP/st14.txt"
+    normalize_enforced "$TMP/st14.txt" "$TMP/st14.key"
+    if [ "$RS_COUNT" -lt 16 ] || [ -s "$TMP/st14.key" ]; then
+        echo "selftest FAIL: a form the loader takes was reported (count=$RS_COUNT)" >&2
+        cat "$TMP/st14.key" >&2; st_fail=1
+    fi
+    # A re-export with a list hands on the listed names, not each word of its
+    # target.
+    mkdir -p "$D/lib/common/calc"
+    printf '# root9, power\npub fn calc_root() -> i64: 1\n' > "$D/lib/common/calc/calc.spl"
+    printf 'export use std.common.calc.calc.{\n    calc_root\n}\n' > "$D/lib/common/calc/__init__.spl"
+    echo 'use std.calc.{calc_root, root9}' > "$F/forms/test/names.spl"
+    run_scan "$F/forms" "$TMP/st14c.txt"
+    normalize_enforced "$TMP/st14c.txt" "$TMP/st14c.key"
+    [ "$(cut -f4 "$TMP/st14c.key")" = root9 ] || {
+        echo "selftest FAIL: a listed re-export must hand on its list only" >&2
+        cat "$TMP/st14c.key" >&2; st_fail=1; }
+    rm -f "$F/forms/test/names.spl"
+    cat > "$D/app/pkg/bad.spl" <<'EOF'
+use lazy app.facade.absent1.{deep_name}
+use app.facade.{absent2}
+use .sub.absent3.{in_sub}
+use sub.absent4.*
+use app.mcp_t32.absent5.{worker}
+use std.editor.backend.absent6.{gui}
+use absent7.ko
+use app.facade.absent8*
+EOF
+    run_scan "$F/forms" "$TMP/st14b.txt"
+    normalize_enforced "$TMP/st14b.txt" "$TMP/st14b.key"
+    for st_n in 1 2 3 4 5 6 7 8; do
+        grep -q "absent$st_n" "$TMP/st14b.key" || {
+            echo "selftest FAIL: absent$st_n was accepted" >&2; st_fail=1; }
+    done
+
+    # 15. Delta: old debt passes, a new missing target fails, a target removed
+    # under an unchanged importer fails, the working copy is not read.
+    . "$(dirname -- "$0")/../lib/host.shs"
+    G="$F/delta"; rm -rf "$G"; mkdir -p "$G/src/app/a" "$G/src/app/b"
+    st_c() { git -C "$G" add src notes.txt && git -C "$G" -c user.name=st -c user.email=st@invalid \
+        -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q -m "$1" && git -C "$G" rev-parse HEAD; }
+    st_d() { # st_d <name> <want rc> <want text> <rev> <base>
+        delta_scan "$G" "$4" "$5" > "$TMP/st15.txt" 2>&1; st_rc=$?
+        if [ "$st_rc" -ne "$2" ] || ! grep -q "$3" "$TMP/st15.txt"; then
+            echo "selftest FAIL: delta $1: rc=$st_rc" >&2; cat "$TMP/st15.txt" >&2; st_fail=1
+        fi
+    }
+    git -C "$G" init -q 2>/dev/null; echo n > "$G/notes.txt"
+    echo 'pub fn one() -> i64: 1' > "$G/src/app/a/x.spl"
+    printf 'use app.a.x.{one}\nuse app.a.gone.{old_debt}\n' > "$G/src/app/b/y.spl"
+    st_0=$(st_c base)
+    echo '# text' > "$G/src/app/b/día.spl"; host_symlink y.spl "$G/src/app/b/link.spl"
+    echo 'use app.a.x.{one}' > "$G/src/app/b/z.spl"; st_1=$(st_c clean)
+    echo 'use app.a.x.{never_written}' > "$G/src/app/b/z.spl"; st_2=$(st_c newbad)
+    git -C "$G" checkout -q "$st_1" 2>/dev/null
+    git -C "$G" mv src/app/a/x.spl src/app/a/x2.spl; st_3=$(st_c moved)
+    git -C "$G" checkout -q "$st_1" 2>/dev/null; echo m >> "$G/notes.txt"; st_4=$(st_c notes)
+    echo 'use app.a.dirty.{q}' > "$G/src/app/b/z.spl"
+    st_d "old debt" 0 "0 new, 1 unlisted" "$st_1" "$st_0"
+    st_d "new missing member" 1 never_written "$st_2" "$st_0"
+    st_d "moved module" 1 "app.a.x" "$st_3" "$st_0"
+    st_d "no source change" 0 "1 changed file" "$st_4" "$st_1"
+    st_d "empty range" 2 "nothing was checked" "$st_1" "$st_1"
+    st_d "unknown base" 2 "nothing was checked" "$st_1" no-such-rev
+
     if [ "$st_fail" -ne 0 ]; then
         echo "ERROR — nothing was checked (selftest failed)"
         exit 2
     fi
-    echo "selftest: 13 fixture(s) OK"
+    echo "selftest: 15 fixture(s) OK"
 }
 
 selftest
 
 [ "$MODE" = "selftest" ] && exit 0
+if [ "$MODE" = "delta" ]; then
+    delta_scan "$REPO_ROOT" "$NEW_REV" "$BASE_REV"
+    exit $?
+fi
 
 # ---------------------------------------------------------------------------
 # Real scan
@@ -801,8 +1066,14 @@ if [ "$CHECKED" -eq 0 ]; then
     exit 2
 fi
 
+if [ "$MODE" = "list" ]; then
+    normalize_enforced "$TMP/current.txt" "$TMP/cur_e.txt"
+    cat "$TMP/cur_e.txt"
+    exit 0
+fi
+
 if [ "$MODE" = "generate" ]; then
-    cp "$TMP/current.txt" "$BASELINE"
+    normalize_enforced "$TMP/current.txt" "$BASELINE"   # census-only classes are not debt
     echo "baseline written: $BASELINE ($(wc -l < "$BASELINE" | tr -d ' ') entries)"
     echo "PASS — $CHECKED use(s) checked, 0 new, 0 stale"
     exit 0

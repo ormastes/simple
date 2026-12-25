@@ -68,6 +68,14 @@
 #   runner must reproduce GitHub's own merge: merge-tree(event base, head) has
 #   to equal the tree of the candidate.
 #
+# Already landed: a PR can be merged while its job waits for a runner. Its head
+# is then in the live tip, the merge above is the live tip itself, and every
+# gate would judge an empty range. So before each round, and before the refusal
+# for a tip that moved in every round, the script asks whether the head is an
+# ancestor of the live tip (the tip of the PR's own base from ls-remote, with
+# its complete history) and then ends with a NOTE verdict of its own. Only the
+# commit counts, not an equal tree. A failed fetch is no answer: the round runs.
+#
 # NOT re-run, stated plainly:
 #   - Selftests, fixture replays and checks of the event itself (history root,
 #     release-promotion admission, protected-bootstrap permission of the author
@@ -114,6 +122,7 @@
 #   release-base-revalidate.shs --selftest
 # Verdict (last line of stdout on success):
 #   PASS — release base unchanged: candidate <m> was validated on base <sha>
+#   PASS — NOTE, nothing revalidated: head <h> is already in <branch> at <sha> ...
 #   PASS — release base revalidated: merge of head <h> onto live base <sha> ...
 #     (... passed <n> gate(s) in round <r>; the job checked base <b>
 #      [; not judged, already red on that base: <ids>])
@@ -299,7 +308,7 @@ select_rows() {
         /^[[:space:]]*$/ { next }
         /^[[:space:]]*#/ || /^must_check_gates \|/ { print; next }
         {
-            if ($0 !~ /^[[:space:]]+[A-Za-z0-9_-]+, (local|push|ci|pr|bootstrap), (true|false), (tree|range|ref|automated|external-receipt|receipt|todo), "/) {
+            if ($0 !~ /^[[:space:]]+[A-Za-z0-9_-]+, (local|push|job|ci|pr|bootstrap), (true|false), (tree|range|ref|automated|external-receipt|receipt|todo), "/) {
                 printf "manifest line %d has a row shape this script does not know: %s\n", NR, $0 > "/dev/stderr"
                 bad = 1
                 next
@@ -572,6 +581,20 @@ validate_round() {
     rm -f "$WORK/gates.index"
 }
 
+# already_landed <branch> <prev tip> <live> <head> <event base>: exit 0 with the
+# NOTE verdict when the head is in the live tip and the line was not rewound;
+# return when it is not, or when that cannot be told.
+already_landed() {
+    fetch_history "$3" "$4" "$5" 2>/dev/null || return 0
+    for al_old in "$5" "$2" "$4"; do
+        GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$al_old" "$3" 2>/dev/null || return 0
+    done
+    al_note="PASS — NOTE, nothing revalidated: head $4 is already in $1 at $3; the job checked it on base $5, $1 has moved on"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$al_note" >> "$GITHUB_STEP_SUMMARY"
+    say "$al_note"
+    exit 0
+}
+
 # revalidate <release branch> <event base> <candidate merge>; exits 0 or 1.
 revalidate() {
     rv_ref=$1 rv_base=$2 rv_cand=$3
@@ -605,7 +628,9 @@ revalidate() {
 
     rv_prev=$rv_base
     rv_round=1
-    while [ "$rv_round" -le "$MAX_ROUNDS" ]; do
+    while :; do
+        already_landed "$rv_ref" "$rv_prev" "$rv_live" "$rv_head" "$rv_base"
+        [ "$rv_round" -le "$MAX_ROUNDS" ] || break
         say "round $rv_round of $MAX_ROUNDS: live base $rv_live"
         GATES_RUN=0
         rv_calibrate=""
@@ -748,6 +773,7 @@ must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, descri
     local-fixture-ref, local, false, ref, "sh scripts/check/tier-ref-row.shs --rev {rev} --base {base}", fast-gates, -, "fixture"
     local-fixture-tree, local, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
     push-fixture-tree, push, false, tree, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
+    job-fixture-tree, job, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
     boot-fixture, bootstrap, true, receipt, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
 ROWS
             for st_n in $TREE_IDS; do
@@ -826,7 +852,7 @@ st_run() {
         RBR_GATE_LOG="$sr_d/gates"
         export RBR_GATE_LOG
         TMPDIR="$sr_d"
-        unset RUNNER_TEMP
+        unset RUNNER_TEMP GITHUB_STEP_SUMMARY
         if [ -n "$sr_hook" ]; then
             read_live() {
                 ST_N=$(( $(cat "$sr_d/reads") + 1 ))
@@ -865,7 +891,13 @@ st_expect() {
 }
 
 selftest() {
-    command -v timeout >/dev/null 2>&1 || { echo "FAIL — selftest needs timeout(1)"; return 1; }
+    command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no timeout(1))"; return 2; }
+    # The seal cases run the real seal checker in a fixture repository: name
+    # the hasher of this checkout.
+    . "$(dirname -- "$0")/sdn-seal-lib.shs"
+    SIMPLE_BIN=$(csm_simple_bin || :)
+    export SIMPLE_BIN
+    csm_hasher_kat xxh3 >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no xxh3 hasher: neither xxhsum on PATH nor a bin/simple that runs)"; return 2; }
     st_root=$(mktemp -d "${TMPDIR:-/tmp}/release-base-revalidate-st.XXXXXX") || return 1
     st_root=$(CDPATH= cd -- "$st_root" && pwd -P)
     trap 'rm -rf "$st_root"' EXIT
@@ -917,6 +949,35 @@ selftest() {
     st_fixture "$d" && st_move "$d" first 'echo 0 > src/c.txt' || return 1
     st_run "$d" "$d/work" "[ \"\$ST_N\" -lt 2 ] || st_move '$d' again \"echo \$ST_N > src/c.txt\""; rc=$?
     st_expect "a move in every round" "$d" "$rc" 1 "round 2 of 2" "FAIL — live tip of release/fixture moved during each of 2 revalidation round(s)"
+
+    # 5b. the PR landed while its job waited or ran: the NOTE verdict, no gate.
+    st_fixture "$d" && st_move "$d" landed "st_git merge -q --no-ff -m landed $ST_HEAD; echo later > src/c.txt" || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "head already landed" "$d" "$rc" 0 "PASS — NOTE, nothing revalidated: head $ST_HEAD is already in release/fixture at $live; the job checked it on base $ST_BASE"
+    [ ! -s "$d/gates" ] || { echo "  [selftest FAIL] a landed head ran gates"; ST_FAIL=$((ST_FAIL + 1)); }
+    git clone -q --depth 2 --branch cand "file://$d/origin.git" "$d/shallow" 2>/dev/null
+    st_run "$d" "$d/shallow"; rc=$?
+    st_expect "head already landed, shallow clone" "$d" "$rc" 0 "PASS — NOTE, nothing revalidated: head $ST_HEAD is already in release/fixture at $live"
+    st_fixture "$d" && st_move "$d" landed "st_git merge -q --no-ff -m landed $ST_HEAD; echo later > src/c.txt" || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    git -C "$d/work" remote set-url origin "file://$d/no-such.git"
+    st_run "$d" "$d/work" "ls_remote_tip() { echo $live; }"; rc=$?
+    st_expect "head landed but the fetch fails" "$d" "$rc" 1 "FAIL — could not fetch live tip $live"
+    st_fixture "$d" && st_move "$d" first 'echo 0 > src/c.txt' || return 1
+    st_run "$d" "$d/work" "case \"\$ST_N\" in 2) st_move '$d' again 'echo 2 > src/c.txt' ;; 3) st_move '$d' landed 'st_git merge -q --no-ff -m landed $ST_HEAD; echo 3 > src/c.txt' ;; esac"; rc=$?
+    st_expect "head landed during the last round" "$d" "$rc" 0 "round 2 of 2" "PASS — NOTE, nothing revalidated: head $ST_HEAD is already in"
+    # Not landed: a commit ahead, an equal tree, another line.
+    st_fixture "$d" && st_old=$ST_HEAD && st_pr_add "$d" 'echo more > src/e.txt' && st_move "$d" older "st_git merge -q --no-ff -m landed $st_old; echo later > src/c.txt" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "head one commit ahead of what landed" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "gate(s) in round 1"
+    st_fixture "$d" && st_move "$d" squash "git merge -q --squash $ST_HEAD" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "the same tree landed as another commit" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "gate(s) in round 1"
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' &&
+        git -C "$d/peer" push -q origin "$ST_CAND:refs/heads/release/other" 2>/dev/null || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "head landed on another line only" "$d" "$rc" 0 "PASS — release base revalidated: merge of head $ST_HEAD" "passed 11 gate(s) in round 1"
 
     # 6. rewound release line (live tip is not a descendant of the event base).
     st_fixture "$d" || return 1

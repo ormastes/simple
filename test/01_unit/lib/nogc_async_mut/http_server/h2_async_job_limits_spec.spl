@@ -1,0 +1,285 @@
+# @req REQ-SSPEC-LIB
+# How many jobs of async handlers one client and one worker can have running.
+use std.spec.{describe, it, expect}
+use std.concurrent.channel.{channel_new}
+use std.http_server.h2_async_dispatch.{RunningAsyncJobs}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.http_server.worker.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val START = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+val PER_CONNECTION = 100
+
+class Started:
+    jobs: [i64]
+
+class Bench:
+    worker: Worker
+    address: text
+
+fn start_job(job_id: i64, channel_id: i64, req: HttpRequestData, seen: Started) -> bool:
+    var started = seen
+    started.jobs.push(job_id)
+    true
+
+fn quick(req: HttpRequestData, loc: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "quick")
+
+fn location(pattern: text, kind: text) -> LocationConfig:
+    LocationConfig(pattern: pattern, match_type: "prefix", handler_type: kind, root: "", proxy_pass: "", middlewares: [])
+
+fn with_worker(seen: Started, check: fn(Bench)):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.http2 = true
+    var registry = HandlerRegistry.new()
+    registry.register_async("slow", \job_id, channel_id, req, loc: start_job(job_id, channel_id, req, seen))
+    registry.register("quick", quick)
+    val router = AsyncRouter.new([location("/slow", "slow"), location("/quick", "quick")])
+    var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    check(Bench(worker: worker, address: config.listen_addr))
+    worker.abort_start()
+
+fn bytes_of(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values:
+        out.push(value as u8)
+    out
+
+fn request(stream_id: i64, path: text) -> [i64]:
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    [0, 0, block.len() + 3, 1, 5, 0, 0, stream_id / 256, stream_id % 256] + block + [1, 1, 97]
+
+fn reset(stream_id: i64) -> [i64]:
+    [0, 0, 4, 3, 0, 0, 0, stream_id / 256, stream_id % 256, 0, 0, 0, 8]
+
+fn turn(worker: Worker):
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn connected(bench: Bench) -> TcpStream:
+    val client = TcpStream.connect(bench.address).unwrap()
+    client.set_read_timeout(20)
+    client
+
+fn opened(bench: Bench) -> TcpStream:
+    val client = connected(bench)
+    answers(bench, client, SETTINGS, START)
+    client
+
+# The frames that the client gets for what it sends: "stream:status" with the
+# index of the status, or "goaway:code". A status that has no index is "other".
+fn answers(bench: Bench, client: TcpStream, values: [i64], before: text = "") -> [text]:
+    client.write_all(before.bytes() + bytes_of(values))
+    var wire: [u8] = []
+    var quiet = 0
+    while quiet < 10:
+        turn(bench.worker)
+        match client.read(65536):
+            Ok(chunk):
+                quiet = if chunk.len() == 0: 10 else: 0
+                wire = wire + chunk
+            Err(_): quiet = quiet + 1
+    var out: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        if kind == 1:
+            val status = if wire[at + 9] == 136u8: "200" else: "other"
+            out.push("{wire[at + 7].to_i64() * 256 + wire[at + 8].to_i64()}:{status}")
+        elif kind == 7:
+            out.push("goaway:{wire[at + 16]}")
+        at = at + 9 + length
+    out
+
+fn finish(bench: Bench, job_id: i64):
+    var w = bench.worker
+    w.park_async_response(job_id, default_response_data(200, "OK", "done"))
+    w.deliver_async_completion(job_id, current_time_ms())
+
+describe "the jobs that an HTTP/2 client starts":
+    it "count until they end, also when their streams are reset":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = opened(bench)
+            for index in 0..PER_CONNECTION:
+                answers(bench, client, request(2 * index + 1, "/slow"))
+            expect(seen.jobs.len()).to_equal(PER_CONNECTION)
+            var resets: [i64] = []
+            for index in 0..PER_CONNECTION:
+                resets = resets + reset(2 * index + 1)
+            expect(answers(bench, client, resets)).to_equal([])
+            expect(answers(bench, client, request(201, "/slow"))).to_equal(["201:other"])
+            expect(seen.jobs.len()).to_equal(PER_CONNECTION)
+            # Another client is not held up, and this one goes on when a job ends.
+            val other = opened(bench)
+            expect(answers(bench, other, request(1, "/slow"))).to_equal([])
+            expect(seen.jobs.len()).to_equal(PER_CONNECTION + 1)
+            finish(bench, seen.jobs[0])
+            expect(bench.worker.async_response_by_job.len()).to_equal(0)
+            expect(answers(bench, client, request(203, "/slow"))).to_equal([])
+            expect(seen.jobs.len()).to_equal(PER_CONNECTION + 2)
+            client.close()
+            other.close()
+        )
+
+    it "are refused while the worker has too many, whoever started them":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            var w = bench.worker
+            w.async_running.places.change("192.0.2.1:1", 1024)
+            val client = opened(bench)
+            expect(answers(bench, client, request(1, "/slow"))).to_equal(["1:other"])
+            w.async_running.places.change("192.0.2.1:1", -1)
+            expect(answers(bench, client, request(3, "/slow"))).to_equal([])
+            expect(seen.jobs.len()).to_equal(1)
+            client.close()
+        )
+
+    it "leave one read under way for the connection when they are answered":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = opened(bench)
+            for index in 0..3:
+                answers(bench, client, request(2 * index + 1, "/slow"))
+                finish(bench, seen.jobs[index])
+                expect(answers(bench, client, [])).to_equal(["{2 * index + 1}:200"])
+            expect(bench.worker.resource_snapshot().pending_operations).to_equal(1)
+            client.close()
+        )
+
+describe "the request bodies in running jobs":
+    it "are limited together, and given back when a job ends":
+        val large = HttpRequestData(method: "POST", path: "/slow", query: "", version: "HTTP/2",
+            headers: [], body: "x".repeat(100), params: {}, peer_addr: "127.0.0.1")
+        var running = RunningAsyncJobs.none([])
+        running.body_bytes.change("192.0.2.1:1", 268435456 - 150)
+        expect(running.start(1, large)).to_equal(true)
+        expect(running.start(2, large)).to_equal(false)
+        running.end(1)
+        expect(running.start(2, large)).to_equal(true)
+
+describe "the running jobs of one client":
+    it "are at most an eighth of the places when half of them are taken":
+        val from_one = HttpRequestData(method: "GET", path: "/slow", query: "", version: "HTTP/2",
+            headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1000")
+        val from_other = HttpRequestData(method: "GET", path: "/slow", query: "", version: "HTTP/2",
+            headers: [], body: "", params: {}, peer_addr: "192.0.2.2:1000")
+        var running = RunningAsyncJobs.none([])
+        var taken = 0
+        for index in 0..600:
+            if running.start(index, from_one):
+                taken = taken + 1
+        expect(taken).to_equal(512)
+        for index in 600..900:
+            if running.start(index, from_other):
+                taken = taken + 1
+        expect(taken).to_equal(512 + 128)
+        running.end(600)
+        expect(running.start(900, from_one)).to_equal(false)
+        expect(running.start(900, from_other)).to_equal(true)
+
+describe "a job whose handler never announces its end":
+    it "gives its place back after ten minutes, and its client gets an answer":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = opened(bench)
+            answers(bench, client, request(1, "/slow"))
+            var w = bench.worker
+            val started = w.async_running.jobs[seen.jobs[0]].started_at
+            expect(w.async_running.take_overdue(started + 600000)).to_equal([])
+            expect(w.async_running.jobs.len()).to_equal(1)
+            # The next check is ten seconds later. The connection itself is not idle.
+            for fd in w.h2_connections.keys():
+                var h2conn = w.h2_connections[fd]
+                h2conn.progress_at = started + 610000
+                w.h2_connections[fd] = h2conn
+            w.reap_expired(started + 610000)
+            expect(w.async_running.jobs.len()).to_equal(0)
+            expect(w.async_running.places.used).to_equal(0)
+            expect(w.async_running.overdue).to_equal(1)
+            expect(answers(bench, client, [])).to_equal(["1:other"])
+            # The handler ends after all: its answer is dropped.
+            finish(bench, seen.jobs[0])
+            expect(w.async_response_by_job.len()).to_equal(0)
+            expect(answers(bench, client, request(3, "/slow"))).to_equal([])
+            expect(seen.jobs.len()).to_equal(2)
+            client.close()
+        )
+
+describe "the answer of a job whose HTTP/2 client has left":
+    it "is dropped":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = opened(bench)
+            answers(bench, client, request(1, "/slow"))
+            var w = bench.worker
+            for fd in w.h2_connections.keys():
+                w.close_h2_connection(fd)
+            finish(bench, seen.jobs[0])
+            expect(w.async_response_by_job.len()).to_equal(0)
+            client.close()
+        )
+
+describe "a job of an HTTP/1.1 client that has left":
+    it "counts until it ends":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = connected(bench)
+            answers(bench, client, [], "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n")
+            expect(seen.jobs.len()).to_equal(1)
+            var w = bench.worker
+            for fd in w.connections.keys():
+                w.close_connection(fd)
+            expect(w.async_running.jobs.len()).to_equal(1)
+            finish(bench, seen.jobs[0])
+            expect(w.async_running.jobs.len()).to_equal(0)
+            expect(w.async_response_by_job.len()).to_equal(0)
+            client.close()
+        )
+
+describe "an HTTP/2 client that resets its requests":
+    it "is served when it resets a few":
+        with_worker(Started(jobs: []), \bench:
+            val client = opened(bench)
+            var wire: [i64] = []
+            for index in 0..50:
+                wire = wire + request(2 * index + 1, "/quick") + reset(2 * index + 1)
+            expect(answers(bench, client, wire + request(101, "/quick"))).to_equal(["101:200"])
+            client.close()
+        )
+
+    it "is sent away when it goes on, also with requests that are answered between them":
+        with_worker(Started(jobs: []), \bench:
+            val client = opened(bench)
+            var got: [text] = []
+            var stream_id = 1
+            for round in 0..6:
+                var wire: [i64] = []
+                for index in 0..100:
+                    wire = wire + request(stream_id, "/quick") + reset(stream_id)
+                    stream_id = stream_id + 2
+                got = got + answers(bench, client, wire + request(stream_id, "/quick"))
+                stream_id = stream_id + 2
+            expect(got).to_equal(["201:200", "403:200", "605:200", "807:200", "1009:200", "goaway:11"])
+            client.close()
+        )

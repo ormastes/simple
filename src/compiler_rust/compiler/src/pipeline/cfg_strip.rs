@@ -1451,6 +1451,30 @@ fn non_x86_all() -> i64:
         );
     }
 
+    /// One of the two targets is not the host, so an `export use` chosen by the
+    /// host fails here in one direction or the other.
+    #[test]
+    fn cfg_gated_export_use_follows_the_target_not_the_host() {
+        let source = "\
+@cfg(x86_64)
+export use os.x86.{read_byte}
+@cfg(arm64)
+export use os.arm.{read_byte}
+";
+        for (arch, kept) in [(TargetArch::X86_64, "os.x86"), (TargetArch::Aarch64, "os.arm")] {
+            let module = parse_cfg_filtered_module(source, arch).expect("parse cfg export use");
+            let paths: Vec<String> = module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Node::ExportUseStmt(e) => Some(e.path.segments.join(".")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paths, vec![kept]);
+        }
+    }
+
     #[test]
     fn cfg_gated_top_level_use_and_export_use_strip_inactive_arches() {
         let source = "\

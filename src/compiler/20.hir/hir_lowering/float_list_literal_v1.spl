@@ -1,0 +1,127 @@
+# A list literal without a declared type that holds integers and floats.
+#
+# `[1.5, 1]`, `[1, 1.5]`, `[f, n]`: a statically known integer beside a float is a
+# float, by the rule for the arms of an `if` (float_join_blocks_v1). Native code
+# took the kind of the first element and read the others in its bits; the
+# interpreter kept the integer.
+# Bug: native_integer_beside_plain_float_in_list_reads_near_zero_2026-12-24
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_element_literal_v1}
+use compiler.hir.hir_lowering.statements.{binding_type_is_unknown}
+
+struct NumberLeaf:
+    """An element that is no list literal itself, and how deep it stands."""
+    value: HirExpr
+    depth: i64
+
+fn list_leaves(elements: [HirExpr], depth: i64) -> [NumberLeaf]:
+    var leaves: [NumberLeaf] = []
+    for element in elements:
+        match element.kind:
+            case HirExprKind.ArrayLit(inner, _):
+                for leaf in list_leaves(inner, depth + 1): leaves.push(leaf)
+            case _: leaves.push(NumberLeaf(value: element, depth: depth))
+    leaves
+
+fn with_leaves(elements: [HirExpr], leaves: [HirExpr], start: i64) -> [HirExpr]:
+    """`elements` with the leaves from `start` on in the place of its own."""
+    var at = start
+    var out: [HirExpr] = []
+    for element in elements:
+        match element.kind:
+            case HirExprKind.ArrayLit(inner, _):
+                out.push(HirExpr(kind: HirExprKind.ArrayLit(with_leaves(inner, leaves, at), None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: element.span), span: element.span))
+                at = at + list_leaves(inner, 0).len()
+            case _:
+                out.push(leaves[at])
+                at = at + 1
+    out
+
+fn number_block(value: HirExpr) -> HirBlock:
+    HirBlock(stmts: [], has: true, value: value, span: value.span)
+
+fn is_plain_table(elements: [HirExpr]) -> bool:
+    """Integers and texts as they are written: a large table leaves here."""
+    for element in elements:
+        val plain = match element.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, _): true
+            case HirExprKind.ArrayLit(inner, _): is_plain_table(inner)
+            case _: false
+        if not plain: return false
+    true
+
+fn as_f32(value: HirExpr, slot: HirType) -> HirExpr:
+    """A literal beside an f32 is an f32 (decision 13)."""
+    match value.kind:
+        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): HirExpr(kind: value.kind, has_type_: true, type_: slot, span: value.span)
+        case _: hir_float_element_literal_v1(value, slot)
+
+impl HirLowering:
+    me float_list_elements_v1(elements: [HirExpr], span: Span) -> [HirExpr]:
+        """`elements` with every integer converted that stands beside a float;
+        unchanged when an element is not known to be a number. nil takes no part.
+        A `f64?` or a list of floats stays as it is and names the float."""
+        if is_plain_table(elements): return elements
+        val leaves: [NumberLeaf] = list_leaves(elements, 0)
+        var blocks: [HirBlock] = []
+        var narrow = 0
+        var literals = 0
+        var depth = -1
+        var slot: HirType? = None
+        for leaf in leaves:
+            var leaf_depth = leaf.depth
+            val named = self.float_named_by_v1(leaf.value, span)
+            match named.kind:
+                case HirTypeKind.Float(_): slot = Some(named)
+                case HirTypeKind.Array(float_type, _):
+                    slot = Some(float_type)
+                    leaf_depth = leaf_depth + 1
+                case _: ()
+            if depth < 0: depth = leaf_depth
+            if leaf_depth != depth: return elements
+            if leaf.value.kind != HirExprKind.NilLit and binding_type_is_unknown(named):
+                val block = number_block(leaf.value)
+                val class_ = self.float_join_arm_class_v1(block, span)
+                if class_ == 0: return elements
+                if class_ == 3: narrow = narrow + 1
+                if class_ == 2 or class_ == 5: literals = literals + 1
+                blocks.push(block)
+        if val float_type = slot:
+            var converted: [HirExpr] = []
+            for leaf in leaves:
+                # A value that is not known to be an integer comes back unchanged.
+                converted.push(hir_float_element_literal_v1(leaf.value, float_type, Some(self)))
+            return with_leaves(elements, converted, 0)
+        var numbers: [HirExpr] = []
+        for block in self.float_join_blocks_v1(blocks, span): numbers.push(block.value)
+        if numbers.is_empty():
+            if narrow == 0 or literals == 0: return elements
+            val f32_type = HirType(kind: HirTypeKind.Float(32), span: span)
+            for block in blocks:
+                numbers.push(if block.value.has_type_: block.value else: as_f32(block.value, f32_type))
+        var values: [HirExpr] = []
+        var at = 0
+        for leaf in leaves:
+            if leaf.value.kind == HirExprKind.NilLit:
+                values.push(leaf.value)
+            else:
+                values.push(numbers[at])
+                at = at + 1
+        with_leaves(elements, values, 0)
+
+    fn float_named_by_v1(value: HirExpr, span: Span) -> HirType:
+        """`f64` for a value of type `f64?`, `[f64]` for one of that type, else Error."""
+        val known: HirType = if value.has_type_: value.type_ else: self.binding_kind_type(value.kind, span)
+        match known.kind:
+            case HirTypeKind.Optional(inner):
+                match inner.kind:
+                    case HirTypeKind.Float(_): return inner
+                    case _: ()
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Float(_): return known
+                    case _: ()
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)

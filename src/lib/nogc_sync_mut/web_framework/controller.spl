@@ -8,6 +8,7 @@ Controller actions have signature:
     fn action_X(ctx: ControllerContext) -> HttpResponseData
 """
 
+use std.common.web.html_escape.{html_escape_core}
 use std.http_server.types.{HttpRequestData, HttpResponseData}
 use std.web_framework.flash.{FlashMessage}
 
@@ -91,7 +92,7 @@ fn render_html(html: text) -> HttpResponseData:
 
 fn render_page(ctx: ControllerContext, template_path: text,
                data: Dict<text, text>) -> HttpResponseData:
-    """Render an HTML template file with simple {{key}} substitution.
+    """Render an HTML template file: {{key}} becomes text, {{{key}}} markup.
 
     Falls back to a plain text response if the file cannot be read.
     """
@@ -149,17 +150,32 @@ fn status_reason_text(code: i64) -> text:
     "Unknown"
 
 fn read_template(path: text, data: Dict<text, text>) -> text:
-    """Read a template file and substitute {{key}} placeholders."""
+    """Read a template file and fill in its placeholders.
+
+    {{key}} is escaped for an element or a quoted attribute, but not for a
+    script or an onclick. {{{key}}} is markup that the program built itself.
+    """
     # Simple key substitution; a full template engine is in the app layer.
     var content = ""
     if file_exists(path):
         content = file_read_text_nilable(path) ?? "<html><body><p>Template unreadable: {path}</p></body></html>"
     else:
         content = "<html><body><p>Template not found: {path}</p></body></html>"
-    var result = content
-    for key in data.keys():
-        val value = data.get(key) ?? ""
-        result = result.replace("{{" + key + "}}", value)
+    # One pass over the template: an inserted value is never searched for
+    # placeholders. In a literal "{{{{" is two braces.
+    val parts = content.split("{{{{")
+    var result = parts[0]
+    for part in parts[1:]:
+        val raw = part.starts_with("{{")
+        val body = if raw: part.substring(1) else: part
+        val close = if raw: "}}}}}}" else: "}}}}"
+        val pieces = body.split(close)
+        val key = pieces[0]
+        if pieces.len() > 1 and data.contains_key(key):
+            val value = data.get(key) ?? ""
+            result = result + (if raw: value else: html_escape_core(value)) + body.substring(key.byte_len() + close.byte_len())
+        else:
+            result = result + "{{{{" + part
     result
 
 use std.io_runtime.{file_exists}

@@ -4,9 +4,12 @@
 Reproducer and prevention spec for `type_check_bool_return_accepts_optional_text_2026-12-16`
 (TODO 1524):
 - Under `TypecheckPassSeverity.Advisory` (the default build severity) and `Deny`,
-  returning `text?` (either directly or via `x.?` on an `Optional` or unresolved
-  `Infer` receiver/method call) from a `-> bool` method/function must be rejected
+  returning `text?` itself from a `-> bool` method/function must be rejected
   with `"cannot satisfy the non-optional return type"` as a mandatory error.
+- A result declared bool is a bool place: `x.?` there, bare, returned or as an
+  arm, asks whether x is present and is accepted (decision 40, 2026-12-24; it
+  was refused before, because it gave the payload). Its values are checked by
+  `exists_bool_results.spl` in `optional_arm_join_native_spec`.
 - Prevention: `.is_some()`, `!= nil`, and `-> text?` optional pass-throughs stay
   clean with zero errors.
 """
@@ -49,14 +52,14 @@ fn bpot_is_mandatory(v: OptionShapeSeverityVerdictV1) -> bool:
         case OptionShapeSeverityVerdictV1.MandatoryError: true
         case OptionShapeSeverityVerdictV1.StandardSeverity: false
 
-describe "-> bool rejects text? and .? optional returns across Advisory and Deny (TODO 1524)":
+describe "-> bool rejects a text? result and reads x.? as presence (TODO 1524)":
     it "escalates non-optional return optional-payload diagnostics as MandatoryError":
         step("Verify option_shape_severity_verdict_v1 classifies non-optional return diagnostics as MandatoryError")
         val sample = "[typecheck] wal: optional value of type 'Optional(Str)' cannot satisfy the non-optional return type 'Bool' of function 'checkpoint'"
         expect(bpot_is_mandatory(option_shape_severity_verdict_v1(sample))).to_equal(true)
 
-    it "rejects WriteAheadLog-style `-> bool` returning `self.write_checkpoint(false).?` under Advisory":
-        step("Check direct and local-bound `.?` returns from `-> bool` method under Advisory")
+    it "accepts WriteAheadLog-style `-> bool` returning `self.write_checkpoint(false).?`":
+        step("Check direct and local-bound `.?` results of a `-> bool` method under Advisory and Deny")
         val src_direct =
             "class WalLike:\n" +
             "    seq: i64\n\n" +
@@ -66,10 +69,8 @@ describe "-> bool rejects text? and .? optional returns across Advisory and Deny
             "        if locked:\n" +
             "            return Some(\"ok\")\n" +
             "        None\n"
-        val rec_direct = bpot_receipt(src_direct, TypecheckPassSeverity.Advisory)
-        expect(rec_direct.errors.len()).to_equal(1)
-        expect(rec_direct.errors[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(rec_direct.errors[0]).to_contain("checkpoint")
+        expect(bpot_receipt(src_direct, TypecheckPassSeverity.Advisory).errors).to_equal([])
+        expect(bpot_receipt(src_direct, TypecheckPassSeverity.Deny).errors).to_equal([])
 
         val src_local =
             "class WalLike:\n" +
@@ -79,12 +80,28 @@ describe "-> bool rejects text? and .? optional returns across Advisory and Deny
             "        result.?\n\n" +
             "    me write_checkpoint(locked: bool) -> text?:\n" +
             "        None\n"
-        val rec_local = bpot_receipt(src_local, TypecheckPassSeverity.Advisory)
-        expect(rec_local.errors.len()).to_equal(1)
-        expect(rec_local.errors[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(rec_local.errors[0]).to_contain("checkpoint")
+        expect(bpot_receipt(src_local, TypecheckPassSeverity.Advisory).errors).to_equal([])
+        expect(bpot_receipt(src_local, TypecheckPassSeverity.Deny).errors).to_equal([])
 
-    it "rejects `.?` on an Infer-typed expression returned from `-> bool` under Deny and Advisory":
+    it "accepts `x.?` returned or as an arm, for every payload":
+        step("Check `return a.?` and an if arm over text?, i64?, bool? and a record")
+        for payload in ["text", "i64", "bool", "Rec"]:
+            val src =
+                "struct Rec:\n    n: i64\n\n" +
+                "fn early(a: {payload}?) -> bool:\n    return a.?\n\n" +
+                "fn arm(c: bool, a: {payload}?) -> bool:\n    if c: a.? else: false\n\n" +
+                "fn both(c: bool, a: {payload}?, b: {payload}?) -> bool:\n    if c: a.? else: b.?\n"
+            expect(bpot_receipt(src, TypecheckPassSeverity.Deny).errors).to_equal([])
+
+    it "still rejects the option itself as a `-> bool` result":
+        step("Return the text? without `.?`, bare and by `return`")
+        for result in ["result", "return result"]:
+            val src = "fn f(result: text?) -> bool:\n    {result}\n"
+            val errors = bpot_receipt(src, TypecheckPassSeverity.Advisory).errors
+            expect(errors.len()).to_equal(1)
+            expect(errors[0]).to_contain("cannot satisfy the non-optional return type")
+
+    it "rejects an `.?` node that lowering did not mark as presence, under Deny and Advisory":
         step("Construct HIR where ExistsCheck wraps an unresolved Infer-typed method call")
         val sp = Span.empty()
         var symbols = SymbolTable.new()
@@ -148,7 +165,7 @@ describe "-> bool rejects text? and .? optional returns across Advisory and Deny
 
 describe "default Advisory compile gate enforces E-TYPE-BOOL-TEXT and non-optional return escalation":
     it "collect_module_fn_value_receipt_v1 escalates non-optional return optional-payload diagnostics":
-        step("Verify fn() -> bool returning text? / .? triggers 'cannot satisfy the non-optional return type' under collect_module_fn_value_receipt_v1")
+        step("Verify fn() -> bool returning text? triggers 'cannot satisfy the non-optional return type' under collect_module_fn_value_receipt_v1")
         val src_dot_q =
             "class WalLike:\n" +
             "    seq: i64\n\n" +
@@ -159,9 +176,7 @@ describe "default Advisory compile gate enforces E-TYPE-BOOL-TEXT and non-option
             "            return Some(\"ok\")\n" +
             "        None\n"
         val rec_dot_q = bpot_fn_value_receipt(src_dot_q)
-        expect(rec_dot_q.errors.len()).to_equal(1)
-        expect(rec_dot_q.errors[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(rec_dot_q.errors[0]).to_contain("checkpoint")
+        expect(rec_dot_q.errors).to_equal([])
 
         val src_ret_opt =
             "fn f(x: text?) -> bool:\n" +

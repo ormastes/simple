@@ -5,12 +5,35 @@
 # much was taken, and sends the rest. The bytes are never changed or made
 # again: over TLS they are records that are already sealed.
 
+use std.http_server.client_share.{takes_too_slowly}
 use std.nogc_async_mut.io.file_ops.{file_stat}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
 
 # Each send of a rest cuts its piece out of the buffer, and a large file is
 # read in pieces of this size, so a slow client costs one piece.
 pub(package) val SEND_PIECE_BYTES: i64 = 262144
+
+class FileRest:
+    """The part of a file that is still to be read for an answer."""
+    path: text
+    offset: i64
+    left: i64
+    modified: i64
+
+    static fn none() -> FileRest:
+        FileRest(path: "", offset: 0, left: 0, modified: 0)
+
+    # The head has announced the length, so a file that has changed since
+    # cannot be answered any more.
+    me next_piece() -> [u8]?:
+        """The next bytes, SEND_PIECE_BYTES at most. None: the file has changed."""
+        val length = if self.left < SEND_PIECE_BYTES: self.left else: SEND_PIECE_BYTES
+        val piece = file_read_bytes_at(self.path, self.offset, length) ?? []
+        if piece.len() != length or file_stat(self.path) != self.modified:
+            return None
+        self.offset = self.offset + length
+        self.left = self.left - length
+        Some(piece)
 
 class SendQueue:
     """What is left to send on a connection, in order."""
@@ -23,25 +46,24 @@ class SendQueue:
     progress_at: i64
     # Close the connection when everything is sent.
     close_after: bool
-    # The part of a file that follows the buffers, read when it is needed.
-    file_path: text
-    file_offset: i64
-    file_left: i64
-    file_modified: i64
+    # Follows the buffers, read when it is needed.
+    file: FileRest
+    # All bytes that the socket has taken; and since when the client is asked to
+    # hurry, with `taken` at that time.
+    taken: i64
+    hurried_since: i64
+    hurried_from: i64
 
     static fn of(bytes: [u8], now: i64) -> SendQueue:
         SendQueue(buffers: [bytes], sent: 0, total: bytes.len(), started_at: now, progress_at: now,
-            close_after: false, file_path: "", file_offset: 0, file_left: 0, file_modified: 0)
+            close_after: false, file: FileRest.none(), taken: 0, hurried_since: 0, hurried_from: 0)
 
     me add(bytes: [u8]):
         self.buffers.push(bytes)
         self.total = self.total + bytes.len()
 
     me add_file(path: text, offset: i64, length: i64, modified: i64):
-        self.file_path = path
-        self.file_offset = offset
-        self.file_left = length
-        self.file_modified = modified
+        self.file = FileRest(path: path, offset: offset, left: length, modified: modified)
         self.total = self.total + length
 
     fn next_length() -> i64:
@@ -57,28 +79,43 @@ class SendQueue:
         if count <= 0 or self.buffers.len() == 0:
             return false
         self.progress_at = now
+        self.taken = self.taken + count
         self.sent = self.sent + count
         if self.sent >= self.buffers[0].len():
             self.buffers = self.buffers.slice(1, self.buffers.len())
             self.sent = 0
-        if self.buffers.len() == 0 and self.file_left > 0:
+        if self.buffers.len() == 0 and self.file.left > 0:
             return self._read_file_piece()
         true
 
-    # The head has announced the length, so a file that has changed since
-    # cannot be answered any more.
     me _read_file_piece() -> bool:
-        val length = if self.file_left < SEND_PIECE_BYTES: self.file_left else: SEND_PIECE_BYTES
-        val piece = file_read_bytes_at(self.file_path, self.file_offset, length) ?? []
-        if piece.len() != length or file_stat(self.file_path) != self.file_modified:
-            return false
-        self.buffers.push(piece)
-        self.file_offset = self.file_offset + length
-        self.file_left = self.file_left - length
-        true
+        var rest = self.file
+        val piece = rest.next_piece()
+        self.file = rest
+        if val bytes = piece:
+            self.buffers.push(bytes)
+            return true
+        false
 
     fn is_done() -> bool:
         self.buffers.len() == 0
+
+    fn held_bytes() -> i64:
+        """Bytes in memory: a buffer stays whole until all of it is taken."""
+        var held = 0
+        for buffer in self.buffers:
+            held = held + buffer.len()
+        held
+
+    me is_slow(now: i64, timeout_ms: i64, applies: bool) -> bool:
+        """takes_too_slowly, counted from the first call with `applies`."""
+        if timeout_ms <= 0 or not applies:
+            self.hurried_since = 0
+            return false
+        if self.hurried_since == 0:
+            self.hurried_since = now
+            self.hurried_from = self.taken
+        takes_too_slowly(now - self.hurried_since, self.taken - self.hurried_from, timeout_ms)
 
     fn is_stalled(now: i64, timeout_ms: i64) -> bool:
         """The client takes nothing for `timeout_ms`, or takes the whole for too long.
@@ -90,4 +127,4 @@ class SendQueue:
             return false
         now - self.progress_at > timeout_ms or now - self.started_at > 2 * timeout_ms + self.total
 
-export SendQueue, SEND_PIECE_BYTES
+export FileRest, SendQueue, SEND_PIECE_BYTES

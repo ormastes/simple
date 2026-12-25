@@ -1,0 +1,166 @@
+"""The OAuth modules of the four library families: random values, PKCE, state,
+request bodies, scopes and introspection. The families forward to one source,
+so the random values are checked through each of them."""
+
+use std.spec
+use std.nogc_sync_mut.oauth.{generate_state, generate_state_with_timestamp, generate_code_verifier, generate_random_string, random_int}
+use std.nogc_async_mut.oauth.{generate_state as na_state, generate_state_with_timestamp as na_stamped, generate_code_verifier as na_verifier, generate_random_string as na_text, random_int as na_int}
+use std.gc_async_mut.oauth.{generate_state as ga_state, generate_state_with_timestamp as ga_stamped, generate_code_verifier as ga_verifier, generate_random_string as ga_text, random_int as ga_int}
+use std.gc_sync_mut.oauth.{generate_state as gs_state, generate_state_with_timestamp as gs_stamped, generate_code_verifier as gs_verifier, generate_random_string as gs_text, random_int as gs_int, url_decode as gs_url_decode, base64url_encode as gs_base64url_encode}
+use std.nogc_sync_mut.oauth.authorize.{verify_state, verify_state_with_expiry, generate_code_challenge, verify_code_challenge, build_auth_url_with_pkce, parse_auth_response, has_auth_error}
+use std.nogc_sync_mut.oauth.refresh.{refresh_access_token, refresh_token_with_scopes, build_refresh_token_request}
+use std.nogc_sync_mut.oauth.token.{exchange_code_for_token, exchange_code_with_pkce, get_client_credentials_token, build_token_request_body}
+use std.nogc_sync_mut.oauth.types.{create_oauth_config, validate_oauth_config, create_access_token, create_token_now}
+use std.nogc_sync_mut.oauth.utilities.{random_text, build_url_with_params, text_to_i64, i64_to_hex, hash_sha256, base64url_encode, extract_until_delimiter, url_decode}
+use std.nogc_sync_mut.oauth.validate.{is_token_expired, has_scope, has_all_scopes, validate_scope, validate_client_id, parse_introspection_response, is_token_active, revoke_access_token, revoke_refresh_token, build_revocation_request}
+
+val LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+fn distinct(value: text) -> i64:
+    var seen: [text] = []
+    for char in value:
+        if not seen.contains(char):
+            seen.push(char)
+    seen.len()
+
+fn judge(name: text, first: Result<text, text>, second: Result<text, text>, length: i64, alphabet: text) -> text:
+    """"ok", or what is wrong with two values of one generator."""
+    val a = first.unwrap()
+    val b = second.unwrap()
+    if a == b: return "{name}: two calls give {a}"
+    if a.byte_len() != length or b.byte_len() != length: return "{name}: length {a.byte_len()}"
+    for char in a + b:
+        if not alphabet.contains(char): return "{name}: character {char}"
+    # 32 characters out of 62 have fewer than 12 different ones with p < 10^-9.
+    if distinct(a) < 12 or distinct(b) < 12: return "{name}: only {distinct(a)} characters in {a}"
+    "ok"
+
+fn random_part(stamped: Result<text, text>) -> Result<text, text>:
+    val parts = stamped.unwrap().split("_")
+    if parts.len() == 2 and text_to_i64(parts[0]) > 1700000000: Ok(parts[1]) else: Err("no time")
+
+describe "every OAuth generator":
+    it "gives another value each time, with its length and alphabet, in every family":
+        expect(judge("sync state", generate_state(), generate_state(), 32, LETTERS)).to_equal("ok")
+        expect(judge("nogc async state", na_state(), na_state(), 32, LETTERS)).to_equal("ok")
+        expect(judge("gc async state", ga_state(), ga_state(), 32, LETTERS)).to_equal("ok")
+        expect(judge("gc sync state", gs_state(), gs_state(), 32, LETTERS)).to_equal("ok")
+        expect(judge("sync stamped", random_part(generate_state_with_timestamp()), random_part(generate_state_with_timestamp()), 32, LETTERS)).to_equal("ok")
+        expect(judge("nogc async stamped", random_part(na_stamped()), random_part(na_stamped()), 32, LETTERS)).to_equal("ok")
+        expect(judge("gc async stamped", random_part(ga_stamped()), random_part(ga_stamped()), 32, LETTERS)).to_equal("ok")
+        expect(judge("gc sync stamped", random_part(gs_stamped()), random_part(gs_stamped()), 32, LETTERS)).to_equal("ok")
+        expect(judge("sync text", generate_random_string(40), generate_random_string(40), 40, LETTERS)).to_equal("ok")
+        expect(judge("nogc async text", na_text(40), na_text(40), 40, LETTERS)).to_equal("ok")
+        expect(judge("gc async text", ga_text(40), ga_text(40), 40, LETTERS)).to_equal("ok")
+        expect(judge("gc sync text", gs_text(40), gs_text(40), 40, LETTERS)).to_equal("ok")
+        val unreserved = LETTERS + "-._~"
+        expect(judge("sync verifier", generate_code_verifier(), generate_code_verifier(), 128, unreserved)).to_equal("ok")
+        expect(judge("nogc async verifier", na_verifier(), na_verifier(), 128, unreserved)).to_equal("ok")
+        expect(judge("gc async verifier", ga_verifier(), ga_verifier(), 128, unreserved)).to_equal("ok")
+        expect(judge("gc sync verifier", gs_verifier(), gs_verifier(), 128, unreserved)).to_equal("ok")
+        for pair in [(random_int(0, 1000000000000), random_int(0, 1000000000000)), (na_int(0, 1000000000000), na_int(0, 1000000000000)),
+                (ga_int(0, 1000000000000), ga_int(0, 1000000000000)), (gs_int(0, 1000000000000), gs_int(0, 1000000000000))]:
+            expect(pair.0.unwrap() != pair.1.unwrap()).to_equal(true)
+
+    it "reaches every number of a range about equally often, and no other":
+        var counts = [0, 0, 0]
+        for _ in 0..600:
+            val number = random_int(5, 7).unwrap()
+            counts[number - 5] = counts[number - 5] + 1
+        # 200 each; 130 is six standard deviations away.
+        for count in counts:
+            expect(count).to_be_greater_than(130)
+        expect(random_int(9, 9).unwrap()).to_equal(9)
+
+    it "is an error for a range or a length that makes no sense":
+        expect(random_int(1, 0).is_err()).to_equal(true)
+        expect(random_int(0, 9223372036854775807).is_err()).to_equal(true)
+        expect(generate_random_string(0).is_err()).to_equal(true)
+        expect(generate_random_string(-1).is_err()).to_equal(true)
+        expect(random_text(8, "").is_err()).to_equal(true)
+
+describe "PKCE":
+    it "makes the challenge of RFC 7636, appendix B":
+        val verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        val challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        expect(generate_code_challenge(verifier)).to_equal(challenge)
+        expect(verify_code_challenge(verifier, challenge)).to_equal(true)
+        expect(verify_code_challenge(verifier, verifier)).to_equal(false)
+        expect(verify_code_challenge(verifier, "")).to_equal(false)
+
+    it "hashes all of the longest verifier":
+        val long = "a" * 127
+        expect(generate_code_challenge(long + "b") == generate_code_challenge(long + "c")).to_equal(false)
+
+describe "the state of a callback":
+    it "must be the one of the session, which must have one":
+        expect(verify_state("abc", "abc")).to_equal(true)
+        expect(verify_state("abc", "abd")).to_equal(false)
+        expect(verify_state("", "abc")).to_equal(false)
+        expect(verify_state("", "")).to_equal(false)
+
+    it "expires":
+        val fresh = generate_state_with_timestamp().unwrap()
+        expect(verify_state_with_expiry(fresh, fresh, 600)).to_equal(true)
+        expect(verify_state_with_expiry("1700000000_x", "1700000000_x", 600)).to_equal(false)
+        expect(verify_state_with_expiry("9700000000_x", "9700000000_x", 600)).to_equal(false)
+        expect(verify_state_with_expiry("later_x", "later_x", 600)).to_equal(false)
+        expect(verify_state_with_expiry("nothing", "nothing", 600)).to_equal(false)
+
+describe "OAuth requests":
+    it "never report a token or a revocation that no server gave":
+        val config = create_oauth_config("client", "secret", "https://a/cb", "https://s/auth", "https://s/token")
+        for answer in [exchange_code_for_token("any", config), exchange_code_with_pkce("any", "v", config), get_client_credentials_token(config, ["a"]),
+                refresh_access_token("any", config), refresh_token_with_scopes("any", config, ["a"])]:
+            match answer:
+                Ok(_): expect("a token").to_equal("an error")
+                Err(message): expect(message).to_contain("no token request is sent")
+        for answer in [revoke_access_token("t", config), revoke_refresh_token("t", config)]:
+            match answer:
+                Ok(_): expect("revoked").to_equal("an error")
+                Err(message): expect(message).to_contain("no revocation request is sent")
+
+    it "encode every value":
+        val config = create_oauth_config("a&b", "s=1", "https://a/cb?x=1", "https://s/auth", "https://s/token")
+        expect(validate_oauth_config(config)).to_equal(true)
+        expect(validate_oauth_config(create_oauth_config("a", "", "r", "u", "t"))).to_equal(false)
+        expect(build_auth_url_with_pkce(config, ["read", "é"], "st", "ch")).to_equal("https://s/auth?response_type=code&client_id=a%26b&redirect_uri=https%3A%2F%2Fa%2Fcb%3Fx%3D1&scope=read%20%C3%A9&state=st&code_challenge=ch&code_challenge_method=S256")
+        expect(build_token_request_body("authorization_code", "c/1", "a&b", "s=1", "", "v~")).to_equal("grant_type=authorization_code&code=c%2F1&client_id=a%26b&client_secret=s%3D1&code_verifier=v~")
+        expect(build_refresh_token_request("r+", "a", "s")).to_equal("grant_type=refresh_token&refresh_token=r%2B&client_id=a&client_secret=s")
+        expect(build_revocation_request("t", "access_token", "a", "s")).to_equal("token=t&token_type_hint=access_token&client_id=a&client_secret=s")
+        expect(build_url_with_params("https://a", [("q", "1 2"), ("r", "&")])).to_equal("https://a?q=1%202&r=%26")
+
+    it "read the callback":
+        val good = parse_auth_response("https://a/cb?code=ab%2Fc==&state=x%20y")
+        expect("{good.0}|{good.1}").to_equal("ab/c==|x y")
+        expect(has_auth_error(good)).to_equal(false)
+        expect(has_auth_error(parse_auth_response("https://a/cb?error=access_denied"))).to_equal(true)
+
+describe "tokens and scopes":
+    it "expire, and have the scopes of their list only":
+        val old = create_access_token("t", "Bearer", 3600, "r", "read write.all", 1700000000)
+        expect(is_token_expired(old)).to_equal(true)
+        val new_token = create_token_now("t", "Bearer", 3600, "r", "read write.all")
+        expect(is_token_expired(new_token)).to_equal(false)
+        expect(has_scope(old, "read")).to_equal(true)
+        expect(has_scope(old, "write")).to_equal(false)
+        expect(has_scope(old, "")).to_equal(false)
+        expect(has_all_scopes(old, ["read", "admin"])).to_equal(false)
+        expect(has_scope(create_access_token("t", "Bearer", 1, "r", "", 0), "")).to_equal(false)
+        expect("{validate_scope("read.all")} {validate_scope("a b")} {validate_scope("")}").to_equal("true false false")
+        expect("{validate_client_id("abc-1")} {validate_client_id("abcd")} {validate_client_id("abc d")}").to_equal("true false false")
+
+    it "are active only when the server says so":
+        val answer = parse_introspection_response("\{\"active\": true, \"scope\": \"a b\", \"exp\": 1900000000\}")
+        expect("{is_token_active(answer)} {answer.1} {answer.5} '{answer.3}'").to_equal("true a b 1900000000 ''")
+        for body in ["", "x", "\{\}", "\{\"active\": false\}", "\{\"active\": \"true\"\}", "\{\"active\": 1\}"]:
+            expect("{body} {is_token_active(parse_introspection_response(body))}").to_equal("{body} false")
+
+describe "OAuth conversions":
+    it "are right at their edges":
+        expect("{text_to_i64("-12")} {text_to_i64("1x")} {text_to_i64("")} {text_to_i64("99999999999999999999")}").to_equal("-12 0 0 0")
+        expect("{i64_to_hex(0)} {i64_to_hex(10)} {i64_to_hex(4095)}").to_equal("00 0a fff")
+        expect(hash_sha256("abc")).to_equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        expect(base64url_encode("a?>")).to_equal("YT8-")
+        expect(extract_until_delimiter("ab;c", ",;")).to_equal("ab")
+        expect("{url_decode("%2F+")}{gs_url_decode("%2F+")}{gs_base64url_encode("a?>")}").to_equal("/ / YT8-")
