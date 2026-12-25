@@ -22,7 +22,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_operand, interp_read_accessor, interp_read_option, interp_absent}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_read_accessor, interp_read_option, interp_absent}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
@@ -1292,11 +1292,11 @@ impl InterpreterBackendImpl:
     fn eval_for_bounded_range(var_: SymbolId, start: HirExpr, end: HirExpr, inclusive: bool, step: HirExpr?, body: HirBlock, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Stream a bounded integer range in `for` without materializing `[Value]`."""
         val name = resolve_sym_name(var_, ctx)
-        val lo = self.eval_expr(start, ctx)?
-        val hi = self.eval_expr(end, ctx)?
+        val lo = interp_open_number(interp_open_accessor(start, self.eval_expr(start, ctx)?, ctx)?, start.span)?
+        val hi = interp_open_number(interp_open_accessor(end, self.eval_expr(end, ctx)?, ctx)?, end.span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1346,11 +1346,11 @@ impl InterpreterBackendImpl:
         # Ranges outside `for` (e.g. list comprehensions) materialize as an int array.
         if not start.? or not end.?:
             return Err(BackendError.not_implemented("open-ended range"))
-        val lo = self.eval_expr(start.unwrap(), ctx)?
-        val hi = self.eval_expr(end.unwrap(), ctx)?
+        val lo = interp_open_number(interp_open_accessor(start.unwrap(), self.eval_expr(start.unwrap(), ctx)?, ctx)?, span)?
+        val hi = interp_open_number(interp_open_accessor(end.unwrap(), self.eval_expr(end.unwrap(), ctx)?, ctx)?, span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1585,7 +1585,7 @@ impl InterpreterBackendImpl:
         val recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
             # `xs.min().floor()`: a method of the element (decision 21).
-            case Value.Option(_): (if hir_option_method_name_v1(method_name): raw_recv else: interp_open_accessor(receiver, raw_recv, ctx)?)
+            case Value.Option(_): (if hir_option_method_name_v1(method_name): raw_recv else: interp_open_scalar(interp_open_accessor(receiver, raw_recv, ctx)?))
             case _: raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
         val n_args = args.len()
@@ -2202,11 +2202,15 @@ impl InterpreterBackendImpl:
                                 if hit.is_some():
                                     return Ok(hit.unwrap())
                                 return Ok(a[1])
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
                             val hk: text? = backend_dict_key_encode_v1(a[0])
                             if hk.is_some():
                                 return Ok(backend_value_bool_v1(entries.has(hk.unwrap())))
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case _: ()
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.

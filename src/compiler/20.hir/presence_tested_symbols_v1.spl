@@ -138,11 +138,11 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
                 val set_fields = constructor_argument_fields_v1(args, field_names[owner])
                 val listed = args.enumerate().map(\a: (set_fields[a.0], a.1.value))
                 return absence_fields(listed, field_names[owner], field_types[owner])
-            absence_arguments(args, callee_parameter_types(callee, symbols))
+            absence_arguments(args, callee_parameter_types(callee, symbols), symbols)
         case HirExprKind.MethodCall(receiver, called, args, resolution):
             match resolution:
                 case MethodResolution.InstanceMethod(_, method) | MethodResolution.TraitMethod(_, method) | MethodResolution.FreeFunction(method) | MethodResolution.StaticMethod(_, method):
-                    absence_arguments(args, method_parameter_types(method.id, args.len(), symbols))
+                    absence_arguments(args, method_parameter_types(method.id, args.len(), symbols), symbols)
                 case _:
                     # `ys.push(p)`: the element type decides.
                     val plain = match place_type(receiver, symbols).kind:
@@ -151,11 +151,11 @@ fn absence_place_values(expr: HirExpr, result: HirType, symbols: SymbolTable, fi
                         # `var out = []` has no type here.
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error: called == "push" or called == "append" or called == "insert"
                         case _: false
-                    if plain: [] else: absence_arguments(args, None)
+                    if plain: [] else: absence_arguments(args, None, symbols)
         case HirExprKind.StaticCall(_, _, args, resolution):
             match resolution:
-                case MethodResolution.StaticMethod(_, method): absence_arguments(args, method_parameter_types(method.id, args.len(), symbols))
-                case _: absence_arguments(args, None)
+                case MethodResolution.StaticMethod(_, method): absence_arguments(args, method_parameter_types(method.id, args.len(), symbols), symbols)
+                case _: absence_arguments(args, None, symbols)
         case HirExprKind.StructLit(type_, fields):
             val owner = match type_.kind:
                 case HirTypeKind.Named(symbol, _): symbols.symbol_name_scalar_raw(symbol.id)
@@ -231,14 +231,37 @@ fn absence_fields(values: [(text, HirExpr)], names: [text], types: [HirType]) ->
         else: found = found + absent_parts_of_argument(value, types[index])
     found
 
-fn absence_arguments(args: [HirCallArg], parameters: [HirType]?) -> [HirExpr]:
+fn type_param_has_plain_argument(args: [HirCallArg], types: [HirType], position: i64, symbols: SymbolTable) -> bool:
+    """`same(p, 1)` for `fn same<T>(a: T, b: T)`: the 1 makes `T` an i64, so `p` is its element."""
+    match types[position].kind:
+        case HirTypeKind.TypeParam(name, _):
+            for other in 0..args.len():
+                if other != position and other < types.len() and not args[other].has_name:
+                    match types[other].kind:
+                        case HirTypeKind.TypeParam(shared, _):
+                            if shared == name and argument_is_plain(args[other].value, symbols): return true
+                        case _: ()
+        case _: ()
+    false
+
+fn argument_is_plain(value: HirExpr, symbols: SymbolTable) -> bool:
+    match value.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): true
+        case _:
+            match place_type(value, symbols).kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
+                case _: false
+
+fn absence_arguments(args: [HirCallArg], parameters: [HirType]?, symbols: SymbolTable) -> [HirExpr]:
     """A named argument and an unknown parameter list accept an absence."""
     var values: [HirExpr] = []
     var position = 0
     for arg in args:
         val parts = match parameters:
             case Some(types):
-                if not arg.has_name and position < types.len(): absent_parts_of_argument(arg.value, types[position]) else: [arg.value]
+                if arg.has_name or position >= types.len(): [arg.value]
+                elif type_param_has_plain_argument(args, types, position, symbols): []
+                else: absent_parts_of_argument(arg.value, types[position])
             case None: [arg.value]
         values = values + parts
         position = position + 1
