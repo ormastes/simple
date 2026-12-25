@@ -5,7 +5,8 @@ client may open (RFC 9113 5.1 and 5.1.1)."""
 use std.spec
 use std.http_server.h2_connection.{H2Connection}
 use std.http.h2.h2_frame.{
-    H2Frame, H2ContinuationFrame, H2DataFrame, H2HeadersFrame, H2RstStreamFrame, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM
+    H2Frame, H2ContinuationFrame, H2DataFrame, H2HeadersFrame, H2PingFrame, H2RstStreamFrame, H2Setting, H2SettingsFrame,
+    H2WindowUpdateFrame, H2_FLAG_ACK, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM
 }
 use std.http_server.types.{HttpResponseData, default_response_data}
 use std.common.hpack.decoder.{hpack_decode, hpack_decoder_new}
@@ -32,6 +33,9 @@ fn reset(stream_id: i64) -> H2Frame:
 fn answers(frames: [H2Frame]) -> text:
     """What the server does: "stream=body" per request, then its frames as "type:stream:error"."""
     var conn = H2Connection.new(1, "peer", 1)
+    answers_on(conn, frames)
+
+fn answers_on(mut conn: H2Connection, frames: [H2Frame]) -> text:
     val preface = conn.take_pending_writes()
     for frame in frames:
         if not conn.is_goaway_sent():
@@ -72,11 +76,11 @@ describe "HTTP/2 streams of the asynchronous server":
         expect(answers([headers(1, OPEN, REQUEST), data(1, 0, 2), data(1, H2_FLAG_END_STREAM, 1)])).to_equal("1=xxx")
         expect(answers([headers(1, OPEN, REQUEST), data(1, 0, 2), headers(1, WHOLE, FIELD)])).to_equal("1=xx")
 
-    it "that have ended take no further request: one RST_STREAM STREAM_CLOSED, and the connection goes on":
-        expect(answers([headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(3, WHOLE, REQUEST)])).to_equal("1= 3= 3:1:5")
+    it "that have ended take no further request: one RST_STREAM STREAM_CLOSED, nothing is served, and the connection goes on":
+        expect(answers([headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(1, WHOLE, REQUEST), headers(3, WHOLE, REQUEST)])).to_equal("3= 3:1:5")
 
-    it "that have ended take no further data: one RST_STREAM STREAM_CLOSED, and the connection goes on":
-        expect(answers([headers(1, WHOLE, REQUEST), data(1, 0, 5), data(1, 0, 5), headers(3, WHOLE, REQUEST)])).to_equal("1= 3= 3:1:5")
+    it "that have ended take no further data: one RST_STREAM STREAM_CLOSED, nothing is served, and the connection goes on":
+        expect(answers([headers(1, WHOLE, REQUEST), data(1, 0, 5), data(1, 0, 5), headers(3, WHOLE, REQUEST)])).to_equal("3= 3:1:5")
 
     it "that the client has reset are not served by late data or headers":
         expect(answers([headers(1, OPEN, REQUEST), reset(1), data(1, H2_FLAG_END_STREAM, 0)])).to_equal("")
@@ -100,12 +104,35 @@ describe "HTTP/2 streams of the asynchronous server":
         # Its data is ignored; a place that becomes free is used.
         expect(answers(frames + [data(201, H2_FLAG_END_STREAM, 1), reset(1), headers(203, WHOLE, REQUEST)])).to_equal("203= 3:201:7")
 
-    it "do not take more data than their window: RST_STREAM FLOW_CONTROL_ERROR":
+    it "take a body above their first window: WINDOW_UPDATE for the connection and the stream":
         var frames = [headers(1, OPEN, REQUEST)]
         for index in 0..5:
             frames.push(data(1, 0, 16384))
-        expect(answers(frames + [headers(3, WHOLE, REQUEST)])).to_end_with("3:1:3")
-        expect(answers(frames + [headers(3, WHOLE, REQUEST)])).to_start_with("3= ")
+        val seen = answers(frames + [data(1, H2_FLAG_END_STREAM, 1)])
+        expect(seen.split(" ")[0].len()).to_equal(2 + 81921)
+        expect(seen).to_end_with(" 8:0:0 8:1:0 8:0:1")
+
+    it "do not take a body above the limit, nor several that are above it together: RST_STREAM ENHANCE_YOUR_CALM":
+        var conn = H2Connection.new(1, "peer", 1)
+        conn.max_body = 10
+        conn.max_connection_body = 15
+        expect(answers_on(conn, [headers(1, OPEN, REQUEST), data(1, 0, 10), data(1, 0, 1), headers(3, WHOLE, REQUEST)])).to_equal("3= 3:1:11")
+        conn = H2Connection.new(1, "peer", 1)
+        conn.max_body = 10
+        conn.max_connection_body = 15
+        expect(answers_on(conn, [headers(1, OPEN, REQUEST), data(1, 0, 10), headers(3, OPEN, REQUEST), data(3, 0, 6), data(1, H2_FLAG_END_STREAM, 0)])).to_equal("1=xxxxxxxxxx 3:3:11")
+
+    it "do not add up their bodies when each is answered before the next":
+        var conn = H2Connection.new(1, "peer", 1)
+        conn.max_body = 10
+        conn.max_connection_body = 15
+        for id in [1, 3, 5]:
+            conn.dispatch_frame(headers(id, OPEN, REQUEST))
+            conn.dispatch_frame(data(id, H2_FLAG_END_STREAM, 10))
+            val taken = conn.take_decoded_requests()
+            expect(taken.len()).to_equal(1)
+            conn.queue_h2_response(id, default_response_data(200, "OK", ""))
+        expect(conn.streams.len()).to_equal(0)
 
     it "are forgotten when they are answered, reset or refused":
         var conn = H2Connection.new(1, "peer", 1)
@@ -127,7 +154,7 @@ describe "HTTP/2 streams of the asynchronous server":
         for index in 0..3:
             frames.push(data(1, 0, 16384))
         # RST_STREAM for the first, WINDOW_UPDATE (49152 = 0xC000) after the third.
-        expect(answers(frames)).to_equal("1= 3:1:5 8:0:0")
+        expect(answers(frames)).to_equal("3:1:5 8:0:0")
 
 describe "the header table of the asynchronous HTTP/2 server":
     it "takes every block in the order of arrival":
@@ -194,7 +221,7 @@ fn sent(response: HttpResponseData) -> [text]:
 
 describe "a response of the asynchronous HTTP/2 server":
     it "has its header fields readable whatever their length, with names in lower case":
-        for count in [126, 127, 128, 300]:
+        for count in [126, 127, 128, 254, 255, 300, 16510]:
             var response = default_response_data(200, "OK", "")
             val name = "n".repeat(count)
             response.headers = [("X-Long", "v".repeat(count)), ("Connection", "close"), (name, "1")]
@@ -210,3 +237,107 @@ describe "a response of the asynchronous HTTP/2 server":
         expect(frames[1]).to_equal("1:1:16384")
         expect(frames[2]).to_start_with("9:4:")
         expect(frames.len()).to_equal(3)
+
+fn window(stream_id: i64, increment: i64) -> H2Frame:
+    H2Frame.WindowUpdate(H2WindowUpdateFrame(stream_id: stream_id, increment: increment))
+
+fn first_window(size: i64) -> H2Frame:
+    H2Frame.Settings(H2SettingsFrame(flags: 0, settings: [H2Setting(identifier: 4, value: size)]))
+
+fn answered(before: [H2Frame], body: i64, after: [H2Frame]) -> text:
+    """Body bytes per DATA frame, "!" on the last, "stream" and code of RST_STREAM and GOAWAY; requests 1 and 3 have a body."""
+    var conn = H2Connection.new(1, "peer", 1)
+    for frame in before + [headers(1, WHOLE, REQUEST), headers(3, WHOLE, REQUEST)]:
+        conn.dispatch_frame(frame)
+    var response = default_response_data(200, "OK", "b".repeat(body))
+    for request in conn.take_decoded_requests():
+        conn.queue_h2_response(request.0, response)
+    for frame in after:
+        conn.dispatch_frame(frame)
+    val wire = conn.take_pending_writes()
+    var seen = "open={conn.streams.len()}"
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        if wire[at + 3] == 0:
+            val last = if wire[at + 4] == 1: "!" else: ""
+            seen = seen + " {wire[at + 8]}:{length}{last}"
+        elif wire[at + 3] == 3 or wire[at + 3] == 7:
+            seen = seen + " {wire[at + 3]}:{wire[at + 8]}:{wire[at + 8 + length]}"
+            if wire[at + 3] == 7:
+                seen = seen + " code {wire[at + 16]}"
+        at = at + 9 + length
+    seen
+
+describe "the client's window at the asynchronous HTTP/2 server":
+    it "holds a body back until the client gives more, and forgets the stream at the end":
+        expect(answered([first_window(4)], 10, [])).to_equal("open=2 1:4 3:4")
+        expect(answered([first_window(4)], 10, [window(1, 3), window(1, 100)])).to_equal("open=1 1:4 3:4 1:3 1:3!")
+
+    it "holds for the whole connection too":
+        # 40000 = 2 * 16384 + 7232, and 25535 = 16384 + 9151.
+        expect(answered([], 40000, [])).to_equal("open=1 1:16384 1:16384 1:7232! 3:16384 3:9151")
+        expect(answered([], 40000, [window(0, 20000)])).to_equal("open=0 1:16384 1:16384 1:7232! 3:16384 3:9151 3:14465!")
+
+    it "follows a later INITIAL_WINDOW_SIZE, also below what was sent":
+        expect(answered([first_window(4)], 10, [first_window(6)])).to_equal("open=2 1:4 3:4 1:2 3:2")
+        expect(answered([first_window(4)], 10, [first_window(0), window(1, 4), window(1, 1)])).to_equal("open=2 1:4 3:4 1:1")
+
+    it "is an error above 2147483647: for a stream RST_STREAM, for the connection GOAWAY, both FLOW_CONTROL_ERROR":
+        expect(answered([first_window(0)], 10, [window(1, 2147483647)])).to_equal("open=1 1:10!")
+        expect(answers([headers(1, OPEN, REQUEST), window(1, 2147483647), headers(3, WHOLE, REQUEST)])).to_equal("3= 3:1:3")
+        expect(answered([], 0, [window(0, 2147483647)])).to_end_with("code 3")
+        expect(answered([], 0, [first_window(2147483648)])).to_end_with("code 3")
+
+    it "does not keep the body of a stream that the client resets":
+        expect(answered([first_window(4)], 10, [reset(1), window(1, 100), window(3, 100)])).to_equal("open=0 1:4 3:4 3:6!")
+
+describe "frames that cost the client of the asynchronous server nothing":
+    it "end the connection when too many come without an answer between them: ENHANCE_YOUR_CALM":
+        val ping = H2Frame.Ping(H2PingFrame(flags: 0, opaque_data: [0, 0, 0, 0, 0, 0, 0, 0]))
+        val ack = H2Frame.Settings(H2SettingsFrame(flags: H2_FLAG_ACK, settings: []))
+        # Refused headers and data are for stream 1, which has ended; 3 is open.
+        for frame in [ping, ack, first_window(65535), window(0, 1), reset(5), data(3, 0, 0), headers(1, WHOLE, REQUEST), data(1, 0, 1)]:
+            var conn = H2Connection.new(1, "peer", 1)
+            conn.dispatch_frame(headers(1, WHOLE, REQUEST))
+            conn.dispatch_frame(headers(3, OPEN, REQUEST))
+            conn.dispatch_frame(headers(5, OPEN, REQUEST))
+            conn.queue_h2_response(1, default_response_data(200, "OK", ""))
+            conn.max_idle_frames = 10
+            for index in 0..10:
+                conn.dispatch_frame(frame)
+            expect(conn.is_goaway_sent()).to_equal(false)
+            conn.dispatch_frame(frame)
+            expect(conn.is_goaway_sent()).to_equal(true)
+            val wire = conn.take_pending_writes()
+            expect(wire[wire.len() - 1]).to_equal(11)
+
+    it "count unknown frames, and are counted from the last answer":
+        var conn = H2Connection.new(1, "peer", 1)
+        conn.max_idle_frames = 10
+        var wire = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+        for index in 0..8:
+            wire = wire + [0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        conn.h2_on_data_received(wire, 2)
+        expect(conn.consume_frames()).to_equal(true)
+        conn.dispatch_frame(headers(1, WHOLE, REQUEST))
+        conn.queue_h2_response(1, default_response_data(200, "OK", ""))
+        conn.h2_on_data_received(wire.slice(24, wire.len()), 3)
+        expect(conn.consume_frames()).to_equal(true)
+        conn.h2_on_data_received(wire.slice(24, wire.len()), 4)
+        expect(conn.consume_frames()).to_equal(false)
+
+describe "frames of a wrong length at the asynchronous server":
+    it "end the connection with FRAME_SIZE_ERROR, other malformed ones with PROTOCOL_ERROR":
+        # Type, flags, stream, length. SETTINGS, its ACK, PING, RST_STREAM, WINDOW_UPDATE, GOAWAY; then a wrong stream, an increment of 0.
+        for shape in [[4, 0, 0, 5, 6], [4, 1, 0, 6, 6], [6, 0, 0, 7, 6], [3, 0, 1, 3, 6], [8, 0, 0, 3, 6], [7, 0, 0, 7, 6], [6, 0, 1, 8, 1], [8, 0, 0, 4, 1]]:
+            var conn = H2Connection.new(1, "peer", 1)
+            var wire = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+            for value in [0, 0, shape[3], shape[0], shape[1], 0, 0, 0, shape[2]]:
+                wire.push(value as u8)
+            for index in 0..shape[3]:
+                wire.push(0u8)
+            conn.h2_on_data_received(wire, 2)
+            expect(conn.consume_frames()).to_equal(false)
+            val out = conn.take_pending_writes()
+            expect("{shape}: {out[out.len() - 1]}").to_equal("{shape}: {shape[4]}")

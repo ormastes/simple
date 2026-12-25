@@ -262,6 +262,12 @@ fn _parse_window_update(header: H2FrameHeader, payload: [u8]) -> H2Frame?:
         increment: inc
     )))
 
+fn _length_is_wrong(ft: i64, flags: i64, length: i64) -> bool:
+    """RST_STREAM, SETTINGS, PING, GOAWAY and WINDOW_UPDATE: FRAME_SIZE_ERROR."""
+    if ft == 4:
+        return length % 6 != 0 or ((flags & 0x01) != 0 and length != 0)
+    ((ft == 3 or ft == 8) and length != 4) or (ft == 6 and length != 8) or (ft == 7 and length < 8)
+
 fn _parse_continuation(header: H2FrameHeader, payload: [u8]) -> H2Frame?:
     if header.stream_id == 0:
         return nil
@@ -308,8 +314,10 @@ pub fn h2_parse_frame_bounded(data: [u8], offset: i64, max_frame_size: i64) -> H
     val consumed = H2_FRAME_HEADER_LEN + header.length
     if header.frame_type > H2_FRAME_CONTINUATION:
         return H2BoundedParseResult.Ignored(consumed)
-    val payload = _slice_bytes(data, payload_offset, header.length)
     val ft = header.frame_type
+    if _length_is_wrong(ft, header.flags, header.length):
+        return H2BoundedParseResult.Rejected("frame length violates RFC 9113")
+    val payload = _slice_bytes(data, payload_offset, header.length)
     var parsed: H2Frame? = nil
     if ft == 0:
         parsed = _parse_data(header, payload)
