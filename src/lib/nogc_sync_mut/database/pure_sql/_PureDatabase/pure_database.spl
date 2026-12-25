@@ -42,11 +42,16 @@ export PureDatabaseBitmapReducerCloseOwnedV1, PureDatabaseBitmapQueryOwnedV1
 # Parsed statements kept for reuse.
 val _PREPARED_MAX: i64 = 256
 
-# The log is folded into a new image once it outgrows _WAL_FOLD_BYTES, or once
-# it reaches _WAL_FOLD_MIN_BYTES and outgrows the image, so neither commits nor
-# startup replay scale without bound.
-val _WAL_FOLD_BYTES: i64 = 4194304
+# The log is folded into a new image once it outgrows the image, so the cost of
+# a commit does not depend on the size of the database. Not below the least
+# size, and at the largest size whatever the image has: opening replays the log.
 val _WAL_FOLD_MIN_BYTES: i64 = 16384
+val _WAL_FOLD_MAX_BYTES: i64 = 67108864
+
+fn _wal_fold_threshold(image_bytes: i64) -> i64:
+    if image_bytes < _WAL_FOLD_MIN_BYTES: _WAL_FOLD_MIN_BYTES
+    elif image_bytes > _WAL_FOLD_MAX_BYTES: _WAL_FOLD_MAX_BYTES
+    else: image_bytes
 
 # Dead rows of an in-memory table tolerated before it is compacted.
 val _DEAD_ROWS_MIN: i64 = 64
@@ -115,7 +120,11 @@ fn _refused(sql: text, message: text) -> DbError:
     DbError.QueryFailed(sql: sql, message: message)
 
 fn _lock_files(path: text, identity: text, wal_bytes: i64, action: text) -> Result<i64, DbError>:
-    val lock = file_lock(path + ".commit.lock", 10)
+    _lock_files_within(path, identity, wal_bytes, action, 10)
+
+# With 0 seconds only a lock that is free now is taken.
+fn _lock_files_within(path: text, identity: text, wal_bytes: i64, action: text, seconds: i64) -> Result<i64, DbError>:
+    val lock = file_lock(path + ".commit.lock", seconds)
     if lock < 0:
         return Err(DbError.ConnectionFailed(path: path, message: "failed to acquire pure database commit lock"))
     val exists = file_exists(path)
@@ -340,21 +349,31 @@ class PureDatabase:
         Ok(db)
 
     static fn _open(path: text, auto_checkpoint: bool) -> Result<PureDatabase, DbError>:
+        val existing = file_exists(path)
+        var db: PureDatabase = PureDatabase._at(path, auto_checkpoint)?
+        if not existing:
+            db._needs_image = true
+            db._persist()?
+            return Ok(db)
+        db._load()?
+        # Fold a log that nobody folded, so that not every start replays it.
+        # A commit folds at one threshold; twice that is no writer at work, whose
+        # handle the new image would make stale.
+        if auto_checkpoint and db._wal_in_use and db._wal_bytes >= 2 * _wal_fold_threshold(_file_bytes(path)):
+            if db._persist_within(0).is_err() and not db._is_current():
+                # The files are not the ones that were read: another handle was
+                # faster, or the new image is there but not known to be durable.
+                db = PureDatabase._at(path, auto_checkpoint)?
+                db._load()?
+        Ok(db)
+
+    static fn _at(path: text, auto_checkpoint: bool) -> Result<PureDatabase, DbError>:
         var db: PureDatabase = PureDatabase.memory()?
         db._path = path
         db._auto_checkpoint = auto_checkpoint
-        if file_exists(path):
-            db._load()?
-            if auto_checkpoint and db._wal_in_use and db._wal_bytes >= _WAL_FOLD_MIN_BYTES:
-                # Fold an accumulated log once on open (best effort so read-only
-                # directories or concurrent writers still open cleanly), avoiding
-                # repeated full WAL replay on every subsequent startup.
-                val _ = db._persist()
-        else:
-            db._needs_image = true
-            db._persist()?
         Ok(db)
 
+    # May fold a long log. To read only, use open_deferred.
     static fn open(path: text) -> Result<PureDatabase, DbError>:
         PureDatabase._open(path, true)
 
@@ -406,11 +425,11 @@ class PureDatabase:
                     _table_compact(table)
 
     fn _should_fold_wal() -> bool:
-        if not self._wal_in_use:
-            return false
-        if self._wal_bytes >= _WAL_FOLD_BYTES:
-            return true
-        self._wal_bytes >= _WAL_FOLD_MIN_BYTES and self._wal_bytes > _file_bytes(self._path)
+        self._wal_in_use and self._wal_bytes > _wal_fold_threshold(_file_bytes(self._path))
+
+    # Whether the files are still the ones this handle's rows came from.
+    fn _is_current() -> bool:
+        _image_identity(self._path) == self._image_identity and _file_bytes(self._path + ".wal") == self._wal_bytes
 
     me _publish() -> Result<(), DbError>:
         if not self._has_changes():
@@ -432,12 +451,16 @@ class PureDatabase:
         _lock_files(self._path, self._image_identity, self._wal_bytes, action)
 
     me _persist() -> Result<(), DbError>:
+        self._persist_within(10)
+
+    # `lock_seconds` is how long to wait for the commit lock.
+    me _persist_within(lock_seconds: i64) -> Result<(), DbError>:
         # Whatever a schema statement accepted must load again.
         val problem = _schema_problem(self._store)
         if problem != "":
             return Err(_refused("CHECKPOINT", "schema cannot be stored: " + problem))
         val image = _image_of(self._store, true)
-        val lock = self._lock_current("CHECKPOINT")?
+        val lock = _lock_files_within(self._path, self._image_identity, self._wal_bytes, "CHECKPOINT", lock_seconds)?
         self._renew_wal_header()
         # Publication is a single rename: a concurrent reader sees the old
         # image or the new one. The log goes only once the rename is durable;

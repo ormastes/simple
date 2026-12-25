@@ -722,7 +722,10 @@ compute_pack_digests_fs() {
     _base_dir="$2"
     _tmp="$3"
     _pack_opt="${4:-}"
-    if [ -n "$_pack_opt" ] && [ -f "$_base_dir/$CONFIG_REL" ]; then
+    # With a base ref both sides are hashed here in the shell: the base side has
+    # no Simple program to ask, and two ways that differ would call every
+    # unchanged pack changed.
+    if [ -z "$BASE_REF" ] && [ -n "$_pack_opt" ] && [ -f "$_base_dir/$CONFIG_REL" ]; then
         probe_sidecar_runner
         if [ "$_SIDECAR_MODE" != "none" ]; then
             _sc_out=$(run_sidecar_main --pack "$_pack_opt" --packs-config "$_base_dir/$CONFIG_REL" --root "$_base_dir" --digests-only --exports-out "$_tmp/exports.raw" 2>/dev/null)
@@ -1707,13 +1710,23 @@ EOF
     # end in the ERROR of its own guard (rc 2, or 143 after TERM), never in PASS.
     _st_cases=0
     _st_cases=$((_st_cases + 1))
-    printf '#!/bin/sh\nkill -TERM "$(cat "%s/gate.pid")"\nexit 1\n' "$_t" > "$_t/sc_interrupted"
-    printf '#!/bin/sh\necho truncated\n' > "$_t/sc_child-digest"
-    # shellcheck disable=SC2016 # expanded by the fixture sidecar
-    printf '#!/bin/sh\n%s\nmkdir -p "$_w/gfiles"\nexit 1\n' \
-        'for _a in "$@"; do _w=${_a%/exports.raw}; done' > "$_t/sc_child-base-digest"
-    # No sidecar for the empty plan: an awk in front of the real one empties the
-    # plan table just before its rows are counted.
+    # An awk in front of the real one breaks the run: at the file count of the
+    # first digest, or, for the empty plan, just before the plan rows are counted.
+    for _fc in interrupted child-digest child-base-digest; do
+        mkdir -p "$_t/bin_$_fc"
+        # shellcheck disable=SC2016 # expanded by the fixture awk
+        case "$_fc" in
+            interrupted) _fc_do='kill -TERM "$(cat "${0%/*}/../gate.pid")"; exit 1' ;;
+            child-digest) _fc_do='echo truncated; exit 0' ;;
+            child-base-digest) _fc_do='for _a in "$@"; do :; done; mkdir -p "${_a%/files.sorted}/gfiles"' ;;
+        esac
+        cat > "$_t/bin_$_fc/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NR+0'*/files.sorted) $_fc_do ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+        chmod +x "$_t/bin_$_fc/awk"
+    done
     mkdir -p "$_t/empty_bin" "$_t/base_awk_bin"
     cat > "$_t/empty_bin/awk" <<EOF
 #!/bin/sh
@@ -1725,16 +1738,14 @@ EOF
 case "\$*" in *'NF != 8'*base_raw.tsv*) exit 1 ;; esac
 exec "$(command -v awk)" "\$@"
 EOF
-    chmod +x "$_t"/sc_* "$_t/empty_bin/awk" "$_t/base_awk_bin/awk"
+    chmod +x "$_t/empty_bin/awk" "$_t/base_awk_bin/awk"
     _fc_bad=""
     for _fc in interrupted empty-pack-count child-digest child-base-digest base-row-awk; do
-        _fc_path=$PATH
-        _fc_sidecar_arg="--sidecar-bin $_t/sc_$_fc"
+        _fc_path="$_t/bin_$_fc:$PATH"
         case "$_fc" in
             interrupted) _fc_want="143:ERROR — interrupted by a signal; nothing was verified" ;;
             empty-pack-count)
                 _fc_path="$_t/empty_bin:$PATH"
-                _fc_sidecar_arg=""
                 _fc_want="2:ERROR — only 0 of 3 pack(s) planned; nothing was verified" ;;
             child-digest) _fc_want="2:ERROR — cannot compute simple_common digests; nothing was verified" ;;
             child-base-digest)
@@ -1744,17 +1755,11 @@ EOF
             base-row-awk)
                 printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
                 _fc_path="$_t/base_awk_bin:$PATH"
-                _fc_sidecar_arg=""
                 _fc_want="2:ERROR — cannot read the base row of simple_common" ;;
         esac
         # shellcheck disable=SC2016 # expanded by the child shell
-        if [ -n "$_fc_sidecar_arg" ]; then
-            _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
-                --check-versions --root "$_r" --base HEAD --sidecar-bin "$_t/sc_$_fc" 2>/dev/null)
-        else
-            _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
-                --check-versions --root "$_r" --base HEAD 2>/dev/null)
-        fi
+        _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
+            --check-versions --root "$_r" --base HEAD 2>/dev/null)
         _fc_got="$?:$(printf '%s\n' "$_fc_out" | tail -n 1)"
         [ "$_fc_got" = "$_fc_want" ] || _fc_bad="$_fc_bad [$_fc: got $_fc_got, want $_fc_want]"
         case "$_fc_out" in *"PASS — "*) _fc_bad="$_fc_bad [$_fc printed PASS]" ;; esac
@@ -2002,7 +2007,59 @@ EOF
     fi
     printf '%s\n' "$_ml_sig" | grep -q 'VERSION_BUMP_REQUIRED' || fail_verdict "selftest(11b) expected VERSION_BUMP_REQUIRED: $_ml_sig"
 
-    pass_verdict "all $_st_cases carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal, 3-OS naming & multiline method signatures)"
+    # 12. A Simple program that hashes otherwise must not turn unchanged packs red.
+    _st_cases=$((_st_cases + 1))
+    git -C "$_ml" checkout -q -- src
+    mkdir -p "$_ml/src/app/build/std_archive"
+    : > "$_ml/src/app/build/std_archive/sidecar_main.spl"
+    cat > "$_t/other_simple" <<'EOF'
+#!/bin/sh
+_o=0000000000000000000000000000000000000000000000000000000000000000
+case "$*" in *--help*) echo "usage: sidecar_main" ;; *) printf '1\t%s\t%s\t%s\n' "$_o" "$_o" "$_o" ;; esac
+EOF
+    chmod +x "$_t/other_simple"
+    _two=$(SIMPLE_BIN="$_t/other_simple" sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1) ||
+        fail_verdict "selftest(12) head and base were hashed in two ways: $_two"
+
+    # 13. The Simple program and the shell give one digest row for one small pack.
+    _twin="Simple/shell digest comparison NOT run: no Simple program"
+    ROOT=$(CDPATH= cd -- "$_script_dir/../.." && pwd -P)
+    [ -n "$SIMPLE_BIN" ] || SIMPLE_BIN="$ROOT/bin/simple"
+    probe_sidecar_runner
+    if [ "$_SIDECAR_MODE" != "none" ]; then
+        _st_cases=$((_st_cases + 1))
+        cat >> "$_ml/src/lib/common/ml.spl" <<'EOF'
+
+impl Boxed:
+    fn generic<T>(
+        a: T
+    ) -> T:
+        a
+
+fn private_one(
+    a: i64
+) -> i64:
+    a
+
+@effect(io)
+fn with_effect(
+    a: i64
+) -> i64:
+    a
+
+trait Shape:
+    fn area(self) -> i64
+    fn sides(self) -> i64
+EOF
+        _by_shell=$(compute_pack_digests_fs src/lib/common "$_ml" "$_t") || fail_verdict "selftest(13) shell digest failed"
+        _by_simple=$(run_sidecar_main --pack simple_common --packs-config "$_ml/$CONFIG_REL" --root "$_ml" \
+            --digests-only --exports-out "$_t/exports.simple" 2>/dev/null)
+        [ "$_by_shell" = "$_by_simple" ] ||
+            fail_verdict "selftest(13) digests differ: shell $_by_shell, Simple program $_by_simple"
+        _twin="Simple/shell digest comparison run"
+    fi
+
+    pass_verdict "all $_st_cases carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal, 3-OS naming & multiline method signatures); $_twin"
 }
 
 while [ $# -gt 0 ]; do

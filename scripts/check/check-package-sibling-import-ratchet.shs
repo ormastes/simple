@@ -9,7 +9,7 @@
 #
 # Scans every `.spl` file under --root (default: src) and emits sorted
 # `file|name` pairs where `file` references a non-underscore public top-level
-# symbol defined by a sibling file in the SAME directory without defining it
+# symbol (`pub`, or named by an `export` line) defined by a sibling file in the SAME directory without defining it
 # locally or importing it via `use` (explicit brace list or sibling/dir glob).
 #
 # Usage:
@@ -93,9 +93,13 @@ function add_import_list(file, list,    n, i, item, alias_pos, name) {
     imp[file SUBSEP name] = 1
   }
 }
+function wild(file, m) {
+  # One segment or a relative path is a neighbour, or no module of src/.
+  if (m ~ /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/) wilds[file] = wilds[file] " " m
+}
 function record_use_line(file, raw,    line, brace_l, brace_r, mod_part, list, n, i, item, m, parts, last, as_idx, orig_name, alias_name) {
   line = raw
-  sub(/^[ \t]*((export|pub(\([A-Za-z_]+\))?)[ \t]+)?use[ \t]+/, "", line)
+  sub(/^[ \t]*((export|pub(\([A-Za-z_]+\))?)[ \t]+)?use[ \t]+(lazy[ \t]+)?/, "", line)
   sub(/[ \t]*#.*$/, "", line)
   sub(/[ \t]+$/, "", line)
   brace_l = index(line, "{")
@@ -109,7 +113,7 @@ function record_use_line(file, raw,    line, brace_l, brace_r, mod_part, list, n
       item = arr[i]
       sub(/^[ \t]+/, "", item); sub(/[ \t]+$/, "", item)
       if (item == "") continue
-      if (item == "*") { glob_mod[file SUBSEP mod_part] = 1; continue }
+      if (item == "*") { glob_mod[file SUBSEP mod_part] = 1; wild(file, mod_part); continue }
       if (match(item, /[ \t]+as[ \t]+/)) {
         orig_name = substr(item, 1, RSTART - 1)
         alias_name = substr(item, RSTART + RLENGTH)
@@ -130,6 +134,7 @@ function record_use_line(file, raw,    line, brace_l, brace_r, mod_part, list, n
     n = split(mod_part, parts, ".")
     if (n > 0) glob_stem[file SUBSEP parts[n]] = 1
     glob_mod[file SUBSEP mod_part] = 1
+    wild(file, mod_part)
     return
   }
   if (line == "*") {
@@ -152,6 +157,7 @@ function record_use_line(file, raw,    line, brace_l, brace_r, mod_part, list, n
     if (last ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
       imp[file SUBSEP last] = 1
       glob_stem[file SUBSEP last] = 1
+      wild(file, line)
     }
   }
 }
@@ -167,6 +173,13 @@ FNR == 1 {
   dir_files[d, ++dir_nfiles[d]] = f
   pending_use = ""
   paren_use = 0
+  more_export = 0
+  in_enum = 0
+  in_params = 0
+}
+function bind(s,    n, a, i) {
+  n = split(s, a, /[^A-Za-z0-9_]+/)
+  for (i = 1; i <= n; i++) if (a[i] != "") local_def[f, a[i]] = 1
 }
 {
   raw = $0
@@ -177,6 +190,8 @@ FNR == 1 {
     sub(/[ \t]*\(/, ".{", raw)
     sub(/\)/, "}", raw)
   }
+  # `export mod.{a, b}` is `export use mod.{a, b}`.
+  if (!in_doc && raw ~ /^export[ \t]+[A-Za-z0-9_.]+\.(\{|\*)/) sub(/^export[ \t]+/, "export use ", raw)
   # Track triple-quoted docstrings/multiline strings coarsely.
   tq = gsub(/"""/, "\"\"\"", raw)
   if (in_doc) {
@@ -210,7 +225,19 @@ FNR == 1 {
     }
     next
   }
-  if (raw ~ /^[ \t]*export[ \t]+/) {
+  if (more_export || raw ~ /^export[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(,|#|$)/) {
+    # `export Name, Other` makes a definition of this file public like `pub`.
+    line = raw
+    sub(/^export[ \t]+/, "", line)
+    sub(/[ \t]*#.*$/, "", line)
+    more_export = (line ~ /,[ \t]*$/)
+    gsub(/[ \t]/, "", line)
+    n = split(line, arr, ",")
+    for (i = 1; i <= n; i++)
+      if (arr[i] ~ /^[A-Za-z][A-Za-z0-9_]+$/) { exp_file[++nexp] = f; exp_name[nexp] = arr[i] }
+    next
+  }
+  if (raw ~ /^[ \t]*export[ \t]+/ || raw ~ /^(pub[ \t]+)?mod[ \t]+[A-Za-z_]/) {
     # Treat explicit export names as used locally, not unimported sibling refs
     next
   }
@@ -234,7 +261,7 @@ FNR == 1 {
       line = raw
       sub(/^(async[ \t]+)?(fn|me|extern[ \t]+fn|struct|class|enum|trait|actor|type|bitfield|val|var|const)[ \t]+/, "", line)
       sub(/[^A-Za-z0-9_].*$/, "", line)
-      if (line != "") local_def[f, line] = 1
+      if (line != "") { local_def[f, line] = 1; top_def[f, line] = 1 }
     }
   }
   # Record indented local bindings/functions/params so shadowing is ignored.
@@ -256,10 +283,35 @@ FNR == 1 {
       if (pn != "" && pn != "self") local_def[f, pn] = 1
     }
   }
+  # Names that this file binds or declares: enum variants, fields and
+  # parameters on lines of their own, loop, lambda and pattern names.
+  if (raw ~ /^[^ \t]/) in_enum = (raw ~ /^(pub[ \t]+)?enum[ \t]/)
+  else if (in_enum && match(raw, /^[ \t]+[A-Z][A-Za-z0-9_]*/)) {
+    line = substr(raw, RSTART, RLENGTH); gsub(/[ \t]/, "", line); local_def[f, line] = 1
+  }
+  if (match(raw, /^[ \t]+[a-z_][A-Za-z0-9_]*[ \t]*:[ \t]*[^ \t]/)) {
+    line = substr(raw, RSTART, RLENGTH); sub(/:.*$/, "", line); bind(line)
+  }
+  if (in_params) {
+    line = raw; if (in_params = (index(raw, ")") == 0)) ; else sub(/\).*$/, "", line)
+    np = split(line, pa, ",")
+    for (pi = 1; pi <= np; pi++) if (pa[pi] ~ /:/) { pn = pa[pi]; sub(/:.*$/, "", pn); bind(pn) }
+  }
+  if (raw ~ /^[ \t]*(pub(\([A-Za-z_]+\))?[ \t]+)?(async[ \t]+)?(static[ \t]+)?(me[ \t]+fn|fn|me)[ \t]+[A-Za-z0-9_]+(<[^(]*>)?\([^)]*$/) in_params = 1
+  if (match(raw, /[ \t]for[ \t]+[A-Za-z0-9_(), \t]+[ \t]in[ \t]/)) { line = substr(raw, RSTART + 4, RLENGTH - 7); bind(line) }
+  if (match(raw, /(\\[A-Za-z0-9_, \t]+:|\|[A-Za-z0-9_, \t]+\|)/)) bind(substr(raw, RSTART, RLENGTH))
+  # `Some(x)` after `if val`, `case Kind.A(x, y):` and the same without `case`.
+  line = ""
+  if (match(raw, /[ \t](val|var)[ \t]+[A-Za-z0-9_.]*\([^)]*\)[ \t]*=/)) line = substr(raw, RSTART, RLENGTH)
+  else if (raw !~ /^[ \t]*(if|elif|while|for|match|fn|pub|me|static|return)[ \t]/ && match(raw, /^[ \t]+(case[ \t]+)?[A-Za-z0-9_.]+\([^:]*\)[ \t]*(:|->)/)) line = substr(raw, RSTART, RLENGTH)
+  while (match(line, /[(,][ \t]*[a-z_][A-Za-z0-9_]*[ \t]*[,)]/)) {
+    pn = substr(line, RSTART, RLENGTH - 1); bind(pn)
+    line = substr(line, RSTART + RLENGTH - 1)
+  }
   # Record cleaned identifier tokens once per file (skipping `.name` and `name:`).
   clean = strip_line(raw)
   # The name that a member function defines is no use of it.
-  sub(/^[ \t]*(pub(\([A-Za-z_]+\))?[ \t]+)?(static[ \t]+)?(async[ \t]+)?(fn|me)[ \t]+[A-Za-z0-9_]+/, " ", clean)
+  sub(/^[ \t]*(pub(\([A-Za-z_]+\))?[ \t]+)?(static[ \t]+)?(async[ \t]+)?(me[ \t]+fn|fn|me)[ \t]+[A-Za-z0-9_]+/, " ", clean)
   if (clean ~ /[A-Za-z_][A-Za-z0-9_]*/) {
     # A name before the colon of a return type or a condition is a use, not a label.
     while (match(clean, /->[^:,]*[A-Za-z0-9_][ \t]*:/))
@@ -279,7 +331,32 @@ FNR == 1 {
     }
   }
 }
+function globs(f, g,    s) {
+  s = file_stem[g]
+  return glob_stem[f SUBSEP s] || glob_mod[f SUBSEP "." s] || glob_mod[f SUBSEP s]
+}
+# Whether a wildcard import of f reaches `sym` through files of its directory
+# that import it in turn: `use .facade.*` with `export use .owner.*` there.
+function through(f, sym, depth,    j, g, d) {
+  d = file_dir[f]
+  for (j = 1; j <= dir_nfiles[d]; j++) {
+    g = dir_files[d, j]
+    if (g == f || !globs(f, g)) continue
+    if ((g, sym) in top_def || (d, sym, g) in pub_owner || imp[g SUBSEP sym]) return 1
+    if (depth > 1 && through(g, sym, depth - 1)) return 1
+  }
+  return 0
+}
 END {
+  for (i = 1; i <= nexp; i++) {
+    f = exp_file[i]; sym = exp_name[i]; d = file_dir[f]
+    if (!((f, sym) in top_def)) continue   # hands on an imported name
+    pub_owner[d, sym, f] = 1
+    if (!(d SUBSEP sym in sym_seen)) {
+      sym_seen[d SUBSEP sym] = 1
+      dir_syms[d, ++dir_nsyms[d]] = sym
+    }
+  }
   for (fi = 1; fi <= nfiles; fi++) {
     f = files[fi]
     d = file_dir[f]
@@ -298,17 +375,75 @@ END {
         if (other == f) continue
         if (!((d, sym, other) in pub_owner)) continue
         has_other_owner = 1
-        ostem = file_stem[other]
-        if (glob_stem[f SUBSEP ostem] || glob_mod[f SUBSEP "." ostem] || glob_mod[f SUBSEP ostem]) {
+        if (globs(f, other)) {
           covered = 1
           break
         }
       }
+      if (has_other_owner && !covered) covered = through(f, sym, 3)
       if (has_other_owner && !covered) {
-        print f "|" sym
+        print f "|" sym (f in wilds ? wilds[f] : "")
       }
     }
   }
+}
+AWK
+
+# A wildcard or whole-module import of a file elsewhere can bring the name.
+# Input `file|name module...`, output the pairs that no such import explains.
+# WILD_REV reads that commit of WILD_GIT, else the files below the scanned root.
+cat > "$TMPD/wild.awk" <<'AWK'
+BEGIN {
+  while ((getline p < paths) > 0) {
+    n = p; gsub(/\/[0-9]+\./, "/", n)
+    sub(/(\/__init__|\/mod)?\.spl$/, "", n)
+    c = split(n, s, "/")
+    k = s[c]; at[k] = at[k] " " p
+    norm[p] = "/" n
+  }
+}
+function read_file(p,    cmd, line, w, n, i, m, doc, pend) {
+  if (p in seen_file) return
+  seen_file[p] = 1
+  cmd = rev != "" ? "git -C \047" git "\047 cat-file blob \047" rev ":" p "\047" : "cat \047" p "\047"
+  while ((cmd | getline line) > 0) {
+    if (line ~ /^[ \t]*#/) continue
+    sub(/[ \t]+#.*$/, "", line)
+    if (match(line, /^[ \t]*((export|pub)[ \t]+)?use[ \t]+(lazy[ \t]+)?[A-Za-z0-9_.]+/)) {
+      m = substr(line, RSTART, RLENGTH); w = substr(line, RSTART + RLENGTH)
+      sub(/^.*[ \t]/, "", m); sub(/\.$/, "", m); sub(/^\.+/, "", m)
+      if (w ~ /^[ \t]*$/ || w ~ /^\.?(\*|\{[ \t]*\*)/) next_mod[p] = next_mod[p] " " m
+    }
+    n = split(line, W, /[^A-Za-z0-9_]+/)
+    for (i = 1; i <= n; i++) word[p, W[i]] = 1
+  }
+  close(cmd)
+}
+function brings(m, sym, depth,    c, s, tail, k, n, L, i, q, N) {
+  c = split(m, s, ".")
+  tail = m; sub(/^(std|lib|std_lib|compiler|src)\./, "", tail)
+  gsub(/\./, "/", tail); tail = "/" tail
+  n = split(at[s[c]], L, " ")
+  for (i = 1; i <= n; i++) {
+    q = L[i]
+    if (length(norm[q]) < length(tail) || substr(norm[q], length(norm[q]) - length(tail) + 1) != tail) continue
+    if ((q, sym, depth) in tried) continue
+    tried[q, sym, depth] = 1
+    read_file(q)
+    if ((q, sym) in word) return 1
+    if (depth > 1 && brings_any(next_mod[q], sym, depth - 1)) return 1
+  }
+  return 0
+}
+function brings_any(list, sym, depth,    n, L, i) {
+  n = split(list, L, " ")
+  for (i = 1; i <= n; i++) if (brings(L[i], sym, depth)) return 1
+  return 0
+}
+{
+  pair = $1; sym = pair; sub(/^.*\|/, "", sym); $1 = ""
+  split("", tried)
+  if (!brings_any($0, sym, 4)) print pair
 }
 AWK
 
@@ -325,7 +460,13 @@ scan_dir() {
       $1 != dir && n >= 600 { close(out b + 0); b++; n = 0 }
       { dir = $1; n++; print $2 > (out (b + 0)) }'
   ls "$TMPD/batch" | xargs -P 4 -I '{}' sh -c 'awk -v list="$2" -f "$1" > "$2.out"' sh "$TMPD/scan.awk" "$TMPD/batch/{}" || return 2
-  cat "$TMPD"/batch/*.out | sort -u
+  if [ -n "${WILD_REV:-}" ]; then
+    git -C "$WILD_GIT" -c core.quotePath=false ls-tree -r --name-only "$WILD_REV" -- src | grep '\.spl$' > "$TMPD/paths.txt" || return 2
+  else
+    cp "$TMPD/files.txt" "$TMPD/paths.txt"
+  fi
+  cat "$TMPD"/batch/*.out | sort -u |
+    awk -v paths="$TMPD/paths.txt" -v rev="${WILD_REV:-}" -v git="${WILD_GIT:-}" -f "$TMPD/wild.awk" | sort -u
 }
 
 run_check() {
@@ -401,7 +542,7 @@ run_range() {
       { echo "ERROR — nothing was checked (could not read $side)"; return 2; }
     : > "$TMPD/$side.pairs"
     if [ -s "$TMPD/$side.list" ]; then
-      ( cd "$TMPD/$side" && scan_dir src ) > "$TMPD/$side.pairs" ||
+      ( WILD_GIT=$(pwd); WILD_REV=$side; cd "$TMPD/$side" && scan_dir src ) > "$TMPD/$side.pairs" ||
         { echo "ERROR — nothing was checked (scan of $side failed)"; return 2; }
     fi
     if [ "$side" = "$rev" ]; then
@@ -466,6 +607,8 @@ pub struct Palette:
     n: i64
     static fn shared_helper() -> Palette:
         Palette(n: 1)
+    pub me fn shared_helper():
+        pass
 fn pick() -> Palette:
     Palette.shared_helper()
 EOF
@@ -497,14 +640,92 @@ EOF
 fn run() -> i64:
     shared_helper()
 EOF
+  # Public by an export line, before or after the definition; a name that is
+  # only handed on is not this file's.
+  cat > "$st/pkg/exports.spl" <<'EOF'
+use other.far.{handed_on}
+export first_shown, handed_on,
+    second_shown # comment
+fn first_shown() -> i64:
+    1
+class second_shown:
+    value: i64
+class ThirdShown:
+    value: i64
+fn kept_back() -> i64:
+    3
+export ThirdShown
+EOF
+  cat > "$st/pkg/export_bad.spl" <<'EOF'
+fn run() -> ThirdShown:
+    ThirdShown(value: first_shown() + second_shown(value: 1).value + kept_back() + handed_on())
+EOF
+  cat > "$st/pkg/export_ok.spl" <<'EOF'
+use pkg.exports.{first_shown, second_shown, ThirdShown}
+fn run() -> ThirdShown:
+    ThirdShown(value: first_shown() + second_shown(value: 1).value)
+EOF
+  cat > "$st/pkg/facade.spl" <<'EOF'
+pub mod ThirdShown
+export use pkg.exports.*
+EOF
+  cat > "$st/pkg/export_from_ok.spl" <<'EOF'
+export exports.{
+    first_shown, second_shown
+}
+enum Kind:
+    ThirdShown
+EOF
+  cat > "$st/pkg/through_facade_ok.spl" <<'EOF'
+use pkg.facade.*
+fn run() -> ThirdShown:
+    ThirdShown(value: 1)
+EOF
+  # Names of the file's own: a variant, a field, a parameter on its own line,
+  # and pattern, loop and lambda names.
+  cat > "$st/pkg/own_names_ok.spl" <<'EOF'
+enum Cell:
+    ThirdShown(text)
+    Empty
+struct Label:
+    shared_helper: text
+fn read(cell: Cell,
+    second_shown: i64, first_shown: i64) -> Cell:
+    match cell:
+        Cell.ThirdShown(shared_helper): Cell.ThirdShown(shared_helper)
+        case Cell.Empty: cell
+    for shared_helper in [second_shown, first_shown]:
+        print shared_helper
+EOF
+  cat > "$st/pkg/pattern_ok.spl" <<'EOF'
+fn read(cell: i64) -> i64:
+    match cell:
+        Event.Mouse(x, first_shown, y):
+            first_shown
+    if val Some(shared_helper) = cell:
+        shared_helper
+EOF
+  # A whole-module or wildcard import that can bring the name, a chain of
+  # them, and one that cannot.
+  mkdir -p "$st/far/10.deep"
+  echo 'use far.deep.end.*' > "$st/far/hub.spl"
+  echo 'fn shared_helper() -> i64: 3' > "$st/far/10.deep/end.spl"
+  printf 'use lazy far.hub\nfn run() -> i64:\n    shared_helper()\n' > "$st/pkg/lazy_far_ok.spl"
+  printf 'use far.hub.*\nfn run() -> i64:\n    first_shown()\n' > "$st/pkg/wild_bad.spl"
+  printf 'fn first_shown() -> i64: 3\n' > "$st/pkg/plain_neighbour.spl"
+  printf 'use pkg.plain_neighbour\nfn run() -> i64:\n    first_shown()\n' > "$st/pkg/neighbour_ok.spl"
   cat > "$st/other/unrelated.spl" <<'EOF'
 fn run() -> i64:
     shared_helper()
 EOF
   scan_dir "$st" > "$TMPD/st_out.txt" || { echo "FAIL — selftest scan failed"; return 1; }
   expected="$st/pkg/condition_bad.spl|shared_helper
+$st/pkg/export_bad.spl|ThirdShown
+$st/pkg/export_bad.spl|first_shown
+$st/pkg/export_bad.spl|second_shown
 $st/pkg/implicit_bad.spl|shared_helper
-$st/pkg/return_bad.spl|SharedType"
+$st/pkg/return_bad.spl|SharedType
+$st/pkg/wild_bad.spl|first_shown"
   actual=$(cat "$TMPD/st_out.txt")
   if [ "$actual" != "$expected" ]; then
     echo "FAIL — selftest expected '$expected', got '$actual'"
@@ -551,7 +772,7 @@ EOF
   mkdir -p "$st/empty"
   run_check "$st/empty" "$TMPD/st_base.txt" > /dev/null
   [ "$?" -eq 2 ] || { echo "FAIL — selftest: an empty tree was accepted"; return 1; }
-  echo "PASS — selftest 16 fixtures passed"
+  echo "PASS — selftest 27 fixtures passed"
   return 0
 }
 

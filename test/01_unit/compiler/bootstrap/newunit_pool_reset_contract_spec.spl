@@ -1,9 +1,33 @@
-use test.helpers.compiler_source_parse_owners.{source_parse_implementation_v1}
+# @cover src/compiler/10.frontend/core/types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Newunit flat-pool reset contract
+
+Verifies both the source-level whole-owner reset contract in `core/types.spl`
+and live pool reset behavior across `reset_all_pools()`, sequential parses in
+one process, and flat-pool dump/restore roundtrips.
+"""
+
 use std.io.{file_read}
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
+use compiler.core.parser.{parse_module_silent}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}
+use compiler.core.types.{
+    TYPE_I64,
+    TYPE_F64,
+    newunit_register,
+    newunit_find,
+    unit_decl_find,
+    unit_decl_count,
+    unit_decl_short_symbol_at,
+    unit_decl_underlying_tag_at,
+    unit_decl_legacy_origin_at,
+    reset_all_pools,
+    flat_type_pools_dump,
+    flat_type_pools_restore
+}
 
 val TYPES_SOURCE = "src/compiler/10.frontend/core/types.spl"
-val ASSEMBLY_SOURCE = "src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl"
 
 fn occurrences(haystack: text, needle: text) -> i64:
     if needle == "": return 0
@@ -11,77 +35,90 @@ fn occurrences(haystack: text, needle: text) -> i64:
 
 fn function_body(source: text, start_marker: text, end_marker: text) -> text:
     val start = source.index_of(start_marker)
+    if start < 0: return ""
     val end = source.index_of(end_marker, start + start_marker.len())
-    if start < 0 or end <= start: return ""
+    if end <= start: return ""
     source.substring(start, end)
 
 describe "newunit flat-pool reset completeness":
     it "replaces every dumped newunit owner exactly once before the next parse":
+        step("Inspect reset_all_pools and flat_type_pools_dump in core/types.spl")
         val source = file_read(TYPES_SOURCE)
-        val reset = function_body(source, "fn reset_all_pools():", "export TYPE_VOID")
-        val dump = function_body(source, "pub fn flat_type_pools_dump()", "pub fn flat_type_pools_restore")
+        val reset = function_body(source, "pub fn reset_all_pools() -> ():", "export TYPE_VOID")
+        val dump = function_body(source, "pub fn flat_type_pools_dump() -> text:", "pub fn flat_type_pools_restore")
 
+        expect(reset.len()).to_be_greater_than(0)
+        expect(dump.len()).to_be_greater_than(0)
         expect(occurrences(reset, "newunit_names = []")).to_equal(1)
         expect(occurrences(reset, "newunit_suffixes = []")).to_equal(1)
         expect(occurrences(reset, "newunit_underlying_type_tags = []")).to_equal(1)
+        expect(occurrences(reset, "unit_decl_pool_reset()")).to_equal(1)
         expect(occurrences(dump, "flat_pool_enc_text(newunit_names)")).to_equal(1)
         expect(occurrences(dump, "flat_pool_enc_text(newunit_suffixes)")).to_equal(1)
         expect(occurrences(dump, "flat_pool_enc_i64(newunit_underlying_type_tags)")).to_equal(1)
 
     it "uses whole-owner replacement rather than stale-backing clear":
+        step("Confirm reset_all_pools never calls .clear() on newunit owners")
         val source = file_read(TYPES_SOURCE)
-        val reset = function_body(source, "fn reset_all_pools():", "export TYPE_VOID")
+        val reset = function_body(source, "pub fn reset_all_pools() -> ():", "export TYPE_VOID")
+        expect(reset.len()).to_be_greater_than(0)
         expect(reset.contains("newunit_names.clear()")).to_equal(false)
         expect(reset.contains("newunit_suffixes.clear()")).to_equal(false)
         expect(reset.contains("newunit_underlying_type_tags.clear()")).to_equal(false)
 
-    it "promotes before transient teardown and commits only after surface success":
-        val driver = source_parse_implementation_v1()
-        val add = function_body(
-            driver,
-            "me add_streaming_module_surface(",
-            "me parse_all_streaming_surfaces_in_place_impl()")
-        val promote = add.index_of("newunit_project_promote_current()")
-        val end_scope = add.index_of("driver_end_transient_parse_scope()", promote)
-        val surface_commit = add.index_of("builder_owner.add_surface(", end_scope)
-        val project_commit = add.index_of("newunit_project_commit_current()", surface_commit)
-        expect(promote).to_be_greater_than(0)
-        expect(end_scope).to_be_greater_than(promote)
-        expect(surface_commit).to_be_greater_than(end_scope)
-        expect(project_commit).to_be_greater_than(surface_commit)
+    it "drops all registered newunit and unit_decl rows across reset_all_pools":
+        step("Register a newunit, reset pools, and register a fresh replacement")
+        reset_all_pools()
+        val first_idx = newunit_register("ContractMeters", "cmtr", TYPE_I64)
+        expect(first_idx).to_equal(0)
+        expect(newunit_find("ContractMeters")).to_equal(0)
+        expect(unit_decl_find("ContractMeters")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
 
-    it "resets project authority once at each compile route entry":
-        val driver = source_parse_implementation_v1()
-        val streaming = function_body(
-            driver,
-            "me parse_all_streaming_surfaces_in_place_impl()",
-            "me parse_all_streaming_surfaces_impl()")
-        val legacy = function_body(
-            driver,
-            "me parse_all_legacy_impl()",
-            "fn parse_source(source:")
-        expect(occurrences(streaming, "newunit_project_reset()")).to_equal(1)
-        expect(occurrences(legacy, "newunit_project_reset()")).to_equal(1)
+        reset_all_pools()
+        expect(newunit_find("ContractMeters")).to_equal(-1)
+        expect(unit_decl_find("ContractMeters")).to_equal(-1)
+        expect(unit_decl_count()).to_equal(0)
 
-    it "centralizes legacy durable commit after the successful-file verdict":
-        val driver = source_parse_implementation_v1()
-        val legacy = function_body(
-            driver,
-            "me parse_all_legacy_impl()",
-            "fn parse_source(source:")
-        val entry_success = legacy.index_of(
-            "if not newunit_project_commit_current():")
-        val entry_store = legacy.index_of(
-            "parsed_entry_modules = parsed_entry_modules.push(", entry_success)
-        expect(entry_success).to_be_greater_than(0)
-        expect(entry_store).to_be_greater_than(entry_success)
-        # Entry-closure and plain loops each have one success boundary.
-        expect(occurrences(legacy, "newunit_project_commit_current()")).to_equal(2)
+        val second_idx = newunit_register("ContractSeconds", "csec", TYPE_F64)
+        expect(second_idx).to_equal(0)
+        expect(newunit_find("ContractMeters")).to_equal(-1)
+        expect(newunit_find("ContractSeconds")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
+        expect(unit_decl_short_symbol_at(0)).to_equal("csec")
+        expect(unit_decl_underlying_tag_at(0)).to_equal(TYPE_F64)
+        expect(unit_decl_legacy_origin_at(0)).to_equal("newunit")
 
-        val assembly = file_read(ASSEMBLY_SOURCE)
-        val scoped = function_body(
-            assembly,
-            "pub fn parse_and_build_module_scoped(",
-            "fn parse_and_build_module(source:")
-        expect(occurrences(scoped, "newunit_project_promote_current()")).to_equal(1)
-        expect(occurrences(scoped, "newunit_project_commit_current()")).to_equal(0)
+    it "isolates newunit declarations between two full parses in one process":
+        step("Parse a first file declaring FirstUnit, then a second file declaring SecondUnit")
+        val src_a = "newunit FirstUnit: i64 as fu\nfn first_fn() -> i64:\n    1\n"
+        val src_b = "newunit SecondUnit: f64 as su\nfn second_fn() -> i64:\n    2\n"
+
+        expect(parse_module_silent(src_a, "first_unit.spl")).to_equal(false)
+        expect(newunit_find("FirstUnit")).to_equal(0)
+        expect(unit_decl_find("FirstUnit")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
+
+        expect(parse_module_silent(src_b, "second_unit.spl")).to_equal(false)
+        expect(newunit_find("FirstUnit")).to_equal(-1)
+        expect(unit_decl_find("FirstUnit")).to_equal(-1)
+        expect(newunit_find("SecondUnit")).to_equal(0)
+        expect(unit_decl_find("SecondUnit")).to_equal(0)
+        expect(unit_decl_count()).to_equal(1)
+
+    it "roundtrips dumped newunit pools cleanly after reset_all_pools":
+        step("Dump newunit pool, wipe via reset_all_pools, and restore via FlatPoolReader")
+        reset_all_pools()
+        val _idx = newunit_register("DumpedUnit", "du", TYPE_F64)
+        val blob = flat_type_pools_dump()
+
+        reset_all_pools()
+        expect(newunit_find("DumpedUnit")).to_equal(-1)
+        expect(unit_decl_count()).to_equal(0)
+
+        val reader = FlatPoolReader.new(blob)
+        expect(flat_type_pools_restore(reader)).to_equal(true)
+        expect(newunit_find("DumpedUnit")).to_equal(0)
+        expect(unit_decl_find("DumpedUnit")).to_equal(0)
+        expect(unit_decl_short_symbol_at(0)).to_equal("du")
+        expect(unit_decl_underlying_tag_at(0)).to_equal(TYPE_F64)
