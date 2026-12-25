@@ -21,7 +21,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
-use compiler.backend.interpreter_binop.{interp_repeat_text}
+use compiler.backend.interpreter_binop.{interp_repeat_text, interp_u64_order, interp_mixed_order}
 use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
@@ -105,11 +105,14 @@ fn _eval_float_builtin_method(f: f64, recv: Value, method_name: text, a: [Value]
                     return Some(Ok(backend_value_float_v1(math_clamp(f, lo, hi))))
     None
 
-fn _interp_value_lt(a: Value, b: Value) -> bool:
+fn _interp_value_lt(a: Value, b: Value, unsigned_int: bool) -> bool:
     match a:
         case Value.Int(x):
             match b:
-                case Value.Int(y): return x < y
+                case Value.Int(y):
+                    if unsigned_int:
+                        return interp_u64_order(x, y) < 0
+                    return x < y
                 case _: return false
         case Value.Float(x):
             match b:
@@ -122,14 +125,14 @@ fn _interp_value_lt(a: Value, b: Value) -> bool:
         case _:
             false
 
-fn _interp_sorted_values(elements: [Value]) -> [Value]:
+fn _interp_sorted_values(elements: [Value], unsigned_int: bool) -> [Value]:
     val n = elements.len()
     if n <= 16:
         var out: [Value] = []
         for el in elements:
             var j = out.len()
             out.push(el)
-            while j > 0 and _interp_value_lt(el, out[j - 1]):
+            while j > 0 and _interp_value_lt(el, out[j - 1], unsigned_int):
                 out[j] = out[j - 1]
                 j = j - 1
             out[j] = el
@@ -147,7 +150,7 @@ fn _interp_sorted_values(elements: [Value]) -> [Value]:
             var j = mid
             var k = left
             while i < mid and j < right:
-                if _interp_value_lt(src[j], src[i]):
+                if _interp_value_lt(src[j], src[i], unsigned_int):
                     dst[k] = src[j]
                     j = j + 1
                 else:
@@ -267,7 +270,7 @@ fn _interp_value_order_kind(v: Value) -> i64:
         case Value.String(_): 3
         case _: 0
 
-fn _interp_minmax_value(elements: [Value], find_max: bool, span: Span) -> Result<Value, BackendError>:
+fn _interp_minmax_value(elements: [Value], find_max: bool, unsigned_int: bool, span: Span) -> Result<Value, BackendError>:
     val method = if find_max: "max" else: "min"
     if elements.len() == 0:
         return Ok(Value.Nil)
@@ -283,7 +286,7 @@ fn _interp_minmax_value(elements: [Value], find_max: bool, span: Span) -> Result
             return Err(BackendError.type_error("unsupported in stage2: array.{method}() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
         if cur_kind != first_kind:
             return Err(BackendError.type_error("array.{method}() requires homogeneous orderable elements; write the loop", Some(span)))
-        val better = if find_max: _interp_value_lt(best, cur) else: _interp_value_lt(cur, best)
+        val better = if find_max: _interp_value_lt(best, cur, unsigned_int) else: _interp_value_lt(cur, best, unsigned_int)
         if better:
             best = cur
         i = i + 1
@@ -1275,8 +1278,19 @@ impl InterpreterBackendImpl:
                 for ch in s.chars():
                     items = items.push(backend_value_string_v1("{ch}"))
             case Value.Dict(entries):
-                for k in entries.keys():
-                    items = items.push(backend_dict_key_decode_v1(k))
+                # Tuple destructuring (`for k, v in d:` / `for (k, v) in d:`)
+                # lowers to loop symbol `__for_tuple_elem` followed by
+                # `__for_tuple_elem[0]` / `__for_tuple_elem[1]`, so yield
+                # (key, value) pairs in insertion order; single-variable
+                # `for k in d:` continues to yield keys.
+                if name == "__for_tuple_elem":
+                    for k in entries.keys():
+                        val iv: Value? = entries.get(k)
+                        val entry_val: Value = if iv.is_some(): iv.unwrap() else: Value.Nil
+                        items = items.push(backend_value_tuple_v1([backend_dict_key_decode_v1(k), entry_val]))
+                else:
+                    for k in entries.keys():
+                        items = items.push(backend_dict_key_decode_v1(k))
             case _:
                 return Err(BackendError.type_error("for loop over a non-iterable value", Some(iter.span)))
         val needs_scope = hir_block_needs_scope(body)
@@ -1819,7 +1833,8 @@ impl InterpreterBackendImpl:
                         self.write_back(receiver, out, ctx, span)?
                         return Ok(out)
                     case "sorted" | "sort":
-                        val out = backend_value_array_v1(_interp_sorted_values(elements))
+                        val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                        val out = backend_value_array_v1(_interp_sorted_values(elements, unsigned_elems))
                         if method_name == "sort":
                             self.write_back(receiver, out, ctx, span)?
                         return Ok(out)
@@ -2126,12 +2141,14 @@ impl InterpreterBackendImpl:
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return Err(BackendError.type_error("unsupported in stage2: array.min() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
-                            return _interp_minmax_value(elements, false, span)
+                            val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            return _interp_minmax_value(elements, false, unsigned_elems, span)
                     case "max":
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return Err(BackendError.type_error("unsupported in stage2: array.max() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
-                            return _interp_minmax_value(elements, true, span)
+                            val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            return _interp_minmax_value(elements, true, unsigned_elems, span)
                     case "all_truthy":
                         if a.len() == 0:
                             for el in elements:
@@ -2246,11 +2263,11 @@ impl InterpreterBackendImpl:
                 # Integers are i64 in the interpreter: same-width casts are identity.
                 match method_name:
                     case "to_text":
-                        if interp_hir_expr_unsigned_ctx(receiver, ctx):
+                        if self.expr_is_unsigned_int(receiver, ctx):
                             return Ok(backend_value_string_v1(interp_u64_to_text(n)))
                         return Ok(backend_value_string_v1(n.to_text()))
                     case "to_string":
-                        if interp_hir_expr_unsigned_ctx(receiver, ctx):
+                        if self.expr_is_unsigned_int(receiver, ctx):
                             return Ok(backend_value_string_v1(interp_u64_to_text(n)))
                         return Ok(backend_value_string_v1(n.to_text()))
                     case "chr" | "to_char":
@@ -2275,8 +2292,16 @@ impl InterpreterBackendImpl:
                     match a[0]:
                         case Value.Int(m):
                             match method_name:
-                                case "min": return Ok(backend_value_int_v1(if n < m: n else: m))
-                                case "max": return Ok(backend_value_int_v1(if n > m: n else: m))
+                                case "min":
+                                    val recv_u = self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val ord = interp_mixed_order(n, recv_u, m, arg_u)
+                                    return Ok(backend_value_int_v1(if ord < 0: n else: m))
+                                case "max":
+                                    val recv_u = self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val ord = interp_mixed_order(n, recv_u, m, arg_u)
+                                    return Ok(backend_value_int_v1(if ord > 0: n else: m))
                                 case "fdiv":
                                     if m == 0:
                                         return Err(BackendError.runtime_error("division by zero in fdiv", Some(span)))
@@ -2752,6 +2777,32 @@ impl InterpreterBackendImpl:
             match declared.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                     return interp_type_is_optional(element)
+                case _: ()
+        false
+
+    fn receiver_array_elem_is_unsigned(receiver: HirExpr, ctx: EvalContext) -> bool:
+        if val ty = self.resolve_expr_hir_type(receiver, ctx):
+            match ty.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Int(_, signed):
+                            return not signed
+                        case _: ()
+                case _: ()
+        false
+
+    fn expr_is_unsigned_int(expr: HirExpr, ctx: EvalContext) -> bool:
+        if interp_hir_expr_unsigned_ctx(expr, ctx):
+            return true
+        if val ty = self.resolve_expr_hir_type(expr, ctx):
+            match ty.kind:
+                case HirTypeKind.Int(_, signed):
+                    return not signed
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, signed):
+                            return not signed
+                        case _: ()
                 case _: ()
         false
 
