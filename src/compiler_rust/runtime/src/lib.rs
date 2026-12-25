@@ -592,6 +592,7 @@ fn runtime_symbol_table_excludes_disabled_tls_providers() {
         "rt_tls_server_close_connection",
         "rt_tls_server_create",
         "rt_tls_server_create_from_der",
+        "rt_tls_server_create_on",
         "rt_tls_server_read_checked",
         "rt_tls_server_shutdown",
         "rt_tls_server_upgrade_tcp",
@@ -1217,7 +1218,7 @@ pub use value::{
     rt_typed_f64_at,
     rt_typed_f64_push,
     rt_typed_f64_set,
-    rt_float_array_extend, rt_float_array_numeric_input,
+    rt_array_concat_checked, rt_float_array_extend, rt_float_array_numeric_input,
     rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,
@@ -1347,7 +1348,7 @@ pub use value::{
     rt_tls_client_read_timeout_checked,
     rt_tls_client_write, rt_tls_client_write_timeout, rt_tls_get_cipher_suite, rt_tls_get_negotiated_alpn,
     rt_tls_get_protocol_version, rt_tls_is_handshake_complete, rt_tls_server_accept, rt_tls_server_close_connection,
-    rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_read_checked, rt_tls_server_shutdown,
+    rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_create_on, rt_tls_server_read_checked, rt_tls_server_shutdown,
     rt_tls_client_upgrade_tcp, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
 };
 

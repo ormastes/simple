@@ -1,0 +1,40 @@
+"""
+# Scheduler task accounting
+
+Holds what the task ids and the deadline trace must add up to, for any host:
+
+- every new kernel task takes one id, whatever its priority, so the ids have no gaps;
+- every missed deadline that is counted is also traced, one event for each.
+
+Prevention for simpleos_scheduler_new_task_takes_two_ids_2026-12-24 and
+simpleos_scheduler_deadline_miss_never_traced_2026-12-24. Runs the scheduler code
+in the interpreter; no kernel is booted.
+"""
+
+use std.spec.{describe, it, expect}
+use os.kernel.types.task_types.{TaskPriority}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.scheduler.scheduler.{Scheduler, SchedulerTraceKind}
+
+describe "scheduler task accounting":
+    it "gives tasks of every priority ids without a gap":
+        var sched = Scheduler.new()
+        var ids: [u64] = []
+        for priority in [TaskPriority.Realtime, TaskPriority.High, TaskPriority.Normal, TaskPriority.Low, TaskPriority.Idle]:
+            ids.push(sched.create_task(0x1000, priority, CapabilitySet.empty()).id)
+        val first = ids[0]
+        expect(ids).to_equal([first, first + 1u64, first + 2u64, first + 3u64, first + 4u64])
+
+    it "traces each missed deadline that it counts":
+        var sched = Scheduler.new()
+        val id = sched.create_task(0x1000, TaskPriority.Normal, CapabilitySet.empty())
+        expect(sched.admit_deadline(id, 8000000, 10000000, 10000000, 0)).to_equal(0)
+        sched.schedule()
+        var seen: [i64] = []
+        for _round in 0..3:
+            val task = sched.get_task(id).unwrap()
+            sched.timer_tick(task.context)
+            sched.timer_tick(task.context)
+            seen.push(sched.deadline_miss_count(id).to_i64() - sched.trace_event_count(SchedulerTraceKind.DeadlineMiss).to_i64())
+        expect(sched.deadline_miss_count(id)).to_be_greater_than(0)
+        expect(seen).to_equal([0, 0, 0])
