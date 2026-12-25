@@ -18,6 +18,7 @@ Maintain feature-specific process knowledge for Release and Tooling. Use this sk
 - [Sync skill](../skill_command/skills/pipe/impl/sync/skill.md)
 - [Version](../../../VERSION)
 - [Changelog](../../../CHANGELOG.md)
+- [Windows SDK handover](../../../03_plan/release/1.0.0/windows_sdk_handover_2026-12-25.md): state, evidence and next steps
 
 ## Update Rule
 

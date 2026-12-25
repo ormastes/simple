@@ -642,6 +642,8 @@ EOF
       for _r in simple-runtime simple-debug; do
         [ ! -f "$_prefix/bin/$_r${_exe}" ] || { _g3_compiler="$_prefix/bin/$_r${_exe}"; break; }
       done
+      # The manifest is a file, so MSYS converts none of the paths in it.
+      g3_path() { if [ -n "$_exe" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
       _g3_csha=$(host_sha256_file "$_g3_compiler")
       _g3_rsha=$(host_sha256_file "$_g3_runner")
       # The task context pins the exact environment of the runner and its child.
@@ -656,8 +658,23 @@ EOF
       for _r in SDKROOT MACOSX_DEPLOYMENT_TARGET; do
         eval "_v=\${$_r:-}"; [ -z "$_v" ] || printf '%s=%s\n' "$_r" "$_v" >> "$_tmp_work/work/g3/env"
       done
+      # Every Windows process has this one; the compiler reads the host OS from it.
+      [ -z "$_exe" ] || echo "OS=Windows_NT" >> "$_tmp_work/work/g3/env"
       mkdir -p "$_tmp_work/work/g3/home"
-      { cat "$_tmp_work/work/g3/env"
+      # g3_env_run <command>...: run it with exactly that environment.
+      g3_env_run() (
+        while IFS= read -r _l; do set -- "$_l" "$@"; done < "$_tmp_work/work/g3/env"
+        exec env -i "$@"
+      )
+      # A native Windows program gets converted paths and MSYSTEM, SYSTEMROOT and
+      # WINDIR on top. Hash what it sees; the three dropped names are cmd's own.
+      if [ -n "$_exe" ]; then
+        g3_env_run /c/Windows/System32/cmd.exe //c set | tr -d '\r' | \
+          grep -vE '^(COMSPEC|PATHEXT|PROMPT)=' > "$_tmp_work/work/g3/env.seen"
+      else
+        cp "$_tmp_work/work/g3/env" "$_tmp_work/work/g3/env.seen"
+      fi
+      { cat "$_tmp_work/work/g3/env.seen"
         for _r in SIMPLE_NATIVE_BUILD_CACHE_DIR:native SIMPLE_RT_OBJ_CACHE_DIR:runtime SIMPLE_HIR_CACHE_DIR:hir \
           SIMPLE_FRONTEND_CACHE_DIR:frontend TEMP:temp TMP:temp TMPDIR:temp; do
           printf '%s=@OWNED-CACHE@/%s\n' "${_r%%:*}" "${_r#*:}"
@@ -681,15 +698,13 @@ EOF
           printf '%s\n%s\n' "$_s" "$(host_sha256_file "$_tmp_work/work/g3/proj/$_s")"
         done > "$_tmp_work/work/g3/inputs$_n"
         _isha=$(host_sha256_file "$_tmp_work/work/g3/inputs$_n")
-        { printf '%s\n' SIMPLE-BUILD-RUN-5 1 1 1 local local '' "$_tmp_work/work/g3/ws" "$_g3_runner" "$_g3_rsha" 1 1 \
-            compile 1 module "$_g3_csha" "$_isha" "$_g3_csha" "$_g3_compiler" "$_isha" 600000 8589934592 0 \
+        { printf '%s\n' SIMPLE-BUILD-RUN-5 1 1 1 local local '' "$(g3_path "$_tmp_work/work/g3/ws")" "$(g3_path "$_g3_runner")" "$_g3_rsha" 1 1 \
+            compile 1 module "$_g3_csha" "$_isha" "$_g3_csha" "$(g3_path "$_g3_compiler")" "$_isha" 600000 8589934592 0 \
             10 native-build --source src --entry src/main.spl --backend llvm --output main.out --entry-closure "$(($# + 1))"
           cat "$_tmp_work/work/g3/inputs$_n"
           printf '%s\n' 0 1 main.out monitor
         } > "$_tmp_work/work/g3/manifest$_n.sdn"
-        (set --
-         while IFS= read -r _l; do set -- "$@" "$_l"; done < "$_tmp_work/work/g3/env"
-         cd "$_tmp_work/work/g3" && env -i "$@" "$_g3_runner" run \
+        (cd "$_tmp_work/work/g3" && g3_env_run "$_g3_runner" run \
           --manifest "$_tmp_work/work/g3/manifest$_n.sdn" --state "$_g3_state/$_n" \
           --source-root "$_tmp_work/work/g3/proj" --output-root "$_tmp_work/work/g3/out$_n" \
           --scv-session "$_tmp_work/work/g3/scv-plan$_n.sdn" 2>&1) || {
