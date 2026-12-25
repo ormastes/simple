@@ -87,6 +87,8 @@ below 16 KiB on HTTP/1.1 is not counted there; `max_connections` bounds those, a
 - `test/01_unit/lib/common/net/http_core_spec.spl` — core policy corpus.
 - `test/01_unit/lib/http_server/{parser_limits,path_safety,chunked_rejection}_spec.spl` — sync transport.
 - `test/01_unit/lib/nogc_async_mut/http_server/async_{parser_limits,path_safety,dynamic_dispatch}_spec.spl` — async transport.
+- `test/01_unit/lib/nogc_async_mut/http_server/websocket_endpoint_spec.spl` — WebSocket
+  endpoints, see `websocket_endpoints.md`.
 - `test/01_unit/lib/http/h2/h2_server_resource_policy_spec.spl` — HTTP/2
   production defaults and overflow-safe accumulation boundaries.
 - `test/03_system/app/enterprise/store_web_harden_spec.spl` — the store web
