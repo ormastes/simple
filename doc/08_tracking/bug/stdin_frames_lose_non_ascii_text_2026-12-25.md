@@ -47,6 +47,7 @@ servers were not built natively or as WASM.
 - `src/app/llm_caret/messaging/mcp/protocol.spl` and `adapter/agent/hook_command.spl`
   have the old reader. They are frozen here and belong to
   `ormastes/simple-caret-suite`.
+- `examples/10_tooling/obsidian-search/src/mcp/server.spl` has the old reader too.
 - `src/compiler/90.tools/fix/main.spl` reads its answers with `stdin_read_char`; it
   expects ASCII.
 
