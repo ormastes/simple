@@ -268,6 +268,21 @@ static LargeFreeNode *g_frame_free_head = (LargeFreeNode *)0;
 static size_t g_heap_reused_bytes = 0;
 static size_t g_heap_freed_bytes = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    serial_puts("[PANIC] heap exhausted requested=");
+    serial_put_dec((int64_t)bytes);
+    serial_puts(" used=");
+    serial_put_dec((int64_t)_heap_off);
+    serial_puts(" total=");
+    serial_put_dec((int64_t)sizeof(_heap));
+    serial_puts(" init_lr=0x");
+    serial_puthex((uint64_t)g_array_ctor_caller_lr);
+    serial_puts("\r\n");
+    for(;;) __asm__ volatile("wfe");
+}
+
 static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
 {
     if (sz > sizeof(_heap) || sz > (size_t)-16) return (void *)0;
@@ -2543,14 +2558,11 @@ RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
 }
 
-RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep) {
-    if (!IS_HEAP(arr)) return rt_string_from_cstr(""); RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(a->items[i]));
-    } return result;
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
+RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
+{
+    return text_join(arr, sep);
 }
 
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
