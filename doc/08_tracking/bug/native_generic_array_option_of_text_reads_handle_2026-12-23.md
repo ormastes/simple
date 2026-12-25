@@ -1,6 +1,6 @@
 # Native: `d.first() ?? other` on `[T]` gives a raw handle for text and f64
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED 2026-12-25 (native build with the rc.83 compiler right, S2C without the repair wrong; `doc/08_tracking/evidence/vpclean_r3a_2026-12-25.md`)
 **Date:** 2026-12-23
 
 ```

@@ -1,0 +1,60 @@
+# @tag: unit, compiler, llvm
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs
+# bug: doc/08_tracking/bug/seed_llvm_imported_return_type_lost_2026-12-25.md
+"""
+# The Rust seed knows the result type of an imported function
+
+The seed's LLVM backend was never told what an imported function returns. It
+converted the word of an imported `-> f64` result as an integer when the other
+operand was a float, so `3.0 / widen(2)` was not 1.5 in the built program.
+The caller and the callee must be in different modules: a function of the same
+module was always known. The interpreter was right, so the program is built.
+
+The LLVM backend also divided and ordered every integer as signed, so a u64 of
+2^63 or more was below 1 (seed_llvm_unsigned_operations_signed_2026-12-25).
+"""
+
+use std.spec.step
+
+use std.io_runtime.{process_run, file_read, dir_create_all, env_get, env_set}
+
+val IMPORTED = "test/fixtures/compiler/imported_return_types"
+val UNSIGNED = "test/fixtures/compiler/unsigned_operations"
+
+fn built_output(fixture: text, backend: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base == "": "/tmp" else: base
+    val dir = "{root}/simple-spec-{fixture.split("/")[3]}-{backend}"
+    dir_create_all(dir)
+    env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val exe = "{dir}/main.bin"
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    val built = process_run(compiler, ["native-build", "--backend", backend, "--source", fixture, "--entry", "{fixture}/main.spl", "--entry-closure", "--clean", "--cache-dir", "{dir}/cache", "-o", exe])
+    if built[2] != 0:
+        return "build failed: {built[0]}{built[1]}"
+    val ran = process_run(exe, [])
+    if ran[2] != 0: "exit {ran[2]}: {ran[0]}" else: ran[0]
+
+fn expect_program(fixture: text, backend: text):
+    step("build the program with {backend} and compare every line")
+    val output = built_output(fixture, backend)
+    if output.contains("without the 'llvm' cargo feature"):
+        print "NOT RUN: this seed was built without its llvm feature"
+        return
+    expect(output).to_equal(file_read("{fixture}/main.txt"))
+
+describe "results of imported functions in a program built by the seed":
+    it "are right with Cranelift":
+        expect_program(IMPORTED, "cranelift")
+
+    it "are right with LLVM":
+        expect_program(IMPORTED, "llvm")
+
+describe "unsigned and signed integers in a program built by the seed":
+    it "divide and compare by their type with Cranelift":
+        expect_program(UNSIGNED, "cranelift")
+
+    it "divide and compare by their type with LLVM":
+        expect_program(UNSIGNED, "llvm")

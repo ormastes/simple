@@ -7,9 +7,10 @@ Audience: authors and operators of the FTP server.
 # @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
 
 use std.spec.*
+use std.io_runtime.{file_write, file_delete, getpid}
 use std.common.account.{AccountStore, AccountRecord}
-use std.nogc_async_mut.ftp.server.{ftpd_options, ftpd_limits, ftpd_warnings, FTPD_CONFIG_KEYS}
-use std.nogc_async_mut.net_service.config.{svc_config_parse}
+use std.nogc_async_mut.ftp.server.{ftpd_options, ftpd_limits, ftpd_limits_default, ftpd_warnings, FTPD_CONFIG_KEYS}
+use std.nogc_async_mut.net_service.config.{svc_config_parse, svc_config_load_with}
 use std.nogc_async_mut.net_service.limits.{svc_limits_default}
 
 fn store(count: i64) -> AccountStore:
@@ -39,13 +40,27 @@ describe "ftpd start conditions":
     it "refuses TLS settings it cannot honour":
         expect(problem("listen: [\"127.0.0.1:21\"]\ntls:\n  cert: \"/c\"\n  key: \"/k\"\n", 1)).to_contain("TLS")
 
-    it "sets the send queue, which every slot allocates, to what a transfer needs":
+    it "takes the configured send queue and refuses one that is too small for a transfer":
         var limits = svc_limits_default()
-        for configured in [65536, 131072, 1048576]:
+        for configured in [131072, 1048576]:
             limits.max_send_queue_bytes = configured
-            expect(ftpd_limits(limits).unwrap().max_send_queue_bytes).to_equal(131072)
+            expect(ftpd_limits(limits).unwrap().max_send_queue_bytes).to_equal(configured)
+        limits.max_send_queue_bytes = 131071
+        match ftpd_limits(limits):
+            case Ok(_): expect("started").to_equal("refused")
+            case Err(why): expect(why).to_equal("key limits.max_send_queue_bytes is 131071, must be at least 131072")
+        limits.max_send_queue_bytes = 131072
         limits.max_connections = 65536
         expect(ftpd_limits(limits).is_err()).to_equal(true)
+
+    it "names file, key, value and minimum when the configured send queue is too small":
+        val path = "/tmp/ftpd_config_spec_{getpid()}.sdn"
+        file_write(path, "listen: [\"127.0.0.1:21\"]\nlimits:\n  max_send_queue_bytes: 1000\n")
+        val loaded = svc_config_load_with(path, FTPD_CONFIG_KEYS, ftpd_limits_default())
+        file_delete(path)
+        match loaded:
+            case Ok(_): expect("started").to_equal("refused")
+            case Err(why): expect(why).to_equal("{path}: key limits.max_send_queue_bytes is 1000, must be at least 65536")
 
     it "refuses an empty account store":
         expect(problem("listen: [\"127.0.0.1:21\"]\n", 0)).to_contain("account")
