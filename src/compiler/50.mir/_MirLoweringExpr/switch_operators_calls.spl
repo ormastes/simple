@@ -3050,7 +3050,9 @@ impl MirLowering:
                     # already register direct constructions and typed
                     # parameters into the same map.
                     val registered_shape = self.direct_call_struct_return_shape(func)
-                    if registered_shape != "":
+                    if struct_symbol != None and self.bitfield_map.has(struct_symbol.id):
+                        self.bitfield_value_syms[dest.id] = struct_symbol.id
+                    elif registered_shape != "":
                         self.struct_value_syms[dest.id] = registered_shape
                     elif struct_symbol != None:
                         # Presence alone does not unwrap HirSymbol?: the .name
@@ -3571,16 +3573,14 @@ impl MirLowering:
         result
 
     me try_lower_bitfield_construct(callee: HirExpr, args: [HirCallArg]) -> LocalId?:
-        """Lower `BitfieldType(raw)` construction before generic Call lowering.
+        """Lower `BitfieldType(raw)` and `BitfieldType(field: val, ...)`
+        construction before generic Call / struct lowering.
 
-        A bitfield construction is an identity pass-through at the value
-        level: the constructed value IS the raw backing value (same bit
-        pattern, same width), so no MIR Call is emitted -- the generic Call
-        path is not synthesizable and the callee has no real function
-        definition to call.
+        Single positional `BitfieldType(raw)` passes through the raw backing
+        value; named, multi-argument, or 0-argument forms pack each field into
+        its declared `(bit_offset, bit_width)` slice of a zero-initialized
+        backing integer.
         """
-        if args.len() != 1:
-            return None
         val fallback_symbol = SymbolId(id: -1)
         val callee_disc = _sffi_enum_discriminant(callee.kind)
         if callee_disc == _sffi_enum_discriminant(HirExprKind.NamedVar(fallback_symbol, "")):
@@ -3611,17 +3611,95 @@ impl MirLowering:
         None
 
     me try_lower_bitfield_construct_for_symbol(symbol: SymbolId, args: [HirCallArg]) -> LocalId?:
-        val sym_id = mir_expr_symbol_id_value(symbol)
+        var sym_id = mir_expr_symbol_id_value(symbol)
         if sym_id < 0:
             return None
         if not self.bitfield_map.has(sym_id):
-            return None
-        val raw_local = self.lower_expr(args[0].value)
-        # Remember this local carries a bitfield-typed value so later
-        # `x.field` reads/writes resolve without HIR type annotations
-        # (this pipeline has no expression type-inference pass).
-        self.bitfield_value_syms[raw_local.id] = sym_id
-        Some(raw_local)
+            val canonical_sym = self.canonical_mir_type_symbol(symbol)
+            if canonical_sym.id >= 0 and self.bitfield_map.has(canonical_sym.id):
+                sym_id = canonical_sym.id
+            else:
+                return None
+        # Single positional argument: raw backing integer pass-through.
+        if args.len() == 1 and not args[0].has_name:
+            val raw_local = self.lower_expr(args[0].value)
+            # Remember this local carries a bitfield-typed value so later
+            # `x.field` reads/writes resolve without HIR type annotations
+            # (this pipeline has no expression type-inference pass).
+            self.bitfield_value_syms[raw_local.id] = sym_id
+            return Some(raw_local)
+        val fields: [HirBitfieldField] = self.bitfield_map[sym_id]
+        var non_reserved: [HirBitfieldField] = []
+        var fi: i64 = 0
+        while fi < fields.len():
+            val f = fields[fi]
+            if not f.is_reserved and f.name != "":
+                non_reserved.push(f)
+            fi = fi + 1
+        var b_init = self.builder
+        var acc = b_init.emit_const_int(0)
+        self.builder = b_init
+        var positional_idx: i64 = 0
+        var ai: i64 = 0
+        while ai < args.len():
+            val arg = args[ai]
+            var found_field = false
+            var target_width: i64 = 0
+            var target_offset: i64 = 0
+            if arg.has_name:
+                var nri: i64 = 0
+                while nri < non_reserved.len():
+                    val nf = non_reserved[nri]
+                    if nf.name == arg.name:
+                        found_field = true
+                        target_width = nf.bit_width
+                        target_offset = nf.bit_offset
+                        break
+                    nri = nri + 1
+                if not found_field:
+                    self.error_fatal("unknown field '{arg.name}' for bitfield constructor", Some(arg.span))
+                    self.bitfield_value_syms[acc.id] = sym_id
+                    return Some(acc)
+            else:
+                if positional_idx >= non_reserved.len():
+                    self.error_fatal("too many arguments for bitfield constructor", Some(arg.span))
+                    self.bitfield_value_syms[acc.id] = sym_id
+                    return Some(acc)
+                val pf = non_reserved[positional_idx]
+                found_field = true
+                target_width = pf.bit_width
+                target_offset = pf.bit_offset
+                positional_idx = positional_idx + 1
+            val arg_val = self.lower_expr(arg.value)
+            val mask = self.bitfield_field_mask(target_width)
+            var b = self.builder
+            val mask_const = b.emit_const_int(mask)
+            val masked = b.emit_binop(
+                MirBinOp.BitAnd,
+                mir_operand_copy(arg_val),
+                mir_operand_copy(mask_const),
+                MirType.i64()
+            )
+            val positioned = if target_offset == 0:
+                masked
+            else:
+                val shift_const = b.emit_const_int(target_offset)
+                b.emit_binop(
+                    MirBinOp.Shl,
+                    mir_operand_copy(masked),
+                    mir_operand_copy(shift_const),
+                    MirType.i64()
+                )
+            acc = b.emit_binop(
+                MirBinOp.BitOr,
+                mir_operand_copy(acc),
+                mir_operand_copy(positioned),
+                MirType.i64()
+            )
+            self.builder = b
+            ai = ai + 1
+        self.bitfield_value_syms[acc.id] = sym_id
+        Some(acc)
 
     me bitfield_type_sym_for(base: HirExpr, base_local: LocalId) -> i64:
         """Resolve the bitfield type symbol id for a field-access base, or -1.
@@ -3638,6 +3716,9 @@ impl MirLowering:
                 val sym_id = unwrapped_sym.id
                 if self.bitfield_map.has(sym_id):
                     return sym_id
+                val canonical_sym = self.canonical_mir_type_symbol(unwrapped_sym)
+                if canonical_sym.id >= 0 and self.bitfield_map.has(canonical_sym.id):
+                    return canonical_sym.id
         if base_local == None:
             return -1
         # has()+index, not `.get()` + `return tracked` (i64? from -> i64): the
