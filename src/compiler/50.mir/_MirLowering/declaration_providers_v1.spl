@@ -405,47 +405,67 @@ impl MirLowering:
         val provider: MirHirModuleDeclarationsV1 = repository.modules[defaults.module_name]
         val frame = self.declaration_default_frame_v1(provider, defaults.function, [])
         if frame.failed: return Err("call default frame creation failed")
+        var omitted_raw_exprs: Dict<i64, HirExpr> = {}
+        index = 0
+        while index < params.len():
+            if not supplied.has(index):
+                val omitted_param: MirHirParamDeclarationV1 = params[index]
+                if val artifact = omitted_param.default_artifact:
+                    if val raw_expr = self.load_declaration_raw_expression_v1(defaults.module_name, artifact):
+                        omitted_raw_exprs[index] = raw_expr
+                    else: return Err("call default expression artifact load failed")
+                else:
+                    self.error_fatal("declaration parameter default artifact is absent", Some(omitted_param.span))
+                    return Err("call default expression artifact absent")
+            index = index + 1
         index = 0
         while index < params.len():
             val param: MirHirParamDeclarationV1 = params[index]
             if supplied.has(index):
                 val operand = supplied[index]
                 result.push(operand)
-                self.declaration_default_bind_parameter_v1(param, operand, frame)
+                var load_mut_ref = false
+                var later = index + 1
+                while later < params.len():
+                    if omitted_raw_exprs.has(later):
+                        val later_expr: HirExpr = omitted_raw_exprs[later]
+                        if self.declaration_default_expr_references_param_v1(later_expr, param):
+                            load_mut_ref = true
+                            break
+                    later = later + 1
+                self.declaration_default_bind_parameter_v1(param, operand, frame, load_mut_ref)
                 if frame.failed: return Err("call supplied parameter binding failed")
                 index = index + 1
                 continue
-            if val artifact = param.default_artifact:
-                if val raw_param_expr = self.load_declaration_raw_expression_v1(defaults.module_name, artifact):
-                    var expression = raw_param_expr
-                    if not expression.has_type_:
-                        match param.type_.kind:
-                            case HirTypeKind.Optional(_):
-                                expression.has_type_ = true
-                                expression.type_ = param.type_
-                            case _: ()
-                    val remapped = self.remap_declaration_default_expr_v1(expression, frame)
-                    if frame.failed: return Err("call default remapping failed")
-                    val declared = self.remap_declaration_default_type_v1(param.type_, frame)
-                    val operand: MirOperand = if self.callable_has_any_word_abi(declared):
-                        # The existing direct-argument owner admits the actual
-                        # declared tagged callable protocol, not a raw fnptr.
-                        if val adapted = self.lower_any_callable_argument(remapped, declared):
-                            adapted
-                        else:
-                            self.error_fatal("parameter default lacks its declared tagged callable adapter", Some(param.span))
-                            return Err("call default tagged callable adapter failed")
+            if omitted_raw_exprs.has(index):
+                var expression: HirExpr = omitted_raw_exprs[index]
+                if not expression.has_type_:
+                    match param.type_.kind:
+                        case HirTypeKind.Optional(_):
+                            expression.has_type_ = true
+                            expression.type_ = param.type_
+                        case _: ()
+                val remapped = self.remap_declaration_default_expr_v1(expression, frame)
+                if frame.failed: return Err("call default remapping failed")
+                val declared = self.remap_declaration_default_type_v1(param.type_, frame)
+                val operand: MirOperand = if self.callable_has_any_word_abi(declared):
+                    # The existing direct-argument owner admits the actual
+                    # declared tagged callable protocol, not a raw fnptr.
+                    if val adapted = self.lower_any_callable_argument(remapped, declared):
+                        adapted
                     else:
-                        var local = self.lower_expr_for_slot(remapped, declared)
-                        match declared.kind:
-                            case HirTypeKind.Any:
-                                local = self.box_runtime_value(local)
-                            case _: ()
-                        mir_operand_copy(local)
-                    result.push(operand)
-                    self.declaration_default_bind_parameter_v1(param, operand, frame)
-                    if frame.failed: return Err("call default parameter binding failed")
-                else: return Err("call default expression artifact load failed")
+                        self.error_fatal("parameter default lacks its declared tagged callable adapter", Some(param.span))
+                        return Err("call default tagged callable adapter failed")
+                else:
+                    var local = self.lower_expr_for_slot(remapped, declared)
+                    match declared.kind:
+                        case HirTypeKind.Any:
+                            local = self.box_runtime_value(local)
+                        case _: ()
+                    mir_operand_copy(local)
+                result.push(operand)
+                self.declaration_default_bind_parameter_v1(param, operand, frame, false)
+                if frame.failed: return Err("call default parameter binding failed")
             else:
                 self.error_fatal("declaration parameter default artifact is absent", Some(param.span))
                 return Err("call default expression artifact absent")

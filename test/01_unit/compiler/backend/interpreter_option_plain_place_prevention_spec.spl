@@ -1,0 +1,122 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# Bug: interp_option_reaches_plain_place_unopened_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention matrix for `interp_option_reaches_plain_place_unopened_2026-12-24`:
+every plain place (annotated val/var, function return, function argument,
+closure argument, struct/class field construction and assignment, variable
+assignment, array element store, dict value store) opens a present `Option` and
+stops on an empty `Option` (`None` or stored `nil`) from every source (call
+result, local, `pop`, `last`, `get`, `xs[0]`, `d.get`, `d[k]`).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val PRELUDE = """struct H:
+    x: i64
+class C:
+    x: i64
+struct TBox:
+    s: text
+fn take(n: i64) -> i64:
+    n + 1
+fn opt_none() -> i64?:
+    None
+fn opt_nil() -> i64?:
+    nil
+fn opt_some() -> i64?:
+    Some(5)
+fn ret_plain(o: i64?) -> i64:
+    return o
+fn ret_text(o: text?) -> text:
+    return o
+"""
+
+fn run_plain(body: text) -> text:
+    val src = PRELUDE + "fn main() -> text:\n" + body + "\n"
+    val module = parse_full_frontend(src, "plain_place_prev.spl", "plain_place_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("plain_place_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn run_empty_matrix(place_tmpl: text, stored: text) -> [text]:
+    val sources = [
+        ("call", if stored == "None": "opt_none()" else: "opt_nil()"),
+        ("local", "o"),
+        ("pop", "xs.pop()"),
+        ("last", "xs.last()"),
+        ("get", "xs.get(0)"),
+        ("index", "xs[0]"),
+        ("dget", "d.get(\"k\")"),
+        ("dindex", "d[\"k\"]")
+    ]
+    var failures: [text] = []
+    for pair in sources:
+        val sname = pair[0]
+        val sexpr = pair[1]
+        val setup = "    val o: i64? = " + stored + "\n    var xs: [i64?] = [" + stored + "]\n    val d: Dict<text, i64?> = {\"k\": " + stored + "}\n"
+        val got = run_plain(setup + place_tmpl.replace("SRC", sexpr) + "\n    \"passed\"")
+        if not got.starts_with("err:"):
+            failures.push(sname + "(" + stored + ")=" + got)
+    failures
+
+describe "HIR interpreter: empty option stops at every plain place":
+    it "stops on None and nil across all 8 sources for annotated val and var":
+        for stored in ["None", "nil"]:
+            expect(run_empty_matrix("    val p: i64 = SRC", stored)).to_equal([])
+            expect(run_empty_matrix("    var p: i64 = SRC", stored)).to_equal([])
+
+    it "stops on None and nil across all 8 sources for function and closure arguments":
+        for stored in ["None", "nil"]:
+            expect(run_empty_matrix("    val r = take(SRC)", stored)).to_equal([])
+            expect(run_empty_matrix("    val f = fn(n: i64) -> i64: n + 1\n    val r = f(SRC)", stored)).to_equal([])
+
+    it "stops on None and nil across all 8 sources for struct and class fields":
+        for stored in ["None", "nil"]:
+            expect(run_empty_matrix("    val h = H(x: SRC)", stored)).to_equal([])
+            expect(run_empty_matrix("    val c = C(x: SRC)", stored)).to_equal([])
+            expect(run_empty_matrix("    var h = H(x: 1)\n    h.x = SRC", stored)).to_equal([])
+            expect(run_empty_matrix("    var c = C(x: 1)\n    c.x = SRC", stored)).to_equal([])
+
+    it "stops on None and nil across all 8 sources for variable, array-element and dict-value assignment":
+        for stored in ["None", "nil"]:
+            expect(run_empty_matrix("    var n: i64 = 1\n    n = SRC", stored)).to_equal([])
+            expect(run_empty_matrix("    var ys: [i64] = [1]\n    ys[0] = SRC", stored)).to_equal([])
+            expect(run_empty_matrix("    var m: Dict<text, i64> = {\"k\": 1}\n    m[\"k\"] = SRC", stored)).to_equal([])
+
+    it "stops on stored nil in non-scalar plain places (text return, text array, struct field)":
+        expect(run_plain("    val xs: [text?] = [nil]\n    ret_text(xs[0])").starts_with("err:")).to_equal(true)
+        expect(run_plain("    val xs: [text?] = [nil]\n    var ys: [text] = [\"a\"]\n    ys[0] = xs[0]\n    ys[0]").starts_with("err:")).to_equal(true)
+        expect(run_plain("    val xs: [text?] = [nil]\n    val b = TBox(s: xs[0])\n    b.s").starts_with("err:")).to_equal(true)
+
+    it "opens present Some(5) cleanly in argument, struct/class field, assignment, element, and dict places":
+        val body = """    var xs: [i64?] = [Some(5)]
+    val a = take(xs[0])
+    val h = H(x: xs.last())
+    val c = C(x: xs[0])
+    var n: i64 = 0
+    n = xs.last()
+    var ys: [i64] = [0]
+    ys[0] = xs.pop()
+    var m: Dict<text, i64> = {"k": 0}
+    m["k"] = opt_some()
+    "{a} {h.x + 1} {c.x + 1} {n + 1} {ys[0] + 1} {m[\"k\"] + 1}"
+"""
+        expect(run_plain(body)).to_equal("str:6 6 6 6 6 6")

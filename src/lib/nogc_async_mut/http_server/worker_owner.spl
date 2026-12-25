@@ -35,7 +35,7 @@ while not shutdown:
 use std.nogc_async_mut.http_server.worker
 use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.common.types.{Timestamp}
-use std.io.driver.{IoDriver}
+use std.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
@@ -238,8 +238,8 @@ pub class Worker:
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
-            async_running: RunningAsyncJobs.none(),
-            h2_held: H2HeldAnswers.none(),
+            async_running: RunningAsyncJobs.none(config.trusted_proxies),
+            h2_held: H2HeldAnswers.none(config.trusted_proxies),
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
@@ -300,6 +300,12 @@ pub class Worker:
                     if self.draining:
                         if result >= 0:
                             tcp_backend_close(result)
+                    elif self.driver.poll_flags(completion_index) == IO_LISTENER_OVER:
+                        # Its connections are served to their end.
+                        self.draining = true
+                        print "[SimpleServer] a worker takes no new connections: the event loop refuses its listener"
+                        if val status = self.status:
+                            status.send("listener refused")
                     else:
                         self.handle_accept(result, now)
                 else:
@@ -470,8 +476,10 @@ pub class Worker:
                     self.execute_handler_with_remote_security_context(location, request)
                 else:
                     self.inline_static_handler(location, request)
-                resp = compress_response(request, resp)
+                # 0: the next request is read only when the answer before it is sent.
+                resp = compress_response(request, self._bounded_answer(0, request.peer_addr, resp))
                 self.send_response(fd, resp, now)
+                self._count_h1_answer(fd)
 
             Err(e):
                 match e:
@@ -721,7 +729,10 @@ pub class Worker:
         val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
         if self.send_queues.len() > 0:
             for fd in self.send_queues.keys():
-                if self.send_queues[fd].is_stalled(now, write_timeout_ms):
+                val slow = self._h1_takes_too_slowly(fd, now, write_timeout_ms)
+                if slow:
+                    self.h2_held.stalled = self.h2_held.stalled + 1
+                if slow or self.send_queues[fd].is_stalled(now, write_timeout_ms):
                     self.close_wire_connection(fd)
 
         if self.connections.len() > 0:
@@ -758,6 +769,10 @@ pub class Worker:
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)
+
+        # Without an answer of its handler the client gets a 503.
+        for job_id in self.async_running.take_overdue(now):
+            self.deliver_async_completion(job_id, now)
 
 # Strict cross-file surface. The facade re-exports only Worker and its
 # read-only snapshot; completion tags stay package-visible to the extension.
