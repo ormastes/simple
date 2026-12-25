@@ -56,7 +56,7 @@ The same cause in a caller, found in the review of `native_generic_result_pair_a
 
 The items listed above as not fixed have their own records now:
 
-- `+` outside the 61 bit payload: `native_generic_add_past_60_bits_2026-12-23` (fixed).
+- `+` outside the 61 bit payload: `native_generic_add_past_60_bits_2026-12-23` (open).
 - `match` joins of `T` arms, `~` and `**`: `native_generic_match_join_and_complement_2026-12-23` (fixed; `**` is refused).
 - `sum(200u8, 100u8)`: `native_generic_narrow_result_not_wrapped_2026-12-23` (fixed in native code; the HIR interpreter still gives 300).
 - A bare `T` field of a generic struct: `native_generic_struct_getter_int_field_zero_2026-12-23` (fixed); of a generic class: `native_generic_class_field_raw_word_in_generic_code_2026-12-23` (open).

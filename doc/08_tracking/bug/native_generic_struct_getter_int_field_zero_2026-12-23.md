@@ -1,6 +1,6 @@
 # A bare `T` field of a generic struct: raw word stored, tagged word read
 
-**Status:** FIXED (2026-12-26; evidence: doc/08_tracking/evidence/bootstrap_verification_x86_64_2026-12-26.md)
+**Status:** VERIFICATION PENDING (P1)
 **Date:** 2026-12-23
 
 ```simple
