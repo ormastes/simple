@@ -1,0 +1,45 @@
+"""Both CBOR decoders refuse an integer that an i64 cannot hold. CBOR has
+integers from -2^64 to 2^64 - 1; the upper half used to come back with the
+wrong sign."""
+
+use std.spec
+use std.common.cbor.decode.{cbor_decode_unsigned, cbor_decode_int, cbor_decode_tag, cbor_item_size}
+use std.common.encoding.cbor.{cbor_decode, cbor_decode_int as cbor_decode_int_u8, CborValue}
+
+val LARGEST: i64 = 9223372036854775807
+
+fn head(major: i64, first: i64, rest: i64) -> [i64]:
+    [major * 32 + 27, first, rest, rest, rest, rest, rest, rest, rest]
+
+fn as_u8(source: [i64]) -> [u8]:
+    var out: [u8] = []
+    for byte in source: out.push(byte as u8)
+    out
+
+describe "a CBOR integer at the end of the i64 range":
+    it "is decoded up to 2^63 - 1 and down to -2^63":
+        expect(cbor_decode_unsigned(head(0, 0x7F, 0xFF), 0)).to_equal((LARGEST, 9))
+        expect(cbor_decode_int(head(0, 0x7F, 0xFF), 0)).to_equal((LARGEST, 9))
+        expect(cbor_decode_int(head(1, 0x7F, 0xFF), 0)).to_equal((-1 - LARGEST, 9))
+        expect(cbor_decode_tag(head(6, 0x7F, 0xFF), 0)).to_equal((LARGEST, 9))
+        expect(cbor_decode_int_u8(as_u8(head(0, 0x7F, 0xFF)), 0)).to_equal([LARGEST, 9])
+        expect(cbor_decode_int_u8(as_u8(head(1, 0x7F, 0xFF)), 0)).to_equal([-1 - LARGEST, 9])
+        expect(cbor_decode(as_u8(head(0, 0x7F, 0xFF)), 0).1).to_equal(9)
+        expect(cbor_decode(as_u8(head(1, 0x7F, 0xFF)), 0).1).to_equal(9)
+
+    it "is refused behind them":
+        # 2^63 and 2^64 - 1
+        for ends in [(0x80, 0x00), (0xFF, 0xFF)]:
+            expect(cbor_decode_unsigned(head(0, ends.0, ends.1), 0)).to_equal((0, 0))
+            expect(cbor_decode_tag(head(6, ends.0, ends.1), 0)).to_equal((0, 0))
+            for major in [0, 1]:
+                expect(cbor_decode_int(head(major, ends.0, ends.1), 0)).to_equal((0, 0))
+                expect(cbor_decode_int_u8(as_u8(head(major, ends.0, ends.1)), 0)).to_equal([-1, 0])
+                expect(cbor_decode(as_u8(head(major, ends.0, ends.1)), 0).1).to_equal(0)
+            expect(cbor_decode(as_u8(head(6, ends.0, ends.1) + [0]), 0).1).to_equal(0)
+
+    it "keeps its size, so that a reader can pass over it":
+        expect(cbor_item_size(head(0, 0xFF, 0xFF), 0)).to_equal(9)
+
+    it "does not limit the bits of a 64-bit float":
+        expect(cbor_decode(as_u8(head(7, 0xC0, 0x00)), 0).1).to_equal(9)
