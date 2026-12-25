@@ -1,0 +1,296 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An `any` value beside `nil` keeps its kind in a native program
+
+`native_any_arm_beside_nil_loses_tag_2026-12-26`: after
+`val w = if c: l[i] else: nil`, with `l` a list of any, the program read the
+tagged word of `w` as a plain number: 1 became 8, nil became 3, and a `match`
+took the wrong arm without an error. Every use below went wrong. The last three
+functions join a typed value with nil; they were right and must stay right.
+The program runs without and with the passes that free records, as a real
+build does.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output, native_ir_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val PROGRAM =
+    "fn words() -> [any]: [1, 0, 3, 7, \"x\", nil, true, 2.5]\n" +
+    "fn give(x: any) -> any: x\n" +
+    "fn arms(w: any) -> text:\n" +
+    "    match w:\n" +
+    "        case nil: \"nil\"\n" +
+    "        case 1: \"one\"\n" +
+    "        case 3: \"three\"\n" +
+    "        case _: \"other\"\n" +
+    "fn as_match(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    match w:\n" +
+    "        case nil: \"nil\"\n" +
+    "        case 1: \"one\"\n" +
+    "        case 0: \"zero\"\n" +
+    "        case 3: \"three\"\n" +
+    "        case \"x\": \"x\"\n" +
+    "        case true: \"true\"\n" +
+    "        case _: \"other\"\n" +
+    "fn all_as_match() -> text:\n" +
+    "    var out = \"as_match:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_match(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_eq(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    \"\{w == 1\} \{w == 3\} \{w == nil\} \{w != nil\} \{w == \"x\"\}\"\n" +
+    "fn all_as_eq() -> text:\n" +
+    "    var out = \"as_eq:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_eq(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_text(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    \"\{w\}\"\n" +
+    "fn all_as_text() -> text:\n" +
+    "    var out = \"as_text:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_text(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_coalesce(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    \"\{w ?? 9\}\"\n" +
+    "fn all_as_coalesce() -> text:\n" +
+    "    var out = \"as_coalesce:\"\n" +
+    "    for i in [0, 1, 2, 5, -1]: out = out + \" \" + as_coalesce(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_bound(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    if val x = w: return \"v\{x\}\"\n" +
+    "    \"none\"\n" +
+    "fn all_as_bound() -> text:\n" +
+    "    var out = \"as_bound:\"\n" +
+    "    for i in [0, 1, 2, 5, -1]: out = out + \" \" + as_bound(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_present(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    if w.?: \"yes\" else: \"no\"\n" +
+    "fn all_as_present() -> text:\n" +
+    "    var out = \"as_present:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_present(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_optional(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    val t: i64? = w\n" +
+    "    \"\{t ?? -1\}\"\n" +
+    "fn all_as_optional() -> text:\n" +
+    "    var out = \"as_optional:\"\n" +
+    "    for i in [0, 1, 2, -1]: out = out + \" \" + as_optional(i) + \",\"\n" +
+    "    out\n" +
+    "fn returned(i: i64) -> any:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    w\n" +
+    "fn all_returned() -> text:\n" +
+    "    var out = \"returned:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + \"\{returned(i)\}\" + \",\"\n" +
+    "    out\n" +
+    "fn as_pushed(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    var out: [any] = []\n" +
+    "    out.push(w)\n" +
+    "    out.push(3)\n" +
+    "    \"\{out\}\"\n" +
+    "fn all_as_pushed() -> text:\n" +
+    "    var out = \"as_pushed:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_pushed(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_arg(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    arms(w)\n" +
+    "fn all_as_arg() -> text:\n" +
+    "    var out = \"as_arg:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + as_arg(i) + \",\"\n" +
+    "    out\n" +
+    "fn as_sum(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    if w != nil: return \"\{(w as i64) + 1\}\"\n" +
+    "    \"none\"\n" +
+    "fn all_as_sum() -> text:\n" +
+    "    var out = \"as_sum:\"\n" +
+    "    for i in [0, 1, 2, -1]: out = out + \" \" + as_sum(i) + \",\"\n" +
+    "    out\n" +
+    "fn nil_first(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i < 0: nil else: l[i]\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_nil_first() -> text:\n" +
+    "    var out = \"nil_first:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + nil_first(i) + \",\"\n" +
+    "    out\n" +
+    "fn nested(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: (if i < 5: l[i] else: nil) else: nil\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_nested() -> text:\n" +
+    "    var out = \"nested:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + nested(i) + \",\"\n" +
+    "    out\n" +
+    "fn chain(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i < 0: nil elif i == 0: l[0] else: l[i]\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_chain() -> text:\n" +
+    "    var out = \"chain:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + chain(i) + \",\"\n" +
+    "    out\n" +
+    "fn from_match(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = match i:\n" +
+    "        case -1: nil\n" +
+    "        case _: l[i]\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_from_match() -> text:\n" +
+    "    var out = \"from_match:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + from_match(i) + \",\"\n" +
+    "    out\n" +
+    "fn from_if_val(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val n: i64? = if i >= 0: i else: nil\n" +
+    "    val w = if val k = n: l[k] else: nil\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_from_if_val() -> text:\n" +
+    "    var out = \"from_if_val:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + from_if_val(i) + \",\"\n" +
+    "    out\n" +
+    "fn from_dict(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val d: Dict<text, any> = \{\"k\": l[if i >= 0: i else: 0]\}\n" +
+    "    val w = if i >= 0: d[\"k\"] else: nil\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_from_dict() -> text:\n" +
+    "    var out = \"from_dict:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + from_dict(i) + \",\"\n" +
+    "    out\n" +
+    "fn from_call(i: i64) -> text:\n" +
+    "    val l = words()\n" +
+    "    val w = if i >= 0: give(l[i]) else: nil\n" +
+    "    \"\{w\} \" + arms(w)\n" +
+    "fn all_from_call() -> text:\n" +
+    "    var out = \"from_call:\"\n" +
+    "    for i in [0, 1, 2, 4, 5, -1]: out = out + \" \" + from_call(i) + \",\"\n" +
+    "    out\n" +
+    "fn typed_int(i: i64) -> text:\n" +
+    "    val l = [1, 0, 3]\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    if w == nil: \"nil\" else: \"\{w\}\"\n" +
+    "fn all_typed_int() -> text:\n" +
+    "    var out = \"typed_int:\"\n" +
+    "    for i in [0, 2, -1]: out = out + \" \" + typed_int(i) + \",\"\n" +
+    "    out\n" +
+    "fn typed_text(i: i64) -> text:\n" +
+    "    val l = [\"a\", \"b\", \"c\"]\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    w ?? \"none\"\n" +
+    "fn all_typed_text() -> text:\n" +
+    "    var out = \"typed_text:\"\n" +
+    "    for i in [0, 2, -1]: out = out + \" \" + typed_text(i) + \",\"\n" +
+    "    out\n" +
+    "fn typed_float(i: i64) -> text:\n" +
+    "    val l = [1.5, 0.0, 3.0]\n" +
+    "    val w = if i >= 0: l[i] else: nil\n" +
+    "    \"\{w ?? 9.0\}\"\n" +
+    "fn all_typed_float() -> text:\n" +
+    "    var out = \"typed_float:\"\n" +
+    "    for i in [0, 2, -1]: out = out + \" \" + typed_float(i) + \",\"\n" +
+    "    out\n" +
+    "fn main() -> i64:\n" +
+    "    print(all_as_match())\n" +
+    "    print(all_as_eq())\n" +
+    "    print(all_as_text())\n" +
+    "    print(all_as_coalesce())\n" +
+    "    print(all_as_bound())\n" +
+    "    print(all_as_present())\n" +
+    "    print(all_as_optional())\n" +
+    "    print(all_returned())\n" +
+    "    print(all_as_pushed())\n" +
+    "    print(all_as_arg())\n" +
+    "    print(all_as_sum())\n" +
+    "    print(all_nil_first())\n" +
+    "    print(all_nested())\n" +
+    "    print(all_chain())\n" +
+    "    print(all_from_match())\n" +
+    "    print(all_from_if_val())\n" +
+    "    print(all_from_dict())\n" +
+    "    print(all_from_call())\n" +
+    "    print(all_typed_int())\n" +
+    "    print(all_typed_text())\n" +
+    "    print(all_typed_float())\n" +
+    "    0\n"
+
+val EXPECTED =
+    "as_match: one, zero, three, x, nil, nil,\n" +
+    "as_eq: true false false true false, false false false true false, false true false true false, false false false true true, false false true false false, false false true false false,\n" +
+    "as_text: 1, 0, 3, x, nil, nil,\n" +
+    "as_coalesce: 1, 0, 3, 9, 9,\n" +
+    "as_bound: v1, v0, v3, none, none,\n" +
+    "as_present: yes, yes, yes, yes, no, no,\n" +
+    "as_optional: 1, 0, 3, -1,\n" +
+    "returned: 1, 0, 3, x, nil, nil,\n" +
+    "as_pushed: [1, 3], [0, 3], [3, 3], [x, 3], [nil, 3], [nil, 3],\n" +
+    "as_arg: one, other, three, other, nil, nil,\n" +
+    "as_sum: 2, 1, 4, none,\n" +
+    "nil_first: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "nested: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "chain: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "from_match: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "from_if_val: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "from_dict: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "from_call: 1 one, 0 other, 3 three, x other, nil nil, nil nil,\n" +
+    "typed_int: 1, 3, nil,\n" +
+    "typed_text: a, c, none,\n" +
+    "typed_float: 1.5, 3.0, 9.0,\n"
+
+# As `native_program_output`, with the release passes of an ahead-of-time build.
+fn released_output(source: text, name: text) -> text:
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(parse_full_frontend(source, name + ".spl", name, Logger(level: 0)))
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.free_param_struct_copies = true
+    lowering.free_returned_structs = true
+    var providers: Dict<text, HirModule> = {}
+    providers[name] = hir
+    lowering.prescan_module_struct_names(providers, name)
+    val mir = lowering.lower_module(hir)
+    for error in lowering.errors:
+        if not error.message.contains("(warning under profile"): return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    native_ir_output([llvm.translate_module(mir)], name)
+
+describe "an any value joined with nil":
+    if host_os() != "linux":
+        skip("keeps its kind", "the link line uses Linux linker flags")
+    else:
+        it "keeps its kind":
+            expect(native_program_output(PROGRAM, "any_beside_nil")).to_equal(EXPECTED)
+
+        it "keeps its kind with the release passes on":
+            expect(released_output(PROGRAM, "any_beside_nil_released")).to_equal(EXPECTED)
