@@ -13692,6 +13692,17 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* a.merge(b), a.extend(b), and the array a `mut` parameter hands back: the first
+ * `count` elements of `src` behind those of `dst`, converted to its storage. */
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
+{
+    if (count <= 0) return 1;
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
+    for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -14326,6 +14337,12 @@ RuntimeValue rt_map_clone(RuntimeValue map)
         rt_map_set(new_map, m->keys[i], m->values[i]);
     }
     return new_map;
+}
+
+/* A dict that is copied by value. Anything else is handed back, as in the hosted runtime. */
+RuntimeValue rt_dict_copy(RuntimeValue dict)
+{
+    return decode_map(dict) ? rt_map_clone(dict) : dict;
 }
 
 /* rt_map_merge(map_a, map_b) — merge b into a copy of a */
