@@ -6,13 +6,16 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
 use std.common.source_change.reconcile_v1.{source_reconcile_v1}
 use std.io_runtime.{file_exists, file_read, file_delete,
-    dir_create_all, dir_list_or_empty, getpid, file_size_raw, file_move_cross_device, process_is_running}
+    dir_create_all, dir_list_or_empty, dir_remove_all, getpid, file_size_raw, file_move_cross_device, process_is_running}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
 use compiler.driver.driver_aot_native_output.{driver_native_source_interface_text}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1,
-    native_file_worker_source_path_record_v1}
+    native_file_worker_source_path_record_v1, native_file_worker_deps_publish_v1}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_adopt_row_v1,
+    NATIVE_MIR_SHARD_SEED_RECORD_FILE_V1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{FileWorkerReuseRowV1,
     file_worker_reuse_encode_v1, file_worker_reuse_load_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
@@ -184,6 +187,72 @@ fn _bound_output_digest_v1(link_identity: text, output_digest: text) -> text:
     if link_identity == "" or output_digest == "":
         return output_digest
     sha256_text("linked-output-v1\n{link_identity}\n{output_digest}")
+
+# ------------------------------------------------------------- link ledger --
+#
+# The link reads one thing from the workers: the MIR ledger (its inventory of
+# canonical module names under the source fingerprint, and one PASS row with an
+# object per module). The manifest holds the objects by source path; this
+# record holds the rest:
+#   <version>\t<producer>\t<scope digest>\t<inventory digest>\t<rows>
+#   <source fingerprint>
+#   <module name>\t<source path>      (inventory order)
+
+pub fn file_worker_inc_link_ledger_path_v1(dir: text) -> text:
+    "{dir}/link-ledger"
+
+fn _link_ledger_text_v1(producer: text, scope_digest: text, inventory_digest: text,
+        identity: text, rows: [text]) -> text:
+    "file-worker-link-ledger-v1\t{producer}\t{scope_digest}\t{inventory_digest}\t{rows.len()}\n{identity}\n" +
+        rows.join("\n") + "\n"
+
+# Before the pool, in place of it: write into the fresh queues what the workers
+# would write when the record names every module of the link and each has a
+# verified object in `reuse_path`. False = the queues are empty again and all
+# units go to the workers; that is also the answer to a missing, cut or foreign
+# record. OutputFormat.Both never has a record (its link also reads SMF parts).
+# reason: ledger directories and digests as text, and one done/not-done verdict for the coordinator
+@allow(primitive_api)
+pub fn file_worker_inc_seed_link_ledger_v1(dir: text, producer: text, scope_digest: text,
+        inventory_digest: text, reuse_path: text, mir_queue: text, hir_queue: text) -> bool:
+    val record_path = file_worker_inc_link_ledger_path_v1(dir)
+    if dir == "" or producer == "" or reuse_path == "" or mir_queue == "" or hir_queue == "" or
+            not file_exists(record_path):
+        return false
+    val content = file_read(record_path)
+    val lines = content.split("\n")
+    if lines.len() < 4:
+        return false
+    val identity = lines[1]
+    val rows = lines[2:lines.len() - 1]
+    if content != _link_ledger_text_v1(producer, scope_digest, inventory_digest, identity, rows):
+        return false
+    val objects = file_worker_reuse_load_v1(reuse_path)
+    var imports: Dict<text, [text]> = {}
+    for r in file_worker_inc_manifest_parse_v1(
+            _record_of_v1(_manifest_path_v1(dir), producer, scope_digest, inventory_digest).0, producer).0:
+        if r.imports_known:
+            imports[r.path] = r.imports
+    var names: [text] = []
+    for row in rows:
+        val fields = row.split("\t")
+        if fields.len() != 2 or not objects.contains_key(fields[1]) or not imports.contains_key(fields[1]):
+            return false
+        names.push(fields[0])
+    var ok = file_atomic_write("{mir_queue}/{NATIVE_MIR_SHARD_SEED_RECORD_FILE_V1}", record_path) and
+        hir_shard_recovery_inventory(mir_queue, identity, names)
+    for row in rows:
+        if ok:
+            val fields = row.split("\t")
+            val o = objects[fields[1]]
+            ok = native_mir_shard_adopt_row_v1(mir_queue, fields[0], identity, fields[1],
+                    "{o.cached_object}\n{o.functions}\n{o.statics}\n{o.capsule}\n", "") == 1 and
+                native_file_worker_deps_publish_v1(hir_queue, fields[1], imports[fields[1]])
+    if not ok:
+        for queue in [mir_queue, hir_queue]:
+            val _emptied = dir_remove_all(queue)
+            val _made = dir_create_all(queue)
+    ok
 
 # Before the pool. Returns the reuse-file path ("" = nothing reusable),
 # the number of reused modules, and read/hash telemetry counters.
@@ -406,6 +475,10 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         snapshot.snapshot_root != "")
     val snap_prefix = if snapshot_active: snapshot.snapshot_root + "/" else: ""
     val inventory = file_read("{mir_queue}/inventory").split("\n")
+    val link_ledger_path = file_worker_inc_link_ledger_path_v1(dir)
+    val _old_link_ledger = not file_exists(link_ledger_path) or file_delete(link_ledger_path)
+    var link_rows: [text] = []
+    var link_smf_parts = false
     var rows: [FileWorkerIncRowV1] = []
     var recorded_paths: Dict<text, bool> = {}
     var sc_obj_by_path: Dict<text, text> = {}
@@ -431,6 +504,8 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         if source_digest == "" or source_digest != selected_source_digests[source_path]:
             return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
         recorded_paths[source_path] = true
+        link_rows.push("{name}\t{source_path}")
+        link_smf_parts = link_smf_parts or file_exists("{mir_queue}/{sha256_text(name)}.smfpart")
         val sc = _sidecar_v1(mir_queue, name)
         var cached = ""
         var digest = "objectless"
@@ -519,6 +594,9 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
                 reused_paths = verified_reuse
     val unit_receipts = file_worker_inc_unit_reuse_receipts_v1(producer, rows, reused_paths)
     val _pointcuts_saved = aspect_tldr_persist_pointcuts_v1(dir, tldr_root, row_paths)
+    if not link_smf_parts:
+        val _link_ledger_saved = _publish_v1(link_ledger_path, _link_ledger_text_v1(producer,
+            selected_scope_digest, selected_inventory_digest, inventory[0], link_rows))
     if decision.place_cached and output != "":
         val encoded_cached = file_worker_inc_manifest_encode_v2(rows, prev_output, producer,
             selected_scope_digest, selected_inventory_digest)
@@ -714,5 +792,6 @@ export file_worker_inc_prepare_v1, file_worker_inc_prepare_with_snapshot_v1, fil
 export file_worker_inc_fast_restore_output_v1, file_worker_inc_fast_restore_with_digest_v1
 export file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1
 export file_worker_inc_commit_v1, file_worker_inc_reuse_digest_v1
+export file_worker_inc_link_ledger_path_v1, file_worker_inc_seed_link_ledger_v1
 export file_worker_inc_reuse_receipt_path_v1, file_worker_inc_write_reuse_receipt_v1
 export file_worker_inc_read_reuse_receipt_v1, file_worker_inc_record_cache_hit_receipts_v1

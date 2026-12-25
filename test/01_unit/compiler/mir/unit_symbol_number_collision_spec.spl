@@ -1,0 +1,106 @@
+# @cover src/compiler/20.hir/custom_primitive_symbol_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""A struct whose symbol number equals the number of a `unit` in another module stays a struct.
+
+Symbol numbers are local to a module, and the registry of units holds those of the file parsed last.
+Asked by number alone it took such a struct parameter for a plain number, the parameter lost its
+layout and every field was read at offset 0: std SDN `parse` refused every list.
+Bug: `native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, TYPE_I64}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_ir_output, native_program_output}
+
+val STRUCTS: i64 = 60
+
+fn hir_of(source: text, name: text) -> HirModule:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    lowering.lower_module(ast)
+
+fn records_source() -> text:
+    """Sixty structs, each with a function that reads the second field of its parameter."""
+    var source = ""
+    var checks = ""
+    for k in 0..STRUCTS:
+        source = source + "struct S{k}:\n    a: i64\n    b: i64\n\nfn g{k}(state: S{k}) -> i64:\n    var r = state.b\n    r\n\n"
+        checks = checks + "    if g{k}(S{k}(a: 1, b: 2)) != 2: bad = bad + 1\n"
+    source + "fn main() -> i64:\n    var bad = 0\n" + checks + "    print \"bad \{bad}\"\n    0\n"
+
+fn units_source(prefix: text, count: i64) -> text:
+    var source = ""
+    for k in 0..count:
+        source = source + "unit {prefix}{k}: i64\n"
+    source
+
+fn output_after_units(records: text, units: text, name: text) -> text:
+    """What `records` prints when `units` is parsed and lowered between its own HIR and MIR,
+    as in a build where a leaf module comes last."""
+    val hir = hir_of(records, name)
+    val _units = hir_of(units, name + "_units")
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        if not error.message.contains("(warning under profile"): return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0: return "llvm: " + llvm.codegen_errors[0]
+    native_ir_output([ir], name)
+
+fn shared_numbers(records: text, units: text) -> i64:
+    """How many structs of `records` have the number of a unit."""
+    val hir = hir_of(records, "shared")
+    val _units = hir_of(units, "shared_units")
+    var shared = 0
+    for k in 0..STRUCTS:
+        if custom_primitive_underlying_type_tag_by_symbol(hir.symbols.lookup_or_invalid("S{k}").id) >= 0:
+            shared = shared + 1
+    shared
+
+describe "a struct parameter whose number is the number of a unit elsewhere":
+    if host_os() != "linux":
+        skip("reads its own fields", "the link line uses Linux linker flags")
+    else:
+        it "shares numbers in this program at all":
+            expect(shared_numbers(records_source(), units_source("U", 40))).to_be_greater_than(5)
+
+        it "reads its own fields":
+            expect(output_after_units(records_source(), units_source("U", 40), "number_collision")).to_equal("bad 0\n")
+
+        it "reads its own fields when the unit has its name too":
+            expect(output_after_units(records_source(), units_source("S", 40), "name_collision")).to_equal("bad 0\n")
+
+describe "a unit of the module itself":
+    it "is recognised as before, for every spelling of the module":
+        for path in ["own_unit.spl", "src/lib/common/own_unit.spl", "{cwd_process()}/src/lib/common/own_unit.spl"]:
+            val ast = parse_full_frontend("unit Len: i64\n\nfn word(l: Len) -> i64:\n    l.value\n", path, path, Logger(level: 0))
+            var lowering = HirLowering.with_filename(path)
+            val hir = lowering.lower_module(ast)
+            val id = hir.symbols.lookup_or_invalid("Len").id
+            expect(custom_primitive_underlying_type_tag_by_symbol(id)).to_equal(TYPE_I64)
+            expect(custom_primitive_tag_of_bound_symbol_v1(hir.symbols, id)).to_equal(TYPE_I64)
+
+    it "has one owner whether named by import or by path":
+        expect(hir_symbol_owner_module("std.common.types")).to_equal(hir_symbol_owner_module("src/lib/common/types.spl"))
+
+    if host_os() == "linux":
+        it "keeps its value as parameter, result, field and list element":
+            val source = "unit Len: i64\n\nstruct Box:\n    n: i64\n    l: Len\n\nfn word(l: Len) -> i64:\n    l.value\n\nfn mk(n: i64) -> Len:\n    Len(value: n)\n\nfn main() -> i64:\n    val x = Box(n: 1, l: Len(value: 4))\n    val xs: [Len] = [Len(value: 2), Len(value: 3)]\n    print \"\{word(Len(value: 7))} \{mk(9).value} \{x.l.value} \{xs[1].value}\"\n    0\n"
+            expect(native_program_output(source, "own_unit")).to_equal("7 9 4 3\n")
