@@ -627,7 +627,9 @@ pub(crate) fn place_slot_mut<'a>(env: &'a mut Env, place: &Place) -> Option<&'a 
 /// authoritative for non-local bindings, so a write cannot publish a stale
 /// env snapshot over the user code's update.
 pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
-    if env.is_local(root) {
+    // `n = 5` followed by `n += 1` in one frame: the store still holds the
+    // value from before the assignment.
+    if env.is_local(root) || env.holds_unpublished_global(root) {
         return;
     }
     // A global with owner provenance reads through its owner's store, the
