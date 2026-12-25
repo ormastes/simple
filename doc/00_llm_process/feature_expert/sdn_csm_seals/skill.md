@@ -40,5 +40,6 @@ checkouts verify. Replaces the in-file `#sdn-crc32:` header (still accepted as L
 - Published commits (2026-12-25): `release-seals.yml` keeps one running and one pending run per branch;
   `release-seals-range.shs` judges every first-parent commit since the last successful run. A red
   commit that a later one repaired is a warning; a red head or an unchecked commit fails the run.
+  A manual run with the `base` input skips a commit that can never be checked.
   `check-sdn-crc32-sealed.shs --cache <private dir>` hashes a blob once per run (key: blob id, path,
   seal name; good verdicts only).

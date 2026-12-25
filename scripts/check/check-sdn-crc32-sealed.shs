@@ -721,28 +721,26 @@ selftest() {
     _mk "$_t/f"; mkdir -p "$_t/f/doc" "$_t/f/config/check" "$_t/cache"
     printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > "$_t/f/config/check/sdn_seal_policy.sdn"
     for _w in a b; do printf 'bugs |id|\n    %s\n' "$_w" > "$_t/f/doc/$_w.sdn"; csm_seal_file "$_t/f/doc/$_w.sdn" crc32 >/dev/null; done
+    # a header text below line one makes a sealed file a legacy candidate too
+    printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/f/doc/later.sdn"; csm_seal_file "$_t/f/doc/later.sdn" crc32 >/dev/null
     _commit "$_t/f"; CACHE="$_t/cache"
-    _out=$(scan "$_t/f" HEAD); _expect f-fill "$?" 0 "$_out" "PASS — 2 sealed .sdn file(s) checked at HEAD, 0 stale"
-    _expect f-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 2
+    _out=$(scan "$_t/f" HEAD); _expect f-fill "$?" 0 "$_out" "PASS — 3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    _expect f-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 3
     # a hit is not hashed again: with no hasher, only a cached file can pass
-    _out=$(csm_hash_batch() { [ $# -le 3 ] && : > "$2" && printf '00000000\n' > "$2"; }; scan "$_t/f" HEAD); _expect f-hit "$?" 0 "$_out" "2 sealed .sdn file(s) checked at HEAD, 0 stale"
-    printf 'bugs |id|\n    changed\n' > "$_t/f/doc/a.sdn"; _commit "$_t/f"
+    _out=$(csm_hash_batch() { [ $# -le 3 ] && : > "$2" && printf '00000000\n' > "$2"; }; scan "$_t/f" HEAD); _expect f-hit "$?" 0 "$_out" "3 sealed .sdn file(s) checked at HEAD, 0 stale"
+    # neither a changed blob nor a glued table under a correct seal is recorded
+    printf 'bugs |id|\n    changed\n' > "$_t/f/doc/a.sdn"
+    printf 'todos |id|\n    1\nclaims |id|\n    1\n' > "$_t/f/doc/g.sdn"; csm_seal_file "$_t/f/doc/g.sdn" crc32 >/dev/null; _commit "$_t/f"
     for _w in first again; do
-        _out=$(scan "$_t/f" HEAD); _expect "f-blob-$_w" "$?" 1 "$_out" "2 sealed .sdn file(s) checked at HEAD, 1 stale: doc/a.sdn"
+        _out=$(scan "$_t/f" HEAD); _expect "f-blob-$_w" "$?" 1 "$_out" "4 sealed .sdn file(s) checked at HEAD, 2 stale: doc/a.sdn doc/g.sdn"
     done
-    _expect f-red-not-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 2
+    _expect f-red-not-recorded 0 0 "$(wc -l < "$_t/cache/good.tsv" | tr -d ' ')" 3
     # the good blob of b under another name has another seal path: hashed again
-    cp "$_t/f/doc/b.sdn" "$_t/f/doc/c.sdn"; printf x > "$_t/f/doc/c.crc32_00000001.csm"; _commit "$_t/f"
+    cp "$_t/f/doc/b.sdn" "$_t/f/doc/c.sdn"; printf x > "$_t/f/doc/c.crc32_00000001.csm"; rm "$_t"/f/doc/g.*; _commit "$_t/f"
     _out=$(scan "$_t/f" HEAD); _expect f-path "$?" 1 "$_out" "2 stale: doc/a.sdn doc/c.sdn"
     # same blob, other seal name; then two seals; then none; then another policy
     csm_seal_file "$_t/f/doc/a.sdn" crc32 >/dev/null; csm_seal_file "$_t/f/doc/c.sdn" crc32 >/dev/null; _commit "$_t/f"
-    _out=$(scan "$_t/f" HEAD); _expect f-repaired "$?" 0 "$_out" "PASS — 3 sealed"
-    # a header text below line one makes a sealed file a legacy candidate too
-    printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/f/doc/later.sdn"; csm_seal_file "$_t/f/doc/later.sdn" crc32 >/dev/null; _commit "$_t/f"
-    for _w in first again; do
-        _out=$(scan "$_t/f" HEAD); _expect "f-later-$_w" "$?" 0 "$_out" "PASS — 4 sealed"
-    done
-    git -C "$_t/f" rm -q -- 'doc/later.*'; _commit "$_t/f"
+    _out=$(scan "$_t/f" HEAD); _expect f-repaired "$?" 0 "$_out" "PASS — 4 sealed"
     for _w in "$_t"/f/doc/b.crc32_*.csm; do mv "$_w" "$_t/f/doc/b.crc32_00000002.csm"; done; _commit "$_t/f"
     _out=$(scan "$_t/f" HEAD); _expect f-seal "$?" 1 "$_out" "CORRUPT doc/b.sdn: crc32 mismatch (want 00000002"
     csm_seal_file "$_t/f/doc/b.sdn" crc32 >/dev/null; printf x > "$_t/f/doc/b.crc32_00000002.csm"; _commit "$_t/f"
@@ -812,7 +810,7 @@ selftest() {
 
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 6 repos, 25 states + 10 range cases + 5 presence cases + 15 cache cases passed"
+    echo "selftest: 6 repos, 25 states + 10 range cases + 5 presence cases + 13 cache cases passed"
 }
 
 if [ "$SKIP_SELFTEST" -eq 0 ]; then
