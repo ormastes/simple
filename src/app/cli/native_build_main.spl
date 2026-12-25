@@ -240,6 +240,7 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_dir_v1, file_worker_inc_producer_v1,
     file_worker_inc_reuse_digest_v1,
     file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1, file_worker_inc_commit_v1,
+    file_worker_inc_seed_link_ledger_v1,
     FileWorkerIncSnapshotV1, FileWorkerIncUnifiedPrepareV1,
     file_worker_inc_prepare_unified_v1, file_worker_inc_fast_restore_output_v1,
     file_worker_inc_fast_restore_with_digest_v1, file_worker_inc_source_digest_v1,
@@ -3630,7 +3631,7 @@ pub fn native_build_build_unit_inventory_and_dispatch_v1(
     _native_build_build_unit_inventory_and_dispatch_impl_v1(
         args, source_root, snapshot_root, selected_scope_paths,
         selected_source_digests, selected_inventory_digest,
-        frontend_tldr_root, hir_queue, dirty_paths,
+        frontend_tldr_root, hir_queue, if dirty_paths.len() == 0: None else: Some(dirty_paths),
         manifest_path, dispatch_path, false)
 
 fn _native_build_scan_unit_source_flags_scoped_v1(phys_sp: text) -> i64:
@@ -3664,7 +3665,7 @@ fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
         selected_inventory_digest: text,
         frontend_tldr_root: text,
         hir_queue: text,
-        dirty_paths: [text],
+        dirty_paths: [text]?,
         manifest_path: text,
         dispatch_path: text,
         closure_prefiltered: bool) -> (UnitInventoryManifestV1, UnitOffloadDispatchPlanV1):
@@ -3738,10 +3739,12 @@ fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
             action_digest: action_d,
             primary_reason: cls.primary_reason))
         idx = idx + 1
-    val filtered_dirty = unit_inventory_closure_filter_dirty_paths_v1(dirty_paths, phys_paths, rel_paths)
-    var canonical_dirty: [text] = []
-    for dp in filtered_dirty:
-        canonical_dirty.push(native_build_canonical_rel_path_v1(source_root, snapshot_root, dp))
+    var canonical_dirty: [text]? = None
+    if val dirty_list = dirty_paths:
+        var canonical_rows: [text] = []
+        for dp in unit_inventory_closure_filter_dirty_paths_v1(dirty_list, phys_paths, rel_paths):
+            canonical_rows.push(native_build_canonical_rel_path_v1(source_root, snapshot_root, dp))
+        canonical_dirty = Some(canonical_rows)
     val manifest = unit_inventory_manifest_new_v1(
         entry_path, closure_mode, selected_inventory_digest,
         compiler_id, target_triple, build_profile, inv_packs, entries)
@@ -4003,7 +4006,12 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     # SIMPLE_SHARD_SMALL_CLOSURE_MAX keeps driving shard skipping unchanged.
     val fp_small_max = direct_fast_path_serial_bound_v1(parallel, dirty_scope_modules,
         native_build_small_closure_max_v1(env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? ""))
-    if total_scope_modules > 0 and direct_fast_path_serial_window_v1(dirty_scope_modules, fp_workers, fp_small_max) and not remote_requested:
+    # Every module of the link has a verified object, only the output is missing
+    # (the link failed or its output is gone): no unit goes to a worker.
+    val link_only = not unified_prep.cached_output_valid and (env_get("SIMPLE_ICE_SKIP_MODULES") ?? "") == "" and
+        file_worker_inc_seed_link_ledger_v1(inc_dir, inc_producer, selected_scope_digest,
+            reuse_inventory_digest, reuse_path, mir_queue, hir_queue)
+    if not link_only and total_scope_modules > 0 and direct_fast_path_serial_window_v1(dirty_scope_modules, fp_workers, fp_small_max) and not remote_requested:
         val fp_req = DirectFastPathRequestV1(
             total_modules: total_scope_modules,
             reused_modules: reused,
@@ -4060,10 +4068,13 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val manifest_sdn_path = "{mir_queue}/unit_inventory_manifest.sdn"
     val dispatch_sdn_path = "{mir_queue}/unit_offload_dispatch.sdn"
     val receipt_sdn_path = "{mir_queue}/unit_offload_receipt.sdn"
+    val no_units: [text] = []
+    # Without a dirty module and without that ledger the workers walk all units.
+    val dirty_list: [text]? = if link_only: Some(no_units) elif dirty_scope_modules == 0: None else: Some(unified_prep.dirty_paths)
     val (_unit_manifest, dispatch_plan) = _native_build_build_unit_inventory_and_dispatch_impl_v1(
         args, source_root, snapshot_root, selected_scope_paths, selected_source_digests,
         selected_inventory_digest, frontend_tldr_root, hir_queue,
-        unified_prep.dirty_paths, manifest_sdn_path, dispatch_sdn_path, true)
+        dirty_list, manifest_sdn_path, dispatch_sdn_path, true)
     val dominant_class = if dispatch_plan.pure_ordinary_count > 0 and
             dispatch_plan.macro_barrier_count == 0 and
             dispatch_plan.aop_weave_count == 0 and
@@ -4124,7 +4135,11 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val inline_pool_env = env_get(ONE_WORKER_INLINE_POOL_ENV) ?? ""
     # The pool exports its admitted worker count under this name.
     val old_live_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
-    val run = if one_worker_inline_pool_selected(parallel, inline_pool_env):
+    val run = if link_only:
+        print "[file-worker] all {reused} modules reused; no worker started, link only"
+        LedgerShardRunV1(code: 0, failed_modules: 0, total_claims: reused, blocked_reason: "",
+            all_stopped: true, refused_before_spawn: false)
+    elif one_worker_inline_pool_selected(parallel, inline_pool_env):
         run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)
     else:
         run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
