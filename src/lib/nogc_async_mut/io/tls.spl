@@ -30,7 +30,7 @@ NUL-byte truncation inherent in strlen-based C string externs.
 |------|-------------|
 | tls_common.spl | Shared types, wire encoding helpers, TlsConfig/TlsSessionKeys/TlsHandshakeState |
 | tls_io.spl | IoDriver I/O primitives, record-layer wire builders, TCP SFFI |
-| tls_handshake.spl | perform_server_handshake + all helpers |
+| tls_handshake.spl | server_handshake, perform_server_handshake + all helpers |
 | tls.spl | AsyncTlsStream, AsyncTlsListener (this file) |
 """
 
@@ -54,7 +54,7 @@ use std.nogc_async_mut.io.tls_io.{
     tls_tcp_close,
     tls_tcp_set_nonblocking
 }
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
 use std.nogc_async_mut.io.tls12_gcm_record.{
     TLS12_GCM_MAX_RECORD_PAYLOAD,
     tls12_gcm_open_alert,
@@ -271,6 +271,8 @@ class AsyncTlsListener:
     tls_config: TlsConfig
     driver: IoDriver
     is_open: bool
+    # For all messages of one client together.
+    handshake_timeout_ms: i64
 
     static fn bind(driver: IoDriver, addr: text, config: TlsConfig) -> Result<AsyncTlsListener, IoError>:
         """Bind a TCP listener and prepare for TLS connections."""
@@ -285,7 +287,8 @@ class AsyncTlsListener:
             listener_fd: fd,
             tls_config: config,
             driver: driver,
-            is_open: true
+            is_open: true,
+            handshake_timeout_ms: TLS_HANDSHAKE_TIMEOUT_MS
         ))
 
     fn accept() -> Result<AsyncTlsStream, IoError>:
@@ -304,11 +307,7 @@ class AsyncTlsListener:
             return Err(IoError(kind: IoErrorKind.Other, message: "accept failed"))
         val client_fd = c.result
 
-        val hs_result = perform_server_handshake(
-            self.driver,
-            client_fd,
-            self.tls_config
-        )
+        val hs_result = server_handshake(client_fd, self.tls_config, self.handshake_timeout_ms)
         match hs_result:
             Ok(state): stream_after_handshake(self.driver, client_fd, state)
             Err(e):

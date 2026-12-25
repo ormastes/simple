@@ -66,7 +66,7 @@ use std.common.net.http_core.{path_is_safe}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
 use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
@@ -360,8 +360,9 @@ pub class Worker:
     pub(package) me handle_tls_accept(client_fd: i64, now: i64):
         """Perform TLS handshake on an accepted fd and dispatch by ALPN.
 
-        Uses perform_server_handshake from the TLS module to complete the
-        handshake synchronously. On success, stores session keys for
+        Uses server_handshake from the TLS module to complete the handshake
+        synchronously, within the read timeout and never longer than
+        TLS_HANDSHAKE_TIMEOUT_MS: the worker serves nobody meanwhile. On success, stores session keys for
         record-layer encrypt/decrypt, then dispatches via dispatch_by_alpn
         for HTTP/1.1 or HTTP/2. On failure, closes the fd.
 
@@ -371,10 +372,11 @@ pub class Worker:
         the connection to HTTP/1.1.
         """
         var cfg = self.tls_config
-        val hs_result = perform_server_handshake(
-            self.driver,
+        val limit = self.config.read_timeout_ms
+        val hs_result = server_handshake(
             client_fd,
-            cfg
+            cfg,
+            if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
         )
         match hs_result:
             Ok(state):

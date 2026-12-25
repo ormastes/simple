@@ -9,7 +9,8 @@ use std.spec
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_handshake, tls12_gcm_open_record, tls12_gcm_seal_handshake}
 use std.nogc_async_mut.io.tls_common.{TlsConfig, bytes_to_wire}
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake, server_handshake}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
 
@@ -62,6 +63,22 @@ describe "messages of a TLS 1.2 client":
         expect(answer_to(HELLO + EXCHANGE + CHANGE_CIPHER + record)).to_equal("failed to decrypt client Finished, alert 2 20")
         record[0] = 23
         expect(answer_to(HELLO + EXCHANGE + CHANGE_CIPHER + record)).to_equal("expected Finished record, alert 2 10")
+
+    it "come within one deadline for all of them":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val accepted = listener.accept().unwrap()
+        val config = TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+        # A part of the first message, and then nothing.
+        val _sent = peer.write_all(to_u8s(HELLO[0:20]))
+        val started = current_time_ms()
+        expect(server_handshake(accepted.fd, config, 300).is_err()).to_equal(true)
+        val waited = current_time_ms() - started
+        expect(waited).to_be_greater_than(250)
+        expect(waited).to_be_less_than(5000)
+        accepted.close()
+        peer.close()
+        listener.close()
 
 describe "the record of a Finished message":
     it "has the explicit nonce on the wire and the length of the plain text in its additional data":

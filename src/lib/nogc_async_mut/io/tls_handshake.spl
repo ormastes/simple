@@ -75,8 +75,28 @@ use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simple
 val PRE_MASTER_SECRET_LEN: i64 = 48
 val VERIFY_DATA_LEN: i64 = 12
 
+# One client may take this long for all its messages together.
+pub val TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10000
+
+# reason: the deadline is a plain number of milliseconds like every timeout of IoDriver
+# @allow(primitive_api)
+pub fn server_handshake(fd: i64, config: TlsConfig, timeout_ms: i64) -> Result<TlsHandshakeState, IoError>:
+    """`perform_server_handshake` with one deadline for all of it.
+
+    The handshake waits on a driver of its own: on a shared one it would take
+    the completions of other connections and lose them. The timer ends every
+    wait on that driver, however often the client sends a byte.
+    """
+    # ponytail: the caller waits for one client, at most `timeout_ms`; a
+    # handshake that gives control back between messages would remove that.
+    val driver = IoDriver.new()
+    val _deadline = driver.submit_timeout(timeout_ms)
+    val result = perform_server_handshake(driver, fd, config)
+    driver.close()
+    result
+
 fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Result<TlsHandshakeState, IoError>:
-    """Full TLS 1.2 server-side handshake."""
+    """Full TLS 1.2 server-side handshake. Nobody else may use `driver` meanwhile."""
     # --- 1. Receive ClientHello record ---
     val ch_record = read_tls_record(driver, fd)
     if ch_record.is_none():
