@@ -66,6 +66,11 @@ users belong in the proxy.
 An async handler needs a time limit of its own for what it waits for. The worker
 stops waiting for the handler after ten minutes and answers 503.
 
+Over HTTP/2 a handler can give 32 MiB in memory at most; the client gets 500
+above that. The size counts before compression, so a large text that would shrink
+is refused too. Serve larger answers from a file. A 503 does not say that nothing
+was done: the handler may have run, and its answer found no room.
+
 ## Specs (evidence)
 
 - `test/01_unit/lib/common/net/http_core_spec.spl` — core policy corpus.

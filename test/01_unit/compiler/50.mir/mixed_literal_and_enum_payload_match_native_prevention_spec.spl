@@ -1,0 +1,120 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for native mixed literal + enum-payload `match`
+
+Covers adjacent mixed-match shapes end-to-end natively:
+- all literal kinds (`nil`, `bool`, `i64`, negative `i64`, wide `i64`, `f64`, `text`)
+  interleaved with enum payload literals, enum payload bindings, and unit variants
+- kind isolation (`nil` != `0`, `true` != `1`, `1.0` != `1`, struct != `""`)
+- `Or` patterns and guarded arms in source order
+- two distinct enums qualified in one `match d[0]`
+- statically typed concrete enum scrutinee still rejects non-nil literal arms
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC =
+    "struct Pt:\n" +
+    "    x: i64\n" +
+    "enum V:\n" +
+    "    P(bool)\n" +
+    "    Q(i64)\n" +
+    "    U\n" +
+    "enum W:\n" +
+    "    Tag(text)\n" +
+    "fn all_kinds(d: list, flag: bool) -> text:\n" +
+    "    match d[0]:\n" +
+    "        case V.P(true): \"vp_true\"\n" +
+    "        case nil: \"nil\"\n" +
+    "        case true: \"true\"\n" +
+    "        case false: \"false\"\n" +
+    "        case -3: \"neg3\"\n" +
+    "        case 0 | 1 if flag: \"low_on\"\n" +
+    "        case 0 | 1: \"low_off\"\n" +
+    "        case 4611686018427387904: \"wide\"\n" +
+    "        case 1.5: \"f15\"\n" +
+    "        case \"\": \"empty\"\n" +
+    "        case \"ab\": \"ab\"\n" +
+    "        case V.Q(n) if n > 10: \"vq_big:\{n}\"\n" +
+    "        case V.Q(n): \"vq:\{n}\"\n" +
+    "        case V.U: \"vu\"\n" +
+    "        case W.Tag(s): \"w:\{s}\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main():\n" +
+    "    print all_kinds([V.P(true)], true)\n" +
+    "    print all_kinds([V.P(false)], true)\n" +
+    "    print all_kinds([nil], true)\n" +
+    "    print all_kinds([true], true)\n" +
+    "    print all_kinds([false], true)\n" +
+    "    print all_kinds([-3], true)\n" +
+    "    print all_kinds([0], true)\n" +
+    "    print all_kinds([1], false)\n" +
+    "    print all_kinds([4611686018427387904], true)\n" +
+    "    print all_kinds([1.0], true)\n" +
+    "    print all_kinds([1.5], true)\n" +
+    "    print all_kinds([\"\"], true)\n" +
+    "    print all_kinds([\"ab\"], true)\n" +
+    "    print all_kinds([Pt(x: 0)], true)\n" +
+    "    print all_kinds([V.Q(25)], true)\n" +
+    "    print all_kinds([V.Q(4)], true)\n" +
+    "    print all_kinds([V.U], true)\n" +
+    "    print all_kinds([W.Tag(\"ok\")], true)\n"
+
+val TYPED_ENUM_REJECT_SRC =
+    "enum V:\n" +
+    "    P(bool)\n" +
+    "    Q(i64)\n" +
+    "fn bad(v: V) -> i64:\n" +
+    "    match v:\n" +
+    "        case 1: 1\n" +
+    "        case V.Q(n): n\n" +
+    "        case _: 0\n"
+
+describe "native match with mixed literal and enum payload cases (prevention)":
+    if host_os() != "linux":
+        skip("handles interleaved literals, guards, or-arms, multi-enum, and kind isolation natively", "the link line uses Linux linker flags")
+    else:
+        it "handles interleaved literals, guards, or-arms, multi-enum, and kind isolation natively":
+            val expected =
+                "vp_true\n" +
+                "other\n" +
+                "nil\n" +
+                "true\n" +
+                "false\n" +
+                "neg3\n" +
+                "low_on\n" +
+                "low_off\n" +
+                "wide\n" +
+                "other\n" +
+                "f15\n" +
+                "empty\n" +
+                "ab\n" +
+                "other\n" +
+                "vq_big:25\n" +
+                "vq:4\n" +
+                "vu\n" +
+                "w:ok\n"
+            expect(native_program_output(PREVENTION_SRC, "mixed_lit_enum_prev")).to_equal(expected)
+
+    it "still refuses non-nil literal arms on a statically typed concrete enum subject":
+        val parsed = parse_full_frontend(TYPED_ENUM_REJECT_SRC, "typed_enum_lit_reject.spl", "typed_enum_lit_reject", Logger(level: 0))
+        var hl = HirLowering.with_filename("typed_enum_lit_reject.spl")
+        val hir = hl.lower_module(parsed)
+        var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val _mir = ml.lower_module(hir)
+        var saw_unsupported = false
+        for err in ml.errors:
+            if err.message.contains("enum match: unsupported arm pattern"):
+                saw_unsupported = true
+        expect(saw_unsupported).to_equal(true)

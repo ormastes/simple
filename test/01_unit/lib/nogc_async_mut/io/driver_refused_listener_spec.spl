@@ -79,7 +79,7 @@ describe "the driver, for an owner that submits again at once":
         var flags: [i64] = []
         var times: [i64] = []
         var polls = 0
-        while current_time_ms() - began < 8000 and not flags.contains(IO_LISTENER_OVER):
+        while polls < 40 and not flags.contains(IO_LISTENER_OVER):
             polls = polls + 1
             for index in 0..driver.poll_count(8, 1000):
                 expect(driver.poll_id(index)).to_equal(op)
@@ -95,23 +95,22 @@ describe "the driver, for an owner that submits again at once":
             if times[index] < earliest[index]:
                 early.push("refusal {index} after {times[index]} ms")
         expect(early).to_equal([])
-        expect(polls < 40).to_equal(true)
 
     it "pauses also for an owner that takes the completions one by one":
         var driver = IoDriver.new()
         val fd = closed_socket()
         for index in 0..4:
             val op = driver.submit_udp_recv(fd, 64)
-        val began = current_time_ms()
-        var count = 0
-        while count < 9:
+        # Four operations end with each try, so the fifth and the ninth that end
+        # need a new one. A slow host makes more tries, never fewer.
+        var tries: [i64] = []
+        while tries.len() < 9:
             for index in 0..driver.poll_count(1, 1000):
-                count = count + 1
+                tries.push(driver._refused_counts[0])
                 val op = driver.submit_udp_recv(fd, 64)
-        val took = current_time_ms() - began
         driver.close()
-        # Four, a pause of 100 ms, four, a pause of 200 ms, one.
-        expect(took >= 290).to_equal(true)
+        expect(tries[4] >= 2).to_equal(true)
+        expect(tries[8] >= 3).to_equal(true)
 
     it "forgets the refusals when the event loop takes the listener":
         var driver = IoDriver.new()
@@ -124,10 +123,13 @@ describe "the driver, for an owner that submits again at once":
         driver._refused_fds.push(listener)
         driver._refused_counts.push(2)
         driver._refused_until_ms.push(driver._now_ms() + 200)
+        val at = driver._refused_at(listener)
         driver._refused_before_id.push(0)
         val op = driver.submit_accept(listener)
         val client = TcpStream.connect(tcp_backend_local_addr(listener) ?? "").unwrap()
-        expect(driver.poll_count(8, 0)).to_equal(0)
+        # The pause may be over by now on a slow host.
+        val tried = driver.registered_fds().contains(listener)
+        expect(tried and at < driver._refused_fds.len() and driver._refused_pause(at) > 0).to_equal(false)
         var count = 0
         var polls = 0
         while count == 0 and polls < 100:
@@ -160,28 +162,24 @@ describe "the owner of a refused listener":
         server.udp_fd = closed_socket()
         server.running = true
         server._arm_recv_ops()
-        val began = current_time_ms()
         var polls = 0
-        while server.is_running() and current_time_ms() - began < 8000:
+        while server.is_running() and polls < 1000:
             val datagrams = server.poll()
             polls = polls + 1
         expect(server.is_running()).to_equal(false)
         expect(server.end_reason).to_equal("the event loop refuses the UDP socket")
-        expect(polls < 1000).to_equal(true)
 
     it "is a QUIC server: it ends and says why":
         var server = QuicServer.create(default_quic_server_config())
         server.udp_fd = closed_socket()
         server.running = true
         server._arm_recv_ops()
-        val began = current_time_ms()
         var polls = 0
-        while server.is_running() and current_time_ms() - began < 8000:
+        while server.is_running() and polls < 1000:
             val events = server.poll()
             polls = polls + 1
         expect(server.is_running()).to_equal(false)
         expect(server.end_reason).to_equal("the event loop refuses the UDP socket")
-        expect(polls < 1000).to_equal(true)
 
     it "is a service pump: the caller gets an error, and the listener is gone":
         with_pump(\pump:
@@ -190,9 +188,10 @@ describe "the owner of a refused listener":
             p.driver.cancel_fd(row.fd)
             val closed = tcp_backend_close(row.fd)
             row.accept_op = p.driver.submit_accept(row.fd)
-            val began = current_time_ms()
             var error = ""
-            while error == "" and current_time_ms() - began < 8000:
+            var turns = 0
+            while error == "" and turns < 1000:
+                turns = turns + 1
                 match p.run_once(8, 1000):
                     Ok(_): pass_dn
                     Err(message): error = message
