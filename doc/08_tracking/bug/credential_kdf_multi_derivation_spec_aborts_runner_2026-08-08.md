@@ -1,6 +1,6 @@
 # A spec doing several bcrypt KDF derivations aborts the test child with rc=255 and NO verdict
 
-**Status:** VERIFICATION PENDING — seed passes multi-derivation & bounded-run specs, but Stage-3 `simple-p3` lacks `test` CLI (`CORE-E-OPTIONAL-TOOL`) and compiled native 10x KDF ELF retains `23,151,648 KiB` Max RSS (`carbon-p2w6`, 2026-12-18).
+**Status:** OPEN, reopened 2026-12-25: one compiled derivation still peaks at 2.3 GB (Stage 2 from 52511d7e419). The seed runs pass.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 - **Filed:** 2026-08-08
