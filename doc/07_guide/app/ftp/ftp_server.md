@@ -47,9 +47,10 @@ tls:
   (behind the same NAT, or on the same computer) can take that connection first.
 - Not released for SimpleOS disks yet: replacing a file by a rename needs the
   atomic replace of the FAT32 library.
-- `limits.max_send_queue_bytes` has no effect: ftpd sets it to 128 KiB:
+- `limits.max_send_queue_bytes` is 131072 when it is not set, and less is refused:
   a piece of a file or listing (at most 64 KiB) and the replies to a burst of
-  commands. Every connection has one.
+  commands. Every connection has one, so the value costs memory per connection.
+  The start log names the limits in effect.
 - Failed logins slow an address and a name down, and lock an address after ten:
   a login that is locked or has to wait more than 5 s gets 421 without a check. The client reads "Too many
   logins" as on a full server; the audit log has `too many failed logins` for the
