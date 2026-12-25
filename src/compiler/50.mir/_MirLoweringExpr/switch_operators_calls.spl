@@ -13544,13 +13544,14 @@ impl MirLowering:
         # too: a loop, index, keys() or split() text is a raw char* (see
         # direct_tagged_text_indices), and only the adapter's direct call tags
         # it. A function whose result is `any` is adapted only where the slot's
-        # result is a number or a bool, which the adapter decodes (without it an
-        # f64 result is read wrong in LLVM code); in every other slot it is
-        # handed over as it is, as before the result was looked at.
+        # result is an integer or a bool, which the adapter decodes. In every
+        # other slot it is handed over as it is. That includes f64: the function
+        # boxes a float as its last step, the caller still finds the number in
+        # the float register, and a decoding adapter doubled the cost of a call.
         var needs_adapt = false
         if actual_ret.kind == HirTypeKind.Any:
             match self.callable_slot_result_type_v1(expected_fn_type).kind:
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: needs_adapt = true
+                case HirTypeKind.Int(_, _) | HirTypeKind.Bool: needs_adapt = true
                 case _: return None
         var pi = 0
         while pi < expected_params.len():
@@ -13574,14 +13575,11 @@ impl MirLowering:
         self.lower_lambda_value_for_type(adapter, Some(expected_fn_type), false, [], None, false, -1, actual_ret.kind == HirTypeKind.Any)
 
     me decode_any_result_word_v1(word: LocalId, target: MirType) -> LocalId:
-        """The number or bool in the word a function with an `any` result gave
+        """The integer or bool in the word a function with an `any` result gave
         to its adapter for a typed function slot. Nothing stops here: such a
-        function may return anything and the caller may ignore it. A float keeps
-        the decode every lambda result has. An immediate
+        function may return anything and the caller may ignore it. An immediate
         integer is shifted in line; a wide-integer box is read by
         decode_runtime_value, which leaves every other heap word as it is."""
-        if target.kind == MirTypeKind.F64 or target.kind == MirTypeKind.F32:
-            return self.decode_erased_word_v1(self.option_scalar_payload_of(word), target, true)
         if target.kind != MirTypeKind.I64:
             return self.decode_runtime_value(word, target)
         var b = self.builder
