@@ -1,0 +1,128 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Result type of a function that returns a tuple and writes no type
+
+`fn pair(name: text, n: i64): (name, n)` returns `(text, i64)` when the type of every element
+is known where the function is declared: a literal, a typed parameter, a binding with a type
+or a typed initializer, a cast, arithmetic on typed parameters. One unknown element keeps the
+dynamic result and the warning W-RET-INFER-001. With `return (a, b)` in the body, every return
+and the tail have to give the same tuple type, else the function keeps the result it had
+(the error "untyped function returns a value").
+Bug: `native_undeclared_return_tuple_shifted_2026-12-24`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{ParserFunction}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering._Items.module_callable_types.*
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn tags(ts: [HirType]) -> text:
+    var parts: [text] = []
+    for t in ts:
+        parts.push(tag(t))
+    parts.join(",")
+
+fn tag(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Unit: "unit"
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Tuple(elements): "(" + tags(elements) + ")"
+        case HirTypeKind.Optional(inner): tag(inner) + "?"
+        case HirTypeKind.Array(element, _): "[" + tag(element) + "]"
+        case _: "other"
+
+var CASES: Dict<text, ParserFunction> = {}
+
+fn pf(name: text) -> ParserFunction:
+    # One parse for the whole file, as in module_callable_types_scan_mcdc_spec.
+    if CASES.len() == 0:
+        val m = parse_full_frontend(file_read("test/fixtures/compiler/undeclared_tuple_return/hir_cases.spl"),
+            "testdata/undeclared_tuple_return_cases.spl", "undeclared_tuple_return_cases", Logger(level: 0))
+        CASES = m.functions
+    CASES[name]
+
+# Inferred result of `name`; "!" marks the error for an untyped value return,
+# "~" the warning W-RET-INFER-001.
+fn infer(name: text) -> text:
+    var l = hirlowering_for_module("cases.spl", ModuleSurfacesByName.empty())
+    var out = tag(l.infer_untyped_return_type(pf(name)))
+    for e in l.errors:
+        if e.message.contains("untyped function returns a value"):
+            out = out + "!"
+    for w in l.warnings:
+        if w.message.contains("W-RET-INFER-001"):
+            out = out + "~"
+    out
+
+describe "Result type of an untyped function that returns a tuple":
+    it "is the tuple of the element types when the tail is a literal of known elements":
+        step("Infer the functions t_*")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(infer("t_ints")).to_equal("(i64,i64)")
+        expect(infer("t_mixed")).to_equal("(text,i64,f64,bool)")
+        expect(infer("t_wide")).to_equal("(u64,i8)")
+        expect(infer("t_opt")).to_equal("(i64?,[text])")
+        expect(infer("t_nested")).to_equal("((i64,text),f64)")
+        expect(infer("t_lits")).to_equal("(text,i64,f64,bool)")
+        expect(infer("t_bound")).to_equal("(text,i64,i64)")
+        expect(infer("t_cast")).to_equal("(f64,u8)")
+        expect(infer("t_unit")).to_equal("unit")
+
+    it "stays dynamic, with the warning, when one element type is unknown":
+        step("Infer the functions u_*")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(infer("u_nil")).to_equal("any~")
+        expect(infer("u_call")).to_equal("any~")
+        expect(infer("u_empty_list")).to_equal("any~")
+        expect(infer("u_rebound")).to_equal("any~")
+        expect(infer("u_rebound_operand")).to_equal("any~")
+        expect(infer("u_destructured")).to_equal("any~")
+        expect(infer("u_any")).to_equal("any~")
+
+    it "is the tuple when every return and the tail give the same type":
+        step("Infer the functions with `return (a, b)`")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(infer("r_same")).to_equal("(text,i64)")
+        expect(infer("r_only")).to_equal("(text,i64,bool)")
+        expect(infer("r_recursive")).to_equal("(text,i64)")
+        expect(infer("r_in_match")).to_equal("(i64,text)")
+
+    it "keeps the error when the returns disagree or a name is bound again":
+        step("Infer the functions that have no one tuple type")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(infer("r_differ")).to_equal("unit!")
+        expect(infer("r_differ_arity")).to_equal("unit!")
+        expect(infer("r_and_scalar")).to_equal("unit!")
+        expect(infer("r_other_tail")).to_equal("unit!")
+        expect(infer("r_local")).to_equal("unit!")
+        expect(infer("r_shadow_val")).to_equal("unit!")
+        expect(infer("r_shadow_operand")).to_equal("unit!")
+        expect(infer("r_shadow_loop")).to_equal("unit!")
+        expect(infer("r_shadow_match")).to_equal("unit!")
+
+    it "leaves the bootstrap route as it was":
+        step("Infer under SIMPLE_BOOTSTRAP=1")
+        rt_env_set("SIMPLE_BOOTSTRAP", "1")
+        val tail = infer("t_ints")
+        val early = infer("r_same")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(tail).to_equal("any~")
+        expect(early).to_equal("any")
