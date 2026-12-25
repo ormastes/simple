@@ -39,6 +39,8 @@ done
 if [ -n "$src" ]; then
   { sed -n 1,3p "$0"; printf 'echo "%s"\n' "$(sed -n 's/.*print "\(.*\)"/\1/p' "$src")"; } > "$out"
 else
+  # Case 7: the toolchain loses its DLL while the next phase is built.
+  [ -z "${FX_DROP:-}" ] || rm -f "$FX_DROP"
   cp "$0" "$out"
 fi
 chmod +x "$out"
@@ -111,7 +113,7 @@ ladder || fail "re-emit refused a complete handoff"
 same "$handoff/libunwind.dll" "$work/out/windows-x86_64-p4"
 ok
 
-# 4. Where the DLL comes from: SIMPLE_LLVM_MINGW_ROOT, else the pinned install;
+# 4. Where the DLL comes from: SIMPLE_LLVM_MINGW_ROOT, else SIMPLE_MINGW_ROOT, else the pinned install;
 #    the target directory before the host's bin/; never PATH.
 place() { # <binary>
   rm -rf "$fx/placed" && mkdir "$fx/placed" && cp "$1" "$fx/placed/simple.exe"
@@ -131,11 +133,18 @@ mkdir -p "$fx/own/bin"
 printf 'own\n' > "$fx/own/bin/libunwind.dll"
 place "$fx/simple.exe" || fail "SIMPLE_LLVM_MINGW_ROOT not accepted"
 same "$fx/own/bin/libunwind.dll" "$fx/placed"
+SIMPLE_MINGW_ROOT=$fx/none
+export SIMPLE_MINGW_ROOT
+place "$fx/simple.exe" || fail "SIMPLE_LLVM_MINGW_ROOT does not come before SIMPLE_MINGW_ROOT"
+unset SIMPLE_LLVM_MINGW_ROOT
+SIMPLE_MINGW_ROOT=$fx/own
+place "$fx/simple.exe" || fail "SIMPLE_MINGW_ROOT not accepted"
+same "$fx/own/bin/libunwind.dll" "$fx/placed"
 ok
 
 # 5. Without a toolchain a binary that imports it is refused, with the directories
 #    tried; one that does not, or of another platform, passes and gets no DLL.
-unset SIMPLE_LLVM_MINGW_ROOT
+unset SIMPLE_MINGW_ROOT
 SIMPLE_TOOLCHAINS_ROOT=$fx/none
 if place "$fx/simple.exe"; then fail "accepted without a toolchain: $(cat "$fx/placed/libunwind.dll")"; fi
 grep -Fq "$fx/none/${pinned##*/}/x86_64-w64-mingw32/bin" "$fx/log" || fail "refusal does not name the pinned directories"
@@ -165,6 +174,32 @@ if sh "$repo/scripts/bootstrap/lib/place-libunwind.shs" "$fx/absent.exe" > "$fx/
   fail "a missing binary was accepted"
 fi
 grep -Fq "cannot read $fx/absent.exe" "$fx/log" || fail "the refusal does not name the missing binary"
+ok
+
+# 7. A build that works but gets no DLL is reported as that, without a word about the Rust seed.
+rm -rf "$work/build" "$work/out" "$work/in"
+handoff=$work/in/windows-x86_64-p1
+mkdir -p "$handoff"
+cp "$fx/simple.exe" "$handoff/simple.exe"
+echo 1 > "$handoff/PHASE"
+printf 'handed-over\n' > "$handoff/libunwind.dll"
+export SIMPLE_LLVM_MINGW_ROOT="$fx/own" FX_DROP="$fx/own/bin/libunwind.dll"
+if ladder; then fail "climbed without a toolchain that has libunwind.dll"; fi
+grep -Fq "Phase 2 was built, but libunwind.dll could not be placed" "$fx/log" || fail "the report does not name the placement"
+if grep -Fq "Rust seed" "$fx/log"; then fail "a failed placement is reported as a fallback to the Rust seed"; fi
+ok
+
+# 8. The Rust seed and the two --version checks need a cargo build or Windows, so
+#    only their order in the scripts is checked: the DLL first, then the first start.
+before() { # <script> <placement> <first start>
+  placed=$(grep -nF -- "$2" "$repo/scripts/bootstrap/$1" | head -1 | cut -d: -f1)
+  started=$(grep -nF -- "$3" "$repo/scripts/bootstrap/$1" | head -1 | cut -d: -f1)
+  [ "${placed:-0}" -gt 0 ] && [ "${started:-0}" -gt 0 ] || fail "$1 has no '$2' or no '$3'"
+  [ "$placed" -lt "$started" ] || fail "$1 starts '$3' (line $started) before '$2' (line $placed)"
+}
+before phase-ladder-step.shs 'place_libunwind "src/compiler_rust/target/bootstrap/simple$exe"' 'sh scripts/check/check-bootstrap-preflight.shs'
+before phase-ladder-step.shs 'place_libunwind "$bin"' '"./$bin" --version'
+before build-next-phase-ci.shs 'place-libunwind.shs "$out"' '"./$out" --version'
 ok
 
 echo "PASS — $checked phase-ladder libunwind.dll case(s) checked (fixtures only, nothing ran on Windows)"
