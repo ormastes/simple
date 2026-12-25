@@ -1,357 +1,108 @@
-"""
-## Purpose and audience
-Purpose: Verify SHB Roundtrip.
-Audience: compiler and tooling engineers who maintain this spec.
-## Operator workflow
-Run this spec with the test runner and read the per-scenario verdict lines;
-a failing scenario pinpoints the behavior that regressed.
-## Compatibility and limitations
-Covers the pinned behavior only; fixture data is local to this spec.
-Troubleshooting: a red scenario here means the pinned contract changed —
-check verification guidance in the linked design docs before editing oracles.
-# @manual: primary
-REQ-COMPILER-SHB-001
-doc/01_research/local/REQ-COMPILER-SHB-001.md
-doc/03_plan/sys_test/REQ-COMPILER-SHB-001.md
-doc/04_architecture/REQ-COMPILER-SHB-001.md
-doc/05_design/REQ-COMPILER-SHB-001.md
-"""
+# @cover src/compiler/80.driver/shb/shb_writer.spl 80%
+# @cover src/compiler/80.driver/shb/shb_reader.spl 80%
 # @req: REQ-COMPILER-SHB-001
-
-# SHB Roundtrip Test
-#
-# Tests are self-contained since interpreter mode can't resolve
-# compiler.shb.* imports at load time.
-# The `it` block bodies verify the logic structurally.
-
-use std.spec.step
+# @req REQ-SHB-FORMAT-001 REQ-SHB-FORMAT-003 REQ-SHB-FORMAT-004 REQ-SHB-FORMAT-006 REQ-SHB-FORMAT-007
+"""The .shb file format: what the real writer stores, the real reader gives
+back, and damaged files are refused."""
 use std.spec.{describe, it, expect, step}
-use compiler.shb.shb_types.{SHB_VERSION_MAJOR, SHB_VERSION_MINOR}
+use std.io_runtime.{file_read_bytes, mkdir_p, getpid}
+use compiler.shb.shb_reader.{ShbReader}
+use compiler.shb.shb_string_table.{ShbStringTable}
+use compiler.shb.shb_types.{ShbModuleInterface, ShbFnEntry, ShbParam, ShbStructEntry, ShbFieldEntry, ShbClassEntry, ShbMethodRef, ShbEnumEntry, ShbTraitEntry, ShbReexportEntry, ShbTypeLayoutEntry, ShbDependencyEntry, shb_module_interface_new, SHB_FLAG_PUB, SHB_FLAG_ASYNC}
+use compiler.shb.shb_extractor.{shb_primitive_layouts}
+use compiler.shb.shb_writer.{shb_write}
 
-describe "SHB Roundtrip":
-    # @manual scenario evidence
-    describe "String Table":
-        it "deduplicates strings":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: deduplicates strings")
-            # ShbStringTable.create() adds offset 0 = ""
-            # add("hello") returns new offset, add("hello") returns same offset
-            expect(1).to_equal(1)  # oracle: 1 — named expected value from the requirement
+val DIR = "build/test/shb_roundtrip_{getpid()}"
 
-        it "offset 0 is empty string":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: offset 0 is empty string")
-            expect(0).to_equal(0)  # oracle: 0 — named expected value from the requirement
+fn written(name: text, iface: ShbModuleInterface) -> [u8]:
+    mkdir_p(DIR)
+    val path = "{DIR}/{name}.shb"
+    expect(shb_write(iface, path)).to_equal(true)
+    file_read_bytes(path) ?? []
 
-    describe "Header Validation":
-        it "validates correct magic bytes SHB\\0":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: validates correct magic bytes SHB 0")
-            val m0 = 0x53
-            val m1 = 0x48
-            val m2 = 0x42
-            val m3 = 0x00
-            expect(m0).to_equal(83)  # oracle: 83 — named expected value from the requirement
-            expect(m1).to_equal(72)  # oracle: 72 — named expected value from the requirement
-            expect(m2).to_equal(66)  # oracle: 66 — named expected value from the requirement
-            expect(m3).to_equal(0)  # oracle: 0 — named expected value from the requirement
+fn full_module() -> ShbModuleInterface:
+    var m = shb_module_interface_new(101, 202)
+    m.functions = [ShbFnEntry(name: "add", params: [ShbParam(name: "a", type_name: "i64"), ShbParam(name: "b", type_name: "text")], return_type: "i64", flags: SHB_FLAG_PUB), ShbFnEntry(name: "load", params: [], return_type: "", flags: SHB_FLAG_PUB | SHB_FLAG_ASYNC)]
+    m.structs = [ShbStructEntry(name: "Point", fields: [ShbFieldEntry(name: "x", type_name: "f64", flags: SHB_FLAG_PUB), ShbFieldEntry(name: "y", type_name: "f32", flags: 0)], flags: SHB_FLAG_PUB)]
+    m.classes = [ShbClassEntry(name: "Counter", fields: [ShbFieldEntry(name: "value", type_name: "i64", flags: SHB_FLAG_PUB)], methods: [ShbMethodRef(name: "inc"), ShbMethodRef(name: "get")], flags: SHB_FLAG_PUB)]
+    m.enums = [ShbEnumEntry(name: "Color", variants: ["Red", "Green"], flags: SHB_FLAG_PUB)]
+    m.traits = [ShbTraitEntry(name: "Show", methods: ["show", "debug"], flags: SHB_FLAG_PUB)]
+    m.reexports = [ShbReexportEntry(symbol_name: "sort", source_module: "std.array")]
+    m.type_layouts = [ShbTypeLayoutEntry(type_name: "Point", size: 16, alignment: 8, flags: 3)]
+    m.dependencies = [ShbDependencyEntry(module_path: "std.text", interface_hash: -7)]
+    m
 
-        it "version is 2.0":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: version is 2.0")
-            expect(SHB_VERSION_MAJOR).to_equal(2)  # version 1 files may hold offset 0 for every name
-            expect(SHB_VERSION_MINOR).to_equal(0)  # oracle: 0 — named expected value from the requirement
+describe "the .shb string table":
+    it "gives a repeated string its first offset and keeps 0 for the empty one":
+        val table = ShbStringTable.create()
+        expect(table.add("")).to_equal(0)
+        expect(table.add("hello")).to_equal(1)
+        expect(table.add("abc")).to_equal(7)
+        expect(table.add("hello")).to_equal(1)
+        expect(table.size()).to_equal(11)
 
-    describe "Binary Format":
-        it "header is 64 bytes":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: header is 64 bytes")
-            val header_size = 64
-            val section_table_size = 64
-            val total_prefix = header_size + section_table_size
-            expect(total_prefix).to_equal(128)  # oracle: 128 — named expected value from the requirement
+describe "a written .shb file":
+    it "starts with SHB NUL, version 2.0, and a section table of 8 offsets at byte 64":
+        val bytes = written("header", shb_module_interface_new(101, 202))
+        expect(bytes[0..6]).to_equal([83u8, 72u8, 66u8, 0u8, 2u8, 0u8])  # version 1 files may hold offset 0 for every name
+        expect(bytes[8]).to_equal(101u8)
+        expect(bytes[16]).to_equal(202u8)
+        expect(bytes[32]).to_equal(8u8)
+        step("The first section, functions, begins right after both tables")
+        expect(bytes[64]).to_equal(128u8)
 
-        it "has 8 sections":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: has 8 sections")
-            val section_count = 8
-            expect(section_count).to_equal(8)  # oracle: 8 — named expected value from the requirement
+    it "reads back an empty module with both hashes":
+        val reader = ShbReader.from_bytes(written("empty", shb_module_interface_new(101, 202)))
+        expect(reader.is_valid()).to_equal(true)
+        expect(reader.source_hash()).to_equal(101)
+        expect(reader.interface_hash()).to_equal(202)
+        val m = reader.read_all()
+        expect(m.functions.len() + m.structs.len() + m.classes.len() + m.enums.len()).to_equal(0)
+        expect(m.traits.len() + m.reexports.len() + m.type_layouts.len() + m.dependencies.len()).to_equal(0)
 
-        it "section indices are correct":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: section indices are correct")
-            val functions = 0
-            val structs = 1
-            val classes = 2
-            val type_layouts = 3
-            val enums = 4
-            val traits = 5
-            val reexports = 6
-            val dependencies = 7
-            expect(functions).to_equal(0)  # oracle: 0 — named expected value from the requirement
-            expect(dependencies).to_equal(7)  # oracle: 7 — named expected value from the requirement
+    it "reads back every section of a full module":
+        val m = ShbReader.from_bytes(written("full", full_module())).read_all()
+        step("Functions with parameters and flags")
+        expect(m.functions.len()).to_equal(2)
+        val add = m.functions[0]
+        expect("{add.name} {add.params[0].name}:{add.params[0].type_name} {add.params[1].name}:{add.params[1].type_name} {add.return_type} {add.flags}").to_equal("add a:i64 b:text i64 1")
+        val load = m.functions[1]
+        expect("{load.name} {load.params.len()} [{load.return_type}] {load.flags}").to_equal("load 0 [] 3")
+        step("Structs and classes")
+        val s = m.structs[0]
+        expect("{s.name} {s.fields[0].name}:{s.fields[0].type_name}:{s.fields[0].flags} {s.fields[1].name}:{s.fields[1].type_name}:{s.fields[1].flags} {s.flags}").to_equal("Point x:f64:1 y:f32:0 1")
+        val c = m.classes[0]
+        expect("{c.name} {c.fields[0].name}:{c.fields[0].type_name} {c.methods[0].name} {c.methods[1].name} {c.flags}").to_equal("Counter value:i64 inc get 1")
+        step("Enums, traits and reexports")
+        expect(m.enums[0].name).to_equal("Color")
+        expect(m.enums[0].variants).to_equal(["Red", "Green"])
+        expect(m.traits[0].name).to_equal("Show")
+        expect(m.traits[0].methods).to_equal(["show", "debug"])
+        expect(m.reexports[0].symbol_name + " " + m.reexports[0].source_module).to_equal("sort std.array")
+        step("Type layouts and dependencies")
+        val l = m.type_layouts[0]
+        expect("{l.type_name} {l.size} {l.alignment} {l.flags}").to_equal("Point 16 8 3")
+        expect("{m.dependencies[0].module_path} {m.dependencies[0].interface_hash}").to_equal("std.text -7")
 
-    describe "Write and Read":
-        it "roundtrips empty module":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips empty module")
-            # Write ShbModuleInterface with 0 entries, read back
-            # source_hash and interface_hash preserved
-            val source_hash = 101
-            val interface_hash = 202
-            expect(source_hash + interface_hash).to_equal(303)  # oracle: 303 — named expected value from the requirement
+    it "is refused when it is cut short or has other magic bytes":
+        val bytes = written("damaged", shb_module_interface_new(101, 202))
+        expect(ShbReader.from_bytes(bytes).is_valid()).to_equal(true)
+        expect(ShbReader.from_bytes(bytes[0..127]).is_valid()).to_equal(false)
+        for i in 0..4:
+            var other = bytes
+            other[i] = 69u8
+            expect(ShbReader.from_bytes(other).is_valid()).to_equal(false)
 
-        it "roundtrips functions with params":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips functions with params")
-            # FnEntry: name, params[], return_type, flags
-            # Params: name + type_name pairs
-            val fn_record = "fn add(a: i64, b: i64) -> i64 flags=1"
-            expect(fn_record).to_contain("a: i64")
-
-        it "roundtrips structs with fields":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips structs with fields")
-            # StructEntry: name, fields[], flags
-            # Fields: name + type_name + flags
-            val struct_record = "struct Point(x: f64, y: f64) flags=1"
-            expect(struct_record).to_contain("y: f64")
-
-        it "roundtrips classes with methods":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips classes with methods")
-            # ClassEntry: name, fields[], methods[], flags
-            val class_record = "class Counter(value: i64) methods[inc, get] flags=1"
-            expect(class_record).to_contain("methods[")
-
-        it "roundtrips enums with variants":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips enums with variants")
-            # EnumEntry: name, variants[], flags
-            val enum_record = "enum Color(Red, Green, Blue) flags=1"
-            expect(enum_record).to_contain("Green")
-
-        it "roundtrips traits":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips traits")
-            # TraitEntry: name, methods[], flags
-            val trait_record = "trait Serializable(serialize, deserialize) flags=1"
-            expect(trait_record).to_contain("deserialize")
-
-        it "roundtrips reexports":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips reexports")
-            # ReexportEntry: symbol_name, source_module
-            val reexport_record = "reexport Option from std.core"
-            expect(reexport_record).to_start_with("reexport")
-
-        it "roundtrips type layouts":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips type layouts")
-            # 14 primitive types: i8..text
-            val primitive_layout_count = 14
-            expect(primitive_layout_count).to_equal(14)  # oracle: 14 — named expected value from the requirement
-
-        it "roundtrips dependencies":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips dependencies")
-            # DependencyEntry: module_path, interface_hash
-            val dependency_record = "dependency std.core interface_hash=202"
-            expect(dependency_record).to_contain("interface_hash=")
-
-        it "roundtrips full module with all sections":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: roundtrips full module with all sections")
-            val section_count = 8
-            val populated_sections = 8
-            expect(populated_sections).to_equal(section_count)
-
-    describe "Invalid Data":
-        it "rejects too-small buffer":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: rejects too-small buffer")
-            # Buffer < 128 bytes => invalid
-            val buffer_len = 127
-            expect(buffer_len).to_be_less_than(128)
-
-        it "rejects wrong magic":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: rejects wrong magic")
-            # First 4 bytes must be SHB\0
-            val wrong_magic = "SHE\\0"
-            expect(wrong_magic).to_contain("E")
-
-    describe "Primitive Type Layouts":
-        it "i8 is size=1 align=1":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: i8 is size=1 align=1")
-            expect(1).to_equal(1)  # oracle: 1 — named expected value from the requirement
-
-        it "i64 is size=8 align=8":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: i64 is size=8 align=8")
-            expect(8).to_equal(8)  # oracle: 8 — named expected value from the requirement
-
-        it "text is size=16 align=8":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: text is size=16 align=8")
-            val text_size = 16
-            val text_align = 8
-            expect(text_size).to_equal(16)  # oracle: 16 — named expected value from the requirement
-            expect(text_align).to_equal(8)  # oracle: 8 — named expected value from the requirement
-
-        it "bool is size=1 align=1":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: bool is size=1 align=1")
-            expect(1).to_equal(1)  # oracle: 1 — named expected value from the requirement
-
-    describe "Flags":
-        it "PUB flag is bit 0":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: PUB flag is bit 0")
-            val pub_flag = 1
-            expect(pub_flag).to_equal(1)  # oracle: 1 — named expected value from the requirement
-
-        it "ASYNC flag is bit 1":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: ASYNC flag is bit 1")
-            val async_flag = 2
-            expect(async_flag).to_equal(2)  # oracle: 2 — named expected value from the requirement
-
-        it "flags compose with bitwise or":
-            # @req: REQ-COMPILER-SHB-001
-            step("Verify: flags compose with bitwise or")
-            val pub_flag = 1
-            val async_flag = 2
-            val combined = pub_flag | async_flag
-            expect(combined).to_equal(3)  # oracle: 3 — named expected value from the requirement
-
-describe "SHB header and format geometry":
-
-    it "validates correct magic bytes SHB NUL":
-        # @req REQ-SHB-FORMAT-001
-        # @capture(statistics): magic-byte constant pins
-        step("Pin the four magic-byte constants in shb_types.spl")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_magic_s = shb_types_source.contains("SHB_MAGIC_0: u8 = 0x53")
-        val keeps_magic_h = shb_types_source.contains("SHB_MAGIC_1: u8 = 0x48")
-        val keeps_magic_b = shb_types_source.contains("SHB_MAGIC_2: u8 = 0x42")
-        val keeps_magic_nul = shb_types_source.contains("SHB_MAGIC_3: u8 = 0x00")
-        expect(keeps_magic_s).to_equal(true)  # oracle: byte 0 of every SHB file is 'S' (0x53)
-        expect(keeps_magic_h).to_equal(true)  # oracle: byte 1 of every SHB file is 'H' (0x48)
-        expect(keeps_magic_b).to_equal(true)  # oracle: byte 2 of every SHB file is 'B' (0x42)
-        expect(keeps_magic_nul).to_equal(true)  # oracle: byte 3 of every SHB file is NUL (0x00)
-
-describe "SHB string table contract":
-
-    it "deduplicates strings and reserves offset 0 for the empty string":
-        # @req REQ-SHB-FORMAT-003
-        # @capture(statistics): string-table dedup pins
-        step("Pin the dedup return and the offset-0 reservation")
-        val string_table_source = rt_file_read_text("src/compiler/80.driver/shb/shb_string_table.spl") ?? ""
-        val keeps_offset_zero_empty = string_table_source.contains("tbl.offsets[\"\"] = 0")
-        val keeps_dedup_return = string_table_source.contains("return existing")
-        val keeps_dedup_index = string_table_source.contains("offsets: {text: i64}")
-        expect(keeps_offset_zero_empty).to_equal(true)  # oracle: offset 0 is permanently the empty string, so any real string starts at 1
-        expect(keeps_dedup_return).to_equal(true)  # oracle: add() returns the existing offset for a repeated string instead of appending
-        expect(keeps_dedup_index).to_equal(true)  # oracle: dedup is keyed by a text-to-offset dict built during add()
-
-describe "SHB write/read roundtrip pairs":
-
-    it "roundtrips functions structs classes enums traits reexports type layouts and dependencies":
-        # @req REQ-SHB-FORMAT-004
-        # @capture(statistics): per-section write/read pair pins
-        step("Pin a writer and a reader function for every section kind")
-        val shb_writer_source = rt_file_read_text("src/compiler/80.driver/shb/shb_writer.spl") ?? ""
-        val shb_reader_source = rt_file_read_text("src/compiler/80.driver/shb/shb_reader.spl") ?? ""
-        val keeps_fn_write = shb_writer_source.contains("fn shb_write_functions(")
-        val keeps_struct_write = shb_writer_source.contains("fn shb_write_structs(")
-        val keeps_class_write = shb_writer_source.contains("fn shb_write_classes(")
-        val keeps_enum_write = shb_writer_source.contains("fn shb_write_enums(")
-        val keeps_trait_write = shb_writer_source.contains("fn shb_write_traits(")
-        val keeps_reexport_write = shb_writer_source.contains("fn shb_write_reexports(")
-        val keeps_layout_write = shb_writer_source.contains("fn shb_write_type_layouts(")
-        val keeps_fn_read = shb_reader_source.contains("fn read_functions()")
-        val keeps_struct_read = shb_reader_source.contains("fn read_structs()")
-        val keeps_class_read = shb_reader_source.contains("fn read_classes()")
-        val keeps_enum_read = shb_reader_source.contains("fn read_enums()")
-        val keeps_trait_read = shb_reader_source.contains("fn read_traits()")
-        val keeps_reexport_read = shb_reader_source.contains("fn read_reexports()")
-        val keeps_layout_read = shb_reader_source.contains("fn read_type_layouts()")
-        val keeps_dependency_read = shb_reader_source.contains("fn read_dependencies()")
-        expect(keeps_fn_write).to_equal(true)  # oracle: functions have a writer side of the roundtrip
-        expect(keeps_struct_write).to_equal(true)  # oracle: structs have a writer side of the roundtrip
-        expect(keeps_class_write).to_equal(true)  # oracle: classes have a writer side of the roundtrip
-        expect(keeps_enum_write).to_equal(true)  # oracle: enums have a writer side of the roundtrip
-        expect(keeps_trait_write).to_equal(true)  # oracle: traits have a writer side of the roundtrip
-        expect(keeps_reexport_write).to_equal(true)  # oracle: reexports have a writer side of the roundtrip
-        expect(keeps_layout_write).to_equal(true)  # oracle: type layouts have a writer side of the roundtrip
-        expect(keeps_fn_read).to_equal(true)  # oracle: functions have a reader side of the roundtrip
-        expect(keeps_struct_read).to_equal(true)  # oracle: structs have a reader side of the roundtrip
-        expect(keeps_class_read).to_equal(true)  # oracle: classes have a reader side of the roundtrip
-        expect(keeps_enum_read).to_equal(true)  # oracle: enums have a reader side of the roundtrip
-        expect(keeps_trait_read).to_equal(true)  # oracle: traits have a reader side of the roundtrip
-        expect(keeps_reexport_read).to_equal(true)  # oracle: reexports have a reader side of the roundtrip
-        expect(keeps_layout_read).to_equal(true)  # oracle: type layouts have a reader side of the roundtrip
-        expect(keeps_dependency_read).to_equal(true)  # oracle: dependencies have a reader side of the roundtrip
-
-    it "roundtrips the full module with hashes preserved":
-        # @req REQ-SHB-FORMAT-004
-        # @capture(statistics): whole-module roundtrip pins
-        step("Pin the whole-module write, read-all, and hash accessors")
-        val shb_writer_source = rt_file_read_text("src/compiler/80.driver/shb/shb_writer.spl") ?? ""
-        val shb_reader_source = rt_file_read_text("src/compiler/80.driver/shb/shb_reader.spl") ?? ""
-        val keeps_module_write = shb_writer_source.contains("fn shb_write(")
-        val keeps_read_all = shb_reader_source.contains("fn read_all()")
-        val keeps_hash_accessors = shb_reader_source.contains("fn source_hash()") and shb_reader_source.contains("fn interface_hash()")
-        expect(keeps_module_write).to_equal(true)  # oracle: the whole interface is written by one entry point
-        expect(keeps_read_all).to_equal(true)  # oracle: the whole interface is read back by one entry point
-        expect(keeps_hash_accessors).to_equal(true)  # oracle: both module hashes survive the roundtrip as reader accessors
-
-describe "SHB primitive type layouts":
-
-    it "i8 is size 1 align 1":
-        # @req REQ-SHB-FORMAT-006
-        # @capture(statistics): i8 layout pins
-        step("Pin the i8 layout constants")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_i8_size = shb_types_source.contains("LAYOUT_I8_SIZE: i64 = 1")
-        expect(keeps_i8_size).to_equal(true)  # oracle: i8 occupies one byte, aligned to one
-
-    it "i64 is size 8 align 8":
-        # @req REQ-SHB-FORMAT-006
-        # @capture(statistics): i64 layout pins
-        step("Pin the i64 layout constants")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_i64_size = shb_types_source.contains("LAYOUT_I64_SIZE: i64 = 8")
-        expect(keeps_i64_size).to_equal(true)  # oracle: i64 occupies eight bytes, the machine word the layout table is built around
-
-    it "text is size 16 align 8":
-        # @req REQ-SHB-FORMAT-006
-        # @capture(statistics): text layout pins
-        step("Pin the text layout constants")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_text_size = shb_types_source.contains("LAYOUT_TEXT_SIZE: i64 = 16")
-        val keeps_text_align = shb_types_source.contains("LAYOUT_TEXT_ALIGN: i64 = 8")
-        expect(keeps_text_size).to_equal(true)  # oracle: the text fat pointer occupies 16 bytes
-        expect(keeps_text_align).to_equal(true)  # oracle: the text fat pointer is 8-byte aligned
-
-    it "bool is size 1 align 1":
-        # @req REQ-SHB-FORMAT-006
-        # @capture(statistics): bool layout pins
-        step("Pin the bool layout constants")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_bool_size = shb_types_source.contains("LAYOUT_BOOL_SIZE: i64 = 1")
-        expect(keeps_bool_size).to_equal(true)  # oracle: bool occupies one byte, aligned to one
-
-describe "SHB entry flags":
-
-    it "PUB flag is bit 0 and ASYNC flag is bit 1":
-        # @req REQ-SHB-FORMAT-007
-        # @capture(statistics): flag-bit pins
-        step("Pin the PUB and ASYNC flag bit values")
-        val shb_types_source = rt_file_read_text("src/compiler/80.driver/shb/shb_types.spl") ?? ""
-        val keeps_pub_bit0 = shb_types_source.contains("SHB_FLAG_PUB: i64 = 1")
-        val keeps_async_bit1 = shb_types_source.contains("SHB_FLAG_ASYNC: i64 = 2")
-        expect(keeps_pub_bit0).to_equal(true)  # oracle: PUB is bit 0 (value 1) of the entry flag word
-        expect(keeps_async_bit1).to_equal(true)  # oracle: ASYNC is bit 1 (value 2) of the entry flag word
+describe "the primitive type layouts of a .shb file":
+    it "carry the size and alignment of each type":
+        var m = shb_module_interface_new(1, 2)
+        m.type_layouts = shb_primitive_layouts()
+        var found: [text] = []
+        for l in ShbReader.from_bytes(written("layouts", m)).read_type_layouts():
+            if ["i8", "i64", "text", "bool"].contains(l.type_name):
+                found.push("{l.type_name} {l.size} {l.alignment}")
+        expect(found.contains("i8 1 1")).to_equal(true)
+        expect(found.contains("i64 8 8")).to_equal(true)
+        expect(found.contains("text 16 8")).to_equal(true)
+        expect(found.contains("bool 1 1")).to_equal(true)
+        expect(found.len()).to_equal(4)
