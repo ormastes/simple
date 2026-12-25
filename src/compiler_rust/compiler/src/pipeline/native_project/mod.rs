@@ -654,8 +654,7 @@ pub(crate) struct ModuleImports {
     /// calls (see `ImportMapResult::fn_arities`).
     pub fn_arities: std::sync::Arc<std::collections::HashMap<String, usize>>,
     pub fn_return_types: std::sync::Arc<std::collections::HashMap<String, simple_parser::Type>>,
-    /// See `ImportMapResult::fn_param_borrowed`.
-    pub fn_param_borrowed: std::sync::Arc<std::collections::HashMap<String, Vec<Option<bool>>>>,
+    pub borrowed_params: std::sync::Arc<crate::hir::lower::BorrowedParams>,
     pub method_param_defaults: std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>,
     /// When true, pass `struct_defs` to the HIR lowerer so cross-module field
     /// accesses (e.g. `fb_info.addr.addr`) can resolve to real FieldGet instructions
@@ -1286,7 +1285,7 @@ impl NativeProjectBuilder {
                 data_exports: std::sync::Arc::new(result.data_exports),
                 fn_arities: std::sync::Arc::new(result.fn_arities),
                 fn_return_types: std::sync::Arc::new(result.fn_return_types),
-                fn_param_borrowed: std::sync::Arc::new(result.fn_param_borrowed),
+                borrowed_params: std::sync::Arc::new(result.borrowed_params),
                 method_param_defaults: std::sync::Arc::new(result.method_param_defaults),
                 struct_field_defaults: std::sync::Arc::new(result.struct_field_defaults),
                 populate_global_struct_defs: true,
@@ -1315,7 +1314,7 @@ impl NativeProjectBuilder {
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
-                fn_param_borrowed: std::sync::Arc::new(std::collections::HashMap::new()),
+                borrowed_params: Default::default(),
                 method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 populate_global_struct_defs: false,
@@ -2184,8 +2183,15 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
     for (k, v) in result.fn_return_types.iter() {
         fp = fold_unordered(fp, hash_one(&(k, format!("{v:?}"))));
     }
-    for (k, v) in result.fn_param_borrowed.iter() {
+    for (k, v) in result.borrowed_params.functions.iter() {
         fp = fold_unordered(fp, hash_one(&("borrowed", k, v)));
+        // The kind of a borrowed type decides who stores the new value.
+        for name in v.iter().flatten().filter_map(|p| match p {
+            crate::hir::lower::BorrowedParam::Named(name) => Some(name),
+            _ => None,
+        }) {
+            fp = fold_unordered(fp, hash_one(&("borrowed-kind", name, result.borrowed_params.value_kinds.get(name))));
+        }
     }
     fp
 }

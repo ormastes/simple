@@ -8,7 +8,7 @@ use simple_parser::{self as ast, Expr, Span};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
-use crate::hir::lower::lowerer::{LiteralRange, Lowerer};
+use crate::hir::lower::lowerer::{BorrowedParam, LiteralRange, Lowerer};
 use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
@@ -2052,14 +2052,14 @@ impl Lowerer {
         };
         let mut stores = Vec::new();
         for (index, (arg, borrowed)) in args.iter_mut().zip(row).enumerate() {
-            let Some(generic) = borrowed else {
+            let Some(borrowed) = borrowed else {
                 continue;
             };
             let place = match &mut arg.kind {
                 HirExprKind::Ref(place) => place.as_mut(),
                 _ => arg,
             };
-            if !generic && self.borrow_writes_in_place(place.ty) {
+            if self.borrow_writes_in_place(&borrowed, place.ty) {
                 continue;
             }
             if let Some(target) = Self::place_again(place, ctx) {
@@ -2112,7 +2112,7 @@ impl Lowerer {
 
     /// The `&mut` parameters of the callee, one entry per argument (see
     /// `fn_param_borrowed`). Empty for an extern function or an unknown callee.
-    fn borrowed_params_of_call(&self, call: &HirExpr) -> Vec<Option<bool>> {
+    fn borrowed_params_of_call(&self, call: &HirExpr) -> Vec<Option<BorrowedParam>> {
         match &call.kind {
             HirExprKind::Call { func, args } => {
                 let HirExprKind::Global(symbol) = &func.kind else {
@@ -2132,9 +2132,9 @@ impl Lowerer {
                     }
                     return row;
                 }
-                self.global_fn_param_borrowed
+                self.project_borrowed_params
                     .as_ref()
-                    .and_then(|rows| rows.get(symbol))
+                    .and_then(|project| project.functions.get(symbol))
                     .cloned()
                     .unwrap_or_default()
             }
@@ -2157,8 +2157,19 @@ impl Lowerer {
     }
 
     /// A list or a value struct: the callee's parameter is the caller's block.
-    fn borrow_writes_in_place(&self, ty: TypeId) -> bool {
-        match self.module.types.get(ty) {
+    /// The declaration of the callee says so too, for a `ty` that is unknown
+    /// here (a struct that this file does not import).
+    fn borrow_writes_in_place(&self, borrowed: &BorrowedParam, ty: TypeId) -> bool {
+        let declared = match borrowed {
+            BorrowedParam::Generic => return false,
+            BorrowedParam::List => true,
+            BorrowedParam::Named(name) => {
+                let project = self.project_borrowed_params.as_ref().and_then(|project| project.value_kinds.get(name));
+                project.copied().or_else(|| self.module.type_is_value_kind(name)) == Some(true)
+            }
+            BorrowedParam::Other => false,
+        };
+        declared || match self.module.types.get(ty) {
             Some(HirType::Array { .. }) => true,
             Some(HirType::Struct { name, .. }) => self.module.type_is_value_kind(name) == Some(true),
             _ => false,

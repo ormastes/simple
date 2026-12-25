@@ -875,7 +875,7 @@ pub(crate) fn compile_file_to_object(
     // reached via the global import map (no `use` import) get a real result
     // type instead of ANY (Pass 0.5c in module_pass.rs resolves them).
     lowerer.set_global_fn_return_types(std::sync::Arc::clone(&imports.fn_return_types));
-    lowerer.set_global_fn_param_borrowed(std::sync::Arc::clone(&imports.fn_param_borrowed));
+    lowerer.set_project_borrowed_params(std::sync::Arc::clone(&imports.borrowed_params));
     lowerer.set_global_method_param_defaults(std::sync::Arc::clone(&imports.method_param_defaults));
     lowerer.set_qualified_import_functions(std::sync::Arc::new(use_map.clone()));
     lowerer.set_inherited_default_symbols(std::sync::Arc::clone(&imports.inherited_default_symbols));

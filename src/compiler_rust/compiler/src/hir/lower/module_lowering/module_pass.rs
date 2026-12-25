@@ -2003,9 +2003,12 @@ impl Lowerer {
         }
     }
 
-    /// One entry per parameter: `Some(generic)` for `&mut T` and `mut T`
-    /// types, `generic` when `T` is one of `generics`.
-    pub(crate) fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
+    /// One entry per parameter: `Some` for `&mut T` and `mut T` types.
+    pub(crate) fn borrowed_param_row(
+        params: &[simple_parser::ast::Parameter],
+        generics: &[String],
+    ) -> Vec<Option<crate::hir::lower::BorrowedParam>> {
+        use crate::hir::lower::BorrowedParam;
         use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
         if params.iter().any(|p| p.variadic) {
             return Vec::new();
@@ -2020,7 +2023,12 @@ impl Lowerer {
                 | Type::Capability {
                     capability: ReferenceCapability::Exclusive,
                     inner,
-                } => Some(matches!(inner.as_ref(), Type::Simple(name) if generics.contains(name))),
+                } => Some(match inner.as_ref() {
+                    Type::Simple(name) if generics.contains(name) => BorrowedParam::Generic,
+                    Type::Simple(name) | Type::Generic { name, .. } => BorrowedParam::Named(name.clone()),
+                    Type::Array { .. } => BorrowedParam::List,
+                    _ => BorrowedParam::Other,
+                }),
                 _ => None,
             })
             .collect()
