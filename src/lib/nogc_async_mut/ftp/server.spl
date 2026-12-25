@@ -15,7 +15,7 @@ use std.nogc_async_mut.ftp.server_conn.{ftp_conn_session}
 use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpServerOptions, FTP_ROLE, ftp_hex_bytes}
 use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
 use std.nogc_async_mut.net_service.config.{SvcConfig}
-use std.nogc_async_mut.net_service.limits.{SvcLimits}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
 use std.nogc_async_mut.net_service.pump.{ServicePump}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_read_text_v1}
@@ -120,18 +120,23 @@ fn ftpd_throttle_secret(path: text) -> Result<[u8], text>:
     secret_file_create_v1(path, text_to_bytes(digits))?
     Ok(made)
 
-# The pump allocates a send queue for every slot in use, control and data
-# alike, so ftpd sets what it needs, whatever is configured.
-pub fn ftpd_limits(limits: SvcLimits) -> Result<SvcLimits, text>:
-    var out = limits
-    if out.max_connections > MAX_SLOTS:
-        return Err("limits.max_connections must be at most {MAX_SLOTS}")
+# The limits of ftpd for keys that its configuration does not set.
+pub fn ftpd_limits_default() -> SvcLimits:
+    var out = svc_limits_default()
     out.max_send_queue_bytes = SEND_QUEUE_BYTES
-    Ok(out)
+    out
+
+# The pump allocates a send queue for every slot in use, control and data alike.
+pub fn ftpd_limits(limits: SvcLimits) -> Result<SvcLimits, text>:
+    if limits.max_connections > MAX_SLOTS:
+        return Err("limits.max_connections must be at most {MAX_SLOTS}")
+    if limits.max_send_queue_bytes < SEND_QUEUE_BYTES:
+        return Err("key limits.max_send_queue_bytes is {limits.max_send_queue_bytes}, must be at least {SEND_QUEUE_BYTES}")
+    Ok(limits)
 
 pub fn ftpd_pump(shared: FtpServerShared, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> ServicePump:
     shared.make_room(limits.max_connections)
     shared.failures_max = limits.max_auth_attempts
     ServicePump.new("ftpd", limits, lifecycle, \slot: ftp_conn_session(shared, slot))
 
-export FTPD_CONFIG_KEYS, ftpd_options, ftpd_warnings, ftpd_limits, ftpd_shared, ftpd_load_throttle, ftpd_pump
+export FTPD_CONFIG_KEYS, ftpd_options, ftpd_warnings, ftpd_limits, ftpd_limits_default, ftpd_shared, ftpd_load_throttle, ftpd_pump

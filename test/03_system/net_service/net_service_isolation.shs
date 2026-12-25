@@ -6,10 +6,10 @@
 #
 # Two clients, "a" and "b", take turns on the same connection slots. Each
 # round is three connections; the default 3334 rounds make 10002.
-#   1. one client asks for 512 KB of its own letter and is killed while the
-#      server is sending (a reset in the middle of a send);
+#   1. one client asks for 6 MB of its own letter, reads nothing, waits until
+#      the server can neither send nor read on, and resets the connection;
 #   2. the same client logs in under its own name and leaves a secret in an
-#      unfinished line;
+#      unfinished line; it gets the slot of 1, and its reply is exactly "OK";
 #   3. the other client must be line 1 of a fresh, anonymous session: its
 #      reply is exactly "1: <its text>" and "user=".
 # Every 100th round the other client also reads its whole 512 KB block, which
@@ -18,9 +18,11 @@
 # Every 20th round both clients are connected at the same time. Run it once
 # with MALLOC_PERTURB_=165 in the environment as well: freed memory is then
 # overwritten, so a part that was not kept shows as wrong data.
+# The cuts are repeated with the default send queue and a stream.
 # Prints one ok/FAIL line per item; exit 0 only when every item passed.
 set -u
 echo_bin=$1; io_bin=$2; rounds=${3:-3334}
+command -v perl >/dev/null || { echo "ERROR — nothing was checked (no perl)"; exit 2; }
 work=$(mktemp -d) || exit 2
 server=""; checked=0; failed=0; run=0
 cleanup() { [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$work"; }
@@ -42,12 +44,49 @@ stop() { touch "$dir/stop"; wait $server; server_rc=$?; server=""; }
 rss() { awk '/VmRSS/{print $2}' "/proc/$server/status"; }
 within() { [ $(($2 * 10)) -le $(($1 * 11)) ]; }   # within <before> <after>: at most +10 %
 
+# cut.pl <port> <letter> BIGMARK|STREAM: asks, reads nothing, and resets the
+# connection when the server is stuck. The receive buffer is small and it asks
+# for more than the largest send buffer of the kernel (4 MB), so the rest waits
+# in the queue of the server. Stuck: four looks 10 ms apart show the same bytes
+# unsent in the kernel and, for BIGMARK, the same commands unread, because the
+# pump does not read while more than half its queue is full. The commands are 8 KB
+# apart (MARK has no reply), so one read of 4 KB never takes two of them.
+cat >"$work/cut.pl" <<'PERL'
+use strict; use Socket;
+my ($port, $letter, $kind) = @ARGV;
+socket(my $s, PF_INET, SOCK_STREAM, 0) or die;
+setsockopt($s, SOL_SOCKET, SO_RCVBUF, 4096);
+setsockopt($s, SOL_SOCKET, SO_LINGER, pack("ii", 1, 0));
+connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "connect: $!";
+my ($own) = sockaddr_in(getsockname($s));
+my $mark = "MARK $letter\n";
+my $ask = $kind eq "BIGMARK" ? $mark . ("BIGMARK\n" . $mark x 1169) x 12 : "$kind\n";
+syswrite($s, $ask) == length $ask or die "write: $!";
+my $row = sprintf(":%04X [0-9A-F]+:%04X 01 ([0-9A-F]+):([0-9A-F]+) ", $port, $own);
+my ($last, $same) = ("", 0);
+for my $look (1 .. 1000) {
+    select(undef, undef, undef, 0.01);
+    open(my $table, "<", "/proc/net/tcp") or die;
+    my ($unsent, $unread) = (0, 0);
+    while (<$table>) { ($unsent, $unread) = (hex $1, hex $2) if /$row/; }
+    my $now = "$unsent $unread";
+    $same = $now eq $last && $unsent > 0 && ($unread > 0 || $kind ne "BIGMARK") ? $same + 1 : 0;
+    $last = $now;
+    exit 0 if $same == 3;    # the exit resets
+}
+die "the server was never stuck: $last\n";
+PERL
+# After a cut: until the server has ended that connection, so that its slot is free.
+ended() { tries=0; until [ "$(grep -c "$1" "$dir/log")" -gt "$2" ]; do tries=$((tries + 1)); [ $tries -gt 200 ] && return 1; sleep 0.02; done; }
+
 # 1. Alternating clients with resets in the middle of sends.
-start "" "max_connections_per_peer: 200" "preauth_deadline_ms: 30000"
+start "" "max_connections_per_peer: 200" "preauth_deadline_ms: 30000" "max_send_queue_bytes: 1048576"
 round() { # round <me> <other> <n>; echoes what went wrong
     me=$1; other=$2; n=$3
-    { printf 'MARK %s\nBIGMARK\n' "$me"; sleep 0.05; } | timeout -s KILL 0.03 nc 127.0.0.1 "$port" 2>/dev/null | head -c 1000 >/dev/null
-    printf 'MARK %s\nLOGIN user-%s\nsecret-of-%s-%s' "$me" "$me" "$me" "$n" | nc -N -w 5 127.0.0.1 "$port" >/dev/null 2>&1
+    was=$(grep -c '^cut peer_reset ' "$dir/log")
+    perl "$work/cut.pl" "$port" "$me" BIGMARK 2>&1 && ended '^cut peer_reset ' "$was"
+    got=$(printf 'MARK %s\nLOGIN user-%s\nsecret-of-%s-%s' "$me" "$me" "$me" "$n" | nc -N -w 5 127.0.0.1 "$port" 2>&1)
+    [ "$got" = OK ] || echo "round $n ($me after its own cut) got: $(printf %s "$got" | head -c 120)"
     got=$(printf 'MARK %s\nfrom-%s-%s\nWHO\n' "$other" "$other" "$n" | nc -N -w 5 127.0.0.1 "$port")
     [ "$got" = "1: from-$other-$n
 user=" ] || echo "round $n ($other after $me) got: $(printf %s "$got" | head -c 120)"
@@ -77,12 +116,28 @@ done
 after=$(rss)
 item $bad "no byte, line count or login crosses between two clients" "$bad of $rounds rounds wrong, $((rounds * 3)) connections"
 within "$before" "$after"; item $? "RSS after $((rounds * 3)) connections within 10 %" "after $((sample * 3)): ${before} kB, at the end: ${after} kB"
-cuts=$(grep -c '^cut ' "$dir/log")
+# A block that arrived whole is logged as "cut peer_closed": only a reset counts.
+cuts=$(grep -c '^cut peer_reset ' "$dir/log")
 [ "$cuts" -ge $((rounds * 8 / 10)) ]; item $? "the reset really came in the middle of a send" "$cuts of $rounds first connections closed with bytes unsent"
 grep -q 'memory: no reclaim' "$dir/log"; [ $? -ne 0 ]; item $? "the runtime reclaims" "$(grep -c 'memory:' "$dir/log") warning(s)"
 stop
 n=$(grep -c 'principal=user-' "$dir/audit.log"); m=$(grep 'principal=user-' "$dir/audit.log" | grep -vc 'action=auth')
 [ "$n" -ge 1 ] && [ "$m" -eq 0 ]; item $? "a name appears in the audit only at its own login" "$n login entries, $m others"
+
+# The same with the default queue of 64 KB. The next block of STREAM goes into the
+# queue in the event that empties it, so a stream that is reset has bytes there.
+start "" "max_connections_per_peer: 200" "preauth_deadline_ms: 30000"
+streams=$((rounds / 10)); [ $streams -lt 20 ] && streams=20
+n=0; bad=0; stuck=0
+while [ $n -lt $streams ]; do
+    n=$((n + 1)); why=$(perl "$work/cut.pl" "$port" x STREAM 2>&1) && ended '^close [0-9]* peer_reset' $stuck && stuck=$((stuck + 1))
+    got=$(printf 'from-b-%s\nWHO\n' "$n" | nc -N -w 5 127.0.0.1 "$port")
+    [ "$got" = "1: from-b-$n
+user=" ] || { bad=$((bad + 1)); [ $bad -le 5 ] && echo "     stream $n: $why got: $(printf %s "$got" | head -c 120)"; }
+done
+[ $bad -eq 0 ] && [ $stuck -ge $((streams * 8 / 10)) ]
+item $? "nothing of a stream that was reset with a full default queue reaches the next client" "$bad of $streams wrong, $stuck reset in the middle"
+stop
 
 # 2. A careless session keeps its user name; the pump still has a stranger.
 start careless "preauth_deadline_ms: 2000" "idle_timeout_ms: 60000"
@@ -100,6 +155,21 @@ n=$(grep 'preauth_deadline' "$dir/audit.log" | grep -c 'principal=alice')
 # The million round trips take minutes and the client never logs in.
 start "" "idle_timeout_ms: 60000" "preauth_deadline_ms: 900000"
 head -c 67108864 /dev/urandom >"$work/rand"; head -c 4194304 /dev/urandom >"$work/r4"
+# A client that sends as fast as it can and reads slowly: the queue is partly
+# full whenever the server reads on, and what it reads must still fit.
+cat >"$work/slow.pl" <<'PERL'
+use strict; use Socket;
+my ($port, $file) = @ARGV;
+socket(my $s, PF_INET, SOCK_STREAM, 0) or die;
+setsockopt($s, SOL_SOCKET, SO_RCVBUF, 16384);
+connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "connect: $!";
+open(my $f, "<", $file) or die; binmode $_ for $f, $s, *STDOUT;
+if (!fork) { $SIG{PIPE} = "DEFAULT"; syswrite $s, "MIRROR\n"; while (sysread $f, my $d, 65536) { for (my $o = 0; $o < length $d;) { $o += syswrite($s, $d, 65536, $o) // exit 1; } } shutdown $s, 1; exit 0; }
+while (sysread $s, my $d, 20000) { syswrite STDOUT, $d; select undef, undef, undef, 0.002; }
+PERL
+i=0; whole=0
+while [ $i -lt 16 ]; do i=$((i + 1)); perl "$work/slow.pl" "$port" "$work/r4" | tail -c +4 >"$work/back"; cmp -s "$work/r4" "$work/back" && whole=$((whole + 1)); done
+[ $whole -eq 16 ]; item $? "4 MiB come back identical to a client that reads slowly, 16 times" "$whole whole, last $(wc -c <"$work/back") bytes; $(grep -c send_queue_full "$dir/audit.log") refused by the send queue"
 mirror() { t=$(date +%s%3N); { echo MIRROR; cat "$work/rand"; } | nc -N 127.0.0.1 "$port" | tail -c +4 >"$work/back"; ms=$(( $(date +%s%3N) - t )); }
 mirror; first=$(rss); same=0; i=0
 while [ $i -lt 4 ]; do i=$((i + 1)); mirror; cmp -s "$work/rand" "$work/back" || same=1; done

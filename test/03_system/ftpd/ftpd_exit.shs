@@ -80,6 +80,12 @@ bad=0; for args in "--help" "serve --help" "serve -h --config $work/ftpd.sdn"; d
     # shellcheck disable=SC2086
     timeout 10 "$bin" $args >"$work/log" 2>"$work/err" && grep -q '^usage: ftpd' "$work/log" && [ ! -s "$work/err" ] || bad=$((bad + 1))
 done; item $bad "help that is asked for goes to stdout with 0" "$bad of 3 not"
+config "limits:" "  max_send_queue_bytes: 131071"; timeout 10 "$bin" check --config "$work/ftpd.sdn" >"$work/log" 2>&1; rc=$?
+[ $rc -eq 3 ] && grep -qF "ftpd.sdn: key limits.max_send_queue_bytes is 131071, must be at least 131072" "$work/log"; item $? "a send queue below the minimum is refused with file, key, value and minimum" "rc=$rc"
+config "limits:" "  max_send_queue_bytes: 200000"; start; grep -qF "(max_send_queue_bytes 200000 + 65536 each)" "$work/log"; item $? "the running server uses the configured send queue" "$(grep -o "max_send_queue_bytes [0-9]*" "$work/log")"; stop
+# That start saved a table and its key. A check below takes the key alone away, and
+# the next server would rightly keep the table as damaged.
+rm -f "$work/ftpd-throttle" "$work/ftpd-throttle.key"
 timeout 10 "$bin" >"$work/log" 2>"$work/err"; rc=$?
 [ $rc -eq 2 ] && [ ! -s "$work/log" ] && grep -q '^usage: ftpd' "$work/err"; item $? "a missing command explains itself on stderr" "rc=$rc"
 # Root of a user namespace; some hosts allow one to podman only.
@@ -209,7 +215,8 @@ grep -q '^421' "$work/out/r" && ! grep -q '^530' "$work/out/r"; item $? "no answ
 kill -0 "$server" 2>/dev/null && stop || server=""
 
 # ---- clients killed during STOR over an existing file: both connections close
-rm -f "$home"/.ftpd-*.part; config; start; lost=0; seen=0; mkfifo "$work/pipe"
+rm -f "$home"/.ftpd-*.part; config; start; lost=0; seen=0; kept=0; mkfifo "$work/pipe"
+part_there() { ls -A "$home" | grep -q '^\.ftpd-.*part$'; }
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     echo "good old content" >"$home/keep"
     { head -c 100000 "$work/f64"; sleep 60; } >"$work/pipe" & feed=$!
@@ -217,11 +224,14 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     # Not before the bytes are there: an upload that has not begun proves nothing.
     n=0; until [ "$(cat "$home"/.ftpd-*.part 2>/dev/null | wc -c)" -eq 100000 ] || [ $n -gt 500 ]; do n=$((n + 1)); sleep 0.1; done
     [ $n -le 500 ] && seen=$((seen + 1))
-    kill -9 $put; wait $put 2>/dev/null; kill $feed 2>/dev/null; sleep 0.4
+    kill -9 $put; wait $put 2>/dev/null; kill $feed 2>/dev/null
+    # Cleaning up took up to 0.7 s on a loaded machine: wait for it, 10 s at most.
+    n=0; while part_there && [ $n -lt 100 ]; do n=$((n + 1)); sleep 0.1; done
+    part_there && kept=$((kept + 1))
     [ "$(cat "$home/keep")" = "good old content" ] || lost=$((lost + 1))
 done
-[ $lost -eq 0 ] && [ $seen -eq 12 ] && ! ls -A "$home" | grep -q '^\.ftpd-.*part$'
-item $? "a client killed during STOR leaves the old file" "$lost of $seen replaced"; stop
+[ $lost -eq 0 ] && [ $seen -eq 12 ] && [ $kept -eq 0 ]
+item $? "a client killed during STOR leaves the old file" "$lost of $seen replaced, $kept unfinished files left"; stop
 
 # ---- the same while the server is too busy to read the end of the control
 # connection before the publish timer (PUBLISH_WAIT_MS, 100 ms) is due: stopped
@@ -271,15 +281,34 @@ for name in keep fresh keep fresh keep fresh; do
     [ "$(cat "$home/keep")" = "good old content" ] && [ ! -e "$home/fresh" ] || lost=$((lost + 1)); rm -f "$home/fresh"
 done
 [ $lost -eq 0 ] && [ $bad -eq 0 ] && [ $seen -eq 6 ]; item $? "ABOR together with the end of the data publishes nothing" "$lost of $seen published, $bad without 426"
-lost=0; bad=0; echo "good old content" >"$home/keep"
+# A reset before the server accepts the connection leaves it without the address of
+# the client, so the pump drops it: a stranger must not end a transfer. The server
+# then waits its 30 s for the client and says 425. That counts only when its own
+# audit entry says that no byte of the transfer arrived, never after an accept.
+ended() { # ended <file>: waits for the end of its upload; early, late, or what is wrong
+    n=0; until grep -q '^42[56]' "$work/ctl" || [ $n -gt 400 ]; do n=$((n + 1)); sleep 0.1; done
+    entry=$(grep "action=write target=/$1 outcome=error" "$work/audit.log" | tail -n 1)
+    case "$(grep -o '^42[56]' "$work/ctl" | head -n 1) $(echo "$entry" | grep -o 'incomplete%2C%20[0-9]*%20bytes')" in
+        "426 "*) echo late ;; "425 incomplete%2C%200%20bytes") echo early ;;
+        *) echo "wrong: $(tr -d '\r' <"$work/ctl" | tr '\n' ' ')" ;;
+    esac
+}
+reset_upload() { # reset_upload <port>: sends 50000 bytes and resets the connection 0.3 s later
+    perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); connect(S, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or exit 1;
+        syswrite(S, "x" x 50000); select(undef, undef, undef, 0.3); setsockopt(S, SOL_SOCKET, SO_LINGER, pack("ii", 1, 0)); close(S);' "$1"
+}
+lost=0; bad=0; early=0; echo "good old content" >"$home/keep"
 for name in keep fresh keep fresh; do
     passive; printf "STOR $name\r\n" >&3; await '^150'
-    perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); connect(S, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or exit 1;
-        syswrite(S, "x" x 50000); select(undef, undef, undef, 0.3); setsockopt(S, SOL_SOCKET, SO_LINGER, pack("ii", 1, 0)); close(S);' "$dport" || bad=$((bad + 1))
-    await '^426' || bad=$((bad + 1)); sleep 0.3
+    reset_upload "$dport" || bad=$((bad + 1))
+    case "$(ended $name)" in late) ;; early) early=$((early + 1)) ;; *) bad=$((bad + 1)) ;; esac; sleep 0.3
     [ "$(cat "$home/keep")" = "good old content" ] && [ ! -e "$home/fresh" ] || lost=$((lost + 1)); rm -f "$home/fresh"
 done
-[ $lost -eq 0 ] && [ $bad -eq 0 ] && ! ls -A "$home" | grep -q '^\.ftpd-.*part$'; item $? "a reset data connection publishes nothing" "$lost of 4 published, $bad without 426"
+[ $lost -eq 0 ] && [ $bad -eq 0 ] && ! ls -A "$home" | grep -q '^\.ftpd-.*part$'; item $? "a reset data connection publishes nothing" "$lost of 4 published, $bad without 426, $early reset before the accept"
+passive; printf 'STOR fresh\r\n' >&3; await '^150'
+kill -STOP "$server"; reset_upload "$dport"; rc=$?; kill -CONT "$server"; end=$(ended fresh); sleep 0.3
+[ $rc -eq 0 ] && [ "$end" = early ] && [ ! -e "$home/fresh" ] && [ "$(cat "$home/keep")" = "good old content" ]
+item $? "a data connection reset before the accept publishes nothing" "$end"
 release; stop
 
 # ---- what the server creates is private, whatever it may create otherwise
@@ -446,7 +475,12 @@ stop
 # ---- active mode, when enabled
 config 'active_mode: true'; start; hold
 esc 'PORT 10,0,0,9,200,10' 501 && esc 'EPRT |1|127.0.0.2|51210|' 501 && esc 'PORT 127,0,0,1,0,22' 501; item $? "PORT to another address or a low port gets 501" "3 forms"
-nc -l 127.0.0.1 51210 >"$work/out/act" & lst=$!; sleep 0.3; : >"$work/ctl"; printf 'PORT 127,0,0,1,200,10\r\nRETR f1\r\n' >&3; await '^226'; wait $lst
+# Another program may use the port: take the next one then. Asked of ss, because
+# two nc can listen on one port, and the server may then reach the other one.
+low=10; while [ $low -lt 20 ] && [ -n "$(ss -Htan "sport = :$((51200 + low))")" ]; do low=$((low + 1)); done
+nc -l 127.0.0.1 $((51200 + low)) >"$work/out/act" & lst=$!; sleep 0.3
+: >"$work/ctl"; printf "PORT 127,0,0,1,200,$low\r\nRETR f1\r\n" >&3; await '^226'
+n=0; while kill -0 $lst 2>/dev/null && [ $n -lt 100 ]; do n=$((n + 1)); sleep 0.1; done; kill $lst 2>/dev/null
 [ "$(cat "$work/out/act")" = x ]; item $? "PORT to the client itself works when enabled" "$(wc -c <"$work/out/act") byte"
 release; t0=$(now_ms); stop; [ $server_rc -eq 0 ]; item $? "stops in order" "rc=$server_rc, $(( $(now_ms) - t0 )) ms"
 
