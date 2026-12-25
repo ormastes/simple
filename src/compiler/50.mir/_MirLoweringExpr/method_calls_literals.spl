@@ -7598,6 +7598,11 @@ impl MirLowering:
                                 self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local), args[0].value, args[1].value):
                                 return named_fold
                         val fold_init_raw = self.lower_expr(args[0].value)
+                        if self.fold_start_is_compound_v1(fold_init_raw):
+                            val fold_var_callback = self.optional_element_callback_v1(unresolved_receiver_local, args[1].value)
+                            if not self.hof_callback_in_place_v1(fold_var_callback, 2):
+                                return self.hof_return_refused_v1(method, args[1].value)
+                            return self.lower_array_fold_var_v1(unresolved_receiver_local, fold_elem_type, fold_init_raw, fold_var_callback)
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
                                 return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None)
@@ -10202,6 +10207,87 @@ impl MirLowering:
                 b.emit_copy(acc, next_acc)
                 self.builder = b
             case _: ()
+
+    me fold_start_is_compound_v1(init: LocalId) -> bool:
+        """The start value is a tuple, an option or a dictionary. The callback reads
+        its parts, so the accumulator has to be a variable of that type: the words
+        of a lifted callback and a bare loop local both lose it."""
+        if self.local_is_tuple(init) or self.local_is_runtime_dict(init) or self.option_value_locals.contains(init.id) or self.exists_scalar_word_locals.contains(init.id):
+            return true
+        if val declared = self.find_local_hir_type(init.id):
+            match declared.kind:
+                case HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_): return true
+                case _: ()
+        false
+
+    me lower_array_fold_var_v1(arr: LocalId, elem_type: MirType, start: LocalId, callback: HirExpr) -> LocalId:
+        """`arr.fold(start, \\a, x: body)` as the loop it stands for: `var a = start`,
+        then `a = body` for each element `x`. The declaration and the assignment are
+        the statements of a written loop, so the accumulator keeps what a variable
+        of its type keeps. `callback` is a two-parameter lambda without `return`."""
+        match callback.kind:
+            case HirExprKind.Lambda(params, body, _):
+                val span = callback.span
+                val saved_ids = self.local_symbol_ids
+                val saved_values = self.local_symbol_values
+                val saved_index_slots = self.local_symbol_index_slots
+                val acc_sym = params[0].symbol
+                val acc_id = mir_expr_symbol_id_value(acc_sym)
+                val unknown = HirType(kind: HirTypeKind.Error, span: span)
+                val acc_ref = HirExpr(kind: HirExprKind.Var(acc_sym), has_type_: false, type_: unknown, span: span)
+                # `var a = a`: the name stands for the start value while its own declaration is lowered.
+                self.bind_local(acc_id, start)
+                val declared = self.find_local_hir_type(start.id) ?? HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                self.lower_stmt(HirStmt(kind: HirStmtKind.Let(acc_sym, declared, acc_ref), span: span))
+
+                val loop_ty = MirType.i64()
+                var b_init = self.builder
+                val len_call = b_init.emit_call(self.rt_array_len_operand(), [mir_operand_copy(arr)], loop_ty)
+                val len_local = len_call ?? b_init.new_temp(loop_ty)
+                val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
+                val zero = b_init.new_temp(loop_ty)
+                b_init.emit_const(zero, MirConstValue.Int(0), loop_ty)
+                b_init.emit_copy(counter, zero)
+                val one = b_init.new_temp(loop_ty)
+                b_init.emit_const(one, MirConstValue.Int(1), loop_ty)
+                val cond_block = b_init.new_block(Some("fold_cond"))
+                val body_block = b_init.new_block(Some("fold_body"))
+                val inc_block = b_init.new_block(Some("fold_inc"))
+                val exit_block = b_init.new_block(Some("fold_exit"))
+                b_init.terminate_goto(cond_block)
+                b_init.switch_to_block(cond_block)
+                val in_range = b_init.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+                b_init.terminate_if(mir_operand_copy(in_range), body_block, exit_block)
+                b_init.switch_to_block(body_block)
+                self.builder = b_init
+
+                val pre_limit = self.builder.next_local_id
+                val pre_tagged = self.snapshot_tagged_text_locals()
+                val pre_rv = self.snapshot_runtime_value_local_ids()
+                val pre_decoded = self.snapshot_decoded_text_option_locals()
+                val elem = self.hof_inline_element_v1(arr, counter, elem_type)
+                val step = HirStmt(kind: HirStmtKind.Assign(acc_ref, None, body), span: span)
+                val unit = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+                val step_block = HirExpr(kind: HirExprKind.Block(HirBlock(stmts: [step], has: false, value: unit, span: span)), has_type_: false, type_: unknown, span: span)
+                val _ = self.lower_inline_lambda_with_locals([params[1]], step_block, [elem])
+                self.intersect_pre_branch_representation_marks(pre_limit, pre_tagged, pre_rv, pre_decoded)
+
+                var b_end = self.builder
+                if not b_end.current_block_has_explicit_terminator():
+                    b_end.terminate_goto(inc_block)
+                b_end.switch_to_block(inc_block)
+                val incremented = b_end.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+                b_end.emit_copy(counter, incremented)
+                b_end.terminate_goto(cond_block)
+                b_end.switch_to_block(exit_block)
+                self.builder = b_end
+
+                val folded = self.find_local(acc_id)
+                self.local_symbol_ids = saved_ids
+                self.local_symbol_values = saved_values
+                self.local_symbol_index_slots = saved_index_slots
+                folded
+            case _: start
 
     me lower_array_fold(arr: LocalId, elem_type: MirType, start: LocalId, callback: HirExpr, lifted: MirOperand?) -> LocalId:
         """Lower `arr.fold(init, \\acc, x: expr)` for a runtime `[i64]` array.
