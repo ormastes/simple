@@ -1,0 +1,54 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A deeply nested value branch is typed in one walk
+
+Reproducer for `hir_nested_branch_type_walk_doubles_per_level_2026-12-25`:
+each arm of a value-position `if` or `match` was typed twice, so the work
+doubled at every nesting level and a program with 20 levels never compiled.
+At 24 levels the old code does not reach the assertions.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val LEVELS = 24
+
+fn _indent(level: i64) -> text:
+    var out = ""
+    for _ in 0..level:
+        out = out + "    "
+    out
+
+fn _nested_if(level: i64) -> text:
+    if level > LEVELS:
+        return _indent(level) + "t.a\n"
+    _indent(level) + "if k != {level}:\n" + _nested_if(level + 1) + _indent(level) + "else:\n" + _indent(level + 1) + "t.a\n"
+
+fn _nested_match(level: i64) -> text:
+    if level > LEVELS:
+        return _indent(level * 2 - 1) + "t.a\n"
+    val pad = _indent(level * 2 - 1)
+    pad + "match k:\n" + pad + "    case {level}: t.a\n" + pad + "    case _:\n" + _nested_match(level + 1)
+
+# Errors reported by HIR lowering of `val r = <branch>`.
+fn _lower(branch: text) -> text:
+    val source = "class Theme:\n    a: text\n\nfn pick(k: i64, t: Theme) -> text:\n    val r = " + branch.trim() + "\n    r\n"
+    val ast = parse_full_frontend(source, "nested.spl", "nested", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("nested.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    "functions={hir.functions.len()}"
+
+describe "Typing a nested value branch":
+    it "finishes for an if nested 24 levels deep":
+        expect(_lower(_nested_if(1))).to_equal("functions=1")
+
+    it "finishes for a match nested 24 levels deep":
+        expect(_lower(_nested_match(1))).to_equal("functions=1")
