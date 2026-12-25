@@ -1,0 +1,73 @@
+"""Prevention spec for async_tls_stream_closes_without_a_fatal_alert_2026-12-25.
+
+Covers all post-handshake error paths in AsyncTlsStream:
+- unauthentic/clear alert -> fatal bad_record_mac (20)
+- unexpected record content type -> fatal unexpected_message (10)
+- too many empty application records -> fatal unexpected_message (10)
+- peer fatal alert -> closes without sending a duplicate fatal alert (RFC 5246 7.2.2)
+"""
+
+use std.spec
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsStream, stream_after_handshake}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_alert, tls12_gcm_seal_alert, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsHandshakeState, TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+
+fn with_stream(check: fn(AsyncTlsStream, TcpStream)):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+    val accepted = listener.accept().unwrap()
+    val _limited = peer.set_read_timeout(2000)
+    val state = TlsHandshakeState(
+        client_random: [], server_random: [], cipher_suite: 156, master_secret: [], handshake_messages: "",
+        session_keys: Some(TlsSessionKeys(
+            client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY,
+            client_write_iv: CLIENT_SALT, server_write_iv: SERVER_SALT,
+            client_write_mac_key: "", server_write_mac_key: ""
+        )),
+        client_seq: 1, server_seq: 1, alpn: ""
+    )
+    check(stream_after_handshake(IoDriver.new(), accepted.fd, state).unwrap(), peer)
+    peer.close()
+    listener.close()
+
+fn read_sealed_alert(peer: TcpStream, server_seq: i64) -> [u8]:
+    val raw = peer.read_exact(31).unwrap()
+    tls12_gcm_open_alert(raw, SERVER_KEY, SERVER_SALT, server_seq).unwrap()
+
+describe "AsyncTlsStream fatal alert prevention":
+    it "sends fatal bad_record_mac(20) on clear alert and unexpected_message(10) on wrong content type":
+        with_stream(\stream, peer:
+            val _clear = peer.write_all([21u8, 3u8, 3u8, 0u8, 2u8, 1u8, 0u8])
+            expect(stream.read_bytes(100).is_err()).to_equal(true)
+            expect(read_sealed_alert(peer, 1)).to_equal([2u8, 20u8])
+            expect(peer.read(1).unwrap().len()).to_equal(0)
+        )
+        with_stream(\stream, peer:
+            # Handshake record (22) after handshake
+            val _wrong_ct = peer.write_all([22u8, 3u8, 3u8, 0u8, 2u8, 0u8, 0u8])
+            expect(stream.read_bytes(100).is_err()).to_equal(true)
+            expect(read_sealed_alert(peer, 1)).to_equal([2u8, 10u8])
+            expect(peer.read(1).unwrap().len()).to_equal(0)
+        )
+
+    it "sends fatal unexpected_message(10) on 32 empty records and sends no reply to a peer fatal alert":
+        with_stream(\stream, peer:
+            for seq in 1..33:
+                val _empty = peer.write_all(tls12_gcm_seal_record([], CLIENT_KEY, CLIENT_SALT, seq))
+            expect(stream.read_bytes(100).is_err()).to_equal(true)
+            expect(read_sealed_alert(peer, 1)).to_equal([2u8, 10u8])
+        )
+        with_stream(\stream, peer:
+            val _peer_fatal = peer.write_all(tls12_gcm_seal_alert([2u8, 20u8], CLIENT_KEY, CLIENT_SALT, 1))
+            expect(stream.read_bytes(100).is_err()).to_equal(true)
+            expect(stream.is_closed).to_equal(true)
+            expect(stream.server_seq).to_equal(1)
+            expect(peer.read(1).unwrap().len()).to_equal(0)
+        )

@@ -41,6 +41,12 @@ use std.http_server.worker_owner.{
     Worker, WorkerResourceSnapshot, OP_RECV, OP_SEND, OP_SENDFILE, OP_OPEN_SENDFILE,
     OP_CLOSE_SENDFILE
 }
+use std.tls.types.{
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_DESC_CLOSE_NOTIFY,
+    ALERT_LEVEL_FATAL,
+    ALERT_LEVEL_WARNING
+}
 
 impl Worker:
     pub(package) me handle_completion(op_id: i64, result: i64, completion_index: i64, now: i64):
@@ -194,6 +200,8 @@ impl Worker:
             var ingest = stream.ingest(raw_bytes)
             if (ingest.is_malformed() or ingest.is_overflow() or
                 ingest.is_sequence_exhausted() or ingest.is_proposal_pending()):
+                val alert_desc: u8 = if ingest.is_overflow(): 22u8 else: ALERT_DESC_BAD_RECORD_MAC.to_u8()
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), alert_desc)
                 self.close_wire_connection(fd)
                 return
             var plaintext_all: [u8] = []
@@ -218,6 +226,7 @@ impl Worker:
             if malformed:
                 if ingest.requires_commit():
                     stream.reject_authentication(ingest.proposal_token())
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), ALERT_DESC_BAD_RECORD_MAC.to_u8())
                 self.close_wire_connection(fd)
                 return
 
@@ -629,6 +638,7 @@ impl Worker:
             return
         self.cancel_async_handler(fd)
         self.cancel_h2_async_handlers(fd)
+        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
         tcp_backend_close(fd)
