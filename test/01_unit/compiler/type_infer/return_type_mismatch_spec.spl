@@ -1,0 +1,166 @@
+# @req REQ-SSPEC-UNIT
+"""
+# W-RETURN-TYPE: a function that gives back another type than it declares
+
+Decision 51 (2026-12-24). An early `return`, the last value, a last `return`
+and a `?` whose operand fails with another error type each leave a function
+with a value of another type. A default build accepted all of them without a
+word and the caller read an address as a number. Type inference reports them
+all through one comparison as `[W-RETURN-TYPE]`; it is a warning until the
+compiler has counted the places in its own source.
+Bug: doc/08_tracking/bug/declared_return_type_not_enforced_2026-08-09.md
+"""
+
+# @tag: unit, compiler, type_infer, return
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+val RT_PRE = "struct S:\n    v: i64\n\nstruct P:\n    v: i64\n\nenum K:\n    A\n    B\n\ntype Name = text\n\ntrait T:\n    fn n() -> i64\n\nfn rs() -> Result<i64, S>: Err(S(v: 1))\nfn rt() -> Result<i64, text>: Err(\"e\")\nfn ro() -> i64?: None\n\n"
+
+fn rt_receipt(source: text) -> HirTypecheckReceiptV1:
+    """What a default build reports."""
+    var lowering = HirLowering.with_filename("rt.spl")
+    collect_module_fn_value_receipt_v1("rt", lowering.lower_module(parse_and_build_module(RT_PRE + source + "\n", "rt.spl")))
+
+fn rt_lines(lines: [text]) -> text:
+    """`kind found>declared;` for each reported place."""
+    var out = ""
+    for line in lines:
+        val parts = line.split("[W-RETURN-TYPE] (")
+        if parts.len() > 1:
+            val names = parts[1].split("`")
+            out = out + parts[1].split(")")[0] + " " + names[1] + ">" + names[5] + ";"
+    out
+
+fn rt_places(source: text) -> text:
+    val receipt = rt_receipt(source)
+    if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: rt_lines(receipt.warnings)
+
+describe "a function that gives back another type than it declares":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+
+    it "is reported at an early return":
+        expect(rt_places("fn f(b: bool) -> i64:\n    if b:\n        return \"x\"\n    1")).to_equal("plain text>i64;")
+        expect(rt_places("fn f(b: bool) -> text:\n    if b: return 7\n    \"a\"")).to_equal("plain i64>text;")
+        expect(rt_places("fn f(b: bool, s: S) -> i64:\n    if b: return s\n    1")).to_equal("other S>i64;")
+
+    it "is reported once at the last value and at a last return":
+        expect(rt_places("fn f() -> i64:\n    \"x\"")).to_equal("plain text>i64;")
+        expect(rt_places("fn f() -> i64:\n    val a = 1\n    return \"x\"")).to_equal("plain text>i64;")
+        expect(rt_places("fn f(s: S) -> P:\n    s")).to_equal("other S>P;")
+        expect(rt_places("fn f(k: K) -> text: k")).to_equal("other K>text;")
+        expect(rt_places("fn f() -> [i64]:\n    \"x\"")).to_equal("other text>[i64];")
+        expect(rt_places("fn f() -> i64:\n    true")).to_equal("plain bool>i64;")
+
+    it "is reported for the result of a method":
+        expect(rt_places("class C:\n    n: i64\n    fn f(b: bool) -> i64:\n        if b: return \"x\"\n        self.n")).to_equal("plain text>i64;")
+
+    it "is reported for a Result that carries another error or value":
+        expect(rt_places("fn f() -> Result<i64, text>:\n    rs()")).to_equal("other Result<i64, S>>Result<i64, text>;")
+        expect(rt_places("fn f(b: bool) -> Result<i64, text>:\n    if b: return Err(S(v: 1))\n    Ok(1)").contains("other ")).to_equal(true)
+
+    it "is reported at a `?` whose error the function cannot return":
+        expect(rt_places("fn f() -> Result<i64, text>:\n    Ok(rs()?)")).to_equal("? S>text;")
+        expect(rt_places("fn f() -> Result<i64, text>:\n    val v = rs()?\n    Ok(v + 1)")).to_equal("? S>text;")
+        expect(rt_places("fn f() -> i64:\n    rs()?")).to_equal("? Result<i64, S>>i64;")
+
+    it "is reported where the callee and its error type are imported":
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        var driver = compiler_driver_create(opts)
+        var modules: Dict<text, ParserModule> = {}
+        var sources: [SourceFile] = []
+        for name in ["parts", "main"]:
+            val path = "test/fixtures/compiler/return_type_mismatch/{name}.spl"
+            val full = "test.fixtures.compiler.return_type_mismatch.{name}"
+            val source = file_read_text(path)
+            modules[full] = parse_full_frontend(source, path, full, Logger(level: 0))
+            sources.push(SourceFile(path: path, content: source, module_name: full))
+        driver.ctx.sources = sources
+        driver.ctx.modules = modules
+        val (ctx, ok) = driver.lower_and_check_impl()
+        expect(ok).to_equal(true)
+        val hir = ctx.hir_modules["test.fixtures.compiler.return_type_mismatch.main"]
+        val receipt = collect_module_fn_value_receipt_v1("main", hir, ctx.hir_modules)
+        expect(rt_lines(receipt.warnings)).to_equal("? Issue>text;other Mode>i64;")
+
+    it "reads the written result where a bootstrap build erased it to an i64":
+        # `declaration_lowering.spl` puts the i64 of the ABI at the place of
+        # the function; the symbol keeps the declared type. The result of a
+        # call in the module is that i64 too and says nothing.
+        val source = RT_PRE + "fn early(b: bool) -> i64:\n    if b: return \"x\"\n    1\n\nfn right(b: bool) -> K:\n    if b: return K.A\n    K.B\n\nfn tried() -> Result<i64, text>:\n    Ok(rt()?)\n\nfn same() -> K: right(true)\n\nfn number() -> i64: early(true)\n\nfn last(s: S) -> P: s\n"
+        var lowering = HirLowering.with_filename("rt.spl")
+        var hir = lowering.lower_module(parse_and_build_module(source, "rt.spl"))
+        for key in hir.functions.keys():
+            var fn_ = hir.functions[key]
+            fn_.return_type = HirType(kind: HirTypeKind.Int(64, true), span: fn_.span)
+            hir.functions[key] = fn_
+        val lines = rt_lines(collect_module_fn_value_receipt_v1("rt", hir).warnings)
+        expect(lines).to_equal("plain text>i64;other S>P;")
+
+    it "is silent for a value of the declared type":
+        expect(rt_places("fn f(b: bool) -> i64:\n    if b: return 2\n    1")).to_equal("")
+        expect(rt_places("fn f() -> Result<i64, text>:\n    val v = rt()?\n    Ok(v)")).to_equal("")
+        expect(rt_places("fn f() -> i64?:\n    val v = ro()?\n    Some(v)")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> i64?:\n    if b: return nil\n    3")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> Result<[i64], text>:\n    if b: return Err(\"no\")\n    Ok([])")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> K:\n    if b: return K.A\n    K.B")).to_equal("")
+
+    it "is silent where the language converts or the type is another name":
+        expect(rt_places("fn f(b: bool, n: i64) -> f64:\n    if b: return n\n    n")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> i32:\n    if b: return 2\n    1")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> Name:\n    if b: return \"x\"\n    \"y\"")).to_equal("")
+        expect(rt_places("fn f(b: bool, n: Name) -> text:\n    if b: return n\n    n")).to_equal("")
+        expect(rt_places("impl T for S:\n    fn n() -> i64: self.v\n\nfn f(s: S) -> T:\n    return s")).to_equal("")
+
+    it "is silent where a part of the type is not known":
+        expect(rt_places("fn f<A>(a: A, b: A) -> A:\n    if a == b: return b\n    a")).to_equal("")
+        expect(rt_places("fn f(a: any) -> i64:\n    return a")).to_equal("")
+        expect(rt_places("fn f(b: bool) -> i64:\n    if b: panic(\"no\")\n    1")).to_equal("")
+
+    it "does not compare a return or `?` inside a lambda with the outer function":
+        expect(rt_places("fn f(xs: [i64]) -> i64:\n    val g = xs.map(fn(x: i64) -> text: return \"a\")\n    1")).to_equal("")
+        expect(rt_places("fn f() -> i64:\n    val g = fn() -> Result<i64, S>: Ok(rs()? + 1)\n    1")).to_equal("")
+
+    it "goes on after another error of the function in a count":
+        val source = "fn f(b: bool) -> i64:\n    val q: S = 3\n    if b: return \"x\"\n    \"y\""
+        expect(rt_places(source)).to_equal("")
+        env_set("SIMPLE_OPTION_CENSUS", "1")
+        expect(rt_places(source)).to_equal("plain text>i64;plain text>i64;")
+        expect(rt_places("fn f(b: bool) -> i64:\n    if b: 1 else: \"x\"")).to_equal("plain text>i64;")
+        # The inner `if` is the value of a local, not of the function.
+        expect(rt_places("fn f(b: bool) -> i64:\n    return if b:\n        val t: text = if b: \"q\" else: \"r\"\n        1\n    else: \"x\"")).to_equal("plain text>i64;")
+
+    it "leaves the errors as they were":
+        val opt = rt_receipt("fn f(o: i64?) -> i64:\n    return o")
+        expect(opt.errors[0]).to_contain("cannot satisfy the non-optional return type")
+        expect(rt_lines(opt.warnings)).to_equal("")
+        for body in ["    if b: return nil\n    1", "    if b: return None\n    1", "    nil"]:
+            expect(rt_receipt("fn f(b: bool) -> i64:\n" + body).errors[0]).to_contain("cannot satisfy the non-optional return type")
+        var lowering = HirLowering.with_filename("rt.spl")
+        val hir = lowering.lower_module(parse_and_build_module(RT_PRE + "fn f(b: bool) -> i64:\n    if b: return \"x\"\n    \"y\"\n", "rt.spl"))
+        val strict = collect_module_typecheck_receipt_v1("rt", hir, TypecheckPassSeverity.Deny)
+        expect(strict.errors.len()).to_equal(1)
+        expect(rt_lines(strict.warnings)).to_equal("plain text>i64;plain text>i64;")
+
+    it "is a warning of an explicit check as well":
+        val checked = simple_semantic_check_source(RT_PRE + "fn f(b: bool) -> i64:\n    if b: return \"x\"\n    1\n", "rt.spl")
+        expect(rt_lines(checked.warnings)).to_equal("plain text>i64;")
+        expect(checked.diagnostics.len()).to_equal(0)

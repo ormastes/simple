@@ -1,0 +1,136 @@
+# Places of `x.?`. In a place declared bool it asks whether x is present; as the
+# value of an `if` or `match` without a declared type it is the `T?` that x is.
+# The type of the `x.?` node says that it is the presence, and
+# `implicit_option_binding` that it is the option.
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use std.io_runtime.{env_get_opt}
+
+# Under the robust and critical safety profiles (SIMPLE_SAFETY_PROFILE, set by
+# the CLI) an untyped join of a plain value and nil or a `T?` is E-OPT-JOIN.
+# reason: a yes-or-no question about the active profile
+@allow(primitive_api)
+pub fn optional_join_strict_v1() -> bool:
+    val profile = env_get_opt("SIMPLE_SAFETY_PROFILE") ?? ""
+    profile == "robust" or profile == "critical"
+
+# reason: a yes-or-no question about a node
+@allow(primitive_api)
+pub fn hir_kind_has_arms_v1(kind: HirExprKind) -> bool:
+    match kind:
+        case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _) | HirExprKind.Block(_): true
+        case _: false
+
+# `x.?` in a place declared bool asks whether x is present, also when x is a
+# `bool?`. The type of the node tells it from the binder of `if val v = x.?`.
+pub fn exists_in_bool_place_v1(value: HirExpr, declared: HirType) -> HirExpr:
+    match value.kind:
+        case HirExprKind.ExistsCheck(_):
+            match declared.kind:
+                case HirTypeKind.Bool:
+                    var presence = value
+                    presence.has_type_ = true
+                    presence.type_ = declared
+                    return presence
+                case _: ()
+        case _: ()
+    value
+
+# `expr` with the type `type_` on each `x.?` that is its value or the value of
+# an arm; None when there is no `x.?` without that type.
+pub fn exists_arms_typed_v1(expr: HirExpr, type_: HirType) -> HirExpr?:
+    var changed = false
+    var out = expr
+    match expr.kind:
+        case HirExprKind.ExistsCheck(_):
+            val is_presence = type_.kind == HirTypeKind.Bool
+            changed = expr.implicit_option_binding == is_presence or not (expr.has_type_ and hir_types_equal(expr.type_, type_))
+            out.has_type_ = true
+            out.type_ = type_
+            out.implicit_option_binding = not is_presence
+        case HirExprKind.If(cond, then_, else_):
+            val else_opt: HirBlock? = else_
+            if val else_block = else_opt:
+                val then_read: HirBlock? = exists_tail_typed_v1(then_, type_)
+                val else_read: HirBlock? = exists_tail_typed_v1(else_block, type_)
+                changed = then_read.is_some() or else_read.is_some()
+                out.kind = HirExprKind.If(cond, then_read ?? then_, Some(else_read ?? else_block))
+        case HirExprKind.IfChain(arms, chain_else):
+            val chain_else_opt: HirBlock? = chain_else
+            if val chain_else_block = chain_else_opt:
+                var read_arms: [HirIfArm] = []
+                for arm in arms:
+                    var if_arm: HirIfArm = arm
+                    if val if_arm_read = exists_tail_typed_v1(if_arm.then_, type_):
+                        changed = true
+                        if_arm.then_ = if_arm_read
+                    read_arms.push(if_arm)
+                val chain_else_read: HirBlock? = exists_tail_typed_v1(chain_else_block, type_)
+                changed = changed or chain_else_read.is_some()
+                out.kind = HirExprKind.IfChain(read_arms, Some(chain_else_read ?? chain_else_block))
+        case HirExprKind.MatchCase(scrutinee, match_arms):
+            var read_match_arms: [HirMatchArm] = []
+            for match_arm in match_arms:
+                var typed_arm: HirMatchArm = match_arm
+                if val typed_arm_read = exists_tail_typed_v1(typed_arm.body, type_):
+                    changed = true
+                    typed_arm.body = typed_arm_read
+                read_match_arms.push(typed_arm)
+            out.kind = HirExprKind.MatchCase(scrutinee, read_match_arms)
+        case HirExprKind.Block(inner):
+            if val inner_read = exists_tail_typed_v1(inner, type_):
+                changed = true
+                out.kind = HirExprKind.Block(inner_read)
+        case _: ()
+    if changed: Some(out) else: None
+
+fn exists_tail_typed_v1(block: HirBlock, type_: HirType) -> HirBlock?:
+    if not block.has:
+        return None
+    if val tail = exists_arms_typed_v1(block.value, type_):
+        var out = block
+        out.value = tail
+        return Some(out)
+    None
+
+# reason: a yes-or-no question about a node
+@allow(primitive_api)
+pub fn hir_join_has_exists_arm_v1(value: HirExpr) -> bool:
+    # An arm never has the type Unit, so every `x.?` counts.
+    hir_kind_has_arms_v1(value.kind) and exists_arms_typed_v1(value, HirType(kind: HirTypeKind.Unit, span: value.span)).is_some()
+
+# reason: a yes-or-no question about a node
+@allow(primitive_api)
+pub fn hir_join_is_kept_exists_v1(value: HirExpr) -> bool:
+    """Every value of the `if` / `match` is an `x.?` or nil."""
+    var blocks: [HirBlock] = []
+    match value.kind:
+        case HirExprKind.If(_, then_, else_):
+            val else_opt: HirBlock? = else_
+            if val else_block = else_opt:
+                blocks = [then_, else_block]
+        case HirExprKind.IfChain(arms, chain_else):
+            val chain_else_opt: HirBlock? = chain_else
+            if val chain_else_block = chain_else_opt:
+                for arm in arms:
+                    val if_arm: HirIfArm = arm
+                    blocks.push(if_arm.then_)
+                blocks.push(chain_else_block)
+        case HirExprKind.MatchCase(_, arms):
+            for arm in arms:
+                val match_arm: HirMatchArm = arm
+                blocks.push(match_arm.body)
+        case HirExprKind.Block(inner):
+            blocks = [inner]
+        case _: ()
+    var exists_arms = 0
+    for block in blocks:
+        if block.has:
+            match block.value.kind:
+                case HirExprKind.ExistsCheck(_): exists_arms = exists_arms + 1
+                case HirExprKind.NilLit | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_): ()
+                case _:
+                    if not hir_join_is_kept_exists_v1(block.value): return false
+                    exists_arms = exists_arms + 1
+    exists_arms > 0

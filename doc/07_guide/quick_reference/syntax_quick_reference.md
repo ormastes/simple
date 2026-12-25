@@ -147,6 +147,12 @@ val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
 
+A `mut` parameter is the caller's place: `r.n = 9` and `r.push(9)` arrive there.
+Replacing the whole parameter (`r = ...`) does not yet arrive in compiled code
+and is the warning `W-MUT-PARAM-REPLACE` (a build prints the first 10 places,
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` more); return the value and assign it at the
+call. A list that grows in place (`r += [v]`, `r = r.push(v)`) does arrive. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
+
 After transferring an isolated value, read it through its new owner.
 
 ```sdoctest:tag=example-ownership-move
@@ -995,6 +1001,14 @@ if val name = input.?:
 
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
+
+# In a place declared bool it asks whether the value is present, also as an arm
+val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
+# (an empty list or dict is absent for `.?`, also inside Some)
+# Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
+# bool or write `.is_some()`. `bool?` beside bool is a `bool?`, with a warning.
+# Beside `nil` the value is a `T?`: `val x = if ready: 3 else: nil` is an `i64?`.
+# The robust and critical profiles want that type written (E-OPT-JOIN).
 
 # Still works in boolean context (truthiness of T?)
 if str.?:                     # truthy if non-None, non-empty

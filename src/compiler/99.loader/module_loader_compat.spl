@@ -23,6 +23,7 @@ use compiler.backend.linker.obj_taker.{SymbolType, SymbolBinding}
 use compiler.loader.segment_mapper.{SegmentMapper}
 use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes, smf_section_kind, SMF_SECTION_KIND_CODE}
 use compiler.loader.smf_cache.{MappedSmf}
+use compiler.loader.smf_image_exec.{smf_image_execute_main_v1}
 use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_alloc_rw_memory, native_write_exec_memory, native_make_executable, native_make_rw, native_flush_icache, native_mmap_read_bytes, native_reloc_write_i32, native_reloc_write_i64, native_call_function_0, native_free_exec_memory}
 export use compiler.loader.reloc_value.{loader_smf_reloc_value}
 use compiler.loader.aspect_pack_section.{smf_validate_optional_aspect_pack, smf_register_validated_aspect_pack}
@@ -2285,31 +2286,11 @@ pub fn moduleloader_execute_smf(path: text, args: [text]) -> Result<i64, text>:
     # than silently dropping program args.
     if args.len() > 0:
         return Err("in-process SMF loader cannot forward program arguments; use the smf-run provider")
-    val loader = moduleloader_with_defaults()
-    match moduleloader_load(loader, path):
-        case Success(_):
-            moduleloader_execute_loaded_main(loader, path)
-        case AlreadyLoaded(_):
-            moduleloader_execute_loaded_main(loader, path)
-        case Error(message):
-            Err("SMF load failed for {path}: {message}")
-
-fn moduleloader_execute_loaded_main(loader: ModuleLoader, path: text) -> Result<i64, text>:
-    match moduleloader_resolve_symbol(loader, "main"):
-        case Found(symbol, _):
-            var called: Result<i64, text> = Err("native call was not attempted")
-            unsafe(capabilities: [raw_ptr]):
-                called = native_call_function_0(symbol.address)
-            called
-        case JitCompiled(symbol, _):
-            var called: Result<i64, text> = Err("native call was not attempted")
-            unsafe(capabilities: [raw_ptr]):
-                called = native_call_function_0(symbol.address)
-            called
-        case NotFound(_):
-            Err("SMF entry point 'main' not found in {path}")
-        case Error(message):
-            Err("SMF entry point 'main' resolution failed: {message}")
+    # One program, run to completion: map it as one linked image (code,
+    # read-only data, data, runtime call veneers). The per-symbol module
+    # loader below cannot place data within reach of the code or resolve
+    # runtime symbols.
+    smf_image_execute_main_v1(path)
 
 me moduleloader_resolve_generic(self: ModuleLoader, name: text, type_args: [TypeInfo]) -> SymbolResult:
     self.resolve_symbol(mangle_name(name, type_args))

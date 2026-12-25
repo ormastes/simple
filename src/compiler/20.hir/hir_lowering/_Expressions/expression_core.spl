@@ -1755,14 +1755,16 @@ impl HirLowering:
                             if val mc_fn_field_type = mc_field_type:
                                 match mc_fn_field_type.kind:
                                     case HirTypeKind.Function(_, _, _):
+                                        val mc_field_callee = HirExpr(
+                                            kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
+                                            has_type_: true,
+                                            type_: mc_fn_field_type,
+                                            span: e.span
+                                        )
+                                        self.warn_named_arg_function_value_v1(mc_field_callee, hir_args, e.span)
                                         return HirExpr(
                                             kind: HirExprKind.Call(
-                                                HirExpr(
-                                                    kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
-                                                    has_type_: true,
-                                                    type_: mc_fn_field_type,
-                                                    span: e.span
-                                                ),
+                                                mc_field_callee,
                                                 hir_args,
                                                 []
                                             ),
@@ -2711,7 +2713,14 @@ impl HirLowering:
                     case HirExprKind.MatchCase(_, typed_arms): typed_arms
                     case _: hir_arms
                 # An integer arm beside a float arm is converted (decision 26).
-                self.build_match_expr(self.matched_accessor_v1(hir_scrutinee, hir_arms, e.span), self.float_join_match_arms_v1(literal_arms, e.span), scrutinee.span)
+                val joined_arms: [HirMatchArm] = self.float_join_match_arms_v1(literal_arms, e.span)
+                val read_scrutinee: HirExpr = self.matched_accessor_v1(hir_scrutinee, hir_arms, e.span)
+                val match_kind = self.build_match_expr(read_scrutinee, joined_arms, scrutinee.span)
+                val optional_join: HirType = self.optional_join_type_v1(self.join_arm_blocks_v1(HirExprKind.MatchCase(hir_scrutinee, joined_arms)), e.span)
+                match optional_join.kind:
+                    case HirTypeKind.Error: ()
+                    case _: return self.typed_join_expr_v1(match_kind, optional_join, e.span)
+                match_kind
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
@@ -2778,6 +2787,7 @@ impl HirLowering:
                 self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
+                self.lambda_literal_count = self.lambda_literal_count + 1
                 HirExprKind.Lambda(hir_params, hir_body, [])
 
             case ExprKind.Return(value):

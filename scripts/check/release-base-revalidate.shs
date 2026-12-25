@@ -91,8 +91,12 @@
 #     the live tip is refused: the launcher's permission check for that data
 #     is not reproduced here.
 #   - A tier row whose baseline lives in scripts/check or config/check is
-#     judged against the live tip's copy: a PR that shrinks such a baseline is
-#     refused on a moved base (stricter than the job, never looser).
+#     judged against the live tip's copy, with the exceptions of the job's
+#     first pass and no others: the live tip's run-trusted-base-gate.shs
+#     (--overlay-baselines) installs <m>'s private-import baseline (its checker
+#     refuses an added row) and drops the rows <m> removed from the
+#     SHRINK_ONLY_BASELINES named there; a row the PR adds is never installed.
+#     A PR that shrinks any other such baseline is judged as in the first pass.
 #
 # Fail closed: a failed ls-remote, fetch or merge-tree, a missing object or
 # gate program, a clone that is still shallow, a conflict, a written file that
@@ -261,6 +265,9 @@ materialise() {
                 checkout-index -a -f --prefix="$ma_d/$ma_dir/" || return 1
         verify_raw "$ma_d/$ma_dir" "$WORK/prog.list" || return 1
     done
+    # The rows <commit> removed from the ratchet baselines, by the live tip's
+    # own launcher: the same list and rules as the job's first pass.
+    sh "$ma_d/scripts/check/run-trusted-base-gate.shs" --overlay-baselines "$ma_d" --base "$RV_LIVE" || return 1
     # The one TREE_IDS row whose program lives outside scripts/check: the
     # live tip's copy too, never the PR's (absent there: the row fails).
     ma_f=scripts/bootstrap/stage2-build-input-app-dirs-check.shs
@@ -660,7 +667,7 @@ STUB
         cp "$ST_SELF" scripts/check/release-base-revalidate.shs || exit 1
         for st_n in $ST_TIER; do cp scripts/check/trace-enforce-gate.shs "scripts/check/$st_n"; done
         mkdir -p scripts/check/lib config/check &&
-            cp "$ST_DIR/run-gate-tier.shs" scripts/check/ && cp "$ST_DIR/lib/gate-clock.shs" scripts/check/lib/ || exit 1
+            cp "$ST_DIR/run-gate-tier.shs" "$ST_DIR/run-trusted-base-gate.shs" scripts/check/ && cp "$ST_DIR/lib/gate-clock.shs" scripts/check/lib/ || exit 1
         # A listed tree row fails when the checkout holds both combo/<id>.pr
         # and combo/<id>.base, and answers "nothing was checked" for
         # combo/<id>.error; it records the cone and the script-data root.
@@ -673,6 +680,28 @@ v=pass
 [ ! -e "combo/$id.baseerr" ] || [ -e "combo/$id.pr" ] || v=error
 [ ! -e "combo/$id.odd" ] || v=odd
 [ ! -e "combo/$id.m127" ] || v=m127
+# Five ratchets with a baseline, once the fixture has one (st_baselines): a
+# row without its file is stale; a file without its row is new (not for the
+# private-import row, where a row the base commit lacks is added).
+why=""
+case "$id" in
+    local-module-file-dir-ambiguity) b=module_file_dir_ambiguity_baseline.txt ;;
+    push-private-import-baseline) b=private_import_baseline.txt ;;
+    local-fixture-range) b=text_len_unit_mix_baseline.txt ;;
+    local-render-single-owner) b=render_single_owner_baseline.txt ;;
+    local-torch-dyn-facade-lexical-owner) b=torch_dyn_facade_lexical_owner_baseline.txt ;;
+    *) b=none ;;
+esac
+if [ -f "scripts/check/$b" ]; then
+    for n in $(cat "scripts/check/$b"); do
+        [ -e "legacy/$n" ] || why="$why stale:$n"
+        [ "$b" != private_import_baseline.txt ] || git show "$PRIVATE_IMPORT_BASE:scripts/check/$b" | grep -qx "$n" || why="$why added:$n"
+    done
+    [ "$b" = private_import_baseline.txt ] || for n in $(ls legacy); do
+        grep -qx "$n" "scripts/check/$b" || why="$why new:$n"
+    done
+    [ -z "$why" ] || v=ratchet
+fi
 f=doc/08_tracking/bug/rec.md
 if [ -n "${GIT_ATTR_SOURCE:-}" ]; then
     t=$(mktemp -d) && git checkout-index --prefix="$t/" "$f" && git cat-file blob ":$f" | cmp -s - "$t/$f" || v=filtered
@@ -684,6 +713,7 @@ case "$v" in
     error) echo "ERROR — nothing was checked ($id)"; exit 2 ;;
     odd) echo "FAIL — $id: killed"; exit 143 ;;
     m127) echo "FAIL — $id: not found"; exit 127 ;;
+    ratchet) echo "FAIL — $id:$why"; exit 1 ;;
     filtered) echo "FAIL — $id: a file this row checked out is not its blob"; exit 1 ;;
 esac
 echo "PASS — 1 tree row $id"
@@ -737,6 +767,23 @@ st_pr_add() {
         git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
     rm -rf "$1/work"
     st_candidate "$1" && git clone -q --branch cand "file://$1/origin.git" "$1/work" 2>/dev/null
+}
+
+# st_baselines <dir>: five ratchet baselines and the files they excuse, on the
+# release line and in the PR's history; the range row reads text_len_unit_mix.
+ST_SHRINK="module_file_dir_ambiguity text_len_unit_mix render_single_owner torch_dyn_facade_lexical_owner"
+st_baselines() {
+    st_move "$1" baselines 'mkdir -p legacy && for n in a b c d e f g h; do echo x > legacy/$n; echo $n; done > m && for b in private_import $ST_SHRINK; do cp m scripts/check/${b}_baseline.txt; done && rm m && echo "exec sh scripts/check/tier-tree-row.shs local-fixture-range" > scripts/check/tier-range-row.shs' &&
+        ( cd "$1/peer" && git checkout -q pr && st_git merge -q -m sync release/fixture && git checkout -q release/fixture ) >/dev/null 2>&1
+}
+
+# st_drop_row <name> <baseline>...: shell snippet that deletes one row.
+st_drop_row() {
+    sd_n=$1
+    shift
+    for sd_b in "$@"; do
+        printf 'grep -vx %s scripts/check/%s_baseline.txt > m; mv m scripts/check/%s_baseline.txt; ' "$sd_n" "$sd_b" "$sd_b"
+    done
 }
 
 # st_move <dir> <message> <shell snippet run in the peer work tree>
@@ -1049,6 +1096,37 @@ selftest() {
     st_fixture "$d" && st_move "$d" silent "printf '#!/bin/sh\nexit 0\n' > scripts/check/check-tree-size-push.shs" || return 1
     st_run "$d" "$d/work"; rc=$?
     st_expect "a gate that exits 0 without a verdict line" "$d" "$rc" 1 "gate merge-tree-size(no verdict) failed on the merge with live base"
+
+    # 14c. ratchet baselines on a moved base are judged as the trusted launcher
+    #      judges them: rows the PR removes are gone, rows it adds excuse
+    #      nothing, and the rows of the live tip are the ones that count.
+    st_amb="FAIL — local-module-file-dir-ambiguity:"
+    st_txt="FAIL — local-fixture-range:"
+    st_ren="FAIL — local-render-single-owner:"
+    st_tor="FAIL — local-torch-dyn-facade-lexical-owner:"
+    st_pri="FAIL — push-private-import-baseline:"
+    # shellcheck disable=SC2086
+    st_fix="rm legacy/b; $(st_drop_row b private_import $ST_SHRINK)"
+    st_new='echo x > legacy/n; '
+    st_base_case() { # <label> <want exit> <PR snippet> <release snippet> <fixed string>...
+        sb_label=$1 sb_want=$2 sb_pr=$3 sb_live=$4
+        shift 4
+        st_fixture "$d" && st_baselines "$d" && st_pr_add "$d" "$sb_pr" && st_move "$d" moved "$sb_live" || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "$sb_label" "$d" "$rc" "$sb_want" "$@"
+    }
+    st_other='echo other > src/c.txt'
+    st_base_case "the PR fixes a site and removes its rows while the release line adds one" 0 "$st_fix" \
+        'echo x > legacy/z; for b in private_import $ST_SHRINK; do echo z >> scripts/check/${b}_baseline.txt; done' \
+        "passed 11 gate(s) in round 1" || return 1
+    st_base_case "a fixed site swapped for a new one with its own rows" 1 \
+        "$st_fix $st_new for b in private_import $ST_SHRINK; do echo n >> scripts/check/\${b}_baseline.txt; done" "$st_other" \
+        "$st_amb new:n" "$st_txt new:n" "$st_ren new:n" "$st_tor new:n" "$st_pri added:n" || return 1
+    # shellcheck disable=SC2086
+    st_base_case "a new site without a row, and a removed row whose site is still there" 1 \
+        "$st_new $(st_drop_row b $ST_SHRINK)" "$st_other" "$st_amb new:b new:n" "$st_txt new:b new:n" "$st_ren new:b new:n" "$st_tor new:b new:n" || return 1
+    st_base_case "a fixed site whose rows stay" 1 "rm legacy/b" "$st_other" "$st_amb stale:b" "$st_txt stale:b" "$st_ren stale:b" "$st_tor stale:b" "$st_pri stale:b" || return 1
+    st_base_case "the PR deletes the private-import baseline" 1 "rm scripts/check/private_import_baseline.txt" "$st_other" "private-import baseline is missing" || return 1
 
     # 15. the manifest of the live tip: unknown row shape, missing id, wrong kind.
     st_fixture "$d" && st_move "$d" odd "echo '    odd-row, local, false, newmode, \"sh x\", -, -, \"d\"' >> config/check/must_check_gates.sdn" || return 1
