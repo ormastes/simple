@@ -19,7 +19,7 @@ impl<'a> Parser<'a> {
         matches!(
             self.current.kind,
             TokenKind::Return | TokenKind::Break | TokenKind::Continue
-        )
+        ) || (self.check(&TokenKind::Skip) && !self.skip_is_name)
     }
 
     /// Check if the inline body looks like an assignment statement (identifier = expr)
@@ -204,7 +204,7 @@ impl<'a> Parser<'a> {
 
                 let mut elif_branches = Vec::new();
                 while self.check(&TokenKind::Elif) {
-                    self.advance();
+                    self.next_if_arm();
                     let (elif_pattern, elif_condition) = self.parse_optional_let_pattern()?;
                     self.expect(&TokenKind::Colon)?;
                     let elif_block = self.parse_elif_or_else_if_body()?;
@@ -221,7 +221,7 @@ impl<'a> Parser<'a> {
 
                 let mut else_block = None;
                 while self.check(&TokenKind::Else) {
-                    self.advance();
+                    self.next_if_arm();
                     if self.check(&TokenKind::If) {
                         // else if -> treat as elif
                         self.advance();
@@ -320,13 +320,13 @@ impl<'a> Parser<'a> {
 
             // Parse elif/else branches as expressions
             let else_branch = if self.check(&TokenKind::Elif) {
-                self.advance();
+                self.next_if_arm();
                 // Continue through the shared expression parser so every
                 // nested branch accepts the same inline-or-block grammar.
                 let elif_expr = self.parse_if_expr()?;
                 Some(Box::new(elif_expr))
             } else if self.check(&TokenKind::Else) {
-                self.advance();
+                self.next_if_arm();
                 if self.check(&TokenKind::If) {
                     // else if -> treat as elif
                     self.advance();
@@ -355,10 +355,7 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                         Some(Box::new(Expr::DoBlock(stmts)))
-                    } else if self.check(&TokenKind::Return)
-                        || self.check(&TokenKind::Break)
-                        || self.check(&TokenKind::Continue)
-                    {
+                    } else if self.is_inline_statement_keyword() {
                         // Diverging statement in else branch: `else: return nil`.
                         // Without this guard `parse_expression` below treated
                         // `return` as a plain identifier and codegen emitted a
@@ -436,7 +433,7 @@ impl<'a> Parser<'a> {
 
         let mut elif_branches = Vec::new();
         while self.check(&TokenKind::Elif) {
-            self.advance();
+            self.next_if_arm();
             let (elif_pattern, elif_condition) = self.parse_optional_let_pattern()?;
             self.expect(&TokenKind::Colon)?;
             self.block_body_ended_on_else = false;
@@ -458,7 +455,7 @@ impl<'a> Parser<'a> {
         // Handle 'else if' as 'elif' (support both syntaxes)
         let mut else_block = None;
         if self.check(&TokenKind::Else) {
-            self.advance(); // consume 'else'
+            self.next_if_arm(); // consume 'else'
 
             // Check if this is 'else if' (multiple times) or just 'else'
             while self.check(&TokenKind::If) {
@@ -481,8 +478,8 @@ impl<'a> Parser<'a> {
 
                 // Check if there's another 'else if' or final 'else'
                 if self.check(&TokenKind::Else) {
-                    self.advance(); // consume 'else'
-                                    // Loop will check if there's another 'if'
+                    self.next_if_arm(); // consume 'else'
+                                        // Loop will check if there's another 'if'
                 } else {
                     // No more else/elif, done
                     break;
@@ -1145,7 +1142,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_match_arm(&mut self) -> Result<MatchArm, ParseError> {
         let enclosing_column = self.match_arm_column.replace(self.current.span.column);
-        let result = self.parse_match_arm_body();
+        let result = self.in_name_scope(Self::parse_match_arm_body);
         self.match_arm_column = enclosing_column;
         result
     }
@@ -1253,7 +1250,7 @@ impl<'a> Parser<'a> {
 
         let mut elif_branches = Vec::new();
         while self.check(&TokenKind::Elif) {
-            self.advance();
+            self.next_if_arm();
             let (elif_pattern, elif_condition) = self.parse_optional_let_pattern()?;
             self.expect(&TokenKind::Colon)?;
             self.block_body_ended_on_else = false;
@@ -1266,7 +1263,7 @@ impl<'a> Parser<'a> {
 
         let mut else_block = None;
         if self.check(&TokenKind::Else) {
-            self.advance();
+            self.next_if_arm();
             while self.check(&TokenKind::If) {
                 self.advance();
                 let (elif_pattern, elif_condition) = self.parse_optional_let_pattern()?;
@@ -1279,7 +1276,7 @@ impl<'a> Parser<'a> {
                 elif_branches.push((elif_pattern, elif_condition, elif_block));
 
                 if self.check(&TokenKind::Else) {
-                    self.advance();
+                    self.next_if_arm();
                 } else {
                     break;
                 }
@@ -1533,16 +1530,13 @@ impl<'a> Parser<'a> {
         let else_block = if self.check(&TokenKind::Elif) {
             // `elif cond: ...` continues the chain as a nested statement if.
             let elif_span = self.current.span;
-            self.advance();
+            self.next_if_arm();
             let (elif_pattern, elif_condition) = self.parse_optional_let_pattern()?;
             self.expect(&TokenKind::Colon)?;
             let nested = if self.check(&TokenKind::Newline) {
                 let block = self.parse_block()?;
                 self.finish_inline_statement_if_block(elif_span, elif_pattern, elif_condition, block)?
-            } else if self.check(&TokenKind::Return)
-                || self.check(&TokenKind::Break)
-                || self.check(&TokenKind::Continue)
-            {
+            } else if self.is_inline_statement_keyword() {
                 // Diverging inline elif body (`elif cond: return x`): a bare
                 // `parse_expression_or_assignment` parsed `return` as an
                 // identifier, emitting an undeclared `return` global load.
@@ -1557,7 +1551,7 @@ impl<'a> Parser<'a> {
                 statements: vec![nested],
             })
         } else if self.check(&TokenKind::Else) {
-            self.advance();
+            self.next_if_arm();
             if self.check(&TokenKind::If) {
                 // `else if` — parse_if expects to consume the `if` itself.
                 let nested = self.parse_if()?;
@@ -1569,10 +1563,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Colon)?;
                 if self.check(&TokenKind::Newline) {
                     Some(self.parse_block()?)
-                } else if self.check(&TokenKind::Return)
-                    || self.check(&TokenKind::Break)
-                    || self.check(&TokenKind::Continue)
-                {
+                } else if self.is_inline_statement_keyword() {
                     // Diverging inline else body (`else: return x`): a bare
                     // `parse_expression_or_assignment` parsed `return` as an
                     // identifier, emitting an undeclared `return` global load

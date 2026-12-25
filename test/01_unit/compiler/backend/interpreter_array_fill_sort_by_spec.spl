@@ -112,11 +112,14 @@ describe "HIR interpreter: array fill and sort_by change the receiver":
 
     it "keeps the width of a narrow element type in set and fill_span":
         # selfhosted_interp_array_set_fill_span_keep_wide_value_2026-12-25
-        for (kind, want) in [("u8", "44"), ("i8", "44"), ("i32", "300")]:
-            val a = "val n: i64 = 300\n    var a: [{kind}] = [1, 2]\n    "
+        for (kind, n, want) in [("u8", "300", "44"), ("i8", "300", "44"), ("i16", "65539", "3"), ("i16", "40000", "-25536"), ("u32", "4294967299", "3"), ("i32", "300", "300")]:
+            val a = "val n: i64 = {n}\n    var a: [{kind}] = [1, 2]\n    "
             expect(run_body(a + "a.set(0, n)\n    a[0] as i64")).to_equal("int:{want}")
             expect(run_body(a + "a.fill_span(0, 1, n)\n    a[0] as i64")).to_equal("int:{want}")
             expect(run_body(a + "a[0] = n\n    a[0] as i64")).to_equal("int:{want}")
+        # 0.1 as f32 is 0.100000001490116
+        for store in ["a.set(0, n)", "a.fill_span(0, 1, n)", "a[0] = n"]:
+            expect(run_body("val n: f64 = 0.1\n    var a: [f32] = [1.0]\n    {store}\n    val x = a[0] as f64\n    (x * 1000000000000.0) as i64")).to_equal("int:100000001490")
 
     it "changes a field of self inside a method and a module variable":
         for (call, want) in CALLS:
@@ -131,3 +134,11 @@ describe "HIR interpreter: array fill and sort_by change the receiver":
         expect(run_body("var a: [f32] = [1.0]\n    a.fill(0.1)\n    val x = a[0] as f64\n    (x * 1000000000000.0) as i64")).to_equal("int:100000001490")
         expect(run_body("var a = [\"x\", \"y\"]\n    a.fill(\"abc\")\n    a[0].len() * 10 + a[1].len()")).to_equal("int:33")
         expect(run_body("var a: [any] = [1, \"y\"]\n    a.fill(5)\n    (a[0] as i64) * 10 + (a[1] as i64)")).to_equal("int:55")
+
+    it "treats a method name without parentheses as a call, in every callback":
+        # Current behaviour; whether a method name is a value is the owner's question.
+        val cmp = "class Cmp:\n    sign: i64\n\n    fn cmp(x: i64, y: i64) -> i64:\n        (x - y) * self.sign\n\n    fn big(x: i64) -> bool:\n        x > 1\n\n"
+        val a = "val c = Cmp(sign: 1)\n    var a = [3, 1, 2]\n    "
+        for call in ["sort_by(c.cmp)", "map(c.big)", "filter(c.big)", "any(c.big)", "all(c.big)"]:
+            expect(run_top(cmp, a + "val r = a.{call}\n    1")).to_start_with("err:missing argument")
+        expect(run_top(cmp, a + "a.sort_by(\\x, y: c.cmp(x, y))\n    code(a)")).to_equal("int:123")
