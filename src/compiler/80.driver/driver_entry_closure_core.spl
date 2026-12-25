@@ -1753,6 +1753,9 @@ fn _driver_try_entry_import_rel(rel: text, entry_dir: text) -> text:
     val checkout_prefix = _driver_entry_import_checkout_prefix(entry_dir)
     var roots: [text] = [checkout_prefix, checkout_prefix + "src/"]
     if entry_dir != "": roots = roots.push(entry_dir + "/")
+    _driver_try_entry_import_roots_v1(rel, roots)
+
+fn _driver_try_entry_import_roots_v1(rel: text, roots: [text]) -> text:
     match _driver_resolve_entry_rel_observed_v1(rel, roots, DriverEntryResolverObservationV1.Live):
         case DriverEntryResolverOutcomeV1.Found(selection): selection.path
         case DriverEntryResolverOutcomeV1.Missing: ""
@@ -2070,8 +2073,31 @@ fn _driver_dotted_application_candidates_v1(module_path: text) -> [text]:
     candidates
 
 
+# A packaged module sees only `<package>/src/`, the tree the package authority
+# judges. Nothing beside it answers: not `<package>/compiler/..`, not a file a
+# relative import climbs to, not the working directory.
+fn _driver_resolve_packaged_import_v1(module_path: text, importer: text, source_root: text) -> text:
+    if module_path.starts_with("."):
+        var rel = module_path.substring(1)
+        var base = importer
+        while rel.starts_with("."):
+            rel = rel.substring(1)
+            base = _driver_entry_import_dirname(base)
+        if rel == "" or not (base + "/").starts_with(source_root): return ""
+        return _driver_try_entry_import_roots_v1(rel.replace(".", "/"), [base + "/"])
+    for rel in [module_path.replace(".", "/")] + module_numbered_compiler_candidates_v1(module_path):
+        val selected = _driver_try_entry_import_roots_v1(rel, [source_root, importer + "/"])
+        if selected != "": return selected
+    _driver_resolve_library_import_v1(module_path, source_root + "lib/")
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_resolve_entry_import_exact", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> text:
+    val package_prefix = _driver_packaged_prefix_v1()
+    if package_prefix != "":
+        val importer = _driver_canonical_source_path(entry_dir)
+        if (importer + "/").starts_with(package_prefix + "src/"):
+            return _driver_resolve_packaged_import_v1(module_path, importer, package_prefix + "src/")
+
     val relative = _driver_resolve_relative_entry_import(module_path, entry_dir)
     if relative != "":
         return relative
