@@ -1,0 +1,83 @@
+# Purpose and audience: compiler engineers who own the self-hosted interpreter.
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Tracks: interp_static_type_taken_from_method_name_2026-12-26
+# @req: REQ-SSPEC-UNIT
+"""
+# A method's declared result decides how its number prints and compares
+
+The interpreter prints and orders unsigned numbers by the static type of the
+expression. A user type may have methods with the names of built-in ones
+(`to_u64`, `take`, `first`, `min`): then the type the method declares counts,
+not the one the built-in method of that name has.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn source(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_modules(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "not a text"
+        case Err(e): "err: " + e.message
+
+val TYPES = "struct Meter:\n    n: i64\n    fn to_u64() -> i64: self.n\n    fn first() -> i64: self.n\n    fn min(other: i64) -> i64: self.n\n    fn take(count: i64) -> u64: 18446744073709551615u64\n    fn sorted() -> [u64]: [18446744073709551615u64]\n    fn keys() -> [i64]: [self.n]\n    fn unwrap() -> u64: 18446744073709551615u64\nfn low() -> i64: -1\nfn high() -> u64: 18446744073709551615u64\n"
+
+fn here(body: text) -> text:
+    run_modules([source("main", TYPES + "fn main() -> text:\n    val m = Meter(n: -1)\n    " + body + "\n")])
+
+fn imported(body: text) -> text:
+    run_modules([source("main", "use mlib.\{Meter, low, high\}\n\nfn main() -> text:\n    val m = Meter(n: -1)\n    " + body + "\n"), source("mlib", TYPES)])
+
+describe "the static type of a user type's method in the self-hosted interpreter":
+    it "prints a signed result signed, whatever the method is called":
+        for run in [here, imported]:
+            expect(run("\"\{m.to_u64()\} \{m.first()\} \{m.min(3)\} \{m.keys()\}\"")).to_equal("-1 -1 -1 [-1]")
+
+    it "orders a signed result signed":
+        for run in [here, imported]:
+            expect(run("\"\{m.to_u64().min(3)\} \{m.to_u64().max(3)\}\"")).to_equal("-1 3")
+
+    it "prints an unsigned result unsigned, whatever the method is called":
+        for run in [here, imported]:
+            expect(run("\"\{m.take(1)\} \{m.unwrap()\} \{m.sorted()\}\"")).to_equal("18446744073709551615 18446744073709551615 [18446744073709551615]")
+
+    it "takes the declared result of a plain function":
+        for run in [here, imported]:
+            expect(run("\"\{low()\} \{high()\} \{low().min(3)\} \{high().max(3u64)\}\"")).to_equal("-1 18446744073709551615 -1 18446744073709551615")
+
+    it "keeps the built-in methods of a number and a list":
+        for run in [here, imported]:
+            expect(run("val a = -1\n    val xs: [u64] = [5u64, 18446744073709551615u64]\n    \"\{a.to_u64()\} \{a.to_u8()\} \{xs.sorted()\} \{xs.max()\} \{xs.last().unwrap()\} \{xs.take(2)\}\"")).to_equal("18446744073709551615 255 [5, 18446744073709551615] 18446744073709551615 18446744073709551615 [5, 18446744073709551615]")
+
+    it "does not guess when the type of the receiver is not known":
+        expect(here("val held: any = m\n    \"\{held.to_u64()\}\"")).to_equal("-1")
+
+    it "takes the method of an enum and of a type parameter":
+        val more = "enum Level:\n    Low\n    High\nimpl Level:\n    fn to_u64() -> i64: -1\nfn shown<T>(x: T) -> text:\n    \"\{x.to_u64()\}\"\n"
+        val body = "fn main() -> text:\n    val m = Meter(n: -1)\n    val e = Level.Low\n    \"\{e.to_u64()\} \{Level.High.to_u64()\} \{shown(m)\} \{shown(e)\}\"\n"
+        expect(run_modules([source("main", TYPES + more + body)])).to_equal("-1 -1 -1 -1")
