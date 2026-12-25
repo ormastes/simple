@@ -56,14 +56,28 @@ fn run_files(names: [text]) -> text:
         # `main` returns the journal instead of printing it.
         val content = file_read("{DIR}/{name}.spl").replace("print journal()", "journal()")
         sources.push(SourceFile(path: "{DIR}/{name}.spl", content: content, module_name: PREFIX + name))
+    run_sources(sources)
+
+# Runs the first source with the others as its imports; the value of its `main`.
+fn run_sources(sources: [SourceFile]) -> text:
     val none: Dict<text, HirModule> = {}
     val (lowered, problem) = lower_together(sources, none)
     if problem != "": return problem
-    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[PREFIX + names[0]], none, lowered):
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
         case Ok(BackendResult.Value(Value.String(value))): value
         case Ok(BackendResult.Value(value)): "value:" + value.to_text()
         case Ok(_): "no value"
         case Err(error): "error: " + error.message
+
+# The value of `shown` after `body` ran, in the program itself and in a library
+# that the program imports; one answer if both are the same.
+fn run_body(body: text, shown: text) -> text:
+    val source = "var log = \"\"\nfn note(t: text): log = log + t\n" + body
+    val alone = run_sources([SourceFile(path: "src/app/entry.spl", content: source + "fn main() -> text: " + shown + "\n", module_name: "app.entry")])
+    val imported = run_sources([
+        SourceFile(path: "src/app/entry.spl", content: "use app.steps.\{shown\}\nfn main() -> text: shown()\n", module_name: "app.entry"),
+        SourceFile(path: "src/app/steps.spl", content: source + "fn shown() -> text: " + shown + "\n", module_name: "app.steps")])
+    if imported.replace("app.steps", "app.entry") == alone: alone else: "alone: {alone}; imported: {imported}"
 
 # How many initializers of `steps` run when `use_line` is all that names it.
 # It has a `val` and a statement.
@@ -140,7 +154,20 @@ describe "statements of an imported module":
         # The seed reads 0 for `part` and `half` here.
         expect(run_files(["early_main", "journal", "early"])).to_equal("seen 1 sum 42;main 1;")
         # What cannot be ordered is an error, never a value.
-        expect(run_files(["undecided_main", "journal", "undecided"])).to_start_with("error: ")
+        expect(run_files(["undecided_main", "journal", "undecided"])).to_end_with("`part` is needed above the statement in line 8, but both read or change `count`: write the value above the statement, or what needs it below")
+
+    it "are passed only by a value that one above them needs":
+        # As module_value_slot_native_spec wants it from native code.
+        expect(run_body("val A = LATE.len()\nnote(\"x\")\nval M = log\nval LATE = [1, 2]\n", "\"\{A\} [\{M\}]\"")).to_equal("2 [x]")
+        expect(run_body("val A = LATE.len()\nnote(\"x\")\nval M = log\nnote(\"y\")\nval LATE = [4, 5, 6]\nval N = log\n", "\"\{A\} [\{M\}] [\{N\}]\"")).to_equal("3 [x] [xy]")
+        expect(run_body("val A: i64 = B + 1\nnote(\"x\")\nval B = LATE.len()\nval M = log\nnote(\"y\")\nval LATE = [4, 5, 6]\nval N = log\n", "\"\{A\} \{B\} [\{M\}] [\{N\}]\"")).to_equal("4 3 [x] [xy]")
+        expect(run_body("fn size() -> i64: LATE.len()\nval A = size()\nnote(\"x\")\nval M = log\nval LATE = [4, 5]\n", "\"\{A\} [\{M\}]\"")).to_equal("2 [x]")
+        expect(run_body("val A = FAR.len()\nval D = NEAR.len()\nnote(\"x\")\nval M = log\nval NEAR = [1]\nnote(\"y\")\nval N = log\nval FAR = [1, 2]\n", "\"\{A\} \{D\} [\{M\}] [\{N\}]\"")).to_equal("2 1 [x] [xy]")
+        expect(run_body("fn make() -> [i64]: [7]\nval A = LATE.len()\nnote(\"x\")\nval LATE = make()\n", "\"\{A\} [\{log\}]\"")).to_equal("1 [x]")
+
+    it "are not passed by a value that reads what they name":
+        expect(run_body("val BASE = [1]\nval A = LATE.len()\nBASE.push(2)\nval LATE = BASE + [3]\n", "\"\{A\}\"")).to_end_with("`LATE` is needed above the statement in line 5, but both read or change `BASE`: write the value above the statement, or what needs it below")
+        expect(run_body("val A = LATE.len()\nnote(\"x\")\nval LATE = log + \"!\"\n", "\"\{A\}\"")).to_end_with("both read or change `log`: write the value above the statement, or what needs it below")
 
     it "run in a module that is named by a shorter path":
         for use_line in ["use compiler.frontend.core.steps as steps", "use compiler.core.steps as steps", "use compiler.core.steps.*", "use compiler.core.steps", "use compiler.core.steps.\{one\}", "use compiler.core.steps.one"]:

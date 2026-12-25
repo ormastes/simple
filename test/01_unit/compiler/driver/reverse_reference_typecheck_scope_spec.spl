@@ -16,6 +16,13 @@ use compiler.hir.hir_lowering.items.*
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, run_typecheck_warn_pass}
 use compiler.driver.driver_hir_pipeline_lowering.{driver_streaming_typecheck_receipt_scoped_v1}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.*
+use compiler.types.units.unit_ops.{unit_op_default_profile, unit_op_take_warnings}
+use compiler.core.parser.{parser_init_with_path}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.core.unit_constraint.{unit_constraint_drain_conflicts, unit_constraint_drain_conflicts_for,
+    unit_constraint_requeue_conflicts, unit_constraint_conflicts_for}
 use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
     transient_scope_end, transient_array_scope_state_v1}
 
@@ -92,3 +99,50 @@ describe "reverse-reference facts registered while a transient scope is open":
         expect(transient_array_scope_state_v1()).to_equal(0)
         expect(_trait_registration_kept()).to_equal(true)
         reverse_reference_owner_end_v1()
+
+    it "leaves a batch that is already open to its owner":
+        val ctx = _aot_context()
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_scope"] = _trait_module()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val outer = reverse_reference_module_begin_v1()
+        expect(outer >= 0).to_equal(true)
+        val _diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        # The registration is in the open batch: its owner can still drop it.
+        expect(_trait_registration_kept()).to_equal(true)
+        expect(reverse_reference_module_abort_v1(outer)).to_equal(true)
+        expect(reverse_reference_owner_family_complete_v1(TRAIT_FAMILY)).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+describe "unit queues written while a transient scope is open":
+    it "leaves no unit warning queued behind the fn-value gate":
+        val src = "unit Hertz: f64 as hz\n\nfn area(a: Hertz, b: Hertz) -> f64:\n    a * b\n"
+        val parsed = parse_full_frontend(src, "src/rr_unit.spl", "rr_unit", Logger(level: 0))
+        var lowering = HirLowering.with_filename("src/rr_unit.spl")
+        lowering.begin_module("rr_unit")
+        val module = lowering.lower_module(parsed)
+        # Lowering leaves the unit pool empty; fill it as a retained parse does.
+        parser_init_with_path(src, "src/rr_unit.spl")
+        parse_module_body()
+        unit_op_default_profile()
+        val _stale = unit_op_take_warnings()
+        # Control: inference of this source does queue a warning.
+        var ictx = HmInferContext.with_builtins()
+        ictx.infer_module(module)
+        expect(unit_op_take_warnings().len() > 0).to_equal(true)
+        var mods: Dict<text, HirModule> = {}
+        mods["rr_unit"] = module
+        val _diags = run_fn_value_typecheck_gate_pass(_aot_context(), mods)
+        expect(unit_op_take_warnings().len()).to_equal(0)
+
+    it "takes one module's conflicts and keeps the others in order":
+        val _stale = unit_constraint_drain_conflicts()
+        unit_constraint_requeue_conflicts("a", ["a1"])
+        unit_constraint_requeue_conflicts("b", ["b1"])
+        unit_constraint_requeue_conflicts("a", ["a2"])
+        unit_constraint_requeue_conflicts("c", ["c1"])
+        expect(unit_constraint_drain_conflicts_for("a")).to_equal(["a1", "a2"])
+        expect(unit_constraint_conflicts_for("b")).to_equal(["b1"])
+        expect(unit_constraint_conflicts_for("a").len()).to_equal(0)
+        expect(unit_constraint_drain_conflicts()).to_equal(["b1", "c1"])

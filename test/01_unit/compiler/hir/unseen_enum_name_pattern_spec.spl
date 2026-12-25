@@ -1,0 +1,73 @@
+"""
+# A `case` that names an enum the module cannot see is an error
+
+`case Nope.Off:` was accepted without a word. The arm was matched by the
+variant name alone, so it took `Level.Off`, and `case Nope.Slow:` never
+matched. The compiler now names the enum it could not find.
+"""
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# Row: case_names_enum_the_module_cannot_see_accepted_2026-12-24
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+val DATA = "pub enum Level:\n    Off\n    Fast\n    Num(n: i64)\n\npub enum Far:\n    Near\n    Wide(l: Level)\n"
+
+fn errors_with(use_: text, param: text, pattern: text) -> text:
+    val source = "{use_}\nenum Mode:\n    On\n    Idle(n: i64)\n\nfn pick({param}) -> i64:\n    match l:\n        case {pattern}: 1\n        case _: 3\n"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.data"] = parse_full_frontend(DATA, "lib/data.spl", "lib.data", log)
+    val main_ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "lib/data.spl", content: DATA, module_name: "lib.data")]).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val _ = lowering.lower_module(main_ast)
+    var out = ""
+    for e in lowering.errors:
+        out = out + e.message + "\n"
+    out
+
+fn errors_of(param: text, pattern: text) -> text:
+    errors_with("use lib.data.\{Level, Level as Speed\}", param, pattern)
+
+describe "a case that names an enum the module cannot see":
+    it "is refused when no such enum exists":
+        expect(errors_of("l: Level", "Nope.Off")).to_contain("no enum `Nope` is visible")
+        expect(errors_of("l: Level", "Nope.Slow")).to_contain("no enum `Nope` is visible")
+
+    it "is refused with a payload, in an or-pattern and nested":
+        expect(errors_of("l: Level", "Nope.Num(n)")).to_contain("no enum `Nope` is visible")
+        expect(errors_of("l: Level", "Level.Fast | Nope.Off")).to_contain("no enum `Nope` is visible")
+        expect(errors_of("l: Level?", "Some(Nope.Off)")).to_contain("no enum `Nope` is visible")
+
+    it "is refused when the enum exists but is not imported":
+        expect(errors_of("l: Level", "Far.Near")).to_contain("no enum `Far` is visible")
+
+    it "is refused over a subject without a type":
+        expect(errors_of("l", "Nope.Off")).to_contain("no enum `Nope` is visible")
+
+    it "is reported once per arm":
+        expect(errors_of("l: Level", "Nope.Num(n)").split("no enum `Nope`").len()).to_equal(2)
+        expect(errors_of("l: Level?", "Some(Nope.Off)").split("no enum `Nope`").len()).to_equal(2)
+
+describe "a case that names an enum the module can see":
+    it "is imported by name, under an alias or by a glob":
+        expect(errors_of("l: Level", "Level.Off")).to_equal("")
+        expect(errors_of("l: Speed", "Speed.Num(n)")).to_equal("")
+        expect(errors_with("use lib.data.*", "l: Far", "Far.Wide(Level.Off)")).to_equal("")
+
+    it "is declared in the module, also below its use":
+        expect(errors_of("l: Mode", "Mode.On")).to_equal("")
+        expect(errors_of("l", "Mode.Idle(n)")).to_equal("")
+
+    it "is Option or Result, which need no import":
+        expect(errors_of("l: Level?", "Option.Some(v)")).to_equal("")
+        expect(errors_of("l: Level?", "Option.None")).to_equal("")
+        expect(errors_of("l: Result<Level, text>", "Result.Ok(v)")).to_equal("")
+        expect(errors_of("l: Result<Level, text>", "Result.Err(e)")).to_equal("")
