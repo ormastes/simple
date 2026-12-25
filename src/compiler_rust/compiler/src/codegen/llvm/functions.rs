@@ -1133,6 +1133,7 @@ impl LlvmBackend {
         let mut vreg_map: VRegMap = HashMap::new();
         let function_return_types = self.function_return_types.borrow();
         let vreg_types = build_vreg_types(func, &function_return_types);
+        *self.literal_vregs.borrow_mut() = crate::codegen::instr::core::literal_int_vregs(func);
 
         // ======================================================================
         // Pre-allocate allocas for ALL vregs at the entry block.
@@ -1551,8 +1552,16 @@ impl LlvmBackend {
             MirInst::BinOp { dest, op, left, right } => {
                 let left_val = self.get_vreg(left, vreg_map)?;
                 let right_val = self.get_vreg(right, vreg_map)?;
-                let lhs_ty = vreg_types.get(left).copied();
-                let rhs_ty = vreg_types.get(right).copied();
+                let mut lhs_ty = vreg_types.get(left).copied();
+                let mut rhs_ty = vreg_types.get(right).copied();
+                // An integer literal is typed i64 but stands for a value of
+                // the unsigned type beside it (`x < 18446744073709551615`).
+                let is_literal = |v| self.literal_vregs.borrow().contains(v);
+                if vreg_is_signed(vreg_types, *left) == Some(false) && is_literal(right) {
+                    rhs_ty = lhs_ty;
+                } else if vreg_is_signed(vreg_types, *right) == Some(false) && is_literal(left) {
+                    lhs_ty = rhs_ty;
+                }
                 let result = self.compile_binop(
                     *op,
                     left_val,

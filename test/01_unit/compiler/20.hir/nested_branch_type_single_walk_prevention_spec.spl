@@ -1,0 +1,67 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: deeply nested value branches stay linear across arm type families
+
+Prevention spec for `hir_nested_branch_type_walk_doubles_per_level_2026-12-25`:
+verifies that 24-level nested value-position `if` and `match` expressions lower
+with zero errors and without exponential re-walking across integer, float-join,
+f32-literal, narrow-int, Result, and generic-call arm shapes.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val LEVELS = 24
+
+fn _indent(level: i64) -> text:
+    var out = ""
+    for _ in 0..level:
+        out = out + "    "
+    out
+
+fn _nested_if_then(level: i64, leaf: text, else_leaf: text) -> text:
+    if level > LEVELS:
+        return _indent(level) + leaf + "\n"
+    _indent(level) + "if k != {level}:\n" + _nested_if_then(level + 1, leaf, else_leaf) + _indent(level) + "else:\n" + _indent(level + 1) + else_leaf + "\n"
+
+fn _nested_if_else(level: i64, leaf: text, then_leaf: text) -> text:
+    if level > LEVELS:
+        return _indent(level) + leaf + "\n"
+    _indent(level) + "if k == {level}:\n" + _indent(level + 1) + then_leaf + "\n" + _indent(level) + "else:\n" + _nested_if_else(level + 1, leaf, then_leaf)
+
+fn _nested_match(level: i64, leaf: text, arm_leaf: text) -> text:
+    if level > LEVELS:
+        return _indent(level * 2 - 1) + leaf + "\n"
+    val pad = _indent(level * 2 - 1)
+    pad + "match k:\n" + pad + "    case {level}: " + arm_leaf + "\n" + pad + "    case _:\n" + _nested_match(level + 1, leaf, arm_leaf)
+
+fn _lower_pick(decls: text, sig: text, branch: text) -> text:
+    val source = decls + "\nfn pick(" + sig + ":\n    val r = " + branch.trim() + "\n    r\n"
+    val ast = parse_full_frontend(source, "nested_prev.spl", "nested_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error"
+    var lowering = HirLowering.with_filename("nested_prev.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    "functions={hir.functions.len()}"
+
+describe "Prevention: single-walk typing across nested value-branch families":
+    it "finishes for 24-level nested if with i64, float-join, f32, and i8 arms":
+        expect(_lower_pick("", "k: i64, a: i64) -> i64", _nested_if_then(1, "a + 1", "a"))).to_equal("functions=1")
+        expect(_lower_pick("", "k: i64, a: f64, n: i64) -> f64", _nested_if_then(1, "a", "n"))).to_equal("functions=1")
+        expect(_lower_pick("", "k: i64, a: f32) -> f32", _nested_if_then(1, "a", "0.5"))).to_equal("functions=1")
+        expect(_lower_pick("", "k: i64, a: i8) -> i8", _nested_if_then(1, "a", "0i8"))).to_equal("functions=1")
+
+    it "finishes for 24-level nested if with Result arms, generic-call arms, and else-nesting":
+        expect(_lower_pick("", "k: i64, a: i64) -> Result<i64, text>", _nested_if_then(1, "Ok(a)", "Err(\"x\")"))).to_equal("functions=1")
+        expect(_lower_pick("fn idg<T>(x: T) -> T: x", "k: i64, a: i8) -> i8", _nested_if_then(1, "idg(a)", "0i8"))).to_equal("functions=2")
+        expect(_lower_pick("", "k: i64, a: f64, n: i64) -> f64", _nested_if_else(1, "a", "n"))).to_equal("functions=1")
+
+    it "finishes for 24-level nested match with float-join and narrow-int arms":
+        expect(_lower_pick("", "k: i64, a: f64, n: i64) -> f64", _nested_match(1, "a", "n"))).to_equal("functions=1")
+        expect(_lower_pick("", "k: i64, a: i8) -> i8", _nested_match(1, "a", "0i8"))).to_equal("functions=1")

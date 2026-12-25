@@ -435,6 +435,42 @@ pub(super) fn method_owner_matches(candidate: &str, type_part: &str) -> bool {
 
 pub(crate) use crate::mir::apply_native_abi_symbol_overrides as apply_abi_symbol_overrides;
 
+/// The result type of every direct call, in call order (`None` where the table
+/// does not know the callee). `types` is keyed by source names, so take this
+/// before `mangle_mir` renames the calls.
+pub(crate) fn callee_result_types(
+    mir: &crate::mir::MirModule,
+    types: &std::collections::HashMap<String, crate::hir::TypeId>,
+) -> Vec<Option<crate::hir::TypeId>> {
+    direct_callees(mir).map(|name| types.get(name).copied()).collect()
+}
+
+/// `callee_result_types` keyed by the names the same calls use now.
+/// `mangle_mir` renames calls in place and never adds, drops or reorders one.
+pub(crate) fn result_types_by_callee(
+    mir: &crate::mir::MirModule,
+    result_types: Vec<Option<crate::hir::TypeId>>,
+) -> std::collections::HashMap<String, crate::hir::TypeId> {
+    debug_assert_eq!(direct_callees(mir).count(), result_types.len());
+    direct_callees(mir)
+        .zip(result_types)
+        .filter_map(|(name, ty)| Some((name.to_string(), ty?)))
+        .collect()
+}
+
+fn direct_callees(mir: &crate::mir::MirModule) -> impl Iterator<Item = &str> {
+    use crate::mir::MirInst;
+    mir.functions
+        .iter()
+        .flat_map(|func| &func.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst {
+            MirInst::Call { target, .. } => Some(target.name()),
+            MirInst::MethodCallStatic { func_name, .. } => Some(func_name.as_str()),
+            _ => None,
+        })
+}
+
 /// Apply name mangling to a MIR module for the LLVM backend.
 pub(crate) fn mangle_mir(
     mir: &mut crate::mir::MirModule,

@@ -1,5 +1,6 @@
 use std.nogc_sync_mut.sffi.fs.{io_file_close, io_file_open, io_file_read_all_binary, io_file_write, io_file_write_all}
 use std.nogc_sync_mut.io.file_bytes.{file_read_borrowed_bytes}
+use std.nogc_sync_mut.io.retained_file.{retained_existing_file_fd_v1, retained_existing_file_fd_supported_v1}
 use std.nogc_sync_mut.io.text_session.{TextSessionCodec}
 use std.nogc_sync_mut.io.file_text_session.{FileTextSession, file_default_text_codec, file_session_read_fd, file_session_encode, file_session_read_line_fd}
 use std.nogc_sync_mut.io.external_text_io.{TextIoError, io_text_error_message}
@@ -115,11 +116,19 @@ class FileHandle with Read, Write, Seek, Close:
         Returns:
             Result with FileHandle or IoError
         """
+        match mode:
+            case FileMode.ReadWriteExistingNoFollow:
+                return _open_existing_no_follow(path, true, mode)
+            case FileMode.ReadOnlyExistingNoFollow:
+                return _open_existing_no_follow(path, false, mode)
+            case _: pass_dn
         val mode_int = match mode:
             case FileMode.ReadOnly: 0
             case FileMode.WriteOnly: 1
             case FileMode.ReadWrite: 2
             case FileMode.Append: 3
+            case FileMode.ReadWriteExistingNoFollow: 4
+            case FileMode.ReadOnlyExistingNoFollow: 5
         val fd = io_file_open(path, mode_int)
         if fd < 0:
             return Err(IoError(kind: IoErrorKind.NotFound, message: "failed to open: {path}", source: None))
@@ -616,6 +625,21 @@ extern fn rt_io_file_set_permissions(fd: i64, readonly: bool) -> bool
 extern fn rt_io_file_exists(path: text) -> bool
 @unsafe(reason: "raw file descriptor provider boundary", capabilities: [ffi])
 extern fn rt_io_file_delete(path: text) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Single-call no-follow existing regular-file open for FileHandle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _open_existing_no_follow(path: text, writable: bool, mode: FileMode) -> Result<FileHandle, IoError>:
+    if retained_existing_file_fd_supported_v1():
+        var opened: Result<i64, text> = Err("failed to open: {path}")
+        unsafe(capabilities: [ffi, raw_ptr]):
+            opened = retained_existing_file_fd_v1(path, writable)
+        match opened:
+            case Ok(fd): return Ok(FileHandle(fd: fd, mode: mode, open: true))
+            case Err(message): return Err(IoError(kind: IoErrorKind.NotFound, message: message, source: None))
+    val mode_int = if writable: 4 else: 5
+    val fd = io_file_open(path, mode_int)
+    if fd < 0:
+        return Err(IoError(kind: IoErrorKind.NotFound, message: "failed to open: {path}", source: None))
+    Ok(FileHandle(fd: fd, mode: mode, open: true))
 
 fn file_write_default_session(path: text, content: text, mode: FileMode) -> Result<(), IoError>:
     val codec = match file_default_text_codec():

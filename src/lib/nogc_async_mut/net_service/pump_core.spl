@@ -19,7 +19,7 @@
 use std.common.text_ascii.{text_from_bytes_pure}
 use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
 use std.common.net.peer_address.{peer_limit_key}
-use std.nogc_async_mut.net_service.limits.{SvcLimits}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, SVC_HELD_BYTES}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCore, PasswordVerdict}
 use std.nogc_async_mut.net_service.pump_types.{
     SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline, PumpOp
@@ -333,7 +333,7 @@ class PumpCore:
             opened_ms: 0, activity_ms: 0, deadline_ms: 0, close_by_ms: 0,
             established: false, auth_failures: 0,
             out: ByteFifo.with_capacity(self.limits.max_send_queue_bytes),
-            held: ByteFifo.with_capacity(PUMP_RECV_MAX_BYTES),
+            held: ByteFifo.with_capacity(SVC_HELD_BYTES),
             recv_bytes: PUMP_RECV_DEFAULT_BYTES, writing: 0,
             reading: false, paused: false, closing: false, wake: false, checking: false, refused: false, eof_later: false, idle_ms: 0, login_extra_ms: 0,
             sock_conn: 0, sock_fd: -1, sock_recv: 0, sock_write: 0, next_free: -1,
@@ -664,7 +664,8 @@ class PumpCore:
                         self.passwords.submit(conn_id, job, conn.host, conn.host.len(), verifier, password)
                 case SvcAction.Send(data):
                     if not conn.out.append(data):
-                        self._deny(conn.peer_addr(), conn.principal_text(), "close", "send_queue_full", now_ms)
+                        self._deny(conn.peer_addr(), conn.principal_text(), "close",
+                            "send_queue_full: Send of {data.len()} bytes with {conn.out.len()} queued, max_send_queue_bytes is {self.limits.max_send_queue_bytes}", now_ms)
                         self.finish(conn_id, "send_queue_full", now_ms)
                 case SvcAction.Close(reason):
                     self._close_soon(conn_id, reason, now_ms)
@@ -765,10 +766,13 @@ class PumpCore:
                 self.finish(conn_id, conn.reason_text(), now_ms)
             return
         # Backpressure: a peer that does not read its replies is not read from.
+        # What is read has room in the queue, so an answer of the same length
+        # (an echo) fits.
         val room = conn.out.len() * 2 <= self.limits.max_send_queue_bytes
         if not conn.reading and not conn.paused and not conn.checking and conn.held.len() == 0 and room:
             conn.reading = true
-            self.ops.push(PumpOp.Recv(conn_id, conn.recv_bytes))
+            val free = self.limits.max_send_queue_bytes - conn.out.len()
+            self.ops.push(PumpOp.Recv(conn_id, if conn.recv_bytes < free: conn.recv_bytes else: free))
 
     # ---- audit ----
 

@@ -513,6 +513,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Old
                 | TokenKind::From
                 | TokenKind::To
+                | TokenKind::Skip
         )
     }
 

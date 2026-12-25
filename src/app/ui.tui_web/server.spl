@@ -17,7 +17,7 @@ use app.ui.tui_web.screen_to_html.{screen_to_html}
 use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text}
 use app.ui.web.async_ws.{read_ws_frame}
 use app.ui.web.tls_serve_loop.{ConnStream}
-use app.ui.web.web_access.{ui_web_bound_origins, ui_web_origin_refusal}
+use app.ui.web.web_access.{ui_web_bound_origins, ui_web_origin_refusal, ui_web_no_body}
 use app.ui.test_api.handler.{handle_test_request}
 use app.ui.test_api.mount.{test_api_matches, test_api_open_refusal, test_api_refused_response, dispatch_and_format}
 use std.io_runtime.{file_exists, read_file}
@@ -123,7 +123,8 @@ class TuiWebServer:
 
     me handle_connection(stream: TcpStream):
         """Handle a single HTTP connection. Routes to HTML page, API, WS, or test API."""
-        match stream.read_line_bounded(8192):
+        stream.limit_client_time()
+        match stream.read_line_until(8192, stream.read_deadline_us):
             Err(e):
                 print "Error reading request: {e}"
             Ok(request_line):
@@ -142,7 +143,7 @@ class TuiWebServer:
                 var is_ws = false
                 var fields: [(text, text)] = []
                 loop:
-                    match stream.read_line_bounded(8192):
+                    match stream.read_line_until(8192, stream.read_deadline_us):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
@@ -176,7 +177,8 @@ class TuiWebServer:
                         Ok(data):
                             body = data
                         Err(_):
-                            pass_dn
+                            stream.write_text(ui_web_no_body())
+                            return
 
                 # WebSocket upgrade
                 if is_ws:
@@ -250,6 +252,7 @@ class TuiWebServer:
         send_ws_text(ConnStream.from_tcp(stream), msg)
 
         # Read loop for incoming WebSocket messages (events from browser)
+        stream.wait_for_messages()
         loop:
             match read_ws_frame(stream):
                 Some(frame_data):
@@ -293,7 +296,7 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
     var response = "HTTP/1.1 {status} {status_text}\r\n"
     response = "{response}Content-Type: {content_type}\r\n"
     response = "{response}X-UI-Protocol-Version: 1\r\n"
-    response = "{response}Content-Length: {body.len()}\r\n"
+    response = "{response}Content-Length: {body.byte_len()}\r\n"
     response = "{response}Connection: close\r\n"
     response = "{response}\r\n"
     response = "{response}{body}"

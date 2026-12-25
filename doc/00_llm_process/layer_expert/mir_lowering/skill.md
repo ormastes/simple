@@ -2305,3 +2305,11 @@ after the methods. `lower_native_trait_eq_v1` compares the type ids, then calls 
 the same object for a class, equal contents for a struct. `lower_trait_operands_eq_v1` takes a plain class or struct value on
 one side. The function is emitted for every converted type, compared or not: an error in it must not stop the build.
 Row: `native_trait_list_equality_by_address_2026-12-24`.
+
+## Enum payloads compare by type (2026-12-25)
+
+`rt_native_eq` sees a payload word without a type. `enum_eq_slot_needs_structural_v1` decides whether a payload needs the
+typed comparison and `enum_eq_slot_compare_v1` writes it; a new kind of type needs a case in both, else it is compared by
+address without an error. Pass `visiting` on: an enum that holds a list of itself never ends otherwise. The function of a
+generic enum is named by `enum_eq_instance_key_v1`, not by the key of the render function, which gives `Box<(i64, text)>`
+and `Box<(i64, P)>` one name. Row: `native_container_struct_tuple_equality_by_address_2026-12-23`.

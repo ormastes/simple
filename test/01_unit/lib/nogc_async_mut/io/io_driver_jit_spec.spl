@@ -1,0 +1,57 @@
+# @jit_spec_entry
+"""IoDriver gets its events also when the program is compiled by the seed's JIT.
+
+There the event loop is the one of the Rust runtime, not of the interpreter. It
+never reported a ready socket, so no server on IoDriver answered under plain
+`simple run`. Rust tests beside `rt_event_loop_poll` pin the details; this spec
+pins that a compiled program sees the events.
+
+Record: jit_event_loop_poll_never_reports_ready_2026-12-22."""
+
+use std.spec
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+extern fn rt_is_jit_runtime() -> bool
+
+describe "IoDriver in a program compiled by the JIT":
+    it "runs on the JIT runtime":
+        expect(rt_is_jit_runtime()).to_equal(true)
+
+    it "completes an accept, a receive and the end of a connection":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val driver = IoDriver.new()
+        val _accept = driver.submit_accept(listener.fd)
+        val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        expect(driver.poll_count(4, 5000)).to_equal(1)
+        val accepted = driver.poll_result(0)
+        expect(accepted > 0).to_equal(true)
+
+        val _first = driver.submit_recv_raw(accepted, 100)
+        val _sent = client.write_all("hello".bytes()).unwrap()
+        expect(driver.poll_count(4, 5000)).to_equal(1)
+        expect(driver.poll_recv_bytes(0)).to_equal("hello".bytes())
+
+        val _second = driver.submit_recv_raw(accepted, 100)
+        client.close()
+        expect(driver.poll_count(4, 5000)).to_equal(1)
+        expect(driver.poll_result(0)).to_equal(0)
+        driver.close()
+        listener.close()
+
+    it "completes a datagram, and waits when there is none":
+        val receiver = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val sender = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val driver = IoDriver.new()
+        val _recv = driver.submit_udp_recv(receiver.fd, 100)
+        val began = current_time_ms()
+        expect(driver.poll_count(4, 200)).to_equal(0)
+        expect(current_time_ms() - began >= 190).to_equal(true)
+        val _sent = sender.send_to("hi".bytes(), receiver.local_addr().unwrap()).unwrap()
+        expect(driver.poll_count(4, 5000)).to_equal(1)
+        expect(driver.poll_result(0)).to_equal(2)
+        driver.close()
+        sender.close()
+        receiver.close()

@@ -62,11 +62,11 @@ use std.http_server.response.{
 }
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.error.{HttpServerError}
-use std.common.net.http_core.{path_is_safe}
+use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
 use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
@@ -76,7 +76,8 @@ use std.http_server.range.{
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.h2_connection.{H2Connection, H2HeldAnswers}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.compression.{compress_response}
 use std.http_server.send_queue.{SendQueue}
@@ -129,6 +130,8 @@ pub class Worker:
     """
     worker_id: i64
     driver: IoDriver
+    # For the last bytes of a connection only; see send_last_bytes
+    last_driver: IoDriver
     net_capabilities: NetBackendCapabilities
     net_backend_summary: text
     listener_fd: i64
@@ -160,9 +163,13 @@ pub class Worker:
     # worker-owned response mailbox keyed by job_id. The worker stays the
     # sole socket reader while a job is pending.
     async_job_by_fd: Dict<i64, i64>
+    async_running: RunningAsyncJobs
+    # Answer bytes that wait for HTTP/2 clients
+    h2_held: H2HeldAnswers
     async_channel_by_fd: Dict<i64, i64>
     async_fd_by_job: Dict<i64, i64>
     async_response_by_job: Dict<i64, HttpResponseData>
+    h2_async_dispatch: H2AsyncDispatch
     async_inbox: Channel
     async_job_seq: i64
     last_reap_ms: Timestamp
@@ -204,6 +211,7 @@ pub class Worker:
         Ok(Worker(
             worker_id: worker_id,
             driver: driver,
+            last_driver: IoDriver.new(),
             net_capabilities: caps,
             net_backend_summary: backend_summary,
             listener_fd: listen_fd,
@@ -230,9 +238,12 @@ pub class Worker:
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
+            async_running: RunningAsyncJobs.none(),
+            h2_held: H2HeldAnswers.none(),
             async_channel_by_fd: {},
             async_fd_by_job: {},
             async_response_by_job: {},
+            h2_async_dispatch: H2AsyncDispatch.create(),
             async_inbox: channel_new(),
             async_job_seq: 0,
             last_reap_ms: Timestamp(value: 0),
@@ -308,12 +319,14 @@ pub class Worker:
         self.close_all_connections()
         tcp_backend_close(self.listener_fd)
         self.driver.close()
+        self.last_driver.close()
 
     pub me abort_start():
         self.shutdown_requested = true
         self.close_all_connections()
         tcp_backend_close(self.listener_fd)
         self.driver.close()
+        self.last_driver.close()
 
     # ========================================================================
     # Accept
@@ -360,8 +373,9 @@ pub class Worker:
     pub(package) me handle_tls_accept(client_fd: i64, now: i64):
         """Perform TLS handshake on an accepted fd and dispatch by ALPN.
 
-        Uses perform_server_handshake from the TLS module to complete the
-        handshake synchronously. On success, stores session keys for
+        Uses server_handshake from the TLS module to complete the handshake
+        synchronously, within the read timeout and never longer than
+        TLS_HANDSHAKE_TIMEOUT_MS: the worker serves nobody meanwhile. On success, stores session keys for
         record-layer encrypt/decrypt, then dispatches via dispatch_by_alpn
         for HTTP/1.1 or HTTP/2. On failure, closes the fd.
 
@@ -371,10 +385,11 @@ pub class Worker:
         the connection to HTTP/1.1.
         """
         var cfg = self.tls_config
-        val hs_result = perform_server_handshake(
-            self.driver,
+        val limit = self.config.read_timeout_ms
+        val hs_result = server_handshake(
             client_fd,
-            cfg
+            cfg,
+            if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
         )
         match hs_result:
             Ok(state):
@@ -425,9 +440,11 @@ pub class Worker:
             PhaseResult.Respond(status, reason, headers, body):
                 val resp = build_phase_response(status, reason, headers, body)
                 self.send_response(fd, resp, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Error(status, msg):
                 self.send_error(fd, status, msg, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Continue:
                 val phase_allowed = true
@@ -476,7 +493,7 @@ pub class Worker:
         val path = request.path
         # AC-3 defence in depth: never build a filesystem path from an unsafe
         # request path, even if a caller bypassed the router guard.
-        if not path_is_safe(path):
+        if request_path_refusal(path) != "":
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad
@@ -701,8 +718,8 @@ pub class Worker:
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
         # While a response is sent, the client is judged by what it takes.
+        val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
         if self.send_queues.len() > 0:
-            val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
             for fd in self.send_queues.keys():
                 if self.send_queues[fd].is_stalled(now, write_timeout_ms):
                     self.close_wire_connection(fd)
@@ -722,13 +739,22 @@ pub class Worker:
             for fd in to_close:
                 self.close_connection(fd)
 
-        # Reap idle H2 connections
+        # Reap idle H2 connections, and those that do not take their answers
         if self.h2_connections.len() > 0:
             var h2_to_close: [i64] = []
             for fd in self.h2_connections.keys():
-                val h2conn = self.h2_connections[fd]
-                if not self.send_queues.contains_key(fd) and h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                var h2conn = self.h2_connections[fd]
+                val slow = h2conn.is_slow_and_large(now, write_timeout_ms, self.h2_held.share.is_scarce_and_large(h2conn.peer_addr))
+                self.h2_connections[fd] = h2conn
+                if slow:
+                    self.h2_held.stalled = self.h2_held.stalled + 1
                     h2_to_close.push(fd)
+                elif not self.send_queues.contains_key(fd):
+                    if h2conn.is_stalled(now, write_timeout_ms):
+                        self.h2_held.stalled = self.h2_held.stalled + 1
+                        h2_to_close.push(fd)
+                    elif h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                        h2_to_close.push(fd)
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)

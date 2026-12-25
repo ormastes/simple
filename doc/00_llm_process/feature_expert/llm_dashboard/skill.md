@@ -58,6 +58,13 @@ Add a new one to `llm_dashboard_unknown_option` in `src/app/cli/llm_dashboard_op
 checks it in `run_llm_dashboard`, before it loads the dashboard; `main.spl` checks
 it again for a direct start.
 
+## Panels (`gui/*_html.spl`)
+
+- Stored text goes through `common.web.html_escape.html_escape_core`: cut it to length first, then escape.
+- No stored text inside an `onclick`: put it in a `data-` attribute and read `this.dataset`.
+- `"""..."""` does not interpolate. `{name}` in it reaches the page as it is; close the string and add the value.
+- A new panel or field gets a line in `panel_stored_text_spec.spl`.
+
 ## Update Rule
 
 When research, requirements, architecture, design, tests, implementation,

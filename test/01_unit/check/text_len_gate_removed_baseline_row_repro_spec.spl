@@ -1,0 +1,32 @@
+"""Reproducer for text_len_gate_misses_removed_row_of_untouched_file_2026-12-25.
+
+Deleting a row from `scripts/check/text_len_bounded_byte_scan_baseline.txt`
+without touching the `.spl` file it names must FAIL `check-text-len-unit-mix.shs
+--changed` when the violation site still exists in that file.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run_timeout}
+
+describe "text-len gate removed baseline row on untouched file (reproducer)":
+    it "fails --changed when a rule-4 baseline row is removed without touching its .spl file":
+        val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-text-len-unit-mix.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+mkdir -p "$tdir/src/lib" "$tdir/scripts/check"
+printf 'fn quote_end(s: text, p: i64) -> i64:\n    val n = s.len()\n    s.substring(p, n)\n' > "$tdir/src/lib/bad.spl"
+printf 'src/lib/bad.spl quote_end s\n' > "$tdir/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+: > "$tdir/scripts/check/text_len_unit_mix_baseline.txt"
+(cd "$tdir" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm base)
+: > "$tdir/scripts/check/text_len_bounded_byte_scan_baseline.txt"
+(cd "$tdir" && git add -A && git -c user.name=t -c user.email=t@t commit -qm drop-row)
+cd "$tdir"
+sh "$gate" --changed HEAD~1..HEAD
+"""
+        val (stdout, stderr, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+        val combined = stdout + "\n" + stderr
+        expect(code).to_equal(1)
+        expect(combined).to_contain("src/lib/bad.spl quote_end s (NEW")
+        expect(combined).to_contain("FAIL")

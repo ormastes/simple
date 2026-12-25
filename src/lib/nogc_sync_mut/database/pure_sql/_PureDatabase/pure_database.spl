@@ -42,9 +42,11 @@ export PureDatabaseBitmapReducerCloseOwnedV1, PureDatabaseBitmapQueryOwnedV1
 # Parsed statements kept for reuse.
 val _PREPARED_MAX: i64 = 256
 
-# The log is folded into a new image once it outgrows both this and the image,
-# so the cost of a commit does not depend on the size of the database.
+# The log is folded into a new image once it outgrows _WAL_FOLD_BYTES, or once
+# it reaches _WAL_FOLD_MIN_BYTES and outgrows the image, so neither commits nor
+# startup replay scale without bound.
 val _WAL_FOLD_BYTES: i64 = 4194304
+val _WAL_FOLD_MIN_BYTES: i64 = 16384
 
 # Dead rows of an in-memory table tolerated before it is compacted.
 val _DEAD_ROWS_MIN: i64 = 64
@@ -337,20 +339,27 @@ class PureDatabase:
         db._auto_checkpoint = false
         Ok(db)
 
-    static fn open(path: text) -> Result<PureDatabase, DbError>:
+    static fn _open(path: text, auto_checkpoint: bool) -> Result<PureDatabase, DbError>:
         var db: PureDatabase = PureDatabase.memory()?
         db._path = path
+        db._auto_checkpoint = auto_checkpoint
         if file_exists(path):
             db._load()?
+            if auto_checkpoint and db._wal_in_use and db._wal_bytes >= _WAL_FOLD_MIN_BYTES:
+                # Fold an accumulated log once on open (best effort so read-only
+                # directories or concurrent writers still open cleanly), avoiding
+                # repeated full WAL replay on every subsequent startup.
+                val _ = db._persist()
         else:
             db._needs_image = true
             db._persist()?
         Ok(db)
 
+    static fn open(path: text) -> Result<PureDatabase, DbError>:
+        PureDatabase._open(path, true)
+
     static fn open_deferred(path: text) -> Result<PureDatabase, DbError>:
-        var db: PureDatabase = PureDatabase.open(path)?
-        db._auto_checkpoint = false
-        Ok(db)
+        PureDatabase._open(path, false)
 
     me set_auto_checkpoint(enabled: bool):
         self._auto_checkpoint = enabled
@@ -396,6 +405,13 @@ class PureDatabase:
                 if table.rows.len() - table.live_count > table.live_count + _DEAD_ROWS_MIN:
                     _table_compact(table)
 
+    fn _should_fold_wal() -> bool:
+        if not self._wal_in_use:
+            return false
+        if self._wal_bytes >= _WAL_FOLD_BYTES:
+            return true
+        self._wal_bytes >= _WAL_FOLD_MIN_BYTES and self._wal_bytes > _file_bytes(self._path)
+
     me _publish() -> Result<(), DbError>:
         if not self._has_changes():
             return Ok(())
@@ -405,7 +421,7 @@ class PureDatabase:
         if self._needs_image:
             return self._persist()
         self._append_to_wal()?
-        if self._wal_bytes > _WAL_FOLD_BYTES and self._wal_bytes > _file_bytes(self._path):
+        if self._should_fold_wal():
             # The commit is already durable; folding is retried after the next.
             val folded = self._persist()
         Ok(())

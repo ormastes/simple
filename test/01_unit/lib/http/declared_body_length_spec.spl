@@ -1,0 +1,76 @@
+"""Every library writer of a Content-Length declares bytes, not characters.
+
+"Grüße" has five characters and seven bytes. A reader takes as many bytes as it
+was told, so a length counted in characters cuts the end of the body.
+
+Record: content_length_counts_characters_2026-12-25."""
+# @req REQ-SSPEC-LIB
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.editor.services.debug_session_dap_protocol.{editor_debug_dap_frame_message, editor_debug_dap_parse_frame_at}
+use std.gc_async_mut.http.response.{create_html_response as gc_html, create_json_response as gc_json, create_ok_response as gc_ok}
+use std.nogc_async_mut.http.response.{create_html_response as async_html, create_json_response as async_json, create_ok_response as async_ok}
+use std.nogc_async_mut.net.pure_server.{pure_server_https_release_response_wire as async_pure}
+use std.nogc_sync_mut.http.response.{create_html_response, create_json_response, create_ok_response}
+use std.nogc_sync_mut.mcp_sdk.transport.stdio.{content_length_header}
+use std.nogc_sync_mut.net.pure_server.{pure_server_https_release_response_wire as sync_pure}
+use std.nogc_sync_mut.web_framework.controller.{render_created, render_error, render_html, render_json}
+use std.web.http.server.{HttpRequest, HttpResponse, HttpServer}
+
+val BODY = "Grüße"
+
+fn read_as_declared(wire: text) -> text:
+    """The body a reader gets that takes as many bytes as the header says."""
+    val lower = wire.to_lower()
+    val name = "content-length:"
+    val at = lower.index_of(name)
+    if at < 0:
+        return "<no length>"
+    val field = wire.slice(at + name.byte_len(), wire.byte_len()).split("\n")[0]
+    val declared = field.trim().to_int() ?? -1
+    val blank = if wire.contains("\r\n\r\n"): "\r\n\r\n" else: "\n\n"
+    val start = wire.index_of(blank) + blank.byte_len()
+    val bytes = wire.bytes()
+    if start + declared > bytes.len():
+        return "<waits for more>"
+    bytes_to_text(bytes.slice(start, start + declared))
+
+fn length_header(headers: [(text, text)]) -> text:
+    for header in headers:
+        if header.0 == "Content-Length":
+            return header.1
+    "<no length>"
+
+describe "A body with an umlaut":
+    it "arrives whole from the HTTP response builders":
+        for wire in [
+            create_ok_response(BODY), create_json_response(200, BODY), create_html_response(200, BODY),
+            async_ok(BODY), async_json(200, BODY), async_html(200, BODY),
+            gc_ok(BODY), gc_json(200, BODY), gc_html(200, BODY), async_pure(BODY), sync_pure(BODY)]:
+            expect(read_as_declared(wire)).to_equal(BODY)
+
+    it "arrives whole from std.web.http.server":
+        for kind in ["text", "json", "html"]:
+            val answer = \request: match kind:
+                "text": HttpResponse.ok().text_body(BODY)
+                "json": HttpResponse.ok().json(BODY)
+                _: HttpResponse.ok().html(BODY)
+            val server = HttpServer.localhost(0).handler(answer)
+            expect(read_as_declared(server.dispatch_raw("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))).to_equal(BODY)
+
+    it "has its byte length in the headers of the web framework":
+        for response in [render_html(BODY), render_json(BODY), render_created(BODY), render_error(400, BODY)]:
+            expect(length_header(response.headers)).to_equal("7")
+
+    it "arrives whole in the frames of MCP and of the debugger":
+        expect(read_as_declared(content_length_header(BODY) + BODY)).to_equal(BODY)
+        expect(read_as_declared(editor_debug_dap_frame_message(BODY))).to_equal(BODY)
+
+    it "does not shift the next frame the debugger reads":
+        val both = editor_debug_dap_frame_message(BODY) + editor_debug_dap_frame_message("{}")
+        val first = editor_debug_dap_parse_frame_at(both, 0)
+        expect(first.0).to_equal(BODY)
+        val second = editor_debug_dap_parse_frame_at(both, first.1)
+        expect(second.0).to_equal("{}")
+        expect(second.1).to_equal(both.byte_len())

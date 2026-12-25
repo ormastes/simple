@@ -7422,8 +7422,10 @@ int64_t rt_value_eq(int64_t left, int64_t right) {
 
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
+    if (!a) return 0;
+    if (left == right) return 1;
     RtCoreString* b = rt_core_as_string(right);
-    if (!a || !b || a->len != b->len) return 0;
+    if (!b || a->len != b->len) return 0;
     return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
 }
 
@@ -10490,8 +10492,12 @@ int64_t rt_any_cast_int(int64_t value) {
  * the integer type, negative for an unsigned one.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
-    if (!rt_core_as_string(value)) return rt_any_to_int(value);
-    if (rt_string_char_count(value) == 1) return rt_string_char_code_at(value, 0);
+    RtCoreString* s = rt_core_as_string(value);
+    if (!s) return rt_any_to_int(value);
+    if (spl_utf8_well_formed((const uint8_t*)s->data, (size_t)s->len) &&
+        rt_string_char_count(value) == 1) {
+        return rt_string_char_code_at(value, 0);
+    }
     fprintf(stderr, "error: semantic: type mismatch: cannot cast str to %c%d\n",
             target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
     exit(1);
@@ -18811,11 +18817,52 @@ static void rt_io_file_require_fd(int64_t fd, const char* symbol) {
 
 /* Canonical descriptor provider for std.nogc_sync_mut.io.FileHandle. Mode
  * encoding matches runtime/src/value/sffi/file_io/io_file.rs exactly:
- * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create. */
+ * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create,
+ * 4 read/write existing regular file (no-follow, no-create),
+ * 5 read-only existing regular file (no-follow, no-create). */
 int64_t rt_io_file_open(const uint8_t* path_ptr, uint64_t path_len, int64_t mode) {
     char path[RT_TEXT_PATH_MAX];
     int flags;
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return -1;
+    if (mode == 4 || mode == 5) {
+        if (path_len == 0 || path[path_len - 1] == '/' || path[path_len - 1] == '\\') return -1;
+#if defined(_WIN32)
+        wchar_t* wide_path = rt_widen_long_path_rc(path);
+        if (!wide_path) return -1;
+        DWORD access = (mode == 4) ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        HANDLE handle = CreateFileW(
+            wide_path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wide_path);
+        if (handle == INVALID_HANDLE_VALUE) return -1;
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileType(handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        int crt_flags = (mode == 4 ? _O_RDWR : _O_RDONLY) | _O_BINARY;
+        int fd = _open_osfhandle((intptr_t)handle, crt_flags);
+        if (fd < 0) {
+            CloseHandle(handle);
+            return -1;
+        }
+        return (int64_t)fd;
+#elif defined(O_NOFOLLOW)
+        flags = (mode == 4 ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        int fd = open(path, flags);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            rt_crt_close(fd);
+            return -1;
+        }
+        return (int64_t)fd;
+#else
+        return -1;
+#endif
+    }
     switch (mode) {
         case 0: flags = O_RDONLY; break;
         case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;
@@ -26181,9 +26228,11 @@ int rt_str_is_ascii_cached(RtCoreString* s) {
  * the thread driving that loop: no shared state, so no lock.
  * Token contract (shared with the Rust runtime and the interpreter): an event
  * for an fd with no registered token reports the fd itself as the token.
- * An error/hangup-only event (no EPOLLIN/EPOLLOUT) reports ready == 0 (Read).
- * The poll_results/poll_ready/poll_tokens getters below are process-wide
- * (the getter ABI has no loop argument): one in-flight poll at a time. */
+ * An error/hangup-only event: this epoll loop and the interpreter report
+ * ready == 0 (Read). The WSAPoll loop below and the Rust runtime report what the
+ * fd was registered for; kqueue does so by itself, it ends each filter with EV_EOF.
+ * The poll_results/poll_ready/poll_tokens getters below give the last poll of
+ * the calling thread (the getter ABI has no loop argument). */
 typedef struct { int64_t token; int64_t set; } RtEvReg;
 typedef struct { int epfd; RtEvReg* regs; int64_t cap; } RtEvLoop;
 
@@ -26320,17 +26369,18 @@ bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     return ok;
 }
 
-SPL_BSS_SECTION("spl_poll") static int64_t poll_results[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_ready[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_tokens[256];
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
 
 int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms) {
     struct kevent events[256];
+    if (max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     struct timespec ts;
     ts.tv_sec = timeout_ms / 1000;
     ts.tv_nsec = (timeout_ms % 1000) * 1000000;
-    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, &ts);
+    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, timeout_ms < 0 ? NULL : &ts);
     if (n < 0) return 0;
     /* A mode-2 registration installs separate READ and WRITE filters; merge
      * both hits on one (fd, token) into a single ready == 2 entry, in
@@ -26444,10 +26494,9 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     if (!lp || max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     if (lp->len == 0) {
-        if (timeout_ms > 0) {
-            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
-            Sleep(wait_ms);
-        }
+        /* No limit: return now and then, a handle may have been registered. */
+        DWORD wait_ms = timeout_ms < 0 ? 100 : timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+        if (wait_ms > 0) Sleep(wait_ms);
         return 0;
     }
     WSAPOLLFD stack_pfds[256];
@@ -26476,8 +26525,12 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     for (int64_t i = 0; i < lp->len && out < max_events; i++) {
         short rev = pfds[i].revents;
         if (rev == 0) continue;
-        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
-        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        /* A failure is ready for whatever the socket waits for: WSAPoll does
+         * not set POLLRDNORM or POLLWRNORM with it. */
+        int64_t mode = lp->entries[i].mode;
+        int failed = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int readable = (rev & (POLLRDNORM | POLLIN)) != 0 || (failed && mode != 1);
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0 || (failed && (mode == 1 || mode == 2));
         poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
         poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
         poll_tokens[out] = lp->entries[i].token;

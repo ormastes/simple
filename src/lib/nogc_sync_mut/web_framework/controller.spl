@@ -8,6 +8,7 @@ Controller actions have signature:
     fn action_X(ctx: ControllerContext) -> HttpResponseData
 """
 
+use std.common.web.html_escape.{html_escape_core}
 use std.http_server.types.{HttpRequestData, HttpResponseData}
 use std.web_framework.flash.{FlashMessage}
 
@@ -70,15 +71,28 @@ fn has_param(ctx: ControllerContext, name: text) -> bool:
 # Response builders
 # ============================================================================
 
+fn response_with(status: i64, reason: text, headers: [(text, text)], body: text) -> HttpResponseData:
+    HttpResponseData(
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+        body_bytes: [],
+        body_file: "",
+        body_offset: 0,
+        body_length: 0,
+        chunked: false
+    )
+
 fn render_html(html: text) -> HttpResponseData:
     """200 HTML response."""
-    val headers: list = [("Content-Type", "text/html; charset=utf-8"),
-                         ("Content-Length", "{html.len()}")]
-    (200, "OK", headers, html)
+    val headers: [(text, text)] = [("Content-Type", "text/html; charset=utf-8"),
+                                   ("Content-Length", "{html.byte_len()}")]
+    response_with(200, "OK", headers, html)
 
 fn render_page(ctx: ControllerContext, template_path: text,
                data: Dict<text, text>) -> HttpResponseData:
-    """Render an HTML template file with simple {{key}} substitution.
+    """Render an HTML template file: {{key}} becomes text, {{{key}}} markup.
 
     Falls back to a plain text response if the file cannot be read.
     """
@@ -87,27 +101,27 @@ fn render_page(ctx: ControllerContext, template_path: text,
 
 fn render_json(json: text) -> HttpResponseData:
     """200 JSON response."""
-    val headers: list = [("Content-Type", "application/json"),
-                         ("Content-Length", "{json.len()}")]
-    (200, "OK", headers, json)
+    val headers: [(text, text)] = [("Content-Type", "application/json"),
+                                   ("Content-Length", "{json.byte_len()}")]
+    response_with(200, "OK", headers, json)
 
 fn render_created(json: text) -> HttpResponseData:
     """201 Created JSON response."""
-    val headers: list = [("Content-Type", "application/json"),
-                         ("Content-Length", "{json.len()}")]
-    (201, "Created", headers, json)
+    val headers: [(text, text)] = [("Content-Type", "application/json"),
+                                   ("Content-Length", "{json.byte_len()}")]
+    response_with(201, "Created", headers, json)
 
 fn render_redirect(location: text) -> HttpResponseData:
     """302 redirect response."""
-    val headers: list = [("Location", location), ("Content-Length", "0")]
-    (302, "Found", headers, "")
+    val headers: [(text, text)] = [("Location", location), ("Content-Length", "0")]
+    response_with(302, "Found", headers, "")
 
 fn render_error(status: i64, message: text) -> HttpResponseData:
     """Error response with given status and message body."""
     val reason = status_reason_text(status)
-    val headers: list = [("Content-Type", "text/plain"),
-                         ("Content-Length", "{message.len()}")]
-    (status, reason, headers, message)
+    val headers: [(text, text)] = [("Content-Type", "text/plain"),
+                                   ("Content-Length", "{message.byte_len()}")]
+    response_with(status, reason, headers, message)
 
 fn render_not_found() -> HttpResponseData:
     """404 Not Found response."""
@@ -136,17 +150,32 @@ fn status_reason_text(code: i64) -> text:
     "Unknown"
 
 fn read_template(path: text, data: Dict<text, text>) -> text:
-    """Read a template file and substitute {{key}} placeholders."""
+    """Read a template file and fill in its placeholders.
+
+    {{key}} is escaped for an element or a quoted attribute, but not for a
+    script or an onclick. {{{key}}} is markup that the program built itself.
+    """
     # Simple key substitution; a full template engine is in the app layer.
     var content = ""
     if file_exists(path):
         content = file_read_text_nilable(path) ?? "<html><body><p>Template unreadable: {path}</p></body></html>"
     else:
         content = "<html><body><p>Template not found: {path}</p></body></html>"
-    var result = content
-    for key in data.keys():
-        val value = data.get(key) ?? ""
-        result = result.replace("{{" + key + "}}", value)
+    # One pass over the template: an inserted value is never searched for
+    # placeholders. In a literal "{{{{" is two braces.
+    val parts = content.split("{{{{")
+    var result = parts[0]
+    for part in parts[1:]:
+        val raw = part.starts_with("{{")
+        val body = if raw: part.substring(1) else: part
+        val close = if raw: "}}}}}}" else: "}}}}"
+        val pieces = body.split(close)
+        val key = pieces[0]
+        if pieces.len() > 1 and data.contains_key(key):
+            val value = data.get(key) ?? ""
+            result = result + (if raw: value else: html_escape_core(value)) + body.substring(key.byte_len() + close.byte_len())
+        else:
+            result = result + "{{{{" + part
     result
 
 use std.io_runtime.{file_exists}

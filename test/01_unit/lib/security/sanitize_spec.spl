@@ -15,7 +15,10 @@
 
 use std.spec.step
 
-use std.security.sanitize.{sanitize_html, sanitize_url, sanitize_identifier, is_path_traversal, sanitize_path}
+use std.security.sanitize.{sanitize_html, sanitize_url, sanitize_identifier, is_path_traversal, sanitize_path, sanitize_url_path}
+use std.gc_async_mut.security.sanitize.{sanitize_url as gc_sanitize_url, sanitize_path as gc_sanitize_path, sanitize_url_path as gc_sanitize_url_path}
+use std.gc_sync_mut.security.sanitize.{sanitize_url as gs_sanitize_url, sanitize_path as gs_sanitize_path, sanitize_url_path as gs_sanitize_url_path}
+use std.nogc_sync_mut.security.sanitize.{sanitize_url as ns_sanitize_url, sanitize_path as ns_sanitize_path, sanitize_url_path as ns_sanitize_url_path}
 
 
 # ============================================================================
@@ -155,6 +158,35 @@ describe "sanitize_path":
     it "accepts safe paths":
         # @req REQ-SSPEC-UNIT
         step("accepts safe paths")
-        val result = sanitize_path("/static/style.css")
+        val result = sanitize_path("static/style.css")
         expect(result.is_ok()).to_equal(true)
-        expect(result.unwrap()).to_equal("/static/style.css")
+        expect(result.unwrap()).to_equal("static/style.css")
+
+    it "refuses absolute paths, drive letters and null bytes in every family":
+        # @req REQ-SSPEC-UNIT
+        step("refuses absolute paths, drive letters and null bytes in every family")
+        for path in ["/home/user/docs/file.txt", "/", "\\x", "C:\\x", "c:/x", "C:x", "a\0b", "a%00", "a/%2e%2E/b", "", "a" * 4097]:
+            expect("{path} {sanitize_path(path).is_err()} {gc_sanitize_path(path).is_err()} {gs_sanitize_path(path).is_err()} {ns_sanitize_path(path).is_err()}").to_equal("{path} true true true true")
+
+describe "sanitize_url_path":
+    it "accepts the path of a request":
+        # @req REQ-SSPEC-UNIT
+        step("accepts the path of a request")
+        for path in ["/", "/static/style.css", "/a%20b/", "/é/日本.html", "/" + "a" * 4095]:
+            for result in [sanitize_url_path(path), gc_sanitize_url_path(path), gs_sanitize_url_path(path), ns_sanitize_url_path(path)]:
+                expect(result.unwrap()).to_equal(path)
+
+    it "refuses another host, backslashes, traversal and null bytes":
+        # @req REQ-SSPEC-UNIT
+        step("refuses another host, backslashes, traversal and null bytes")
+        for path in ["", "static/style.css", "https://host/x", "//host/x", "/\\host/x", "/%2fhost/x", "/%2Fhost", "/\t/host", "/a\r\nb", "/a\x7Fb", "/a\\b", "/%5Chost", "/a%5cb", "/a/../b", "/a/%2e./b", "/a%00", "/a\0", "/" + "a" * 4096]:
+            expect("{path} {sanitize_url_path(path).is_err()} {ns_sanitize_url_path(path).is_err()}").to_equal("{path} true true")
+
+describe "sanitize_url in every family":
+    it "accepts only the schemes of the list":
+        # @req REQ-SSPEC-UNIT
+        step("accepts only the schemes of the list")
+        for url in ["http://a", "HTTPS://a/b", "/", "/page", "/é", "#part"]:
+            expect("{url} {sanitize_url(url).is_ok()} {gc_sanitize_url(url).is_ok()} {gs_sanitize_url(url).is_ok()} {ns_sanitize_url(url).is_ok()}").to_equal("{url} true true true true")
+        for url in ["ftp:x", "file:/etc/passwd", "gopher:x", "java\tscript:alert(1)", "ftp://a", "mailto:a@b", "page.html", "", "//host/x", " //host", "/\\host", "/\t/host", "https://a/\nb", "/a\x7Fb"]:
+            expect("{url} {sanitize_url(url).is_err()} {gc_sanitize_url(url).is_err()} {gs_sanitize_url(url).is_err()} {ns_sanitize_url(url).is_err()}").to_equal("{url} true true true true")

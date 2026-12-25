@@ -7,9 +7,16 @@ duplicate stream registration on the same connection is refused so a
 retried dispatch never shadows the in-flight request. Connection teardown
 removes every job of that connection while leaving sibling connections
 untouched.
+
+A handler that has started cannot be stopped. So the job of a stream that was
+reset stays here, and counts, until the handler announces its end; its answer is
+then dropped. Else a client could start any number of jobs by resetting each
+stream.
 """
 
+use std.http_server.h2_connection.{DEFAULT_MAX_CONCURRENT_STREAMS}
 use std.http_server.types.{HttpRequestData}
+
 
 # ============================================================================
 # Dispatch entry
@@ -29,17 +36,27 @@ class H2DispatchEntry:
 class H2AsyncDispatch:
     """Registry of in-flight jobs keyed by job id, unique per connection+stream."""
     entries: Dict<i64, H2DispatchEntry>
+    # "connection stream" of every job
+    streams: Dict<text, i64>
+    # The number of jobs of every connection
+    connections: Dict<i64, i64>
 
     static fn create() -> H2AsyncDispatch:
         """Create an empty dispatch registry."""
-        return H2AsyncDispatch(entries: {})
+        return H2AsyncDispatch(entries: {}, streams: {}, connections: {})
 
     me register(job_id: i64, connection_id: i64, stream_id: i64, request: HttpRequestData) -> bool:
-        """Admit one job unless its (connection, stream) pair is already taken."""
-        for entry in self.entries:
-            val existing = entry.1
-            if existing.connection_id == connection_id and existing.stream_id == stream_id:
-                return false
+        """Admit one job unless its (connection, stream) pair is already taken or
+        the connection has too many jobs."""
+        val stream = "{connection_id} {stream_id}"
+        if self.streams.contains_key(stream):
+            return false
+        val jobs = if self.connections.contains_key(connection_id): self.connections[connection_id] else: 0
+        # As many as the streams that a connection may have open.
+        if jobs >= DEFAULT_MAX_CONCURRENT_STREAMS:
+            return false
+        self.connections[connection_id] = jobs + 1
+        self.streams[stream] = job_id
         self.entries[job_id] = H2DispatchEntry(
             job_id: job_id,
             connection_id: connection_id,
@@ -62,7 +79,7 @@ class H2AsyncDispatch:
                 removed.append(existing)
                 removed_ids.append(existing.job_id)
         for job_id in removed_ids:
-            self.entries.remove(job_id)
+            self.remove(job_id)
         removed
 
     fn contains(job_id: i64) -> bool:
@@ -75,4 +92,56 @@ class H2AsyncDispatch:
             return self.entries[job_id]
         None
 
-export H2AsyncDispatch, H2DispatchEntry
+    me remove(job_id: i64) -> H2DispatchEntry?:
+        """Claim and remove one registered job entry, or nil."""
+        if not self.entries.contains_key(job_id):
+            return None
+        val entry = self.entries[job_id]
+        self.entries.remove(job_id)
+        self.streams.remove("{entry.connection_id} {entry.stream_id}")
+        val jobs = self.connections[entry.connection_id]
+        if jobs > 1:
+            self.connections[entry.connection_id] = jobs - 1
+        else:
+            self.connections.remove(entry.connection_id)
+        Some(entry)
+
+# ============================================================================
+# Running jobs of a worker, HTTP/1.1 and HTTP/2
+# ============================================================================
+
+val MAX_RUNNING_ASYNC_JOBS: i64 = 1024
+val MAX_ASYNC_BODY_BYTES: i64 = 268435456
+
+class RunningAsyncJob:
+    peer_addr: text
+    body_bytes: i64
+
+class RunningAsyncJobs:
+    """Every job that a handler has taken and not ended yet, also when its
+    connection is gone."""
+    jobs: Dict<i64, RunningAsyncJob>
+    places: ClientShare
+    body_bytes: ClientShare
+
+    static fn none() -> RunningAsyncJobs:
+        RunningAsyncJobs(jobs: {}, places: ClientShare.of(MAX_RUNNING_ASYNC_JOBS), body_bytes: ClientShare.of(MAX_ASYNC_BODY_BYTES))
+
+    me start(job_id: i64, request: HttpRequestData) -> bool:
+        """False: too many jobs, or too many bytes in them."""
+        val added = request.body_byte_len()
+        if not self.places.admits(request.peer_addr, 1) or not self.body_bytes.admits(request.peer_addr, added):
+            return false
+        self.jobs[job_id] = RunningAsyncJob(peer_addr: request.peer_addr, body_bytes: added)
+        self.places.change(request.peer_addr, 1)
+        self.body_bytes.change(request.peer_addr, added)
+        true
+
+    me end(job_id: i64):
+        if self.jobs.contains_key(job_id):
+            val job = self.jobs[job_id]
+            self.jobs.remove(job_id)
+            self.places.change(job.peer_addr, -1)
+            self.body_bytes.change(job.peer_addr, 0 - job.body_bytes)
+
+export H2AsyncDispatch, H2DispatchEntry, RunningAsyncJobs

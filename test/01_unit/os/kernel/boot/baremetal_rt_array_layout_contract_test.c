@@ -60,6 +60,7 @@ RuntimeValue rt_array_clear(RuntimeValue arr);
 RuntimeValue rt_array_clone(RuntimeValue arr);
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end);
 RuntimeValue rt_array_remove(RuntimeValue arr, int64_t i);
+int8_t rt_array_insert(RuntimeValue arr, int64_t i, RuntimeValue val);
 RuntimeValue rt_array_sort(RuntimeValue arr);
 RuntimeValue rt_array_new(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 0, 0); A(v)->len = 0; return v; }
 RuntimeValue rt_array_new_with_cap_u64(int64_t cap) { RuntimeValue v = rt_array_new(cap); A(v)->gc_flags |= 0x10; return v; }
@@ -233,6 +234,16 @@ static void test_packed_concat(void) {
     RuntimeValue w = arr(3, 0, 1);
     slots(w)[0] = INT(7); slots(w)[1] = INT(300); slots(w)[2] = INT(-1);
     CHECK(rt_array_remove(w, 0) == INT(7) && slots(w)[0] == INT(300) && slots(w)[2] == 3);
+    RuntimeValue x = arr(8, 0, 1); /* push of this test does not grow */
+    A(x)->len = 2; slots(x)[0] = INT(300); slots(x)[1] = INT(-1);
+    CHECK(rt_array_insert(x, 0, INT(7)) == 1 && A(x)->len == 3);
+    CHECK(slots(x)[0] == INT(7) && slots(x)[1] == INT(300) && slots(x)[2] == INT(-1));
+    CHECK(rt_array_insert(x, 4, INT(1)) == 0 && rt_array_insert(x, -1, INT(1)) == 0 && A(x)->len == 3);
+    CHECK(rt_array_insert(x, 3, INT(8)) == 1 && slots(x)[3] == INT(8));
+    CHECK(rt_array_insert(x, 1, INT(5)) == 1 && slots(x)[0] == INT(7) && slots(x)[1] == INT(5) && slots(x)[4] == INT(8));
+    CHECK(rt_array_insert(q, 1, INT(11)) == 1 && (A(q)->gc_flags & PACKED) && A(q)->len == 9);
+    CHECK(bytes(q)[0] == 12 && bytes(q)[1] == 11 && bytes(q)[2] == 13 && bytes(q)[8] == 200);
+    CHECK(rt_array_insert(INT(1), 0, INT(1)) == 0);
     rt_array_sort(w);
     CHECK(slots(w)[0] == INT(-1) && slots(w)[1] == INT(300));
 }
@@ -275,8 +286,45 @@ static void test_dict_copy(void) {
     CHECK(rt_dict_copy(3) == 3 && rt_dict_copy(other) == other);
 }
 
-int main(void) {
+/* Whatever is done to a packed [u8] and to the same numbers in slots must agree. */
+static RuntimeValue at(RuntimeValue v, int i) { return A(v)->gc_flags & PACKED ? INT(bytes(v)[i]) : slots(v)[i]; }
+static void same(const char *what, RuntimeValue p, RuntimeValue s) {
+    int ok = p != 3 && s != 3 && A(p)->type == 2 && A(s)->type == 2 && A(p)->len == A(s)->len;
+    for (int i = 0; ok && i < (int)A(s)->len; i++) ok = at(p, i) == at(s, i);
+    checks++;
+    if (!ok) { fails++; printf("FAIL %s differs between packed and slots\n", what); }
+}
+static RuntimeValue numbers(int packed) {
+    static const uint8_t v[] = {9, 200, 0, 7, 255, 7, 1};
+    RuntimeValue r = arr(16, packed, 1);
+    A(r)->len = 7;
+    for (int i = 0; i < 7; i++) if (packed) bytes(r)[i] = v[i]; else slots(r)[i] = INT(v[i]);
+    return r;
+}
+static void test_packed_equals_slots(void) {
+    RuntimeValue p = numbers(1), s = numbers(0);
+    same("copy", rt_array_copy(p), rt_array_copy(s));
+    same("clone", rt_array_clone(p), rt_array_clone(s));
+    same("value clone", rt_value_clone(p), rt_value_clone(s));
+    for (int i = 0; i <= 7; i++) for (int j = i + 1; j <= 7; j++) same("slice", rt_array_slice(p, i, j), rt_array_slice(s, i, j));
+    same("concat", rt_array_concat(p, p), rt_array_concat(s, s));
+    same("concat with slots", rt_array_concat(p, s), rt_array_concat(s, p));
+    CHECK(rt_array_min(p) == rt_array_min(s) && rt_array_max(p) == rt_array_max(s));
+    for (int i = 0; i < 256; i++) CHECK(rt_contains(p, INT(i)) == rt_contains(s, INT(i)));
+    CHECK(rt_array_insert(p, 2, INT(33)) == rt_array_insert(s, 2, INT(33))); same("insert", p, s);
+    CHECK(rt_array_remove(p, 4) == rt_array_remove(s, 4)); same("remove", p, s);
+    CHECK(rt_array_remove(p, 7) == rt_array_remove(s, 7)); same("remove behind the end", p, s);
+    rt_array_sort(p); rt_array_sort(s); same("sort", p, s);
+    rt_array_clear(p); rt_array_clear(s); CHECK(A(p)->len == 0 && A(s)->len == 0);
+}
+
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1) {
+        test_packed_equals_slots();
+        printf("%d checks, %d failures\n", checks, fails);
+        return fails ? 1 : 0;
+    }
     test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max(); test_packed_concat();
     test_extend(); test_dict_copy();
     printf("%d checks, %d failures\n", checks, fails);
