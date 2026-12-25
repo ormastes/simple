@@ -1575,8 +1575,9 @@ impl MirLowering:
         rt_array_push), the EXACT same shape as lower_array_map/
         lower_array_filter in method_calls_literals.spl. A `[u8]` or `[u64]` source on a
         hosted target is one `rt_array_copy` call instead, which keeps the
-        packed elements packed; every hosted runtime defines it. Freestanding
-        and wasm runtimes do not all define it and keep the loop. Ordinary
+        packed elements packed; every hosted runtime defines it. A `[u8]` on a
+        freestanding target follows `freestanding_byte_copy_fn_v1`; the other
+        targets keep the loop. Ordinary
         slot arrays preserve
         each tagged element unchanged. Authoritatively typed u8 arrays use
         the existing typed getter and box each octet, since packed backing
@@ -1631,12 +1632,18 @@ impl MirLowering:
 
         # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
         # loop below puts a raw u64 into a slot array, and a read gave an eighth
-        # of it. Freestanding and wasm runtimes pack no u64 and keep the loop.
-        val copies_packed = not as_list and (copy_is_u8_array or copy_is_u64_array) and self.packed_f64_lane_target_v1()
-        if copies_packed:
+        # of it. Freestanding and wasm targets keep the loop for u64.
+        var packed_copy_fn = ""
+        if not as_list and (copy_is_u8_array or copy_is_u64_array) and self.packed_f64_lane_target_v1():
+            packed_copy_fn = "rt_array_copy"
+        elif not as_list and copy_is_u8_array and source_element_type_known:
+            val byte_copy_fn = self.freestanding_byte_copy_fn_v1()
+            if byte_copy_fn != "":
+                return Some(self.finish_array_copy_v1(init_local, self.freestanding_byte_copy_v1(init_local, effective_type, byte_copy_fn)))
+        if packed_copy_fn != "":
             var b_copy = self.builder
             val copy_call = b_copy.emit_call(MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_array_copy"),
+                MirConstValue.Str(packed_copy_fn),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [effective_type], return_type: effective_type, is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(init_local)], effective_type)
             val packed_copy = copy_call ?? b_copy.new_temp(effective_type)
@@ -1756,6 +1763,34 @@ impl MirLowering:
             self.remember_local_hir_type(finished.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
             self.inferred_array_elem_state[finished.id] = 2
         Some(finished)
+
+    me freestanding_byte_copy_v1(source: LocalId, copy_type: MirType, copy_fn: text) -> LocalId:
+        """`if rt_array_len(source) > 0: copy_fn(source) else: rt_byte_array_new_len(0)`.
+        A `[u8]` that is nil at run time (a failed read, an extern) has length 0:
+        its copy is an empty list, as with the loop, and never nil."""
+        val raw = MirType.i64()
+        var b = self.builder
+        val length = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(source)], raw) ?? b.new_temp(raw)
+        val copied = b.new_local(None, copy_type, LocalKind.Var)
+        val zero = b.emit_const_int(0)
+        val filled = b.emit_binop(MirBinOp.Gt, mir_operand_copy(length), mir_operand_copy(zero), MirType.bool())
+        val copy_block = b.new_block(Some("bytecopy_filled"))
+        val empty_block = b.new_block(Some("bytecopy_empty"))
+        val exit_block = b.new_block(Some("bytecopy_exit"))
+        b.terminate_if(mir_operand_copy(filled), copy_block, empty_block)
+        for (block, name, argument, param) in [(copy_block, copy_fn, source, copy_type), (empty_block, "rt_byte_array_new_len", zero, raw)]:
+            b.switch_to_block(block)
+            val made = b.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(name),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [param], return_type: copy_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(argument)], copy_type) ?? b.new_temp(copy_type)
+            b.emit_copy(copied, made)
+            b.terminate_goto(exit_block)
+        b.switch_to_block(exit_block)
+        self.builder = b
+        self.runtime_array_locals[copied.id] = true
+        self.mark_runtime_value_local(copied.id)
+        copied
 
     me emit_array_buffer_free_v1(array: LocalId):
         val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(

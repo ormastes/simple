@@ -33,25 +33,51 @@ describe "typed byte-array value copy lowering":
             expect(mir.contains("rt_value_int_wide")).to_equal(false)
             expect(mir.contains("rt_array_push")).to_equal(false)
 
-    it "normalizes packed byte reads before storing them in the copied generic array, freestanding":
-        val mir = copy_function_mir(
-            "fn copy_bytes(data: [u8]) -> [u8]:\n    val copied = data\n    copied\n", "copy_bytes", "x86_64-unknown-none")
-        expect(mir.contains("HIR_ERROR:")).to_equal(false)
-        expect(mir.contains("MIR_ERROR:")).to_equal(false)
-        expect(mir).to_contain("rt_bytes_u8_at")
-        expect(mir).to_contain("rt_value_int_wide")
-        expect(mir).to_contain("rt_array_push")
-        expect(mir.contains("rt_array_get")).to_equal(false)
+    it "copies a byte list with the packed copy function of the x86_64 kernel runtime":
+        for triple in ["x86_64-unknown-none", "x86_64-unknown-none-elf"]:
+            for source in ["val copied = data", "val copied: [u8] = data"]:
+                val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes", triple)
+                expect(mir.contains("HIR_ERROR:")).to_equal(false)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_array_clone")
+                expect(mir.contains("rt_array_push")).to_equal(false)
+                # A list of length 0, or nil at run time, is copied as a new empty list.
+                expect(mir).to_contain("rt_array_len")
+                expect(mir).to_contain("rt_byte_array_new_len")
+                expect(mir.split("rt_array_clone").len()).to_equal(2)
+                # This one hands back the source above 2^20 elements there.
+                expect(mir.contains("rt_array_copy")).to_equal(false)
 
-    it "keeps the typed U8 read when binding to a typed destination, freestanding":
+    it "walks a packed copy in a loop that changes the list, x86_64 kernel":
         val mir = copy_function_mir(
-            "fn copy_bytes_typed(data: [u8]) -> [u8]:\n    val source: [u8] = data\n    source\n",
-            "copy_bytes_typed", "x86_64-unknown-none")
-        expect(mir.contains("HIR_ERROR:")).to_equal(false)
+            "fn walk(data: [u8]) -> i64:\n    var bytes = data\n    var sum = 0\n    for b in bytes:\n        bytes = []\n        sum = sum + b.to_i64()\n    sum\n",
+            "walk", "x86_64-unknown-none")
         expect(mir.contains("MIR_ERROR:")).to_equal(false)
+        expect(mir).to_contain("rt_array_clone")
         expect(mir).to_contain("rt_bytes_u8_at")
-        expect(mir).to_contain("rt_value_int_wide")
-        expect(mir).to_contain("rt_array_push")
+        expect(mir.contains("rt_array_push")).to_equal(false)
+
+    it "keeps the loop where the runtime has no packed copy":
+        for triple in ["aarch64-unknown-none", "arm64-unknown-none-elf", "riscv64-unknown-none-elf", "riscv32-unknown-none-elf",
+                "i686-unknown-none", "x86_64-unknown-simpleos", "wasm32-unknown-unknown", "wasm32-wasi"]:
+            for source in ["val copied = data", "val copied: [u8] = data"]:
+                val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes", triple)
+                expect(mir.contains("HIR_ERROR:")).to_equal(false)
+                expect(mir.contains("MIR_ERROR:")).to_equal(false)
+                expect(mir).to_contain("rt_bytes_u8_at")
+                expect(mir).to_contain("rt_value_int_wide")
+                expect(mir).to_contain("rt_array_push")
+                expect(mir.contains("rt_array_get")).to_equal(false)
+                expect(mir.contains("rt_array_clone")).to_equal(false)
+                expect(mir.contains("rt_array_copy")).to_equal(false)
+
+    it "keeps the loop for other elements on the x86_64 kernel":
+        for element in ["i64", "u64", "text"]:
+            val mir = copy_function_mir("fn copy_words(data: [{element}]) -> [{element}]:\n    val copied = data\n    copied\n",
+                "copy_words", "x86_64-unknown-none")
+            expect(mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(mir).to_contain("rt_array_push")
+            expect(mir.contains("rt_array_clone")).to_equal(false)
 
     it "preserves the bit-for-bit tagged-word copy path for other element types":
         val mir = copy_function_mir(
