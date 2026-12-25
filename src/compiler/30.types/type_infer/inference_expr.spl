@@ -148,9 +148,7 @@ impl HmInferContext:
                             i = i + 1
 
                         # Check body against expected return type
-                        self.lambda_depth = self.lambda_depth + 1
-                        val body_result = self.check_expr(body, return_type)
-                        self.lambda_depth = self.lambda_depth - 1
+                        val body_result = self.infer_lambda_body_v1(body, Some(return_type))
                         match body_result:
                             case Ok(_):
                                 self.exit_level()
@@ -1489,6 +1487,60 @@ impl HmInferContext:
             case Err(_): pass
         self.keep_census_since_v1(mark)
 
+    fn optional_return_text_v1(given: HirType, declared: HirType) -> text:
+        val where_ = if self.lambda_depth > 0: "a lambda in function" else: "function"
+        "optional value of type '{given.kind}' cannot satisfy the non-optional return type '{declared.kind}' of {where_} '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead"
+
+    me infer_lambda_body_v1(body: HirExpr, expected: HirType?) -> Result<HirType, TypeInferError>:
+        """The body of a lambda. A `return` in it leaves the lambda, so it is
+        held against the result the place of the lambda expects, not against
+        that of the function around it. A result nobody has given yet is
+        inferred from the body; the returned values are compared with it
+        afterwards."""
+        val outer_return = self.current_return_type
+        val outer_returns = self.lambda_returns
+        self.current_return_type = expected
+        self.lambda_returns = []
+        self.lambda_depth = self.lambda_depth + 1
+        var known = false
+        var outcome: Result<HirType, TypeInferError> = Ok(HirType(kind: HirTypeKind.Unit, span: body.span))
+        if val wanted = expected:
+            known = self._option_assign_is_non_optional_target(self.resolve(wanted))
+            match self.check_expr(body, wanted):
+                case Ok(_): outcome = Ok(wanted)
+                case Err(e): outcome = Err(e)
+        else:
+            outcome = self.synthesize_expr(body)
+        # With a known result each `return` was checked on the way.
+        if not known:
+            match outcome:
+                case Ok(result): self.check_lambda_returns_v1(body, self.resolve(result))
+                case Err(_): pass
+        self.lambda_depth = self.lambda_depth - 1
+        self.lambda_returns = outer_returns
+        self.current_return_type = outer_return
+        outcome
+
+    me check_lambda_returns_v1(body: HirExpr, result: HirType):
+        """Refuse a returned `T?` where the lambda gives a plain value: its last
+        value, or without one another `return`."""
+        val ends_in_return = match body.kind:
+            case Return(_): true
+            case Block(block): definitely_terminates(block)
+            case _: false
+        var plain: HirType? = None
+        if not ends_in_return and self._option_assign_is_non_optional_target(result):
+            plain = Some(result)
+        elif ends_in_return:
+            for given in self.lambda_returns:
+                val other = self.resolve(given)
+                if self._option_assign_is_non_optional_target(other): plain = Some(other)
+        if val declared = plain:
+            for given in self.lambda_returns:
+                val returned = self.resolve(given)
+                if self._option_assign_unwrap_inner(returned).is_some():
+                    self.error(TypeInferError.Other(self.optional_return_text_v1(returned, declared), given.span))
+
     me infer_return_expr(value: HirExpr?, span: Span) -> Result<HirType, TypeInferError>:
         """Infer a `return` statement and check it against the enclosing
         function's declared return type.
@@ -1504,6 +1556,7 @@ impl HmInferContext:
             case Some(v):
                 match self.synthesize_expr(v):
                     case Ok(value_ty):
+                        if self.lambda_depth > 0: self.lambda_returns.push(HirType(kind: value_ty.kind, span: v.span))
                         val declared_opt = self.current_return_type
                         if declared_opt.is_some():
                             val declared = self.resolve(declared_opt.unwrap())
@@ -1519,7 +1572,7 @@ impl HmInferContext:
                                     val is_non_opt_declared = self._option_assign_is_non_optional_target(declared)
                                     if is_opt_ret and is_non_opt_declared:
                                         self.error(TypeInferError.Other(
-                                            "optional value of type '{resolved_value.kind}' cannot satisfy the non-optional return type '{declared.kind}' of function '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead",
+                                            self.optional_return_text_v1(resolved_value, declared),
                                             v.span))
                                         # Yield the declared type so the
                                         # enclosing body-vs-return-type
@@ -2160,9 +2213,7 @@ impl HmInferContext:
                     param_types = param_types.push(param_ty)
                     self.bind_mono(p.name, param_ty)
 
-                self.lambda_depth = self.lambda_depth + 1
-                val body_result = self.synthesize_expr(body)
-                self.lambda_depth = self.lambda_depth - 1
+                val body_result = self.infer_lambda_body_v1(body, None)
                 match body_result:
                     case Ok(body_ty):
                         self.exit_level()

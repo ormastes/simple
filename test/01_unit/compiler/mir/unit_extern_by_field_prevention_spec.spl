@@ -1,0 +1,35 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""A unit crosses the call of an `extern fn` by its field: imported, narrow, checked.
+
+A unit is a record, so C got the address of the record: `labs(Dist(value: -4))`
+gave -4. The field is read before the call and the unit is built, and its range
+checked, after it. Decision 48, point 10.
+Bug: `native_unit_passed_to_extern_as_address_2026-12-26`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val UNITS: text = r"""
+unit Dist: i64 as dd
+unit Port: i64 as pp in 1..=9
+unit Small: i32 as ss
+"""
+
+describe "A unit of another module, width or range in an extern function":
+    if host_os() != "linux":
+        skip("is passed by its field", "the link line uses Linux linker flags")
+    else:
+        it "is passed by its field when the declaration is imported":
+            expect(native_modules_output(["unit_ext", "unit_ext_use"], [UNITS + "pub extern fn labs(v: Dist) -> Dist\n",
+                "use unit_ext.\{Dist, labs\}\nfn main() -> i64:\n    print labs(Dist(value: -4)).value\n    0\n"], "unit_extern_import")).to_equal("4\n")
+
+        it "is checked against its range when it comes back":
+            expect(native_program_output(UNITS + "extern fn labs(v: i64) -> Port\nfn main() -> i64:\n    print labs(-5).value\n    print labs(-50).value\n    0\n", "unit_extern_range")).to_contain("SPL-UNIT-005")
+
+        it "keeps the width of its field and leaves a plain number beside it alone":
+            expect(native_program_output(UNITS + "extern fn abs(v: Small) -> Small\nextern fn ldexp(v: f64, n: Small) -> f64\nfn main() -> i64:\n    print \"\{abs(Small(value: -7)).value\} \{ldexp(1.5, Small(value: 3))\}\"\n    0\n", "unit_extern_narrow")).to_equal("7 12.0\n")

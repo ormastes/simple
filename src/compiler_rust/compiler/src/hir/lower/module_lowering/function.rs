@@ -1887,6 +1887,10 @@ impl Lowerer {
                     function: f.name.clone(),
                 });
             };
+            // `p: &mut T` is the caller's own value, as `mut p: T` is. The
+            // body reads and writes a `T`.
+            let borrowed = self.borrowed_mut_inner(ty);
+            let ty = borrowed.unwrap_or(ty);
             // A `= None` default is only meaningful on an Option (`T?`)
             // parameter. Rejecting it here, at the declaration, is what lets
             // call sites fill an omitted `None` default as a constant
@@ -1913,7 +1917,7 @@ impl Lowerer {
             let is_me_receiver = param_idx == 0
                 && f.is_me_method
                 && (param.name == "self" || (owner_type.is_none() && !f.is_static));
-            let param_mutability = if is_me_receiver {
+            let param_mutability = if is_me_receiver || borrowed.is_some() {
                 ast::Mutability::Mutable
             } else {
                 param.mutability
@@ -1925,6 +1929,7 @@ impl Lowerer {
                 param_mutability,
                 param.inject,
             );
+            ctx.locals[param_index].borrowed_mut = borrowed.is_some();
             self.record_optional_trait_payload(param.ty.as_ref(), param_index, &mut ctx);
             if param.ty.is_none() && ty == TypeId::ANY {
                 let origin = format!("unannotated parameter `{}` of `{}`", param.name, f.name);

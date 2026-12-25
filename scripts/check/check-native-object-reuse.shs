@@ -19,21 +19,34 @@
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 
+# Waits until a new file beside $1 is newer than $1: the time step of the file
+# system, a few ms on most, 1 s on some. Gives up after about $2 seconds.
+clock_past() {
+    end=$(($(date +%s) + $2))
+    while rm -f "$1.next" && : > "$1.next"; do
+        [ -z "$(find "$1.next" -newer "$1")" ] || return 0
+        [ "$(date +%s)" -le "$end" ] || { echo "no file becomes newer than $1 within $2 s" >&2; return 2; }
+    done
+    return 2
+}
+
 # $1 label, $2 expected output, $3 more flags; prints the number of objects the build wrote
 build() {
-    : > "$out/stamp"; sleep 1; rm -f "$out/main"
+    stamp=build/native_cache/zz-reuse-stamp.$$
+    : > "$stamp" && clock_past "$stamp" 3 || return 2
+    rm -f "$out/main"
     # shellcheck disable=SC2086
     $cmd --mode one-binary --entry-closure --source "$src" --entry "$src/main.spl" \
         --backend llvm $3 --threads 2 -o "$out/main" > "$out/$1.log" 2>&1 || return 2
     [ "$("$out/main")" = "$2" ] || return 2
-    find build/native_cache -name 'aot-*.o' -newer "$out/stamp" | wc -l | tr -d ' '
+    find build/native_cache -name 'aot-*.o' -newer "$stamp" | wc -l | tr -d ' '
 }
 
 # Runs in the current directory. Every run has its own constant, so objects of
 # an earlier run cannot answer for the first build.
 measure() {
     src=tools/zz_native_object_reuse; out=$(mktemp -d) || return 2
-    trap 'rm -rf "$src" "$out"' EXIT; trap 'exit 2' HUP INT TERM
+    trap 'rm -rf "$src" "$out"; rm -f "build/native_cache/zz-reuse-stamp.$$" "build/native_cache/zz-reuse-stamp.$$.next"' EXIT; trap 'exit 2' HUP INT TERM
     mkdir -p "$src" build/native_cache
     printf 'use .a.{fa}\nuse .b.{fb}\n\nfn main():\n    print "{fa(2)} {fb(3)}"\n' > "$src/main.spl"
     checked=0; bad=""
@@ -90,7 +103,9 @@ EOF
         [ "$rc" -eq "${row#*:}" ] || { cat "$tmp/out"; echo "FAIL — selftest: ${row%:*} gave exit $rc"; exit 1; }
         cases=$((cases + 1))
     done
-    echo "PASS — $cases selftest fixture(s) checked"
+    touch -t 203801010000 "$tmp/later"
+    clock_past "$tmp/later" 0 2>/dev/null && { echo "FAIL — selftest: a stamp from the future was passed"; exit 1; }
+    echo "PASS — $((cases + 1)) selftest fixture(s) checked"
 }
 
 case "${1:-}" in

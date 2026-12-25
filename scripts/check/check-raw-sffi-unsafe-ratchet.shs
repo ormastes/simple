@@ -96,18 +96,29 @@ scan_tree() {
 }
 
 # The changed .spl files of one commit, as a tree of their own. A path that the
-# commit does not have is left out.
+# commit does not have is left out. The CI clone is sparse and has no blobs:
+# they come in one fetch, not one by one.
 changed_tree() {
     tree_rev=$1
     tree_dir=$2
-    rm -rf "$tree_dir"
+    rm -rf "$tree_dir" "$W/index"
     mkdir -p "$tree_dir/src"
-    GIT_INDEX_FILE="$W/index" git -C "$ROOT" read-tree "$tree_rev" || return 2
-    GIT_INDEX_FILE="$W/index" git -C "$ROOT" -c core.quotePath=false \
-        ls-files -- src test | LC_ALL=C sort >"$W/tree-all.txt"
-    LC_ALL=C comm -12 "$W/tree-all.txt" "$W/changed-spl.txt" >"$W/tree-files.txt"
-    GIT_INDEX_FILE="$W/index" git -C "$ROOT" checkout-index -f \
-        --prefix="$tree_dir/" --stdin <"$W/tree-files.txt" || return 2
+    git -C "$ROOT" -c core.quotePath=false ls-tree -r "$tree_rev" -- src test >"$W/tree-all.txt" || return 2
+    awk -F '\t' 'NR == FNR { want[$0]; next } ($2 in want) && $1 ~ / blob /' \
+        "$W/changed-spl.txt" "$W/tree-all.txt" >"$W/tree-files.txt"
+    test -s "$W/tree-files.txt" || return 0
+    promisor=$(git -C "$ROOT" config --get-regexp '^remote\..*\.promisor$' |
+        awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
+    if test -n "$promisor"; then
+        awk '{ print $3 }' "$W/tree-files.txt" | sort -u |
+            git -C "$ROOT" -c fetch.negotiationAlgorithm=noop fetch "$promisor" --no-tags \
+                --no-write-fetch-head --recurse-submodules=no --filter=blob:none --quiet --stdin >&2 || return 2
+    fi
+    GIT_INDEX_FILE="$W/index" git -C "$ROOT" -c core.sparseCheckout=false \
+        update-index --index-info <"$W/tree-files.txt" || return 2
+    cut -f2 "$W/tree-files.txt" | GIT_INDEX_FILE="$W/index" git -C "$ROOT" \
+        -c core.sparseCheckout=false -c core.autocrlf=false \
+        checkout-index -f --prefix="$tree_dir/" --stdin || return 2
     test "$(find "$tree_dir" -type f -o -type l | wc -l)" -eq "$(wc -l <"$W/tree-files.txt")"
 }
 
@@ -172,8 +183,20 @@ delta() {
         cut -f1,2 "$W/added-test.tsv" | sed -n '1,40p'
     }
     if test "$in_src" -gt 0; then
+        echo 'New raw declarations without a tag:'
         cut -f1,2 "$W/added-src.tsv"
-        echo "FAIL — $in_src new untagged raw SFFI declaration(s) under src/ in $files changed .spl file(s); use the typed function of the library, or tag the declaration with @unsafe(reason: ..., capabilities: [ffi]). A changed signature counts as new: tag the declaration when you change it. In a frozen folder only the owner decides."
+        cat <<'EOF'
+For each one, either call the typed function of the library that wraps it and
+drop the declaration, or write above it why the call is safe, for example:
+    @unsafe(reason: "read the monotonic clock; no pointer crosses the call", capabilities: [ffi])
+    extern fn rt_example() -> i64
+A declaration whose signature you changed counts as new.
+EOF
+        awk -F ', *' 'NR == FNR { if (/^    /) frozen[$2]; next }
+            { split($0, f, "\t"); for (p in frozen) if (index(f[1], p "/") == 1) { found = 1; exit } }
+            END { exit !found }' "$repo_root/config/check/frozen_migrated_sources.sdn" "$W/added-src.tsv" &&
+            echo "This change adds a raw declaration in a frozen folder: tag it with its reason, the approval for the folder covers it. Leave the ones that were there."
+        echo "FAIL — $in_src new untagged raw SFFI declaration(s) under src/ in $files changed .spl file(s)"
         return 1
     fi
     echo "PASS — $changed changed file(s) checked, $files of them .spl under src/ or test/, 0 new untagged raw declarations under src/"
@@ -228,6 +251,22 @@ selftest_delta() {
     git -C "$ROOT" checkout -q "$c0"
     echo text >"$ROOT/notes.txt"
     c_notes=$(st_commit)
+    # A clone like that of the required job: no blobs, sparse. The file:// server
+    # needs these two settings to hand out single blobs.
+    git -C "$ROOT" config uploadpack.allowFilter true
+    git -C "$ROOT" config uploadpack.allowAnySHA1InWant true
+    git -C "$ROOT" branch -f new "$c_new"
+    git clone -q --no-checkout --filter=blob:none --branch new "file://$ROOT" "$W/bare-blobs" 2>/dev/null
+    git -C "$W/bare-blobs" config core.sparseCheckout true
+    echo '/none/' >"$W/bare-blobs/.git/info/sparse-checkout"
+    cp -r "$W/bare-blobs" "$W/no-server"
+    git -C "$W/no-server" config remote.origin.url "file://$W/not-there"
+    st_full=$ROOT
+    ROOT="$W/no-server"
+    st_expect 'blobs that cannot be fetched' "$c0" "$c_new" 2 '^ERROR — nothing' || return 2
+    ROOT="$W/bare-blobs"
+    st_expect 'a clone without blobs' "$c0" "$c_new" 1 'one.spl.rt_fresh' || return 2
+    ROOT=$st_full
     st_expect 'a file without a declaration' "$c0" "$c_plain" 0 '^PASS — 1 changed' &&
         st_expect 'old debt in a changed file' "$c0" "$c_old" 0 '^PASS' &&
         st_expect 'a new declaration' "$c0" "$c_new" 1 'one.spl.rt_fresh' &&
@@ -290,7 +329,7 @@ EOF
         return 2
     fi
     selftest_delta || return 2
-    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/new/stale/multiline/empty cases and 13 delta cases checked'
+    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/new/stale/multiline/empty cases and 15 delta cases checked'
 }
 
 if test "$MODE" = selftest; then
