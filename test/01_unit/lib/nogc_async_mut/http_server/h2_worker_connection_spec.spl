@@ -17,6 +17,8 @@ val ROOT = "build/test-artifacts/h2_worker_connection"
 val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
 val PING = [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+# The client opens no more streams: GOAWAY with NO_ERROR.
+val LEAVE = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # An even stream belongs to the server: PROTOCOL_ERROR.
 val FAULT = [0, 0, 3, 1, 5, 0, 0, 0, 2, 130, 134, 132]
 
@@ -51,6 +53,7 @@ fn with_client(check: fn(Worker, TcpStream)):
     """Runs `check` with a worker and a client that has connected."""
     dir_create_all(ROOT)
     file_write_bytes(ROOT + "/small", "small".bytes())
+    file_write_bytes(ROOT + "/medium", "x".repeat(70000).bytes())
     file_write_bytes(ROOT + "/big", "x".repeat(6000000).bytes())
     val listener = TcpListener.bind("127.0.0.1:0").unwrap()
     var config = default_server_config()
@@ -160,6 +163,21 @@ describe "the asynchronous worker with an HTTP/2 client":
                 wire = wire + PING
             client.write_all(first_bytes(wire))
             expect(seen_by(worker, client)).to_equal("goaway 11 closed")
+        )
+
+    it "finishes the answer that waits for the window of a client that leaves":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + request(1, "medium") + LEAVE))
+            # 65535 bytes: what a client takes before it gives more.
+            expect(seen_by(worker, client)).to_equal("1:1 0:1:16384 0:1:16384 0:1:16384 0:1:16383")
+            client.write_all(bytes_of([0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 1, 0, 0]))
+            expect(seen_by(worker, client)).to_equal("0:1:4465 closed")
+        )
+
+    it "closes at once when a client leaves that waits for nothing":
+        with_client(\worker, client:
+            client.write_all(first_bytes(SETTINGS + request(1, "small") + LEAVE))
+            expect(seen_by(worker, client)).to_equal("1:1 0:1:5 closed")
         )
 
     it "does not wait for ever for a client that does not read":
