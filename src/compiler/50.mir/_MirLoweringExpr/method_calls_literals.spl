@@ -2437,7 +2437,7 @@ impl MirLowering:
             self.builder = b_f64_push
             self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
             return actual_recv
-        val push_val_tagged = self.u64_element_word_v1(push_val_raw) ?? self.stored_element_word_v1(push_val_raw)
+        val push_val_tagged = self.stored_element_word_v1(push_val_raw)
         val push_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_push"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -2496,7 +2496,7 @@ impl MirLowering:
         val value_operand = if insert_is_u64:
             mir_operand_copy(u64_raw_bits)
         else:
-            val tagged_value = self.u64_element_word_v1(raw_value) ?? self.stored_element_word_v1(raw_value)
+            val tagged_value = self.stored_element_word_v1(raw_value)
             self.aggregate_literal_operand(args[1].value, raw_value, tagged_value)
         val push_op = if insert_is_u64:
             MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_push"),
@@ -7516,7 +7516,7 @@ impl MirLowering:
                         # as lower_unresolved_array_push does.
                         val insert_value_raw = self.option_record_element_payload_v1(unresolved_receiver_local, args[1].value, self.lower_expr(self.int_stored_value_v1(receiver, args[1].value)))
                         self.note_container_elem_type(unresolved_receiver_local, insert_value_raw)
-                        val insert_value_tagged = self.u64_element_word_v1(insert_value_raw) ?? self.stored_element_word_v1(insert_value_raw)
+                        val insert_value_tagged = self.stored_element_word_v1(insert_value_raw)
                         val insert_value_op = self.aggregate_literal_operand(args[1].value, insert_value_raw, insert_value_tagged)
                         self.emit_insert_index_check_v1(unresolved_receiver_local, insert_index_local)
                         val insert_op = MirOperand(kind: MirOperandKind.Const(
@@ -8471,42 +8471,6 @@ impl MirLowering:
         if kind != "":
             self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
 
-    me u64_element_word_v1(local: LocalId) -> LocalId?:
-        """The word of a raw u64 stored in an array, None for any other value.
-        A u64 of 2^63 or more takes the unsigned box: its signed box printed it
-        negative when the list was read without the element type (`var h:
-        list = [x]`, a `list` field or parameter). A smaller u64 keeps the
-        word it had.
-        Bug: native_declared_list_of_u64_prints_address_2026-12-24"""
-        val actual = self.local_mir_type_of(local) ?? MirType.unit()
-        if actual.kind != MirTypeKind.U64 or self.is_runtime_value_local(local.id):
-            return None
-        var b = self.builder
-        val as_signed = b.emit_cast(mir_operand_copy(local), MirType.i64())
-        val zero = b.emit_const_int(0)
-        val is_high = b.emit_binop(MirBinOp.Lt, mir_operand_copy(as_signed), mir_operand_copy(zero), MirType.bool())
-        val word = b.new_temp(MirType.i64())
-        val high_block = b.new_block(Some("u64_element_unsigned_box"))
-        val low_block = b.new_block(Some("u64_element_signed_box"))
-        val join_block = b.new_block(Some("u64_element_box_join"))
-        b.terminate_if(mir_operand_copy(is_high), high_block, low_block)
-        b.switch_to_block(high_block)
-        self.builder = b
-        val unsigned_box = self.box_u64_runtime_value(local)
-        var b_high = self.builder
-        b_high.emit_copy(word, unsigned_box)
-        b_high.terminate_goto(join_block)
-        b_high.switch_to_block(low_block)
-        self.builder = b_high
-        val signed_box = self.box_runtime_value(local)
-        var b_low = self.builder
-        b_low.emit_copy(word, signed_box)
-        b_low.terminate_goto(join_block)
-        b_low.switch_to_block(join_block)
-        self.builder = b_low
-        self.mark_runtime_value_local(word.id)
-        Some(word)
-
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
         slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
@@ -8722,7 +8686,7 @@ impl MirLowering:
                                         case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
                                         case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
                                         case _: mixes_kinds = true
-                val boxed = self.u64_element_word_v1(local) ?? self.box_runtime_value(local)
+                val boxed = self.box_runtime_value(local)
                 operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
 
         # The lowered local is authoritative. Flat HIR expression metadata may
