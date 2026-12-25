@@ -1,0 +1,60 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Parenthesised and nested null-coalesce fallback prevention
+
+Prevention spec for `mir_null_coalesce_parenthesised_default_refused_2026-12-24`:
+Covers deeply nested right- and left-parenthesised `??` chains, `None` fallback,
+non-optional terminal defaults, scalar optional chains, and ensures mismatched
+record owners inside parenthesised fallbacks are still rejected.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+val MISMATCH_ERR = "null coalesce fallback does not match declared record owner"
+
+fn mir_errors_for(source: text, filename: text) -> text:
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    if mir.functions.len() == 0:
+        errors = errors.push("no lowered functions")
+    errors.join("\n")
+
+describe "parenthesised null-coalesce fallback prevention":
+    it "lowers deeply nested right- and left-parenthesised optional record chains":
+        step("Lower a ?? (b ?? (c ?? d)) and (a ?? b) ?? (c ?? d)")
+        val source = "struct Ty:\n    span: i64\nfn right_deep(a: Ty?, b: Ty?, c: Ty?, d: Ty?) -> Ty?:\n    a ?? (b ?? (c ?? d))\nfn both_paren(a: Ty?, b: Ty?, c: Ty?, d: Ty?) -> Ty?:\n    (a ?? b) ?? (c ?? d)\n"
+        expect(mir_errors_for(source, "deep_paren.spl")).to_equal("")
+
+    it "lowers parenthesised optional record fallback ending in None or a concrete record":
+        step("Lower a ?? (b ?? None) as Ty? and a ?? (b ?? Ty(span: 9)) as Ty")
+        val source = "struct Ty:\n    span: i64\nfn opt_none(a: Ty?, b: Ty?) -> Ty?:\n    a ?? (b ?? None)\nfn unwrap_concrete(a: Ty?, b: Ty?) -> i64:\n    val found = a ?? (b ?? Ty(span: 9))\n    found.span\n"
+        expect(mir_errors_for(source, "none_and_concrete.spl")).to_equal("")
+
+    it "still rejects mismatched record owners inside a parenthesised ?? fallback":
+        step("Verify a ?? (b ?? other_opt) and a ?? (other_a ?? other_b) both fail with owner mismatch")
+        val inner_mismatch = "struct Ty:\n    span: i64\nstruct Other:\n    span: i64\nfn bad1(a: Ty?, b: Ty?, c: Other?) -> Ty?:\n    a ?? (b ?? c)\n"
+        expect(mir_errors_for(inner_mismatch, "inner_mismatch.spl")).to_contain(MISMATCH_ERR)
+
+        val outer_mismatch = "struct Ty:\n    span: i64\nstruct Other:\n    span: i64\nfn bad2(a: Ty?, b: Other?, c: Other?) -> Ty?:\n    a ?? (b ?? c)\n"
+        expect(mir_errors_for(outer_mismatch, "outer_mismatch.spl")).to_contain(MISMATCH_ERR)
+
+    it "lowers parenthesised scalar optional chains cleanly":
+        step("Lower a ?? (b ?? c) over i64? returning i64?")
+        val source = "fn pick_i64(a: i64?, b: i64?, c: i64?) -> i64?:\n    a ?? (b ?? c)\n"
+        expect(mir_errors_for(source, "scalar_paren.spl")).to_equal("")
