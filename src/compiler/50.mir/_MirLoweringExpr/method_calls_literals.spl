@@ -9094,6 +9094,15 @@ impl MirLowering:
                         if self.repeat_type_needs_deep_copy_v1(vh):
                             self.remember_local_hir_type(value_word.id, vh, 0, 0)
                             copied_val = self.copy_repeat_container_v1(value_word, Some(vh), depth + 1)
+                    elif val noted_val_mir = self.noted_runtime_elem_type(source):
+                        match noted_val_mir.kind:
+                            case MirTypeKind.Dict(_, _):
+                                self.runtime_dict_locals[value_word.id] = true
+                                copied_val = self.copy_repeat_container_v1(value_word, None, depth + 1)
+                            case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                self.runtime_array_locals[value_word.id] = true
+                                copied_val = self.copy_repeat_container_v1(value_word, None, depth + 1)
+                            case _: ()
                     var p = self.builder
                     p.emit_call(set_fn, [mir_operand_copy(fresh), mir_operand_copy(key_word), mir_operand_copy(copied_val)], MirType(kind: MirTypeKind.I8))
                     self.builder = p
@@ -9188,6 +9197,8 @@ impl MirLowering:
             # `var qs = [p; n]` has no declared type: it takes that of the value.
             if record != "":
                 self.array_element_struct_syms[array.id] = record
+            elif is_array:
+                self.array_element_struct_syms[array.id] = "__runtime_array__"
             var known = self.find_local_hir_type(first.id)
             if is_text:
                 known = Some(HirType(kind: HirTypeKind.Str, span: value.span))
@@ -9276,6 +9287,21 @@ impl MirLowering:
         if val value_mir = self.local_mir_type_of(value_local):
             match value_mir.kind:
                 case MirTypeKind.U8: elem_type = value_mir
+                case MirTypeKind.Dict(dk, dv):
+                    match elem_type.kind:
+                        case MirTypeKind.I64:
+                            var eff_dv = dv
+                            match dv.kind:
+                                case MirTypeKind.I64:
+                                    if val noted_dv = self.noted_runtime_elem_type(value_local):
+                                        eff_dv = noted_dv
+                                case _: ()
+                            elem_type = MirType(kind: MirTypeKind.Dict(dk, eff_dv))
+                        case _: ()
+                case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                    match elem_type.kind:
+                        case MirTypeKind.I64: elem_type = value_mir
+                        case _: ()
                 case _: ()
         var is_f64_elem = false
         match elem_type.kind:
