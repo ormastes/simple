@@ -271,3 +271,32 @@ fn integer_literal_inserted_into_f64_array_is_a_boxed_float() {
         );
     }
 }
+
+/// Joining two lists needs a check only where the argument may be no list, or
+/// may put something else than a float into a list of floats.
+#[test]
+fn concat_is_checked_only_where_the_types_leave_it_open() {
+    for (left, right, checked) in [
+        ("[f64]", "[i64]", 1),
+        ("[f64]", "[text]", 1),
+        ("[f64]", "any", 1),
+        ("[i64]", "any", 1),
+        ("[f64]", "[f64]", 0),
+        ("[i64]", "[i64]", 0),
+    ] {
+        let source = format!("fn join(a: {left}, b: {right}) -> {left}:\n    a.concat(b)\n");
+        let mir = compile_to_mir(&source).unwrap();
+        assert_eq!(calls(&mir, "rt_array_concat_checked"), checked, "{left} {right}");
+        assert_eq!(calls(&mir, "rt_array_concat"), 1 - checked, "{left} {right}");
+    }
+}
+
+#[test]
+fn concat_with_a_known_scalar_is_a_lowering_error() {
+    for argument in ["\"ab\"", "5", "2.5", "true"] {
+        let source = format!("fn join(a: [i64]) -> [i64]:\n    a.concat({argument})\n");
+        let ast = simple_parser::Parser::new(&source).parse().expect("parse failed");
+        let error = crate::hir::lower(&ast).expect_err(argument).to_string();
+        assert!(error.contains("concat expects an array argument"), "{argument}: {error}");
+    }
+}

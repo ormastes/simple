@@ -84,6 +84,29 @@ class _PureUndo:
     top_rowid: i64
     top_stale: bool
 
+val _WATCH_ROWS: i64 = 1024
+
+# Lets a caller stop a long statement: the row loops ask `poll` every 1024 rows.
+class _PureWatch:
+    poll: fn() -> bool
+    left: i64
+    stopped: bool
+
+    # True once the statement must end; then every loop leaves at its next row.
+    me due() -> bool:
+        self.left = self.left - 1
+        if self.left > 0: return false
+        if not self.stopped:
+            val ask = self.poll
+            self.stopped = ask()
+            self.left = _WATCH_ROWS
+        if self.stopped: self.left = 0
+        self.stopped
+
+fn _never_stops() -> bool: false
+
+fn _watch_new() -> _PureWatch: _PureWatch(poll: _never_stops, left: _WATCH_ROWS, stopped: false)
+
 class _PureStore:
     tables: [_PureTable]
     by_name: Dict<text, i32>
@@ -91,9 +114,10 @@ class _PureStore:
     # Changes with every write; cached results are valid for one version.
     version: i64
     last_rowid: i64
+    watch: _PureWatch
 
 fn _store_new() -> _PureStore:
-    _PureStore(tables: [], by_name: {}, undo: [], version: 0, last_rowid: 0)
+    _PureStore(tables: [], by_name: {}, undo: [], version: 0, last_rowid: 0, watch: _watch_new())
 
 fn _table_new(name: text, cols: [text], types: [PureColumnTypeV1], schema_known: bool, pk_ci: i32) -> _PureTable:
     var affinity: [i32] = []

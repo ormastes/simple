@@ -1445,7 +1445,7 @@ mod tests {
         let source = concat!(
             "fn test(op: u32, params_ptr: u32) -> i64:\n",
             "    var result: i64 = 0\n",
-            "    @cfg(\"target_feature\", \"thumb\")\n",
+            "    @cfg(\"target_arch\", \"arm\")\n",
             "    asm volatile(\n",
             "        \"bkpt #0xAB\",\n",
             "        op = in(reg) op,\n",
@@ -1454,6 +1454,9 @@ mod tests {
             "    result\n",
         );
         parse_succeeds(source);
+        let unknown = source.replace("\"target_arch\", \"arm\"", "\"target_feature\", \"thumb\"");
+        let error = crate::Parser::new(&unknown).parse().unwrap_err().to_string();
+        assert!(error.contains("line 3") && error.contains("target_feature=thumb"), "{error}");
     }
 
     #[test]
