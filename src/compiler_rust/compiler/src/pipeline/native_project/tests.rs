@@ -154,6 +154,7 @@ fn boot_source_discovery_keeps_required_core_and_skips_fragments() {
     assert!(is_boot_c_translation_unit(Path::new("baremetal_runtime_core.inc.c")));
     assert!(!is_boot_c_translation_unit(Path::new("runtime_tail.inc.c")));
     assert!(!is_boot_c_translation_unit(Path::new("crt0.S")));
+    assert!(!is_boot_c_translation_unit(Path::new("up2_dci_uefi_loader.c")));
 }
 
 #[test]

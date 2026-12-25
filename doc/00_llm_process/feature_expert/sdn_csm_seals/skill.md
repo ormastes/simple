@@ -31,3 +31,16 @@ checkouts verify. Replaces the in-file `#sdn-crc32:` header (still accepted as L
   `pr-fix-land.shs`. Traps: `jj rebase` merges by path (no rename detection; not measured
   here); never shell-glob a seal pathspec (an index-only stage-1 seal is not on disk) -
   pass the glob to git quoted.
+- Blank line between tables (2026-12-25): `SdnDatabase.load` splits a file at empty lines only, so a
+  table header glued to the row above it is read as a row: the file does not load (fewer fields than
+  the table above has columns), or silently loses a table, under a correct seal
+  (`todo_db.sdn`, 2026-12-24). The gate reports it as `UNLOADABLE`, `reseal-sdn-crc32.shs` refuses to
+  seal it, and both row mergers (`sdn-rows-merge.shs`, `pr-fix-land.shs`) put the line back. One rule,
+  `csm_glued_tables` in `sdn-seal-lib.shs`; a line with only spaces does not separate tables.
+- Published commits (2026-12-25): `release-seals.yml` keeps one running and one pending run per branch;
+  `release-seals-range.shs` judges every first-parent commit since the last successful run. A red
+  commit that a later one repaired is a warning; a red head or an unchecked commit fails the run.
+  After a forced push the run is an ERROR until a manual run gives the new base.
+  A manual run with the `base` input skips a commit that can never be checked.
+  `check-sdn-crc32-sealed.shs --cache <private dir>` hashes a blob once per run (key: blob id, path,
+  seal name; good verdicts only).
