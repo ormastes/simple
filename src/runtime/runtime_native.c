@@ -6377,12 +6377,14 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
     RtCoreString* b = rt_core_as_string(right);
     int64_t left_text = left;
     int64_t right_text = right;
+    /* A nil operand stays empty text here, as before rt_to_string rendered
+     * nil as `nil`: native callers of text `+` may rely on it. */
     if (!a) {
-        left_text = rt_to_string(left);
+        left_text = left == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(left);
         a = rt_core_as_string(left_text);
     }
     if (!b) {
-        right_text = rt_to_string(right);
+        right_text = right == rt_core_nil() ? rt_string_new(NULL, 0) : rt_to_string(right);
         b = rt_core_as_string(right_text);
     }
     if (!a || !b) spl_panic("text concat: conversion failed");
@@ -6563,6 +6565,11 @@ int64_t rt_to_string(int64_t value) {
             case RT_VALUE_SPECIAL_FALSE:
                 return rt_string_new((const uint8_t*)"false", 5);
             case RT_VALUE_SPECIAL_NIL:
+                /* As the interpreter: a nil element of a `list`, a nil in an
+                 * interpolation or in a printed array/dict is `nil`
+                 * (native_nil_element_prints_empty_2026-12-23). Text
+                 * concatenation keeps nil as empty text: rt_string_concat. */
+                return rt_string_new((const uint8_t*)"nil", 3);
             default:
                 return rt_string_new(NULL, 0);
         }
@@ -14208,7 +14215,7 @@ int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else {
@@ -14235,7 +14242,7 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
         if (!rt_core_array_reserve_ptr(array, array->len + 1)) return 0;
     }
     if (flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[array->len++] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[array->len++] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
     } else if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[array->len++] = f64_val;
     } else {

@@ -1,0 +1,169 @@
+"""A connection over TLS carries bytes in both directions, whatever they are and
+however the peer splits them into records.
+
+The server used to read each decrypted record as text, and to turn a whole
+response into text before it encrypted it. One byte that is not UTF-8 emptied
+the record or the response.
+
+The server refuses to start with TLS (async_http_tls_listener_incomplete_2026-12-22.md),
+so these cases give a worker the keys of a finished handshake.
+
+Row: http_server_tls_request_body_that_is_not_text_is_lost_2026-12-25."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_record, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+val PNG: [u8] = [137, 80, 78, 71, 0, 255]
+val KOREAN: [u8] = [237, 149, 156, 234, 184, 128]
+
+fn joined(parts: [[u8]]) -> [u8]:
+    var all: [u8] = []
+    for part in parts:
+        for byte in part:
+            all.push(byte)
+    all
+
+fn head(length: i64) -> [u8]:
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n".bytes()
+
+fn sealed(plain: [u8], sequence: i64) -> [u8]:
+    tls12_gcm_seal_record(plain, CLIENT_KEY, CLIENT_SALT, sequence)
+
+fn with_worker(check: fn(Worker, i64, TcpStream)):
+    """Runs `check` with a worker, a descriptor of its own and the peer of that descriptor."""
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:0"
+    match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+        Ok(created):
+            var worker = created
+            val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+            val peer = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+            val accepted = listener.accept().unwrap()
+            check(worker, accepted.fd, peer)
+            peer.close()
+            listener.close()
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+fn start_tls(worker: Worker, fd: i64):
+    """A new connection whose handshake is done."""
+    var w = worker
+    w.tls_rx_streams.remove(fd)
+    w.tls_sessions[fd] = TlsSessionState(keys: TlsSessionKeys(client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY,
+        client_write_iv: CLIENT_SALT, server_write_iv: SERVER_SALT, client_write_mac_key: "", server_write_mac_key: ""),
+        cipher_suite: 156, client_seq: 1, server_seq: 1)
+    w.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+
+fn received(worker: Worker, fd: i64, reads: [[u8]]) -> text:
+    """What the connection holds after these reads from the socket."""
+    var w = worker
+    start_tls(w, fd)
+    for read in reads:
+        w.handle_recv(fd, read, 0)
+    if not w.connections.contains_key(fd):
+        return "closed"
+    match w.connections[fd].request:
+        Some(request): "body {request.body_bytes} text '{request.body}' records {w.tls_sessions[fd].client_seq - 1}"
+        None: "waiting, records {w.tls_sessions[fd].client_seq - 1}"
+
+fn one_read_each(records: [[u8]]) -> [[u8]]:
+    var reads: [[u8]] = []
+    for index in 0..records.len():
+        reads.push(sealed(records[index], index + 1))
+    reads
+
+fn sent(worker: Worker, fd: i64, peer: TcpStream) -> [u8]:
+    """Decrypts all the worker has sent on `fd` since `start_tls`."""
+    var w = worker
+    var plain: [u8] = []
+    val records = w.tls_sessions[fd].server_seq - 1
+    w.driver.flush()
+    val _done = w.driver.poll_count(64, 100)
+    for index in 0..records:
+        val header = peer.read_exact(5).unwrap()
+        val payload = peer.read_exact(header[3].to_i64() * 256 + header[4].to_i64()).unwrap()
+        match tls12_gcm_open_record(joined([header, payload]), SERVER_KEY, SERVER_SALT, index + 1):
+            Some(part): plain = joined([plain, part])
+            None: expect("record {index}").to_equal("decrypted")
+    plain
+
+describe "a request body over TLS":
+    it "arrives whole when it is not text":
+        with_worker(\w, fd, _peer:
+            val whole = "body {PNG} text '' records"
+            # Head and body in one record, then the body in a record of its own.
+            expect(received(w, fd, one_read_each([joined([head(6), PNG])]))).to_equal("{whole} 1")
+            expect(received(w, fd, one_read_each([head(6), PNG]))).to_equal("{whole} 2")
+            # The body over several records, each in its own read and all in one read.
+            val split = one_read_each([head(6), PNG.slice(0, 1), PNG.slice(1, 4), PNG.slice(4, 6)])
+            expect(received(w, fd, split)).to_equal("{whole} 4")
+            expect(received(w, fd, [joined(split)])).to_equal("{whole} 4")
+        )
+
+    it "arrives as text when a character is split between two records":
+        with_worker(\w, fd, _peer:
+            for cut in [1, 5]:
+                val records = one_read_each([joined([head(6), KOREAN.slice(0, cut)]), KOREAN.slice(cut, 6)])
+                expect(received(w, fd, records)).to_equal("body {KOREAN} text '한글' records 2")
+        )
+
+    it "never takes a record that does not decrypt for an empty one":
+        with_worker(\w, fd, _peer:
+            val empty = sealed([], 2)
+            expect(received(w, fd, [sealed(head(6), 1), empty, sealed(PNG, 3)])).to_equal("body {PNG} text '' records 3")
+            for place in [5, 13, empty.len() - 1]:
+                var forged = sealed(PNG, 2)
+                forged[place] = (255 - forged[place].to_i64()).to_u8()
+                # A refused connection closes its descriptor, so each case has a pair of its own.
+                val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+                val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+                val accepted = listener.accept().unwrap()
+                expect("{place} {received(w, accepted.fd, [sealed(head(6), 1), forged])}").to_equal("{place} closed")
+                expect(w.tls_sessions.contains_key(accepted.fd)).to_equal(false)
+                client.close()
+                listener.close()
+        )
+
+describe "a response over TLS":
+    it "is sent whole when it is not text":
+        with_worker(\w, fd, peer:
+            start_tls(w, fd)
+            var image = default_response_data(200, "OK", "")
+            image.body_bytes = PNG
+            w.send_response(fd, image, 0)
+            val plain = sent(w, fd, peer)
+            expect(plain.len() > PNG.len()).to_equal(true)
+            expect(plain).to_equal(w.connections[fd].get_response_bytes_buf())
+            expect(plain.slice(plain.len() - PNG.len(), plain.len())).to_equal(PNG)
+        )
+
+    it "is cut into records by bytes, not by characters":
+        with_worker(\w, fd, peer:
+            start_tls(w, fd)
+            expect(w._submit_tls_records(fd, KOREAN, 4)).to_equal(true)
+            expect(w.tls_sessions[fd].server_seq).to_equal(3)
+            expect(sent(w, fd, peer)).to_equal(KOREAN)
+        )
+
+    it "refuses a record size that no record can have":
+        with_worker(\w, fd, peer:
+            start_tls(w, fd)
+            for limit in [-1, 0, 16385]:
+                expect(w._submit_tls_records(fd, PNG, limit)).to_equal(false)
+            expect(w.tls_sessions[fd].server_seq).to_equal(1)
+            expect(w.op_to_fd.len()).to_equal(0)
+        )

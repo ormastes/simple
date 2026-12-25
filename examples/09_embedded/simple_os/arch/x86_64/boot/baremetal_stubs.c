@@ -923,6 +923,18 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
     return (RuntimeValue)(uintptr_t)p;
 }
 
+/* Compiled code gives back a block of rt_alloc that only it still holds, such as its
+ * own copy of a parameter. An address that starts no live block is left alone: a
+ * literal, the middle of a block, or a block that was given back before.
+ * No lock, as in malloc: both need one before two CPUs, or an interrupt handler,
+ * use the heap at the same time. */
+RuntimeValue rt_free(RuntimeValue ptr)
+{
+    void *p = (void *)(uintptr_t)ptr;
+    if (simpleos_reclaim_block(&_heap_state, p)) free(p);
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch
@@ -13680,6 +13692,17 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* a.merge(b), a.extend(b), and the array a `mut` parameter hands back: the first
+ * `count` elements of `src` behind those of `dst`, converted to its storage. */
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
+{
+    if (count <= 0) return 1;
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
+    for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -14314,6 +14337,12 @@ RuntimeValue rt_map_clone(RuntimeValue map)
         rt_map_set(new_map, m->keys[i], m->values[i]);
     }
     return new_map;
+}
+
+/* A dict that is copied by value. Anything else is handed back, as in the hosted runtime. */
+RuntimeValue rt_dict_copy(RuntimeValue dict)
+{
+    return decode_map(dict) ? rt_map_clone(dict) : dict;
 }
 
 /* rt_map_merge(map_a, map_b) — merge b into a copy of a */
@@ -16585,6 +16614,8 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = 0; return 1;
         case 4:   /* getpid/getppid — non-negative so libc's linux probe is false */
             *out = (a0 == 1) ? 1 : 2; return 1;
+        case 9:   /* GetParentPid: the parent of the pid call 4 answers */
+            *out = 1; return 1;
         case 10: {  /* mmap: anon bump, OR file-backed (LLVM MemoryBuffer maps
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */

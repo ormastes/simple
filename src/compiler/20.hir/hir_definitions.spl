@@ -929,6 +929,45 @@ pub fn hir_is_plain_int_literal(kind: HirExprKind) -> bool:
         case HirExprKind.IntLit(_, suffix): suffix.is_none()
         case _: false
 
+pub fn struct_construct_spread_base(e: HirExpr) -> HirExpr?:
+    """Paren-form struct-construct spread (`Ctor(..base, field: x)`) has no
+    dedicated spread token in the parser (parser/src/expressions/helpers.rs::
+    parse_arguments) -- `..base` parses as an ordinary unlabeled open-start
+    range literal: HirExprKind.Range(start, end, ...) with start == None,
+    end == base. Detect that exact shape here so lower_struct_construct can
+    merge base's fields into the constructed aggregate instead of routing
+    the bogus Range through lower_range (which used to emit a nonsense
+    rt_range(0, <base's pointer bits>) call -- see bug doc
+    native_build_fresh_seed_optionwrap_landmine_2026-07-18.md, "SCOPE
+    CORRECTION" section). Mirrors the interpreter-side fix in
+    interpreter_call/core/class_instantiation.rs (instantiate_class)."""
+    match e.kind:
+        case HirExprKind.Range(start, end, _, _):
+            if start == None and end != None:
+                return end
+            return None
+        case _:
+            return None
+
+pub fn constructor_argument_fields_v1(args: [HirCallArg], fields: [text]) -> [text]:
+    """The field that each constructor argument sets, "" for none: a name wins,
+    an unnamed argument takes the next declared field that no name claims, and
+    `..base` takes none. The rule of lower_struct_construct in MIR.
+    Bug: ctor_unnamed_argument_paired_by_index_in_presence_scan_2026-12-24"""
+    val claimed = args.filter(\a: a.has_name).map(\a: a.name)
+    val free = fields.filter(\f: not claimed.contains(f))
+    var next = 0
+    var set_fields: [text] = []
+    for arg in args:
+        if arg.has_name:
+            set_fields.push(arg.name)
+        elif struct_construct_spread_base(arg.value).is_some() or next >= free.len():
+            set_fields.push("")
+        else:
+            set_fields.push(free[next])
+            next = next + 1
+    set_fields
+
 # The `narrow_int_result_code` width code of a HIR type.
 @allow(primitive_api)
 pub fn hir_narrow_int_code(type_: HirType) -> i64:

@@ -5,6 +5,7 @@ use app.pkg.tools_gh.{
     compute_file_sha256,
     detect_host_tools_platform,
     expand_requested_tool_names,
+    SplitRepoReleasePickV1,
     select_split_repo_release_from_entries,
     split_repo_archive_candidates,
     tools_tar_command
@@ -27,6 +28,11 @@ fn _unwrap_manifest(source: text) -> Result<text, text>:
     match parse_install_manifest(source):
         case Ok(m): Ok(m.name)
         case Err(e): Err(e)
+
+fn _picked(pick: SplitRepoReleasePickV1) -> text:
+    match pick:
+        case SplitRepoReleasePickV1.Picked(tag, _, asset): tag + " " + asset
+        case SplitRepoReleasePickV1.NotPublished(reason): "not published: " + reason
 
 fn _write_mock_gh_script(script_path: text, releases_json: text, assets_dir: text, log_path: text) -> bool:
     val json_path = assets_dir + "/releases.json"
@@ -153,14 +159,14 @@ describe "spm ecosystem repository resolution and manifest parsing":
         if val Some(b) = browser:
             expect(b.gh_repo).to_equal("ormastes/simple-browser")
             expect(b.archive_prefix).to_equal("simple-browser")
-            expect(b.supports_noarch_spk).to_equal(false)
+            expect(b.supports_noarch_spk).to_equal(true)
 
         val ide = resolve_ecosystem_repo("ide")
         expect(ide.is_some()).to_equal(true)
         if val Some(i) = ide:
             expect(i.gh_repo).to_equal("ormastes/simple-ide")
             expect(i.archive_prefix).to_equal("simple-ide")
-            expect(i.supports_noarch_spk).to_equal(false)
+            expect(i.supports_noarch_spk).to_equal(true)
 
         val os_pkg = resolve_ecosystem_repo("simple-os")
         expect(os_pkg.is_some()).to_equal(true)
@@ -175,7 +181,7 @@ describe "spm ecosystem repository resolution and manifest parsing":
             expect(m.id).to_equal("simple-media-editor")
             expect(m.gh_repo).to_equal("ormastes/simple-media-editor")
             expect(m.archive_prefix).to_equal("simple-media-editor")
-            expect(m.supports_noarch_spk).to_equal(false)
+            expect(m.supports_noarch_spk).to_equal(true)
 
         expect(resolve_ecosystem_repo("nonexistent-unknown-pkg").is_none()).to_equal(true)
 
@@ -262,19 +268,19 @@ describe "spm ecosystem repository resolution and manifest parsing":
         val stable_pick = select_split_repo_release_from_entries(
             entries, "simple-payment", "", "", "linux-x86_64", "release", true, SpmPrereleaseModeV1.Disallow
         ).unwrap()
-        expect(stable_pick.0).to_equal("v0.2.0")
-        expect(stable_pick.2).to_equal("simple-payment-0.2.0-noarch.spk")
+        expect(_picked(stable_pick)).to_equal("v0.2.0 simple-payment-0.2.0-noarch.spk")
 
         val rc_pick = select_split_repo_release_from_entries(
             entries, "simple-payment", "", "", "linux-x86_64", "release", true, SpmPrereleaseModeV1.Allow
         ).unwrap()
-        expect(rc_pick.0).to_equal("v0.3.0-rc.1")
-        expect(rc_pick.2).to_equal("simple-payment-0.3.0-rc.1-noarch.spk")
+        expect(_picked(rc_pick)).to_equal("v0.3.0-rc.1 simple-payment-0.3.0-rc.1-noarch.spk")
 
         val no_spk_err = select_split_repo_release_from_entries(
             entries, "simple-payment", "", "", "linux-x86_64", "release", false, SpmPrereleaseModeV1.Disallow
         )
-        expect(no_spk_err.is_err()).to_equal(true)
+        match no_spk_err:
+            case Ok(SplitRepoReleasePickV1.NotPublished(reason)): expect(reason).to_contain("simple-payment")
+            case _: fail("expected no matching asset")
 
     it "routes split-repo binary and noarch.spk installs to spec.gh_repo and falls back to Git when unpublished":
         val root = secure_temp_dir(get_temp_dir(), ".spm-split-routing-test-").unwrap()

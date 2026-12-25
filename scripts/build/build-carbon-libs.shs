@@ -13,7 +13,7 @@
 # Verdict line (for --check-versions and --selftest) is ALWAYS last on stdout:
 #   PASS — ...  (exit 0)
 #   FAIL — ...  (exit 1)
-#   ERROR — ... (exit 2)
+#   ERROR — ... (exit 2; 129/130/143 when HUP/INT/TERM ended the run)
 set -u
 export LC_ALL=C
 _script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -50,6 +50,24 @@ fail_verdict() {
 error_verdict() {
     printf 'ERROR — %s\n' "$1"
     exit 2
+}
+
+require_digest_row() {
+    # Args: rc row what. A failed or partial digest must not be read as "no
+    # previous build", which would accept any interface change as a cold build.
+    [ "$1" -eq 0 ] && printf '%s\n' "$2" | awk -F'\t' '
+        NR == 1 && NF == 4 && $1 ~ /^[0-9]+$/ {
+            ok = 1
+            for (i = 2; i <= 4; i++) if (length($i) != 64 || $i ~ /[^0-9a-f]/) ok = 0
+        }
+        END { exit !(ok && NR == 1) }
+    ' || error_verdict "cannot compute $3 digests; nothing was verified"
+}
+
+interrupted_verdict() {
+    # Args: 128+signal
+    printf 'ERROR — interrupted by a signal; nothing was verified\n'
+    exit "$1"
 }
 
 sha256_of_stdin() {
@@ -184,9 +202,9 @@ mktempdir() {
 # only removes the directory lets it go on without its plan and print PASS.
 cleanup_on_exit() {
     trap "rm -rf '$1'" EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'interrupted_verdict 129' HUP
+    trap 'interrupted_verdict 130' INT
+    trap 'interrupted_verdict 143' TERM
 }
 
 parse_packs_sdn() {
@@ -774,7 +792,7 @@ resolve_root_and_cfg() {
 parse_and_order_or_fail() {
     _cfg_file="$1"
     _work="$2"
-    parse_packs_sdn "$_cfg_file" > "$_work/raw.tsv"
+    parse_packs_sdn "$_cfg_file" > "$_work/raw.tsv" || error_verdict "cannot parse $CONFIG_REL"
     if grep -q '^BADROW' "$_work/raw.tsv" 2>/dev/null; then
         _bad=$(awk -F'\t' '$1=="BADROW"{print $2; exit}' "$_work/raw.tsv")
         fail_verdict "malformed row in $CONFIG_REL: $_bad"
@@ -790,7 +808,7 @@ parse_and_order_or_fail() {
         valid_uint "$_amin" || fail_verdict "invalid abi_minor '$_amin' on pack $_p"
     done < "$_work/raw.tsv"
 
-    topo_order_packs "$_work/raw.tsv" > "$_work/ordered.tsv"
+    topo_order_packs "$_work/raw.tsv" > "$_work/ordered.tsv" || error_verdict "cannot order packs in $CONFIG_REL"
     if grep -q '^UNKNOWN_DEP' "$_work/ordered.tsv" 2>/dev/null; then
         _ud=$(awk -F'\t' '$1=="UNKNOWN_DEP"{print $2 " -> " $3; exit}' "$_work/ordered.tsv")
         fail_verdict "unknown dependency in pack graph: $_ud"
@@ -836,7 +854,7 @@ compute_plan_table() {
                 fail_verdict "cannot read base manifest at $BASE_REF"
             mkdir "$_w/base-validated"
             parse_and_order_or_fail "$_w/base_cfg.sdn" "$_w/base-validated"
-            cp "$_w/base-validated/raw.tsv" "$_w/base_raw.tsv"
+            cp "$_w/base-validated/raw.tsv" "$_w/base_raw.tsv" || error_verdict "cannot keep the base manifest"
             if ! _rollback=$(check_pack_version_floors "$_w/base_raw.tsv" "$_w/raw.tsv"); then
                 fail_verdict "VERSION_ROLLBACK against $BASE_REF: $_rollback"
             fi
@@ -849,6 +867,7 @@ compute_plan_table() {
     _cur_compat="${TRIPLE}|${TIER}|${SEMANTIC_MODE}|${BUILD_PROFILE}|${COMPILER_ID}|${RUNTIME_ID}"
     while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
         _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w" "$_p")
+        require_digest_row "$?" "$_dig" "$_p"
         _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
         _ssha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $2}')
         _isha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $3}')
@@ -890,12 +909,14 @@ compute_plan_table() {
                 _prev_compat="${_psc_tr}|${_psc_tier}|${_psc_sem}|${_psc_prof}|${_psc_comp}|${_psc_rt}"
             fi
         elif [ "$_base_cfg_ok" -eq 1 ]; then
-            _brow=$(awk -F'\t' -v p="$_p" '$1==p{print $0; exit}' "$_w/base_raw.tsv")
+            _brow=$(awk -F'\t' -v p="$_p" '$1==p{print $0; exit}' "$_w/base_raw.tsv") ||
+                error_verdict "cannot read the base row of $_p"
             if [ -n "$_brow" ]; then
                 _prev_sv=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $4}')
                 _prev_amaj=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $5}')
                 _broots=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $7}')
                 _bdig=$(compute_pack_digests_git "$ROOT" "$_base_commit" "$_broots" "$_w")
+                require_digest_row "$?" "$_bdig" "base $_p"
                 _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
                 _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
                 _prev_spec=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $4}')
@@ -1041,6 +1062,11 @@ compute_plan_table() {
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_ssha" "$_isha" "$_action" "$_reason" "$_roots" "$_deps" "$_spsha" "$_exp_sdn" >> "$_w/plan.tsv"
     done < "$_w/ordered.tsv"
+
+    _planned=$(awk 'END {print NR+0}' "$_w/plan.tsv") && _wanted=$(awk 'END {print NR+0}' "$_w/raw.tsv") ||
+        error_verdict "plan table is unreadable; nothing was verified"
+    [ "$_planned" -gt 0 ] && [ "$_planned" -eq "$_wanted" ] ||
+        error_verdict "only $_planned of $_wanted pack(s) planned; nothing was verified"
 }
 
 emit_plan_sdn() {
@@ -1078,15 +1104,14 @@ run_check_versions() {
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     compute_plan_table
     emit_plan_sdn "$_w/plan.tsv"
-    _bad=$(awk -F'\t' '$11=="VERSION_BUMP_REQUIRED"{printf "%s ", $2}' "$_w/plan.tsv" | sed 's/ *$//')
-    _tot=$(awk 'END{print NR+0}' "$_w/plan.tsv")
-    valid_uint "$_tot" && [ "$_tot" -gt 0 ] || error_verdict "the plan has no packs, nothing was checked"
-    _rb=$(awk -F'\t' '$11=="REBUILD_LIB" || $11=="REBUILD_AND_RELINK"{c++} END{print c+0}' "$_w/plan.tsv")
-    _rl=$(awk -F'\t' '$11=="RELINK_ONLY"{c++} END{print c+0}' "$_w/plan.tsv")
+    _bad=$(awk -F'\t' '$11=="VERSION_BUMP_REQUIRED"{printf "%s%s", sep, $2; sep=" "}' "$_w/plan.tsv") &&
+        _rb=$(awk -F'\t' '$11=="REBUILD_LIB" || $11=="REBUILD_AND_RELINK"{c++} END{print c+0}' "$_w/plan.tsv") &&
+        _rl=$(awk -F'\t' '$11=="RELINK_ONLY"{c++} END{print c+0}' "$_w/plan.tsv") ||
+        error_verdict "plan table is unreadable; nothing was verified"
     if [ -n "$_bad" ]; then
         fail_verdict "public interface changed without semver/abi_major bump in $CONFIG_REL: $_bad"
     fi
-    pass_verdict "$_tot pack(s) verified (rebuild=$_rb relink_only=$_rl, 0 cycles, versions valid)"
+    pass_verdict "$_planned pack(s) verified (rebuild=$_rb relink_only=$_rl, 0 cycles, versions valid)"
 }
 
 write_pack_sidecar() {
@@ -1620,6 +1645,46 @@ EOF
     fi
     printf '%s\n' "$_vf" | grep -q 'invalid semver' || fail_verdict "selftest invalid version verdict: $_vf"
 
+    # Fail-closed verdicts: each fixture breaks the run at a fixed point and must
+    # end in the ERROR of its own guard (rc 2, or 143 after TERM), never in PASS.
+    printf '#!/bin/sh\nkill -TERM "$(cat "%s/gate.pid")"\nexit 1\n' "$_t" > "$_t/sc_interrupted"
+    printf '#!/bin/sh\necho truncated\n' > "$_t/sc_child-digest"
+    # shellcheck disable=SC2016 # expanded by the fixture sidecar
+    printf '#!/bin/sh\n%s\nmkdir -p "$_w/gfiles"\nexit 1\n' \
+        'for _a in "$@"; do _w=${_a%/exports.raw}; done' > "$_t/sc_child-base-digest"
+    # No sidecar for the empty plan: an awk in front of the real one empties the
+    # plan table just before its rows are counted.
+    mkdir -p "$_t/empty_bin"
+    cat > "$_t/empty_bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NR+0'*/plan.tsv) for _a in "\$@"; do :; done; : > "\$_a" ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+    chmod +x "$_t"/sc_* "$_t/empty_bin/awk"
+    _fc_bad=""
+    for _fc in interrupted empty-pack-count child-digest child-base-digest; do
+        _fc_path=$PATH
+        case "$_fc" in
+            interrupted) _fc_want="143:ERROR — interrupted by a signal; nothing was verified" ;;
+            empty-pack-count)
+                _fc_path="$_t/empty_bin:$PATH"
+                _fc_want="2:ERROR — only 0 of 3 pack(s) planned; nothing was verified" ;;
+            child-digest) _fc_want="2:ERROR — cannot compute simple_common digests; nothing was verified" ;;
+            child-base-digest)
+                # An unbumped interface change must not pass as a cold build.
+                printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
+                _fc_want="2:ERROR — cannot compute base simple_common digests; nothing was verified" ;;
+        esac
+        # shellcheck disable=SC2016 # expanded by the child shell
+        _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
+            --check-versions --root "$_r" --base HEAD --sidecar-bin "$_t/sc_$_fc" 2>/dev/null)
+        _fc_got="$?:$(printf '%s\n' "$_fc_out" | tail -n 1)"
+        [ "$_fc_got" = "$_fc_want" ] || _fc_bad="$_fc_bad [$_fc: got $_fc_got, want $_fc_want]"
+        case "$_fc_out" in *"PASS — "*) _fc_bad="$_fc_bad [$_fc printed PASS]" ;; esac
+    done
+    printf 'pub fn base_id() -> i64: 1\n' > "$_r/src/lib/common/mod.spl"
+    [ -z "$_fc_bad" ] || fail_verdict "selftest(0) --check-versions is fail-open:$_fc_bad"
+
     # Numeric/prerelease and ABI ordering independent of unchanged sources.
     printf 'p\tcommon\tlibrary\t1.2.0-beta.10\t1\t2\troot\tnone\n' > "$_t/floor.tsv"
     printf 'p\tcommon\tlibrary\t1.2.0-beta.2\t1\t1\troot\tnone\n' > "$_t/rollback.tsv"
@@ -1786,7 +1851,7 @@ EOF
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-v1.dll' || fail_verdict "selftest(10c) missing Windows DLL name: $_swin"
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-1.0.0-x86_64-pc-windows-msvc-generic.lib' || fail_verdict "selftest(10c) missing Windows .lib import_lib: $_swin"
 
-    pass_verdict "all 12 carbon lib pack selftests passed (static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
+    pass_verdict "all 13 carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
 }
 
 while [ $# -gt 0 ]; do

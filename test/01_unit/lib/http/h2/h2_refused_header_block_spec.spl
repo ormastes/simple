@@ -1,0 +1,167 @@
+"""The synchronous HTTP/2 server ends the connection when a header block does
+not decode (RFC 9113 4.3): the header table is no longer the client's."""
+# @req REQ-SSPEC-LIB
+
+use std.spec
+use std.nogc_sync_mut.http_server.h2_server.{H2ServerPolicy, h2_serve_connection_with_policy}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+
+# HEADERS with END_STREAM and END_HEADERS.
+fn headers_frame(stream_id: i64, block: [i64]) -> [i64]:
+    headers_frame_with(5, stream_id, block)
+
+fn headers_frame_with(flags: i64, stream_id: i64, payload: [i64]) -> [i64]:
+    [0, 0, payload.len(), 1, flags, 0, 0, 0, stream_id] + payload
+
+fn policy_with(streams: i64, body: i64) -> H2ServerPolicy:
+    var policy = H2ServerPolicy.production()
+    policy.max_streams = streams
+    policy.max_body = body
+    policy
+
+fn frames_for(requests: [i64]) -> [text]:
+    frames_with(requests, H2ServerPolicy.production())
+
+fn frames_with(requests: [i64], policy: H2ServerPolicy) -> [text]:
+    """The frames the server sends, "type:stream:first payload bytes"."""
+    var wire: [u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+    for value in [0, 0, 0, 4, 0, 0, 0, 0, 0] + requests:
+        wire.push(value as u8)
+    var seen: [text] = []
+    if val listener = TcpListener.bind("127.0.0.1:0").ok():
+        if val address = listener.local_addr().ok():
+            if val client = TcpStream.connect(address).ok():
+                val limited = client.set_read_timeout_status(2000)
+                val sent = client.write_all(wire)
+                val ended = client.shutdown(Shutdown.Write)
+                if val accepted = listener.accept().ok():
+                    h2_serve_connection_with_policy(accepted, Router.new(), policy)
+                    while val head = client.read_exact(9).ok():
+                        val length = (head[0].to_i64() * 256 + head[1].to_i64()) * 256 + head[2].to_i64()
+                        var payload: [u8] = []
+                        if length > 0:
+                            payload = client.read_exact(length).unwrap()
+                        var start = ""
+                        for index in 0..payload.len():
+                            if index < 8:
+                                start = start + "{payload[index]} "
+                        seen.push("{head[3]}:{head[8]}:{start.trim()}")
+                val closed = client.close()
+        val stopped = listener.close()
+    seen
+
+fn of_type(frames: [text], kind: text) -> [text]:
+    frames.filter(\frame: frame.starts_with(kind + ":"))
+
+# :method GET, :scheme https, :path /
+val GOOD = [130, 135, 132]
+# GOOD, and x: one, stored in the header table.
+val STORE = [130, 135, 132, 64, 1, 120, 3, 111, 110, 101]
+# A literal header whose value is longer than the block.
+val BAD = [130, 135, 132, 0, 1, 97, 127, 128, 255, 255, 255, 255, 255, 255, 255, 127, 98, 99]
+
+describe "a header block that does not decode":
+    it "is answered with GOAWAY COMPRESSION_ERROR, and the next request is not answered":
+        val frames = frames_for(headers_frame(1, BAD) + headers_frame(3, GOOD))
+        expect(of_type(frames, "7")).to_equal(["7:0:0 0 0 1 0 0 0 9"])
+        expect(of_type(frames, "1").len()).to_equal(0)
+        expect(of_type(frames, "3").len()).to_equal(0)
+
+    it "does not concern a good one":
+        val frames = frames_for(headers_frame(1, GOOD) + headers_frame(3, GOOD))
+        expect(of_type(frames, "7").len()).to_equal(0)
+        expect(of_type(frames, "1").len()).to_equal(2)
+
+    it "does not come from a header table that both sides keep":
+        # x: one is stored by the first request and named (index 62) by the second, before the client has seen our SETTINGS.
+        val frames = frames_for(headers_frame(1, STORE) + headers_frame(3, GOOD + [190]))
+        expect(of_type(frames, "7").len()).to_equal(0)
+        expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:1", "1:3"])
+
+    it "does not come from blocks of streams that are reset, waiting or refused":
+        # Reset by the client; still without a body; on a stream that has ended, whole and continued.
+        val split = headers_frame_with(1, 1, STORE.slice(0, 5)) + [0, 0, 5, 9, 4, 0, 0, 0, 1] + STORE.slice(5, 10)
+        for before in [headers_frame_with(4, 1, STORE) + [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8], headers_frame_with(4, 1, STORE),
+            headers_frame(1, GOOD) + headers_frame(1, STORE), headers_frame(1, GOOD) + split]:
+            val frames = frames_for(before + headers_frame(3, GOOD + [190]))
+            expect("{before.len()}: {of_type(frames, "7").len()} {of_type(frames, "1:3").len()}").to_equal("{before.len()}: 0 1")
+
+    it "does not come from a stream above the limit whose block is continued":
+        val split = headers_frame_with(1, 3, STORE.slice(0, 5)) + [0, 0, 5, 9, 4, 0, 0, 0, 3] + STORE.slice(5, 10)
+        # Stream 1 stays open, 3 is one too many, 1 is reset, 5 names the entry that 3 stored.
+        val wire = headers_frame_with(4, 1, GOOD) + split + [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8] + headers_frame(5, GOOD + [190])
+        val frames = frames_with(wire, policy_with(1, 100))
+        expect(of_type(frames, "3")).to_equal(["3:3:0 0 0 7"])
+        expect(of_type(frames, "7").len()).to_equal(0)
+        expect(of_type(frames, "1:5").len()).to_equal(1)
+
+describe "a body above the limit":
+    it "is refused once, and the rest of it is not served":
+        val wire = headers_frame_with(4, 1, GOOD) + [0, 0, 3, 0, 0, 0, 0, 0, 1, 97, 97, 97] + [0, 0, 1, 0, 1, 0, 0, 0, 1, 98] + headers_frame(3, GOOD)
+        val frames = frames_with(wire, policy_with(100, 2))
+        expect(of_type(frames, "3")).to_equal(["3:1:0 0 0 11"])
+        expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:3"])
+
+describe "a HEADERS frame that must not be served":
+    it "ends the connection when its envelope is malformed or it has no stream of a client":
+        # PADDED (8): padding longer than the frame, no padding length. PRIORITY (32): cut off, alone and after the padding length.
+        for frame in [headers_frame_with(13, 1, [9] + GOOD), headers_frame_with(13, 1, []), headers_frame_with(37, 1, [0, 0, 0, 0]),
+            headers_frame_with(45, 1, [0, 0, 0, 0, 0]), headers_frame_with(5, 0, GOOD), headers_frame(2, GOOD)]:
+            val frames = frames_for(frame + headers_frame(3, GOOD))
+            expect("{frame}: {of_type(frames, "7").len()} {of_type(frames, "1").len()}").to_equal("{frame}: 1 0")
+
+    it "is refused on a stream that has ended":
+        val frames = frames_for(headers_frame(3, GOOD) + headers_frame(3, GOOD) + headers_frame(1, GOOD) + headers_frame(5, GOOD))
+        expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:3", "1:5"])
+        # RST_STREAM with STREAM_CLOSED (5).
+        expect(of_type(frames, "3")).to_equal(["3:3:0 0 0 5", "3:1:0 0 0 5"])
+
+    it "is refused when its block comes in too many frames: GOAWAY ENHANCE_YOUR_CALM":
+        val empty = [0, 0, 0, 9, 0, 0, 0, 0, 1]
+        var wire = headers_frame_with(1, 1, GOOD)
+        for index in 0..63:
+            wire = wire + empty
+        val end = [0, 0, 0, 9, 4, 0, 0, 0, 1]
+        expect(of_type(frames_for(wire + end), "1").len()).to_equal(1)
+        expect(of_type(frames_for(wire + empty + end), "7")).to_equal(["7:0:0 0 0 1 0 0 0 11"])
+
+fn data_frame(stream_id: i64, flags: i64, payload: [i64]) -> [i64]:
+    [0, payload.len() / 256, payload.len() % 256, 0, flags, 0, 0, 0, stream_id] + payload
+
+fn letters(count: i64) -> [i64]:
+    var bytes: [i64] = []
+    for index in 0..count:
+        bytes.push(97)
+    bytes
+
+describe "the flow control of the synchronous HTTP/2 server":
+    it "gives the connection its window back for every body, also the last, refused and late part":
+        val open = headers_frame_with(4, 1, GOOD)
+        # 300 = 1 * 256 + 44. The stream gets its window back only while it goes on.
+        val connection = "8:0:0 0 1 44"
+        expect(of_type(frames_for(open + data_frame(1, 1, letters(300))), "8")).to_equal([connection])
+        expect(of_type(frames_for(open + data_frame(1, 0, letters(300))), "8")).to_equal([connection, "8:1:0 0 1 44"])
+        expect(of_type(frames_with(open + data_frame(1, 0, letters(300)) + data_frame(1, 1, letters(300)), policy_with(100, 2)), "8")).to_equal([connection, connection])
+
+    it "does not send an increment of zero":
+        expect(of_type(frames_for(headers_frame_with(4, 1, GOOD) + data_frame(1, 0, [])), "8").len()).to_equal(0)
+
+    it "ends the connection for data on a stream that was never opened, and for a frame above its window":
+        expect(of_type(frames_for(data_frame(1, 1, [97])), "7")).to_equal(["7:0:0 0 0 0 0 0 0 1"])
+        # Stream 0 is the connection, also when a request is open.
+        val after_request = headers_frame_with(4, 1, GOOD) + data_frame(0, 0, [97])
+        expect(of_type(frames_for(after_request), "7")).to_equal(["7:0:0 0 0 1 0 0 0 1"])
+        var policy = policy_with(100, 1000000)
+        policy.max_frame_payload = 100000
+        # 65536 bytes: one more than the window.
+        val wire = headers_frame_with(4, 1, GOOD) + [1, 0, 0, 0, 1, 0, 0, 0, 1] + letters(65536)
+        expect(of_type(frames_with(wire, policy), "7")).to_equal(["7:0:0 0 0 1 0 0 0 3"])
+
+    it "does not take padding for a body":
+        # PADDED (8): the length of the padding, the body, the padding. Two bytes fit, five do not.
+        val padded = headers_frame_with(4, 1, GOOD) + data_frame(1, 9, [2, 97, 98, 0, 0])
+        val frames = frames_with(padded, policy_with(100, 2))
+        expect(of_type(frames, "3").len()).to_equal(0)
+        expect(of_type(frames, "1").len()).to_equal(1)
+        expect(of_type(frames, "8")).to_equal(["8:0:0 0 0 5"])

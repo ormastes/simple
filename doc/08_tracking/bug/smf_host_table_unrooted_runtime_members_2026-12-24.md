@@ -1,5 +1,7 @@
 # SMF loader name table leaves out 442 names of nine runtime archive members
 
+**Status:** OPEN (P2)
+
 - Severity: P2, open (2026-12-24)
 - File: `src/compiler/99.loader/smf_mmap_native.spl:310`
 

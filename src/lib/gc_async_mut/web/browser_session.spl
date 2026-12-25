@@ -1211,6 +1211,382 @@ for (var __simple_ii = 0; __simple_ii < __simple_init_els.length; __simple_ii = 
   __simple_bind_layout_el(__simple_init_els[__simple_ii]);
 }
 """
+# Web Animations API (element.animate) for the layout shim. Evaluated after
+# BROWSER_LAYOUT_READBACK_JS, and only on documents that use it, so pages
+# without WAAPI keep the smaller layout prelude. This side owns each
+# animation's timing state (start, hold, rate); the session turns it into
+# script instances of the CSS animation engine (_sync_script_animations).
+# Unsupported entry points stay undefined so pages can feature-detect them.
+val BROWSER_WAAPI_JS: text = r"""
+var __simple_waapi_seq = 0;
+// Animations that still have an effect or an end to report, in creation order.
+var __simple_waapi_all = [];
+var __simple_waapi_events = [];
+document.__simple_waapi_rev = 0;
+function __simple_waapi_now() { var t = document.__simple_timeline_ms; return typeof t === 'number' ? t : 0; }
+document.timeline = {};
+Object.defineProperty(document.timeline, 'currentTime', { get: __simple_waapi_now, configurable: true });
+function __simple_waapi_queue(a, type, time) { __simple_waapi_events.push({ a: a, type: type, time: time }); document.__simple_waapi_pending = true; }
+function __simple_waapi_error(name, message) {
+  if (typeof DOMException === 'function') { return new DOMException(message, name); }
+  var e = new Error(message); e.name = name; return e;
+}
+// A finite number, or a TypeError as for a Web IDL `double`.
+function __simple_waapi_finite(v, what) {
+  var n = Number(v);
+  if (n !== n || n === Infinity || n === -Infinity) { throw new TypeError('invalid ' + what); }
+  return n;
+}
+function __simple_waapi_one_of(v, list, what) {
+  // The engine reads a missing `fill` as Array.prototype.fill (js_plain_object_missing_key_reads_array_method_2026-12-23).
+  if (v === undefined || typeof v === 'function') { return list[0]; }
+  if (list.indexOf(String(v)) < 0) { throw new TypeError('invalid ' + what); }
+  return String(v);
+}
+var __simple_waapi_easings = ['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end'];
+function __simple_waapi_easing(v) {
+  if (v === undefined) { return 'linear'; }
+  var s = String(v).trim().toLowerCase();
+  if (__simple_waapi_easings.indexOf(s) >= 0) { return s; }
+  var open = s.indexOf('(');
+  var args = open > 0 && s.indexOf(')') === s.length - 1 ? s.slice(open + 1, s.length - 1) : '';
+  var ok = args !== '' && ['cubic-bezier', 'steps', 'linear'].indexOf(s.slice(0, open)) >= 0;
+  for (var i = 0; ok && i < args.length; i = i + 1) { ok = 'abcdefghijklmnopqrstuvwxyz0123456789.,%+- '.indexOf(args.charAt(i)) >= 0; }
+  if (!ok) { throw new TypeError('invalid easing'); }
+  return s;
+}
+// Both keyframe forms become a list of { offset, easing, props }.
+function __simple_waapi_frames(keyframes) {
+  var out = []; var i; var k;
+  if (Array.isArray(keyframes)) {
+    var offs = []; var n = keyframes.length;
+    for (i = 0; i < n; i = i + 1) { offs.push(typeof keyframes[i].offset === 'number' ? keyframes[i].offset : null); }
+    if (n > 0 && offs[n - 1] === null) { offs[n - 1] = 1; }
+    if (n > 1 && offs[0] === null) { offs[0] = 0; }
+    for (i = 1; i < n; i = i + 1) {
+      if (offs[i] !== null) { continue; }
+      var end = i; while (offs[end] === null) { end = end + 1; }
+      offs[i] = offs[i - 1] + (offs[end] - offs[i - 1]) / (end - i + 1);
+    }
+    for (i = 0; i < n; i = i + 1) {
+      var props = {};
+      for (k in keyframes[i]) { if (k !== 'offset' && k !== 'easing' && k !== 'composite') { props[k] = keyframes[i][k]; } }
+      out.push({ offset: offs[i], easing: keyframes[i].easing, props: props });
+    }
+    return out;
+  }
+  for (k in keyframes) {
+    if (k === 'offset' || k === 'easing' || k === 'composite') { continue; }
+    var vals = Array.isArray(keyframes[k]) ? keyframes[k] : [keyframes[k]];
+    for (i = 0; i < vals.length; i = i + 1) {
+      var off = vals.length === 1 ? 1 : i / (vals.length - 1);
+      if (Array.isArray(keyframes.offset) && keyframes.offset.length === vals.length && typeof keyframes.offset[i] === 'number') { off = keyframes.offset[i]; }
+      var ez = keyframes.easing; if (Array.isArray(ez)) { ez = ez.length ? ez[i % ez.length] : undefined; }
+      var one = {}; one[k] = vals[i];
+      out.push({ offset: off, easing: ez, props: one });
+    }
+  }
+  return out;
+}
+function __simple_waapi_keyframes_css(name, frames) {
+  var css = '@keyframes ' + name + ' {';
+  // Text that could end the declaration, rule or style element, or open a
+  // comment, string or bracket that runs into the next rule, is dropped.
+  function count(s, c) { return s.split(c).length; }
+  function plain(s) {
+    var bad = ['{', '}', ';', '<', '\\', '/*'];
+    for (var i = 0; i < bad.length; i = i + 1) { if (s.indexOf(bad[i]) >= 0) { return false; } }
+    return count(s, '"') % 2 === 1 && count(s, "'") % 2 === 1 && count(s, '(') === count(s, ')');
+  }
+  function put(k, v) { var s = String(v); if (plain(k + s)) { css = css + ' ' + k + ': ' + s + ';'; } }
+  for (var i = 0; i < frames.length; i = i + 1) {
+    var f = frames[i];
+    css = css + ' ' + __simple_clean_num(f.offset * 100) + '% {';
+    for (var k in f.props) { put(__simple_css_norm_key(k), f.props[k]); }
+    if (f.easing !== undefined) { put('animation-timing-function', __simple_waapi_easing(f.easing)); }
+    css = css + ' }';
+  }
+  return css + ' }';
+}
+function __SimpleAnimation(target, keyframes, options) {
+  var o = (typeof options === 'number') ? { duration: options } : (options || {});
+  var a = this;
+  if (o.pseudoElement !== undefined && o.pseudoElement !== null) { throw __simple_waapi_error('NotSupportedError', 'pseudo-elements cannot be animated'); }
+  a.__duration = (o.duration === undefined || o.duration === 'auto') ? 0 : (typeof o.duration === 'string' ? NaN : Number(o.duration));
+  a.__iterations = (o.iterations === undefined) ? 1 : Number(o.iterations);
+  if (!(a.__duration >= 0) || !(a.__iterations >= 0)) { throw new TypeError('invalid duration or iterations'); }
+  if (a.__duration < 1) { a.__duration = 0; }
+  a.__delay = __simple_waapi_finite(o.delay === undefined ? 0 : o.delay, 'delay');
+  a.__end_delay = __simple_waapi_finite(o.endDelay === undefined ? 0 : o.endDelay, 'endDelay');
+  a.__easing = __simple_waapi_easing(o.easing);
+  a.__fill = __simple_waapi_one_of(o.fill, ['auto', 'none', 'forwards', 'backwards', 'both'], 'fill');
+  a.__direction = __simple_waapi_one_of(o.direction, ['normal', 'reverse', 'alternate', 'alternate-reverse'], 'direction');
+  a.__target = target;
+  __simple_waapi_seq = __simple_waapi_seq + 1;
+  a.__id = __simple_waapi_seq;
+  var frames = __simple_waapi_frames(keyframes || []);
+  a.__css = __simple_waapi_keyframes_css('__simple_waapi_' + a.__id, frames);
+  a.__props = {};
+  for (var i = 0; i < frames.length; i = i + 1) { for (var k in frames[i].props) { a.__props[k] = true; } }
+  // currentTime = hold, or (timeline - start) * rate while start is set.
+  a.__start = null; a.__hold = null; a.__rate = 1; a.__paused = false;
+  a.__listeners = {};
+  a.id = o.id ? String(o.id) : '';
+  a.onfinish = null;
+  a.oncancel = null;
+  a.timeline = document.timeline;
+  a.pending = false;
+  a.effect = { target: target, pseudoElement: null, getTiming: function () {
+    return { duration: a.__duration, delay: a.__delay, endDelay: a.__end_delay, iterations: a.__iterations, easing: a.__easing, fill: a.__fill, direction: a.__direction };
+  } };
+  a.ready = Promise.resolve(a);
+  a.__renew_finished();
+}
+__SimpleAnimation.prototype.__renew_finished = function () {
+  var a = this;
+  a.__settled = false;
+  a.finished = new Promise(function (res, rej) { a.__resolve = res; a.__reject = rej; });
+  a.finished.catch(function () {});
+};
+__SimpleAnimation.prototype.__end = function () {
+  if (this.__duration > 0 && this.__iterations > 0 && (this.__duration === Infinity || this.__iterations === Infinity)) { return Infinity; }
+  var e = this.__delay + (this.__duration > 0 && this.__iterations > 0 ? this.__duration * this.__iterations : 0) + this.__end_delay;
+  return e > 0 ? e : 0;
+};
+__SimpleAnimation.prototype.__time = function () {
+  if (this.__hold !== null) { return this.__hold; }
+  if (this.__start === null) { return null; }
+  return (__simple_waapi_now() - this.__start) * this.__rate;
+};
+// The clock is whole ms, so a time within 1e-6 ms of the limit has reached it.
+__SimpleAnimation.prototype.__done = function () {
+  var t = this.__time();
+  if (t === null || this.__paused || this.__rate === 0) { return false; }
+  return this.__rate > 0 ? t >= this.__end() - 1e-6 : t <= 1e-6;
+};
+__SimpleAnimation.prototype.__changed = function () {
+  var i = __simple_waapi_all.indexOf(this); var self = this;
+  var kept = this.__target.__simple_waapi_kept;
+  if (kept) { this.__target.__simple_waapi_kept = kept.filter(function (o) { return o !== self; }); }
+  var t = this.__time();
+  var fwd = this.__fill === 'forwards' || this.__fill === 'both';
+  var back = this.__fill === 'backwards' || this.__fill === 'both';
+  var live = t !== null && (!this.__settled || !this.__done() || (this.__rate > 0 ? fwd : back));
+  if (live && i < 0) { __simple_waapi_all.push(this); }
+  if (!live && i >= 0) { __simple_waapi_all.splice(i, 1); }
+  document.__simple_waapi_rev = document.__simple_waapi_rev + 1;
+};
+// Move to time t and keep going from there (or stay held when paused).
+__SimpleAnimation.prototype.__go = function (t) {
+  if (this.__paused || this.__rate === 0) { this.__hold = t; this.__start = null; }
+  else { this.__hold = null; this.__start = __simple_waapi_now() - t / this.__rate; }
+  if (this.__settled && !this.__done()) { this.__renew_finished(); }
+  if (!this.__settled && this.__done()) { this.__settle(); }
+  this.__changed();
+};
+__SimpleAnimation.prototype.__settle = function () {
+  this.__hold = this.__rate > 0 ? this.__end() : 0;
+  this.__settled = true;
+  this.__resolve(this);
+  __simple_waapi_queue(this, 'finish', this.__hold);
+  this.__drop_covered();
+};
+// A finished filling animation is replaced once a later one covers its properties.
+__SimpleAnimation.prototype.__drop_covered = function () {
+  var self = this;
+  function stays(o) {
+    if (o === self || o.__target !== self.__target || o.__id > self.__id || !o.__settled || !o.__done()) { return true; }
+    if (self.__fill !== 'forwards' && self.__fill !== 'both') { return true; }
+    for (var k in o.__props) { if (!self.__props[k]) { return true; } }
+    return false;
+  }
+  __simple_waapi_all = __simple_waapi_all.filter(stays);
+  var kept = this.__target.__simple_waapi_kept;
+  if (kept) { this.__target.__simple_waapi_kept = kept.filter(stays); }
+};
+__SimpleAnimation.prototype.play = function () {
+  var t = this.__time(); var e = this.__end();
+  if (this.__rate >= 0) { if (t === null || t < 0 || (this.__rate > 0 && t >= e)) { t = 0; } }
+  else if (t === null || t <= 0 || t > e) {
+    if (e === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot reverse an infinite animation'); }
+    t = e;
+  } else if (this.__start !== null && !this.__paused) { return; }
+  if (this.__settled) { this.__renew_finished(); }
+  this.__paused = false;
+  this.__hold = null; this.__start = null;
+  if (this.__rate === 0) { this.__hold = t; } else { this.__start = __simple_waapi_now() - t / this.__rate; }
+  this.__changed();
+};
+__SimpleAnimation.prototype.pause = function () {
+  if (this.__paused) { return; }
+  var t = this.__time();
+  if (t === null) { t = this.__rate >= 0 ? 0 : this.__end(); }
+  if (t === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot pause at an infinite time'); }
+  this.__paused = true;
+  this.__go(t);
+};
+__SimpleAnimation.prototype.finish = function () {
+  var e = this.__rate > 0 ? this.__end() : 0;
+  if (this.__rate === 0 || e === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot finish an infinite animation'); }
+  if (this.__settled && this.__done()) { return; }
+  this.__paused = false;
+  this.__go(e);
+};
+__SimpleAnimation.prototype.reverse = function () { this.__set_rate(-this.__rate); this.play(); };
+__SimpleAnimation.prototype.updatePlaybackRate = function (r) { this.__set_rate(r); };
+__SimpleAnimation.prototype.__set_rate = function (r) {
+  r = __simple_waapi_finite(r, 'playbackRate');
+  var t = this.__time();
+  this.__rate = r;
+  if (t !== null) {
+    // Turning around at the end keeps the time; play() then restarts it.
+    if (this.__paused || r === 0) { this.__hold = t; this.__start = null; }
+    else { this.__hold = null; this.__start = __simple_waapi_now() - t / r; }
+    if (this.__settled && !this.__done()) { this.__renew_finished(); }
+    this.__changed();
+  }
+};
+__SimpleAnimation.prototype.cancel = function () {
+  if (this.__time() === null) { return; }
+  if (!this.__settled) { this.__reject(__simple_waapi_error('AbortError', 'animation cancelled')); }
+  this.__start = null; this.__hold = null; this.__paused = false;
+  this.__renew_finished();
+  __simple_waapi_queue(this, 'cancel', null);
+  this.__changed();
+};
+__SimpleAnimation.prototype.addEventListener = function (type, fn) {
+  var t = String(type);
+  if (!this.__listeners[t]) { this.__listeners[t] = []; }
+  if (this.__listeners[t].indexOf(fn) < 0) { this.__listeners[t].push(fn); }
+};
+__SimpleAnimation.prototype.removeEventListener = function (type, fn) {
+  this.__listeners[String(type)] = (this.__listeners[String(type)] || []).filter(function (f) { return f !== fn; });
+};
+function __simple_waapi_accessors(a) {
+  Object.defineProperty(a, 'playState', { get: function () {
+    if (a.__time() === null) { return 'idle'; }
+    return a.__paused ? 'paused' : (a.__done() ? 'finished' : 'running');
+  }, configurable: true });
+  Object.defineProperty(a, 'currentTime', {
+    get: function () {
+      var t = a.__time();
+      return t !== null && a.__done() && a.__hold === null ? (a.__rate > 0 ? a.__end() : 0) : t;
+    },
+    set: function (t) {
+      if (t === null && a.__time() === null) { return; }
+      if (t === null) { throw new TypeError('invalid currentTime'); }
+      t = __simple_waapi_finite(t, 'currentTime');
+      if (a.__time() === null) { a.__paused = true; }
+      a.__go(t);
+    },
+    configurable: true
+  });
+  Object.defineProperty(a, 'startTime', {
+    get: function () { return a.__start; },
+    set: function (t) {
+      if (t === null) { a.__hold = a.__time(); a.__start = null; a.__paused = a.__hold !== null; a.__changed(); return; }
+      t = __simple_waapi_finite(t, 'startTime');
+      a.__paused = false;
+      a.__go((__simple_waapi_now() - t) * a.__rate);
+    },
+    configurable: true
+  });
+  Object.defineProperty(a, 'playbackRate', { get: function () { return a.__rate; }, set: function (r) { a.__set_rate(r); }, configurable: true });
+}
+// An animation that has nothing left to report and whose element is not in the
+// document is kept on that element only: it goes away with the element, and
+// comes back when the element is inserted again. Runs before each publish.
+var __simple_waapi_parked = false;
+var __simple_waapi_mark = 0;
+function __simple_waapi_idle(o) { return o.__settled || o.__paused || o.__rate === 0 || o.__end() === Infinity; }
+function __simple_waapi_rehome() {
+  if (!__simple_waapi_parked && !__simple_waapi_all.some(__simple_waapi_idle)) { return; }
+  var els = document.__simple_elements || []; var back = false; var i;
+  __simple_waapi_mark = __simple_waapi_mark + 1;
+  for (i = 0; i < els.length; i = i + 1) {
+    var el = els[i];
+    if (!el) { continue; }
+    el.__simple_waapi_seen = __simple_waapi_mark;
+    if (el.__simple_waapi_kept) {
+      __simple_waapi_all = __simple_waapi_all.concat(el.__simple_waapi_kept);
+      el.__simple_waapi_kept = null; back = true;
+    }
+  }
+  if (back) { __simple_waapi_all.sort(function (x, y) { return x.__id - y.__id; }); }
+  __simple_waapi_all = __simple_waapi_all.filter(function (o) {
+    var t = o.__target;
+    if (t.__simple_waapi_seen === __simple_waapi_mark || !__simple_waapi_idle(o)) { return true; }
+    t.__simple_waapi_kept = (t.__simple_waapi_kept || []).concat([o]);
+    __simple_waapi_parked = true;
+    return false;
+  });
+}
+// The session reads these when __simple_waapi_rev moved: keyframes text, one
+// record per animation, and the target elements by animation id.
+// Whole ms, inside the range the session's integers hold exactly.
+function __simple_waapi_ms(v) { return Math.round(Math.max(-1e15, Math.min(1e15, v))); }
+function __simple_waapi_publish() {
+  __simple_waapi_rehome();
+  var css = ''; var recs = []; var targets = {};
+  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
+    var a = __simple_waapi_all[i];
+    var held = a.__hold !== null;
+    var hold = held ? a.__hold : 0;
+    // A backwards run that ended rests just before 0, in the before phase.
+    if (held && a.__settled && a.__rate < 0) { hold = hold - 1; }
+    var due = -1;
+    if (!held && a.__rate !== 0 && !a.__settled) {
+      var at = a.__rate > 0 ? a.__start + a.__end() / a.__rate : a.__start;
+      if (at !== Infinity) { due = Math.max(0, Math.min(1e15, Math.ceil(at - 1e-6))); }
+    }
+    css = css + a.__css + ' ';
+    targets['t' + a.__id] = a.__target;
+    recs.push([a.__id, held ? 1 : 0, __simple_waapi_ms(a.__start || 0), __simple_waapi_ms(hold), __simple_waapi_ms(a.__duration), __simple_waapi_ms(a.__delay),
+      a.__iterations === Infinity ? -1 : a.__iterations, a.__rate, due, a.__direction, a.__fill === 'auto' ? 'none' : a.__fill, a.__easing].join('\u001f'));
+  }
+  document.__simple_waapi_css = css;
+  document.__simple_waapi_state = recs.join('\u001e');
+  document.__simple_waapi_targets = targets;
+}
+// Frame update, called by the session in two steps so that `finished`
+// reactions (microtasks) run before the finish events.
+function __simple_waapi_update() {
+  var all = __simple_waapi_all.slice();
+  for (var i = 0; i < all.length; i = i + 1) {
+    if (!all[i].__settled && all[i].__done()) { all[i].__settle(); all[i].__changed(); }
+  }
+}
+function __simple_waapi_dispatch() {
+  var evs = __simple_waapi_events; __simple_waapi_events = [];
+  document.__simple_waapi_pending = false;
+  for (var i = 0; i < evs.length; i = i + 1) {
+    var a = evs[i].a; var type = evs[i].type;
+    var ev = { type: type, target: a, currentTarget: a, currentTime: evs[i].time, timelineTime: __simple_waapi_now() };
+    var fns = (a.__listeners[type] || []).slice();
+    if (typeof a['on' + type] === 'function') { fns.unshift(a['on' + type]); }
+    for (var j = 0; j < fns.length; j = j + 1) {
+      try { fns[j].call(a, ev); } catch (err) { if (typeof console !== 'undefined' && console.error) { console.error('Uncaught ' + err); } }
+    }
+  }
+  document.__simple_waapi_rev = document.__simple_waapi_rev + 1;
+}
+function __simple_el_animate(keyframes, options) {
+  var a = new __SimpleAnimation(this, keyframes, options);
+  __simple_waapi_accessors(a);
+  a.play();
+  return a;
+}
+var __simple_waapi_prev_bind = document.__simple_layout_bind;
+function __simple_waapi_bind_el(el) {
+  __simple_waapi_prev_bind(el);
+  if (el) { el.animate = __simple_el_animate; }
+}
+document.__simple_layout_bind = __simple_waapi_bind_el;
+var __simple_waapi_els = document.__simple_elements || [];
+for (var __simple_wi = 0; __simple_wi < __simple_waapi_els.length; __simple_wi = __simple_wi + 1) {
+  __simple_waapi_bind_el(__simple_waapi_els[__simple_wi]);
+}
+"""
 # BROWSER_MAX_IMAGE_RESOURCES / BROWSER_MAX_IMAGE_PIXELS moved to
 # browser_session_limits.spl: browser_session_html.spl and
 # browser_session_loading.spl import this module back, and a val import from a
@@ -2839,7 +3215,8 @@ fn _browser_dom_max_id(node: BeDomNode) -> i64:
             m = cm
     m
 
-fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) -> (BeDomNode, i64):
+fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, first_id: i64) -> (BeDomNode, i64):
+    var next_id = first_id
     var cur = node
     cur.node_id = next_id
     next_id = next_id + 1
@@ -2854,8 +3231,9 @@ fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) ->
 
 fn _browser_dom_assign_ids_preserving(
     node: BeDomNode, parent_id: i64, old_siblings: [BeDomNode],
-    mut used: [bool], mut next_id: i64
+    mut used: [bool], first_id: i64
 ) -> (BeDomNode, i64):
+    var next_id = first_id
     var match_idx: i64 = -1
     if node.tag_name != "#text":
         val author_id = be_dom_get_attr(node, "id")
@@ -2905,7 +3283,8 @@ fn _browser_dom_assign_ids_preserving(
         return (cur, next_id)
     _browser_dom_assign_ids(node, parent_id, next_id)
 
-fn _browser_dom_set_text_child(node: BeDomNode, content: text, mut next_id: i64) -> (BeDomNode, bool, i64):
+fn _browser_dom_set_text_child(node: BeDomNode, content: text, first_id: i64) -> (BeDomNode, bool, i64):
+    var next_id = first_id
     var had_elements = false
     for c in node.children:
         if c.tag_name != "#text":
@@ -4565,7 +4944,7 @@ impl BrowserRuntimeState:
         runtime.close()
         self.runtime = runtime
 
-    me _apply_dom_element(node: BeDomNode, index: i32, mut next_alloc_id: i64) -> (BeDomNode, bool, i64):
+    me _apply_dom_element(node: BeDomNode, index: i32, next_alloc_id: i64) -> (BeDomNode, bool, i64):
         var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
         val (next, id_changed, alloc_id, _ctx) = self._apply_dom_element_with_capability(
             node, index, next_alloc_id, ctx
@@ -4573,9 +4952,10 @@ impl BrowserRuntimeState:
         (next, id_changed, alloc_id)
 
     me _apply_dom_element_with_capability(
-        node: BeDomNode, index: i32, mut next_alloc_id: i64,
+        node: BeDomNode, index: i32, first_alloc_id: i64,
         mut dom_ctx: DomCapabilityContext
     ) -> (BeDomNode, bool, i64, DomCapabilityContext):
+        var next_alloc_id = first_alloc_id
         var next = node
         var id_changed = false
         val element_id = self.dom_element_ids[index]
@@ -5204,12 +5584,17 @@ class BrowserSession:
     css_transitions: [CssTransitionState]
     last_layout_snapshots: [LayoutElementSnapshot]
     last_layout_idx_by_nid: Dict<text, i32>
-    fired_animation_end_keys: [text]
+    fired_animation_end_keys: Dict<text, bool>
     css_anim_event_tracks: [CssAnimEventTrack]
     pending_css_fx_events: [CssFxEvent]
     pending_fx_event_name: text
     pending_fx_event_elapsed_ms: i64
-    css_fx_listened_types: [text]
+    waapi_style_css: text
+    waapi_in_use: bool
+    waapi_checked_doc_seq: i64
+    # __simple_waapi_rev / dom_revision the script instances were built from.
+    waapi_rev: i64
+    waapi_dom_revision: i64
     layout_readback_active: bool
     layout_readback_dirty: bool
     layout_generation: i64
@@ -5348,12 +5733,16 @@ class BrowserSession:
             css_transitions: [],
             last_layout_snapshots: [],
             last_layout_idx_by_nid: {},
-            fired_animation_end_keys: [],
+            fired_animation_end_keys: {},
             css_anim_event_tracks: [],
             pending_css_fx_events: [],
             pending_fx_event_name: "",
             pending_fx_event_elapsed_ms: 0,
-            css_fx_listened_types: [],
+            waapi_style_css: "",
+            waapi_in_use: false,
+            waapi_checked_doc_seq: -1,
+            waapi_rev: -1,
+            waapi_dom_revision: -1,
             layout_readback_active: false,
             layout_readback_dirty: true,
             layout_generation: 0,
@@ -6299,6 +6688,7 @@ impl BrowserSession:
             self.script_cookie_write_overflow = previous_cookie_overflow
             self.pending_script_cookie_writes = previous_pending_cookie_writes
             return Err(error)
+        self._sync_script_animations()
         self._pump_pending_history_traversal()
         self._deliver_pending_window_events()
         Ok(true)

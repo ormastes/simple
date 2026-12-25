@@ -67,6 +67,29 @@ use app.io
 shell("echo hi")                      # function not found
 ```
 
+### Trait methods on builtin types
+
+A trait can give a method to a builtin type such as `i64` or `text`. The
+method resolves only in a module that imports the trait: by name, by alias or
+with a glob. Importing a function of the same module is not enough.
+
+```text
+use meter.{make, Meter}       # Meter gives i64 the method doubled()
+val n = make(21).doubled()    # with only {make}: unresolved in a native build
+```
+
+The native build refuses the call without the import (`unresolved method
+call: doubled`). The Rust seed still accepts it, so a run on the seed does not
+show a missing import. The self-hosted interpreter has not been measured.
+
+The matchers of `std.spec` are such methods: `to_equal` and the others belong
+to the trait `ExpectScalarMatcher`. A spec handed directly to `native-build`
+therefore uses `use std.spec.*`. The native route of the test runner adds the
+trait import itself.
+
+Decision and remaining work:
+[bug record](../../08_tracking/bug/native_named_spec_import_misses_matcher_trait_2026-12-24.md).
+
 ### Function-local imports
 
 The frontend keeps a `use` in a function body as a lexical statement. HIR
@@ -231,6 +254,61 @@ In the self-hosted compiler the non-baselined case is the staged warning
 `SIMPLE_STRICT_PRIVATE_IMPORTS=1`).
 
 ---
+
+## When Module Values Are Evaluated
+
+A module-level `val` or `var` is evaluated once, when the program starts. It
+keeps what it got: after `val OLD = box`, a later `box = ...` does not change
+`OLD`.
+
+The values of a module run in the order in which they are written. A value that
+names a later one, or calls a function of the module that reads one, waits for it:
+
+```simple
+val COUNT = NAMES.len()      # runs second
+val NAMES = ["a", "b"]       # runs first
+
+fn main():
+    print "{COUNT}"          # 2
+```
+
+A top-level statement runs after every value above it. A value below the
+statement runs before it only if a waiting value above it needs that value:
+
+```text
+val COUNT = NAMES.len()      # runs second
+start()                      # runs third
+val STATE = status()         # runs last: sees what `start` did
+val NAMES = ["a", "b"]       # runs first
+```
+
+The bootstrap seed does not have this order; `imported_module_statements_run_spec.spl` checks it.
+
+It is a compile error if that value and the statement name the same module value,
+directly or through functions and other values. No order would be the written one:
+
+```text
+var steps = 1
+val TOTAL = PART + 1         # needs `PART`
+steps = steps + 1            # changes what `PART` reads
+val PART = steps             # error: needed above the statement, but both read or change `steps`
+```
+
+Write the value above the statement, or what needs it below. State that is only reached
+through a method or a function of another module is not seen. Native code and the
+interpreter use the same order.
+
+Values that need each other are a compile error. A need in one branch of an `if`,
+or to the right of `??`, `and` or `or`, counts too; the body of a lambda does not:
+
+```text
+val P: i64 = if FAST: 5 else: Q    # the module values `P` and `Q` need each other
+val Q: i64 = P + 1
+```
+
+Native code does not see a need that goes through a method or a function value,
+or a circle through a function call: the later value is then read as empty. Write
+the needed value first in that case.
 
 ## Access Control Policies
 

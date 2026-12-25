@@ -20,7 +20,7 @@ use os.kernel.types.task_types.{
 }
 use os.kernel.types.capability_types.{CapabilitySet}
 use os.kernel.hal.arch_context.{Architecture}
-use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space}
+use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space, destroy_ended_user_address_space}
 use os.kernel.memory.vmm.{vmm_cow_clone_pages}
 use os.kernel.loader.segment_mapper.{verify_direct_load_entry}
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
@@ -37,6 +37,7 @@ use os.kernel.scheduler.scheduler_types.{
 }
 use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
 use os.kernel.scheduler.kernel_stack_pool.{kstack_alloc_for_task, kstack_release_for_task}
+use os.kernel.ipc.capability.{forget_task_vmspace, end_task_grants}
 use os.kernel.types.arm32_mapping_handle_v1.{
     scheduler_arm32_mapping_handle_absent_v1
 }
@@ -238,42 +239,6 @@ pub fn sched_create_task_impl(
 # Task Exit
 # ============================================================================
 
-pub fn sched_exit_task_by_id_impl(
-    tasks: [TaskControlBlock?],
-    id: TaskId
-) -> ([TaskControlBlock?], TaskId):
-    """Mark a task as Zombie. Returns updated tasks and the id for use in wake_exit_waiters."""
-    val slot = _find_slot_in(tasks, id)
-    if slot < 0:
-        return (tasks, id)
-    val tcb = tasks[slot]
-    if tcb == nil:
-        return (tasks, id)
-    var task = tcb
-    val already_terminal = match task.state:
-        case TaskState.Zombie: true
-        case _: false
-    if already_terminal:
-        return (tasks, id)
-    # Close admission before invoking cleanup owners. PreparingExit is also
-    # accepted here so a caller that published the fence can finish teardown.
-    task.state = TaskState.PreparingExit
-    var new_tasks = tasks
-    new_tasks[slot] = task
-    posix_close_task_fds_with_backends(id.id, task.lifecycle_generation)
-    _ = server_data_launch_grant_revoke_task_lifecycle_v1(
-        task.id.id, task.lifecycle_generation)
-    _ = _sched_arm32_retry_adoption_cleanup_v1(task)
-    _ = _sched_retry_executable_source_cleanup_v1(task)
-    if (not _sched_arm32_mark_terminal_v1(task) or
-        not _sched_x86_32_mark_terminal_v1(task)):
-        new_tasks[slot] = task
-        return (new_tasks, id)
-    task.state = TaskState.Zombie
-    task.exit_code = 0
-    new_tasks[slot] = task
-    (new_tasks, id)
-
 pub fn sched_exit_task_by_id_with_code_impl(
     tasks: [TaskControlBlock?],
     id: TaskId,
@@ -326,6 +291,7 @@ pub fn sched_finalize_exit_task_by_id_with_code_impl(
     # Cleanup keys remain captured from the TCB published by the scheduler
     # owner; task IDs alone never authorize resources from another lifetime.
     posix_close_task_fds_with_backends(id.id, task.lifecycle_generation)
+    end_task_grants(task.id.id.to_u32())
     _ = server_data_launch_grant_revoke_task_lifecycle_v1(
         task.id.id, task.lifecycle_generation)
     _ = _sched_arm32_retry_adoption_cleanup_v1(task)
@@ -544,9 +510,12 @@ pub fn sched_wait_for_collect_impl(
                                 pid: 0, status: 0, error: -5), new_tasks, false)
                         posix_close_task_fds_with_backends(
                             task.id.id, task.lifecycle_generation)
+                        # Forget the tables before they are given back.
+                        if task.is_user:
+                            forget_task_vmspace(task.id.id.to_u32())
                         if (arm32_reap == 0 and riscv32_reap == 0 and
                             x86_32_reap == 0):
-                            sched_release_task_address_space(task)
+                            _sched_give_back_address_space(task, true)
                         _ = kstack_release_for_task(task.id.id)
                         new_tasks[i] = nil
                         return (WaitCollectResult(pid: pid, status: status, error: 0), new_tasks, false)
@@ -586,7 +555,13 @@ fn _release_riscv32_task_mapping_v1(_task: TaskControlBlock) -> bool: false
 fn _release_riscv32_task_mapping_v1(_task: TaskControlBlock) -> bool: false
 
 pub fn sched_release_task_address_space(task: TaskControlBlock):
-    """Release the user address space held by a task.
+    """Release the page tables of a task whose image is replaced. Its pages stay
+    lost on x86_64: the task may still run on them."""
+    _sched_give_back_address_space(task, false)
+
+fn _sched_give_back_address_space(task: TaskControlBlock, ended: bool):
+    """Release the user address space held by a task, and once the task has ended
+    also the pages of its image and stack.
 
     `destroy_user_address_space` owns only the physical root.  Reaping must
     not read nested isolation metadata merely to reconstruct an otherwise
@@ -610,23 +585,23 @@ pub fn sched_release_task_address_space(task: TaskControlBlock):
             return
         if task.address_space == 0u64 or task.address_space == 1u64:
             return
-        destroy_user_address_space(AddressSpace(
-            phys_root: task.address_space,
-            id: 0
-        ))
+        val space = AddressSpace(phys_root: task.address_space, id: 0)
+        if ended:
+            destroy_ended_user_address_space(space)
+        else:
+            destroy_user_address_space(space)
 
 # ============================================================================
 # Slot-scan helpers (shared by both task_mgmt and scheduler hub)
 # ============================================================================
 
+# The record is read in place. A name for it (`val task = tasks[i]`) would copy it with all
+# its parts, and the kernel never gets a copy back.
 pub fn _find_slot_in(tasks: [TaskControlBlock?], id: TaskId) -> i32:
     var i = 0
     while i < MAX_TASKS:
-        val tcb = tasks[i]
-        if tcb != nil:
-            val task = tcb
-            if task.id.id == id.id:
-                return i
+        if tasks[i] != nil and tasks[i].unwrap().id.id == id.id:
+            return i
         i = i + 1
     -1
 

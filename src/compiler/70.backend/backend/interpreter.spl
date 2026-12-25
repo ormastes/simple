@@ -5,7 +5,7 @@
 # For compiled mode with JIT, prefer JitInterpreterBackend from jit_interpreter.spl.
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
-use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement}
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement, module_initializers_by_need}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
 use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits}
@@ -24,6 +24,7 @@ use compiler.backend.env.{
 }
 use compiler.backend.spy_hir_interp_hook_v1.{SpyHirInterpSessionV1}
 use compiler.backend.interpreter_calls.*
+use compiler.backend.interpreter_aop_weave.{interp_prepare_advice}
 use compiler.backend.interpreter_expr.*
 use compiler.backend.interpreter_binop.*
 use compiler.backend.interpreter_control.*
@@ -31,6 +32,7 @@ use compiler.backend.interpreter_optional.*
 use compiler.backend.interpreter_convert.*
 use compiler.backend.interpreter_places.*
 use compiler.backend.interpreter_compare.*
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
 use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1, check_hir_ownership_with_live_providers_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
@@ -383,6 +385,7 @@ impl InterpreterBackendImpl:
         var module_indexes: ModuleIndexMap = {}
         module_indexes[module.name] = entry_idx
         env.register_module(module)
+        var advice_modules = [module]
         val strict_mem_on = interp_strict_mem_enabled()
         # Imported functions and methods. A bare call first follows the
         # calling module's own scope binding (`scoped_owner_module`); this
@@ -401,6 +404,7 @@ impl InterpreterBackendImpl:
                     module_indexes[pm.name] = pm_idx
                     env.cache_module_index(pm.name, pm_idx)
                     env.register_module(pm)
+                    advice_modules.push(pm)
                     for pf_ in pm.functions.values():
                         val pf: HirFunction = pf_
                         if not pf.is_method and not pf.is_static and not entry_idx.fn_by_name.has(pf.name) and not fn_owner.has(pf.name):
@@ -457,6 +461,7 @@ impl InterpreterBackendImpl:
             strict_mem: strict_mem_on,
             spy_session: self.spy_session_opt
         )
+        interp_prepare_advice(advice_modules, env)?
         if module.name != "":
             env.cache_module_context(module.name, ctx)
 
@@ -527,15 +532,16 @@ impl InterpreterBackendImpl:
         # initialization order: without a binding a NamedVar read fell back to
         # a Function value, so `_aggregate_ledger_paths.len()` in std.spec
         # failed with "unresolved method call: len (receiver kind function)".
-        # A `val` that fails is retried after the others bind (it may name a
-        # later one, `val A = B + 1; val B = 41`, or one of a module in an
-        # import cycle), until no pass makes progress. A statement waits for
-        # every earlier initializer and is never retried: its effects happen
-        # once. The rest of its module waits with it; when nothing else makes
-        # progress, one `val` behind a waiting statement is bound early
-        # (`val a = b + 1; note(a); val b = 41`), but only one whose value no
-        # statement can change; any other stays an error. The main module
-        # comes last, evaluated in its own ctx.
+        # Within a module they run in the order of `module_initializers_by_need`,
+        # as in native code: `val A = B + 1; val B = 41` runs `B` first.
+        # That order does not see a need through a method or through another
+        # module, so a `val` that fails is retried after the others bind, until
+        # no pass makes progress. A statement waits for every earlier
+        # initializer and is never retried: its effects happen once. The rest
+        # of its module waits with it; when nothing else makes progress, one
+        # `val` behind a waiting statement is bound early, but only one whose
+        # value no statement can change; any other stays an error. The main
+        # module comes last, evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
         ctx.env.note_shared_globals(module, imported)
         var pending: [HirModule] = []
@@ -549,8 +555,12 @@ impl InterpreterBackendImpl:
             if pm2.name == module.name:
                 left0 = interp_entry_initializers(left0, script_replayed)
             if left0.len() > 0:
+                var by_need: [HirConst] = []
+                for position in module_initializers_by_need(left0, pm2.functions.values()).positions:
+                    val needed: HirConst = left0[position]
+                    by_need.push(needed)
                 pending.push(pm2)
-                pending_left.push(left0)
+                pending_left.push(by_need)
         var progress = true
         var bind_early = false
         while pending.len() > 0 and (progress or not bind_early):
@@ -600,6 +610,9 @@ impl InterpreterBackendImpl:
                     match again:
                         case Ok(_): ()
                         case Err(e):
+                            # An exit ends the program; a label would hide it.
+                            if interpreter_program_exit_status(e).is_some():
+                                return Err(e)
                             val labelled = BackendError(
                                 message: "{stuck.name}.{sc.name}: {e.message}",
                                 span: e.span,
@@ -645,7 +658,11 @@ impl InterpreterBackendImpl:
             else:
                 match self.run_module_initializer(c, eval_ctx, ctx):
                     case Ok(_): ()
-                    case Err(_): still.push(c)
+                    case Err(e):
+                        # An exit is not a missing binding: no second try.
+                        if interpreter_program_exit_status(e).is_some():
+                            return Err(e)
+                        still.push(c)
         Ok(still)
 
     fn is_free_of_statements(value: HirExpr, eval_ctx: EvalContext) -> bool:
@@ -730,7 +747,7 @@ impl InterpreterBackendImpl:
                 val narrow_slot = has_declared_slot and self.check_narrow_slot(init, let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
-                var value = self.eval_let_init(let_type, init, has_declared_slot, ctx)?
+                var value = self.eval_let_init(symbol.id, let_type, init, has_declared_slot, ctx)?
                 val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(let_type)
                 if has_slot_type:
                     value = interp_open_into(value, let_type, ctx, init.span)?

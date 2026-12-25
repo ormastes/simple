@@ -299,6 +299,15 @@ pre-placement probe can block the serve loop past the cs client's 10 s read),
 `caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
 correctly leaves workers it did not start).
 
+## Restriction options
+
+`simple cs` exits 2 on `--sandbox`, `--read-only` and the other restriction
+options (`src/app/cli/_CliMain/unenforced_restriction.spl`), because `cs` enforces
+none. Words after `--ctl`, `--monitor` and `--screen` are not checked: `/launch`
+hands them to the agent program. The launchers `bin/cs` and `bin/caret_suite` (check in
+`bin/caret`) and their `.cmd` forms refuse the same options; `caret_launcher_restriction_options_spec`
+compares their list with the CLI's.
+
 ## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
 
 Run on `bin/local/simple.prev-20261216` (the then-current seed had the http_server
@@ -348,3 +357,6 @@ Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.s
   screen: no roster rect while maximized or narrow+remote (a click there must
   never `/switch`), full-width roster when minimized or narrow, and no header
   buttons while maximized (`cs_header_buttons(cols, pane_mode)`).
+- A new `cs` top-level option must be added to `cs_options.spl`: `cs` exits 2 on
+  an option it does not have. Words after `--ctl N`, `--monitor N`, `--screen N`
+  and `/launch` are not checked; an agent program's own `--sandbox` is real.

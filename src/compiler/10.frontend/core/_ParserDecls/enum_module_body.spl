@@ -45,7 +45,7 @@ use compiler.core.types.{int_to_str, type_tag_name, flat_span_new}
 use compiler.core.types.{named_type_register, named_type_update, named_type_find, custom_primitive_register, named_generic_instance_register}
 use compiler.core.types.{newunit_register, unit_decl_register_origin, unit_decl_find, unit_decl_find_in_module, unit_decl_get_current_module, unit_decl_underlying_tag_at, unit_decl_short_symbol_at, unit_decl_last_conflict_error}
 use compiler.core.types.{refinement_type_register}
-use compiler.core.unit_constraint.{unit_constraint_register, unit_constraint_eval, unit_range_predicate, unit_where_bounds, unit_where_bounds_empty, unit_bound_texts_empty}
+use compiler.core.unit_constraint.{unit_mark_method_v1, unit_constraint_register, unit_constraint_eval, unit_range_predicate, unit_where_bounds, unit_where_bounds_empty, unit_bound_texts_empty}
 use compiler.core.tokens.{TOK_KW_WHERE, TOK_KW_IN, TOK_DOTDOT, TOK_DOTDOT_EQ, TOK_NEWLINE, TOK_EOF, TOK_DEDENT, TOK_INT_LIT, TOK_FLOAT_LIT}
 use compiler.core.types.{primitive_integer_bit_width_from_name, primitive_backing_bits_from_name}
 use compiler.core.types.{custom_primitive_integer_bit_width_by_name, custom_primitive_backing_bits_by_name}
@@ -398,8 +398,22 @@ fn _parser_lower_unit_decl_checked(name: text, inner_type: i64, suffix: text, le
     val d = decl_struct_def(name, field_names, field_types, field_defaults, field_bits, 0)
     module_add_decl(d)
     PARSER_LAST_UNIT_DECL_ID_V1 = d
+    parser_declare_unit_mark(name, inner_type)
     parser_reset_pending_vhdl_decorators()
     true
+
+# A unit is lowered to a struct with the field `value`, and its UnitDecl row is
+# gone once the file is parsed (unit_scope_restore_keeping_constraints). This
+# method tells later phases and other modules that the struct was declared as a
+# `unit` or `newtype`; a struct written with a field `value` has none.
+fn parser_declare_unit_mark(name: text, inner_type: i64) -> ():
+    var body: [i64] = []
+    body.push(stmt_expr_stmt(expr_field_access(expr_ident("self", 0), "value", 0), 0))
+    var pnames: [text] = ["self"]
+    var ptypes: [i64] = [parser_unit_type_tag(name)]
+    var tparams: [text] = []
+    val methods: [i64] = [decl_fn(unit_mark_method_v1(), pnames, ptypes, inner_type, body, 0, tparams, 0)]
+    module_add_decl(decl_impl_block(name, methods, 0))
 
 fn parser_lower_unit_decl(name: text, inner_type: i64, suffix: text, legacy_origin: text) -> ():
     val _ok = _parser_lower_unit_decl_checked(name, inner_type, suffix, legacy_origin)
@@ -420,7 +434,32 @@ fn parser_lower_derived_unit_decl(name: text, lhs: text, formula: text) -> ():
     val derived_conflict = unit_decl_last_conflict_error()
     if derived_conflict != "":
         parser_error(derived_conflict)
+    val is_quotient = formula.contains("/")
+    val rhs = formula.split(if is_quotient: "/" else: "*")[1]
+    parser_derive_unit_operator(name, lhs, rhs, if is_quotient: "__div__" else: "__mul__", if is_quotient: 63 else: 62)
+    if not is_quotient and rhs != lhs:
+        parser_derive_unit_operator(name, rhs, lhs, "__mul__", 62)
     ()
+
+fn parser_unit_type_tag(name: text) -> i64:
+    val known = named_type_find(name)
+    TYPE_NAMED_BASE + (if known >= 0: known else: named_type_register(name, [], []))
+
+# `unit Speed = Meter / Second` gives `Meter` the method
+# `__div__Second(self, other: Second) -> Speed`. The UnitDecl row is gone once
+# the file is parsed; the method reaches every later phase and module.
+fn parser_derive_unit_operator(name: text, lhs: text, rhs: text, method: text, op_tok: i64) -> ():
+    val left_field = expr_field_access(expr_ident("self", 0), "value", 0)
+    val right_field = expr_field_access(expr_ident("other", 0), "value", 0)
+    var ctor_args: [i64] = []
+    ctor_args.push(expr_binary(op_tok, left_field, right_field, 0))
+    var body: [i64] = []
+    body.push(stmt_expr_stmt(expr_call(expr_ident(name, 0), ctor_args, 0), 0))
+    var pnames: [text] = ["self", "other"]
+    var ptypes: [i64] = [parser_unit_type_tag(lhs), parser_unit_type_tag(rhs)]
+    var tparams: [text] = []
+    val methods: [i64] = [decl_fn(method + rhs, pnames, ptypes, parser_unit_type_tag(name), body, 0, tparams, 0)]
+    module_add_decl(decl_impl_block(lhs, methods, 0))
 
 fn current_ident_is_resource_decl() -> bool:
     val pos = lex_skip_inline_ws_after_token()
@@ -2618,6 +2657,7 @@ pub fn parse_module_body() -> ():
                 val nt_field_bits: [i64] = [-1]
                 val nt_d = decl_struct_def(nt_name, nt_field_names, nt_field_types, nt_field_defaults, nt_field_bits, 0)
                 module_add_source_decl_v1(nt_d, visibility_observation_row)
+                parser_declare_unit_mark(nt_name, inner_type)
                 parser_reset_pending_vhdl_decorators()
 
             if is_numeric:
@@ -2658,11 +2698,11 @@ pub fn parse_module_body() -> ():
                     val m = decl_fn(op_name, pnames, ptypes, nt_type_tag, body, 0, tparams, 0)
                     nt_method_ids.push(m)
 
-                # Generate comparison dunder methods: __eq__, __lt__, __gt__
+                # Generate comparison dunder methods: __eq__, __lt__, __gt__, __le__, __ge__
                 # Each: fn __op__(self, other: T) -> bool: self.value OP other.value
-                var cmp_ops: [text] = ["__eq__", "__lt__", "__gt__"]
-                var cmp_toks: [i64] = [80, 82, 83]
-                for ci in 0..3:
+                var cmp_ops: [text] = ["__eq__", "__lt__", "__gt__", "__le__", "__ge__"]
+                var cmp_toks: [i64] = [80, 82, 83, 84, 85]
+                for ci in 0..5:
                     val cmp_name = cmp_ops[ci]
                     val cmp_tok = cmp_toks[ci]
                     val self_c = expr_ident("self", 0)

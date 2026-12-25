@@ -2110,6 +2110,11 @@ impl InterpreterBackendImpl:
                 if val owner_ctx = self.provider_context_for(f_t.name, ctx):
                     if val owner_fn = self.resolve_function_by_name(f_t.name, owner_ctx):
                         return self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, 0, args, ctx, owner_ctx)
+                # A bare `exit(code)` with no definition is rt_exit, as MIR routes it.
+                if f_t.name == "exit":
+                    val status_args = if args.len() == 0: [Value.Int(0)] else: args
+                    if val ended = self.try_owned_run_abi("rt_exit", "", true, status_args):
+                        return ended
                 Err(BackendError.runtime_error("function '{f_t.name}' not found", Some(span)))
 
             case Value.Closure(c):
@@ -2168,9 +2173,16 @@ impl InterpreterBackendImpl:
             val depth_limit = get_max_recursion_depth()
             return Err(BackendError.runtime_error("stack overflow: recursion depth exceeded limit ({depth_limit}) in {fn_.name}", Some(fn_.span)))
         # Advice observes owned extern calls just as it observes HIR bodies.
-        val has_aop = ctx.module.aop_advices.len() > 0
-        if has_aop:
-            self.interp_aop_run_before(fn_, ctx)
+        val advice = if ctx.env.has_advice: ctx.env.advice_plan(ctx.module.name, fn_.symbol.id) else: None
+        if val plan = advice:
+            match self.run_advice(plan.before, plan, fn_, ctx):
+                case Ok(None): ()
+                case Ok(Some(denial)):
+                    decrement_recursion_depth()
+                    return Ok(denial)
+                case Err(failure):
+                    decrement_recursion_depth()
+                    return Err(failure)
         if fn_.is_extern:
             # Many ABI bindings match by name only, so a missed symbol lookup
             # still consults the table with an empty owner.
@@ -2187,14 +2199,12 @@ impl InterpreterBackendImpl:
                 decrement_recursion_depth()
                 return spy_ext
             if val result = self.try_extern_run_abi(abi_name, owner, args, optional_return, ctx):
-                if has_aop:
-                    match result:
-                        case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
-                        # Backend execution errors propagate without after
-                        # advice, matching eval_block(...)? below. after_error
-                        # advice applies to a returned Value.Result error.
-                        case Err(_): ()
                 decrement_recursion_depth()
+                # Backend execution errors propagate without after advice,
+                # matching eval_block(...)? below. after_error advice applies
+                # to a returned Value.Result error.
+                if val plan = advice:
+                    return self.run_after_advice(plan, fn_, result?, ctx)
                 return result
             # Owner decision 2026-12-04: an extern has no Simple body, so a
             # missing runtime binding is an error, never a silent nil.
@@ -2722,12 +2732,13 @@ impl InterpreterBackendImpl:
         ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
-        if has_aop:
-            self.interp_aop_run_after(fn_, ctx, result)
+        val advised: Value = match advice:
+            case Some(plan): self.run_after_advice(plan, fn_, result, ctx)?
+            case None: result
         # Published last: advice above may itself run calls that use the slot.
         if out_idx.len() > 0:
             interp_copyout_publish(frame_depth, out_idx, out_vals)
-        Ok(result)
+        Ok(advised)
 
     # ---- call ownership transfer (see interp_xfer_take) ----
 
@@ -2755,10 +2766,21 @@ impl InterpreterBackendImpl:
             case HirExprKind.Field(_, _, _):
                 self.callsite_place_chain_key(e, ctx)
             case _:
+                if val opened = interp_opened_base(e):
+                    val held_key = self.callsite_place_key(opened, ctx)
+                    return if held_key == "": "" else: held_key + "!"
                 ""
 
     fn read_place_key(key: text, ctx: EvalContext) -> Value?:
-        """Re-read a variable or field-chain place key in `ctx.env`."""
+        """Re-read a variable or field-chain place key in `ctx.env`; `o!` is
+        the value that `o` holds."""
+        if key.ends_with("!"):
+            if val holder = self.read_place_key(key.slice(0, key.byte_len() - 1), ctx):
+                match holder:
+                    case Value.Option(held): return held
+                    case Value.Result(ok, _): return ok
+                    case _: return Some(holder)
+            return None
         if not key.contains("."):
             return ctx.env.lookup(key)
         val parts = key.split(".")
@@ -3681,6 +3703,8 @@ impl InterpreterBackendImpl:
                 case HirAssignOp.Mod: Some(HirBinOp.Mod)
                 case _: None
             if val bop = bin_op:
+                if val on_units = self.eval_unit_binop_v1(bop, left, right, false, false, ctx, span):
+                    return on_units
                 if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
                     return dunder_res
         val combined = match op:

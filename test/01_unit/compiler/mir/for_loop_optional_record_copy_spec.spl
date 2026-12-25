@@ -1,0 +1,141 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A loop over a list of optional records
+
+`for k in [a(), b()]` with `a() -> Ty?` gave each element to the copy of a plain
+`Ty`. The element is an option handle, so the copy kept the first words of the
+handle and `if val t = k` read a wrong payload. The Phase 2 compiler stopped on
+the first `==` it lowered (`optional_inner_eq_type_v1`).
+Record: `native_for_loop_copies_option_handle_as_record_2026-12-25`.
+"""
+
+use std.spec.*
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind, HirSymbol, SymbolId, SymbolKind, SymbolTable, ScopeId}
+use compiler.mir.mir_types.{MirType, MirSignature}
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+fn lower_to_llvm_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in hir_lowering.errors:
+        errors = errors + err.message + "\n"
+    for err in mir_lowering.errors:
+        errors = errors + err.message + "\n"
+    if errors != "":
+        return "LOWERING_ERRORS:\n" + errors
+    MirToLlvm.create("test.llvm.for_loop_optional_record_copy", CodegenTarget.X86_64, None).translate_module(mir)
+
+val DECLS = "struct Ty:\n    kind: i64\n    span: i64\n\n" +
+    "fn find_a(n: i64) -> Ty?:\n    if n > 0: return Some(Ty(kind: n, span: 5))\n    None\n\n"
+
+fn pick_ir(body: text) -> text:
+    """The LLVM text of `pick` alone."""
+    val ir = lower_to_llvm_ir(DECLS + body, "for_loop_optional_record_copy.spl")
+    if ir.starts_with("LOWERING_ERRORS:"):
+        return ir
+    for part in ir.split("\ndefine "):
+        val head = part.split("\n")[0]
+        if head.contains("pick"):
+            return part.split("\n}")[0]
+    "NO_PICK:\n" + ir
+
+fn check_shared(body: text):
+    val ir = pick_ir(body)
+    expect(ir).to_contain("rt_array_get")
+    expect(ir).to_contain("rt_unwrap_or_self")
+    expect(ir.contains("rt_alloc")).to_equal(false)
+
+fn opt_named(id: i64, args: [HirType]) -> HirType:
+    HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Named(SymbolId(id: id), args), span: Span.empty())), span: Span.empty())
+
+fn record_symbol(id: i64, name: text, owner: text) -> HirSymbol:
+    HirSymbol(id: SymbolId(id: id), name: name, kind: SymbolKind.Struct, type_: None,
+        scope: ScopeId(id: 0), span: Span.empty(), visibility: Visibility.Public,
+        is_public: true, is_mutable: false, defining_module: Some(owner))
+
+fn literal_element_is_optional(second_name: text, second_args: [HirType], conflict: bool = false) -> bool:
+    """A literal of `Ty?` (symbol 10) and `<second_name>?` (symbol 11)."""
+    var symbols = SymbolTable.new()
+    symbols.register_preserved_symbol(record_symbol(10, "Ty", "src/kinds.spl"))
+    symbols.register_preserved_symbol(record_symbol(11, second_name, "src/kinds.spl"))
+    var lowering = MirLowering.new(symbols)
+    for id in [10, 11]:
+        if val info = lowering.symbols.get_symbol_raw(id):
+            lowering.struct_field_order[lowering.struct_value_provenance_key(info)] = ["kind", "span"]
+    if conflict:
+        lowering.struct_field_order_conflict_warned["Ty"] = true
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 90), "probe", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+    val first = builder.new_temp(MirType.i64())
+    val second = builder.new_temp(MirType.i64())
+    lowering.builder = builder
+    lowering.bind_local(20, first)
+    lowering.bind_local(21, second)
+    lowering.remember_local_hir_type(first.id, opt_named(10, []), 0, 0)
+    lowering.remember_local_hir_type(second.id, opt_named(11, second_args), 0, 0)
+    var elements: [HirExpr] = []
+    for sid in [20, 21]:
+        elements = elements.push(HirExpr(kind: HirExprKind.Var(SymbolId(id: sid)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()))
+    val list = lowering.lower_array_lit(elements)
+    if val held = lowering.find_local_hir_type(list.id):
+        match held.kind:
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+            case _: ()
+    false
+
+describe "A loop over a list of optional records, native":
+    it "keeps the option of a literal of calls":
+        check_shared("fn pick(a: i64, b: i64) -> i64:\n    for k in [find_a(a), find_a(b)]:\n        if val t = k: return t.kind\n    0\n")
+
+    it "keeps the option of a declared list":
+        check_shared("fn pick(a: i64, b: i64) -> i64:\n    val xs: [Ty?] = [find_a(a), find_a(b)]\n    for k in xs:\n        if val t = k: return t.kind\n    0\n")
+
+    it "keeps the option of a list without a declared type":
+        check_shared("fn pick(a: i64, b: i64) -> i64:\n    val xs = [find_a(a), find_a(b)]\n    for k in xs:\n        if val t = k: return t.kind\n    0\n")
+
+    it "keeps the option of a list of locals":
+        check_shared("fn pick(a: i64, b: i64) -> i64:\n    val p: Ty? = find_a(a)\n    val q: Ty? = find_a(b)\n    for k in [p, q]:\n        if val t = k: return t.kind\n    0\n")
+
+    it "keeps the option of a list parameter":
+        check_shared("fn pick(xs: [Ty?]) -> i64:\n    for k in xs:\n        if val t = k: return t.kind\n    0\n")
+
+    it "keeps the option of a literal of method calls":
+        check_shared("struct Low:\n    n: i64\n\nimpl Low:\n    me find_b(i: i64) -> Ty?:\n        if i > 0: return Some(Ty(kind: i, span: 5))\n        None\n    me pick(a: i64, b: i64) -> i64:\n        for k in [self.find_b(a), self.find_b(b)]:\n            if val t = k: return t.kind\n        0\n")
+
+    it "keeps the option of pushed elements":
+        check_shared("fn pick(a: i64, b: i64) -> i64:\n    var xs: [Ty?] = []\n    xs.push(find_a(a))\n    xs.push(find_a(b))\n    for k in xs:\n        if val t = k: return t.kind\n    0\n")
+
+    it "still copies a plain record that the loop changes":
+        val ir = pick_ir("fn pick(xs: [Ty]) -> i64:\n    var sum = 0\n    for k in xs:\n        var t = k\n        t.kind = 9\n        sum = sum + t.kind\n    sum + xs[0].kind\n")
+        expect(ir).to_contain("rt_array_get")
+        expect(ir).to_contain("rt_alloc")
+
+    it "knows the options of one record that two symbols name":
+        expect(literal_element_is_optional("Ty", [])).to_equal(true)
+
+    it "gives no element type to options of two records":
+        expect(literal_element_is_optional("Other", [])).to_equal(false)
+
+    it "gives no element type to options of one record with other type arguments":
+        val int_args = [HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())]
+        expect(literal_element_is_optional("Ty", int_args)).to_equal(false)
+
+    it "gives no element type when two layouts claim the name of the record":
+        expect(literal_element_is_optional("Ty", [], true)).to_equal(false)
