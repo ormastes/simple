@@ -67,9 +67,11 @@ Writing to a plain parameter is a compile error. This is the owner decision of
 
 ## Places that rely on it
 
-Two are already wrong on the self-hosted interpreter (run on rc.78):
+Two were already wrong on the self-hosted interpreter (run on rc.78) and take
+their list as `mut` now (`test/01_unit/compiler/90.tools/list_param_writers_spec.spl`,
+0 of 2 before, 2 of 2 after; the seed passes both ways):
 
 - `src/compiler/90.tools/verify/mcdc_exclusion_evidence.spl`, `_ev_write_u64`
-  and `_ev_write_u32`: every number of the encoded row stays 0.
+  and `_ev_write_u32`: every number of the encoded row stayed 0.
 - `src/compiler/90.tools/duplicate_check/semantic.spl`,
-  `quicksort_matches_by_sim`: the matches keep the candidate order.
+  `quicksort_matches_by_sim`: the matches kept the candidate order.
