@@ -9,7 +9,7 @@ use app.io._CliCommands.run_link_options.{cli_register_linked_libraries}
 use app.io._CliCommands.bundled_source_path.{cli_bundled_source_path_v1}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.backend.backend_types.{Value}
-use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi, interpreter_take_program_exit}
 use compiler.loader.runtime.{moduleloader_execute_smf}
 use compiler.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
 use compiler.core.tokens.{TOK_EOF, TOK_ERROR}
@@ -105,7 +105,8 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
     file_delete(tmp_path)
     emit_interpreter_mode_receipt()
     match result:
-        case CompileResult.Success(_): 0
+        # `Some` is the status the snippet gave to rt_exit.
+        case CompileResult.Success(status): (status ?? "0").to_int() ?? 1
         case _:
             _cli_eprint("error: failed to run -c snippet")
             1
@@ -201,9 +202,18 @@ fn _cli_interp_bdd_total(name: text) -> i64:
 # reads a missing line as an early end, for example a top-level exit(0).
 # Bug: doc/08_tracking/bug/test_file_without_verdict_line_reads_as_pass_2026-12-23.md
 fn _cli_spec_run_verdict(path: text, command_status: i64) -> i64:
+    # A program that called rt_exit did not reach the end of its file: no
+    # verdict line. The runner does not ask for the line when the evidence file
+    # is clean, so a spec that ended early must not end with status 0 either.
+    val ended_early = interpreter_take_program_exit()
     if (env_get("SIMPLE_SPEC_PANIC_TARGET") ?? "") != "":
         return command_status
     val executed = _cli_interp_bdd_total("rt_bdd_executed_total")
+    if ended_early:
+        if command_status != 0 or (executed <= 0 and not path.ends_with("_spec.spl")):
+            return command_status
+        _cli_eprint("spec failure: {path} called exit(0) before its end")
+        return 1
     val failed = _cli_interp_bdd_total("rt_bdd_failed_total")
     if executed > 0 or path.ends_with("_spec.spl"):
         print ran_verdict_line(path, executed - failed, failed)
@@ -497,7 +507,7 @@ pub fn cli_run_sffi_gen(args: [text]) -> i64:
         env_set("SIMPLE_FORCE_ARGS", previous_force_args)
 
     match result:
-        case CompileResult.Success(_): 0
+        case CompileResult.Success(status): (status ?? "0").to_int() ?? 1
         case _:
             _cli_eprint("Error running ffi-gen")
             1

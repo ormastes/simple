@@ -7,6 +7,7 @@
 # do not pull AOT/VHDL/provider-contract/backend-plugin graphs.
 
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status, interpreter_note_program_exit}
 use lazy compiler.backend.backend_types.{BackendResult, Value}
 use compiler.hir.hir_types.{HirModule, HirTypeKind}
 use compiler.hir.hir_definitions.{HirFunction}
@@ -118,6 +119,7 @@ impl CompilerDriver:
         if not self.ctx.hir_modules.has(name):
             return CompileResult.RuntimeError("Interpret error: entry module {name} has no HIR")
         val hir_module = self.ctx.hir_modules[name]
+        interpreter_note_program_exit(false)
         match interp.interpret_verified_hir_module_with_live_providers(hir_module, self.ctx.hir_modules):
             case Ok(execution):
                 if self.ctx.options.capture_interpreter_command_status:
@@ -128,6 +130,11 @@ impl CompilerDriver:
                         if entry.name == "main":
                             return _interpret_script_completion(entry.return_type.kind, execution)
             case Err(e):
+                # rt_exit ends the program, not this host; every caller gets
+                # the status, whatever main's return type.
+                if val status = interpreter_program_exit_status(e):
+                    interpreter_note_program_exit(true)
+                    return CompileResult.Success(Some(status.to_text()))
                 var at = ""
                 if val s = e.span: at = " at {s.file}:{s.line}:{s.col}"
                 return CompileResult.RuntimeError("Interpret error in {name}: {e.message}{at}")
