@@ -240,9 +240,44 @@ impl MirLowering:
                 false
             case _: false
 
+    me some_of_optional_v1(value: HirExpr, slot: HirType) -> HirExpr:
+        """`Some(p)` with a `p: U?` in a place of type `U?` is `p`: one level, and an
+        absent `p` stays absent. Interim, until the type checker refuses it
+        (W-SOME-OF-OPTIONAL). `Some(nil)` is absence too (decision 25). A written
+        `U??` and a `T?` of a generic that gets a `T` keep both levels."""
+        val payload: HirType = match slot.kind:
+            case HirTypeKind.Optional(inner): inner
+            case _: return value
+        match value.kind:
+            case HirExprKind.Call(callee, args, _):
+                val is_some = match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name == "Some"
+                    case _: false
+                if not is_some or args.len() != 1: return value
+                val given: HirExpr = args[0].value
+                match payload.kind:
+                    case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return value
+                    case HirTypeKind.TypeParam(name, _):
+                        if val held = self.option_inner_hir_type(given):
+                            match held.kind:
+                                case HirTypeKind.TypeParam(held_name, _): return if held_name == name: given else: value
+                                case _: ()
+                        return value
+                    case _: ()
+                if given.kind == HirExprKind.NilLit or self.enum_payload_is_builtin_none(given): return given
+                if val held = self.option_inner_hir_type(given):
+                    # `Some(p)` with a `p: U??` is a mismatch, not this case.
+                    return match held.kind:
+                        case HirTypeKind.Optional(_): value
+                        case _: given
+                if self.scalar_option_payload_v1(given).is_some() or self.is_plain_dict_get_v1(given) or self.is_array_accessor_call_v1(given): return given
+            case _: ()
+        value
+
     me opened_wrapper_v1(value: HirExpr, slot: HirType) -> HirExpr:
-        """`Some(p)`, `Ok(p)`, `Err(p)` with a `p: T?` in a slot whose payload is a
-        plain `T`: `p` is opened, and an absent one stops (decision 34)."""
+        """`Ok(p)`, `Err(p)` with a `p: T?` in a slot whose payload is a plain `T`:
+        `p` is opened, and an absent one stops (decision 34). `Some(p)` comes here
+        only when `some_of_optional_v1` did not take it."""
         match value.kind:
             case HirExprKind.Call(callee, args, type_args):
                 val wrapper = match callee.kind:
@@ -258,10 +293,12 @@ impl MirLowering:
                     case _: None
                 if val declared = inside:
                     val given: HirCallArg = args[0]
-                    if not self.is_plain_accessor_place_v1(declared): return value
                     var opened = given.value
+                    if not self.is_plain_accessor_place_v1(declared):
+                        # `Ok(Some(p))`: the payload is a `U?` place of its own.
+                        opened = self.some_of_optional_v1(opened, declared)
                     # `Ok(xs.last())` reads the element (decision 21).
-                    if self.is_array_accessor_call_v1(opened): opened.implicit_option_binding = true
+                    elif self.is_array_accessor_call_v1(opened): opened.implicit_option_binding = true
                     elif hir_type_is_plain_scalar(declared): opened = self.number_of_option_v1(opened)
                     elif (self.option_inner_hir_type(opened).is_some() or self.is_plain_dict_get_v1(opened)):
                         opened = HirExpr(kind: HirExprKind.MethodCall(opened, "unwrap", [], MethodResolution.Unresolved), has_type_: true, type_: declared, span: opened.span)

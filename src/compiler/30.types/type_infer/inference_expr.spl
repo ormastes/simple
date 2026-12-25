@@ -796,6 +796,46 @@ impl HmInferContext:
                 self.report_optional_key_declaration("{fn_.name}({param.name})", param.type_, param.span)
             self.report_optional_key_declaration("{fn_.name} ->", fn_.return_type, fn_.span)
 
+    me note_some_of_optional_v1(site: text, value: HirExpr, declared: HirType):
+        """`Some(x)` with an `x: U?` in a place of type `U?`: the value is already
+        optional. `[W-SOME-OF-OPTIONAL]` counts the places before that is an
+        error; until then `x` is stored. A written `U??` and the `T?` of a
+        generic that gets a `T` keep both levels, `Some(nil)` is absence."""
+        match value.kind:
+            case Call(callee, args, _):
+                val is_some = match callee.kind:
+                    case NamedVar(_, name): name == "Some"
+                    case _: false
+                if not is_some or args.len() != 1: return
+                val slot = self.optional_key_inner(declared)
+                if slot.is_none(): return
+                val payload: HirType = slot.unwrap()
+                match payload.kind:
+                    case Optional(_) | Any | Infer(_, _) | Error: return
+                    case _: ()
+                val given: HirExpr = args[0].value
+                if self.narrowing.is_present(local_symbol_id_v1(given)): return
+                # A second look at the argument: its other messages are there already.
+                val mark = self.errors.len()
+                val found = self.synthesize_expr(given)
+                self.keep_census_since_v1(mark)
+                match found:
+                    case Ok(given_type):
+                        val held = self.optional_key_inner(given_type)
+                        if held.is_none(): return
+                        val inner: HirType = held.unwrap()
+                        match inner.kind:
+                            case Optional(_) | Infer(_, _) | Error: return
+                            case _: ()
+                        if not self.option_payload_fits_v1(inner, payload): return
+                        var at = value.span
+                        if at.line <= 0:
+                            if val statement = self.statement_span: at = statement
+                        val place = if site == "": "value" elif site.starts_with("element"): "element" else: site
+                        self.report_array_elem_message("[W-SOME-OF-OPTIONAL] ({place}) the value given to `Some` is already optional, of type `{self.nil_compare_type_name(inner)}?`, in function `{self.current_fn_name}`: write it without `Some`; this becomes an error", at)
+                    case Err(_): ()
+            case _: ()
+
     me note_option_into_plain_v1(site: text, value: HirExpr, given: HirType, declared: HirType):
         """Decision 34 (2026-12-24): a value declared `T?` does not go into a
         place of type `T` unopened. `[W-OPTION-INTO-PLAIN]` counts the places
@@ -804,6 +844,7 @@ impl HmInferContext:
         here; a `var`, a field and an index never do. Not reported: the direct
         result of `pop`/`first`/`last`/`get` (decision 21) and a number, text
         or name of another type, which the generic mismatch covers."""
+        self.note_some_of_optional_v1(site, value, declared)
         # Every value that enters a place comes here: leave at once for a type
         # that is plainly not optional.
         match given.kind:
@@ -953,7 +994,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -1410,6 +1451,7 @@ impl HmInferContext:
         does not leave the function."""
         if self.lambda_depth > 0: return
         val written: HirType = self.written_return_type ?? declared
+        self.note_some_of_optional_v1("return", value, written)
         if not self.return_type_differs_v1(given, written): return
         val plain = ["int", "float", "bool", "text"]
         val is_plain = plain.contains(self.return_type_tag_v1(self.resolve(given))) and plain.contains(self.return_type_tag_v1(self.resolve(written)))
