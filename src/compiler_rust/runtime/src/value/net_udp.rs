@@ -570,16 +570,24 @@ pub extern "C" fn rt_io_udp_recv_from(handle: i64, size: i64) -> crate::value::R
     tuple
 }
 
+/// The bytes of a datagram, whatever layout the `[u8]` has: compiled programs
+/// also hold byte arrays of boxed integers. Nil is no datagram, not an empty one.
+fn udp_payload(data: crate::value::RuntimeValue) -> Option<Vec<u8>> {
+    if data.is_nil() {
+        return None;
+    }
+    runtime_byte_array_to_vec(data)
+}
+
 #[no_mangle]
 pub extern "C" fn rt_io_udp_send(handle: i64, data: crate::value::RuntimeValue) -> i64 {
-    let Some((data, len)) = runtime_packed_bytes(data) else {
+    let Some(bytes) = udp_payload(data) else {
         return -(NetError::InvalidInput as i64);
     };
     let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return -(NetError::InvalidHandle as i64);
     };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    socket.send(bytes).map(|sent| sent as i64).unwrap_or_else(|error| -(NetError::from(error) as i64))
+    socket.send(&bytes).map(|sent| sent as i64).unwrap_or_else(|error| -(NetError::from(error) as i64))
 }
 
 #[no_mangle]
@@ -588,7 +596,7 @@ pub extern "C" fn rt_io_udp_send_to(
     data: crate::value::RuntimeValue,
     addr: crate::value::RuntimeValue,
 ) -> i64 {
-    let Some((data, len)) = runtime_packed_bytes(data) else {
+    let Some(bytes) = udp_payload(data) else {
         return -(NetError::InvalidInput as i64);
     };
     let Some((addr_ptr, addr_len)) = runtime_text_ptr_len(addr) else {
@@ -603,9 +611,8 @@ pub extern "C" fn rt_io_udp_send_to(
     let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return -(NetError::InvalidHandle as i64);
     };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     socket
-        .send_to(bytes, address)
+        .send_to(&bytes, address)
         .map(|sent| sent as i64)
         .unwrap_or_else(|error| -(NetError::from(error) as i64))
 }
@@ -709,6 +716,37 @@ mod udp_contract_tests {
         crate::value::collections::rt_string_free(receiver_addr);
         crate::value::collections::rt_string_free(receiver_bind);
         crate::value::collections::rt_string_free(sender_bind);
+    }
+
+    #[test]
+    fn a_datagram_is_sent_from_an_array_of_boxed_integers() {
+        use crate::value::collections::{rt_array_new, rt_array_push};
+        use crate::value::RuntimeValue;
+        let bind = runtime_text("127.0.0.1:0");
+        let receiver = rt_io_udp_bind(bind);
+        let sender = rt_io_udp_bind(bind);
+        let addr = rt_io_udp_local_addr(receiver);
+        let boxed = rt_array_new(2);
+        for byte in [0, 255] {
+            assert!(rt_array_push(boxed, RuntimeValue::from_int(byte)));
+        }
+        assert!(runtime_packed_bytes(boxed).is_none());
+        assert!(rt_io_udp_set_read_timeout(receiver, 5000));
+        let received = || runtime_byte_array_to_vec(rt_io_udp_recv(receiver, 10));
+
+        assert_eq!(rt_io_udp_send_to(sender, boxed, addr), 2);
+        assert_eq!(received(), Some(vec![0, 255]));
+        assert!(rt_io_udp_connect(sender, addr));
+        assert_eq!(rt_io_udp_send(sender, boxed), 2);
+        assert_eq!(received(), Some(vec![0, 255]));
+
+        // No bytes, no datagram.
+        assert!(rt_array_push(boxed, RuntimeValue::from_int(256)));
+        for refused in [boxed, RuntimeValue::NIL] {
+            assert!(rt_io_udp_send_to(sender, refused, addr) < 0);
+            assert!(rt_io_udp_send(sender, refused) < 0);
+        }
+        assert!(rt_io_udp_close(receiver) && rt_io_udp_close(sender));
     }
 
     #[test]
