@@ -8,7 +8,8 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_expr_is_static_scalar, hir_type_is_plain_scalar}
-use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_ends_of_v1, hir_optional_use_symbols_v1, hir_value_is_nil_v1}
+use compiler.hir.hir_exists_places_v1.{optional_join_strict_v1}
 
 # reason: a method name and a key, both text.
 # @allow(primitive_api)
@@ -49,6 +50,12 @@ fn array_literal_is_plain_v1(elements: [HirExpr]) -> bool:
             case _:
                 if hir_expr_is_static_scalar(element, 0): plain = true
     plain
+
+fn is_integer_literal(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.IntLit(_, suffix): suffix.is_none()
+        case HirExprKind.Unary(_, operand): is_integer_literal(operand)
+        case _: false
 
 fn place_reads_only_v1(place: HirExpr) -> bool:
     match place.kind:
@@ -237,6 +244,32 @@ impl MirLowering:
                         case _: ()
                 case _: ()
         elements
+
+    me option_join_of_v1(branch: HirExpr) -> HirType?:
+        """`T?` for a branch without a type in HIR that has an arm known here to be a
+        `T?`: `if c: p else: 0` where `p` binds a tested accessor. The slot then
+        makes the option in every arm. None where an arm has another or no known type."""
+        var option: HirType? = None
+        var has_plain = false
+        val ends = hir_ends_of_v1(branch)
+        for end in ends:
+            if option.is_none() and not self.is_array_accessor_call_v1(end):
+                option = self.scalar_option_payload_v1(end) ?? self.text_option_payload_v1(end)
+        if val payload = option:
+            for end in ends:
+                if hir_value_is_nil_v1(end): continue
+                if self.is_array_accessor_call_v1(end): return None
+                if val given = self.list_element_payload_v1(end):
+                    val fits = match (payload.kind, given.kind):
+                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): hir_types_equal(payload, given) or is_integer_literal(end)
+                        case _: hir_types_equal(payload, given)
+                    if not fits: return None
+                    if (self.scalar_option_payload_v1(end) ?? self.text_option_payload_v1(end)).is_none(): has_plain = true
+                else: return None
+            # E-OPT-JOIN names this one; `bool?` beside bool has its own warning.
+            if has_plain and (optional_join_strict_v1() or payload.kind == HirTypeKind.Bool): return None
+            return Some(HirType(kind: HirTypeKind.Optional(payload), span: payload.span))
+        None
 
     me open_operand_v1(operand: HirExpr, local: LocalId) -> LocalId:
         """An operand of an arithmetic or ordering operator, or the right side
