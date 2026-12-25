@@ -445,17 +445,30 @@ impl HirLowering:
         val param_text = row.substring(bar + 1, param_end)
         val param_specs: [text] = if param_text == "": [] else: param_text.split(",")
         val total = param_specs.len()
-        if args.len() > total:
-            self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
-            return args
         var positional = 0
         var named: [text] = []
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
-            if arg.has_name:
+            if arg.has_name and arg.name != "":
+                var known_param = false
+                var pk = 0
+                while pk < total:
+                    if call_arity_spec_name(param_specs[pk]) == arg.name:
+                        known_param = true
+                        break
+                    pk = pk + 1
+                if not known_param:
+                    self.error("function '{fn_name}': unknown named argument: {arg.name}", arg.span)
+                    return args
+                if named.contains(arg.name):
+                    self.error("function '{fn_name}': duplicate named argument: {arg.name}", arg.span)
+                    return args
                 named.push(arg.name)
             else:
                 positional = positional + 1
+        if args.len() > total:
+            self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
+            return args
         # Positional args fill the params NOT bound by name, in order. MIR
         # call lowering passes free-call arguments in SOURCE order (it does
         # not reorder by name), so a positional whose bound param differs
@@ -610,11 +623,10 @@ impl HirLowering:
 
     me warn_named_arg_function_value_v1(callee: HirExpr, args: [HirCallArg], span: Span):
         """Decision 35: a lambda, or a local, parameter, module-level value,
-        function-typed field or list element that holds a function, has no
-        parameter names, so a named argument is bound by position there.
-        Counted warning first (one line per site with this code), then the
-        error. A nested `fn` is bound by name above; a declared function or
-        method never reaches here as a value callee."""
+        function-typed field, call result, or list element that holds a function,
+        has no parameter names in its function type, so named arguments are
+        refused at compile time. A nested `fn` is bound by name above; a declared
+        function or method never reaches here as a value callee."""
         var named = ""
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
@@ -640,10 +652,11 @@ impl HirLowering:
                         case HirTypeKind.Function(_, _, _): what = "the field `{field_name}`"
                         case _: ()
             case HirExprKind.Index(_, _): what = "an element"
+            case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): what = "a call result"
             case _: ()
         if what == "":
             return
-        self.warning("[W-NAMED-ARG-FUNCTION-VALUE] argument names need a declared function; {what} is a function value, so `{named}:` is ignored and the arguments are bound by position (line {span.line}); this becomes an error", span)
+        self.error("[E-NAMED-ARG-FUNCTION-VALUE] argument names need a declared function; {what} is a function value whose type carries no parameter names, so `{named}:` is not allowed (line {span.line}); pass arguments positionally", span)
 
     me nested_fn_named_call_v1(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> HirExpr?:
         """`inner(b: 1, a: 2)` for a nested `fn inner(a, b)`: the call in
@@ -703,7 +716,12 @@ impl HirLowering:
                 in_order = false
             index = index + 1
         if in_order:
-            return None
+            var stripped: [HirCallArg] = []
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                stripped.push(HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span))
+            val unit_in_order = HirType(kind: HirTypeKind.Unit, span: span)
+            return Some(HirExpr(kind: HirExprKind.Call(callee, stripped, type_args), has_type_: false, type_: unit_in_order, span: span))
         var stmts: [HirStmt] = []
         var by_slot: [HirCallArg] = args
         # 0 literal, 1 plain local, 2 anything else. A plain local is passed
