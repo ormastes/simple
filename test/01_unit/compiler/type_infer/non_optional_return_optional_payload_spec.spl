@@ -4,30 +4,48 @@
 # doc/08_tracking/bug/dot_question_returns_optional_but_25_sites_return_it_as_bool_2026-08-09.md
 #
 # `.?` (EXPR_EXISTS_CHECK) is a value-or-nil operator: on a `T?` base it yields
-# the payload when present and nil when absent -- it is NOT a boolean
-# predicate (the AST node and the interpreter agree on this; only the call
-# sites pretended otherwise). Functions declared `-> bool` used to return
-# `x.?` directly, leaking the raw payload (or nil) to callers, and the
-# pure-Simple semantic checker accepted the `T?` body without a diagnostic.
+# the payload when present and nil when absent. Functions declared `-> bool`
+# used to leak that payload (or nil) to callers, and the check refused `x.?`
+# there for that reason. A result declared bool is a bool place now: `x.?`
+# there, returned or as the last expression, asks whether x is present and is
+# accepted (decision 40, 2026-12-24). Its values are checked by
+# `exists_bool_results.spl` in `optional_arm_join_native_spec`.
 #
-# The checker (src/compiler/30.types/type_infer) now infers `ExistsCheck` as
-# `T?` and `infer_return_expr` rejects an optional payload in a non-optional
-# return position with a compile-time diagnostic. The examples below pin the
-# diagnostic itself plus the surrounding negative space: payload pass-through
-# to an OPTIONAL return type, explicit `!= nil` comparisons, and real bools
-# stay clean.
+# The option itself stays refused: `infer_return_expr` rejects an optional
+# payload in a non-optional return position with a compile-time diagnostic. The
+# examples below pin the diagnostic plus the surrounding negative space:
+# `x.?` as presence, payload pass-through to an OPTIONAL return type, explicit
+# `!= nil` comparisons, and real bools stay clean.
 use std.spec.step
 
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
 
 fn diagnostics_for(src: text) -> [text]:
     simple_semantic_check_source(src, "dot_question_probe.spl").diagnostics
 
-describe "-> bool functions reject a `.?` optional payload at compile time":
+fn result_of(src: text) -> text:
+    """The text that `main` of `src` returns on the self-hosted interpreter."""
+    var lowering = HirLowering.with_filename("dot_question_probe.spl")
+    val hir = lowering.lower_module(parse_full_frontend(src, "dot_question_probe.spl", "dot_question_probe", Logger(level: 0)))
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(shown))): shown
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "-> bool functions read `.?` as presence and reject the option itself":
     # @manual scenario evidence
-    it "a `-> bool` fn returning `x.?` draws one non-optional-return diagnostic naming the function":
+    it "a `-> bool` fn returning `x.?` stays clean: it is the presence":
         # @req REQ-SSPEC-UNIT
-        step("a `-> bool` fn returning `x.?` draws one non-optional-return diagnostic naming the function")
+        step("a `-> bool` fn returning `x.?` stays clean: it is the presence")
         val src = "fn maybe(flag: bool) -> text?:\n" +
             "    if flag:\n" +
             "        return \"hello\"\n" +
@@ -36,13 +54,10 @@ describe "-> bool functions reject a `.?` optional payload at compile time":
             "fn has_it(flag: bool) -> bool:\n" +
             "    return maybe(flag).?\n" +
             "\n" +
-            "fn main() -> i64:\n" +
-            "    return 0\n"
-        val diags = diagnostics_for(src)
-        expect(diags.len()).to_equal(1)
-        expect(diags[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(diags[0]).to_contain("of function 'has_it'")
-        expect(diags[0]).to_contain("'.?' yields T?")
+            "fn main() -> text:\n" +
+            "    \"\{has_it(true)\} \{has_it(false)\}\"\n"
+        expect(diagnostics_for(src)).to_equal([])
+        expect(result_of(src)).to_equal("true false")
 
     it "`return nil` in a `-> bool` fn draws the same non-optional-return diagnostic":
         # @req REQ-SSPEC-UNIT
@@ -75,13 +90,11 @@ describe "-> bool functions reject a `.?` optional payload at compile time":
         expect(diags.len()).to_be_greater_than(0)
         expect(diags[0]).to_contain("type mismatch")
 
-    it "an implicit bare `.?` tail body in a `-> bool` fn draws the non-optional-return diagnostic":
+    it "an implicit bare `.?` tail body in a `-> bool` fn stays clean: it is the presence":
         # @req REQ-SSPEC-UNIT
-        step("an implicit bare `.?` tail body in a `-> bool` fn draws the non-optional-return diagnostic")
+        step("an implicit bare `.?` tail body in a `-> bool` fn stays clean: it is the presence")
         # infer_return_expr only covers explicit `return` statements; the bare
-        # tail-expression body used to flow through body-vs-return-type
-        # subsume with no diagnostic (live site: TruthinessRules.is_truthy_string
-        # in src/compiler/95.interp/interpreter/operators.spl).
+        # tail-expression body goes through body-vs-return-type subsume.
         val src = "fn maybe(flag: bool) -> text?:\n" +
             "    if flag:\n" +
             "        return \"hello\"\n" +
@@ -90,33 +103,48 @@ describe "-> bool functions reject a `.?` optional payload at compile time":
             "fn has_it(flag: bool) -> bool:\n" +
             "    maybe(flag).?\n" +
             "\n" +
-            "fn main() -> i64:\n" +
-            "    return 0\n"
-        val diags = diagnostics_for(src)
-        expect(diags.len()).to_equal(1)
-        expect(diags[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(diags[0]).to_contain("of function 'has_it'")
-        expect(diags[0]).to_contain("'.?' yields T?")
+            "fn main() -> text:\n" +
+            "    \"\{has_it(true)\} \{has_it(false)\}\"\n"
+        expect(diagnostics_for(src)).to_equal([])
+        expect(result_of(src)).to_equal("true false")
 
-    it "an early `return true` before the offending tail return draws exactly one diagnostic":
+    it "an early `return true` before a `return x.?` stays clean":
         # @req REQ-SSPEC-UNIT
-        step("an early `return true` before the offending tail return draws exactly one diagnostic")
+        step("an early `return true` before a `return x.?` stays clean")
         val src = "fn maybe(flag: bool) -> text?:\n" +
             "    if flag:\n" +
             "        return \"hello\"\n" +
             "    return nil\n" +
             "\n" +
-            "fn has_it(flag: bool) -> bool:\n" +
-            "    if flag:\n" +
+            "fn has_it(early: bool, flag: bool) -> bool:\n" +
+            "    if early:\n" +
             "        return true\n" +
             "    return maybe(flag).?\n" +
             "\n" +
-            "fn main() -> i64:\n" +
-            "    return 0\n"
-        val diags = diagnostics_for(src)
-        expect(diags.len()).to_equal(1)
-        expect(diags[0]).to_contain("cannot satisfy the non-optional return type")
-        expect(diags[0]).to_contain("of function 'has_it'")
+            "fn main() -> text:\n" +
+            "    \"\{has_it(true, false)\} \{has_it(false, true)\} \{has_it(false, false)\}\"\n"
+        expect(diagnostics_for(src)).to_equal([])
+        expect(result_of(src)).to_equal("true true false")
+
+    it "a `-> bool` fn returning the option without `.?` draws exactly one diagnostic naming the function":
+        # @req REQ-SSPEC-UNIT
+        step("a `-> bool` fn returning the option without `.?` draws exactly one diagnostic naming the function")
+        for early in ["", "    if flag:\n        return true\n"]:
+            val src = "fn maybe(flag: bool) -> text?:\n" +
+                "    if flag:\n" +
+                "        return \"hello\"\n" +
+                "    return nil\n" +
+                "\n" +
+                "fn has_it(flag: bool) -> bool:\n" +
+                early +
+                "    return maybe(flag)\n" +
+                "\n" +
+                "fn main() -> i64:\n" +
+                "    return 0\n"
+            val diags = diagnostics_for(src)
+            expect(diags.len()).to_equal(1)
+            expect(diags[0]).to_contain("cannot satisfy the non-optional return type")
+            expect(diags[0]).to_contain("of function 'has_it'")
 
 describe "the diagnostic does not over-fire":
     # @manual scenario evidence
