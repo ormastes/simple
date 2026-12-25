@@ -940,6 +940,15 @@ pub fn select_tools_release_from_entries(
         return Err("No stable GitHub tools release found for platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
 
+# Release archive chosen for a split repo. A release that a policy blocks is an Err, not NotPublished.
+pub enum SplitRepoReleasePickV1:
+    Picked(tag: text, version: text, asset_name: text)
+    NotPublished(reason: text)
+
+pub enum SplitRepoInstallV1:
+    Installed(result: ToolsInstallResult)
+    NotPublished(reason: text)
+
 @allow(primitive_api) # reason: boolean flag controls whether noarch.spk fallback candidate is accepted
 pub fn select_split_repo_release_from_entries(
     entries: [GithubToolsReleaseEntry],
@@ -950,7 +959,7 @@ pub fn select_split_repo_release_from_entries(
     variant: text,
     supports_noarch_spk: bool,
     channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
-) -> Result<(text, text, text), text>:
+) -> Result<SplitRepoReleasePickV1, text>:
     val clean_prefix = archive_prefix.trim()
     if clean_prefix == "":
         return Err("Split-repo release lookup requires a non-empty archive prefix")
@@ -968,9 +977,9 @@ pub fn select_split_repo_release_from_entries(
                 val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
                 for cand_asset in candidates:
                     if entry.assets.contains(cand_asset):
-                        return Ok((tag, ver, cand_asset))
-                return Err("Release '{tag}' does not publish asset matching " + candidates.join(" or "))
-        return Err("No GitHub release found for tag '{tag}'")
+                        return Ok(SplitRepoReleasePickV1.Picked(tag, ver, cand_asset))
+                return Ok(SplitRepoReleasePickV1.NotPublished("Release '{tag}' does not publish asset matching " + candidates.join(" or ")))
+        return Ok(SplitRepoReleasePickV1.NotPublished("No GitHub release found for tag '{tag}'"))
     if requested_version.trim() != "":
         val ver = requested_version.trim()
         if not allow_pre and classify_version_channel_v1(ver) == SpmReleaseChannelKindV1.BetaRc:
@@ -982,22 +991,22 @@ pub fn select_split_repo_release_from_entries(
                 val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
                 for cand_asset in candidates:
                     if entry.assets.contains(cand_asset):
-                        return Ok((entry.tag, ver, cand_asset))
-                return Err("Release '{entry.tag}' for version '{ver}' does not publish asset matching " + candidates.join(" or "))
-        return Err("No GitHub release found for version '{ver}'")
-    var skipped_pre = false
+                        return Ok(SplitRepoReleasePickV1.Picked(entry.tag, ver, cand_asset))
+                return Ok(SplitRepoReleasePickV1.NotPublished("Release '{entry.tag}' for version '{ver}' does not publish asset matching " + candidates.join(" or ")))
+        return Ok(SplitRepoReleasePickV1.NotPublished("No GitHub release found for version '{ver}'"))
+    var blocked_pre = false
     for entry in sorted:
-        if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
-            skipped_pre = true
-            continue
+        val blocked = not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc
         val ver = split_repo_version_from_tag(entry.tag, clean_prefix)
         val candidates = split_repo_archive_candidates(clean_prefix, ver, platform, variant, supports_noarch_spk)
         for cand_asset in candidates:
             if entry.assets.contains(cand_asset):
-                return Ok((entry.tag, ver, cand_asset))
-    if skipped_pre:
+                if not blocked:
+                    return Ok(SplitRepoReleasePickV1.Picked(entry.tag, ver, cand_asset))
+                blocked_pre = true
+    if blocked_pre:
         return Err("No stable GitHub release found for '{clean_prefix}' on platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
-    Err("No published GitHub release contains '{clean_prefix}' archive for platform '{platform}' ({variant})")
+    Ok(SplitRepoReleasePickV1.NotPublished("No published GitHub release contains '{clean_prefix}' archive for platform '{platform}' ({variant})"))
 
 pub fn download_github_release_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val clean_repo = validate_gh_repo(repo)?
@@ -1686,7 +1695,21 @@ fn _find_extracted_noarch_package_root(stage_dir: text) -> text:
         return sub_dirs[0]
     stage_dir
 
-pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> Result<ToolsInstallResult, text>:
+# Refuse a tree that _copy_regular_tree_recursive would refuse, before it copies the first file.
+fn _refuse_irregular_tree(dir: text, rel_prefix: text) -> Result<(), text>:
+    for entry_name in dir_list(dir):
+        if entry_name.starts_with("."):
+            continue
+        val path = dir + "/" + entry_name
+        val rel_name = rel_prefix + entry_name
+        if dir_is_real_no_follow(path):
+            _refuse_irregular_tree(path, rel_name + "/")?
+        elif not file_is_regular_no_follow(path):
+            return Err("Refusing non-regular entry in package archive: '{rel_name}'")
+    Ok(())
+
+# Any Err is a failed install. NotPublished means only that nothing matching was found to install.
+pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> Result<SplitRepoInstallV1, text>:
     val repo = validate_gh_repo(req.repo)?
     val clean_prefix = req.archive_prefix.trim()
     if clean_prefix == "":
@@ -1739,14 +1762,17 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
         resolved_ver = if req.version.trim() != "": req.version.trim() else: split_repo_version_from_tag(resolved_tag, clean_prefix)
         archive_url = "file://" + archive_path
     else:
-        val releases = match list_github_split_repo_releases(repo, 50, req.github_cli, req.channel_mode):
+        # Prereleases are listed too, so that one the policy blocks is not taken for a missing release.
+        val releases = match list_github_split_repo_releases(repo, 50, req.github_cli, SpmPrereleaseModeV1.Allow):
             case Ok(xs): xs
             case Err(reason): return Err("Failed querying releases from '{repo}': {reason}")
         val picked = match select_split_repo_release_from_entries(
             releases, clean_prefix, req.tag, req.version, platform, variant,
             req.supports_noarch_spk, req.channel_mode
         ):
-            case Ok(p): p
+            case Ok(SplitRepoReleasePickV1.Picked(tag, ver, asset)): (tag, ver, asset)
+            case Ok(SplitRepoReleasePickV1.NotPublished(reason)):
+                return Ok(SplitRepoInstallV1.NotPublished("{reason} in '{repo}'"))
             case Err(reason): return Err("{reason} in '{repo}'")
         resolved_tag = picked.0
         resolved_ver = picked.1
@@ -1756,7 +1782,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
         if req.dry_run:
             val is_noarch = asset_name.ends_with("-noarch.spk")
             val preview_dir = if is_noarch: pkg_base_dir + "/" + pkg_id else: bin_install_dir
-            return Ok(ToolsInstallResult(
+            return Ok(SplitRepoInstallV1.Installed(ToolsInstallResult(
                 status: "dry_run",
                 repo: repo,
                 tag: resolved_tag,
@@ -1771,7 +1797,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
                 receipt_path: preview_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
                 installed: [],
                 dry_run: true
-            ))
+            )))
 
         val repo_slug = repo.replace("/", "_")
         val dl_dir = cache_dir + "/" + repo_slug + "/" + resolved_tag
@@ -1782,7 +1808,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
     if req.dry_run:
         val is_noarch = asset_name.ends_with("-noarch.spk")
         val preview_dir = if is_noarch: pkg_base_dir + "/" + pkg_id else: bin_install_dir
-        return Ok(ToolsInstallResult(
+        return Ok(SplitRepoInstallV1.Installed(ToolsInstallResult(
             status: "dry_run",
             repo: repo,
             tag: resolved_tag,
@@ -1797,7 +1823,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
             receipt_path: preview_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
             installed: [],
             dry_run: true
-        ))
+        )))
 
     val actual_sha = _verify_release_archive_and_tar_listing(archive_path, sha_path, asset_name)?
     val tar_cmd = tools_tar_command()
@@ -1879,6 +1905,11 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
         case Err(bin_err):
             if asset_name.ends_with(".spk") or req.supports_noarch_spk:
                 val payload_root = _find_extracted_noarch_package_root(stage_dir)
+                match _refuse_irregular_tree(payload_root, ""):
+                    case Ok(_): ()
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
                 val pkg_dest = pkg_base_dir + "/" + pkg_id
                 installed = match _copy_regular_tree_recursive(payload_root, pkg_dest, "", installed):
                     case Ok(items): items
@@ -1914,4 +1945,4 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
     )
     val receipt_path = _write_tools_install_receipt(result)?
     result.receipt_path = receipt_path
-    Ok(result)
+    Ok(SplitRepoInstallV1.Installed(result))

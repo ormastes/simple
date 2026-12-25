@@ -1,0 +1,182 @@
+# `spm install <package>` uses the Git source only when no matching release archive exists.
+#
+# Offline: the GitHub CLI is a script given with --github-cli, and `git` is a script placed
+# first on PATH that records each call and creates an empty checkout.
+use std.spec.*
+use app.io.env_ops.{env_get, env_set}
+use app.pkg.tools_gh.{ToolsInstallResult, compute_file_sha256}
+use app.spm.cmd_install.{_ecosystem_summary_text, _split_release_summary_text, cmd_install}
+use app.spm.config.{default_config}
+use app.spm.ecosystem_repos.{EcosystemInstallSummary}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val PLATFORM = "linux-x86_64"
+val SPK = "simple-payment-1.0.0-noarch.spk"
+
+fn _script(path: text, body: text):
+    expect(file_write(path, "#!/bin/sh\n" + body)).to_equal(true)
+    expect(process_run("chmod", ["+x", path]).2).to_equal(0)
+
+fn _sh(script: text):
+    expect(process_run("sh", ["-c", "set -e; " + script]).2).to_equal(0)
+
+# A case directory: releases.json, assets/, gh, git and the install root.
+fn _case(tag: text, assets: [text]) -> text:
+    val root = secure_temp_dir(get_temp_dir(), ".spm-release-failure-").unwrap()
+    for sub in ["assets", "path", "pkgs", "cache", "src/pkg/src"]:
+        dir_create_all(root + "/" + sub)
+    var names: [text] = []
+    for asset in assets:
+        names.push("\{\"name\":\"" + asset + "\"\}")
+    val pre = if tag.contains("-rc"): "true" else: "false"
+    val releases = if tag == "": "[]" else:
+        "[\{\"tag_name\":\"" + tag + "\",\"name\":\"r\",\"draft\":false,\"prerelease\":" + pre + ",\"published_at\":\"2026-12-20T00:00:00Z\",\"assets\":[" + names.join(",") + "]\}]"
+    file_write(root + "/releases.json", releases)
+    _script(root + "/gh", "[ \"$1\" = api ] && exec cat '" + root + "/releases.json'\n" +
+        "while [ $# -gt 0 ]; do case \"$1\" in --pattern) p=$2;; --dir) d=$2;; esac; shift; done\n" +
+        "exec cp '" + root + "/assets/'\"$p\" \"$d/$p\"\n")
+    _script(root + "/path/git", "printf '%s\\n' \"$*\" >> '" + root + "/git.log'\n" +
+        "case \"$1\" in clone) for d; do :; done; mkdir -p \"$d/.git\";; *) echo 0123456789abcdef;; esac\n")
+    file_write(root + "/src/pkg/package.sdn", "name: simple-payment\nversion: 1.0.0\n")
+    file_write(root + "/src/pkg/src/mod.spl", "pub fn ok() -> bool:\n    true\n")
+    root
+
+fn _pack(root: text):
+    _sh("tar -czf '" + root + "/assets/" + SPK + "' -C '" + root + "/src' pkg")
+
+fn _seal(root: text):
+    val digest = compute_file_sha256(root + "/assets/" + SPK).unwrap()
+    file_write(root + "/assets/" + SPK + ".sha256", digest + "  " + SPK + "\n")
+
+fn _good_case() -> text:
+    val root = _case("v1.0.0", [SPK, SPK + ".sha256"])
+    _pack(root)
+    _seal(root)
+    root
+
+# Exit code of a default install, with the case's git script first on PATH.
+fn _install(root: text, extra: [text]) -> i64:
+    val old_path = env_get("PATH") ?? ""
+    env_set("PATH", root + "/path:" + old_path)
+    val rc = cmd_install(default_config(), ["simple-payment", "--platform=" + PLATFORM,
+        "--github-cli=" + root + "/gh", "--install-dir=" + root + "/pkgs", "--cache-dir=" + root + "/cache"] + extra, true)
+    env_set("PATH", old_path)
+    rc
+
+fn _stops(root: text, extra: [text]):
+    expect(_install(root, extra)).to_equal(1)
+    expect(file_exists(root + "/git.log")).to_equal(false)
+    expect(dir_list(root + "/pkgs").len()).to_equal(0)
+    dir_remove_all(root)
+
+fn _uses_git(root: text, extra: [text], ref: text):
+    expect(_install(root, extra)).to_equal(0)
+    val (log, _, _) = process_run("cat", [root + "/git.log"])
+    expect(log).to_contain("clone --depth 1 --branch " + ref + " -- https://github.com/ormastes/simple-payment")
+    expect(file_exists(root + "/pkgs/simple-payment/.simple-spm-install.sdn")).to_equal(true)
+    dir_remove_all(root)
+
+describe "spm install stops when a release install fails":
+    it "installs a good release without calling git":
+        val root = _good_case()
+        expect(_install(root, [])).to_equal(0)
+        expect(file_exists(root + "/git.log")).to_equal(false)
+        expect(file_exists(root + "/pkgs/simple-payment/src/mod.spl")).to_equal(true)
+        dir_remove_all(root)
+
+    it "stops on a digest that does not match":
+        val root = _good_case()
+        file_write(root + "/assets/" + SPK + ".sha256", "0".repeat(64) + "  " + SPK + "\n")
+        _stops(root, [])
+
+    it "stops on a missing digest file":
+        val root = _good_case()
+        _sh("rm '" + root + "/assets/" + SPK + ".sha256'")
+        _stops(root, [])
+
+    it "stops when the archive download fails":
+        val root = _good_case()
+        _sh("rm '" + root + "/assets/" + SPK + "'")
+        _stops(root, [])
+
+    it "stops when the release list cannot be read":
+        val failed = _good_case()
+        _script(failed + "/gh", "echo 'connection reset' >&2; exit 1\n")
+        _stops(failed, [])
+        val cut = _good_case()
+        file_write(cut + "/releases.json", "[\{\"tag_name\":")
+        _stops(cut, [])
+
+    it "stops on a file that is not an archive":
+        val root = _case("v1.0.0", [SPK])
+        file_write(root + "/assets/" + SPK, "not a tar file\n")
+        _seal(root)
+        _stops(root, [])
+
+    it "stops on an archive with a parent path":
+        val root = _case("v1.0.0", [SPK])
+        _sh("tar -czPf '" + root + "/assets/" + SPK + "' -C '" + root + "/src/pkg' ../pkg/package.sdn")
+        _seal(root)
+        _stops(root, [])
+
+    it "stops on a link in the package and copies no file of it":
+        val root = _case("v1.0.0", [SPK])
+        _sh("ln -s /etc/hostname '" + root + "/src/pkg/src/zlink'")
+        _pack(root)
+        _seal(root)
+        _stops(root, [])
+
+    it "stops when the archive cannot be extracted":
+        val root = _case("v1.0.0", [SPK])
+        # `pkg/x` is a file and then the parent of a file: it lists, but does not extract.
+        _sh("cd '" + root + "'; mkdir -p a/pkg b/pkg/x; echo 1 > a/pkg/x; echo 2 > b/pkg/x/y; " +
+            "tar -cf t.tar -C a pkg/x; tar -rf t.tar -C ../b pkg/x/y 2>/dev/null || tar -rf t.tar -C b pkg/x/y; " +
+            "gzip -c t.tar > 'assets/" + SPK + "'; tar -tzf 'assets/" + SPK + "' >/dev/null")
+        _seal(root)
+        _stops(root, [])
+
+    it "stops when a matching release exists only as a prerelease that is not allowed":
+        val asset = "simple-payment-2.0.0-rc.1-noarch.spk"
+        _stops(_case("v2.0.0-rc.1", [asset]), [])
+        _stops(_case("v2.0.0-rc.1", [asset]), ["--tag=v2.0.0-rc.1"])
+        _stops(_case("v2.0.0-rc.1", [asset]), ["--version=2.0.0-rc.1"])
+
+    it "stops when a local archive has no digest file":
+        val root = _good_case()
+        _sh("cp '" + root + "/assets/" + SPK + "' '" + root + "/" + SPK + "'")
+        _stops(root, ["--archive=" + root + "/" + SPK])
+        _stops(_good_case(), ["--archive=/nonexistent/" + SPK])
+
+describe "spm install uses the Git source when nothing matching is published":
+    it "falls back when there is no release":
+        _uses_git(_case("", []), [], "main")
+
+    it "falls back when no release has an archive for the platform":
+        _uses_git(_case("v1.0.0", ["simple-payment-1.0.0-windows-x86_64.tar.gz"]), [], "main")
+        _uses_git(_case("v2.0.0-rc.1", ["simple-payment-2.0.0-rc.1-windows-x86_64.tar.gz"]), [], "main")
+
+    it "falls back to the requested tag when it has no release":
+        _uses_git(_good_case(), ["--tag=v0.9.0"], "v0.9.0")
+
+    it "does not fall back with --binary-only":
+        _stops(_case("", []), ["--binary-only"])
+
+describe "spm install --json names the source":
+    it "says git and why no release archive was used":
+        val summary = EcosystemInstallSummary(id: "simple-payment", git_url: "https://github.com/ormastes/simple-payment",
+            branch: "main", tag: "", commit: "abc", install_path: "/p", mode: "standalone", status: "installed")
+        val out = _ecosystem_summary_text(summary, "No GitHub release found for tag 'v9'", true)
+        expect(out).to_contain("\"source\":\"git\"")
+        expect(out).to_contain("\"source_reason\":\"No GitHub release found for tag 'v9'\"")
+
+    it "says release for a published and for a local archive":
+        var result = ToolsInstallResult(status: "installed", repo: "ormastes/simple-payment", tag: "v1.0.0",
+            version: "1.0.0", bundle: "noarch-spk", platform: "noarch", variant: "release", asset_name: SPK,
+            archive_url: "https://example.invalid/" + SPK, archive_sha256: "", install_dir: "/p",
+            receipt_path: "", installed: [], dry_run: false)
+        expect(_split_release_summary_text(result, true)).to_contain("\"source\":\"release\",\"source_reason\":\"published release archive\"")
+        result.archive_url = "file:///p/" + SPK
+        expect(_split_release_summary_text(result, true)).to_contain("\"source_reason\":\"local archive\"")
