@@ -30,7 +30,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
-use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_program_run.{native_program_build, native_program_output, native_program_run_case}
 
 val DIR = "test/fixtures/repro/rel100_c21f/"
 
@@ -65,6 +65,18 @@ describe "x.? as the value of an if or match":
         it "keeps the value and its absence, compiled":
             step("Compile and run optional_arm_joins.spl")
             expect(native_program_output(file_read(DIR + "optional_arm_joins.spl"), "optional_arm_joins_native")).to_equal("")
+        it "is one truth as a condition and one number beside a float, compiled":
+            step("Compile and run kept_exists_join_truth.spl")
+            expect(native_program_output(file_read(DIR + "kept_exists_join_truth.spl"), "kept_exists_join_truth_native")).to_equal("")
+        it "leaves a plain integer beside a float a number, compiled":
+            step("Compile and run integer_beside_float.spl")
+            expect(native_program_output(file_read(DIR + "integer_beside_float.spl"), "integer_beside_float_native")).to_equal("")
+        it "hands the number on beside a float, compiled":
+            step("Compile join_exists_float.spl and run its cases")
+            expect(native_program_build(file_read(DIR + "join_exists_float.spl"), "join_exists_float_native")).to_equal("")
+            var printed: [text] = []
+            for at in 0..8: printed.push(native_program_run_case("join_exists_float_native", at).trim())
+            expect(printed).to_equal(["2.5", "2.5", "2.5", "2.5", "[1.5, 2.5]", "nil", "7", "2.5"])
         it "asks for presence in a bool place, compiled":
             step("Compile and run exists_bool_places.spl")
             expect(native_program_output(file_read(DIR + "exists_bool_places.spl"), "exists_bool_places_native")).to_equal("")
@@ -92,6 +104,8 @@ describe "x.? as the value of an if or match":
         expect(interpreted("nil_arm_joins")).to_equal("wrong lines: 0")
         expect(interpreted("generic_arm_joins")).to_equal("wrong lines: 0")
         expect(interpreted("optional_arm_joins")).to_equal("wrong lines: 0")
+        expect(interpreted("kept_exists_join_truth")).to_equal("wrong lines: 0")
+        expect(interpreted("integer_beside_float")).to_equal("wrong lines: 0")
         expect(interpreted("exists_bool_places")).to_equal("wrong lines: 0")
         expect(interpreted("exists_bool_results")).to_equal("wrong lines: 0")
 
@@ -113,3 +127,30 @@ describe "x.? as the value of an if or match":
         step("Check an if and a match for bool")
         expect(verdict("bool", UNDECLARED_IF)).to_contain("[W-OPT-BOOL-JOIN]")
         expect(verdict("bool", UNDECLARED_MATCH)).to_contain("[W-OPT-BOOL-JOIN]")
+
+    it "is refused beside an arm of another type without a declared type":
+        for (payload, other, named) in [("i64", "0.5", "`i64?` and `f64`"), ("i64", "0.5 + y", "`i64?` and `f64`"), ("i32", "n", "`i32?` and `i64`"), ("i64", "\"z\"", "`i64?` and `text`"), ("text", "4", "`text?` and `i64`")]:
+            step("Check " + payload + "? beside " + other)
+            val head = "    val y: f64 = 1.5\n    val n: i64 = 7\n"
+            val by_if = verdict(payload, head + "    val m = if c: a.? else: " + other + "\n    \"done\"\n")
+            expect(by_if).to_contain("E-OPT-JOIN")
+            expect(by_if).to_contain("the arms are " + named + "; declare the type of the place")
+            expect(verdict(payload, head + "    val m = match c:\n        case true: a.?\n        case _: " + other + "\n    \"done\"\n")).to_contain(named)
+            step("The option itself as the arm is the same join")
+            expect(verdict(payload, head + "    val m = if c: a else: " + other + "\n    \"done\"\n")).to_contain(named)
+
+    it "stays the option beside nil, the same type or a number that fits":
+        for (payload, other) in [("i64", "4"), ("i64", "nil"), ("i32", "4"), ("f64", "0.5"), ("f64", "4"), ("f64", "a.unwrap() + 1.0"), ("text", "\"z\"")]:
+            step("Check " + payload + "? beside " + other)
+            expect(verdict(payload, "    val m = if c: a.? else: " + other + "\n    if m.is_some(): \"T\" else: \"F\"\n")).to_equal("right")
+        step("A declared type decides alone")
+        expect(verdict("i64", "    val m: i64? = if c: a.? else: 4\n    if m.is_some(): \"T\" else: \"F\"\n")).to_equal("right")
+
+    it "is refused beside another type also outside a binding, compiled":
+        step("A value of a type parameter is no known number")
+        expect(native_program_build("fn pick<T>(c: bool, x: T) -> text: \"\{if c: x else: 0.5}\"\nfn main():\n    print pick(true, 7)\n", "join_word_native")).to_contain("E-OPT-JOIN: the arms are `T` and `f64`")
+        for (payload, other) in [("i64", "0.5"), ("i32", "n")]:
+            step("Compile " + payload + "? beside " + other + " in a text, an argument and an assignment")
+            for body in ["    \"\{if c: a.? else: OTHER}\"\n", "    show(if c: a.? else: OTHER)\n", "    var v = n\n    v = if c: a.? else: OTHER\n    \"\{v}\"\n"]:
+                val source = "fn show<T>(v: T) -> text: \"\{v}\"\nfn f(c: bool, a: " + payload + "?, n: i64) -> text:\n" + body.replace("OTHER", other) + "fn main():\n    print f(true, 4, 5)\n"
+                expect(native_program_build(source, "join_clash_native")).to_contain("E-OPT-JOIN: the arms are `" + payload + "?` and")

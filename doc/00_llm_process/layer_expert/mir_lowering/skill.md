@@ -2323,6 +2323,15 @@ case too, and `hir_block_tail_value` drops the type of a block tail unless it is
 the presence (`hir_exists_places_v1.spl`); a binder `if val v = b.?` over a `bool?` looks the same in MIR, the node type
 bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24`.
 
+## A join of unequal arms: refuse, never convert a word (2026-12-25)
+
+An i64 slot can hold a number, an option handle or a tagged word. `mir_merge_arm_types` sees only the MIR types, so
+`retype_join_slot_v1` gets the arms and refuses a float join over an i64 word that is no known integer
+(`word_beside_float_v1`). `optional_arm_clash_v1` refuses an option beside another scalar type outside a binding; HIR
+does it for a binding (`optional_beside_other_type_v1`). A new builtin that returns a number needs its type in
+`binding_types.spl`, or its join with a float is refused.
+Row: `native_undeclared_optional_arm_beside_other_number_is_garbage_2026-12-25`.
+
 ## `Some(p)` with a `p: T?` in a `T?` place stores `p` (2026-12-25)
 
 One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot hook, the wrapper slots and the function tail,
