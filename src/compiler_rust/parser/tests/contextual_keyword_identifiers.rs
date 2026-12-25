@@ -286,3 +286,84 @@ fn skip_is_still_a_statement_and_a_test_word() {
     parse_ok("describe \"a\":\n    skip:\n        print 1");
     parse_ok("fn skip(n: i64) -> i64:\n    n\nval a = skip(1)");
 }
+
+/// With a binding named `skip` in scope a bare `skip` is that name. It was the
+/// statement: `if a: skip` in a branch gave 0 in the JIT, and as the last line of a
+/// function it ended the JIT with a core dump.
+#[test]
+fn bare_skip_is_the_name_while_one_is_bound() {
+    for source in [
+        "fn f(skip: i64) -> i64:\n    skip",
+        "fn f(skip: i64) -> i64:\n    if skip > 0:\n        skip\n    else:\n        0",
+        "fn f(skip: i64) -> i64:\n    if skip > 0: skip else: 0",
+        "fn f() -> i64:\n    val skip = 2\n    skip",
+        "fn f() -> i64:\n    var skip: i64 = 2\n    skip",
+        "fn f() -> i64:\n    val (skip, b) = (1, 2)\n    skip",
+        "fn f(x: i64?) -> i64:\n    match x:\n        Some(skip):\n            skip\n        _: 0",
+        "fn f(x: i64) -> i64:\n    match x:\n        skip: skip",
+        "fn f(xs: [i64]):\n    for skip in xs:\n        skip",
+        "fn f(x: i64?):\n    if val skip = x:\n        skip",
+        "fn f() -> i64:\n    val g = \\skip:\n        skip\n    g(1)",
+        "fn f() -> i64:\n    val g = fn(skip: i64) -> i64:\n        skip\n    g(1)",
+        "trait T:\n    fn f(self, skip: i64) -> i64:\n        skip",
+        "fn f(skip: i64) -> i64:\n    fn g() -> i64:\n        skip\n    g()",
+        "fn f(skip: i64) -> i64:\n    if val a = nil:\n        1\n    else:\n        skip",
+        "fn f(skip: i64, a: bool) -> i64:\n    if a: print(1)\n    else: skip",
+        "class C:\n    a: i64\n    fn f(skip: i64) -> i64:\n        skip",
+        "fn f(skip: i64) -> i64:\n    skip ** 2",
+        "fn f(skip: i64) -> i64:\n    skip << 2",
+        "fn f(skip: i64) -> i64:\n    skip & 2",
+        "fn f(skip: i64) -> i64:\n    skip |> g",
+    ] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(!format!("{module:?}").contains("SkipStmt"), "{source}: {module:?}");
+    }
+}
+
+/// COUNTERPART: the binding ends with its scope, and `skip:` is always the statement.
+#[test]
+fn bare_skip_is_the_statement_outside_the_scope_of_the_name() {
+    for source in [
+        "fn f(skip: i64):\n    print(skip)\nfn g():\n    skip",
+        "fn f(a: bool):\n    if a:\n        val skip = 1\n    skip",
+        "fn f(xs: [i64]):\n    for skip in xs:\n        print(skip)\n    skip",
+        "fn f(x: i64?):\n    if val skip = x:\n        print(skip)\n    skip",
+        "fn f():\n    val g = \\skip: skip + 1\n    skip",
+        "fn f(x: i64?):\n    if val skip = x:\n        print(skip)\n    else:\n        skip",
+        "fn f(x: i64?):\n    if val skip = x: return\n    else: skip",
+        "fn f(x: i64?):\n    if val skip = x: print(skip)\n    else: skip",
+        "fn f(x: i64?):\n    var y = 0\n    if val skip = x: y = skip\n    else: skip",
+        "fn f(x: i64?):\n    var y = 0\n    if val skip = x: y = skip\n    elif true: skip",
+        "fn f(x: i64?):\n    if~ val skip = x:\n        print(skip)\n    else:\n        skip",
+        "fn f(a: bool):\n    if a: skip",
+        "fn f(a: bool):\n    if a: skip\n    else: print(1)",
+        "fn f(a: bool):\n    if a: print(1)\n    else: skip",
+        "fn f(x: i64?):\n    if val skip = x:\n        print(skip)\n    elif true:\n        skip",
+        "fn f(x: i64?):\n    val a = if val skip = x: skip else: 0\n    skip",
+        "fn f(a: bool):\n    if a:\n        val skip = 1\n        print(skip)\n    else:\n        skip",
+        "fn f():\n    fn g(skip: i64) -> i64:\n        skip\n    skip",
+        "fn f(skip: i64):\n    skip:\n        print(1)",
+        "trait T:\n    fn f(self, skip: i64)\n    fn g(self):\n        skip",
+    ] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(
+            format!("{module:?}").matches("SkipStmt").count(),
+            1,
+            "{source}: {module:?}"
+        );
+    }
+}
+
+/// `print skip` printed nothing: the argument was dropped.
+#[test]
+fn skip_is_an_argument_of_a_call_without_parentheses() {
+    use simple_parser::ast::Node;
+    let module = Parser::new("fn f(skip: i64):\n    print skip")
+        .parse()
+        .expect("print skip");
+    let Node::Function(f) = &module.items[0] else {
+        panic!("{module:?}")
+    };
+    assert_eq!(f.body.statements.len(), 1, "{:?}", f.body);
+    assert!(format!("{:?}", f.body).contains("Identifier(\"skip\")"), "{:?}", f.body);
+}
