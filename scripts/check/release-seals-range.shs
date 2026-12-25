@@ -1,0 +1,287 @@
+#!/bin/sh
+# Judge the seals of every commit published on a release branch since the last
+# run of release-seals.yml that passed there.
+#
+# WHY A RANGE. The workflow used to start one run per push. On 2026-12-25 80 of
+# them waited in GitHub's queue (20 jobs at a time) and held up the required PR
+# checks. Now `concurrency` keeps one running and one pending run per branch;
+# GitHub cancels an older pending run, so the run that does start must judge the
+# commits of the cancelled ones too.
+#
+# BASE, first that is a 40-hex commit and an ancestor of <head>:
+#   1. the head of this workflow's last successful run on the branch (gh api);
+#   2. the event's `before` sha. Commits of cancelled runs before it are then not
+#      judged, so this prints a warning annotation;
+#   3. none of these: the last 50 first-parent commits.
+# A shallow clone cannot tell an ancestor, so it is an ERROR. <head> is always
+# judged, also when it is itself the base (a run started again).
+#
+# COMMITS: git rev-list --first-parent --reverse <base>..<head>, each through
+# check-sdn-crc32-sealed.shs --rev, all of them, also after a red one. The rules
+# are those of <head>'s copy of the checker.
+#
+# VERDICT, always the last line of stdout:
+#   PASS  — <n> published commit(s) checked, ...          exit 0
+#   FAIL  — ...; head <sha> is red                        exit 1
+#   ERROR — ...                                           exit 2
+# A red commit fails the run only when no later commit is good, that is when
+# <head> is red. Otherwise it is a warning, "red, repaired by <sha>" (the first
+# good commit after it): the base moves only on success, so one repaired commit
+# would keep every later run red. A commit that could not be checked (exit 2, a
+# signal, no verdict line) fails the run wherever it is.
+#
+# Usage:
+#   sh scripts/check/release-seals-range.shs --head <sha> --branch <name>
+#       [--before <sha>] [--repo <owner/name>] [--root <dir>]
+#   sh scripts/check/release-seals-range.shs --selftest
+
+set -u
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+CHECKER="$SELF_DIR/check-sdn-crc32-sealed.shs"
+LAST_N=50
+
+is_sha() {
+    [ "${#1}" -eq 40 ] || return 1
+    case "$1" in *[!0-9a-f]*|0000000000000000000000000000000000000000) return 1 ;; esac
+}
+
+# A usable base: a commit in this clone that <head> descends from.
+usable_base() {
+    is_sha "$1" && git cat-file -e "$1^{commit}" 2>/dev/null && git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
+# Head of the last successful run, or nothing. The API must not decide more than
+# that: any failure is "unknown".
+last_success() { # repo branch
+    _try=0
+    while [ "$_try" -lt 3 ]; do
+        if gh api -X GET "repos/$1/actions/workflows/release-seals.yml/runs" -f "branch=$2" \
+            -f status=success -f per_page=1 --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null; then
+            return 0
+        fi
+        _try=$((_try + 1)); sleep "${RELEASE_SEALS_RETRY_S:-5}"
+    done
+    return 1
+}
+
+# A blob-less clone would fetch each missing blob by itself: ask once for all
+# .sdn blobs of the whole range. If this fails the checker fetches or errors.
+prefetch() { # commits-file work
+    [ "$(git config --get remote.origin.promisor)" = true ] || return 0
+    while IFS= read -r _c; do git ls-tree -r "$_c" || return 1; done < "$1" > "$2/trees" || return 1
+    awk '$2 == "blob" && /\.sdn$/ { print $3 }' "$2/trees" | LC_ALL=C sort -u > "$2/want"
+    git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$2/objects" || return 1
+    LC_ALL=C sort -u "$2/objects" > "$2/have"
+    LC_ALL=C comm -23 "$2/want" "$2/have" > "$2/missing"
+    echo "blobs: $(wc -l < "$2/want" | tr -d ' ') needed, $(wc -l < "$2/missing" | tr -d ' ') fetched in one batch"
+    [ -s "$2/missing" ] || return 0
+    git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+        --recurse-submodules=no --filter=blob:none --quiet --stdin < "$2/missing"
+}
+
+say() { # one line to the log and to the run's summary page
+    printf '%s\n' "$1"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "- $1" >> "$GITHUB_STEP_SUMMARY"
+}
+
+judge_range() { # head before branch repo work
+    _head=$1; _before=$2; _branch=$3; _repo=$4; _w=$5
+    is_sha "$_head" && git cat-file -e "$_head^{commit}" 2>/dev/null ||
+        { say "ERROR — nothing was checked (head '$_head' is not a commit here)"; return 2; }
+    [ "$(git rev-parse --is-shallow-repository)" = false ] ||
+        { say "ERROR — nothing was checked (shallow clone: no base can be found for head $_head)"; return 2; }
+
+    _last=""; _why="no successful run is recorded for $_branch"
+    if [ -n "$_repo" ] && [ -n "$_branch" ]; then
+        _last=$(last_success "$_repo" "$_branch") || { _last=""; _why="the last successful run could not be read"; }
+    fi
+    [ -z "$_last" ] || _why="the last successful run's head is not an ancestor of $_head"
+    if usable_base "$_last" "$_head"; then
+        _base=$_last; _from="last successful run"
+    else
+        if usable_base "$_before" "$_head"; then
+            _base=$_before; _from="the push event"
+        else
+            _base=""; _from="last $LAST_N first-parent commits"
+        fi
+        echo "::warning title=Release seals::base from $_from, because $_why; an earlier commit whose run was cancelled may be unchecked"
+    fi
+    if [ -z "$_base" ]; then
+        git rev-list --first-parent --max-count="$LAST_N" "$_head" > "$_w/rev" || : > "$_w/rev"
+    elif [ "$_base" = "$_head" ]; then
+        echo "$_head" > "$_w/rev"
+    else
+        git rev-list --first-parent "$_base..$_head" > "$_w/rev" || : > "$_w/rev"
+    fi
+    [ "$(head -n 1 "$_w/rev")" = "$_head" ] ||
+        { say "ERROR — nothing was checked (no commit range ends at head $_head)"; return 2; }
+    # oldest first
+    awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$_w/rev" > "$_w/commits"
+    _n=$(wc -l < "$_w/commits" | tr -d ' ')
+    say "range: $_n commit(s), ${_base:-start}..$_head (base from $_from)"
+    prefetch "$_w/commits" "$_w" || echo "NOTE: the batched blob fetch failed; the checker reads blobs itself"
+
+    mkdir -m 700 "$_w/cache" || { say "ERROR — nothing was checked (no cache directory)"; return 2; }
+    : > "$_w/states"
+    while IFS= read -r _c; do
+        sh "$CHECKER" --no-selftest --cache "$_w/cache" --rev "$_c" > "$_w/out" 2>&1 < /dev/null
+        _rc=$?
+        _v=$(tail -n 1 "$_w/out")
+        case "$_rc:$_v" in
+            "0:PASS — "[1-9]*) _s=good ;;
+            "1:FAIL — "[1-9]*) _s=red ;;
+            *) _s=error; _v="exit $_rc: $_v" ;;
+        esac
+        printf '%s %s %s\n' "$_s" "$_c" "$_v" >> "$_w/states"
+        [ "$_s" = good ] || sed 's/^/  | /' "$_w/out" | head -n 40
+    done < "$_w/commits"
+
+    # Newest first, so the first good commit after a red one is the last seen.
+    awk '
+        { s[NR] = $1; c[NR] = $2; v[NR] = $0; sub(/^[^ ]+ [^ ]+ /, "", v[NR]) }
+        END {
+            fix = ""
+            for (i = NR; i > 0; i--) {
+                if (s[i] == "good") fix = c[i]
+                else if (s[i] == "red" && fix != "") by[i] = fix
+            }
+            for (i = 1; i <= NR; i++)
+                print (i in by ? "repaired" : s[i]) "\t" c[i] "\t" (i in by ? "red, repaired by " by[i] ": " : "") v[i]
+        }' "$_w/states" > "$_w/lines"
+    _err=0; _rep=0; _red=0; _seen=0
+    while IFS='	' read -r _s _c _v; do
+        _seen=$((_seen + 1))
+        case "$_s" in
+            good) ;;
+            repaired) _rep=$((_rep + 1)); echo "::warning title=Release seals::$_c $_v" ;;
+            red) _red=$((_red + 1)); echo "::error title=Release seals::$_c red: $_v" ;;
+            *) _err=$((_err + 1)); echo "::error title=Release seals::$_c not checked: $_v" ;;
+        esac
+        say "$_c $_s: $_v"
+    done < "$_w/lines"
+
+    if [ "$_seen" -ne "$_n" ] || [ "$_err" -gt 0 ]; then
+        say "ERROR — $_err of $_n published commit(s) could not be checked ($_seen judged), $_red red, $_rep red but repaired; head $_head"
+        return 2
+    fi
+    if [ "$_red" -gt 0 ]; then
+        say "FAIL — $_n published commit(s) checked, $_red red, $_rep red but repaired; head $_head is red"
+        return 1
+    fi
+    say "PASS — $_n published commit(s) checked, head $_head is good, $_rep earlier red but repaired"
+}
+
+selftest() (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GITHUB_STEP_SUMMARY
+    _t=$(mktemp -d) || exit 1
+    trap 'rm -rf "$_t"' EXIT
+    _n=0; _fails=0
+    . "$SELF_DIR/sdn-seal-lib.shs"
+    # gh stand-in: prints $_t/last, or fails while it is absent
+    mkdir "$_t/bin" "$_t/r"
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/calls"\ncat "%s/last" 2>/dev/null\n' "$_t" "$_t" > "$_t/bin/gh"
+    chmod +x "$_t/bin/gh"; PATH="$_t/bin:$PATH"; export PATH
+    RELEASE_SEALS_RETRY_S=0; export RELEASE_SEALS_RETRY_S
+    cd "$_t/r" || exit 1
+    git init -q . && git config user.name fixture && git config user.email fixture@example.invalid &&
+        git config core.autocrlf false && git config commit.gpgsign false || exit 1
+    mkdir -p doc config/check
+    printf 'seal_policy |glob, algo|\n    doc/*.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
+    commit() { git add -A . && git commit -q --allow-empty -m "$1" && git rev-parse HEAD; }
+    row() { printf 'bugs |id|\n    %s\n' "$1" > doc/a.sdn; }
+    seal() { csm_seal_file doc/a.sdn crc32 > /dev/null; }
+    # expect <name> <rc> <substring>... : judge $HEAD_ with $BEFORE_
+    expect() {
+        _name=$1; _want=$2; shift 2; _n=$((_n + 1))
+        _w=$(mktemp -d "$_t/w.XXXXXX")
+        ( judge_range "$HEAD_" "$BEFORE_" release/x o/r "$_w" ) > "$_t/out" 2>&1; _rc=$?
+        _bad=""
+        [ "$_rc" -eq "$_want" ] || _bad="rc=$_rc (want $_want)"
+        for _s in "$@"; do
+            case "$_s" in
+                !*) ! grep -qF -- "${_s#!}" "$_t/out" || _bad="$_bad; has '${_s#!}'" ;;
+                *) grep -qF -- "$_s" "$_t/out" || _bad="$_bad; no '$_s'" ;;
+            esac
+        done
+        [ -z "$_bad" ] || { echo "selftest FAIL $_name: $_bad"; sed 's/^/    /' "$_t/out" | tail -8; _fails=$((_fails + 1)); }
+    }
+
+    row 1; seal; c1=$(commit good)
+    row 2; seal; c2=$(commit good2)
+    row 3; c3=$(commit red)                     # stale seal: the blob changed under a cached name
+    c4=$(commit still-red)
+    seal; c5=$(commit repair)
+    c6=$(commit after)
+    ZERO=0000000000000000000000000000000000000000
+
+    # base: the last successful run, every first-parent commit after it
+    echo "$c1" > "$_t/last"; HEAD_=$c2; BEFORE_=$c1
+    expect last-success 0 "range: 1 commit(s), $c1..$c2 (base from last successful run)" "PASS — 1 published commit(s)" '!::warning'
+    grep -qF 'branch=release/x -f status=success' "$_t/calls" || { echo "selftest FAIL api-query"; _fails=$((_fails + 1)); }
+    HEAD_=$c6; BEFORE_=$c5
+    expect cancelled-runs 0 "range: 5 commit(s), $c1..$c6" "::warning title=Release seals::$c3 red, repaired by $c5" \
+        "$c4 repaired: red, repaired by $c5" "PASS — 5 published commit(s) checked, head $c6 is good, 2 earlier red but repaired" '!::error'
+    # head red, from the first red commit on; the good one before it is judged too
+    HEAD_=$c3; BEFORE_=$c2
+    expect red-head 1 "$c2 good:" "::error title=Release seals::$c3 red:" "CORRUPT doc/a.sdn" "head $c3 is red"
+    HEAD_=$c4; BEFORE_=$c3
+    expect red-stays-red 1 "::error title=Release seals::$c3 red:" "$c4 red:" "2 red, 0 red but repaired"
+    # the same head again
+    echo "$c6" > "$_t/last"; HEAD_=$c6; BEFORE_=$c5
+    expect rerun 0 "range: 1 commit(s)" "PASS — 1 published"
+
+    # lookup fails, answers nothing, answers no sha, names a foreign commit
+    rm "$_t/last"
+    expect lookup-fails 0 "(base from the push event)" "::warning title=Release seals::base from the push event, because the last successful run could not be read"
+    : > "$_t/last"
+    expect no-success-yet 0 "range: 1 commit(s), $c5..$c6" "because no successful run"
+    echo "$c1; echo x" > "$_t/last"
+    expect not-a-sha 0 "range: 1 commit(s), $c5..$c6 (base from the push event)"
+    git checkout -q --detach "$c1"; other=$(commit other); echo "$other" > "$_t/last"
+    expect not-an-ancestor 0 "range: 1 commit(s), $c5..$c6 (base from the push event)" "is not an ancestor"
+    BEFORE_=$ZERO
+    expect new-branch 0 "range: 6 commit(s), start..$c6 (base from last 50 first-parent commits)"
+    BEFORE_=$other
+    expect forced-push 0 "range: 6 commit(s), start..$c6"
+    LAST_N=2; expect last-n 0 "range: 2 commit(s), start..$c6"; LAST_N=50
+
+    # a merged side branch is one published commit
+    git checkout -q --detach "$c6"; git merge -q --no-ff -m merge "$other"; HEAD_=$(git rev-parse HEAD)
+    echo "$c6" > "$_t/last"
+    expect first-parent 0 "range: 1 commit(s), $c6..$HEAD_"
+
+    # nothing was checked at a middle commit: an error, also with a good head
+    git checkout -q --detach "$c6"; git rm -q -r doc config; e1=$(commit nothing-sealed)
+    git revert --no-edit HEAD > /dev/null 2>&1; HEAD_=$(git rev-parse HEAD)
+    expect middle-error 2 "::error title=Release seals::$e1 not checked: exit 2: ERROR — nothing was checked" "$HEAD_ good:" "ERROR — 1 of 2 published commit(s) could not be checked"
+
+    # no head, or a clone that cannot show the history
+    HEAD_=$ZERO; expect zero-head 2 "ERROR — nothing was checked (head '$ZERO'"
+    HEAD_=1111111111111111111111111111111111111111; expect absent-head 2 "is not a commit here"
+    git clone -q --depth 1 "file://$_t/r" "$_t/shallow" 2>/dev/null; cd "$_t/shallow" || exit 1
+    HEAD_=$(git rev-parse HEAD); expect shallow 2 "shallow clone: no base can be found for head $HEAD_"
+
+    [ "$_fails" -eq 0 ] || { echo "FAIL — $_fails of $_n selftest case(s) failed"; exit 1; }
+    echo "PASS — $_n selftest case(s) passed"
+)
+
+HEAD_SHA=""; BEFORE_SHA=""; BRANCH=""; REPO=""; ROOT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest; exit $? ;;
+        --head|--before|--branch|--repo|--root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked ($1 needs a value)"; exit 2; }
+            case "$1" in
+                --head) HEAD_SHA=$2 ;; --before) BEFORE_SHA=$2 ;; --branch) BRANCH=$2 ;;
+                --repo) REPO=$2 ;; --root) ROOT=$2 ;;
+            esac
+            shift 2 ;;
+        *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+done
+[ -z "$ROOT" ] || cd "$ROOT" || { echo "ERROR — nothing was checked (cannot enter $ROOT)"; exit 2; }
+WORK=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 2' HUP INT TERM
+judge_range "$HEAD_SHA" "$BEFORE_SHA" "$BRANCH" "$REPO" "$WORK"

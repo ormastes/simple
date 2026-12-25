@@ -6,19 +6,30 @@ on:
 
 permissions:
   contents: read
+  # Reads the head of this workflow's last successful run.
+  actions: read
 
-# Every published commit needs its own result, including owner merges.
-# Do not cancel a pending audit when another PR lands on this branch.
+# Every published commit is judged, including owner merges, but not by a run of
+# its own: one run per branch works, one waits, and GitHub cancels an older
+# waiting run. The run that starts judges all commits since the last successful
+# one (scripts/check/release-seals-range.shs), so a cancelled run loses nothing.
+concurrency:
+  group: release-seals-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   published-seals:
     if: github.event.deleted == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.after }}
           persist-credentials: false
+          # The whole commit history, for the range and its ancestry checks.
+          fetch-depth: 0
+          filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             *.sdn
@@ -30,12 +41,17 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y xxhash b3sum
           fi
-      - name: Verify the published release commit
+      - name: Verify the published release commits
         shell: sh
         env:
           PUBLISHED: ${{ github.event.after }}
+          BEFORE: ${{ github.event.before }}
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           [ "$(git rev-parse HEAD)" = "$PUBLISHED" ]
           [ "$PUBLISHED" = "$GITHUB_SHA" ]
-          sh scripts/check/check-sdn-crc32-sealed.shs --no-selftest --rev "$PUBLISHED"
+          sh scripts/check/release-seals-range.shs --head "$PUBLISHED" \
+            --before "$BEFORE" --branch "$BRANCH" --repo "$REPOSITORY"

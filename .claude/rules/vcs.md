@@ -453,7 +453,9 @@ only, and so do the job's direct steps that read the merged checkout (core-lib
 purity, `select-language-reference-examples --check-all`, and the other
 steps outside the tier). A defect one of them would find only in the
 combination with the base move passes, and no required check re-judges them
-on the landed tree (`release-seals.yml` audits seals only).
+on the landed tree (`release-seals.yml` audits seals only: every published commit
+since its last successful run, through `scripts/check/release-seals-range.shs`;
+one run works and one waits per branch).
 Adding a row is one id in `TREE_IDS`. A PR that shrinks a baseline under
 `scripts/check` or `config/check` is judged against the live tip's copy and
 refused on a moved base; so is a merge that changes
