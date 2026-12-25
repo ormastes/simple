@@ -23,13 +23,18 @@
 //!     `target_os=` (OS); `arch=`/`target_arch=`/`cpu=` (arch);
 //!     `family=`/`target_family=` (`unix` | `windows`); `feature=<name>`
 //!     (true only when <name> is listed in the comma/space separated
-//!     `SIMPLE_FEATURES` env var, case-insensitive; e.g. `macho`). Anything else evaluates to
-//!     `false` and is reported as a diagnostic, never a parse error.
+//!     `SIMPLE_FEATURES` env var, case-insensitive; e.g. `macho`). Anything
+//!     else is an error: silently `false` would make `not(typo)` true.
+//!   * `@cfg(<cond>)` belongs to the ONE declaration below it. The other
+//!     attributes of that declaration may stand before, between or after; all
+//!     its `@cfg` lines must be true, otherwise the declaration goes together
+//!     with every attribute. Comments may stand between, an empty line after a
+//!     `@cfg` is an error (it reads like a condition for the whole file).
 //!   * OS names: windows (win), linux, macos (mac, darwin), freebsd, openbsd,
 //!     netbsd, android, simpleos, none (baremetal), unix (= the family).
 //!   * Arch names: x86_64 (amd64, x64), x86 (i386, i686), aarch64 (arm64),
 //!     arm (arm32, armv6, armv7), riscv64, riscv32, ppc64le (ppc64el,
-//!     powerpc64le), thumbv6m, thumbv7m, thumbv7em.
+//!     powerpc64le), thumbv6m, thumbv7m, thumbv7em, thumbv8m.main.
 //!   * Structure: `@elif`/`@else`/`@end` without an open `@when`, an
 //!     unclosed `@when`, a second `@else` in one block, an `@elif` after
 //!     `@else`, or an empty `@when()`/`@elif()` condition leave the mask
@@ -85,6 +90,7 @@ pub fn normalize_arch(raw: &str) -> &'static str {
         "thumbv6m" => "thumbv6m",
         "thumbv7m" => "thumbv7m",
         "thumbv7em" => "thumbv7em",
+        "thumbv8m.main" => "thumbv8m.main",
         _ => "",
     }
 }
@@ -315,25 +321,28 @@ struct CondEval<'s> {
     diagnostics: Vec<String>,
 }
 
+const KNOWN_WORDS: &str = "known are windows, linux, macos, freebsd, openbsd, netbsd, android, simpleos, \
+    baremetal, unix; x86_64, x86, arm64, arm32, riscv64, riscv32, ppc64le, thumbv6m, thumbv7m, thumbv7em, \
+    thumbv8m.main; feature=<name>; true, false. Code for SimpleOS and for no operating system: `baremetal or simpleos`";
+
 impl CondEval<'_> {
+    fn unsupported(&mut self, kind: &str, word: &str) -> bool {
+        self.diagnostics
+            .push(format!("unsupported cfg {kind} `{word}`; {KNOWN_WORDS}"));
+        false
+    }
+
     fn os_match(&mut self, raw: &str) -> bool {
         match normalize_os(raw) {
             "unix" => is_unix(self.os),
-            "" => {
-                self.diagnostics.push(format!("unsupported cfg OS `{raw}` (treated as false)"));
-                false
-            }
+            "" => self.unsupported("OS", raw),
             os => self.os == os,
         }
     }
 
     fn arch_match(&mut self, raw: &str) -> bool {
         match normalize_arch(raw) {
-            "" => {
-                self.diagnostics
-                    .push(format!("unsupported cfg architecture `{raw}` (treated as false)"));
-                false
-            }
+            "" => self.unsupported("architecture", raw),
             arch => self.arch == arch,
         }
     }
@@ -342,10 +351,7 @@ impl CondEval<'_> {
         match strip_quotes(raw).to_ascii_lowercase().as_str() {
             "unix" => is_unix(self.os),
             "windows" => self.os == "windows",
-            _ => {
-                self.diagnostics.push(format!("unsupported cfg family `{raw}` (treated as false)"));
-                false
-            }
+            _ => self.unsupported("family", raw),
         }
     }
 
@@ -373,9 +379,7 @@ impl CondEval<'_> {
                 _ => {}
             }
         }
-        self.diagnostics
-            .push(format!("unsupported cfg condition atom `{t}` (treated as false)"));
-        false
+        self.unsupported("condition atom", t)
     }
 
     fn peek(&self) -> &str {
@@ -488,7 +492,7 @@ pub fn eval_condition(condition: &str, os: &str, arch: &str) -> (bool, Vec<Strin
         diagnostics: Vec::new(),
     };
     if ev.tokens.is_empty() {
-        return (false, vec!["empty cfg condition (treated as false)".to_string()]);
+        return (false, vec!["empty cfg condition".to_string()]);
     }
     let value = ev.parse_or();
     if ev.pos != ev.tokens.len() {
@@ -522,10 +526,10 @@ fn paren_condition(line: &str) -> &str {
 pub struct LineMask {
     /// `true` for directive lines and lines of inactive branches.
     pub skip: Vec<bool>,
-    /// `false` when a directive had no open `@when` or a `@when` was never
-    /// closed. Consumers must fail closed on this (see module docs).
+    /// `false` when the directives are malformed or a condition holds a word
+    /// that no table knows. Consumers must fail closed on this (module docs).
     pub balanced: bool,
-    /// Unsupported atoms / unbalanced directives (never parse errors).
+    /// What makes `balanced` false, with line numbers.
     pub diagnostics: Vec<String>,
 }
 
@@ -538,8 +542,7 @@ struct Frame {
 /// Compute the [`LineMask`] for `source`. `None` when the source contains no
 /// directive at all (the common case).
 pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask> {
-    if !(source.contains("@when(") || source.contains("@elif(") || source.contains("@else") || source.contains("@end"))
-    {
+    if !["@when(", "@elif(", "@else", "@end", "@cfg("].iter().any(|word| source.contains(word)) {
         return None;
     }
     let mut stack: Vec<Frame> = Vec::new();
@@ -582,8 +585,9 @@ pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask
                     diagnostics.push(format!("line {line_no}: @elif after @else"));
                 }
                 let mut current = false;
+                let cond_ok = eval(cond, &mut diagnostics);
                 if frame.parent && !frame.taken {
-                    current = eval(cond, &mut diagnostics);
+                    current = cond_ok;
                     frame.taken |= current;
                 }
                 active = current;
@@ -625,6 +629,10 @@ pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask
         balanced = false;
         diagnostics.push("unclosed @when block".to_string());
     }
+    if source.contains("@cfg(") {
+        any |= mask_cfg_declarations(source, os, arch, &mut skip, &mut diagnostics);
+    }
+    balanced &= diagnostics.is_empty();
     if any || !diagnostics.is_empty() {
         Some(LineMask {
             skip,
@@ -634,6 +642,273 @@ pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask
     } else {
         None
     }
+}
+
+/// Net bracket depth of one line, without strings and comments. A backslash in
+/// a raw string (`r"\"`) escapes nothing.
+fn bracket_delta(line: &str) -> i32 {
+    let (mut depth, mut quote, mut escaped, mut raw) = (0, None, false, false);
+    let (mut before, mut last) = (' ', ' ');
+    for ch in line.chars() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if ch == '\\' && !raw => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    raw = last == 'r' && !before.is_ascii_alphanumeric() && before != '_';
+                }
+                '#' => break,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            },
+        }
+        before = last;
+        last = ch;
+    }
+    depth
+}
+
+/// `""` for a comment.
+fn without_comment(rest: &str) -> &str {
+    let rest = rest.trim();
+    if rest.starts_with('#') {
+        ""
+    } else {
+        rest
+    }
+}
+
+/// What follows the bracket that closes `depth` open ones, "" when that is only
+/// a comment, nothing, or in a later line.
+fn behind_close(line: &str, depth: i32) -> &str {
+    line.match_indices(')')
+        .find(|(at, _)| depth + bracket_delta(&line[..=*at]) == 0)
+        .map_or("", |(at, _)| without_comment(&line[at + 1..]))
+}
+
+/// The same for the attribute at the start of a line.
+fn behind_attribute(line: &str) -> &str {
+    match line[1..].find([' ', '\t', '(', '@']).map(|at| at + 1) {
+        Some(at) if line[at..].starts_with('(') => behind_close(line, 0),
+        Some(at) => without_comment(&line[at..]),
+        None => "",
+    }
+}
+
+/// What follows all attributes at the start of a line. In
+/// `@inline fn part() -> i64: 1` it is the declaration.
+fn after_attributes(line: &str) -> &str {
+    let mut rest = line.trim();
+    while rest.starts_with('@') {
+        rest = behind_attribute(rest);
+    }
+    rest
+}
+
+/// An evaluated `@cfg` starts its line: behind another attribute nothing reads
+/// it, so it is an error there.
+fn check_cfg_position(attributes: &str, line: usize, diagnostics: &mut Vec<String>) {
+    let mut rest = attributes;
+    while rest.starts_with('@') {
+        if rest.starts_with("@cfg(") {
+            diagnostics.push(format!("line {line}: a @cfg must be the first on its line"));
+            return;
+        }
+        rest = behind_attribute(rest);
+    }
+}
+
+fn indent_of(line: &str) -> usize {
+    line.chars()
+        .map_while(|c| match c {
+            ' ' => Some(1),
+            '\t' => Some(4),
+            _ => None,
+        })
+        .sum()
+}
+
+/// `@cfg("key", "value")` is `@cfg(key=value)`. The comma of `any(a, b)` and
+/// `all(a, b)` is none of that kind.
+fn cfg_condition(line: &str) -> String {
+    let raw = paren_condition(line);
+    match raw.split_once(',') {
+        Some((key, value)) if !raw.contains('(') => {
+            let value = value.split(',').next().unwrap_or("");
+            format!("{}={}", strip_quotes(key), strip_quotes(value))
+        }
+        _ => raw.to_string(),
+    }
+}
+
+/// Is this condition left to the AST and global passes of the compiler crate
+/// (`pipeline::cfg_strip`)? They select functions, globals and imports by bare
+/// architecture names and also know `all(..)`/`any(..)`, the caller's own target
+/// and the hint for a call of a removed function.
+fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> bool {
+    let mut has_arch = false;
+    let arch_only = tokenize_condition(&condition.replace(',', " ")).iter().all(|token| {
+        if matches!(
+            token.as_str(),
+            "(" | ")" | "!" | "&&" | "||" | "and" | "or" | "not" | "all" | "any"
+        ) {
+            return true;
+        }
+        let norm = normalize_arch(token);
+        let is_arch = !token.starts_with("thumb") && !norm.is_empty() && norm != "ppc64le";
+        if is_arch {
+            has_arch = true;
+        }
+        is_arch
+    });
+    if !arch_only || !has_arch {
+        return false;
+    }
+    let mut is_extern = false;
+    let mut keyword = None;
+    for word in declaration
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+    {
+        match word {
+            "extern" => is_extern = true,
+            "pub" | "async" | "static" | "common" | "lazy" => {}
+            _ => {
+                keyword = Some(word);
+                break;
+            }
+        }
+    }
+    if is_extern {
+        return false;
+    }
+    match keyword {
+        Some("fn" | "val" | "var" | "let" | "const") => indent == 0,
+        Some("use" | "import" | "from") => true,
+        Some("export") => declaration.contains(" from "),
+        _ => false,
+    }
+}
+
+/// `@cfg` on declarations: mark every line of a declaration whose condition is
+/// false, together with its attributes, and the evaluated `@cfg` lines of the
+/// others. Mirrors the second pass of the pure-Simple preprocessor.
+fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], diagnostics: &mut Vec<String>) -> bool {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut any = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if skip[i] || !t.starts_with('@') {
+            i += 1;
+            continue;
+        }
+        if !after_attributes(t).is_empty() {
+            check_cfg_position(behind_attribute(t), i + 1, diagnostics);
+            if t.starts_with("@cfg(") {
+                diagnostics.push(format!(
+                    "line {}: the declaration stands on the line of its @cfg: write it on the line below",
+                    i + 1
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        // The attributes from `start` on belong to the declaration at `end`.
+        let start = i;
+        let mut end = i;
+        let mut cfgs: Vec<usize> = Vec::new();
+        // Its text, when it stands on the line that closes an attribute.
+        let mut on_closing_line = "";
+        'attributes: while end < lines.len() {
+            let t = lines[end].trim();
+            if skip[end] {
+                end += 1;
+                continue;
+            }
+            if t.starts_with('@') && after_attributes(t).is_empty() {
+                check_cfg_position(behind_attribute(t), end + 1, diagnostics);
+                if t.starts_with("@cfg(") {
+                    cfgs.push(end);
+                }
+                let mut depth = bracket_delta(t);
+                while depth > 0 && end + 1 < lines.len() {
+                    end += 1;
+                    let behind = behind_close(lines[end], depth);
+                    check_cfg_position(behind, end + 1, diagnostics);
+                    if !after_attributes(behind).is_empty() {
+                        on_closing_line = behind;
+                        break 'attributes;
+                    }
+                    depth += bracket_delta(lines[end]);
+                }
+            } else if t.is_empty() {
+                if let Some(cfg) = cfgs.last() {
+                    diagnostics.push(format!(
+                        "line {}: empty line after the @cfg of line {}: a @cfg belongs to the one declaration below it; \
+                         for several use `@when(<condition>):` ... `@end`",
+                        end + 1,
+                        cfg + 1
+                    ));
+                } else {
+                    break;
+                }
+            } else if !t.starts_with('#') {
+                break;
+            }
+            end += 1;
+        }
+        i = end;
+        let (declaration, indent) = match on_closing_line {
+            "" => lines.get(end).map_or(("", 0), |line| (*line, indent_of(line))),
+            text => (text, indent_of(lines[start])),
+        };
+        let mut active = true;
+        for cfg in cfgs {
+            let condition = cfg_condition(lines[cfg].trim());
+            if selected_by_arch_pass(&condition, after_attributes(declaration), indent) {
+                continue;
+            }
+            let (value, diags) = eval_condition(&condition, os, arch);
+            diagnostics.extend(diags.into_iter().map(|d| format!("line {}: {d}", cfg + 1)));
+            active &= value;
+            skip[cfg] = true;
+            any = true;
+        }
+        if active {
+            continue;
+        }
+        if end == lines.len() {
+            skip[start..end].fill(true);
+            continue;
+        }
+        // The declaration line, everything up to the close of the brackets it
+        // opens, then everything indented below it.
+        let mut depth = bracket_delta(declaration);
+        i = end + 1;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty() || skip[i] {
+                i += 1;
+            } else if depth > 0 {
+                depth += bracket_delta(lines[i]);
+                i += 1;
+                if depth <= 0 && !(t.ends_with(':') || t.ends_with('{')) {
+                    break;
+                }
+            } else if indent_of(lines[i]) > indent {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        skip[start..i].fill(true);
+    }
+    any
 }
 
 /// Text-level result of [`select_branches`].
@@ -650,7 +925,7 @@ pub struct Selection {
 /// Apply conditional compilation as text: directive lines and inactive-branch
 /// lines become empty, kept lines are copied verbatim, so the result has the
 /// same line count as `source`. This is byte-for-byte what the pure-Simple
-/// preprocessor's first pass produces. Returns `source` unchanged (balanced,
+/// preprocessor produces, but for the conditions of [`selected_by_arch_pass`]. Returns `source` unchanged (balanced,
 /// no diagnostics) when it contains no directive.
 pub fn select_branches(source: &str, os: &str, arch: &str) -> Selection {
     let Some(mask) = inactive_line_mask(source, os, arch) else {
@@ -733,12 +1008,27 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_atom_is_false_with_diagnostic() {
+    fn architecture_lists_are_left_to_the_compiler_pass() {
+        for src in [
+            "@cfg(any(aarch64, riscv64))\nfn f() -> i64: 1\n",
+            "@cfg(all(not(x86_64), not(x86)))\nfn f() -> i64: 1\n",
+        ] {
+            let selection = select_branches(src, "linux", "x86_64");
+            assert!(selection.balanced, "{:?}", selection.diagnostics);
+            assert_eq!(selection.source, src);
+        }
+        // The two-argument form is still one key and its value.
+        let src = "@cfg(\"target_os\", \"windows\")\nfn f() -> i64: 1\n";
+        assert_eq!(kept(src, "linux", "x86_64"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn unsupported_atom_is_an_error() {
         let (value, diags) = eval_condition("vendor=\"acme\"", "linux", "x86_64");
         assert!(!value);
         assert_eq!(diags.len(), 1);
         let src = "@when(vendor=\"acme\"):\nG\n@else:\nE\n@end\n";
-        assert_eq!(kept(src, "linux", "x86_64"), vec!["E"]);
+        assert!(!select_branches(src, "linux", "x86_64").balanced);
     }
 
     #[test]

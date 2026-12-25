@@ -6,6 +6,7 @@ use std.common.text_bytes.{boxed_text_bytes_checked, utf8_bytes_valid, bytes_to_
 use std.nogc_sync_mut.io.windows_process_owner_abi.{HeapAlloc}
 use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u16}
 @end
+use std.common.fs.host_path.{host_path_local_root_valid_for}
 use std.common.types.{Length}
 
 pub fn windows_process_text_bytes_v1(value: text) -> Result<[u8], text>:
@@ -118,16 +119,34 @@ pub fn windows_process_quote_arg_linear_v1(argument: text) -> text:
             if quoted.byte_len() != bytes.len(): panic("Windows quoted argument text allocation failed")
             quoted
 
-# Absolute drive path with no NUL and no "." or ".." component. Pure text check,
+# Absolute drive path (optionally one \\?\ prefix) with no NUL and no "." or ".." component. Pure text check,
 # moved here from windows_process_owner (2026-12-11, lib-split stage 1) so SOSIX
 # Windows code can validate a path without importing the process owner.
 # reason: plain yes/no predicate over a path string, same shape as the owner's admission checks
 @allow(primitive_api)
 pub fn windows_process_path_valid_v1(path: text) -> bool:
-    if path.len() < 4 or path[1:2] != ":" or (path[2:3] != "/" and path[2:3] != "\\") or path.contains("\0"):
+    # host_path_native adds the extended-length prefix past 247 chars
+    # (_host_long_path); the drive tail is validated, and inside it "/" is a
+    # literal character, never a separator.
+    # A single prefix only: the tail must itself be a plain drive path.
+    val p = if path.starts_with("\\\\?\\"): path[4:] else: path
+    if p != path and p.contains("/"): return false
+    if p.len() < 4 or p[1:2] != ":" or (p[2:3] != "/" and p[2:3] != "\\") or p.contains("\0"):
         return false
-    val drive = path[0:1]
+    val drive = p[0:1]
     if not ((drive >= "A" and drive <= "Z") or (drive >= "a" and drive <= "z")): return false
-    for part in path.replace("\\", "/").split("/"):
+    for part in p.replace("\\", "/").split("/"):
         if part == "." or part == "..": return false
     true
+
+# One comparison form for the spellings of a Windows drive path, or "" when it has none:
+# lower-case, "/" separators, no extended-length prefix, no empty component. A drive root, a
+# component ending in a dot or space and a stream name have none: Win32 rewrites those by
+# rules that depend on position and prefix. Check for "" before comparing two forms.
+# reason: maps a path string to a path string, same shape as the validity check above
+@allow(primitive_api)
+pub fn windows_process_path_form_v1(path: text) -> text:
+    if not windows_process_path_valid_v1(path): return ""
+    val drive_path = if path.starts_with("\\\\?\\"): path[4:] else: path
+    val form = drive_path.replace("\\", "/").split("/").filter(\part: part != "").join("/").to_lower()
+    if host_path_local_root_valid_for(form, "windows"): form else: ""

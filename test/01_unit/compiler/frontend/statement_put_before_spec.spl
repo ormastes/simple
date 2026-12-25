@@ -1,0 +1,51 @@
+"""
+# A statement keeps all its parts when another one is put before it
+
+`stmt_put_before` moves a statement to a new place and leaves a block at the old
+one. The parts of a statement are in parallel tables; a table that is not copied
+loses its part without a message.
+"""
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.frontend.core.ast.{ast_reset, expr_bool_lit, stmt_val_decl, stmt_if_val_decl, stmt_if_stmt_with_single_else, stmt_gpu_launch, stmt_put_before, stmt_get_tag, stmt_get_span, stmt_get_name, stmt_get_expr, stmt_get_type, stmt_get_body, stmt_get_if_single_else, stmt_is_if_val_decl, stmt_get_gpu_grid, stmt_get_gpu_block}
+
+# All arrays of ast_stmt.spl. The first line has one entry per statement and is
+# what stmt_put_before must copy; the second line is storage and counters.
+val PER_STATEMENT = "stmt_tag stmt_span stmt_expr stmt_name stmt_type_tag stmt_body_offsets stmt_body_counts stmt_if_single_else stmt_if_val_marker stmt_gpu_grid_exprs stmt_gpu_block_exprs"
+val OTHER = "stmt_body stmt_body_flat stmt_empty_i64 stmt_count_slot stmt_env_mirror_high_slot"
+
+fn parts(s: i64) -> text:
+    "{stmt_get_tag(s)} {stmt_get_span(s)} {stmt_get_name(s)} {stmt_get_expr(s)} {stmt_get_type(s)} {stmt_get_body(s)} {stmt_get_if_single_else(s)} {stmt_is_if_val_decl(s)} {stmt_get_gpu_grid(s)} {stmt_get_gpu_block(s)}"
+
+fn moved_parts(s: i64) -> text:
+    val first = stmt_val_decl("first", 0, expr_bool_lit(1, 0), 0)
+    stmt_put_before(s, first)
+    val body = stmt_get_body(s)
+    expect(body.len()).to_equal(2)
+    expect(body[0]).to_equal(first)
+    parts(body[1])
+
+describe "stmt_put_before":
+    it "keeps the parts of a declaration and of an if with a single else":
+        ast_reset()
+        val d = stmt_if_val_decl("x", expr_bool_lit(1, 0), 7)
+        val d_parts = parts(d)
+        expect(moved_parts(d)).to_equal(d_parts)
+        expect(stmt_is_if_val_decl(d)).to_equal(false)
+        val i = stmt_if_stmt_with_single_else(expr_bool_lit(1, 0), [d], 4, d, 8)
+        val i_parts = parts(i)
+        expect(moved_parts(i)).to_equal(i_parts)
+        expect(stmt_get_if_single_else(i)).to_equal(-1)
+    it "keeps the dimensions of a gpu launch":
+        ast_reset()
+        val g = stmt_gpu_launch([11, 12], [13], [], 9)
+        val g_parts = parts(g)
+        expect(moved_parts(g)).to_equal(g_parts)
+    it "knows every table of a statement: copy a new one in stmt_put_before, then name it here":
+        var tables: [text] = []
+        for line in (file_read("src/compiler/10.frontend/core/ast_stmt.spl") ?? "").split("\n"):
+            if line.starts_with("var stmt_") and line.contains(": ["):
+                tables.push(line.split(":")[0].replace("var ", ""))
+        val known = (PER_STATEMENT + " " + OTHER).split(" ")
+        expect(tables.filter(\t: not known.contains(t)).join(" ")).to_equal("")
+        expect(tables.len()).to_equal(known.len())

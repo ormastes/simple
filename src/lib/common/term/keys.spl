@@ -1,0 +1,137 @@
+# Keys and pasted text as the bytes an xterm sends.
+
+use std.common.text_bytes.{text_to_bytes}
+use std.common.encoding.utf8.{text_codepoints}
+
+val KEY_SHIFT: i64 = 1
+val KEY_ALT: i64 = 2
+val KEY_CTRL: i64 = 4
+
+# Final byte of the keys sent as CSI letter or SS3 letter, 0 for others.
+fn _cursor_letter(key: text) -> text:
+    match key:
+        case "Up" | "ArrowUp" | "up": "A"
+        case "Down" | "ArrowDown" | "down": "B"
+        case "Right" | "ArrowRight" | "right": "C"
+        case "Left" | "ArrowLeft" | "left": "D"
+        case "Home" | "home": "H"
+        case "End" | "end": "F"
+        case _: ""
+
+fn _function_letter(key: text) -> text:
+    match key:
+        case "F1" | "f1": "P"
+        case "F2" | "f2": "Q"
+        case "F3" | "f3": "R"
+        case "F4" | "f4": "S"
+        case _: ""
+
+# Number of the keys sent as CSI number ~, 0 for others.
+fn _tilde_number(key: text) -> i64:
+    match key:
+        case "Insert" | "insert": 2
+        case "Delete" | "delete": 3
+        case "PageUp" | "pageup": 5
+        case "PageDown" | "pagedown": 6
+        case "F5" | "f5": 15
+        case "F6" | "f6": 17
+        case "F7" | "f7": 18
+        case "F8" | "f8": 19
+        case "F9" | "f9": 20
+        case "F10" | "f10": 21
+        case "F11" | "f11": 23
+        case "F12" | "f12": 24
+        case _: 0
+
+fn _control_code(cp: i64) -> i64:
+    if cp >= 97 and cp <= 122:
+        cp - 96
+    elif cp >= 64 and cp <= 95:
+        cp - 64
+    elif cp == 32:
+        0
+    elif cp == 63:
+        127
+    else:
+        -1
+
+fn _plain_name(key: text) -> text:
+    match key:
+        case "Enter" | "enter" | "\n" | "\r": "\r"
+        case "Tab" | "tab": "\t"
+        case "Backspace" | "backspace" | "\x08": "\x7f"
+        case "Escape" | "escape" | "Esc": "\x1b"
+        case "Space" | "space": " "
+        case _: key
+
+# Bytes for one key: a character, or a name such as "Enter", "Up" or "F5".
+# `modifiers` is a sum of KEY_SHIFT, KEY_ALT and KEY_CTRL; a shifted character
+# comes as itself ("A"). Unknown names give nothing.
+fn terminal_key_bytes(key: text, modifiers: i64, application_cursor: bool) -> [u8]:
+    val nothing: [u8] = []
+    val cursor = _cursor_letter(key)
+    val function = _function_letter(key)
+    val number = _tilde_number(key)
+    if cursor != "":
+        if modifiers != 0:
+            return text_to_bytes("\x1b[1;{modifiers + 1}{cursor}")
+        return text_to_bytes(if application_cursor: "\x1bO{cursor}" else: "\x1b[{cursor}")
+    if function != "":
+        return text_to_bytes(if modifiers != 0: "\x1b[1;{modifiers + 1}{function}" else: "\x1bO{function}")
+    if number != 0:
+        return text_to_bytes(if modifiers != 0: "\x1b[{number};{modifiers + 1}~" else: "\x1b[{number}~")
+    if (key == "Tab" or key == "tab" or key == "\t") and (modifiers & KEY_SHIFT) != 0:
+        return text_to_bytes("\x1b[Z")
+    val plain = _plain_name(key)
+    val points = text_codepoints(plain)
+    if points.len() != 1:
+        return nothing
+    var out: [u8] = []
+    if (modifiers & KEY_ALT) != 0:
+        out.push(27u8)
+    val control = if (modifiers & KEY_CTRL) != 0: _control_code(points[0]) else: -1
+    if control >= 0:
+        out.push(control.to_u8())
+        return out
+    for b in text_to_bytes(plain):
+        out.push(b)
+    out
+
+# Pasted text without control characters, except tabs and line ends, which are
+# sent as Enter. Without the escape character the text cannot end the bracket
+# itself, so a program that asked for brackets can tell it from typed keys.
+fn terminal_paste_bytes(pasted: text, bracketed: bool) -> [u8]:
+    val data = text_to_bytes(pasted)
+    var out: [u8] = []
+    if bracketed:
+        for b in text_to_bytes("\x1b[200~"):
+            out.push(b)
+    var i = 0
+    while i < data.len():
+        val c = data[i].to_i64()
+        val next = if i + 1 < data.len(): data[i + 1].to_i64() else: 0
+        if c == 0xC2 and next >= 0x80 and next < 0xA0:
+            i = i + 1                         # a control character above 127
+        elif c == 13 or c == 10:
+            out.push(13u8)
+            if c == 13 and next == 10:
+                i = i + 1
+        elif c == 9 or (c >= 32 and c != 127):
+            out.push(data[i])
+        i = i + 1
+    if bracketed:
+        for b in text_to_bytes("\x1b[201~"):
+            out.push(b)
+    out
+
+# Lines a program without bracket mode would run or start: 0 when the text has
+# no line end.
+fn terminal_paste_lines(pasted: text) -> i64:
+    val data = terminal_paste_bytes(pasted, false)
+    var ends = 0
+    for b in data:
+        if b == 13u8:
+            ends = ends + 1
+    if ends > 0 and data[data.len() - 1] != 13u8: ends + 1 else: ends
+
+export KEY_SHIFT, KEY_ALT, KEY_CTRL, terminal_key_bytes, terminal_paste_bytes, terminal_paste_lines

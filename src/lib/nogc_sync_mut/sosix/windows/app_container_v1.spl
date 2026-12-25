@@ -7,7 +7,7 @@
 # closed: any step that cannot be proven refuses or reports a reason; helpers stay non-pub.
 use std.common.contracts.sosix.containment_v1.{SosixContainExitCodeV1, SosixContainFlagV1}
 use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
-use std.nogc_sync_mut.io.windows_process_text.{windows_process_quote_arg_linear_v1, windows_process_path_valid_v1}
+use std.nogc_sync_mut.io.windows_process_text.{windows_process_quote_arg_linear_v1, windows_process_path_valid_v1, windows_process_path_form_v1}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{CreateProcessW, CreateJobObjectW, SetInformationJobObject, AssignProcessToJobObject, ResumeThread, WaitForSingleObject, TerminateJobObject, TerminateProcess, CreateFileW, InitializeProcThreadAttributeList, DeleteProcThreadAttributeList, GetLastError, GetExitCodeProcess, windows_abi_update_proc_thread_attribute, windows_abi_handle_is_invalid, windows_abi_pointer_bytes, windows_abi_security_attributes_size, windows_abi_security_attributes_inherit_offset, windows_abi_startupinfoex_size, windows_abi_startupinfo_flags_offset, windows_abi_startupinfo_std_input_offset, windows_abi_startupinfo_std_output_offset, windows_abi_startupinfo_std_error_offset, windows_abi_startupinfoex_attr_list_offset, windows_abi_process_info_size, windows_abi_process_info_process_offset, windows_abi_process_info_thread_offset, windows_abi_job_extended_limit_size, windows_abi_job_limit_flags_offset}
 use std.nogc_sync_mut.io.windows_appcontainer_abi.{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, DeleteAppContainerProfile, FreeSid}
 use std.common.crypto.sha256.sha256_text
@@ -54,9 +54,6 @@ struct GrantsV1:
 fn _native(path: text) -> text:
     path.replace("/", "\\")
 
-fn _normal(path: text) -> text:
-    path.replace("\\", "/")
-
 fn _refusal(reason: text) -> SosixAppSandboxResultV1:
     SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(_FAILED_EXIT), timed_out: SosixContainFlagV1(false))
 
@@ -65,18 +62,34 @@ fn _contains_nul(values: [text]) -> bool:
         if value.contains("\0"): return true
     false
 
-# "" when every directory is a real, non-reparse directory and the lists are disjoint.
+# "" when the directories, compared in one form, are distinct, no readonly one lies inside a
+# writable one (it would inherit the modify grant), and `directory` is one of them.
+fn _grants_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
+    var granted: [text] = []
+    for dir in readonly_dirs + writable_dirs:
+        val form = windows_process_path_form_v1(dir)
+        if form == "" or granted.contains(form): return "app-sandbox-request-invalid"
+        granted = granted.push(form)
+    for writable in writable_dirs:
+        val parent = windows_process_path_form_v1(writable) + "/"
+        for readonly in readonly_dirs:
+            if windows_process_path_form_v1(readonly).starts_with(parent): return "app-sandbox-request-invalid"
+    if not granted.contains(windows_process_path_form_v1(directory)): return "app-sandbox-directory-not-granted"
+    ""
+
+# True when both output files have a comparison form and the forms differ.
+fn _streams_distinct(stdout_path: text, stderr_path: text) -> bool:
+    val out_form = windows_process_path_form_v1(stdout_path)
+    val err_form = windows_process_path_form_v1(stderr_path)
+    out_form != "" and err_form != "" and out_form != err_form
+
+# "" when every directory is a real, non-reparse directory and the grants are consistent.
 fn _dirs_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
     if readonly_dirs.len() + writable_dirs.len() == 0: return "app-sandbox-request-invalid"
-    var granted: [text] = []
     for dir in readonly_dirs + writable_dirs:
         if not windows_process_path_valid_v1(dir): return "app-sandbox-request-invalid"
         if not is_dir(dir) or not dir_is_real_no_follow(dir): return "app-sandbox-request-invalid"
-        val key = _normal(dir).to_lower()
-        if granted.contains(key): return "app-sandbox-request-invalid"
-        granted = granted.push(key)
-    if not granted.contains(_normal(directory).to_lower()): return "app-sandbox-directory-not-granted"
-    ""
+    _grants_reason(readonly_dirs, writable_dirs, directory)
 
 fn _request_reason(request: SosixAppSandboxRequestV1) -> text:
     if not sec_is_win64_v1(): return "app-sandbox-unsupported-width"
@@ -85,7 +98,7 @@ fn _request_reason(request: SosixAppSandboxRequestV1) -> text:
     if not windows_process_path_valid_v1(request.program) or not file_exists(request.program): return "app-sandbox-request-invalid"
     if _contains_nul(request.args): return "app-sandbox-request-invalid"
     if not windows_process_path_valid_v1(request.stdout_path) or not windows_process_path_valid_v1(request.stderr_path): return "app-sandbox-request-invalid"
-    if _normal(request.stdout_path).to_lower() == _normal(request.stderr_path).to_lower(): return "app-sandbox-request-invalid"
+    if not _streams_distinct(request.stdout_path, request.stderr_path): return "app-sandbox-request-invalid"
     val wall = request.wall.value
     if wall < 1 or wall > _WALL_MAX_MS: return "app-sandbox-request-invalid"
     if not windows_process_path_valid_v1(request.directory): return "app-sandbox-request-invalid"

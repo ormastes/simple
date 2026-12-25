@@ -15,7 +15,7 @@ use std.database.postgres_mimic.linux_limits.{PgWireLinuxLimits, pgwire_limits_v
 use std.database.postgres_mimic.extended.{PgExtendedSession}
 use std.database.postgres_mimic.scram.{PgScramVerifier, PgScramExchange, PG_SCRAM_MECHANISM}
 use std.database.postgres_mimic.wire_encode.{pgwire_authentication_ok, pgwire_authentication_sasl,
-    pgwire_parameter_status, pgwire_error, pgwire_ready, pgwire_encode_results}
+    pgwire_parameter_status, pgwire_backend_key, pgwire_error, pgwire_ready, pgwire_encode_results}
 use std.common.base_encoding.base64.{base64_encode_bytes}
 use std.common.encoding.utf8.{utf8_decode_all, text_from_codepoints}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, tcp_backend_set_nonblocking}
@@ -30,6 +30,8 @@ val PG_MAX_AUTH_FRAME: i64 = 4096
 # Rounds without work before the loop sleeps, and before it sleeps longer.
 val PG_SPIN_ROUNDS: i64 = 200
 val PG_DOZE_ROUNDS: i64 = 2000
+# How often a running statement looks for new connections.
+val PG_CANCEL_POLL_US: i64 = 10000
 
 enum PgWirePhase:
     Startup
@@ -124,6 +126,13 @@ class PgWireConn:
             Err(reason):
                 self.fail("28000", reason)
                 return
+        val random = sosix_random_bytes(4)
+        if random.is_err():
+            self.fail("XX000", "no secure random source")
+            return
+        var key: i64 = 0
+        for byte in random.unwrap(): key = key * 256 + byte.to_i64()
+        server.cancel_keys[self.session] = key
         if val Some(verifier) = users.get(self.user):
             if verifier.read_only: server.make_read_only(self.session)
         server.count("logins")
@@ -134,6 +143,7 @@ class PgWireConn:
                 ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("integer_datetimes", "on"),
                 ("standard_conforming_strings", "on")]:
             self.send(pgwire_parameter_status(pair.0, pair.1))
+        self.send(pgwire_backend_key(self.session, key))
         self.send(pgwire_ready("I"))
         self.driver.authentication_succeeded()
         self.take_events(server, {}, [])
@@ -160,7 +170,7 @@ class PgWireConn:
             elif kind == PgWireTransportEventKind.Extended:
                 self.requests.push(PgWireRequest(tag: self.driver.event_tag(), sql: "", payload: self.driver.event_payload()))
             elif kind == PgWireTransportEventKind.CancelRequest:
-                server.count("cancel_requests")
+                self.cancel_other(server)
                 self.closing = true
             elif kind == PgWireTransportEventKind.Close:
                 val wire_error = self.driver.event_wire_error()
@@ -250,7 +260,11 @@ class PgWireConn:
                 self.send(pgwire_error("54000", "the statements were executed, but the result is larger than {max_response} bytes; use LIMIT"))
                 self.send(pgwire_ready(responses[responses.len() - 1].transaction_status))
 
-    me finish(expired: bool) -> bool:
+    me cancel_other(server: PostgresMimicServer):
+        server.count("cancel_requests")
+        server.request_cancel(self.driver.event_process_id(), self.driver.event_secret_key())
+
+    me finish(server: PostgresMimicServer, expired: bool) -> bool:
         if self.farewell.len() > 0:
             self.send(self.farewell)
             self.farewell = []
@@ -261,7 +275,17 @@ class PgWireConn:
             return true
         val _ = self.stream.shutdown(Shutdown.Write)
         val peer = io_tcp_probe_peer(self.stream.fd)
-        if peer == 1 or (peer == 2 and _pg_read(self.stream, PG_WRITE_WINDOW).len() == 0): self.dead = true
+        if peer == 2:
+            val late = _pg_read(self.stream, PG_WRITE_WINDOW)
+            if late.len() == 0: self.dead = true
+            # A full server refuses a client before it reads from it, and must
+            # still let one cancel what keeps it busy.
+            elif self.phase == PgWirePhase.Startup:
+                var bytes: [i64] = []
+                for byte in late: bytes.push(byte.to_i64())
+                self.driver.feed(bytes)
+                if self.driver.next_event_kind() == PgWireTransportEventKind.CancelRequest: self.cancel_other(server)
+        if peer == 1: self.dead = true
         self.dead or peer == 2
 
     # One bounded piece of work. True when there was any.
@@ -273,12 +297,16 @@ class PgWireConn:
                 return true
             if expired or io_tcp_probe_peer(self.stream.fd) == 1: self.dead = true
             return self.dead
-        if self.closing and not self.waiting(): return self.finish(expired)
-        if self.waiting() and (server.transaction_session == 0 or server.transaction_session == self.session):
+        if self.closing and not self.waiting(): return self.finish(server, expired)
+        if self.waiting() and (server.transaction_session == 0 or server.transaction_session == self.session or
+                server.is_cancelled(self.session)):
             self.run_requests(server, cfg.limits.max_response)
+            server.clear_cancel(self.session)
             self.last_activity_us = now_us
             return true
         val peer = io_tcp_probe_peer(self.stream.fd)
+        # Nothing runs, waits or was sent, so there is nothing to cancel.
+        if peer == 0 and not self.waiting(): server.clear_cancel(self.session)
         if peer == 1:
             self.dead = true
             return true
@@ -328,6 +356,10 @@ fn _pg_conn(fd: i64, limits: PgWireLinuxLimits, now_us: i64) -> PgWireConn:
         application: "", session: 0, extended: PgExtendedSession.new(0), requests: [], next: 0, output: [], written: 0,
         last_activity_us: now_us, closing: false, farewell: [], lingering: false, dead: false)
 
+# The engine asks this while a statement runs.
+fn _pg_cancel_poll(wire: PgWireListener) -> fn() -> bool:
+    \: wire.poll_cancel()
+
 class PgWireListener:
     server: PostgresMimicServer
     cfg: PgWireServeConfig
@@ -335,7 +367,10 @@ class PgWireListener:
     # Keys the made-up salts of unknown users.
     secret: [u8]
     conns: [PgWireConn]
+    # Accepted since the last round, perhaps while a statement ran.
+    arrived: [PgWireConn]
     accepted: i64
+    polled_us: i64
 
     static fn open(server: PostgresMimicServer, cfg: PgWireServeConfig) -> Result<PgWireListener, text>:
         if not pgwire_limits_valid(cfg.limits): return Err("invalid pgwire limits")
@@ -346,7 +381,10 @@ class PgWireListener:
             Ok(value): value
             Err(error): return Err(error.message)
         if not tcp_backend_set_nonblocking(listener.fd, true): return Err("cannot poll {cfg.listen_addr}")
-        Ok(PgWireListener(server: server, cfg: cfg, listener: listener, secret: secret, conns: [], accepted: 0))
+        val wire = PgWireListener(server: server, cfg: cfg, listener: listener, secret: secret, conns: [],
+            arrived: [], accepted: 0, polled_us: 0)
+        server.db.stop_statements_when(_pg_cancel_poll(wire))
+        Ok(wire)
 
     fn accepting() -> bool: self.cfg.max_connections == 0 or self.accepted < self.cfg.max_connections
 
@@ -355,35 +393,77 @@ class PgWireListener:
         if fd < 0: return false
         var conn = _pg_conn(fd, self.cfg.limits, now_us)
         val _nodelay = conn.stream.set_nodelay(true)
+        var present = self.arrived.len()
+        for known in self.conns:
+            if not known.dead: present = present + 1
         # A few clients over the limit are told so; a flood is just dropped.
-        if self.conns.len() >= self.cfg.limits.max_sessions + 32 or conn.stream.enable_nonblocking().is_err():
+        if present >= self.cfg.limits.max_sessions + 32 or conn.stream.enable_nonblocking().is_err():
             val _closed = conn.stream.close()
             self.server.count("connections_refused")
             return true
-        if self.conns.len() >= self.cfg.limits.max_sessions: conn.fail("53300", "too many connections")
+        if present >= self.cfg.limits.max_sessions: conn.fail("53300", "too many connections")
         self.server.count(if conn.closing: "connections_refused" else: "connections_accepted")
-        self.conns.push(conn)
+        self.arrived.push(conn)
         self.accepted = self.accepted + 1
         true
+
+    # Called while a statement runs, to see a CancelRequest for it: that comes
+    # on a connection of its own. Reads only what new clients send first, and
+    # runs no statement. True when the running statement must stop.
+    me poll_cancel() -> bool:
+        val now_us = sosix_time_now_unix_micros()
+        # Below zero after the clock was set back.
+        val since = now_us - self.polled_us
+        if since < 0 or since >= PG_CANCEL_POLL_US:
+            self.polled_us = now_us
+            if self.accepting():
+                val _ = self.accept(now_us)
+            var gone = false
+            for conn in self.arrived:
+                self.greet(conn, now_us)
+                if conn.dead: gone = true
+            # Those in `conns` wait for tick, which may be walking that list.
+            if gone: self.arrived = self.closed_removed(self.arrived)
+            for conn in self.conns: self.greet(conn, now_us)
+        self.server.is_cancelled(self.server.running)
+
+    me greet(conn: PgWireConn, now_us: i64):
+        if conn.phase == PgWirePhase.Startup and not conn.dead:
+            val _ = conn.step(self.server, self.cfg, self.secret, now_us)
+            self.drop_idle_cancels()
+
+    # As in PostgreSQL, a request that comes after the statement ended does
+    # nothing. Kept, it would stop the next statement of that client.
+    me drop_idle_cancels():
+        if self.server.cancelled.len() == 0: return
+        for conn in self.conns:
+            if self.server.is_cancelled(conn.session) and conn.session != self.server.running and not conn.waiting() and
+                    io_tcp_probe_peer(conn.stream.fd) == 0: self.server.clear_cancel(conn.session)
 
     # One round over the listener and every connection. True when any had work.
     me tick() -> bool:
         val now_us = sosix_time_now_unix_micros()
         var busy = self.accepting() and self.accept(now_us)
+        if self.arrived.len() > 0:
+            for conn in self.arrived: self.conns.push(conn)
+            self.arrived = []
         var any_dead = false
         for conn in self.conns:
             if conn.step(self.server, self.cfg, self.secret, now_us): busy = true
+            self.drop_idle_cancels()
             if conn.dead: any_dead = true
-        if any_dead:
-            var alive: [PgWireConn] = []
-            for conn in self.conns:
-                if conn.dead:
-                    val _session = self.server.terminate(conn.session)
-                    val _closed = conn.stream.close()
-                else:
-                    alive.push(conn)
-            self.conns = alive
+        if any_dead: self.conns = self.closed_removed(self.conns)
         busy
+
+    me closed_removed(conns: [PgWireConn]) -> [PgWireConn]:
+        var alive: [PgWireConn] = []
+        for conn in conns:
+            if conn.dead:
+                val _session = self.server.terminate(conn.session)
+                val _closed = conn.stream.close()
+            else:
+                alive.push(conn)
+        alive
 
 fn pg_wire_serve(server: PostgresMimicServer, cfg: PgWireServeConfig) -> i64:
     var wire = match PgWireListener.open(server, cfg):
@@ -394,7 +474,7 @@ fn pg_wire_serve(server: PostgresMimicServer, cfg: PgWireServeConfig) -> i64:
     val auth = if cfg.users.len() == 0: "none" else: "scram-sha-256"
     print "POSTGRES_MIMIC_PGWIRE_READY addr={cfg.listen_addr} auth={auth}"
     var idle_rounds = 0
-    while wire.accepting() or wire.conns.len() > 0:
+    while wire.accepting() or wire.conns.len() + wire.arrived.len() > 0:
         idle_rounds = if wire.tick(): 0 else: idle_rounds + 1
         if idle_rounds > PG_DOZE_ROUNDS: thread_sleep(10)
         elif idle_rounds > PG_SPIN_ROUNDS: thread_sleep(1)

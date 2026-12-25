@@ -803,6 +803,36 @@ impl<'a> MirLowerer<'a> {
             (source_reg, inner.ty)
         };
 
+        // Text that is not exactly one character is no integer. The checked
+        // entry stops with the interpreter's report; the plain decode answered
+        // 0, or parsed "123". Text and `any` share it, because `char_at` is
+        // ANY-typed.
+        // Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+        let checked_target = Self::int_cast_target_code(target).filter(|_| {
+            self.signed_word_lane
+                && (from_ty == TypeId::STRING || from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
+        });
+        let (source_reg, from_ty) = if let Some(code) = checked_target {
+            let decoded = self.with_func(|func, current_block| {
+                let code_reg = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: code_reg,
+                    value: code,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_any_cast_int_checked"),
+                    args: vec![source_reg, code_reg],
+                });
+                dest
+            })?;
+            (decoded, TypeId::I64)
+        } else {
+            (source_reg, from_ty)
+        };
+
         // `v as <numeric>` with `v: any`: the source is a tagged word, and
         // `MirInst::Cast` converts raw bits (`v as f64` with `v = 3` answered
         // 24.0). For a float target the value may be an int or a float box, so
@@ -891,6 +921,22 @@ impl<'a> MirLowerer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Target argument of `rt_any_cast_int_checked`: the width, negative for
+    /// an unsigned type. None for every type that is no integer.
+    fn int_cast_target_code(ty: TypeId) -> Option<i64> {
+        Some(match ty {
+            TypeId::I8 => 8,
+            TypeId::I16 => 16,
+            TypeId::I32 => 32,
+            TypeId::I64 => 64,
+            TypeId::U8 => -8,
+            TypeId::U16 => -16,
+            TypeId::U32 => -32,
+            TypeId::U64 => -64,
+            _ => return None,
+        })
     }
 
     /// True for types whose runtime representation is a raw machine scalar

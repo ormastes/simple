@@ -54,7 +54,7 @@ static RuntimeValue *slots(RuntimeValue v) { return A(v)->items; }
 static uint8_t *bytes(RuntimeValue v) { return A(v)->items; }
 
 /* used by the extracted rt_extras.c bodies */
-int64_t rt_map_has(RuntimeValue map, RuntimeValue key) { (void)map; (void)key; return 0; } /* no dicts here */
+void rt_panic(RuntimeValue m) { (void)m; abort(); }
 RuntimeValue rt_array_concat(RuntimeValue a, RuntimeValue b);
 RuntimeValue rt_array_clear(RuntimeValue arr);
 RuntimeValue rt_array_clone(RuntimeValue arr);
@@ -237,9 +237,48 @@ static void test_packed_concat(void) {
     CHECK(slots(w)[0] == INT(-1) && slots(w)[1] == INT(300));
 }
 
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count);
+/* Both arrays have room for 64 elements: packed bytes or tagged words, holding first, first + 1, ... */
+static RuntimeValue filled(int packed, int n, int first) {
+    RuntimeValue v = packed ? rt_bytes_alloc_packed_cap(0) : rt_array_new(0);
+    for (int i = 0; i < n; i++) rt_array_push(v, INT(first + i));
+    return v;
+}
+static void test_extend(void) {
+    for (int mix = 0; mix < 4; mix++) {
+        int pa = mix & 1, pb = mix >> 1;
+        RuntimeValue a = filled(pa, 9, 0xF0), b = filled(pb, 3, 1);
+        CHECK(rt_array_extend_i64(a, b, 2) == 1 && A(a)->len == 11 && A(b)->len == 3);
+        for (int i = 0; i < 11; i++) {
+            int want = i < 9 ? 0xF0 + i : i - 8;
+            CHECK(pa ? bytes(a)[i] == want : slots(a)[i] == INT(want));
+        }
+        CHECK(rt_array_extend_i64(a, b, 4) == 0 && rt_array_extend_i64(a, 3, 1) == 0 && A(a)->len == 11);
+        CHECK(rt_array_extend_i64(a, b, 0) == 1 && A(a)->len == 11);
+        CHECK(rt_array_extend_i64(b, b, 3) == 1 && A(b)->len == 6);
+        CHECK(pb ? bytes(b)[5] == 3 : slots(b)[5] == INT(3));
+    }
+}
+
+RuntimeValue rt_map_new(void);
+RuntimeValue rt_map_get(RuntimeValue map, RuntimeValue key);
+RuntimeValue rt_map_set(RuntimeValue map, RuntimeValue key, RuntimeValue value);
+RuntimeValue rt_dict_copy(RuntimeValue dict);
+static void test_dict_copy(void) {
+    RuntimeValue dict = rt_map_new();
+    for (int i = 1; i <= 40; i++) rt_map_set(dict, INT(i), INT(i * 2));
+    RuntimeValue copy = rt_dict_copy(dict);
+    CHECK(copy != dict && rt_map_get(copy, INT(40)) == INT(80));
+    rt_map_set(copy, INT(1), INT(9));
+    CHECK(rt_map_get(dict, INT(1)) == INT(2) && rt_map_get(copy, INT(1)) == INT(9));
+    RuntimeValue other = filled(0, 1, 1);
+    CHECK(rt_dict_copy(3) == 3 && rt_dict_copy(other) == other);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_contains(); test_siblings(); test_write_span(); test_fill_span(); test_min_max(); test_packed_concat();
+    test_extend(); test_dict_copy();
     printf("%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

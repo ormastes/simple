@@ -169,6 +169,11 @@ pub struct InstrContext<'a, M: Module> {
     /// the lambdas this function creates whose signature crosses a float, which
     /// an indirect call of that exact signature may enter through their raw body.
     pub float_closure_creates: &'a [closures_structs::FloatClosureCreate],
+    /// `core::literal_int_vregs(func)`, computed once per function: the vregs
+    /// that hold an integer literal (`ConstInt` or a `Copy` of one).
+    /// A literal is typed i64 but stands for a u64 beside one, so it never takes
+    /// the mixed-sign compare paths.
+    pub literal_vregs: &'a std::collections::HashSet<VReg>,
     /// `closures_structs::closure_release_plan(func)`, computed once per
     /// function (todo 1124): which f64 boxes an indirect call may free.
     pub closure_release_plan: &'a closures_structs::ClosureReleasePlan,
@@ -399,6 +404,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             extra_var_base: 1000,
             implicit_param_slots: crate::codegen::shared::implicit_local_param_slots(func),
             float_closure_creates: &[],
+            literal_vregs: Box::leak(Box::new(std::collections::HashSet::new())),
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
             pinned_text: Box::leak(Box::default()),

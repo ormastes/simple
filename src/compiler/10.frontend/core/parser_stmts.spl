@@ -71,7 +71,7 @@ use compiler.frontend.core._ParserStmt.match_type_pattern.{parse_match_type_patt
 use compiler.frontend.core.lexer.{lex_pop_indent, lex_enable_forced_indentation, lex_disable_forced_indentation, lex_push_match_arm_column, lex_pop_match_arm_column}
 use compiler.frontend.core.lexer.{lex_mark_current_token_as_generic_close}
 use compiler.core.ast.{expr_get_tag, expr_get_str, expr_get_left, expr_get_args, expr_get_span, expr_set_span}
-use compiler.core.types.{span_is_valid, span_start, span_line, span_col}
+use compiler.core.types.{span_is_valid, span_start, span_end, span_line, span_col}
 use compiler.core.ast.{expr_get_arg_names, expr_call_args_set}
 use compiler.core.ast.{stmt_expr_stmt, stmt_val_decl, stmt_if_val_decl, stmt_lazy_val_decl, stmt_var_decl, stmt_assign_stmt}
 use compiler.core.ast.{stmt_get_expr, stmt_get_name, module_get_path}
@@ -95,7 +95,7 @@ use compiler.core.ast.{elif_new}
 # Refutable let-else divergence check (see parse_refutable_val_else_stmt):
 use compiler.core.ast.{EXPR_RETURN, EXPR_BREAK, EXPR_CONTINUE}
 use compiler.core.ast.{STMT_RETURN, STMT_BREAK, STMT_CONTINUE, STMT_EXPR}
-use compiler.core.ast_stmt.{stmt_get_tag, stmt_get_expr, stmt_set_expr}
+use compiler.core.ast_stmt.{stmt_get_tag, stmt_get_expr, stmt_set_expr, stmt_get_span, stmt_set_span}
 use compiler.core.types.{TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_BOOL, TYPE_VOID, flat_span_new}
 use compiler.core.types.{TYPE_ARRAY_ANY, TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL}
 use compiler.core.types.{is_array_generic_tag}
@@ -1276,7 +1276,18 @@ fn parse_attributed_nested_decl_stmt() -> i64:
     parser_skip_newlines_and_semicolons()
     parse_statement()
 
+# A statement starts at its first token. The branches below give most kinds no
+# span; the ones that do record one keep it.
 fn parse_statement() -> i64:
+    val start = lex_token_start_get()
+    val line = par_line_get()
+    val col = par_col_get()
+    val stmt = parse_statement_unlocated()
+    if stmt >= 0 and stmt_get_span(stmt) == 0:
+        stmt_set_span(stmt, flat_span_new(start, lex_token_start_get(), line, col))
+    stmt
+
+fn parse_statement_unlocated() -> i64:
     var kind = par_kind_get()
     # Opaque declarations/imports may shadow a captured value. Until their
     # actual symbol kind is known, retain the allocation path (partial HOLD).
@@ -1430,7 +1441,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_assign(mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_assign(mleft, rhs_expr, assign_span), 0)
             if kind == 106:
                 # Walrus creates a val binding, and `val match` is reserved
                 # (see parse_val_decl_stmt) -- reject the sugar form too.
@@ -1445,7 +1456,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_compound_assign(60, mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_compound_assign(60, mleft, rhs_expr, assign_span), 0)
             kind = par_kind_get()
             if kind == 102:
                 val op_start = lex_token_start_get()
@@ -1454,7 +1465,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_compound_assign(61, mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_compound_assign(61, mleft, rhs_expr, assign_span), 0)
             kind = par_kind_get()
             if kind == 103:
                 val op_start = lex_token_start_get()
@@ -1463,7 +1474,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_compound_assign(62, mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_compound_assign(62, mleft, rhs_expr, assign_span), 0)
             kind = par_kind_get()
             if kind == 104:
                 val op_start = lex_token_start_get()
@@ -1472,7 +1483,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_compound_assign(63, mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_compound_assign(63, mleft, rhs_expr, assign_span), 0)
             kind = par_kind_get()
             if kind == 105:
                 val op_start = lex_token_start_get()
@@ -1481,7 +1492,7 @@ fn parse_statement() -> i64:
                 parser_advance()
                 val rhs_expr = parse_expr()
                 val assign_span = flat_span_new(op_start, lex_token_start_get(), op_line, op_col)
-                return stmt_expr_stmt(expr_compound_assign(64, mleft, rhs_expr, assign_span), assign_span)
+                return stmt_expr_stmt(expr_compound_assign(64, mleft, rhs_expr, assign_span), 0)
             return stmt_expr_stmt(mleft, 0)
         return parse_match_stmt_tail()
 
@@ -2284,7 +2295,7 @@ fn parse_if_stmt() -> i64:
             if not parser_if_val_pattern_tag_admitted_v1(pattern_tag):
                 parser_error("expected identifier or constructor pattern after if val/var")
             parser_expect(TOK_ASSIGN)
-            val init_expr = parse_expr()
+            val init_expr = parse_bound_value()
             parser_expect(TOK_COLON)
             val then_body = parse_block()
             if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
@@ -2378,6 +2389,18 @@ fn parse_if_stmt() -> i64:
         tail.push(current_stmt)
         ai = ai - 1
     tail[0]
+
+# The value of `if val` / `elif val` / `while val`. A joined condition makes the
+# whole value a truth value, so the name would bind that and not the payload.
+# The span of the right operand ends at the token after it; that is the current
+# token unless parentheses close the value, and those say it is meant.
+fn parse_bound_value() -> i64:
+    val value = parse_expr()
+    if expr_get_tag(value) == EXPR_BINARY and (expr_get_int(value) == TOK_KW_AND or expr_get_int(value) == TOK_KW_OR):
+        if span_end(expr_get_span(expr_get_right(value))) == lex_token_start_get():
+            val at = expr_get_span(value)
+            parser_error_at(span_line(at), span_col(at), "`and` / `or` after the value of `if val` / `while val` binds a truth value, not the payload; write `if val x = a:` and test b inside, or `val hit = a and b`")
+    value
 
 fn parse_for_binding_name() -> text:
     # G26/G40: plain identifiers must preserve their token text; keyword and
@@ -2497,7 +2520,7 @@ fn parse_while_stmt() -> i64:
         if not parser_if_val_pattern_tag_admitted_v1(pattern_tag):
             parser_error("expected identifier or constructor pattern after while val/var")
         parser_expect(100)  # consume =
-        val init_expr = parse_expr()
+        val init_expr = parse_bound_value()
         parser_expect(161)  # consume :
         val body = parse_block()
 
@@ -3168,7 +3191,7 @@ fn parse_if_expr() -> i64:
             if not parser_if_val_pattern_tag_admitted_v1(pattern_tag):
                 parser_error("expected identifier or constructor pattern after if val/var")
             parser_expect(100)
-            init_expr = parse_expr()
+            init_expr = parse_bound_value()
             parser_expect(161)
             val inline_then = par_kind_get() != TOK_NEWLINE
             _ifexpr_block_left_open = false

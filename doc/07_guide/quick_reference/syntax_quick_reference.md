@@ -147,11 +147,17 @@ val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
 
-A `mut` parameter is the caller's place: `r.n = 9` and `r.push(9)` arrive there.
-Replacing the whole parameter (`r = ...`) does not yet arrive in compiled code
-and is the warning `W-MUT-PARAM-REPLACE` (a build prints the first 10 places,
+A `mut` parameter is the caller's place: `r.n = 9` and `r.push(9)` arrive there,
+and so does `r = ...` for a list, a dictionary or a struct. For any other type
+(text, numbers, a class) compiled code changes only the parameter: that is the
+warning `W-MUT-PARAM-REPLACE` (the first 10 places are printed,
 `SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` more); return the value and assign it at the
-call. A list that grows in place (`r += [v]`, `r = r.push(v)`) does arrive. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
+call. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
+`val old = r` before `r = ...` keeps the old list or struct, but shares a
+dictionary, which is the same warning if `old` is read later. A record that can
+contain itself (`struct Node: kids: [Node]`) is replaced only by a value that
+surely does not hold the parameter: literals, constructors, and the parameter's
+own fields and elements. Anything else is the error `E-MUT-PARAM-SELF`.
 
 After transferring an isolated value, read it through its new owner.
 
@@ -536,6 +542,23 @@ unit Byte: i64 in 0..256                         #     exclusive upper bound
 unit Even: i64 where self % 2 == 0               #     non-range predicate
 ```
 
+Operators work on the field, equally in the interpreter and in native code. A
+`newtype` keeps `*` and `/` of two values as a value of its own type.
+
+| operands | operators | result |
+|---|---|---|
+| same unit | `+` `-` | that unit |
+| same unit | `<` `<=` `>` `>=` | bool |
+| two units | `*` `/` | the declared derived unit, else the plain number |
+| unit and number | `u * n`, `n * u`, `u / n` | that unit |
+| anything else (`u + n`, `u < n`, `u % u`, `n / u`) | | refused; use `.value` |
+
+An operator that the type declares for the kind of operand comes first. Only a
+type declared as `unit` or `newtype` has these; a `struct` whose one field is
+`value` has none.
+
+A quotient of two integers must be exact: 7 / 2 stops with SPL-UNIT-002.
+
 Both forms register ONE `where` predicate (the range form is rewritten to
 `lo <= self and self <= hi`) through the refinement registry.
 
@@ -562,7 +585,13 @@ annotation comment of the SFFI scanner is a deprecated alias of `in lo..=hi`.
 val nums = [1, 2, 3, 4, 5]
 val empty: [i64] = []
 val mixed = [1, "two", 3.0]         # Interpreter mode
+val more = nums + [6]               # a new list, nums stays as it is
 ```
+
+`xs = xs + [v]` and `xs += [v]` make a new list, so anyone else who holds the
+old list does not see the change. A loop that also passes `xs` on, or that adds
+to a list of the module, copies the whole list every round; if nobody else uses
+the old list, `xs.push(v)` avoids that.
 
 ### Dictionaries
 
@@ -1309,6 +1338,8 @@ val inc = partial1(add, 1)           # partial1(f, a) → \b: f(a, b)
 (`val j = x`) or drop the pattern; use `T?` + `if val j = x:` when absence is real.
 The same holds for `if val x = e` and `while val x = e` on a plain value
 (`warning[SPL-PAT-001]`, later an error).
+`if val x = a and b:` is refused: the value would be the truth value `a and b`.
+Write `if val x = a:` and test `b` inside.
 `text.index_of` returns `i64` (`-1` on miss), not an Option.
 
 ### Basic Match

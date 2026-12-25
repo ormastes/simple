@@ -282,6 +282,8 @@ impl<'a> MirLowerer<'a> {
         }
         self.lower_marked_stmt(stmt, contract)?;
         self.forget_stale_len_sources(stmt);
+        self.forget_stale_capacity_sources(stmt);
+        self.forget_stale_zero_int_locals(stmt);
         Ok(())
     }
 
@@ -306,6 +308,7 @@ impl<'a> MirLowerer<'a> {
                 ty: declared_ty,
                 value,
             } => {
+                self.record_zero_int_local(*local_index, value.as_ref());
                 if value.as_ref().is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_plain_scalar_join(v)) {
                     self.plain_join_locals.insert(*local_index);
                 }
@@ -918,6 +921,7 @@ impl<'a> MirLowerer<'a> {
                 if let HirExprKind::Local(local_index) = &target.kind {
                     self.record_len_local_source(*local_index, None);
                     self.record_array_capacity_local_source(*local_index, None);
+                    self.record_zero_int_local(*local_index, Some(value));
                 }
                 let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // Todo 878: the plain call (if any) whose result `value` is,
@@ -1270,19 +1274,22 @@ impl<'a> MirLowerer<'a> {
                             index_reg = self.position_of_index(index, index.ty, index_reg)?;
                         }
 
-                        let is_u8_array_set = matches!(
-                            index.ty,
-                            TypeId::I16
-                                | TypeId::I32
-                                | TypeId::I64
-                                | TypeId::U8
-                                | TypeId::U16
-                                | TypeId::U32
-                                | TypeId::U64
-                        ) && self
-                            .type_registry
-                            .and_then(|tr| tr.get(receiver.ty))
-                            .is_some_and(|ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8));
+                        // An `any` value is a tagged word (7 is 56); the typed
+                        // store writes its low byte, so it takes the generic one.
+                        let is_u8_array_set = value.ty != TypeId::ANY
+                            && matches!(
+                                index.ty,
+                                TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                            )
+                            && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
+                                |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8),
+                            );
                         let is_u32_array_set = value.ty == TypeId::U32
                             && matches!(
                                 index.ty,
@@ -2519,6 +2526,8 @@ impl<'a> MirLowerer<'a> {
                 })?;
 
                 // Lower then block
+                let saved_zero_int_locals = self.zero_int_locals.clone();
+                let saved_capacity_sources = self.array_capacity_local_sources.clone();
                 self.set_current_block(then_id)?;
                 self.last_expr_value = saved_last_expr;
                 let defer_depth = self.defer_scope_depth()?;
@@ -2549,6 +2558,8 @@ impl<'a> MirLowerer<'a> {
                 self.finalize_block_jump(merge_id)?;
 
                 // Lower else block
+                self.zero_int_locals = saved_zero_int_locals;
+                self.array_capacity_local_sources = saved_capacity_sources;
                 self.set_current_block(else_id)?;
                 self.last_expr_value = saved_last_expr;
                 if let Some(else_stmts) = else_block {
@@ -5929,9 +5940,7 @@ impl<'a> MirLowerer<'a> {
 
         // Execute body statements
         self.emit_runtime_pool_safepoint()?;
-        for stmt in body {
-            self.lower_stmt(stmt, contract)?;
-        }
+        self.lower_loop_body(body, contract)?;
         self.close_defer_scope(defer_depth, contract)?;
         self.emit_block_array_releases(body)?;
 
@@ -5991,26 +6000,33 @@ impl<'a> MirLowerer<'a> {
         body: &[HirStmt],
         contract: Option<&HirContract>,
     ) -> MirLowerResult<()> {
-        let mut i = 0;
-        while i < body.len() {
-            if let Some((nx, exit_idx)) = self.hoistable_exit_window(&body[i..]) {
-                let mut end = exit_idx + 1;
-                while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
-                    end += 1;
+        self.zero_int_locals.clear();
+        let saved_capacity_sources = std::mem::take(&mut self.array_capacity_local_sources);
+        let result = (|| -> MirLowerResult<()> {
+            let mut i = 0;
+            while i < body.len() {
+                if let Some((nx, exit_idx)) = self.hoistable_exit_window(&body[i..]) {
+                    let mut end = exit_idx + 1;
+                    while end < body[i..].len() && self.is_hoistable_exit_stmt(&body[i + end], nx) {
+                        end += 1;
+                    }
+                    for exit_stmt in &body[i + exit_idx..i + end] {
+                        self.lower_stmt(exit_stmt, contract)?;
+                    }
+                    for stmt in &body[i..i + exit_idx] {
+                        self.lower_stmt(stmt, contract)?;
+                    }
+                    i += end;
+                } else {
+                    self.lower_stmt(&body[i], contract)?;
+                    i += 1;
                 }
-                for exit_stmt in &body[i + exit_idx..i + end] {
-                    self.lower_stmt(exit_stmt, contract)?;
-                }
-                for stmt in &body[i..i + exit_idx] {
-                    self.lower_stmt(stmt, contract)?;
-                }
-                i += end;
-            } else {
-                self.lower_stmt(&body[i], contract)?;
-                i += 1;
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.zero_int_locals.clear();
+        self.array_capacity_local_sources = saved_capacity_sources;
+        result
     }
 
     fn hoistable_exit_window(&self, stmts: &[HirStmt]) -> Option<(usize, usize)> {

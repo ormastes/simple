@@ -751,10 +751,20 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
     if (*arr).is_f64_packed() {
         return f64_store_bits(value);
     }
-    if slot_is_int_like(value) {
-        slot_word(value) as u64
-    } else {
-        value.as_int() as u64
+    int_store_word(value) as u64
+}
+
+/// The word an integer-packed array stores for `value`; a byte array keeps its
+/// low byte. `as_int` decodes every integer except a boxed u64 (2^63 or more),
+/// for which it gives bits of the box's address.
+#[inline]
+fn int_store_word(value: RuntimeValue) -> i64 {
+    if value.is_int() {
+        return value.as_int();
+    }
+    match value.as_heap_u64() {
+        Some(wide) => wide as i64,
+        None => value.as_int(),
     }
 }
 
@@ -2252,7 +2262,7 @@ pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeVa
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add(idx as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add(idx as usize) = int_store_word(value) as u8;
             return true;
         }
         if (*arr).is_u64_packed() {
@@ -2875,6 +2885,13 @@ fn f64_into_words_trap() -> ! {
     std::process::exit(70);
 }
 
+/// An element that is no integer, extended into a packed list of integers.
+fn int_list_extend_trap() -> ! {
+    eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// Entry for compiled code that detects a non-float store into a packed
 /// `[f64]` array itself.
 #[no_mangle]
@@ -3273,7 +3290,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -3351,19 +3368,25 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         if n > src_len {
             return false;
         }
-        let dst_f64 = (*dst_arr).is_f64_packed();
-        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
-            // Exactly one side holds raw doubles: copy element by element
-            // through the generic accessors. A packed destination checks every
-            // source element first, so a non-float leaves it unchanged.
-            // A packed f64 source into a `[u64]` destination is a type error:
-            // no float is converted into an integer word.
-            if !dst_f64 && (*dst_arr).is_u64_packed() {
+        let layout =
+            |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if layout(dst_arr) != layout(src_arr) {
+            // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
+            // or a mapped list tagged values: re-encode element by element, as
+            // the C runtime does. A packed destination checks every element
+            // first, so a refusal leaves it unchanged; it stops the program,
+            // because no caller looks at a `false`.
+            let src_f64 = (*src_arr).is_f64_packed();
+            if src_f64 && (*dst_arr).is_int_word_packed() {
                 f64_into_words_trap();
             }
-            if dst_f64 {
-                for i in 0..n as usize {
+            for i in 0..n as usize {
+                if (*dst_arr).is_f64_packed() {
                     f64_store_bits((*src_arr).element_at(i));
+                } else if ((*dst_arr).is_byte_packed() || (*dst_arr).is_u64_packed())
+                    && !slot_is_int_like((*src_arr).element_at(i))
+                {
+                    int_list_extend_trap();
                 }
             }
             for i in 0..n as usize {
@@ -3373,10 +3396,7 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             }
             return true;
         }
-        if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
-            if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
-                return false;
-            }
+        if (*dst_arr).is_byte_packed() {
             let needed = (*dst_arr).len + n;
             if needed > (*dst_arr).capacity {
                 let old_cap = (*dst_arr).capacity;
@@ -3511,7 +3531,7 @@ pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -7981,6 +8001,33 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
     rt_any_to_int(value)
 }
 
+/// `v as <int>` where `v` is text or `any`. Text must be exactly one character
+/// and gives its code point; other text is the interpreter's type error.
+/// `target` is the width of the integer type, negative for an unsigned one.
+/// Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
+    if value.heap_type() != Some(HeapObjectType::String) {
+        return rt_any_to_int(value);
+    }
+    let (data, len) = (rt_string_data(value), rt_string_len(value));
+    if len > 0 && !data.is_null() {
+        let bytes = unsafe { raw_bytes_slice(data, len) };
+        let mut chars = std::str::from_utf8(bytes).unwrap_or("").chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return c as i64;
+        }
+    }
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "error: semantic: type mismatch: cannot cast str to {}{}",
+        if target < 0 { 'u' } else { 'i' },
+        target.unsigned_abs()
+    );
+    std::process::exit(1);
+}
+
 /// Task #118 canonical `int(text)` semantics: a TOTAL, non-erroring,
 /// leading-numeric-prefix parse — never fails. Skips leading whitespace, an
 /// optional `+`/`-` sign, then reads the longest run of leading ASCII
@@ -9469,6 +9516,30 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
         }
         result
     }
+}
+
+/// `left.concat(right)` where the compiler does not know that `right` is an
+/// array, or knows that the result is a list of floats (`floats != 0`). Another
+/// argument, or a non-float for a list of floats, is a runtime type error;
+/// `rt_array_concat` answers nil for the one and a mixed list for the other.
+#[no_mangle]
+pub extern "C" fn rt_array_concat_checked(left: RuntimeValue, right: RuntimeValue, floats: i64) -> RuntimeValue {
+    let (Some(a), Some(b)) = (
+        get_typed_ptr_packed::<RuntimeArray>(left, HeapObjectType::Array),
+        get_typed_ptr_packed::<RuntimeArray>(right, HeapObjectType::Array),
+    ) else {
+        eprintln!("Runtime error: array concat expects an array argument.");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(70);
+    };
+    unsafe {
+        if (floats != 0 || (*a).is_f64_packed()) && !(*b).is_f64_packed() {
+            for i in 0..(*b).len as usize {
+                f64_store_bits((*b).element_at(i));
+            }
+        }
+    }
+    rt_array_concat(left, right)
 }
 
 /// Create a shallow copy of an array
