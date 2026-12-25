@@ -817,7 +817,7 @@ fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> b
     match keyword {
         Some("fn" | "val" | "var" | "let" | "const") => indent == 0,
         Some("use" | "import" | "from") => true,
-        Some("export") => declaration.contains(" from "),
+        Some("export") => declaration.contains(" from ") || declaration.contains("export use "),
         _ => false,
     }
 }

@@ -1,0 +1,87 @@
+#!/bin/sh
+# Kills a server before every system call of a fold that changes a file or syncs
+# one, starts it again and compares every confirmed row; and counts the syncs.
+#
+#   fold_kill.shs <native binary of test/03_system/ssod/fold_kill_native.spl>
+#
+# A kill leaves what was written in the memory of the kernel, so the syncs are not
+# tested by it: their order is compared with the one that authority_db_v1.spl gives
+# reasons for, and ssod_kill_spec has the states that a power failure adds.
+# Linux only: strace stops the program (as a parent it needs no right for that).
+set -u; umask 022
+bin=${1:-}; [ -x "$bin" ] || { echo "ERROR — nothing was checked (usage: fold_kill.shs <native program>)"; exit 2; }
+command -v strace >/dev/null || { echo "ERROR — nothing was checked (strace is missing)"; exit 2; }
+work=$(mktemp -d) || exit 2; trap 'rm -rf "$work"' EXIT
+checked=0; failed=0
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+calls='?open,openat,write,pwrite64,ftruncate,fsync,fdatasync,?rename,renameat,?renameat2,?unlink,unlinkat,?chmod,fchmod,fchmodat'
+
+# The calls of one whole run, each as "<name> <how many of that name so far> <line>".
+trace() { # trace <held|files> <output> [strace options]
+    how=$1; out=$2; shift 2; rm -rf "$work/state"
+    strace -f -y -s 12 -e trace="$calls" "$@" -o "$work/raw" "$bin" fold "$work/state" "$how" >"$work/log" 2>&1; rc=$?
+    # strace counts for each thread, so this does too.
+    awk '{ t = $1; sub(/^[0-9]+ +/, ""); n = $0; sub(/\(.*/, "", n); if (n !~ /^[a-z0-9_]+$/) next; print n, ++c[t, n], $0 }' "$work/raw" >"$out"
+}
+# Only those between the two printed lines.
+inside() { awk '/"fold begins/ { on = 1; next } /"fold ended/ { on = 0 } on' "$1"; }
+name_of() { sed "s#$work/state/##g; s#$work/state#DIR#g"; }
+
+for how in held files; do
+    trace $how "$work/all"
+    [ $rc -eq 0 ] && grep -q 'fold ended' "$work/log"; item $? "$how: a fold without a kill" "rc=$rc"
+    inside "$work/all" | name_of >"$work/fold"
+    # What changes a file or makes it durable, in its order. Names of temporary files without their numbers.
+    order=$(awk '
+        $1 ~ /sync$/ { f = $0; sub(/^[^<]*</, "", f); sub(/>.*/, "", f); sub(/\.tmp\..*/, ".tmp", f); sub(/\/$/, "", f); printf "sync:%s ", f }
+        { gsub(/\.secret-[A-Za-z0-9]+/, ".secret-N") }
+        $1 ~ /^rename/ && / = 0/ { n = split($0, q, "\""); a = q[2]; sub(/\.tmp\..*/, ".tmp", a); printf "rename:%s>%s ", a, q[4] }
+        $1 ~ /^unlink/ && / = 0/ { split($0, q, "\""); printf "delete:%s ", q[2] }' "$work/fold")
+    want='sync:authority.db.fold.tmp rename:authority.db.fold.tmp>authority.db.fold sync:DIR sync:authority.db.tmp rename:authority.db.tmp>authority.db sync:DIR delete:authority.db.wal rename:.secret-N/file>authority.db.wal delete:.secret-N sync:authority.db.wal sync:DIR delete:authority.db.fold '
+    [ "$order" = "$want" ]; item $? "$how: the steps are those that the code gives reasons for" "$order"
+    syncs=$(awk '$1 ~ /sync$/' "$work/fold" | wc -l)
+    [ "$syncs" -gt 0 ] && [ "$syncs" -le 6 ]; item $? "$how: at most 6 syncs" "$syncs"
+
+    # SIGKILL as each call begins: it is not carried out any more.
+    awk '$1 !~ /^open/ || /O_CREAT/ { print $1, $2 }' "$work/fold" >"$work/points"
+    points=0; bad=0; open=0
+    while read -r call number; do
+        trace $how "$work/killed" -e inject="$call:signal=KILL:when=$number"
+        points=$((points + 1))
+        if [ $rc -ne 137 ] || ! grep -q 'fold begins' "$work/log" || grep -q 'fold ended' "$work/log"; then
+            echo "     $how, $call $number: not killed in the fold (rc=$rc)"; bad=$((bad + 1)); continue
+        fi
+        # The image and the log under their own names.
+        loose=$(find "$work/state" -name 'authority.db*' ! -name '*.tmp.*' ! -name '*.fold*' ! -name '*.lock' ! -perm 600)
+        [ -z "$loose" ] || { echo "     $how, killed before $call $number: open to others: $loose"; open=$((open + 1)); }
+        if ! "$bin" check "$work/state" >"$work/found" 2>&1; then
+            echo "     $how, killed before $call $number: $(tail -1 "$work/found")"; bad=$((bad + 1))
+        fi
+    done <"$work/points"
+    [ $points -ge 12 ] && [ $bad -eq 0 ]; item $? "$how: every confirmed change is there after a kill at each step" "$points steps, $bad bad"
+    [ $points -ge 12 ] && [ $open -eq 0 ]; item $? "$how: image and log are only for their owner at each step" "$points steps, $open open"
+done
+
+# The controls: the check notices one row less, and a log that is lost.
+trace held "$work/all"; "$bin" check "$work/state" >/dev/null 2>&1; item $? "the check passes after a whole fold" "rc=$?"
+sed -i 's/digest 29/digest 28/' "$work/state/expected"
+"$bin" check "$work/state" >"$work/found" 2>&1; r=$?; [ $r -ne 0 ]; item $? "control: a row that differs is noticed" "rc=$r"
+trace held "$work/all"; rm "$work/state/authority.db.wal"
+"$bin" check "$work/state" >"$work/found" 2>&1; r=$?; [ $r -ne 0 ]; item $? "control: a lost log is noticed" "rc=$r"
+
+# A database file that is a mount of its own refuses the rename, and the writer then
+# overwrites it. A start must refuse that, also the next one, which has nothing to fold.
+trace held "$work/all"
+strace -f -s 200 -e trace="$calls" -o "$work/raw" "$bin" check "$work/state" >/dev/null 2>&1
+at=$(awk '{ t = $1; sub(/^[0-9]+ +/, ""); n = $0; sub(/\(.*/, "", n); if (n !~ /^[a-z0-9_]+$/) next; ++c[t, n]
+    if (n ~ /^rename/ && /tmp/ && /\/authority\.db"[^"]*$/) { print n ":error=EBUSY:when=" c[t, n]; exit } }' "$work/raw")
+trace held "$work/all"
+strace -f -e trace="$calls" -e inject="$at" -o "$work/raw" "$bin" check "$work/state" >"$work/found" 2>&1; r=$?
+[ -n "$at" ] && [ $r -ne 0 ] && grep -q SSOD_STORE_IN_PLACE "$work/found"; item $? "a start that had to overwrite the image refuses" "$at rc=$r"
+"$bin" check "$work/state" >"$work/found" 2>&1; r=$?
+[ $r -ne 0 ] && grep -q SSOD_STORE_IN_PLACE "$work/found"; item $? "and so does the next one" "rc=$r"
+rm -f "$work/state/authority.db.in-place"; "$bin" check "$work/state" >"$work/found" 2>&1; r=$?
+item $r "without the note it has every confirmed change" "rc=$r"
+
+if [ $failed -eq 0 ]; then echo "PASS — $checked item(s) checked"; exit 0; fi
+echo "FAIL — $failed of $checked item(s)"; exit 1

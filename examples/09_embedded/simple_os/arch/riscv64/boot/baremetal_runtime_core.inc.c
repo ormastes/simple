@@ -3108,17 +3108,6 @@ int64_t rt_array_new_with_cap_u64(int64_t cap) { return (int64_t)rt_array_new_wi
 
 int64_t rt_array_is_byte_packed(int64_t a) { (void)a; return 0; }
 
-int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
-{
-    RuntimeArray *a = simpleos_as_array(dst);
-    if (!a || off < 0 || count < 0) return -1;
-    if (count == 0) return 0;
-    if ((uint64_t)off + (uint64_t)count > a->len) return -1;
-    RuntimeValue *items = runtime_array_items(a);
-    for (int64_t i = 0; i < count; i++) items[off + i] = value;
-    return 0;
-}
-
 int8_t rt_typed_words_u32_set(int64_t a, int64_t idx, int64_t value)
 {
     RuntimeArray *arr = simpleos_as_array(a);

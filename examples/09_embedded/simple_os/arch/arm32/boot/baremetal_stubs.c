@@ -126,13 +126,6 @@ typedef struct {
     char       data[];
 } RuntimeString;
 
-typedef struct {
-    HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
-} RuntimeArray;
-
 #define HEAP_STRING 1
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
@@ -149,13 +142,19 @@ typedef struct {
 static char   _heap[64 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    __asm__ volatile("cpsid if");
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for(;;) __asm__ volatile("wfi");
+}
+
 void *malloc(size_t sz)
 {
+    if (sz > sizeof(_heap) - 15U) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) __asm__ volatile("wfe");
-    }
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -173,34 +172,32 @@ void *realloc(void *p, size_t sz)
     return n;
 }
 
+#define ARRAY_CAPACITY(value) DECODE_INT(value)
+#define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+#include "../../common/boot/baremetal_arrays.h"
+
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
     return p;
 }
 
+/* The plain address of a new object, 0 when `sz` is 0. Compiled code stores the fields
+ * through it as it is. `sz` is plain too. */
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    return ENCODE_PTR(p);
+    if (sz == 0) return 0;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
+    void *p = malloc((size_t)sz);
+    __builtin_memset(p, 0, (size_t)sz);
+    return (RuntimeValue)(uintptr_t)p;
 }
 
-RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
-{
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    __builtin_memset(p, 0, bytes);
-    return ENCODE_PTR(p);
-}
+RuntimeValue rt_alloc_zeroed(RuntimeValue sz) { return rt_alloc(sz); }
 
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
@@ -892,57 +889,13 @@ S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 
-RuntimeValue rt_array_new(RuntimeValue cap_val)
-{
-    int32_t cap = DECODE_INT(cap_val);
-    if (cap <= 0) cap = 64;
-    if (cap < 64) cap = 64;
-    if (cap > 0x100000) cap = 0x100000;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = (uint32_t)cap;
-    for (int32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
-    return ENCODE_PTR(a);
-}
-
 RuntimeValue rt_array_new_with_cap(RuntimeValue cap_val)
 {
     int32_t cap = (int32_t)DECODE_INT(cap_val);
-    if (cap <= 0) cap = 1;
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
+    if (cap == 0) cap = 1;
     if (cap > 0x100000) cap = 0x100000;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = (uint32_t)cap;
-    for (int32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
-    return ENCODE_PTR(a);
-}
-
-RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val)
-{
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    if (a->len >= a->cap) {
-        uint32_t old_cap = a->cap;
-        uint32_t new_cap = old_cap ? old_cap * 2 : 64;
-        size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
-        RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
-        if (!grown) return ENCODE_PTR(a);
-        grown->hdr.size = (uint32_t)new_size;
-        grown->cap = new_cap;
-        for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
-        a = grown;
-    }
-    a->items[a->len++] = val;
-    return ENCODE_PTR(a);
+    return ENCODE_PTR(array_new((uint32_t)cap));
 }
 
 RuntimeValue rt_array_pop(RuntimeValue arr)
@@ -979,14 +932,6 @@ RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
     return val;
 }
 
-RuntimeValue rt_array_len(RuntimeValue arr)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
-    return (RuntimeValue)a->len;
-}
-
 RuntimeValue rt_string_chars(RuntimeValue str)
 {
     RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : (RuntimeString *)0;
@@ -1005,7 +950,6 @@ RuntimeValue rt_string_chars(RuntimeValue str)
 }
 
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
-S2(rt_array_last_index_of) S2(rt_array_remove) S3(rt_array_insert)
 S1(rt_array_reverse) S1(rt_array_sort) S2(rt_array_sort_by)
 S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
@@ -1360,13 +1304,8 @@ RuntimeValue rt_dma_bytes_to_array(RuntimeValue addr, RuntimeValue len_val)
     uint32_t len = (uint32_t)len_val;
     if (len == 0 || len > 0x100000) len = 64;
     arm32_invalidate_dcache_range((uint32_t)(uintptr_t)src, len);
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
+    RuntimeArray *a = array_new(len);
     a->len = len;
-    a->cap = len;
     for (uint32_t i = 0; i < len; i++) {
         a->items[i] = ENCODE_INT(src[i]);
     }
@@ -1526,13 +1465,7 @@ RuntimeValue rt_arm_virtio_blk_read_prefix(RuntimeValue first_lba_val, RuntimeVa
     uint32_t first_lba = (uint32_t)first_lba_val;
     uint32_t size = (uint32_t)size_val;
     if (size == 0U || size > 0x100000U) return rt_array_new(64);
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)size * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = size;
-    a->cap = size;
+    RuntimeArray *a = array_new(size);
     uint32_t copied = 0;
     uint32_t sector = 0;
     while (copied < size) {
@@ -1904,9 +1837,9 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
     return -1;
 }
 
-/* Self-hosted compilers call this for `.slice` on a list. release/1.0.0 arm32
- * still uses inline RuntimeValue items[] rather than common/boot/baremetal_arrays.h,
- * so reuse arm32_array_of() and copy into a fresh rt_array_new_with_cap() array. */
+/* Self-hosted compilers call this for `.slice` on a list or string.
+ * Reuse arm32_array_of() so plain heap pointers are accepted too, and copy
+ * into a fresh rt_array_new_with_cap() array using common/boot/baremetal_arrays.h. */
 RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
     if (IS_HEAP(value)) {
@@ -2001,15 +1934,10 @@ RuntimeValue rt_string_join(RuntimeValue parts, RuntimeValue sep)
 
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
-    int32_t len = arm32_raw_or_encoded_int(len_rv);
-    if (len < 0) len = 0;
-    RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
+    int64_t len = IS_INT(len_rv) ? DECODE_INT(len_rv) : (int64_t)len_rv;
+    if (len < 0 || (uint64_t)len > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
+    RuntimeArray *a = array_new((uint32_t)len);
     a->len = (uint32_t)len;
-    a->cap = (uint32_t)len;
-    for (uint32_t i = 0; i < (uint32_t)len; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
 }
 
@@ -2033,10 +1961,7 @@ RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue v
 }
 
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) { return rt_array_new(capacity); }
-/* FAM push-return ABI (Target::array_push_returns_header): the typed pushes
- * return the possibly realloc-moved array header, exactly like rt_array_push,
- * so compiled push loops can rebind the post-grow value. The canonical hosted
- * runtime keeps the bool-success, stable-header ABI instead. */
+/* The typed pushes return the array, like rt_array_push. */
 RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 {
     return rt_array_push(array, ENCODE_INT(((uint32_t)value) & 0xFF));
