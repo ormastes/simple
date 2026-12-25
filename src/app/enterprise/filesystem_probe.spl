@@ -1,17 +1,19 @@
 # A single-writer filesystem probe for the host runtime and SimpleOS userland.
 use std.sffi.cli_args.{cli_get_args}
+use std.sffi.io.{file_size}
 
+@unsafe(reason: "writes the whole file; false means it failed", capabilities: [ffi])
 extern fn rt_file_atomic_write(path: text, content: text) -> bool
-extern fn rt_file_size(path: text) -> i64
+@unsafe(reason: "reads a range as UTF-8 text; nil means it failed", capabilities: [ffi])
 extern fn rt_file_read_text_at_checked(path: text, offset: i64, size: i64) -> text?
 
 fn filesystem_probe_verify(path: text, payload: text) -> text:
-    val size = rt_file_size(path)
+    val size = file_size(path)
     if size < 0:
         return "read failed"
     if size != payload.len().to_i64():
         return "size mismatch"
-    val contents = rt_file_read_text_at_checked(path, 0, size)
+    val contents = unsafe(capabilities: [ffi]): rt_file_read_text_at_checked(path, 0, size)
     if val actual = contents:
         if actual == payload:
             return ""
@@ -22,7 +24,8 @@ fn filesystem_probe_run(operation: text, path: text, payload: text) -> text:
     if path == "" or payload == "" or payload.len() > 4096:
         return "expected a path and a payload of 1 to 4096 bytes"
     if operation == "write":
-        if not rt_file_atomic_write(path, payload):
+        val written = unsafe(capabilities: [ffi]): rt_file_atomic_write(path, payload)
+        if not written:
             return "write failed"
     elif operation != "verify":
         return "expected write or verify"
