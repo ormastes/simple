@@ -1,5 +1,6 @@
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_operator_reads_value_v1, hir_option_method_name_v1}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1}
 use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
@@ -8976,7 +8977,8 @@ impl MirLowering:
                 case _: ()
         # `idg(n) as f64` casts the scalar the call bound `T` to: read as a
         # word of unknown kind, a u64 above the i64 range was negative.
-        var operand_local = self.decode_scalar_call_arm_v1(self.lower_expr(operand), [], None, true)
+        val read_operand = if self.is_plain_accessor_place_v1(target): self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
+        var operand_local = self.decode_scalar_call_arm_v1(read_operand, [], None, true)
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
         # scalar cast of it drops the trait type and the next method call
@@ -9758,6 +9760,9 @@ impl MirLowering:
                     # An absent operand stops here: its nil word is no number.
                     left_local = self.option_scalar_payload_via(left_local, "rt_unwrap_or_trap")
                     right_local = self.option_scalar_payload_via(right_local, "rt_unwrap_or_trap")
+                    if hir_operator_reads_value_v1(op):
+                        left_local = self.open_operand_v1(left, left_local)
+                        right_local = self.open_operand_v1(right, right_local)
                     # Erased generic `T` (or Any) operand against a raw
                     # scalar: decode the tagged word to the scalar's MIR type
                     # first. `ident(5) + 1` otherwise computes on `5 << 3`
@@ -11071,7 +11076,7 @@ impl MirLowering:
                 val bad_if = b_bad_if.new_temp(MirType.unit())
                 self.builder = b_bad_if
                 return bad_if
-            val expected_if_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None)
+            val expected_if_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None) ?? self.option_join_of_v1(expr_value)
             return self.lower_if(if_cond, if_then, if_else, expected_if_type)
         # IfChain is intentionally decoded before pattern dispatch.  Its tuple
         # payload contains an array of value aggregates, and staged native
@@ -11091,7 +11096,7 @@ impl MirLowering:
             while if_chain_index < if_chain_arms.len():
                 val if_chain_arm = if_chain_arms[if_chain_index]
                 if_chain_index = if_chain_index + 1
-            val expected_if_chain_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None)
+            val expected_if_chain_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None) ?? self.option_join_of_v1(expr_value)
             return self.lower_if_chain(if_chain_arms, if_chain_else, expected_if_chain_type)
         val field_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.Field(nil_expr, "", None))
         if expr_disc == field_disc:
@@ -11848,8 +11853,10 @@ impl MirLowering:
                         self.object_temp_suppress = true
                     var operand_local = if is_logical_not:
                         self.lower_cond_operand(operand)
+                    elif op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.Neg) or op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.BitNot):
+                        self.lower_plain_operand_v1(self.number_of_option_v1(operand))
                     else:
-                        self.lower_expr(operand)
+                        self.lower_plain_operand_v1(operand)
                     self.object_temp_suppress = saved_temp_suppress
                     # `-idt(n)` / `~idt(n)`: the operand is the tagged result of
                     # a generic call that bound `T` to a scalar; negate the
@@ -11901,10 +11908,10 @@ impl MirLowering:
                     unary_result
 
             case If(cond, then_, else_):
-                val expected_if_type: HirType? = mir_expected_join_type_v1(if expr.has_type_ and expr.type_ != None: expr.type_ else: None)
+                val expected_if_type: HirType? = mir_expected_join_type_v1(if expr.has_type_ and expr.type_ != None: expr.type_ else: None) ?? self.option_join_of_v1(expr)
                 self.lower_if(cond, then_, else_, expected_if_type)
             case IfChain(arms, else_):
-                val expected_if_chain_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None)
+                val expected_if_chain_type: HirType? = mir_expected_join_type_v1(if expr_value.has_type_ and expr_value.type_ != None: expr_value.type_ else: None) ?? self.option_join_of_v1(expr_value)
                 self.lower_if_chain(arms, else_, expected_if_chain_type)
 
             case MethodCall(receiver, method, args, resolution):
@@ -11923,9 +11930,17 @@ impl MirLowering:
                 # calls retain their MethodResolution, while unresolved static
                 # calls use lower_method_call's conservative unique-symbol
                 # recovery until HIR carries explicit scalar owner metadata.
+                # `xs.min().floor()`: a method of the element (decision 21).
+                val element_site = if hir_option_method_name_v1(method): "" else: array_accessor_site_of_v1(receiver)
+                # An arm beside a plain value (hir_open_accessors_v1).
+                val arm_site = if expr.implicit_option_binding: array_accessor_site_of_v1(expr) else: ""
+                if element_site != "": self.accessor_plain_sites[element_site] = true
+                if arm_site != "": self.accessor_plain_sites[arm_site] = true
                 val method_result = self.lower_method_call(
                     receiver, method, args, resolution,
                     "", -1, expr.bracket_slice)
+                if element_site != "": self.accessor_plain_sites.remove(element_site)
+                if arm_site != "": self.accessor_plain_sites.remove(arm_site)
                 if self.object_lend_expected.len() > 0:
                     self.confirm_object_method_lends_v1(receiver, args, resolution)
                 val final_method_result = self.finish_erased_generic_method_call_v1(
@@ -11935,7 +11950,9 @@ impl MirLowering:
                 final_method_result
 
             case ArrayLit(elements, slot_element):
-                self.lower_array_lit(elements, None, slot_element)
+                if slot_element.is_some(): return self.lower_array_lit(elements, None, slot_element)
+                val option_slot = self.option_element_of_v1(elements)
+                self.lower_array_lit(self.elements_for_option_slot_v1(elements, option_slot), None, option_slot)
 
             case ArrayRepeat(value, count, slot_element):
                 self.lower_array_repeat(value, count, slot_element)
@@ -13158,7 +13175,7 @@ impl MirLowering:
                 self.lower_nograd_block(body)
 
             case Range(start, end, inclusive, step):
-                self.lower_range(start, end, inclusive, step)
+                self.lower_range(self.number_of_bound_v1(start), self.number_of_bound_v1(end), inclusive, self.number_of_bound_v1(step))
 
             # Async/Await expressions
             case Await(future_expr):
@@ -13341,7 +13358,7 @@ impl MirLowering:
                 self.lower_enum_lit(type_, variant, payload)
 
             case MatchCase(scrutinee, arms):
-                val expected_match_type: HirType? = mir_expected_join_type_v1(if expr.has_type_ and expr.type_ != None: expr.type_ else: None)
+                val expected_match_type: HirType? = mir_expected_join_type_v1(if expr.has_type_ and expr.type_ != None: expr.type_ else: None) ?? self.option_join_of_v1(expr)
                 self.lower_match_case(scrutinee, arms, expected_match_type)
 
             # ----------------------------------------------------------------

@@ -21,9 +21,10 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
-use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option, interp_absent}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
+use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_read_accessor, interp_read_option, interp_absent}
+use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
@@ -260,18 +261,28 @@ fn _interp_sum_values(elements: [Value], span: Span) -> Result<Value, BackendErr
         return Ok(backend_value_float_v1(fsum))
     Ok(backend_value_int_v1(isum))
 
-fn _interp_minmax_value(elements: [Value], find_max: bool) -> Value:
+fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+    """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
+    is a negative `Value.Int`: `unsigned` orders it as a u64."""
     if elements.len() == 0:
-        return Value.Nil
+        return Ok(backend_value_option_v1(None))
+    match elements[0]:
+        case Value.Int(_) | Value.Float(_) | Value.String(_): ()
+        case _: return Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+    val find_max = method == "max"
     var best = elements[0]
     var i = 1
     while i < elements.len():
         val cur = elements[i]
-        val better = if find_max: _interp_value_lt(best, cur) else: _interp_value_lt(cur, best)
+        val low = if find_max: best else: cur
+        val high = if find_max: cur else: best
+        val better = match (low, high):
+            case (Value.Int(l), Value.Int(h)): interp_mixed_order(l, unsigned, h, unsigned) < 0
+            case _: _interp_value_lt(low, high)
         if better:
             best = cur
         i = i + 1
-    best
+    Ok(interp_read_option(best))
 
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
@@ -1282,11 +1293,11 @@ impl InterpreterBackendImpl:
     fn eval_for_bounded_range(var_: SymbolId, start: HirExpr, end: HirExpr, inclusive: bool, step: HirExpr?, body: HirBlock, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Stream a bounded integer range in `for` without materializing `[Value]`."""
         val name = resolve_sym_name(var_, ctx)
-        val lo = self.eval_expr(start, ctx)?
-        val hi = self.eval_expr(end, ctx)?
+        val lo = interp_open_number(interp_open_accessor(start, self.eval_expr(start, ctx)?, ctx)?, start.span)?
+        val hi = interp_open_number(interp_open_accessor(end, self.eval_expr(end, ctx)?, ctx)?, end.span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1336,11 +1347,11 @@ impl InterpreterBackendImpl:
         # Ranges outside `for` (e.g. list comprehensions) materialize as an int array.
         if not start.? or not end.?:
             return Err(BackendError.not_implemented("open-ended range"))
-        val lo = self.eval_expr(start.unwrap(), ctx)?
-        val hi = self.eval_expr(end.unwrap(), ctx)?
+        val lo = interp_open_number(interp_open_accessor(start.unwrap(), self.eval_expr(start.unwrap(), ctx)?, ctx)?, span)?
+        val hi = interp_open_number(interp_open_accessor(end.unwrap(), self.eval_expr(end.unwrap(), ctx)?, ctx)?, span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1574,6 +1585,8 @@ impl InterpreterBackendImpl:
         val raw_recv = self.eval_expr(receiver, ctx)?
         var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
+            # `xs.min().floor()`: a method of the element (decision 21).
+            case Value.Option(_): (if hir_option_method_name_v1(method_name): raw_recv else: interp_open_scalar(interp_open_accessor(receiver, raw_recv, ctx)?))
             case _: raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
         val n_args = args.len()
@@ -2086,10 +2099,12 @@ impl InterpreterBackendImpl:
                             return _interp_sum_values(elements, span)
                     case "min":
                         if a.len() == 0:
-                            return Ok(_interp_minmax_value(elements, false))
+                            ctx.env.mark_array_accessor("min")
+                            return _interp_minmax_value(elements, method_name, self.elements_are_unsigned(receiver, ctx), span)
                     case "max":
                         if a.len() == 0:
-                            return Ok(_interp_minmax_value(elements, true))
+                            ctx.env.mark_array_accessor("max")
+                            return _interp_minmax_value(elements, method_name, self.elements_are_unsigned(receiver, ctx), span)
                     case "all_truthy":
                         if a.len() == 0:
                             for el in elements:
@@ -2194,11 +2209,15 @@ impl InterpreterBackendImpl:
                                 if hit.is_some():
                                     return Ok(hit.unwrap())
                                 return Ok(a[1])
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
                             val hk: text? = backend_dict_key_encode_v1(a[0])
                             if hk.is_some():
                                 return Ok(backend_value_bool_v1(entries.has(hk.unwrap())))
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case _: ()
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.
@@ -2434,6 +2453,18 @@ impl InterpreterBackendImpl:
                         selected = Some((candidate, candidate_owner))
         selected
 
+    fn elements_are_unsigned(receiver: HirExpr, ctx: EvalContext) -> bool:
+        """Whether the declared element type of an array expression is unsigned."""
+        val held = if receiver.has_type_: Some(receiver.type_) else: self.resolve_assign_slot_type(receiver, ctx)
+        if val array_type = held:
+            match array_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Int(_, signed): return not signed
+                        case _: ()
+                case _: ()
+        false
+
     fn eval_desugared_plus_merge(receiver: HirExpr, recv: Value, addend: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`x.__plus_merge__(y)` is collection_desugar's Pattern B spelling of
         `x = x + y` (the frontend has no types, so it cannot tell an array
@@ -2444,7 +2475,9 @@ impl InterpreterBackendImpl:
         field or index) and return it. Mirrors MIR lower_desugared_plus_merge_v1.
         A Dict receiver has no `+` and fails as `invalid operands for +`.
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
-        val other = self.eval_expr(addend, ctx)?
+        if interp_is_option(recv):
+            return self.eval_desugared_plus_merge(receiver, interp_open_operand(recv, span)?, addend, ctx, span)
+        val other = interp_open_operand(self.eval_expr(addend, ctx)?, addend.span)?
         var add_owner = ""
         match recv:
             case Value.Object(ov): add_owner = ctx.env.store.class_name_of(ov.handle)
