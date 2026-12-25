@@ -91,6 +91,13 @@ fn interp_open_present(v: Value, span: Span) -> Result<Value, BackendError>:
                 return Err(BackendError.runtime_error("unwrap of None", Some(span)))
             Ok(interp_present_inner(v))
 
+fn enum_pattern_takes_present_v1(pattern_type: HirType, variant: text) -> bool:
+    """`Some(..)` that names its `T?`: a present value stands there without a Some."""
+    if variant != "Some": return false
+    match pattern_type.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
     match v:
@@ -971,12 +978,13 @@ impl InterpreterBackendImpl:
             case _: false
 
     fn enum_pattern_binds(pat_type: HirType, variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
+        val present_pattern = enum_pattern_takes_present_v1(pat_type, variant)
         val pat_name = if variant == "Some": interp_hir_type_name(pat_type, ctx) else: ""
         val bare_some = variant == "Some" and (pat_name == "" or pat_name == "Option") and match value:
             case Value.Nil | Value.Option(_) | Value.Result(_, _): false
             case Value.Enum(_t, vn, _): vn != "Some" and vn != "None"
             case _: true
-        if not self.enum_pattern_head_matches(variant, value) and not bare_some:
+        if not present_pattern and not self.enum_pattern_head_matches(variant, value) and not bare_some:
             return Ok(false)
         if not payload.?:
             match value:
@@ -1000,6 +1008,9 @@ impl InterpreterBackendImpl:
                     for f in struct_fields:
                         val fp: HirPattern = f[1]
                         sub.push(fp)
+        if present_pattern:
+            if interp_absent(value): return Ok(false)
+            return self.payload_binds(sub, [interp_present_inner(value)], ctx, span)
         match value:
             case Value.Option(inner):
                 if variant == "None":
