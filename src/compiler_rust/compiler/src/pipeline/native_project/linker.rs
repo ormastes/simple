@@ -290,7 +290,23 @@ pub(super) fn is_boot_c_translation_unit(path: &Path) -> bool {
     // The core has an .inc.c name for historical reasons but is still compiled
     // directly and owns definitions not supplied by any wrapper TU. Keep that
     // exception until a real .c owner includes it.
-    !name.ends_with(".inc.c") || name == "baremetal_runtime_core.inc.c"
+    // up2_dci_uefi_loader.c is a UEFI program with its own builder
+    // (scripts/os/build-up2-dci-uefi-loader.shs), never a kernel object.
+    (!name.ends_with(".inc.c") || name == "baremetal_runtime_core.inc.c") && name != "up2_dci_uefi_loader.c"
+}
+
+/// Linking without a boot source would let a stub that returns 0 stand in for
+/// each of its functions, so the build stops instead.
+pub(super) fn refuse_failed_boot_sources(failed: &[PathBuf]) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = failed.iter().map(|path| path.display().to_string()).collect();
+    Err(format!(
+        "{} boot source file(s) failed to compile: {}",
+        names.len(),
+        names.join(", ")
+    ))
 }
 
 pub(super) fn minimal_boot_source_allowed(stem: &str, ssh_live_boot: bool) -> bool {
@@ -3566,7 +3582,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
         }
 
         let mut boot_objects: Vec<PathBuf> = Vec::new();
-        let mut boot_compile_failures: usize = 0;
+        let mut failed_boot_sources: Vec<PathBuf> = Vec::new();
         if let Some(ref entry) = self.entry_file {
             let skip_boot_autodiscovery = cross_target.arch == simple_common::target::TargetArch::Riscv64
                 && entry
@@ -3657,7 +3673,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                     }
                                 }
                                 if !assembled {
-                                    boot_compile_failures += 1;
+                                    failed_boot_sources.push(path.clone());
                                     let tail: String = last_stderr
                                         .lines()
                                         .rev()
@@ -3776,7 +3792,7 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                 }
                             }
                             if !compiled {
-                                boot_compile_failures += 1;
+                                failed_boot_sources.push(path.clone());
                                 let tail: String = last_stderr
                                     .lines()
                                     .rev()
@@ -3796,18 +3812,9 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                         }
                     }
                 }
-                if boot_compile_failures > 0 {
-                    eprintln!(
-                        "  WARNING: {} boot source file(s) failed to compile; resulting ELF may have undefined refs",
-                        boot_compile_failures
-                    );
-                }
+                refuse_failed_boot_sources(&failed_boot_sources)?;
                 if debug_boot_sources {
-                    eprintln!(
-                        "  Boot objects: {} files ({} compile failures)",
-                        boot_objects.len(),
-                        boot_compile_failures
-                    );
+                    eprintln!("  Boot objects: {} files", boot_objects.len());
                 }
             }
         }

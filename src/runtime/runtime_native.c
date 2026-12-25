@@ -14215,7 +14215,7 @@ int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else {
@@ -14242,7 +14242,7 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
         if (!rt_core_array_reserve_ptr(array, array->len + 1)) return 0;
     }
     if (flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[array->len++] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+        ((uint8_t*)array->data)[array->len++] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
     } else if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[array->len++] = f64_val;
     } else {

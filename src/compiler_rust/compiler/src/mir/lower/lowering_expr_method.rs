@@ -3046,13 +3046,25 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Array merge/concat/extend: in-place append the other array's elements
+        // Array concat answers a new array and leaves its receiver alone, like `+`.
+        if method == "concat" && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name("rt_array_concat"),
+                    args: vec![receiver_reg, arg_regs[0]],
+                });
+                dest
+            });
+        }
+
+        // Array merge/extend: in-place append the other array's elements
         // (mirrors codegen's `("Array","merge")` arm — rt_array_len + extend).
         // Without this the call falls through to a static `Array.merge` symbol
         // call → rt_function_not_found at runtime. Latent in the compiled path;
         // exposed when adaa700d4e5 routed `run` through JIT/compiled by default.
-        // Gated on receiver_is_array so String.concat is unaffected.
-        if matches!(method, "merge" | "concat" | "extend")
+        if matches!(method, "merge" | "extend")
             && args.len() == 1
             && self.receiver_is_array(receiver, receiver_local_ty)
         {
