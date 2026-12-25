@@ -25,7 +25,7 @@ Denial mapping (CommandResult.reason -> HTTP):
   replay both return the recorded result with 200.
 """
 
-use std.common.string_core.{char_code, char_from_code}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.http_server.types.{HttpResponse, HttpStatus}
 use std.nogc_sync_mut.http_server.response.{with_default_security_headers}
 
@@ -38,9 +38,8 @@ fn esc(s: text) -> text:
     out = out.replace("'", "&#39;")
     out
 
-# hex_nibble maps one hex digit to 0..15; anything else is -1.
-fn hex_nibble(c: text) -> i64:
-    val code = char_code(c)
+# hex_nibble maps one hex digit (its byte) to 0..15; anything else is -1.
+fn hex_nibble(code: i64) -> i64:
     if code >= 48 and code <= 57:
         return code - 48
     if code >= 97 and code <= 102:
@@ -54,39 +53,40 @@ fn hex_nibble(c: text) -> i64:
 #
 # Fails CLOSED — returns (false, "") — rather than passing the raw text
 # through, for every malformed shape: a truncated `%` or `%A` at the end, a
-# non-hex `%ZZ`, and an encoded NUL (`%00`). Passing the raw text through on a
+# non-hex `%ZZ`, an encoded NUL (`%00`), and bytes that are not UTF-8 together
+# (`%E9`, or `%C0%BC` for "<"). Passing the raw text through on a
 # bad escape is the filter-bypass: a later stage would then inspect text that
 # is not what the client actually sent.
 #
 # Decoding is applied EXACTLY once. There is deliberately no second pass, so
 # `%2526` decodes to the literal `%26` and never to `&`.
 fn percent_decode(s: text) -> (bool, text):
-    var chars: [text] = []
-    for ch in s:
-        chars.push(ch)
-    var out = ""
+    val raw = s.bytes()
+    var out: [u8] = []
     var i = 0
-    while i < chars.len():
-        val c = chars[i]
-        if c == "+":
-            out = out + " "
+    while i < raw.len():
+        val b = raw[i] as i64
+        if b == 43:
+            out.push(32u8)
             i = i + 1
-        elif c == "%":
-            if i + 2 >= chars.len():
+        elif b == 37:
+            if i + 2 >= raw.len():
                 return (false, "")
-            val hi = hex_nibble(chars[i + 1])
-            val lo = hex_nibble(chars[i + 2])
+            val hi = hex_nibble(raw[i + 1] as i64)
+            val lo = hex_nibble(raw[i + 2] as i64)
             if hi < 0 or lo < 0:
                 return (false, "")
             val code = hi * 16 + lo
             if code == 0:
                 return (false, "")
-            out = out + char_from_code(code)
+            out.push(code as u8)
             i = i + 3
         else:
-            out = out + c
+            out.push(raw[i])
             i = i + 1
-    (true, out)
+    match bytes_to_text_checked(out):
+        Ok(decoded): (true, decoded)
+        Err(_): (false, "")
 
 # form_value parses an `k=v&k=v` body and returns the DECODED value of `key`.
 #
@@ -105,6 +105,8 @@ fn percent_decode(s: text) -> (bool, text):
 # | `a=x%`              | a   | ``     | dangling `%` -> fail closed          |
 # | `a=x%ZZ`            | a   | ``     | non-hex escape -> fail closed        |
 # | `a=x%00y`           | a   | ``     | encoded NUL -> fail closed           |
+# | `a=caf%C3%A9`       | a   | `café` | the bytes are read as UTF-8          |
+# | `a=caf%E9`          | a   | ``     | not UTF-8 -> fail closed             |
 # | `a`                 | a   | ``     | no `=` -> absent                     |
 # | `a=1`               | b   | ``     | absent key                           |
 #

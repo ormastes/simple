@@ -458,11 +458,6 @@ pub struct Lowerer {
     /// When true, unknown types resolve to ANY instead of erroring.
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub(super) lenient_types: bool,
-    /// Reject mutating array methods (`.push()` / `.append()`) on `val` local
-    /// array bindings (TODO #1002). Enabled on all HIR/JIT/single-file compile
-    /// lanes; disabled only in `native_project` multi-file bootstrap where
-    /// legacy `src/compiler` files still mutate `val arr = []` bindings.
-    pub(super) enforce_val_array_immutability: bool,
     /// Names that `lenient_types` lowered to `HirExprKind::Global` because they
     /// resolved to nothing. Each becomes a `GlobalLoad` and, if no other module
     /// defines it, an undeclared symbol that only fails at LINK time with no
@@ -780,7 +775,6 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -934,7 +928,6 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -1111,7 +1104,6 @@ impl Lowerer {
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -1172,10 +1164,6 @@ impl Lowerer {
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub fn set_lenient_types(&mut self, lenient: bool) {
         self.lenient_types = lenient;
-    }
-
-    pub fn set_enforce_val_array_immutability(&mut self, enforce: bool) {
-        self.enforce_val_array_immutability = enforce;
     }
 
     /// Make an untyped value at a typed use an error instead of a warning

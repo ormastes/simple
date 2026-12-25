@@ -536,11 +536,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_trait_method_after_fn(&mut self) -> Result<FunctionDef, ParseError> {
+        self.in_name_scope(Self::parse_trait_method_after_fn_inner)
+    }
+
+    fn parse_trait_method_after_fn_inner(&mut self) -> Result<FunctionDef, ParseError> {
         let start_span = self.current.span;
 
         let name = self.expect_identifier()?;
         let (generic_params, inline_where_bounds) = self.parse_generic_params_with_where_bounds()?;
         let params = self.parse_parameters()?;
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
 
         let return_type = if self.check(&TokenKind::Arrow) {
             self.advance();
