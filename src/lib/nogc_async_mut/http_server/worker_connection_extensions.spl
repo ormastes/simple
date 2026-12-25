@@ -14,9 +14,9 @@ use std.nogc_async_mut.io.tcp_backend.{
 }
 
 use std.http_server.types.{
-    ConnectionAction, default_response_data
+    ConnectionAction, PhaseResult, default_response_data
 }
-use std.http_server.response.{build_not_found, response_for_method, with_default_security_headers}
+use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
 use std.http_server.h2_connection.{H2Connection}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
@@ -556,15 +556,21 @@ impl Worker:
             val stream_id = pair.0
             val request = pair.1
             var resp = build_not_found()
-            val route_result = self.router.route(request)
-            match route_result:
-                Ok((location, params)):
-                    resp = self.inline_static_handler(location, request)
-                Err(e):
-                    resp = build_not_found()
+            match self.pipeline.run_all_phases(request, self.config):
+                PhaseResult.Respond(status, reason, headers, body):
+                    resp = build_phase_response(status, reason, headers, body)
+                PhaseResult.Error(status, msg):
+                    resp = build_error(status, msg)
+                _:
+                    match self.router.route(request):
+                        Ok((location, params)):
+                            resp = self.inline_static_handler(location, request)
+                        Err(e):
+                            resp = build_not_found()
             if resp.body_file.len() > 0:
                 resp = worker_static_file_fallback_response(resp)
             conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+            self.pipeline.run_log_phase(request, self.config)
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
         val out_bytes = conn.take_pending_writes()
