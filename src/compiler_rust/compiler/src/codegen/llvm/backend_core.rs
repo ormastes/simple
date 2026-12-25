@@ -73,8 +73,13 @@ pub struct LlvmBackend {
     pub(super) runtime_shadow_exports: std::sync::Arc<std::collections::HashSet<String>>,
     /// Per-module use map from `use` statements
     pub(super) use_map: std::collections::HashMap<String, String>,
-    /// Return types for functions declared in the current MIR module.
+    /// Result types of the functions this module calls but does not declare,
+    /// keyed by the names its calls use after mangling.
+    pub(super) imported_return_types: std::collections::HashMap<String, crate::hir::TypeId>,
+    /// Return types for functions declared in or imported by the current MIR module.
     pub(super) function_return_types: RefCell<std::collections::HashMap<String, crate::hir::TypeId>>,
+    /// Integer literals of the function being compiled, see `literal_int_vregs`.
+    pub(super) literal_vregs: RefCell<std::collections::HashSet<crate::mir::VReg>>,
     /// Functions that have an actual MIR body in the current module.
     pub(super) bodied_functions: RefCell<std::collections::HashSet<String>>,
     /// `@abi("system")` externs declared stdcall on Windows x86: name -> return TypeId
@@ -381,7 +386,9 @@ impl LlvmBackend {
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
                 runtime_shadow_exports: Default::default(),
                 use_map: std::collections::HashMap::new(),
+                imported_return_types: std::collections::HashMap::new(),
                 function_return_types: RefCell::new(std::collections::HashMap::new()),
+                literal_vregs: RefCell::new(std::collections::HashSet::new()),
                 bodied_functions: RefCell::new(std::collections::HashSet::new()),
                 system_abi_rets: RefCell::new(std::collections::HashMap::new()),
                 module_prefix: None,
@@ -394,6 +401,12 @@ impl LlvmBackend {
     /// Set the import map for cross-module function resolution
     pub fn set_import_map(&mut self, map: std::sync::Arc<std::collections::HashMap<String, String>>) {
         self.import_map = map;
+    }
+
+    /// Result types of imported functions, the counterpart of Cranelift's
+    /// `set_function_return_types`. Local declarations remain authoritative.
+    pub fn set_function_return_types(&mut self, types: std::collections::HashMap<String, crate::hir::TypeId>) {
+        self.imported_return_types = types;
     }
 
     pub fn set_fn_arities(&mut self, arities: std::sync::Arc<std::collections::HashMap<String, usize>>) {
@@ -2348,7 +2361,7 @@ impl NativeBackend for LlvmBackend {
 
         // First pass: forward-declare all function signatures
         // This is necessary so that functions can call each other regardless of compilation order
-        self.function_return_types.borrow_mut().clear();
+        *self.function_return_types.borrow_mut() = std::mem::take(&mut self.imported_return_types);
         self.bodied_functions.borrow_mut().clear();
         for func in &module.functions {
             let has_body = !func.blocks.is_empty();
