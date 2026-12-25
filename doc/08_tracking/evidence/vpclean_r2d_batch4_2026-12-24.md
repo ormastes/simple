@@ -65,5 +65,5 @@ fails 2 of 5 with the C files of `7aea5901c5c~1`. The four probe kernels print r
   | `native_program_output`, seed, sources `c4b42024e6e` | `187650765484913t` |
 - `simpleos_x86_32_text_join_compare_length_not_linked_2026-12-25` (P2). `vpclean_r2d/x86_32_text_join/text_join_entry.spl`, S2C, boot files of
   `bb201758005`: `undefined symbol: rt_strcat_tagged`, `rt_string_char_count`, `rt_text_eq_any`.
-- `array_fill_differs_by_lane_2026-12-25` (P2). `vpclean_r2d/array_fill.spl`: seed interpreter `[0, 0, 0]`; S2C `run` `[1, 2, 3]`; S2C `native-build`
+- `array_fill_differs_by_lane_2026-12-25` (P1). `vpclean_r2d/array_fill.spl`: seed interpreter `[0, 0, 0]`; S2C `run` `[1, 2, 3]`; S2C `native-build`
   `unresolved method call: fill`; seed JIT `Function 'Array.fill' not found`.
