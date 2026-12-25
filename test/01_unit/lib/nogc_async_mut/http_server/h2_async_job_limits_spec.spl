@@ -198,6 +198,34 @@ describe "the running jobs of one client":
         expect(running.start(900, from_one)).to_equal(false)
         expect(running.start(900, from_other)).to_equal(true)
 
+describe "a job whose handler never announces its end":
+    it "gives its place back after ten minutes, and its client gets an answer":
+        val seen = Started(jobs: [])
+        with_worker(seen, \bench:
+            val client = opened(bench)
+            answers(bench, client, request(1, "/slow"))
+            var w = bench.worker
+            val started = w.async_running.jobs[seen.jobs[0]].started_at
+            expect(w.async_running.take_overdue(started + 600000)).to_equal([])
+            expect(w.async_running.jobs.len()).to_equal(1)
+            # The next check is ten seconds later. The connection itself is not idle.
+            for fd in w.h2_connections.keys():
+                var h2conn = w.h2_connections[fd]
+                h2conn.progress_at = started + 610000
+                w.h2_connections[fd] = h2conn
+            w.reap_expired(started + 610000)
+            expect(w.async_running.jobs.len()).to_equal(0)
+            expect(w.async_running.places.used).to_equal(0)
+            expect(w.async_running.overdue).to_equal(1)
+            expect(answers(bench, client, [])).to_equal(["1:other"])
+            # The handler ends after all: its answer is dropped.
+            finish(bench, seen.jobs[0])
+            expect(w.async_response_by_job.len()).to_equal(0)
+            expect(answers(bench, client, request(3, "/slow"))).to_equal([])
+            expect(seen.jobs.len()).to_equal(2)
+            client.close()
+        )
+
 describe "the answer of a job whose HTTP/2 client has left":
     it "is dropped":
         val seen = Started(jobs: [])

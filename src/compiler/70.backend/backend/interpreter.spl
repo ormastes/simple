@@ -20,7 +20,8 @@ use compiler.backend.env.{
     InterpModuleIndex,
     ModuleIndexMap,
     FnByNameMap,
-    ModuleByNameMap
+    ModuleByNameMap,
+    env_is_float
 }
 use compiler.backend.spy_hir_interp_hook_v1.{SpyHirInterpSessionV1}
 use compiler.backend.interpreter_calls.*
@@ -696,7 +697,10 @@ impl InterpreterBackendImpl:
         val has_declared_const = interp_local_annotation_state(eval_ctx.module, c.symbol) != 0
         if has_declared_const:
             self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx)?
-        val cv: Value = self.eval_expr(c.value, eval_ctx)?
+        var cv: Value = self.eval_expr(c.value, eval_ctx)?
+        if has_declared_const and rt_heap_ref_wellformed(c.type_) and interp_holds_float(c.type_):
+            if not interp_is_uninit_marker_init(c.value):
+                cv = interp_float_place(cv, c.type_)?
         val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
         ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
         ctx.env.set_global_declared_type(c.name, tracked_const)
@@ -751,6 +755,13 @@ impl InterpreterBackendImpl:
                 val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(let_type)
                 if has_slot_type:
                     value = interp_open_into(value, let_type, ctx, init.span)?
+                    match let_type.kind:
+                        case HirTypeKind.Float(_):
+                            if not value.is_float() and not interp_is_uninit_marker_init(init):
+                                value = interp_float_place(value, let_type)?
+                        case _: ()
+                    if interp_builds_wide_elements(init):
+                        value = self.built_list_for_slot(init, value, let_type, ctx)?
                 if narrow_slot:
                     value = interp_narrow_init(init, value, let_type)
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
@@ -948,6 +959,24 @@ impl InterpreterBackendImpl:
                     if rt_heap_ref_wellformed(tail_expr):
                         return self.validate_contextual_integer_slot(tail_expr, declared, ctx)
         Ok(())
+
+    fn built_list_for_slot(init: HirExpr, value: Value, declared: HirType, ctx: EvalContext) -> Result<Value, BackendError>:
+        """The list or dict that `init` builds, with elements of the declared type."""
+        match declared.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match value:
+                    case Value.Array(items): Ok(backend_value_array_v1(self.values_for_element(init, items, element, ctx, init.span)?))
+                    case _: Ok(value)
+            case HirTypeKind.Dict(_, element):
+                val holds_floats = env_is_float(element)
+                match value:
+                    case Value.Dict(entries) if holds_floats:
+                        val held: Dict<text, Value> = entries
+                        var out: Dict<text, Value> = {}
+                        for key in held.keys(): out[key] = interp_float_place(held[key], element)?
+                        Ok(Value.Dict(out))
+                    case _: Ok(value)
+            case _: Ok(value)
 
     # Refuses a literal `declared` cannot hold. True when `declared` holds
     # narrow integers, so the caller must narrow the value it stores there.

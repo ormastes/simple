@@ -70,7 +70,10 @@ val H2_MAX_WINDOW: i64 = 2147483647
 # No answer is started while more than this waits in memory for the client. It
 # limits the start only; of a file, one piece is in memory.
 val H2_MAX_HELD_ANSWER_BYTES: i64 = 8388608
-# The same for all connections of a worker. Beyond it the answer is 503.
+# One answer in memory, and all that a connection holds with it: answers of
+# async handlers come when they are ready. A file has no such limit.
+val H2_MAX_ANSWER_BYTES: i64 = 33554432
+# What waits on all connections of a worker. Beyond it the answer is 503.
 val H2_MAX_WORKER_HELD_BYTES: i64 = 268435456
 # One send of a connection. The rest follows when the socket has taken it.
 val H2_SEND_BYTES: i64 = 1048576
@@ -83,13 +86,23 @@ class H2HeldAnswers:
     # did not take what waited for it.
     refused: i64
     stalled: i64
+    # Answers above H2_MAX_ANSWER_BYTES, and when a line about them was printed
+    too_large: i64
+    logged_at: i64
 
     static fn none() -> H2HeldAnswers:
-        H2HeldAnswers(share: ClientShare.of(H2_MAX_WORKER_HELD_BYTES), by_connection: {}, refused: 0, stalled: 0)
+        H2HeldAnswers(share: ClientShare.of(H2_MAX_WORKER_HELD_BYTES), by_connection: {}, refused: 0, stalled: 0, too_large: 0, logged_at: 0)
 
     fn connection_limit() -> i64:
         """A connection that holds this much gets no new answer."""
         if self.share.is_scarce(): SEND_PIECE_BYTES else: H2_MAX_HELD_ANSWER_BYTES
+
+    me note_too_large(size: i64, now: i64):
+        """Counts it, and prints a line once in ten seconds at most."""
+        self.too_large = self.too_large + 1
+        if now - self.logged_at >= 10000:
+            self.logged_at = now
+            print "[SimpleServer] a handler gave {size} bytes, more than {H2_MAX_ANSWER_BYTES}: 500 ({self.too_large} since the start)"
 
     me hold(fd: i64, peer_addr: text, count: i64):
         """The connection holds `count` bytes now."""

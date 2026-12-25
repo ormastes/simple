@@ -19,8 +19,9 @@ use std.common.cbor.encode.{
     cbor_encode_text, cbor_encode_array_header, cbor_encode_tagged
 }
 use std.common.cbor.decode.{
-    cbor_is_tagged, cbor_decode_tag, cbor_decode_array_header,
-    cbor_decode_bytes, cbor_item_size
+    cbor_is_tagged, cbor_decode_tag, cbor_decode_array_header, cbor_decode_map_header,
+    cbor_decode_bytes, cbor_item_size_within, cbor_head_is_shortest,
+    cbor_is_map, cbor_is_unsigned_int, cbor_is_negative_int, cbor_is_text_string
 }
 use std.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.constant_time.{black_box}
@@ -31,6 +32,8 @@ use os.crypto.ed25519.{ed25519_sign, ed25519_verify}
 # ==============================================================================
 # COSE header label for algorithm
 val COSE_LABEL_ALG: i64 = 1
+# COSE header label for the list of labels that must be understood
+val COSE_LABEL_CRIT: i64 = 2
 # EdDSA (Ed25519) algorithm identifier
 val COSE_ALG_EDDSA: i64 = -8
 # HMAC 256/256 algorithm identifier
@@ -153,6 +156,84 @@ fn _encode_mac_structure(protected_bstr: [i64], payload_bytes: [i64]) -> [i64]:
     out
 
 # ==============================================================================
+# Envelope reader for COSE_Sign1 and COSE_Mac0
+# ==============================================================================
+# The signature does not cover the bytes of the envelope, only the contents of
+# its strings. So one message has one form here: definite and shortest lengths,
+# and nothing behind the array.
+val COSE_HEADER_LEVELS: i64 = 8
+
+fn _read_message(cose_bytes: [i64], tag: i64, alg: i64) -> ([i64], [i64], [i64], i64):
+    """Read [protected, unprotected, payload, signature or MAC], with or without
+    `tag`. Returns (protected, payload, signature or MAC, err_code)."""
+    val bad: ([i64], [i64], [i64], i64) = ([], [], [], COSE_ERR_BAD_STRUCTURE)
+    var offset = 0
+    if cbor_is_tagged(cose_bytes, 0):
+        if not cbor_head_is_shortest(cose_bytes, 0) or cbor_decode_tag(cose_bytes, 0).0 != tag:
+            return bad
+        offset = cbor_decode_tag(cose_bytes, 0).1
+
+    val array = cbor_decode_array_header(cose_bytes, offset)
+    if array.0 != 4 or not cbor_head_is_shortest(cose_bytes, offset):
+        return bad
+    offset = offset + array.2
+
+    val protected_header = _read_shortest_bytes(cose_bytes, offset)
+    if protected_header.1 == 0:
+        return bad
+    offset = offset + protected_header.1
+
+    if not cbor_is_map(cose_bytes, offset):
+        return bad
+    val unprotected_size = cbor_item_size_within(cose_bytes, offset, COSE_HEADER_LEVELS, false)
+    if unprotected_size == 0:
+        return bad
+    offset = offset + unprotected_size
+
+    val payload = _read_shortest_bytes(cose_bytes, offset)
+    if payload.1 == 0:
+        return bad
+    offset = offset + payload.1
+
+    val proof = _read_shortest_bytes(cose_bytes, offset)
+    if proof.1 == 0 or offset + proof.1 != cose_bytes.len():
+        return bad
+    (protected_header.0, payload.0, proof.0, _protected_header_error(protected_header.0, alg))
+
+fn _read_shortest_bytes(cose_bytes: [i64], offset: i64) -> ([i64], i64):
+    if not cbor_head_is_shortest(cose_bytes, offset):
+        return ([], 0)
+    cbor_decode_bytes(cose_bytes, offset)
+
+fn _protected_header_error(header: [i64], alg: i64) -> i64:
+    """COSE_OK when the header is one map that names `alg`, each label once."""
+    if not cbor_is_map(header, 0) or cbor_item_size_within(header, 0, COSE_HEADER_LEVELS, true) != header.len():
+        return COSE_ERR_BAD_STRUCTURE
+    val pairs = cbor_decode_map_header(header, 0)
+    var offset = pairs.2
+    # In the shortest form equal labels and values have equal bytes.
+    var values: Dict<text, [i64]> = {}
+    for _ in 0..pairs.0:
+        if not (cbor_is_unsigned_int(header, offset) or cbor_is_negative_int(header, offset) or cbor_is_text_string(header, offset)):
+            return COSE_ERR_BAD_STRUCTURE
+        val value_at = offset + cbor_item_size_within(header, offset, COSE_HEADER_LEVELS, true)
+        val label = "{header[offset:value_at]}"
+        if values.contains_key(label):
+            return COSE_ERR_BAD_STRUCTURE
+        offset = value_at + cbor_item_size_within(header, value_at, COSE_HEADER_LEVELS, true)
+        values[label] = header[value_at:offset]
+    # "crit" lists labels that the reader must understand; this one knows none
+    # but the algorithm (RFC 9052 section 3.1).
+    if values.contains_key("{cbor_encode_int(COSE_LABEL_CRIT)}"):
+        return COSE_ERR_BAD_STRUCTURE
+    val alg_label = "{cbor_encode_int(COSE_LABEL_ALG)}"
+    if not values.contains_key(alg_label):
+        return COSE_ERR_BAD_STRUCTURE
+    if values[alg_label] != cbor_encode_int(alg):
+        return COSE_ERR_UNSUPPORTED_ALG
+    COSE_OK
+
+# ==============================================================================
 # COSE_Sign1 create
 # RFC 9052 §4.2 — tagged CBOR array [protected_bstr, unprotected_map, payload_bstr, sig_bstr]
 # ==============================================================================
@@ -205,58 +286,14 @@ fn cose_sign1_create(
 fn cose_sign1_verify(cose_bytes: [i64], public_key: [u8]) -> ([i64], i64):
     """Verify a COSE_Sign1 message. Returns (payload, err_code).
 
-    Accepts both tagged (tag 18) and untagged COSE_Sign1.
+    Accepts both tagged (tag 18) and untagged COSE_Sign1. The protected header
+    must name EdDSA, else COSE_ERR_UNSUPPORTED_ALG.
     err_code == COSE_OK (0) on success.
     """
-    var offset = 0
-
-    # Skip optional tag 18
-    if cbor_is_tagged(cose_bytes, offset):
-        val cbor_tag_info     = cbor_decode_tag(cose_bytes, offset)
-        val cbor_tag_num      = cbor_tag_info.0
-        val cbor_tag_consumed = cbor_tag_info.1
-        if cbor_tag_num != COSE_TAG_SIGN1:
-            return ([], COSE_ERR_BAD_STRUCTURE)
-        offset = offset + cbor_tag_consumed
-
-    # Expect 4-element array
-    val arr_result = cbor_decode_array_header(cose_bytes, offset)
-    val arr_len    = arr_result.0
-    val arr_consumed = arr_result.2
-    if arr_len != 4:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + arr_consumed
-
-    # [0] protected bstr
-    val protected_result   = cbor_decode_bytes(cose_bytes, offset)
-    val protected_bstr_raw = protected_result.0   # the raw inner bytes (serialized map)
-    val prot_consumed      = protected_result.1
-    if prot_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    # Reconstruct the protected bstr (re-encode for Sig_structure)
-    val protected_bstr = cbor_encode_bytes(protected_bstr_raw)
-    offset = offset + prot_consumed
-
-    # [1] unprotected map — skip it
-    val skip1 = cbor_item_size(cose_bytes, offset)
-    if skip1 == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + skip1
-
-    # [2] payload bstr
-    val payload_result   = cbor_decode_bytes(cose_bytes, offset)
-    val payload_bytes    = payload_result.0
-    val payload_consumed = payload_result.1
-    if payload_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + payload_consumed
-
-    # [3] signature bstr
-    val sig_result   = cbor_decode_bytes(cose_bytes, offset)
-    val sig_bytes    = sig_result.0
-    val sig_consumed = sig_result.1
-    if sig_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
+    val (protected_header, payload_bytes, sig_bytes, err) = _read_message(cose_bytes, COSE_TAG_SIGN1, COSE_ALG_EDDSA)
+    if err != COSE_OK:
+        return ([], err)
+    val protected_bstr = cbor_encode_bytes(protected_header)
 
     # Rebuild Sig_structure and verify
     val tbs    = _encode_sig_structure(protected_bstr, payload_bytes)
@@ -316,57 +353,14 @@ fn cose_mac0_create(
 fn cose_mac0_verify(cose_bytes: [i64], mac_key: [i64]) -> ([i64], i64):
     """Verify a COSE_Mac0 message. Returns (payload, err_code).
 
-    Accepts both tagged (tag 17) and untagged COSE_Mac0.
+    Accepts both tagged (tag 17) and untagged COSE_Mac0. The protected header
+    must name HMAC 256/256, else COSE_ERR_UNSUPPORTED_ALG.
     err_code == COSE_OK (0) on success.
     """
-    var offset = 0
-
-    # Skip optional tag 17
-    if cbor_is_tagged(cose_bytes, offset):
-        val cbor_tag_info     = cbor_decode_tag(cose_bytes, offset)
-        val cbor_tag_num      = cbor_tag_info.0
-        val cbor_tag_consumed = cbor_tag_info.1
-        if cbor_tag_num != COSE_TAG_MAC0:
-            return ([], COSE_ERR_BAD_STRUCTURE)
-        offset = offset + cbor_tag_consumed
-
-    # Expect 4-element array
-    val arr_result   = cbor_decode_array_header(cose_bytes, offset)
-    val arr_len      = arr_result.0
-    val arr_consumed = arr_result.2
-    if arr_len != 4:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + arr_consumed
-
-    # [0] protected bstr
-    val protected_result   = cbor_decode_bytes(cose_bytes, offset)
-    val protected_bstr_raw = protected_result.0
-    val prot_consumed      = protected_result.1
-    if prot_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    val protected_bstr = cbor_encode_bytes(protected_bstr_raw)
-    offset = offset + prot_consumed
-
-    # [1] unprotected map — skip
-    val skip1 = cbor_item_size(cose_bytes, offset)
-    if skip1 == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + skip1
-
-    # [2] payload bstr
-    val payload_result   = cbor_decode_bytes(cose_bytes, offset)
-    val payload_bytes    = payload_result.0
-    val payload_consumed = payload_result.1
-    if payload_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
-    offset = offset + payload_consumed
-
-    # [3] mac tag bstr
-    val mac_tag_result   = cbor_decode_bytes(cose_bytes, offset)
-    val stored_tag       = mac_tag_result.0
-    val mac_tag_consumed = mac_tag_result.1
-    if mac_tag_consumed == 0:
-        return ([], COSE_ERR_BAD_STRUCTURE)
+    val (protected_header, payload_bytes, stored_tag, err) = _read_message(cose_bytes, COSE_TAG_MAC0, COSE_ALG_HMAC_256_256)
+    if err != COSE_OK:
+        return ([], err)
+    val protected_bstr = cbor_encode_bytes(protected_header)
 
     # Recompute MAC and compare constant-time
     val tbm          = _encode_mac_structure(protected_bstr, payload_bytes)

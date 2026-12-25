@@ -35,7 +35,7 @@ while not shutdown:
 use std.nogc_async_mut.http_server.worker
 use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.common.types.{Timestamp}
-use std.io.driver.{IoDriver}
+use std.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
@@ -300,6 +300,12 @@ pub class Worker:
                     if self.draining:
                         if result >= 0:
                             tcp_backend_close(result)
+                    elif self.driver.poll_flags(completion_index) == IO_LISTENER_OVER:
+                        # Its connections are served to their end.
+                        self.draining = true
+                        print "[SimpleServer] a worker takes no new connections: the event loop refuses its listener"
+                        if val status = self.status:
+                            status.send("listener refused")
                     else:
                         self.handle_accept(result, now)
                 else:
@@ -758,6 +764,10 @@ pub class Worker:
 
             for fd in h2_to_close:
                 self.close_h2_connection(fd)
+
+        # Without an answer of its handler the client gets a 503.
+        for job_id in self.async_running.take_overdue(now):
+            self.deliver_async_completion(job_id, now)
 
 # Strict cross-file surface. The facade re-exports only Worker and its
 # read-only snapshot; completion tags stay package-visible to the extension.
