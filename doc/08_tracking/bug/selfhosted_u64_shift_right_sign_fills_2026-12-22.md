@@ -1,6 +1,6 @@
 # Self-hosted compiler: `>>` of a u64 fills with the sign bit
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED 2026-12-25, see `doc/08_tracking/evidence/vpclean_r3b_2026-12-25.md`
 **Date:** 2026-12-22
 
 A u64 of 2^63 or more was shifted right as an i64 when it came from a typed local, a literal or a sum. The program is `test/fixtures/repro/rel100_value_gaps/u64_shift_right.spl`.

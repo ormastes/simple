@@ -25,6 +25,8 @@ class _PureSelectRun:
 fn _select_error(message: text) -> DbError:
     DbError.QueryFailed(sql: "SELECT", message: message)
 
+fn _stopped_error() -> DbError: DbError.Other("canceling statement due to user request")
+
 # ── Table access ─────────────────────────────────────────────────────────
 
 # Rows of one table that may satisfy the conditions: explicit positions, or a
@@ -131,15 +133,16 @@ fn _conditions_hold(conditions: [_Px], row: [DbValue]) -> bool:
     true
 
 # Positions satisfying every condition, ascending, for UPDATE and DELETE.
-fn _matching_positions(table: _PureTable, conditions: [_Px]) -> [i32]:
+fn _matching_positions(table: _PureTable, conditions: [_Px], watch: _PureWatch) -> [i32]:
     val access = _table_access(table, conditions)
     var found: [i32] = []
     if access.listed:
         for pos in access.positions:
+            if watch.due(): return found
             if _conditions_hold(conditions, table.rows[pos]): found.push(pos)
         return found
     var i = access.from
-    while i < access.to:
+    while i < access.to and not watch.due():
         val pos = if access.keyed and not table.pk_sorted: table.pk_order[i] else: i
         if table.live[pos] and _conditions_hold(conditions, table.rows[pos]): found.push(pos)
         i = i + 1
@@ -197,7 +200,7 @@ fn _derive_constants(conditions: [_Px]) -> [_Px]:
         i = i + 1
     out
 
-fn _join(left_rows: [[DbValue]], table: _PureTable, offset: i32, kind: JoinKind, on: [_Px], candidates: [_Px]) -> [[DbValue]]:
+fn _join(left_rows: [[DbValue]], table: _PureTable, offset: i32, kind: JoinKind, on: [_Px], candidates: [_Px], watch: _PureWatch) -> [[DbValue]]:
     # Equality between a column of the joined table and anything already joined.
     var columns: [i32] = []
     var sources: [_Px] = []
@@ -241,7 +244,9 @@ fn _join(left_rows: [[DbValue]], table: _PureTable, offset: i32, kind: JoinKind,
             for i in order: cells.push(_cell_apply(conversions[i], _px_eval(sources[i], left)))
             positions = _index_rows(table, index, _constant_key(cells))
         var any = false
+        if watch.due(): return out
         for pos in positions:
+            if watch.due(): return out
             val row = _row_joined(left, table.rows[pos])
             if _conditions_hold(on, row):
                 out.push(row)
@@ -339,13 +344,14 @@ fn _group_new(row: [DbValue], count: i64) -> _PureGroup:
 
 # One row per group: the group's representative row, then its aggregates. With
 # a single MIN or MAX, bare columns come from the row that holds it.
-fn _grouped_rows(rows: [[DbValue]], width: i64, keys: [_Px], aggregates: [_PxAggregate]) -> Result<[[DbValue]], DbError>:
+fn _grouped_rows(rows: [[DbValue]], width: i64, keys: [_Px], aggregates: [_PxAggregate], watch: _PureWatch) -> Result<[[DbValue]], DbError>:
     var groups: [_PureGroup] = []
     var by_key: Dict<text, i32> = {}
     if keys.len() == 0:
         groups.push(_group_new(if rows.len() > 0: rows[0] else: _nulls(width), aggregates.len()))
     val follow_best = aggregates.len() == 1 and (aggregates[0].name == "min" or aggregates[0].name == "max")
     for row in rows:
+        if watch.due(): break
         var at: i32 = 0
         if keys.len() > 0:
             var cells: [DbValue] = []
@@ -387,7 +393,7 @@ fn _keys_order(a: [DbValue], b: [DbValue], descending: [bool]) -> i64:
     0
 
 # Indices of `keys` in sorted order. Bottom-up merge sort: stable, O(n log n).
-fn _sorted_order(keys: [[DbValue]], descending: [bool]) -> [i32]:
+fn _sorted_order(keys: [[DbValue]], descending: [bool], watch: _PureWatch) -> [i32]:
     val n = keys.len() as i32
     var order: [i32] = []
     var fill: i32 = 0
@@ -399,8 +405,12 @@ fn _sorted_order(keys: [[DbValue]], descending: [bool]) -> [i32]:
         var merged: [i32] = []
         var low: i32 = 0
         while low < n:
+            # `order` holds every row at any time, only not yet sorted.
             val mid = if low + width < n: low + width else: n
             val high = if mid + width < n: mid + width else: n
+            # Asked once a merge: at every row it made sorting 10 % slower.
+            watch.left = watch.left - (high - low).to_i64()
+            if watch.due(): return order
             var left = low
             var right = mid
             while left < mid or right < high:
@@ -612,7 +622,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
         if val Some(bitmap) = run.bitmap:
             # A bitmap answers in row order, so it is no use for an ordered scan.
             bitmap.allowed = single and not backwards and wanted < 0 and (not access.keyed or sort_keys.len() == 0)
-        rows = _base_rows(base, access, conditions, backwards, wanted, run)
+        rows = _base_rows(base, access, conditions, backwards, wanted, run, store.watch)
         if sources.len() > 1:
             run.plan = "pure-sql:join:" + base.name
             run.examined = -1
@@ -634,7 +644,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
                 for px in ready:
                     candidates.push(px)
                     on.push(px)
-            rows = _join(rows, sources[si], offsets[si], kinds[si], on, candidates)
+            rows = _join(rows, sources[si], offsets[si], kinds[si], on, candidates, store.watch)
             if not inner and ready.len() > 0:
                 var kept: [[DbValue]] = []
                 for row in rows:
@@ -643,7 +653,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
             si = si + 1
 
     if grouped:
-        rows = match _grouped_rows(rows, width, group_keys, scope.aggregates):
+        rows = match _grouped_rows(rows, width, group_keys, scope.aggregates, store.watch):
             Ok(result): result
             Err(reason): return Err(reason)
         if having.len() > 0:
@@ -661,6 +671,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
     var keys: [[DbValue]] = []
     var seen: Dict<text, bool> = {}
     for row in rows:
+        if store.watch.due(): break
         var cells: [DbValue] = []
         if plain and not grouped:
             cells = row
@@ -678,7 +689,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
             keys.push(row_keys)
     if not sorted and result.len() > 1:
         var ordered: [DbRow] = []
-        for i in _sorted_order(keys, descending):
+        for i in _sorted_order(keys, descending, store.watch):
             if page_end >= 0 and ordered.len() >= page_end:
                 break
             ordered.push(result[i])
@@ -690,9 +701,11 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
             page.push(result[i])
             i = i + 1
         result = page
+    # Every loop above may have ended early.
+    if store.watch.stopped: return Err(_stopped_error())
     Ok(result)
 
-fn _base_rows(table: _PureTable, access: _PureAccess, conditions: [_Px], backwards: bool, wanted: i64, run: _PureSelectRun) -> [[DbValue]]:
+fn _base_rows(table: _PureTable, access: _PureAccess, conditions: [_Px], backwards: bool, wanted: i64, run: _PureSelectRun, watch: _PureWatch) -> [[DbValue]]:
     var rows: [[DbValue]] = []
     var examined: i64 = 0
     if wanted == 0:
@@ -700,6 +713,7 @@ fn _base_rows(table: _PureTable, access: _PureAccess, conditions: [_Px], backwar
         return rows
     if access.listed:
         for pos in access.positions:
+            if watch.due(): break
             examined = examined + 1
             if _conditions_hold(conditions, table.rows[pos]):
                 rows.push(table.rows[pos])
@@ -714,7 +728,7 @@ fn _base_rows(table: _PureTable, access: _PureAccess, conditions: [_Px], backwar
     val by_order = access.keyed and not table.pk_sorted
     val step: i32 = if backwards: -1 else: 1
     var i = if backwards: access.to - 1 else: access.from
-    while i >= access.from and i < access.to:
+    while i >= access.from and i < access.to and not watch.due():
         val pos = if by_order: table.pk_order[i] else: i
         if table.live[pos]:
             examined = examined + 1
