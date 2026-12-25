@@ -1,0 +1,88 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native compound assignment dispatches struct operator methods
+
+Reproducer for `native_compound_assign_ignores_own_operator_2026-12-25`:
+- `var w = V(x: 3); w += V(x: 5)` calls `V.__add__`
+- `var d: Dict<text, V> = {"a": V(x: 2)}; d["a"] += V(x: 5)` writes back `V(x: 7)`
+- `var xs: [V] = [V(x: 3), V(x: 5)]; xs[1] += xs[0]` builds cleanly and yields `V(x: 8)`
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+fn mir_callees_in_main(src: text, name: text) -> [text]:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    var callees: [text] = []
+    for func in mir.functions.values():
+        if not (func.name == "main" or func.name.ends_with(".main")):
+            continue
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(sym_name), _):
+                                callees = callees.push(sym_name)
+                            case _: ()
+                    case _: ()
+    callees
+
+fn list_has_substr(items: [text], needle: text) -> bool:
+    for item in items:
+        if item.contains(needle):
+            return true
+    false
+
+describe "compound assignment on struct with __add__":
+    it "lowers dict and list place += to V.__add__ without rt_array_extend_i64":
+        val src =
+            "struct V:\n" +
+            "    x: i64\n" +
+            "impl V:\n" +
+            "    fn __add__(other: V) -> V:\n" +
+            "        V(x: self.x + other.x)\n" +
+            "fn main():\n" +
+            "    var d: Dict<text, V> = {\"a\": V(x: 2)}\n" +
+            "    d[\"a\"] += V(x: 5)\n" +
+            "    var xs: [V] = [V(x: 3), V(x: 5)]\n" +
+            "    xs[1] += xs[0]\n" +
+            "    print \"\{d[\"a\"].x} \{xs[1].x}\"\n"
+        val callees = mir_callees_in_main(src, "compound_struct_mir")
+        expect(list_has_substr(callees, "__add__")).to_equal(true)
+        expect(list_has_substr(callees, "rt_array_extend_i64")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("executes local, dict, and list struct += natively", "the link line uses Linux linker flags")
+    else:
+        it "executes local, dict, and list struct += natively":
+            val src =
+                "struct V:\n" +
+                "    x: i64\n" +
+                "impl V:\n" +
+                "    fn __add__(other: V) -> V:\n" +
+                "        V(x: self.x + other.x)\n" +
+                "fn main():\n" +
+                "    var w = V(x: 3)\n" +
+                "    w += V(x: 5)\n" +
+                "    var d: Dict<text, V> = {\"a\": V(x: 2)}\n" +
+                "    d[\"a\"] += V(x: 5)\n" +
+                "    var xs: [V] = [V(x: 3), V(x: 5)]\n" +
+                "    xs[1] += xs[0]\n" +
+                "    print \"\{w.x} \{d[\"a\"].x} \{xs[1].x}\"\n"
+            expect(native_program_output(src, "compound_struct_repro")).to_equal("8 7 8\n")

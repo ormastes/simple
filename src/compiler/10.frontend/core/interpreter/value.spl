@@ -91,6 +91,10 @@ var cache_text_false: i64 = -1
 # Only constructed generic nominal values with a proved single record argument
 # have entries. Arrays and primitive values never consult this table.
 var ordered_row_types_v1: Dict<i64,i64> = {}
+# Declared `unit` / `newunit` / `newtype` struct type names -> underlying type tag,
+# and declared unit suffixes -> declared unit type name (decision 48).
+var val_unit_types: Dict<text, i64> = {}
+var val_unit_suffix_to_type: Dict<text, text> = {}
 
 pub fn val_ordered_row_decl_v1(value: i64) -> i64:
     if ordered_row_types_v1.has(value):
@@ -107,6 +111,8 @@ pub fn val_count() -> i64:
 
 fn val_reset():
     ordered_row_types_v1 = {}
+    val_unit_types = {}
+    val_unit_suffix_to_type = {}
     val_kinds = []
     val_ints = []
     val_floats = []
@@ -844,6 +850,9 @@ pub fn val_to_text(vid: i64) -> text:
             parts.push(val_to_text(eid))
         return "[" + parts.join(", ") + "]"
     if kind == VAL_STRUCT:
+        val unit_type = val_unit_canonical_type(vid)
+        if unit_type != "":
+            return unit_type + "(" + val_to_text(val_unit_payload(vid)) + ")"
         return val_struct_names[vid] + "(...)"
     if kind == VAL_FUNCTION:
         return "<fn " + val_func_names[vid] + ">"
@@ -864,6 +873,54 @@ pub fn val_kind_name(kind: i64) -> text:
     if kind == VAL_THUNK: return "thunk"
     "unknown"
 
+# ===== Unit / Newtype Value Helpers (Decision 48) =====
+
+# @allow(primitive_api) core-interpreter unit registry over raw type-tag i64 ids
+pub fn val_unit_type_register(name: text, underlying_tag: i64):
+    if name != "":
+        val_unit_types[name] = underlying_tag
+
+pub fn val_unit_suffix_register(suffix: text, unit_name: text):
+    if suffix != "" and unit_name != "":
+        val_unit_suffix_to_type[suffix] = unit_name
+
+# @allow(primitive_api) core-interpreter unit registry predicate returning bool
+pub fn val_unit_type_is_registered(name: text) -> bool:
+    val_unit_types.has(name)
+
+# @allow(primitive_api) core-interpreter unit registry lookup returning raw type-tag i64
+pub fn val_unit_type_underlying(name: text) -> i64:
+    if val_unit_types.has(name):
+        return val_unit_types[name]
+    -1
+
+# @allow(primitive_api) core-interpreter value-arena handle: values are raw i64 ids
+pub fn val_unit_canonical_type(vid: i64) -> text:
+    if not val_is_struct(vid):
+        return ""
+    val sname = val_get_struct_name(vid)
+    if sname == "__unit__":
+        val sfx_v = val_struct_get_field(vid, "suffix")
+        val sfx = if sfx_v >= 0 and val_get_kind(sfx_v) == VAL_TEXT: val_get_text(sfx_v) else: ""
+        if sfx != "" and val_unit_suffix_to_type.has(sfx):
+            return val_unit_suffix_to_type[sfx]
+        return "__unit__:" + sfx
+    if val_unit_types.has(sname):
+        return sname
+    ""
+
+# @allow(primitive_api) core-interpreter value-arena handle: values are raw i64 ids
+pub fn val_unit_payload(vid: i64) -> i64:
+    val_struct_get_field(vid, "value")
+
+# @allow(primitive_api) core-interpreter value-arena handle: values are raw i64 ids
+pub fn val_unit_wrap_like(template_vid: i64, payload: i64) -> i64:
+    val sname = val_get_struct_name(template_vid)
+    if sname == "__unit__":
+        val sfx_v = val_struct_get_field(template_vid, "suffix")
+        return val_make_struct("__unit__", ["value", "suffix"], [payload, sfx_v])
+    val_make_struct(sname, ["value"], [payload])
+
 # ===== Equality =====
 
 pub fn val_equals(a: i64, b: i64) -> bool:
@@ -877,6 +934,12 @@ pub fn val_equals(a: i64, b: i64) -> bool:
     if ka == VAL_INT: return val_get_int(a) == val_get_int(b)
     if ka == VAL_FLOAT: return val_floats[a] == val_floats[b]
     if ka == VAL_TEXT: return val_texts[a] == val_texts[b]
+    if ka == VAL_STRUCT:
+        val ua = val_unit_canonical_type(a)
+        if ua != "":
+            val ub = val_unit_canonical_type(b)
+            if ua == ub:
+                return val_equals(val_unit_payload(a), val_unit_payload(b))
     false
 
 # ===== JIT Bridge Accessors =====

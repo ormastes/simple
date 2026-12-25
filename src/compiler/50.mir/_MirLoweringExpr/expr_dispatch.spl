@@ -4165,6 +4165,52 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    me emit_float_element_check_v1(word: LocalId, name: text):
+        """Stop when a value behind `any` that is stored into a list of `name`
+        (f64 or f32) is not a float. The runtime's own check is not enough: a list that is stored
+        boxed takes every word."""
+        val is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
+        var b = self.builder
+        val stop_block = b.new_block(Some("f64_store_not_float"))
+        val go_block = b.new_block(Some("f64_store_float"))
+        b.terminate_if(mir_operand_copy(is_float), go_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        if self.packed_f64_lane_target_v1():
+            # Same report and exit code as the store in the runtime.
+            if name == "f64":
+                val trap_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_f64_store_type_trap"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+                ), call_origin: MirCallOrigin.Runtime)
+                self.builder.emit_call(trap_fn, [], MirType.unit())
+            else:
+                self.emit_report_and_exit_v1("Runtime error: {name} array store: only a float can be stored into a packed [{name}] array (an integer is not converted). Refusing to store another type.")
+        self.emit_runtime_panic_unreachable("only a float can be stored into a [{name}] array")
+        var b_go = self.builder
+        b_go.switch_to_block(go_block)
+        self.builder = b_go
+
+    me emit_report_and_exit_v1(report: text):
+        """Write `report` to standard error and end with exit code 70."""
+        val bytes_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
+        val length_type = MirType(kind: MirTypeKind.U64)
+        val write_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_eprintln_str"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [bytes_type, length_type], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val exit_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_exit"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        b.emit_call(write_fn, [
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(report), bytes_type)),
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(report.byte_len()), length_type))
+        ], MirType.unit())
+        b.emit_call(exit_fn, [mir_operand_const_int(70)], MirType.unit())
+        self.builder = b
+
     me emit_bool_element_check_v1(word: LocalId):
         """Stop when the element of a `list` in a place declared `bool` is not one:
         everything but the word of true was read as false."""
@@ -4700,6 +4746,18 @@ impl MirLowering:
                 if probe_struct_name != "" and probe_struct_name != "__runtime_array__":
                     self.struct_value_syms[get_local.id] = probe_struct_name
                 return get_local
+            # Bug native_dict_get_optional_value_reads_tagged_2026-12-23:
+            # a `Dict<K, T?>` with a scalar optional value type (`i64?`,
+            # `bool?`, `f64?`, `char?`, ...) stores bare values as tagged
+            # RuntimeValues (`3` -> `24`) alongside canonical Option handles
+            # (`Some(4)` / `None`) and returns `RT_NIL (3)` on miss.
+            # Normalize through `optional_slot_value_v1` (same canonical
+            # enum-id-1 Option handle contract `[T?]` and `Dict.items()` use)
+            # so `d.get(k)` and `d[k]` decode bare values identically to
+            # `Some(v)` and treat both `None` and missing keys as `None`.
+            if val opt_value_hir = dict_value_hir_type:
+                if self.is_scalar_optional_type(opt_value_hir):
+                    return self.optional_slot_value_v1(get_local, opt_value_hir)
             # A `Dict<K, T>` read inside a FREE erased generic body keeps the
             # stored word: concrete writers and the free body itself store `T`
             # encoded, `T` values in that body are encoded, and the caller
@@ -8969,6 +9027,106 @@ impl MirLowering:
         val right = self.bound_operand_v1(rhs, if rhs_unit.id >= 0: HirType(kind: HirTypeKind.Named(rhs_unit, []), span: span) else: self.number_type_of_local_v1(rhs, span))
         Some(self.lower_expr(HirExpr(kind: HirExprKind.Binary(op, left, right), has_type_: false, type_: left.type_, span: span)))
 
+    me lower_compound_on_struct_v1(op: HirAssignOp, place: HirExpr, current: LocalId, rhs_kind: HirExprKind, rhs: LocalId, slot_type: MirType) -> LocalId?:
+        """`place <op>= rhs` on a struct/class with a user operator method
+        (`__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`).
+
+        Bug `native_compound_assign_ignores_own_operator_2026-12-25`:
+        `lower_compound_combine` previously skipped struct operator dispatch,
+        so `+=` routed a non-numeric RHS to `rt_array_extend_i64` (returning
+        the unchanged place for locals and `d[k] += v`) and an i64-typed
+        container read (`xs[1] += xs[0]`) fell through to raw `emit_binop`
+        on `Struct` pointers (`add ptr %t6, %t7`, rejected by clang)."""
+        if self.local_is_str(current) or self.local_is_runtime_array(current) or self.local_is_runtime_dict(current):
+            return None
+        val span = place.span
+        val rhs_expr = HirExpr(kind: rhs_kind, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: span), span: span)
+        val left_owner = self.binary_struct_owner(place, current, "")
+        val right_owner = self.binary_struct_owner(rhs_expr, rhs, "")
+        var left_is_struct = left_owner != ""
+        var left_slot_name = ""
+        match slot_type.kind:
+            case MirTypeKind.Struct(slot_sym):
+                left_is_struct = true
+                left_slot_name = self.mir_struct_symbol_name(slot_sym)
+            case _: ()
+        if val cur_mir_ty = self.local_mir_type_of(current):
+            match cur_mir_ty.kind:
+                case MirTypeKind.Struct(cur_sym):
+                    left_is_struct = true
+                    if left_slot_name == "":
+                        left_slot_name = self.mir_struct_symbol_name(cur_sym)
+                case _: ()
+        val cur_sym_note = self.struct_value_syms.get(current.id) ?? ""
+        if not left_is_struct and cur_sym_note != "" and not self.local_is_plain_number_v1(current):
+            left_is_struct = true
+        var right_is_struct = right_owner != ""
+        var right_slot_name = ""
+        if val rhs_mir_ty = self.local_mir_type_of(rhs):
+            match rhs_mir_ty.kind:
+                case MirTypeKind.Struct(rhs_sym):
+                    right_is_struct = true
+                    right_slot_name = self.mir_struct_symbol_name(rhs_sym)
+                case _: ()
+        val rhs_sym_note = self.struct_value_syms.get(rhs.id) ?? ""
+        if not right_is_struct and rhs_sym_note != "" and not self.local_is_plain_number_v1(rhs):
+            right_is_struct = true
+        val left_struct = if left_is_struct:
+            if cur_sym_note != "": cur_sym_note else: left_slot_name
+        else:
+            ""
+        val right_struct = if right_is_struct:
+            if rhs_sym_note != "": rhs_sym_note else: right_slot_name
+        else:
+            ""
+        val layout_name = if left_struct != "": left_struct else: right_struct
+        val struct_name = if left_is_struct:
+            if left_owner != "": left_owner else: left_struct
+        elif right_is_struct:
+            if right_owner != "": right_owner else: right_struct
+        else:
+            ""
+        if struct_name == "":
+            return None
+        val dunder = match op:
+            case HirAssignOp.Add: "__add__"
+            case HirAssignOp.Sub: "__sub__"
+            case HirAssignOp.Mul: "__mul__"
+            case HirAssignOp.Div: "__div__"
+            case HirAssignOp.Mod: "__mod__"
+            case _: ""
+        if dunder != "":
+            val method_key = self.struct_owner_method_key(struct_name, dunder)
+            val method_present = self.struct_method_key_present_v1(method_key)
+            if method_present and not self.struct_method_ambiguous.has(method_key) and not (self.struct_trait_method_ambiguous.has(method_key) and self.struct_trait_method_ambiguous[method_key]):
+                val method_id = self.struct_method_syms[method_key]
+                val method_operand = self.symbol_to_operand(method_id)
+                val return_type = self.resolved_call_return_type(method_id)
+                var b_op = self.builder
+                val call_result = b_op.emit_call(method_operand, [mir_operand_copy(current), mir_operand_copy(rhs)], return_type)
+                self.builder = b_op
+                if val result_local = call_result:
+                    var return_type_unresolved = true
+                    if val hir_ret = self.resolved_call_hir_return_type(method_id):
+                        self.remember_function_value_return(result_local, hir_ret)
+                        match hir_ret.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _: return_type_unresolved = false
+                    if return_type_unresolved:
+                        val fallback_layout = if layout_name != "": layout_name else: struct_name
+                        if fallback_layout != "":
+                            self.struct_value_syms[result_local.id] = fallback_layout
+                    return Some(result_local)
+                var b_op2 = self.builder
+                val fallback_temp = b_op2.emit_const_int(0)
+                self.builder = b_op2
+                return Some(fallback_temp)
+        self.error_fatal("unresolved method call: operator overload for struct {struct_name} (no matching __add__/__sub__/__mul__/__div__/__mod__ impl)", Some(span))
+        var b_err = self.builder
+        val err_temp = b_err.emit_const_int(0)
+        self.builder = b_err
+        Some(err_temp)
+
     me unit_word_v1(local: LocalId, layout_name: text) -> LocalId:
         """The field of a unit value; `local` itself without a layout."""
         if layout_name == "":
@@ -10210,6 +10368,7 @@ impl MirLowering:
                         case Sub: binop_dunder = "__sub__"
                         case Mul: binop_dunder = "__mul__"
                         case Div: binop_dunder = "__div__"
+                        case Mod: binop_dunder = "__mod__"
                         case Eq | NotEq: binop_dunder = if self.compares_member_v1(left): "" else: "__eq__"
                         case Lt: binop_dunder = "__lt__"
                         case Gt: binop_dunder = "__gt__"
@@ -12950,7 +13109,11 @@ impl MirLowering:
                                 self.remember_local_hir_type(result_local.id, optional_int, 0, 0)
                                 self.kept_exists_int_locals[result_local.id] = true
                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
-                            self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                            if expr.implicit_option_binding:
+                                self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                            else:
+                                val optional_scalar = HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, optional_scalar, 0, 0)
                             self.exists_scalar_word_locals[result_local.id] = true
                         case HirTypeKind.Str:
                             # bug=enum_payload_type_mismatch_optional_text_2026-10-24:
@@ -12985,8 +13148,15 @@ impl MirLowering:
                             # word. Preserve its exact declared trait owner so
                             # calls in the present branch select its vtable,
                             # without guessing from method names or impl count.
+                            # An explicit `x.?` (not `if val`) stays `T?` so
+                            # value-position match/if arms preserve absence
+                            # instead of reading raw RT_NIL (3) as truthy.
+                            val exists_named_hir = if expr.implicit_option_binding:
+                                exists_payload_type
+                            else:
+                                HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
                             if self.native_trait_owner_for_type(exists_payload_type) != "":
-                                self.remember_local_hir_type(result_local.id, exists_payload_type, 2, 0)
+                                self.remember_local_hir_type(result_local.id, exists_named_hir, 2, 0)
                             else:
                                 # A declared class/struct/enum payload keeps its
                                 # owner too: `if val c = opt: match c: case Int(v)`
@@ -12999,10 +13169,14 @@ impl MirLowering:
                                 # `!= nil` test is never folded.
                                 val exists_named_kind = enum_payload_nominal_kind(exists_named_owner, self.symbols)
                                 if exists_named_kind >= 1 and exists_named_kind <= 3:
-                                    self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                                    self.remember_local_hir_type(result_local.id, exists_named_hir, 0, 0)
                         case HirTypeKind.DynTrait(_):
                             if self.native_trait_owner_for_type(exists_payload_type) != "":
-                                self.remember_local_hir_type(result_local.id, exists_payload_type, 2, 0)
+                                val exists_dyn_hir = if expr.implicit_option_binding:
+                                    exists_payload_type
+                                else:
+                                    HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, exists_dyn_hir, 2, 0)
                         case _: ()
                 elif self.local_is_str(base_local) and base_presence_bit < 0:
                     # A non-optional `text` tested with `.?` (e.g. `val held = word.?`)

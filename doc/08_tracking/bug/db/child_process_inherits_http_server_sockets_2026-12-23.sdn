@@ -4,12 +4,31 @@ bug_descriptions |bug_id, line_num, content|
     child_process_inherits_http_server_sockets_2026-12-23, 0, "process_run_bounded from a native server using std.nogc_async_mut.http_server hands the child the server's sockets. Two effects: (1) a client connection that is open at the fork stays open until the child exits, although the reply was sent; (2) if the server dies while the child lives, the child still holds the listening socket (ports are shared, SO_REUSEPORT), so new connections can land in a queue nobody reads and a restarted server loses them. platform/async_linux_epoll.c accepts with SOCK_CLOEXEC, so the sockets that leak come from another path; which one was not determined. Fix direction: create listening and accepted sockets close-on-exec wherever they are made."
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    child_process_inherits_http_server_sockets_2026-12-23, P2, in_progress, "A child started by a native HTTP server inherits its listening and client sockets", src/runtime/runtime_fork.c, 0, manual, 2026-12-23, 2026-12-23, true
+    child_process_inherits_http_server_sockets_2026-12-23, P2, closed, "A child started by a native HTTP server inherits its listening and client sockets", src/runtime/runtime_native.c, 26664, test/01_unit/runtime/socket_cloexec_repro_spec.spl, 2026-12-23, 2026-12-25, true
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    child_process_inherits_http_server_sockets_2026-12-23, common, core_lib.runtime, implementation, reviewed, src/runtime/runtime_native.c, test/01_unit/runtime/socket_cloexec_spec.spl, 2026-12-25, rel100-rtlib-easy
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    child_process_inherits_http_server_sockets_2026-12-23, seed_specs, execution, interpreter
+    child_process_inherits_http_server_sockets_2026-12-23, seed_specs, stage, seed
+    child_process_inherits_http_server_sockets_2026-12-23, seed_specs, host_os, linux
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    child_process_inherits_http_server_sockets_2026-12-23, crit_repro, test/01_unit/runtime/socket_cloexec_repro_spec.spl, seed_specs, one_eligible, test/01_unit/runtime/runtime_socket_cloexec_test.c
+    child_process_inherits_http_server_sockets_2026-12-23, crit_prevention, test/01_unit/runtime/socket_cloexec_spec.spl, seed_specs, one_eligible, test/01_unit/runtime/runtime_socket_cloexec_test.c
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    child_process_inherits_http_server_sockets_2026-12-23, crit_repro, rcpt_repro_20261225, pass, 1, linux_x86_64, interpreter, rust_seed, seed, a6b2a1e156, 448cdc015a510559143c5cf2b158169f9565f58f58348996dc62a5721fe2f4e4, doc/08_tracking/bug/db/child_process_inherits_http_server_sockets_2026-12-23.sdn, 2026-12-25
+    child_process_inherits_http_server_sockets_2026-12-23, crit_prevention, rcpt_prev_20261225, pass, 1, linux_x86_64, interpreter, rust_seed, seed, a6b2a1e156, 448cdc015a510559143c5cf2b158169f9565f58f58348996dc62a5721fe2f4e4, doc/08_tracking/bug/db/child_process_inherits_http_server_sockets_2026-12-23.sdn, 2026-12-25
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    child_process_inherits_http_server_sockets_2026-12-23, fixed, rcpt_repro_20261225;rcpt_prev_20261225, test/01_unit/runtime/socket_cloexec_spec.spl, 2026-12-25, rel100-rtlib-easy
+
+bug_effort |bug_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|
+    child_process_inherits_http_server_sockets_2026-12-23, est_actual, total, active, measured, 10, 10, 10, high, , doc/08_tracking/bug/db/child_process_inherits_http_server_sockets_2026-12-23.sdn, 2026-12-25, rel100-rtlib-easy
 
 bug_investigation_logs |bug_id, line_num, content|
     child_process_inherits_http_server_sockets_2026-12-23, 0, "2026-12-23 linux aarch64, compiler rc-1.0.0-rc.82 era binary: /proc/CHILD/fd of the child listed one socket. 14 requests that each start a child about when the reply is sent: in 2 the reply arrived at 5.35 s and 11.32 s but the connection closed at 10.81 s and 16.11 s, near the child's end; in the other 12 it closed within 0.05 s. Killing only the server during a child and connecting at once connected to the orphan. Workaround in simple-erp src/server/main.spl: the child closes descriptors 3..1023 first."
     child_process_inherits_http_server_sockets_2026-12-23, 1, "2026-12-23 linux x86_64, release/1.0.0 d8ea9e5bf89, C probe test/01_unit/runtime/runtime_socket_cloexec_test.c linked with clang against runtime_native.c: the leaking path is the rt_io_* socket section of src/runtime/runtime_native.c (rt_io_socket_bind_reuse for rt_io_tcp_bind and rt_io_udp_bind, rt_io_tcp_socket_create, rt_io_tcp_accept and through it rt_io_tcp_accept_timeout, rt_io_tcp_connect, rt_io_tcp_connect_timeout): plain socket() and accept(). http_server binds through tcp_backend_bind and tcp_backend_bind_with_reuseport and accepts through rt_io_tcp_accept and rt_io_tcp_accept_timeout (embedded.spl, io/driver.spl), not through the epoll or io_uring accept. rt_process_run_bounded forks in rt_fork_child_setup and execs without closing descriptors. Before: 7 of 7 sockets in the child, peer of a closed connection STILL OPEN, closed listener port STILL ACCEPTS. After making them close-on-exec at creation: 0 of 7, EOF, refused. The Rust runtime lane (net_tcp.rs: std TcpListener, socket2) was read only and already makes close-on-exec sockets, so the leak is the C runtime lane. Also made close-on-exec, compile-checked only: the HTTP client socket in runtime_native.c, runtime_https_openssl_core.c, rt_unix_socket_connect in runtime_core_host_services.c, rt_io_tcp_socket_create in runtime_smf_socket_shims.c, the kqueue accept (not compiled on Linux). Not changed and not tested: Windows socket handles. The Windows capture owner of rt_process_run_bounded passes a handle list (runtime_process.c PROC_THREAD_ATTRIBUTE_HANDLE_LIST), other CreateProcessW owners pass bInheritHandles TRUE. macOS has no atomic form (fcntl after the call). No native http_server end-to-end run."
-
-bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
-    child_process_inherits_http_server_sockets_2026-12-23, fixing, f9edabcc/ci-sockets, 2026-12-23T09:04:46Z, 2026-12-23T09:04:46Z, open, ""
-
+    child_process_inherits_http_server_sockets_2026-12-23, 2, "2026-12-25 rel100-rtlib-easy (linux_x86_64): re-verified landed C runtime close-on-exec fix via sh test/01_unit/runtime/run_socket_cloexec_test.shs (PASS - 7 sockets checked, 0 inherited by the child, peer saw EOF, port refused), socket_cloexec_repro_spec.spl (1/1 PASS), and socket_cloexec_spec.spl (1/1 PASS). close_evidence reproducer=test/01_unit/runtime/socket_cloexec_repro_spec.spl prevention=test/01_unit/runtime/socket_cloexec_spec.spl"
