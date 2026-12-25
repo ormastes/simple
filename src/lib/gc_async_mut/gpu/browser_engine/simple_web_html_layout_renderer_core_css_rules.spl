@@ -7,7 +7,7 @@ use std.gc_async_mut.io.time_ops.{time_now_micros}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, HNode, HtmlChildIndex, SelectorContext}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{css_strip_comments}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{css_strip_comments, web_find_from, web_log_shown}
 fn _css_root_prefix_is_preamble(prefix: text) -> bool:
     var remaining = prefix.trim()
     var guard = 0
@@ -1119,6 +1119,19 @@ fn _css_extract_style_key(html: text, root_attrs: text) -> text:
         pos = close + 1
     parts.join("\x01")
 
+# Selectors of one rule with the options inside :is() and its like, at any depth:
+# one more than its commas. A comma in a quoted attribute value counts too.
+fn _css_selector_count(selector: text) -> i32:
+    var count = 1
+    var at = web_find_from(selector, ",", 0)
+    while at >= 0:
+        count = count + 1
+        at = web_find_from(selector, ",", at + 1)
+    count
+
+fn _css_over_limit_line(rules: i32, sheets: i32, first: text) -> text:
+    "[css-extract] over the limit of the sheet: {rules} rule(s) and {sheets} style element(s) dropped, first: {web_log_shown(first)}"
+
 fn _css_extract_cache_store(
     raw_html_len: i64, raw_html: text, style_key_len: i64, style_key: text,
     viewport_w: i32, viewport_h: i32, rule_limit: i32, rules: Rules
@@ -1336,13 +1349,15 @@ fn _extract_css_vw_with_rule_limit(
             if include:
                 val sel: text = b_sel_text[bi]
                 val decl: text = b_decl_text[bi]
-                var rule_groups: [text] = if selector_list_has_unknown_pseudo(sel): [] else: split_selector_groups(sel)
-                if sheet_selectors + rule_groups.len() > CSS_SELECTOR_GROUP_CAP:
-                    rule_groups = []
+                val rule_selectors = _css_selector_count(sel)
+                val over_limit = sheet_selectors + rule_selectors > CSS_SELECTOR_GROUP_CAP
+                if over_limit:
                     dropped_rules = dropped_rules + 1
                     if dropped_first == "":
                         dropped_first = sel
-                sheet_selectors = sheet_selectors + rule_groups.len()
+                val rule_groups: [text] = if over_limit or selector_list_has_unknown_pseudo(sel): [] else: split_selector_groups(sel)
+                if rule_groups.len() > 0:
+                    sheet_selectors = sheet_selectors + rule_selectors
                 val rule_group_count = rule_groups.len()
                 var rule_parts: [[text]] = [[]; rule_group_count]
                 var rule_specificities: [i32] = [0; rule_group_count]
@@ -1387,8 +1402,7 @@ fn _extract_css_vw_with_rule_limit(
         print "[layout-trace] css_result rules={result.group_parts.len()} decls={result.decls.len()}"
     if dropped_rules > 0 or guard < style_count:
         # Never drop a rule without a word: a missing one looks like a fault of the page.
-        val shown = if dropped_first.byte_len() > 80: dropped_first.substring(0, 80) else: dropped_first
-        print "[css-extract] over the limit of the sheet: {dropped_rules} rule(s) and {style_count - guard} style element(s) dropped, first: {shown}"
+        print _css_over_limit_line(dropped_rules, style_count - guard, dropped_first)
     if total_candidates > 0 and group_parts.len() == 0:
         print "[css-extract] degenerate candidates={total_candidates} groups=0"
     if use_cache:

@@ -4,8 +4,8 @@ Purpose: Pin that a rule keeps its declarations however many selectors it has.
 Audience: browser-engine selector maintainers.
 
 The engine used to drop a rule with more than 16 selectors, and an `:is()` / `:not()` with more than 16
-options, without a word. The shipped themes have rules of up to 52 selectors; one of them gives
-`.widget-panel` its background, so the SimpleOS desktop refused the contents of all its windows.
+options, without a word. The shipped themes have rules of up to 52 selectors. What bounds a hostile sheet is the
+number of selectors of the whole document, 16384, the options inside `:is()` and its like counted with them.
 
 Chrome oracle: Chromium 131 (getBoundingClientRect width of a 10px `div` that the rule sets to 77px, 2026-12-25):
 16, 17, 52 and 300 selectors 77; `:is()` with 40 options 77; `:not()` with 40 options that do not match 77, with one
@@ -20,6 +20,8 @@ use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_debug_layout_by_id
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{_css_over_limit_line, _css_selector_count}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{web_log_shown}
 use std.gc_async_mut.gpu.browser_engine.style_block.{sb_split_char, sb_split_selector_list}
 
 # `.x0,.x1, ... ,<last>`: `count` selectors.
@@ -53,3 +55,22 @@ describe "the length of a selector list":
     it "splits a long list completely in the style block parser":
         expect(sb_split_selector_list(list_of(300, ".a")).len()).to_equal(300)
         expect(sb_split_char(list_of(300, ".a"), ",").len()).to_equal(300)
+
+    it "counts the options inside :is() and :not() at any depth":
+        expect(_css_selector_count(".a")).to_equal(1)
+        expect(_css_selector_count(":is(.a,:not(.b,.c)),.d")).to_equal(4)
+
+    it "drops a rule of 20000 options and keeps the rules after it":
+        for pseudo in [":is", ":not", ":not(:is"]:
+            val close = if pseudo == ":not(:is": "))" else: ")"
+            val huge = "div" + pseudo + "(" + list_of(20000, ".a") + close + "\{width:55px}"
+            expect("{pseudo} " + width_of(huge + "div:is(" + list_of(300, ".a") + ")\{height:9px;width:77px}")).to_equal("{pseudo} 77")
+            expect("{pseudo} " + width_of("div\{width:77px} " + huge)).to_equal("{pseudo} 77")
+
+    it "shows text of the page in the log on one line, in ASCII, and cut":
+        val forged = ".a\n[wm-frame] content-presented window_id=1"
+        expect(_css_over_limit_line(1, 0, forged)).to_equal("[css-extract] over the limit of the sheet: 1 rule(s) and 0 style element(s) dropped, first: .a?[wm-frame] content-presented window_id=1")
+        expect(web_log_shown("a\r\tb")).to_equal("a??b")
+        # 79 letters and then one of three bytes: the cut falls inside it.
+        val long = "0123456789".repeat(7) + "012345678"
+        expect(web_log_shown(long + "\u{20AC}x")).to_equal(long + "?")
