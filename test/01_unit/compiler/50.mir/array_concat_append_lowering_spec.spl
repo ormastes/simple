@@ -111,17 +111,29 @@ fn has_message(messages: [text], needle: text) -> bool:
     false
 
 describe "MIR array .concat(...) lowering across receiver and argument shapes":
-    it "hands the items of an [any] concat on unchanged in a loop, like a loop over the list itself":
-        val head = "fn see(x: any) -> i64:\n    1\nfn f(a: [any], b: [any]) -> i64:\n    var s = 0\n    for x in "
-        val tail = ":\n        s = s + see(x)\n    s\n"
-        val plain = probe_mir_lowering(head + "a" + tail)
-        val joined = probe_mir_lowering(head + "a.concat(b)" + tail)
-        # The only messages are the notes that `any` is a tagged word.
-        for message in plain.messages + joined.messages:
-            expect(message).to_start_with("mir: E-MIR-TYPE-Any")
-        expect(joined.concat_calls).to_equal(1)
-        expect(plain.int_decode_calls).to_equal(0)
-        expect(joined.int_decode_calls).to_equal(0)
+    it "hands the items of an [any] concat on unchanged, like the items of the list itself":
+        val head = "fn see(x: any) -> i64:\n    1\nfn f(a: [any], b: [any]) -> i64:\n    var s = 0\n"
+        val each = ":\n        s = s + see(x)\n    s\n"
+        var concats: [i64] = []
+        var decodes: [i64] = []
+        for body in [
+            "    for x in a" + each,
+            "    see(a[1])\n",
+            "    for x in a.concat(b)" + each,
+            "    val c = a.concat(b)\n    for x in c" + each,
+            "    val c = a.concat(b)\n    see(c[1])\n",
+            "    for x in a + b" + each,
+            "    val c = a + b\n    for x in c" + each,
+            "    val c = a + b\n    see(c[1])\n"
+        ]:
+            val p = probe_mir_lowering(head + body)
+            # The only messages are the notes that `any` is a tagged word.
+            for message in p.messages:
+                expect(message).to_start_with("mir: E-MIR-TYPE-Any")
+            concats.push(p.concat_calls)
+            decodes.push(p.int_decode_calls)
+        expect(concats).to_equal([0, 0, 1, 1, 1, 1, 1, 1])
+        expect(decodes).to_equal([0, 0, 0, 0, 0, 0, 0, 0])
 
     it "lowers struct-field .concat(struct-field) for [text] and [Struct] (async.spl pattern)":
         val src =
