@@ -89,20 +89,35 @@ have=$1 have_dir=${2:-}
 # seed: hosted runners were OOM-killed at the seed thread count (run
 # 40075571655, phase 2). Builds by a handed-over phase use this count.
 selfhost_threads=${PHASE_LADDER_SELFHOST_THREADS:-2}
-emit() { # <phase> <binary> <climbed>
+# <dir>...: print the first libunwind.dll in these directories. Never searches
+# PATH: a runner image can carry another toolchain's copy.
+find_libunwind() {
+  for dir in "$@"; do
+    if [ -f "$dir/libunwind.dll" ]; then printf '%s\n' "$dir/libunwind.dll"; return 0; fi
+  done
+  echo "phase-ladder: simple.exe needs libunwind.dll, which is in none of:" >&2
+  printf '  %s\n' "$@" >&2
+  return 1
+}
+emit() { # <phase> <binary> <climbed>; climbed=false passes a handoff on unchanged
   dest=$out_dir/$platform-p$1
+  # llvm-mingw binaries import libunwind.dll, which Windows does not have. Hand
+  # over the one of the toolchain that linked this binary: next to a binary an
+  # earlier rung handed over, else in the toolchain this rung linked with.
+  unwind=
+  if [ "$platform" = windows-x86_64 ] && grep -qa 'libunwind\.dll' "$2"; then
+    if [ "$3" = false ]; then
+      unwind=$(find_libunwind "$(dirname "$2")") || exit 1
+    else
+      mingw_root=${SIMPLE_LLVM_MINGW_ROOT:-}
+      [ -n "$mingw_root" ] || mingw_root=$(sh scripts/setup/bootstrap-prereqs.shs print-llvm-mingw-root) || exit 1
+      unwind=$(find_libunwind "$mingw_root/x86_64-w64-mingw32/bin" "$mingw_root/bin") || exit 1
+    fi
+  fi
   mkdir -p "$dest"
   cp "$2" "$dest/simple$exe"
   chmod +x "$dest/simple$exe"
-  # llvm-mingw binaries import libunwind.dll, which Windows does not have. Hand
-  # over the one on PATH, the one this binary was just run with.
-  if [ "$platform" = windows-x86_64 ] && grep -qa 'libunwind\.dll' "$2"; then
-    unwind=$(printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r dir; do
-      if [ -f "$dir/libunwind.dll" ]; then printf '%s\n' "$dir/libunwind.dll"; break; fi
-    done)
-    [ -n "$unwind" ] || { echo "phase-ladder: simple.exe needs libunwind.dll and PATH has none" >&2; exit 1; }
-    cp "$unwind" "$dest/libunwind.dll"
-  fi
+  [ -z "$unwind" ] || cp "$unwind" "$dest/libunwind.dll"
   echo "$1" > "$dest/PHASE"
   { echo "phase=$1"; echo "climbed=$3"; } >> "${GITHUB_OUTPUT:-/dev/null}"
   echo "phase-ladder: $platform phase $1 (climbed=$3) -> $dest"
