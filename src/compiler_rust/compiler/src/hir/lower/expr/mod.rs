@@ -2253,6 +2253,9 @@ impl Lowerer {
                     if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
                         self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
                     }
+                    if let Some(row) = self.method_param_borrowed.get(&qualified).cloned() {
+                        self.method_param_borrowed.entry(target.clone()).or_insert(row);
+                    }
                     let mut args_hir = self.lower_call_args(args, ctx)?;
                     if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
                         && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))

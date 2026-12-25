@@ -885,16 +885,15 @@ impl Lowerer {
                 std::mem::replace(&mut self.active_fn_generic_params, method.generic_params.clone());
             let param_types: Vec<TypeId> = user_params
                 .iter()
-                .map(|p| match &p.ty {
-                    Some(t) => {
-                        let expanded = if declared_aliases.is_empty() {
+                .map(|p| {
+                    let expanded = p.ty.as_ref().map(|t| {
+                        if declared_aliases.is_empty() {
                             t.clone()
                         } else {
                             Self::expand_declared_aliases(t, declared_aliases, 0)
-                        };
-                        self.resolve_type(&expanded).unwrap_or(TypeId::ANY)
-                    }
-                    None => TypeId::ANY,
+                        }
+                    });
+                    self.signature_param_type(expanded.as_ref())
                 })
                 .collect();
             self.active_fn_generic_params = prev_fn_generics;
@@ -1372,6 +1371,20 @@ impl Lowerer {
                         Some((type_row, opt_row, trait_row))
                     })?
                 });
+                let borrowed = items.iter().find_map(|item| match item {
+                    Node::Function(f) if f.name == original_name => {
+                        Some(Self::borrowed_param_row(&f.params, &f.generic_params))
+                    }
+                    _ => None,
+                });
+                if let Some(row) = borrowed.or_else(|| self.fn_param_borrowed.get(&original_name).cloned()) {
+                    if !self.own_declared_function_names.contains(&alias_name) {
+                        self.fn_param_borrowed.insert(alias_name.clone(), row.clone());
+                    }
+                    if let Some(target) = self.qualified_import_functions.as_ref().and_then(|m| m.get(&alias_name)) {
+                        self.fn_param_borrowed.insert(target.clone(), row);
+                    }
+                }
                 if let Some((type_row, opt_row, trait_row)) = resolved_rows {
                     if !self.own_declared_function_names.contains(&alias_name) {
                         self.merge_fn_param_signature_rows(alias_name.clone(), &type_row, &opt_row, &trait_row);
@@ -1740,10 +1753,7 @@ impl Lowerer {
                         let params: Vec<TypeId> = func_def
                             .params
                             .iter()
-                            .map(|p| match &p.ty {
-                                Some(t) => self.resolve_type(t).unwrap_or(TypeId::ANY),
-                                None => TypeId::ANY,
-                            })
+                            .map(|p| self.signature_param_type(p.ty.as_ref()))
                             .collect();
                         // UFCS row (`recv.f(args)` -> `f(recv, args)`), same gates
                         // as a same-module function, plus a first parameter that
@@ -1771,6 +1781,8 @@ impl Lowerer {
                             let (type_row, opt_row, trait_row) =
                                 Self::imported_param_rows_with_traits(&func_def.params, &trait_names);
                             self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
+                            let borrowed = Self::borrowed_param_row(&func_def.params, &func_def.generic_params);
+                            self.fn_param_borrowed.insert(func_def.name.clone(), borrowed.clone());
                             if self.dependency_import_depth == 0 {
                                 if let Some(mangled) = self
                                     .qualified_import_functions
@@ -1778,6 +1790,7 @@ impl Lowerer {
                                     .and_then(|functions| functions.get(&func_def.name))
                                     .cloned()
                                 {
+                                    self.fn_param_borrowed.insert(mangled.clone(), borrowed);
                                     self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
                                 }
                             }

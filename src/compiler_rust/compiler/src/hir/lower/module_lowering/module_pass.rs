@@ -768,10 +768,7 @@ impl Lowerer {
                     let params: Vec<TypeId> = f
                         .params
                         .iter()
-                        .map(|p| match &p.ty {
-                            Some(t) => self.resolve_type(t).unwrap_or(TypeId::ANY),
-                            None => TypeId::ANY,
-                        })
+                        .map(|p| self.signature_param_type(p.ty.as_ref()))
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                     if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
@@ -1918,7 +1915,13 @@ impl Lowerer {
             Some(existing) if *existing != row => Vec::new(),
             _ => row,
         };
-        self.method_param_names.insert(key, row);
+        self.method_param_names.insert(key.clone(), row);
+        let borrowed = Self::borrowed_param_row(user_params, &[]);
+        let borrowed = match self.method_param_borrowed.get(&key) {
+            Some(existing) if *existing != borrowed => Vec::new(),
+            _ => borrowed,
+        };
+        self.method_param_borrowed.insert(key, borrowed);
     }
 
     pub(crate) fn record_method_param_type_names(
@@ -1972,12 +1975,6 @@ impl Lowerer {
         if is_static {
             self.static_method_names.insert(key.clone());
         }
-        let borrowed = Self::borrowed_param_row(user_params, &[]);
-        let borrowed = match self.method_param_borrowed.get(&key) {
-            Some(existing) if *existing != borrowed => Vec::new(),
-            _ => borrowed,
-        };
-        self.method_param_borrowed.insert(key.clone(), borrowed);
         let array_row = self.numeric_array_param_row(user_params);
         let array_row = match self.method_param_array_elems.get(&key) {
             Some(existing) if *existing != array_row => Vec::new(),
@@ -2008,7 +2005,7 @@ impl Lowerer {
 
     /// One entry per parameter: `Some(generic)` for `&mut T` and `mut T`
     /// types, `generic` when `T` is one of `generics`.
-    fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
+    pub(in crate::hir::lower) fn borrowed_param_row(params: &[simple_parser::ast::Parameter], generics: &[String]) -> Vec<Option<bool>> {
         use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
         if params.iter().any(|p| p.variadic) {
             return Vec::new();

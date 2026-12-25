@@ -2112,7 +2112,7 @@ impl Lowerer {
 
     /// The `&mut` parameters of the callee, one entry per argument (see
     /// `fn_param_borrowed`). Empty for an extern function or an unknown callee.
-    fn borrowed_params_of_call(&mut self, call: &HirExpr) -> Vec<Option<bool>> {
+    fn borrowed_params_of_call(&self, call: &HirExpr) -> Vec<Option<bool>> {
         match &call.kind {
             HirExprKind::Call { func, args } => {
                 let HirExprKind::Global(symbol) = &func.kind else {
@@ -2132,13 +2132,7 @@ impl Lowerer {
                     }
                     return row;
                 }
-                match self.global_fn_value_type(func).and_then(|ty| self.module.types.get(ty)).cloned() {
-                    Some(HirType::Function { params, .. }) => params
-                        .into_iter()
-                        .map(|param| Some(self.borrowed_mut_inner(param)? == TypeId::ANY))
-                        .collect(),
-                    _ => Vec::new(),
-                }
+                Vec::new()
             }
             HirExprKind::MethodCall { receiver, method, .. } => {
                 let mut owner = receiver.ty;
