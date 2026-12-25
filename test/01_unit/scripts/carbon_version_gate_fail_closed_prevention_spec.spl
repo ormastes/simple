@@ -1,0 +1,76 @@
+"""
+# Carbon version gate: every verdict needs complete digests
+
+Prevention for carbon_version_gate_pass_after_interrupt_2026-12-23.
+A failed pack digest was read as "no previous build", so an unbumped interface
+change passed as a cold build with a full pack count. The valid verdicts are
+checked too, so the guards cannot turn every run into an ERROR.
+"""
+# @req carbon_version_gate_pass_after_interrupt_2026-12-23
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+val FIXTURE = r"""set -u
+gate=$PWD/scripts/build/build-carbon-libs.shs
+fx=$(mktemp -d) || exit 3
+trap 'rm -rf "$fx"' EXIT
+r=$fx/repo
+mkdir -p "$r/config/build" "$r/src/lib/common"
+printf 'schema: "simple.carbon-lib-packs/v1"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n' > "$r/config/build/carbon_lib_packs.sdn"
+printf 'pub fn base_id() -> i64: 1\n' > "$r/src/lib/common/mod.spl"
+git -C "$r" init -q
+git -C "$r" add -f -A 2>/dev/null
+git -C "$r" -c user.name=t -c user.email=t@invalid commit -q -m base
+sidecar() {
+    { printf '#!/bin/sh\n'; cat; } > "$fx/sidecar"
+    chmod +x "$fx/sidecar"
+}
+gate() {
+    out=$(sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$fx/gate.pid" "$gate" --check-versions --root "$r" --base HEAD "$@" 2>/dev/null)
+    printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+}
+"""
+
+fn run_gate(scenario: text) -> text:
+    """Run one gate scenario on a one-pack repo; returns `rc=<n> last=<verdict>`."""
+    val dir = "build/native_probe/carbon-gate-prevention-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(dir + "/run.sh", FIXTURE + scenario)).to_equal(true)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + dir + "/run.sh")
+    val (out, _err, _rc) = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(dir)
+    out.trim()
+
+describe "carbon version gate digests":
+    it "answers ERROR when a pack digest is malformed":
+        step("Return a truncated digest row with rc 0")
+        val got = run_gate(r"""echo 'echo truncated' | sidecar
+gate --sidecar-bin "$fx/sidecar"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot compute simple_common digests; nothing was verified")
+
+    it "answers ERROR when the base digest fails under an unbumped interface change":
+        step("Block the base file list, then change a public signature")
+        val got = run_gate(r"""sidecar <<'EOF'
+for a in "$@"; do w=${a%/exports.raw}; done
+mkdir -p "$w/gfiles"
+exit 1
+EOF
+printf 'pub fn base_id(x: i64) -> i64: x\n' > "$r/src/lib/common/mod.spl"
+gate --sidecar-bin "$fx/sidecar"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot compute base simple_common digests; nothing was verified")
+
+    it "still passes an unchanged tree with its pack count":
+        step("Check the unchanged fixture against its own base")
+        expect(run_gate("gate\n")).to_start_with("rc=0 last=PASS — 1 pack(s) verified ")
+
+    it "still fails an unbumped interface change":
+        step("Change a public signature without a version bump")
+        val got = run_gate(r"""printf 'pub fn base_id(x: i64) -> i64: x\n' > "$r/src/lib/common/mod.spl"
+gate
+""")
+        expect(got).to_start_with("rc=1 last=FAIL — public interface changed without semver")
