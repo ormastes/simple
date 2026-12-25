@@ -890,6 +890,11 @@ impl MirLowering:
         val noted = self.runtime_elem_value_type[container_local.id]
         if noted == None:
             return None
+        # The slot type of `[any]` is i64. Read as a note, the tagged items of
+        # `if val l = maybe()` with `[any]?` were decoded as integers.
+        # A text or float note stays: `val w = ["a"]` has the type `[any]` too.
+        if noted.kind == MirTypeKind.I64 and self.local_list_holds_any_v1(container_local):
+            return None
         Some(noted)
 
     fn generic_field_param_name(owner: text, field_idx: i64) -> text:
@@ -13867,7 +13872,7 @@ impl MirLowering:
 
             case StructLit(struct_type, fields):
                 match struct_type.kind:
-                    case HirTypeKind.Named(struct_symbol, _):
+                    case HirTypeKind.Named(struct_symbol, struct_type_args):
                         if val literal_owner = self.symbols.get_symbol_raw(struct_symbol.id):
                             self.provider_layout_demand_v1(literal_owner.name)
                             var struct_name = self.declared_struct_layout_key(self.composite_layout_key(literal_owner))
@@ -13882,7 +13887,7 @@ impl MirLowering:
                                 var literal_args: [HirCallArg] = []
                                 for field in struct_fields:
                                     literal_args = literal_args.push(HirCallArg(has_name: true, name: field.0, value: field.1, span: field.1.span))
-                                return self.lower_struct_construct(struct_symbol, struct_name, literal_args)
+                                return self.lower_struct_construct_with_type_args_v1(struct_symbol, struct_name, literal_args, struct_type_args)
                     case _: ()
                 self.unsupported_expr_kind("E-MIR-EXPR-StructLit", "struct literal with unknown record owner", expr_value.span)
 
@@ -13962,10 +13967,12 @@ impl MirLowering:
         `off` skips the counting, not just the report)."""
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
-        val match_expected = if mir_expected_join_type_v1(expected_type) == None:
+        var match_expected = if mir_expected_join_type_v1(expected_type) == None:
             self.join_exists_bool_expected_for_match_v1(arms, scrutinee.span)
         else:
             expected_type
+        if mir_expected_join_type_v1(match_expected) == None:
+            match_expected = self.join_scalar_optional_expected_for_match_v1(arms, scrutinee.span)
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
             return self.lower_match_case_unchecked(scrutinee, arms, match_expected)
         var guarded_arms = 0

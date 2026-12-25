@@ -325,15 +325,17 @@ class AsyncTlsListener:
         if not self.is_open:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS listener is closed"))
 
-        val accept_op = self.driver.submit_accept(self.listener_fd)
-        self.driver.flush()
+        # A driver of its own: a wait here must not take the completions of
+        # other operations on the shared one.
+        var driver = IoDriver.new()
+        val accept_op = driver.submit_accept(self.listener_fd)
         val deadline_ms = current_time_ms() + self.accept_timeout_ms
         var client_fd: i64 = -1
         var matched = false
         while not matched:
             val remaining = deadline_ms - current_time_ms()
             val wait_ms = if remaining > 0: remaining else: 0
-            val completions = self.driver.poll(64, wait_ms)
+            val completions = driver.poll(1, wait_ms)
             for c in completions:
                 if c.id == accept_op:
                     matched = true
@@ -342,9 +344,10 @@ class AsyncTlsListener:
             if matched:
                 break
             if remaining <= 0 or current_time_ms() >= deadline_ms:
-                self.driver.cancel(accept_op)
+                driver.close()
                 return Err(IoError(kind: IoErrorKind.TimedOut, message: "accept timed out"))
 
+        driver.close()
         if client_fd < 0:
             return Err(IoError(kind: IoErrorKind.Other, message: "accept failed"))
 
