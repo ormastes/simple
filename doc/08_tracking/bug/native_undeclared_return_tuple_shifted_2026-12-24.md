@@ -88,3 +88,36 @@ git show 730b925063f:src/lib/nogc_async_mut/dns/types.spl > src/lib/nogc_async_m
 
 Then compile the test natively, run it, and restore the file. The row closes when the test
 passes that way in a native program (exit 0).
+
+## 2026-12-26: what the repair covers, and the cases that remain
+
+The cause is in HIR, not in the import: `tail_value_return_type_v1`
+(`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl`) gave a tuple tail no
+type, so the function was `Any` (W-RET-INFER-001) in its own file as well. The repair types
+the function by the tuple when the type of every element is known where it is declared: a
+literal, a typed parameter, a cast, arithmetic on typed parameters, a top-level binding with
+an annotation or a typed initializer. With `return (a, b)` in the body, every return and the
+tail have to give the same tuple type.
+
+Owner decision 2026-12-26: a tuple with an element of unknown type stays `Any` with
+W-RET-INFER-001; it is not a compile error, because these 16 functions of `src/lib` would
+stop compiling. They are the known remaining cases. Native callers of them still read the
+members without a type; **declare the return type** (`-> (text, i64)`) to repair one.
+
+| File | Function | Unknown element |
+|---|---|---|
+| `nogc_sync_mut/fuzz.spl:106,120,134,148` | `gen_text`, `gen_ascii`, `gen_alpha`, `gen_identifier` | local from a destructuring, method call |
+| `nogc_sync_mut/fuzz.spl:168` | `gen_list_int` | local bound to `[]` |
+| `nogc_sync_mut/stomp/frame.spl:10,60` | `parse_stomp_frame`, `parse_stomp_header_line` | `return` of locals |
+| `nogc_sync_mut/benchmark/types.spl:17`, `gc_async_mut/benchmark/types.spl:17`, `nogc_async_mut/benchmark/types.spl:17` | `create_benchmark_suite` | locals without a type |
+| `nogc_sync_mut/tls/cipher.spl:227` | `derive_keys` | locals bound to call results |
+| `nogc_sync_mut/tls/record.spl:361` | `derive_keys_hex` | locals bound to call results |
+| `nogc_sync_mut/tls/handshake.spl:170` | `build_sni_extension_hex` | module constant, local |
+| `common/yaml/types.spl:9` | `yaml_null` | `nil` |
+| `common/json/parser.spl:42` | `json_parser_null` | `nil` |
+| `common/json/types.spl:14` | `json_null` | `nil` |
+
+Twelve more functions of the same shape have a parameter without a type (`gen_bool(rng)`,
+`compare_benchmarks(result1, result2)`, ...); such a function is dynamic as a whole and this
+inference never sees it. Not typed either: an early `return` of a local binding, and a tuple
+with a parameter that an inner scope binds again.
