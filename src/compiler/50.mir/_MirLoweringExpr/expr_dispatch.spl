@@ -12927,7 +12927,11 @@ impl MirLowering:
                                 self.remember_local_hir_type(result_local.id, optional_int, 0, 0)
                                 self.kept_exists_int_locals[result_local.id] = true
                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
-                            self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                            if expr.implicit_option_binding:
+                                self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                            else:
+                                val optional_scalar = HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, optional_scalar, 0, 0)
                             self.exists_scalar_word_locals[result_local.id] = true
                         case HirTypeKind.Str:
                             # bug=enum_payload_type_mismatch_optional_text_2026-10-24:
@@ -12962,8 +12966,15 @@ impl MirLowering:
                             # word. Preserve its exact declared trait owner so
                             # calls in the present branch select its vtable,
                             # without guessing from method names or impl count.
+                            # An explicit `x.?` (not `if val`) stays `T?` so
+                            # value-position match/if arms preserve absence
+                            # instead of reading raw RT_NIL (3) as truthy.
+                            val exists_named_hir = if expr.implicit_option_binding:
+                                exists_payload_type
+                            else:
+                                HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
                             if self.native_trait_owner_for_type(exists_payload_type) != "":
-                                self.remember_local_hir_type(result_local.id, exists_payload_type, 2, 0)
+                                self.remember_local_hir_type(result_local.id, exists_named_hir, 2, 0)
                             else:
                                 # A declared class/struct/enum payload keeps its
                                 # owner too: `if val c = opt: match c: case Int(v)`
@@ -12976,10 +12987,14 @@ impl MirLowering:
                                 # `!= nil` test is never folded.
                                 val exists_named_kind = enum_payload_nominal_kind(exists_named_owner, self.symbols)
                                 if exists_named_kind >= 1 and exists_named_kind <= 3:
-                                    self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
+                                    self.remember_local_hir_type(result_local.id, exists_named_hir, 0, 0)
                         case HirTypeKind.DynTrait(_):
                             if self.native_trait_owner_for_type(exists_payload_type) != "":
-                                self.remember_local_hir_type(result_local.id, exists_payload_type, 2, 0)
+                                val exists_dyn_hir = if expr.implicit_option_binding:
+                                    exists_payload_type
+                                else:
+                                    HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, exists_dyn_hir, 2, 0)
                         case _: ()
                 elif self.local_is_str(base_local) and base_presence_bit < 0:
                     # A non-optional `text` tested with `.?` (e.g. `val held = word.?`)
@@ -13559,8 +13574,12 @@ impl MirLowering:
         `off` skips the counting, not just the report)."""
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
+        val match_expected = if mir_expected_join_type_v1(expected_type) == None:
+            self.join_exists_bool_expected_for_match_v1(arms, scrutinee.span)
+        else:
+            expected_type
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
-            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+            return self.lower_match_case_unchecked(scrutinee, arms, match_expected)
         var guarded_arms = 0
         var guard_scan = 0
         while guard_scan < arms.len():
@@ -13569,12 +13588,12 @@ impl MirLowering:
                 guarded_arms = guarded_arms + 1
             guard_scan = guard_scan + 1
         if guarded_arms == 0:
-            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+            return self.lower_match_case_unchecked(scrutinee, arms, match_expected)
         val outer_expected = self.match_guards_expected
         val outer_lowered = self.match_guards_lowered
         self.match_guards_expected = guarded_arms
         self.match_guards_lowered = 0
-        val lowered_local = self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+        val lowered_local = self.lower_match_case_unchecked(scrutinee, arms, match_expected)
         val want_guards = self.match_guards_expected
         val got_guards = self.match_guards_lowered
         self.match_guards_expected = outer_expected
