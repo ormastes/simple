@@ -1,0 +1,79 @@
+# @cover src/compiler/20.hir/hir_lowering/float_list_literal_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An integer beside a float in a list literal, both lanes
+
+`native_integer_beside_plain_float_in_list_reads_near_zero_2026-12-24`: in
+`[1.5, 1]` native code read the 1 as a number near 0, and `[1, 1.5]` lost the
+1.5; the interpreter kept an integer. A statically known integer beside a float
+is a float (decision 37): a literal, a variable, a field, a call, `-n`; in f32,
+nested lists, beside a `f64?`, a `[f64]` or nil. An f32 beside a computed
+integer or an f64 gives an f64, as in the arms of an `if`; a literal beside it
+is an f32. Text, bool, nil and `any` in a declared `[f64]` stay refused.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+val FL_CASES = [
+    ("a literal, a variable, a field, a call and a sum", "places", "1.0 1.0 4.0 4.0 -1.0 6.0 3.0 5.0 -4.0 2.0 0.5 4.5"),
+    ("beside an f32", "narrow", "1.5 1.0 1.0 1.5 1.5 4.0 1.5 4.0 1.0 4.0 1.5 1.5 2.5 1.0"),
+    ("in a declared [f64] and [f32]", "declared", "1.5 1.0 1.5 4.0 1.0 2.5 1.5 4.0 0.25"),
+    ("in nested lists", "nested", "1.0 2.0 1.0 1.5 4.0 4.0 1.0 2.0 4.0 1.0"),
+    ("as an argument, a result, in a loop, a map, a dictionary and a tuple", "uses", "1.0 4.0 6.5 6.5 3.0 5.5 2.0 1.0 1.0 3 true true"),
+    ("in an if element; integers alone and a list with a text stay", "mixed", "1.0 7.0 2 1 9007199254740992.0"),
+    ("beside a f64?", "optional", "2.5 1.0 1.0"),
+    ("beside nil", "beside_nil", "1.5 1.0 9.5 1.5 2.0 1.5 0.5 1.0"),
+    ("beside a list of floats, and nil beside them", "named_floats", "1.0 4.0 4.0 4.0 9.5 1.5 1.0 1.5")
+]
+
+fn fl_programs() -> text: file_read("test/fixtures/compiler/float_list_literal/programs.spl")
+
+fn fl_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "fl.spl", "fl", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("fl.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "An integer beside a float in a list literal":
+    for (name, entry, wanted) in FL_CASES:
+        it "is a float in the interpreter: {name}":
+            expect(fl_interpret(fl_programs() + "\nfn main() -> text: {entry}()\n")).to_equal(wanted)
+
+    if host_os() != "linux":
+        skip("is a float in native code", "the link line uses Linux linker flags")
+    else:
+        it "is a float in native code":
+            var calls = ""
+            var wanted_lines = ""
+            for (_, entry, wanted) in FL_CASES:
+                calls = calls + "    print {entry}()\n"
+                wanted_lines = wanted_lines + wanted + "\n"
+            expect(native_program_output(fl_programs() + "\nfn main() -> i64:\n" + calls + "    0\n", "float_list_literal")).to_equal(wanted_lines)
+
+    it "another kind in a declared list of floats stays refused":
+        for (other, found) in [("\"x\"", "found text"), ("true", "found bool"), ("nil", "nil cannot flow"), ("v", "found HirTypeKind::Any")]:
+            for float_type in ["f64", "f32"]:
+                val checked = simple_semantic_check_source("fn g(v: any) -> i64:\n    val a: [" + float_type + "] = [1.5, " + other + "]\n    a.len()\n", "fl.spl")
+                expect(checked.diagnostics.len()).to_equal(1)
+                expect(checked.diagnostics[0]).to_contain(found)
+        expect(simple_semantic_check_source("fn g(n: i64) -> i64:\n    val a: [f64] = [1.5, 1, n]\n    a.len()\n", "fl.spl").diagnostics.len()).to_equal(0)
