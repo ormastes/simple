@@ -2340,3 +2340,9 @@ One level: an absent `p` stays absent. `some_of_optional_v1` runs in the slot ho
 where the type of a local is known only after the statements (`late_slot`). A written `T??`, an untyped binding and the `T?`
 of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
 Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.
+
+## A `char` slot holds a cut text handle (2026-12-26)
+
+`'b'` is a text until the lexer switch, but a `char` parameter or field is an `i32`: the handle is cut, not converted. Equal
+one-byte literals compare equal only because they share a handle. A wrong `char` answer is this row before it is a new one: test
+it with a plain parameter against a literal first. Row: `native_char_value_is_text_handle_2026-12-23`.
