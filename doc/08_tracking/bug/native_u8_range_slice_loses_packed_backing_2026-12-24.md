@@ -25,8 +25,11 @@ asking for the layout. `src/compiler/99.loader/smf_segment_load.spl:75` produced
 ## Cause and repair
 
 The range slice itself was packed. The private copy that a binding makes (`val s = x[a..b]`) pushed one word per byte.
-9b3de1aad36 replaces that loop by one `rt_array_copy` on hosted targets. The binary measured packed in 9 of 9 cases (Stage 2 of
-7183100e1a6) has the same text of the four functions concerned as release c4783ebc685.
+9b3de1aad36 replaces that loop by one `rt_array_copy` on hosted targets. The landed fixture is packed in
+8 of 8 cases with the combined Stage 2 of 7183100e1a6 and in 2 of 8 with simple-p3, which lacks the repair.
+
+Open: f45dcbbd2a6 later added four lines to `finish_array_copy_v1` and two callers in `snapshot_for_array_collection_v1`.
+The row needs a binary whose source contains f45dcbbd2a6: build and run `test/fixtures/compiler/u8_copy/slices.spl` with it.
 
 Spec: `test/01_unit/compiler/mir/u8_slice_packed_native_repro_spec.spl`. Freestanding and wasm targets are
 followed in `bound_u8_copy_unpacked_on_freestanding_and_wasm_2026-12-25`, the raw users above in
