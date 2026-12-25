@@ -26133,7 +26133,9 @@ int rt_str_is_ascii_cached(RtCoreString* s) {
  * the thread driving that loop: no shared state, so no lock.
  * Token contract (shared with the Rust runtime and the interpreter): an event
  * for an fd with no registered token reports the fd itself as the token.
- * An error/hangup-only event (no EPOLLIN/EPOLLOUT) reports ready == 0 (Read).
+ * An error/hangup-only event: this epoll loop and the interpreter report
+ * ready == 0 (Read). The WSAPoll loop below and the Rust runtime report what the
+ * fd was registered for; kqueue does so by itself, it ends each filter with EV_EOF.
  * The poll_results/poll_ready/poll_tokens getters below give the last poll of
  * the calling thread (the getter ABI has no loop argument). */
 typedef struct { int64_t token; int64_t set; } RtEvReg;
