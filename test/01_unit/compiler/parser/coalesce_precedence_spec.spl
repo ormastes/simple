@@ -1,0 +1,91 @@
+# Precedence of `??` in the self-hosted parser.
+#
+# `??` is weaker than arithmetic, bit operators and ranges, and stronger than
+# comparisons, shifts, `in`, `is`, `and`, `or` and `|>`. It is right-associative.
+# An operator expression directly left of `??` needs parentheses.
+use std.spec.{describe, it, expect}
+use compiler.core.parser.*
+use compiler.core.parser.{parser_get_errors, par_kind_get}
+use compiler.core.parser_expr.{parse_expr}
+use compiler.core.tokens.{tok_precedence, tok_is_right_assoc, TOK_QUESTION_QUESTION, TOK_EQ, TOK_LT, TOK_KW_IN, TOK_DOT_DOT, TOK_PLUS}
+use compiler.core.ast.*
+
+fn show(e: i64) -> text:
+    if e < 0: return "_"
+    val tag = expr_get_tag(e)
+    if tag == EXPR_IDENT: return expr_get_str(e)
+    if tag == EXPR_INT_LIT: return "{expr_get_int(e)}"
+    val left = show(expr_get_left(e))
+    if tag == EXPR_NULL_COALESCE: return "({left} ?? {show(expr_get_right(e))})"
+    if tag == EXPR_BINARY: return "({left} op {show(expr_get_right(e))})"
+    if tag == EXPR_RANGE: return "({left} .. {show(expr_get_right(e))})"
+    if tag == EXPR_UNARY: return "(un {left})"
+    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
+        var args = ""
+        for arg in expr_get_args(e):
+            args = args + " " + show(arg)
+        return "[{left}{args}]"
+    "tag{tag}"
+
+fn tree(source: text) -> text:
+    parser_init(source)
+    val result = show(parse_expr())
+    if parser_get_errors().len() > 0: return "refused"
+    result
+
+describe "Precedence of ??":
+    it "is stronger than comparisons, shifts, in and is":
+        for op in ["==", "!=", "<", ">", "<=", ">=", "<<", ">>", "is"]:
+            expect(tree("a ?? b {op} c")).to_equal("((a ?? b) op c)")
+            expect(tree("c {op} a ?? b")).to_equal("(c op (a ?? b))")
+        expect(tree("a ?? b in c")).to_equal("[c (a ?? b)]")
+        expect(tree("a ?? b not in c")).to_equal("(un [c (a ?? b)])")
+
+    it "is stronger than and, or, not and the pipe":
+        expect(tree("a ?? b and c")).to_equal("((a ?? b) op c)")
+        expect(tree("a ?? b or c")).to_equal("((a ?? b) op c)")
+        expect(tree("c and a ?? b")).to_equal("(c op (a ?? b))")
+        expect(tree("not a ?? b")).to_equal("(un (a ?? b))")
+        expect(tree("a ?? b |> f")).to_equal("[f (a ?? b)]")
+
+    it "is weaker than arithmetic, bit operators and ranges on its right":
+        for op in ["+", "-", "*", "/", "%", "**", "|", "&", "xor"]:
+            expect(tree("a ?? b {op} c")).to_equal("(a ?? (b op c))")
+        expect(tree("a ?? 0..c")).to_equal("(a ?? (0 .. c))")
+
+    it "is right-associative":
+        expect(tree("a ?? b ?? c")).to_equal("(a ?? (b ?? c))")
+
+    it "refuses an operator expression on its left without parentheses":
+        for op in ["+", "-", "*", "/", "%", "**", "|", "&", "xor"]:
+            expect(tree("x {op} a ?? b")).to_equal("refused")
+        for source in ["0..a ?? b", "-a ?? b", "~a ?? b", "a ?? x + b ?? c", "f(x + a ?? b)", "(x) + a ?? b", "x + (a) ?? b"]:
+            expect(tree(source)).to_equal("refused")
+
+    it "names both ways to write it":
+        parser_init("x + a ?? b")
+        val _ = parse_expr()
+        val message = parser_get_errors().join(" ")
+        expect(message).to_contain("(a ?? b)")
+        expect(message).to_contain("(x + a) ?? b")
+
+    it "takes both with parentheses":
+        expect(tree("x + (a ?? b)")).to_equal("(x op (a ?? b))")
+        expect(tree("(x + a) ?? b")).to_equal("((x op a) ?? b)")
+        expect(tree("((x + a)) ?? b")).to_equal("((x op a) ?? b)")
+        expect(tree("(-a) ?? b")).to_equal("((un a) ?? b)")
+        expect(tree("(0..a) ?? b")).to_equal("((0 .. a) ?? b)")
+        expect(tree("a ?? (x + b) ?? c")).to_equal("(a ?? ((x op b) ?? c))")
+
+    it "reads a call argument the same way":
+        expect(tree("f(a ?? b == c)")).to_equal("[f ((a ?? b) op c)]")
+        expect(tree("f(a ?? b ?? c)")).to_equal("[f (a ?? (b ?? c))]")
+        expect(tree("f((x + a) ?? b)")).to_equal("[f ((x op a) ?? b)]")
+
+    it "has a place in the precedence table":
+        val here = tok_precedence(TOK_QUESTION_QUESTION)
+        for weaker in [TOK_EQ, TOK_LT, TOK_KW_IN]:
+            expect(tok_precedence(weaker) < here).to_equal(true)
+        for stronger in [TOK_DOT_DOT, TOK_PLUS]:
+            expect(here < tok_precedence(stronger)).to_equal(true)
+        expect(tok_is_right_assoc(TOK_QUESTION_QUESTION)).to_equal(true)

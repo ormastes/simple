@@ -1684,6 +1684,21 @@ x ?? y      # Null coalescing
 x.?         # Existence check (is present/non-empty)
 ```
 
+`??` is weaker than arithmetic, bit operators and ranges, and stronger than
+comparisons, shifts, `in`, `is`, `and`, `or` and `|>`. It is right-associative:
+
+```text
+a ?? b == c     # (a ?? b) == c
+a ?? b and c    # (a ?? b) and c
+a ?? b + c      # a ?? (b + c)
+x + a ?? b      # error: write x + (a ?? b) or (x + a) ?? b
+```
+
+An operator expression (arithmetic, bit operator, range, unary operator)
+directly left of `??` needs parentheses. The Rust seed still reads these forms
+in another way (`seed_reads_coalesce_with_other_precedence_2026-12-25`), so
+write parentheses in code that the seed also runs.
+
 ### Multi-line Operator Continuation
 
 Owner decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`):

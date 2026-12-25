@@ -530,15 +530,25 @@ fn parse_comparison() -> i64:
 
 fn parse_null_coalesce() -> i64:
     parser_expr_trace_step("null-coalesce")
-    var left = parse_range()
-    while true:
-        if par_kind_get() == 132:
-            parser_advance()
-            val right = parse_range()
-            left = expr_null_coalesce(left, right, 0)
-        else:
-            break
-    left
+    expr_nest_state.paren_expr = -1
+    val left = parse_range()
+    parse_coalesce_tail(left, left == expr_nest_state.paren_expr)
+
+# `left ?? right`, right-associative. An operator expression is never empty, so
+# without parentheses (`x + a ?? b`) the `??` was meant for its last operand;
+# the seed also read it that way. Such a left side is refused.
+fn parse_coalesce_tail(left: i64, left_is_operand: bool) -> i64:
+    if par_kind_get() != TOK_DOUBLE_QUESTION:
+        return left
+    if not left_is_operand:
+        val tag = expr_get_tag(left)
+        if tag == EXPR_BINARY or tag == EXPR_UNARY or tag == EXPR_RANGE:
+            parser_error("the left side of `??` is an operator expression, which is never empty: write `x + (a ?? b)` or `(x + a) ?? b`")
+    parser_advance()
+    expr_null_coalesce(left, parse_null_coalesce(), 0)
+
+pub fn parser_paren_expr_mark(node: i64) -> ():
+    expr_nest_state.paren_expr = node
 
 fn parser_range_endpoint_absent() -> bool:
     val kind = par_kind_get()
@@ -785,13 +795,7 @@ fn parse_binary_from(base: i64) -> i64:
         val right = parse_bit_or()
         left = expr_range(left, right, 1, 0)
     # Null coalesce
-    while true:
-        if par_kind_get() == 132:
-            parser_advance()
-            val right = parse_range()
-            left = expr_null_coalesce(left, right, 0)
-        else:
-            break
+    left = parse_coalesce_tail(left, left == base)
     # Comparisons
     while true:
         if par_kind_get() == 80:
@@ -2270,9 +2274,11 @@ pub struct ExprNestState:
     g_arrow_is_val: [bool]
     g_arrow_marks: [i64]
     par_pattern_depth: i64
+    # @allow(primitive_api) Node of the last `( expr )`, -1 when none in this operand.
+    paren_expr: i64
 
 fn expr_nest_state_fresh() -> ExprNestState:
-    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0)
+    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0, paren_expr: -1)
 
 var expr_nest_state: ExprNestState = expr_nest_state_fresh()
 
@@ -2298,6 +2304,7 @@ pub fn expr_nest_state_take() -> ExprNestState:
 pub fn expr_nest_state_install(s: ExprNestState) -> ():
     expr_nest_state = s
 
+export parser_paren_expr_mark
 export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
 export parser_pattern_depth_enter, parser_pattern_depth_leave, parser_in_pattern_context, parser_pattern_depth_reset
 
