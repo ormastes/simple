@@ -438,3 +438,56 @@ describe "hosted extern fabrication guard over COFF objects":
                 expect(message).to_contain("wk_bad")
             case Ok(_): expect(false).to_equal(true)
         file_delete(obj)
+
+    it "reads a section number above 32767 as a section, not as a reference":
+        # The classic SectionNumber is unsigned. Read as a signed word, section
+        # 0x8000 came out negative and an empty weak definition there passed as
+        # a weak reference. This one-section fixture names section 0x8000, so
+        # the honest answer is an unreadable fallback, never an accepted one.
+        val data = _coff_fixture(6, [
+            _coff_symbol_record("wk_high", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".h_dflt", 0, 0x8000, COFF_FIXTURE_EXTERNAL, 0)])
+        val symbols = coff_scan_symbols_only(data).unwrap()
+        expect(symbols[1].section_number).to_equal(32768)
+        val obj = _coff_fixture_path("weak_high_section.obj")
+        expect(file_write_bytes(obj, data)).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("fallback section 32768 is out of bounds")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "refuses a weak external that falls back on a debug symbol":
+        val obj = _coff_fixture_path("weak_debug_fallback.obj")
+        expect(file_write_bytes(obj, _coff_fixture(6, [
+            _coff_symbol_record("wk_dbg", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".d_dflt", 0, -2, COFF_FIXTURE_EXTERNAL, 0)]))).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("debug symbol")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)
+
+    it "refuses a weak body whose section data lies outside the file":
+        # A nop-only body is an empty definition. With the section's raw-data
+        # pointer past the end of the file the bytes cannot be read; the body
+        # must not pass on its length alone.
+        val nop: [u8] = [0x90u8]
+        var data = _coff_fixture_with_text(nop, [
+            _coff_symbol_record("wk_far", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".f_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        # PointerToRawData of the only section header: file offset 20 + 20.
+        data[40] = 0x00u8
+        data[41] = 0x00u8
+        data[42] = 0x10u8
+        data[43] = 0x00u8
+        val obj = _coff_fixture_path("weak_body_outside_file.obj")
+        expect(file_write_bytes(obj, data)).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("cannot judge the weak externals of " + obj)
+                expect(message).to_contain("lies outside the file")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(obj)

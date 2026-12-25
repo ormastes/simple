@@ -138,7 +138,7 @@ struct CoffRelocationValue:
 # doc/08_tracking/bug/seed_cross_module_call_overhead_2026-11-13.md).
 
 # TODO(seed_cross_module_call_overhead_2026-11-13): add a parity spec that runs
-# these local readers (_coff_u16/_coff_u32/_coff_i16/_coff_i32/_coff_fixed_name)
+# these local readers (_coff_u16/_coff_u32/_coff_i32/_coff_fixed_name)
 # and std.common.pe.pe_image_v1's pe_u16_le_v1/pe_u32_le_v1/pe_fixed_name_v1 over
 # the same in-range, edge and out-of-range offsets, so the two copies cannot drift
 # until the readers are folded.
@@ -152,9 +152,15 @@ fn _coff_u32(data: [u8], offset: i64) -> i64:
         ((data[offset + 2] as i64) << 16) | ((data[offset + 3] as i64) << 24)
     )
 
-fn _coff_i16(data: [u8], offset: i64) -> i64:
+fn _coff_section_number_16(data: [u8], offset: i64) -> i64:
+    """SectionNumber of a classic (non-bigobj) symbol record. The field is
+    unsigned: 1..0xfeff are sections, and only 0xffff (absolute, -1) and
+    0xfffe (debug, -2) are the special values. Read as a signed word,
+    sections 32768 and above came out negative and looked like neither."""
     val value = _coff_u16(data, offset)
-    if value >= 32768: value - 65536 else: value
+    if value == 0xffff: return -1
+    if value == 0xfffe: return -2
+    value
 
 fn _coff_i32(data: [u8], offset: i64) -> i64:
     val value = _coff_u32(data, offset)
@@ -276,7 +282,7 @@ fn coff_scan_symbols_only(data: [u8]) -> Result<[CoffSymbol], text>:
         val name_result = _coff_symbol_name(data, base, string_table)
         if name_result.is_err(): return Err(name_result.unwrap_err())
         val value = _coff_u32(data, base + 8)
-        val section_number = if bigobj: _coff_i32(data, base + 12) else: _coff_i16(data, base + 12)
+        val section_number = if bigobj: _coff_i32(data, base + 12) else: _coff_section_number_16(data, base + 12)
         val symbol_type = _coff_u16(data, base + (if bigobj: 16 else: 14))
         val storage_class = data[base + (if bigobj: 18 else: 16)] as i64
         val auxiliary_count = data[base + (if bigobj: 19 else: 17)] as i64
@@ -355,7 +361,7 @@ fn coff_parse_object(data: [u8]) -> Result<CoffObject, text>:
         val name_result = _coff_symbol_name(data, base, string_table)
         if name_result.is_err(): return Err(name_result.unwrap_err())
         val value = _coff_u32(data, base + 8)
-        val section_number = if bigobj: _coff_i32(data, base + 12) else: _coff_i16(data, base + 12)
+        val section_number = if bigobj: _coff_i32(data, base + 12) else: _coff_section_number_16(data, base + 12)
         val symbol_type = _coff_u16(data, base + (if bigobj: 16 else: 14))
         val storage_class = data[base + (if bigobj: 18 else: 16)] as i64
         val auxiliary_count = data[base + (if bigobj: 19 else: 17)] as i64
@@ -535,6 +541,10 @@ fn coff_weak_external_bodies(data: [u8], symbols: [CoffSymbol]) -> Result<[CoffW
         val fallback = symbols[found]
         if found == weak_position or fallback.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
             return Err("weak external COFF symbol '{weak.name}' has an invalid fallback")
+        # Only undefined (0) and absolute (-1) are a weak reference. A debug
+        # symbol (-2) is no fallback a linker can bind; refuse it as unreadable.
+        if fallback.section_number < -1:
+            return Err("weak external COFF symbol '{weak.name}' falls back on a debug symbol, not a definition or a reference")
         var limit: i64 = 0
         if fallback.section_number > 0:
             if fallback.section_number > header.section_count:
@@ -575,8 +585,11 @@ fn coff_weak_external_bodies(data: [u8], symbols: [CoffSymbol]) -> Result<[CoffW
                 (fallback.section_number - 1) * COFF_SECTION_HEADER_SIZE
             val raw_pointer = _coff_u32(data, section_header + 20)
             val body_start = raw_pointer + fallback.value
-            if (_coff_u32(data, section_header + 36) & COFF_SECTION_CNT_CODE) != 0 and
-                    raw_pointer > 0 and body_start + extent <= data.len():
+            if (_coff_u32(data, section_header + 36) & COFF_SECTION_CNT_CODE) != 0:
+                # The bytes must be there to be read: a body that cannot be
+                # looked at is not accepted on its length alone.
+                if raw_pointer <= 0 or body_start + extent > data.len():
+                    return Err("weak external COFF symbol '{symbols[weak_positions[slot]].name}' fallback body lies outside the file")
                 if header.machine == COFF_MACHINE_AMD64 or header.machine == COFF_MACHINE_I386:
                     filler_only = _coff_x86_filler_only(data, body_start, body_start + extent)
                 elif header.machine == COFF_MACHINE_ARM64:
