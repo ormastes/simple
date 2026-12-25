@@ -2073,6 +2073,36 @@ fn _driver_dotted_application_candidates_v1(module_path: text) -> [text]:
     candidates
 
 
+# Directory a packaged importer resolves from, "" for every other importer. The
+# MC/DC probe owner is imported by the compiler, not by the file that names it,
+# so with a package it always is a packaged import.
+fn _driver_packaged_importer_v1(module_path: text, entry_dir: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "": return ""
+    if module_path == "std.nogc_sync_mut.mcdc.static_probe" or
+            module_path == "std.nogc_sync_mut.mcdc.dynamic_probe":
+        return prefix + "src/lib"
+    val importer = _driver_canonical_source_path(entry_dir)
+    if (importer + "/").starts_with(prefix + "src/"): importer else: ""
+
+# Modules are bound by name. When `owner` already has the name a packaged and a
+# project importer spell alike, one of them would silently get the other's file.
+# "" or the refusal, for `importer_dir` importing `spelled` as `file`.
+pub fn driver_packaged_name_conflict_v1(spelled: text, importer_dir: text, file: text, owner: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "" or owner == "" or _driver_physical_source_key(owner) == _driver_physical_source_key(file): return ""
+    if owner.starts_with(prefix + "src/") == file.starts_with(prefix + "src/"): return ""
+    "PACKAGE_MODULE_NAME_CONFLICT: import '{spelled}' in '{importer_dir}' is '{file}', but '{owner}' is already imported by that name; the installed library and the project both have it, rename the project file"
+
+# The declared roots that may answer an importer. For a packaged module only a
+# composition overlay may: a project file of the same name is an accident.
+fn _driver_importer_source_roots_v1(module_path: text, source_roots: [text], entry_dir: text) -> [text]:
+    if _driver_packaged_importer_v1(module_path, entry_dir) == "": return source_roots
+    var overlays: [text] = []
+    for root in source_roots:
+        if _driver_composition_root_name_v1(root) != "": overlays.push(root)
+    overlays
+
 # A packaged module sees only `<package>/src/`, the tree the package authority
 # judges. Nothing beside it answers: not `<package>/compiler/..`, not a file a
 # relative import climbs to, not the working directory.
@@ -2092,11 +2122,9 @@ fn _driver_resolve_packaged_import_v1(module_path: text, importer: text, source_
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_resolve_entry_import_exact", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> text:
-    val package_prefix = _driver_packaged_prefix_v1()
-    if package_prefix != "":
-        val importer = _driver_canonical_source_path(entry_dir)
-        if (importer + "/").starts_with(package_prefix + "src/"):
-            return _driver_resolve_packaged_import_v1(module_path, importer, package_prefix + "src/")
+    val packaged_importer = _driver_packaged_importer_v1(module_path, entry_dir)
+    if packaged_importer != "":
+        return _driver_resolve_packaged_import_v1(module_path, packaged_importer, _driver_packaged_prefix_v1() + "src/")
 
     val relative = _driver_resolve_relative_entry_import(module_path, entry_dir)
     if relative != "":
@@ -2294,12 +2322,13 @@ pub fn _driver_resolve_source_root_entry_import_from_v1(module_path: text, sourc
             _g_resolved_source_root_import_cache[cache_key] = encoded
     selected
 
-fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, source_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
+fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, declared_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
     # Match native-build's ordered explicit-root contract before probing the
     # checkout. A composition overlay is authoritative for the module it owns;
     # re-resolving that name in src/ silently restores an excluded provider.
     # Relative imports remain owned by their importing file, not overlays.
     if module_path.starts_with("."): return SourceRootResolutionV1.Missing
+    val source_roots = _driver_importer_source_roots_v1(module_path, declared_roots, entry_dir)
     var probe = module_path
     while probe != "":
         val segments = probe.split(".")

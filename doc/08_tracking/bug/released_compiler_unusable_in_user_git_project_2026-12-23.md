@@ -86,6 +86,13 @@ the inventory covers. Files elsewhere under the package root (`examples/`, or a
 project below a root such as `$HOME`) are user sources: only the user's own
 command line or imports reach them.
 
+Such an import is answered by the package even when the project has a file of
+that name (`src/json.spl` for a packaged `use json.*`). Only a declared
+composition overlay (`--source <..>/compositions/<overlay>`) replaces a module
+for packaged importers, and the hidden MC/DC probe import counts as packaged.
+Modules are still bound by name, so a project that imports its own `json` while a
+packaged module imports `json` is refused (`PACKAGE_MODULE_NAME_CONFLICT`).
+
 The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.

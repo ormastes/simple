@@ -1,0 +1,162 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A packaged module's imports are answered by its package
+
+A project file with the same name as a library module is no provider for the
+packaged library. Only a declared composition overlay (`--source
+<..>/compositions/<overlay>`) replaces a module for packaged importers.
+"""
+
+# @tag: unit, compiler, driver, native-build
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.io_runtime.{dir_create_all, file_write, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_source_pipeline_loading.*
+use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release, driver_package_stdlib_prepare_v1}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+
+val CORE = "src/lib/common/string_core.spl"
+val PROBE = "src/lib/nogc_sync_mut/mcdc/static_probe.spl"
+val HELPER = "pub fn helper() -> i64:\n    1\n"
+
+fn put(path: text, content: text):
+    dir_create_all(path.substring(0, path.rfind("/")))
+    file_write(path, content)
+
+# A package whose string_core imports `module_path`, and a project using it.
+fn fixture(label: text, module_path: text, listed: [text]) -> text:
+    val root = env_cwd_raw() + "/build/test-artifacts/package-order-" + label + "-{getpid()}"
+    val core = "use {module_path}.*\npub fn len2() -> i64:\n    2\n"
+    put(root + "/" + CORE, core)
+    var rows = [CORE + "|sha256_{sha256_text(core)}|{core.byte_len()}"]
+    for name in listed:
+        put(root + "/" + name, HELPER)
+        rows.push(name + "|sha256_{sha256_text(HELPER)}|{HELPER.byte_len()}")
+    file_write(root + "/STDLIB_INVENTORY", "simple-stdlib-inventory/1\n" + rows.sort().join("\n") + "\n")
+    put(root + "-project/src/main.spl", "use std.common.string_core.*\nfn main() -> i64:\n    len2()\n")
+    root
+
+fn enter(root: text, mode: text) -> [text]:
+    val saved = [env_cwd_raw(), env_get("SIMPLE_MCDC_MODE") ?? ""]
+    env_set("SIMPLE_MCDC_MODE", mode)
+    env_set("SIMPLE_ASSET_ROOT", root)
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    env_set_cwd_raw(root + "-project")
+    driver_entry_scan_cache_release()
+    saved
+
+fn leave(saved: [text]):
+    env_set_cwd_raw(saved[0])
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+    env_set("SIMPLE_ASSET_ROOT", "")
+    env_set("SIMPLE_MCDC_MODE", saved[1])
+
+# Walked files; `P/` is the package root.
+fn walk(root: text, sources: [text] = ["src"], mode: text = "") -> text:
+    val saved = enter(root, mode)
+    val paths = _native_build_entry_closure("src/main.spl", sources, "")
+    leave(saved)
+    paths.join(" ").replace(root + "/", "P/")
+
+# The driver's own closure walk from the entry with the same roots.
+fn load(root: text, sources: [text] = ["src"]) -> text:
+    val saved = enter(root, "")
+    val closure = env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? ""
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "")
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY", root + "-project/src/main.spl")
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Aot
+    options.input_files = [root + "-project/src/main.spl"]
+    options.native_source_roots = sources
+    options.native_source_snapshot_root = root + "-project"
+    driver_package_stdlib_prepare_v1()
+    var driver = CompilerDriver.create(options)
+    val (ctx, ok) = driver.load_sources_impl(nil)
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY", "")
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", closure)
+    leave(saved)
+    # One row per alias; name each file once.
+    var files: [text] = []
+    for path in ctx.source_paths_owner:
+        if not files.contains(path): files.push(path)
+    val shown = if ok: files.join(" ") else: ctx.errors.join("; ")
+    shown.replace(root + "/", "P/").replace(root + "-project/", "")
+
+describe "an import of a packaged module":
+    it "is not answered by a project file of the same name":
+        for (label, module_path, project_file) in [
+                ("bare", "json", "src/json.spl"),
+                ("family", "common.json", "src/common/json.spl"),
+                ("std", "std.common.json", "src/std/common/json.spl"),
+                ("lib", "std.common.json", "src/lib/common/json.spl")]:
+            val root = fixture("accident-" + label, module_path, ["src/lib/common/json.spl"])
+            put(root + "-project/" + project_file, "pub fn helper() -> i64:\n    666\n")
+            dir_create_all(root + "-project/src/lib")
+            expect(label + ": " + walk(root, ["src", "src/lib"])).to_equal(
+                label + ": src/main.spl P/" + CORE + " P/src/lib/common/json.spl")
+            expect(label + ": " + load(root, ["src", "src/lib"])).to_equal(
+                label + ": src/main.spl P/" + CORE + " P/src/lib/common/json.spl")
+
+    it "is not answered by the project when the package lacks the module":
+        val root = fixture("lacking", "compiler.core.json", [])
+        put(root + "-project/src/compiler/core/json.spl", HELPER)
+        expect(walk(root)).to_equal("")
+
+    it "is answered by a declared composition overlay":
+        for (label, module_path) in [("bare", "json"), ("family", "common.json"), ("std", "std.common.json")]:
+            val root = fixture("overlay-" + label, module_path, ["src/lib/common/json.spl"])
+            val overlay = "src/compositions/slim/" + module_path.replace(".", "/") + ".spl"
+            put(root + "-project/" + overlay, HELPER)
+            expect(label + ": " + walk(root, ["src/compositions/slim", "src"])).to_equal(
+                label + ": src/main.spl P/" + CORE + " " + overlay)
+            expect(label + ": " + load(root, ["src/compositions/slim", "src"])).to_equal(
+                label + ": src/main.spl P/" + CORE + " " + overlay)
+            # Present but not declared: the package answers.
+            expect(label + ": " + walk(root)).to_equal(
+                label + ": src/main.spl P/" + CORE + " P/src/lib/common/json.spl")
+
+describe "an import of a project module":
+    it "still finds the project file first":
+        val root = fixture("own", "json", ["src/lib/common/json.spl"])
+        put(root + "-project/src/main.spl", "use json.*\nfn main() -> i64:\n    helper()\n")
+        put(root + "-project/src/json.spl", HELPER)
+        expect(walk(root)).to_equal("src/main.spl src/json.spl")
+
+    it "is refused when the package binds the same name to another file":
+        val root = fixture("both", "json", ["src/lib/common/json.spl"])
+        put(root + "-project/src/main.spl",
+            "use std.common.string_core.*\nuse json.*\nfn main() -> i64:\n    len2() + helper()\n")
+        put(root + "-project/src/json.spl", HELPER)
+        # Modules are bound by name, so the package would get the project's file.
+        expect(walk(root)).to_equal("")
+        expect(load(root)).to_equal("PACKAGE_MODULE_NAME_CONFLICT: import 'json' in 'P/src/lib/common' is 'P/src/lib/common/json.spl', " +
+            "but 'src/json.spl' is already imported by that name; the installed library and the project both have it, rename the project file")
+        # Another spelling of either file is no conflict.
+        put(root + "-project/src/main.spl",
+            "use std.common.string_core.*\nuse .json.*\nfn main() -> i64:\n    len2() + helper()\n")
+        expect(walk(root)).to_equal("src/main.spl P/" + CORE + " src/json.spl P/src/lib/common/json.spl")
+
+    it "keeps its order in a checkout, which has the library itself":
+        val root = fixture("checkout", "json", ["src/lib/common/json.spl"])
+        put(root + "-project/" + CORE, "use json.*\npub fn len2() -> i64:\n    2\n")
+        put(root + "-project/src/json.spl", HELPER)
+        put(root + "-project/src/lib/common/json.spl", HELPER)
+        expect(walk(root)).to_equal("src/main.spl " + CORE + " src/json.spl")
+
+describe "the hidden MC/DC import":
+    it "comes from the package in a project without the library":
+        val root = fixture("mcdc", "json", ["src/lib/common/json.spl", PROBE])
+        expect(walk(root, ["src"], "on")).to_equal(
+            "src/main.spl P/" + CORE + " P/" + PROBE + " P/src/lib/common/json.spl")
+
+    it "is not taken from a project file of the same name":
+        val root = fixture("mcdc-shadow", "json", ["src/lib/common/json.spl", PROBE])
+        put(root + "-project/" + PROBE, "pub fn helper() -> i64:\n    666\n")
+        expect(walk(root, ["src", "src/lib"], "on")).to_equal(
+            "src/main.spl P/" + CORE + " P/" + PROBE + " P/src/lib/common/json.spl")
