@@ -2884,9 +2884,29 @@ impl MirLowering:
 
     fn local_list_holds_any_v1(list: LocalId) -> bool:
         """Whether the source type of `list` is `[any]`, whose items are tagged words."""
-        if val list_type = self.find_local_hir_type(list.id):
+        if val raw_type = self.find_local_hir_type(list.id):
+            var list_type = raw_type
+            match list_type.kind:
+                case HirTypeKind.Ref(inner, _): list_type = inner
+                case _: ()
             return match list_type.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): element.kind == HirTypeKind.Any
+                case _: false
+        false
+
+    fn list_element_is_known_v1(list: LocalId) -> bool:
+        """False for an empty literal or error type, whose items have no type of their own."""
+        if self.noted_runtime_elem_type(list).?: return true
+        if val raw_type = self.find_local_hir_type(list.id):
+            var list_type = raw_type
+            match list_type.kind:
+                case HirTypeKind.Ref(inner, _): list_type = inner
+                case _: ()
+            return match list_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: false
+                        case _: true
                 case _: false
         false
 
@@ -2899,7 +2919,11 @@ impl MirLowering:
         # and finally generic i64-element Array type (matches
         # decode_runtime_value's own Array/Slice fallback convention) when
         # neither operand's MIR type is known -- e.g. `[] + [1]`.
-        val metadata_source = authority ?? concat_left
+        var metadata_source = authority ?? concat_left
+        val right_decides = not authority.? and not self.list_element_is_known_v1(concat_left) and self.list_element_is_known_v1(concat_right)
+        if right_decides:
+            # `[] + a`: only the right side says what the items are.
+            metadata_source = concat_right
         var array_result_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
         var array_result_type_known = false
         if val left_arr_ty = self.local_mir_type_of(metadata_source):
@@ -2951,7 +2975,7 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
         var array_cat_res: LocalId? = None
-        if self.array_receiver_is_u64_v1(concat_left) and self.array_receiver_is_u64_v1(concat_right):
+        if self.array_receiver_is_u64_v1(concat_right) and (right_decides or self.array_receiver_is_u64_v1(concat_left)):
             # A `[u64]` is packed or, from a branch, a dict or an outer list,
             # tagged. rt_array_concat gives an empty list for one of each; the
             # copy keeps the form of the left list and the append converts.
@@ -2990,15 +3014,20 @@ impl MirLowering:
                         0, 0)
             if val concat_element = self.noted_runtime_elem_type(metadata_source):
                 self.runtime_elem_value_type[array_cat_local.id] = concat_element
-            elif val concat_element = self.noted_runtime_elem_type(concat_right):
-                self.runtime_elem_value_type[array_cat_local.id] = concat_element
             elif not self.local_list_holds_any_v1(array_cat_local):
-                # `[any]` has the slot type i64 too. Noted as i64, a loop decoded
-                # its tagged items as integers.
-                match array_result_type.kind:
-                    case MirTypeKind.Array(element, _):
-                        self.runtime_elem_value_type[array_cat_local.id] = element
-                    case _: ()
+                # `[any]` has the slot type i64 too, and so has `[] + []`. Noted
+                # as i64 (or stamped with `concat_right`'s note), a loop decoded
+                # tagged items as the wrong type.
+                var right_note: MirType? = None
+                if right_decides or not self.list_element_is_known_v1(metadata_source):
+                    right_note = self.noted_runtime_elem_type(concat_right)
+                if val concat_element = right_note:
+                    self.runtime_elem_value_type[array_cat_local.id] = concat_element
+                elif self.list_element_is_known_v1(metadata_source) or self.list_element_is_known_v1(concat_right):
+                    match array_result_type.kind:
+                        case MirTypeKind.Array(element, _):
+                            self.runtime_elem_value_type[array_cat_local.id] = element
+                        case _: ()
             var elem_struct_recorded = false
             val left_elem_syms = self.array_element_struct_syms.get(metadata_source.id)
             if left_elem_syms != None:
@@ -7726,7 +7755,13 @@ impl MirLowering:
                     if val expected = left_element:
                         resolved_element = Some(expected)
                         if val actual = right_element:
-                            if not enum_payload_types_alias_equal(expected, actual, self.symbols):
+                            # A list of any takes typed items: each is a tagged word.
+                            # Keep [u64] rejected until rt_array_concat handles tagged + packed u64.
+                            val right_is_u64 = self.array_receiver_is_u64_v1(concat_other) or match actual.kind:
+                                case HirTypeKind.Int(64, false): true
+                                case _: false
+                            val takes_all = expected.kind == HirTypeKind.Any and not right_is_u64
+                            if not takes_all and not enum_payload_types_alias_equal(expected, actual, self.symbols):
                                 self.error_fatal("array concat element type mismatch", Some(args[0].value.span))
                                 return unresolved_receiver_local
                         elif not self.array_concat_is_empty_literal_v1(args[0].value):
