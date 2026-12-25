@@ -2,6 +2,7 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir._MirLoweringExpr.optional_record_owner.*
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.{mir_narrow_unsigned_integer_common_type}
 use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved}
 use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
@@ -6199,6 +6200,19 @@ impl MirLowering:
             self.emit_int_div_zero_trap_v1(rhs, is_modulo)
         val mir_op = self.lower_assign_op(op)
         var b = self.builder
+        # A narrow unsigned operand widens as for binary `/`: the backend takes
+        # the sign from the operands, and `-100 /= 7u32` divided unsigned.
+        if int_div_or_mod and not self.current_gpu_lowering_caps.is_gpu_kernel and not self.is_runtime_value_local(current.id) and not self.is_runtime_value_local(rhs.id):
+            if val current_type = self.local_mir_type_of(current):
+                if val rhs_type = self.local_mir_type_of(rhs):
+                    if current_type.kind != rhs_type.kind:
+                        if val common = mir_narrow_unsigned_integer_common_type(current_type, rhs_type):
+                            left_op = mir_operand_copy(b.emit_cast(left_op, common))
+                            right_op = mir_operand_copy(b.emit_cast(right_op, common))
+                            val wide = b.emit_binop(mir_op, left_op, right_op, common)
+                            val stored = b.emit_cast(mir_operand_copy(wide), current_type)
+                            self.builder = b
+                            return stored
         val result = b.emit_binop(mir_op, left_op, right_op, op_type)
         self.builder = b
         result
