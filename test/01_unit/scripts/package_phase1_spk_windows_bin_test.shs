@@ -65,6 +65,21 @@ actual_sha=$(sha256sum "$extracted_exe" | cut -d' ' -f1)
 [ "$actual_sha" = "$expected_sha" ] || fail "extracted bin/simple.exe sha256 mismatch: got $actual_sha expected $expected_sha"
 [ "$(tr -d '[:space:]' < "$fx/extract-win/$win_pkg/PHASE")" = "3" ] || fail "Windows spk PHASE mismatch"
 
+# 1b. An llvm-mingw binary ships with libunwind.dll, and is refused without it.
+mkdir -p "$fx/gnu"
+{ cat "$fx/fake-simple.exe"; printf '\000libunwind.dll\000'; } > "$fx/gnu/simple.exe"
+gnu_package() {
+  (cd "$fx/repo" && RELEASE_PAYLOAD_FONT_SOURCE_DIR="$fx/repo/assets/fonts" \
+    sh scripts/release/package-phase1-spk.shs 1.0.0-rc.68 windows-x86_64 "$fx/gnu/simple.exe" 1 >/dev/null 2>&1)
+}
+gnu_pkg="simple-bootstrap-1.0.0-rc.68-windows-x86_64"
+if gnu_package; then fail "packaged a Windows binary without the libunwind.dll it needs"; fi
+[ ! -f "$fx/repo/$gnu_pkg.spk" ] || fail "a refused Windows binary left a package"
+printf 'fake-dll\n' > "$fx/gnu/libunwind.dll"
+gnu_package || fail "Windows binary with libunwind.dll was refused"
+tar -xzf "$fx/repo/$gnu_pkg.spk" -C "$fx/extract-win"
+cmp -s "$fx/gnu/libunwind.dll" "$fx/extract-win/$gnu_pkg/bin/libunwind.dll" || fail "Windows spk lacks bin/libunwind.dll"
+
 # 2. Non-Windows platform: must still ship bin/simple-runtime + POSIX bin/simple wrapper.
 (
   cd "$fx/repo"

@@ -67,6 +67,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## LLVM libunwind (Windows packages)
+
+The `windows-x86_64` packages ship `bin/libunwind.dll` from llvm-mingw, built
+from the LLVM Project's libunwind. It is licensed under the Apache License 2.0
+(the text is in `LICENSE`) with the LLVM Exceptions:
+<https://llvm.org/LICENSE.txt>.
+
 ## MIT-0 / No-Attribution Text For miniaudio
 
 `src/runtime/miniaudio.h` offers public-domain dedication or MIT No

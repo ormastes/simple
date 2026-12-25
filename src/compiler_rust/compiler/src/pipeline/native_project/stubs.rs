@@ -327,6 +327,46 @@ fn partition_fabricated_against_baseline(
     (known, new_syms)
 }
 
+/// Functions the compiler calls to release an object it proved dead, or to ask
+/// whether it may. A body that returns 0 is a silent leak of every such object.
+const RELEASE_FUNCTIONS: &[&str] = &[
+    "rt_array_free",
+    "rt_closure_release_fresh",
+    "rt_closure_unscoped",
+    "rt_enum_box_free",
+    "rt_enum_release_fresh",
+    "rt_float_option_release_word",
+    "rt_float_release_fresh",
+    "rt_float_release_fresh_unless_returned",
+    "rt_float_unscoped_token",
+    "rt_free",
+    "rt_object_release_ok",
+    "rt_object_unscoped",
+    "rt_option_release_local",
+    "rt_rc_release",
+    "rt_string_builder_free",
+    "rt_string_free",
+    "rt_string_release_fresh",
+    "rt_string_unscoped",
+];
+
+/// The text for a link that fabricates release functions, baselined or not.
+fn fabricated_release_report(entry_key: &str, fabricated: &[String]) -> Option<String> {
+    let names: Vec<&str> = fabricated
+        .iter()
+        .map(String::as_str)
+        .filter(|name| RELEASE_FUNCTIONS.contains(name))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "[E-FABRICATED-RELEASE]: '{}' has no {} -- the compiler calls these to free objects; \
+             a stub that returns 0 leaks every one of them. Implement them in the target's runtime.",
+            entry_key,
+            names.join(", ")
+        )
+    })
+}
+
 /// Report every symbol about to be weak-stubbed, and fail on NEW ones.
 ///
 /// Reporting is unconditional and names every symbol: silence is the defect
@@ -353,6 +393,12 @@ fn check_fabricated_stub_ratchet(project_root: &Path, output: &Path, fabricated:
     }
     for sym in &new_syms {
         eprintln!("  FABRICATED-NEW {} {}", entry_key, sym);
+    }
+
+    // A warning, never a verdict: the rules below decide, and they already fail
+    // a new symbol on a baselined entry and any symbol on an unbaselined strict one.
+    if let Some(msg) = fabricated_release_report(&entry_key, fabricated) {
+        eprintln!("warning{}", msg);
     }
 
     if std::env::var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE").as_deref() == Ok("1") {
@@ -2402,6 +2448,16 @@ mod tests {
     }
 
     #[test]
+    fn fabricated_release_functions_are_reported_by_name() {
+        let quiet = ["rt_cuda_mem_free".to_string(), "rt_known".to_string()];
+        assert_eq!(fabricated_release_report("kernel.elf", &quiet), None);
+        let leaky = ["rt_known".to_string(), "rt_free".to_string(), "rt_enum_release_fresh".to_string()];
+        let msg = fabricated_release_report("kernel.elf", &leaky).expect("release stubs must be reported");
+        assert!(msg.contains("E-FABRICATED-RELEASE") && msg.contains("rt_free, rt_enum_release_fresh"), "{msg}");
+        assert!(!msg.contains("rt_known"), "{msg}");
+    }
+
+    #[test]
     fn entry_key_is_the_output_basename() {
         assert_eq!(
             fabricated_stub_entry_key(Path::new("/a/b/simple_wm_kernel.elf")),
@@ -2434,9 +2490,28 @@ mod tests {
         let with_new = ["rt_known".to_string(), "rt_probe_new_symbol".to_string()];
         let fired = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &with_new);
 
+        // Strict accepts a baselined release function, rejects a new one, and
+        // does not stop the baseline from being written.
+        std::fs::write(&baseline, "kernel.elf rt_string_builder_free\n").unwrap();
+        std::env::set_var("SIMPLE_STRICT_FABRICATED_STUB_RATCHET", "1");
+        let old_release = ["rt_string_builder_free".to_string()];
+        let strict_known = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &old_release);
+        let new_release = ["rt_string_builder_free".to_string(), "rt_rc_release".to_string()];
+        let strict_new = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &new_release);
+        let strict_unbaselined = check_fabricated_stub_ratchet(&dir, Path::new("other.elf"), &old_release);
+        std::env::set_var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE", "1");
+        let strict_write = check_fabricated_stub_ratchet(&dir, Path::new("kernel.elf"), &new_release);
+        let written = std::fs::read_to_string(&baseline).unwrap();
+        std::env::remove_var("SIMPLE_FABRICATED_STUB_BASELINE_WRITE");
+        std::env::remove_var("SIMPLE_STRICT_FABRICATED_STUB_RATCHET");
+
         std::env::remove_var("SIMPLE_FABRICATED_STUB_BASELINE");
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(strict_known.is_ok(), "strict must accept a baselined release: {strict_known:?}");
+        assert!(strict_new.expect_err("strict must reject a new release").contains("rt_rc_release"));
+        assert!(strict_unbaselined.is_err(), "strict must reject an unbaselined entry");
+        assert!(strict_write.is_ok() && written.contains("kernel.elf rt_rc_release"), "{strict_write:?} {written}");
         assert!(ok.is_ok(), "known-only fabricated set must pass: {ok:?}");
         let err = fired.expect_err("a NEW fabricated symbol on a baselined entry must fail the link");
         assert!(

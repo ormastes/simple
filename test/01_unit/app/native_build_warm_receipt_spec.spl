@@ -396,6 +396,145 @@ describe "native-build exact final-artifact receipt":
         expect(receipt).to_contain("var rows: [text] = []")
         expect(receipt.contains("file_read(source_path)")).to_equal(false)
 
+    it "binds the settings that change the compiled code and keeps one key through a build":
+        val names = ["SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_CACHE", "SIMPLE_PROJECT_ROOT",
+            "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID",
+            "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
+            "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
+            "SIMPLE_MCDC_MODE", "SIMPLE_COVERAGE", "SIMPLE_SAFETY_PROFILE",
+            "SIMPLE_COMPILE_FAIL_FAST", "SIMPLE_NATIVE_BUILD_WORKER", "UNRELATED_SETTING", "SIMPLE_RUST_SEED_WARNING"]
+        var saved: [text] = []
+        for name in names: saved.push(env_get(name) ?? "")
+        val root = "build/test_tmp/native-warm-settings-" + getpid().to_text()
+        expect(dir_create_all(root + "/project/src/runtime")).to_equal(true)
+        expect(file_write(root + "/project/src/runtime/runtime.c", "int one(void) { return 1; }\n")).to_equal(true)
+        expect(file_write(root + "/main.spl", "fn main(): 0\n")).to_equal(true)
+        expect(file_write(root + "/simple", "compiler-fixture\n")).to_equal(true)
+        for pair in [["SIMPLE_FRONTEND_CACHE", "1"], ["SIMPLE_HIR_CACHE", "1"], ["SIMPLE_CACHE", root + "/machine-cache"],
+                ["SIMPLE_PROJECT_ROOT", root + "/project"], ["SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0"],
+                ["SIMPLE_MCDC_MODE", ""], ["SIMPLE_COVERAGE", ""], ["SIMPLE_SAFETY_PROFILE", ""],
+                ["SIMPLE_COMPILE_FAIL_FAST", ""], ["SIMPLE_NATIVE_BUILD_WORKER", ""], ["UNRELATED_SETTING", ""],
+                ["SIMPLE_RUST_SEED_WARNING", ""]]:
+            expect(env_set(pair[0], pair[1])).to_equal(true)
+        val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
+            "--cache-dir", root + "/cache", "--output", root + "/out"]
+        val authority = make_test_scv_authority(root + "/scv_snap", "rev-settings", "")
+        val plain = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(plain.eligible).to_equal(true)
+        expect(plain.key.len()).to_equal(64)
+
+        step("an unchanged repeat and an unrelated variable keep the key")
+        expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key).to_equal(plain.key)
+        for name in ["UNRELATED_SETTING", "SIMPLE_RUST_SEED_WARNING"]:
+            expect(env_set(name, "1")).to_equal(true)
+            expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key).to_equal(plain.key)
+            expect(env_set(name, "")).to_equal(true)
+
+        step("the worker request sets fail-fast after the early check; a start raises the inventory counter")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "0")).to_equal(true)
+        expect(env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_INVENTORY_GENERATION", "2")).to_equal(true)
+        val next = CompilerSourceAuthorityV1(valid: true, reason: "ok", snapshot: authority.snapshot,
+            source_inventory_digest: authority.source_inventory_digest, inventory_generation: 2)
+        val at_worker = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(next))
+        expect(at_worker.eligible).to_equal(true)
+        expect(at_worker.key).to_equal(plain.key)
+
+        step("MC/DC, coverage and the safety profile each give another key, and off gives the first one again")
+        for pair in [["SIMPLE_MCDC_MODE", "on"], ["SIMPLE_COVERAGE", "1"], ["SIMPLE_SAFETY_PROFILE", "critical"]]:
+            expect(env_set(pair[0], pair[1])).to_equal(true)
+            val changed = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(next))
+            expect(changed.eligible).to_equal(true)
+            expect(changed.key).to_not_equal(plain.key)
+            expect(env_set(pair[0], "")).to_equal(true)
+            expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(next)).key).to_equal(plain.key)
+
+        var index = 0
+        while index < names.len():
+            expect(env_set(names[index], saved[index])).to_equal(true)
+            index = index + 1
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "binds the settings and files that change only the link or the runtime archive":
+        val names = ["SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_CACHE", "SIMPLE_PROJECT_ROOT",
+            "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID",
+            "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
+            "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
+            NATIVE_BUILD_WARM_CANDIDATE_ENV, "SIMPLE_RUNTIME_C_PROFILE", "SIMPLE_RUNTIME_SHARED",
+            "SIMPLE_LINK_STRATEGY", "SIMPLE_LINK_OBJECTS", "SIMPLE_RT_ARCHIVE", "SIMPLE_LINKER_SCRIPT"]
+        var saved: [text] = []
+        for name in names: saved.push(env_get(name) ?? "")
+        val root = "build/test_tmp/native-warm-link-" + getpid().to_text()
+        expect(dir_create_all(root + "/project/src/runtime")).to_equal(true)
+        expect(file_write(root + "/project/src/runtime/runtime.c", "int one(void) { return 1; }\n")).to_equal(true)
+        expect(file_write(root + "/main.spl", "fn main(): 0\n")).to_equal(true)
+        expect(file_write(root + "/simple", "compiler-fixture\n")).to_equal(true)
+        for pair in [["SIMPLE_FRONTEND_CACHE", "1"], ["SIMPLE_HIR_CACHE", "1"], ["SIMPLE_CACHE", root + "/machine-cache"],
+                ["SIMPLE_PROJECT_ROOT", root + "/project"], ["SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0"],
+                ["SIMPLE_RUNTIME_C_PROFILE", ""], ["SIMPLE_RUNTIME_SHARED", ""], ["SIMPLE_LINK_STRATEGY", ""],
+                ["SIMPLE_LINK_OBJECTS", ""], ["SIMPLE_RT_ARCHIVE", ""], ["SIMPLE_LINKER_SCRIPT", ""]]:
+            expect(env_set(pair[0], pair[1])).to_equal(true)
+        val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
+            "--cache-dir", root + "/cache", "--output", root + "/out"]
+        val authority = make_test_scv_authority(root + "/scv_snap", "rev-link", "")
+        val plain = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(plain.eligible).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key).to_equal(plain.key)
+
+        step("a value gives another key, and none gives the first one again")
+        for pair in [["SIMPLE_RUNTIME_C_PROFILE", "small"], ["SIMPLE_RUNTIME_SHARED", "1"], ["SIMPLE_LINK_STRATEGY", "other"]]:
+            expect(env_set(pair[0], pair[1])).to_equal(true)
+            val changed = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+            expect(changed.eligible).to_equal(true)
+            expect(changed.key).to_not_equal(plain.key)
+            expect(env_set(pair[0], "")).to_equal(true)
+            expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key).to_equal(plain.key)
+
+        step("a file that a setting names counts by content at the same path")
+        for name in ["SIMPLE_LINK_OBJECTS", "SIMPLE_RT_ARCHIVE", "SIMPLE_LINKER_SCRIPT"]:
+            val named = root + "/" + name + ".o"
+            expect(file_write(named, "one")).to_equal(true)
+            expect(env_set(name, named)).to_equal(true)
+            val with_one = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key
+            expect(with_one.len()).to_equal(64)
+            expect(with_one).to_not_equal(plain.key)
+            expect(file_write(named, "two")).to_equal(true)
+            val with_two = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key
+            expect(with_two.len()).to_equal(64)
+            expect(with_two).to_not_equal(with_one)
+            expect(env_set(name, "")).to_equal(true)
+
+        step("a provider object that cannot be read reuses nothing")
+        expect(env_set("SIMPLE_LINK_OBJECTS", root + "/absent.o")).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).eligible).to_equal(false)
+
+        step("an object replaced while the build runs is stored under no key")
+        val source_path = cwd() + "/" + root + "/main.spl"
+        val module_object = cwd() + "/" + root + "/module.o"
+        expect(file_write(module_object, "module-object")).to_equal(true)
+        expect(file_write(module_object + ".capsule-receipt", "module-receipt")).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+        expect(file_write(root + "/cache/build_cache.sdn",
+            "source: \"{source_path}\" outputs: [\"{module_object}\"]\n")).to_equal(true)
+        val object = root + "/provider.o"
+        expect(file_write(object, "one")).to_equal(true)
+        expect(env_set("SIMPLE_LINK_OBJECTS", object)).to_equal(true)
+        for replaced in [false, true]:
+            expect(file_write(object, "one")).to_equal(true)
+            val state = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+            expect(state.eligible).to_equal(true)
+            expect(env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, state.candidate_path)).to_equal(true)
+            expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
+            expect(file_write(root + "/out", "linked-program")).to_equal(true)
+            if replaced: expect(file_write(object, "two")).to_equal(true)
+            expect(native_build_warm_receipt_finish(state, "", true, true)).to_equal(not replaced)
+
+        var index = 0
+        while index < names.len():
+            expect(env_set(names[index], saved[index])).to_equal(true)
+            index = index + 1
+        expect(dir_remove_all(root)).to_equal(true)
+
     it "binds normalized command compiler source object runtime and link inputs":
         val receipt = file_read("src/app/cli/native_build_warm_receipt.spl").replace("\r\n", "\n")
         val targets = file_read("src/app/io/_CliCompile/compile_targets.spl").replace("\r\n", "\n")

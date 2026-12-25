@@ -728,8 +728,11 @@ Traps:
 - The trait solver writes reverse-reference facts into process-wide lists. A transient scope around type
   inference needs `reverse_reference_module_begin_v1`, seal before scope end, publish after, abort on rerun.
   Without it the cache save read freed texts: simple-p3 crashed in 10 of 20 one-module builds.
-- `[reverse-reference] WARNING registration inside a transient scope` names a scope that lacks the batch. The
-  build stays correct, but every family counts as incomplete and more is rebuilt.
+- `[reverse-reference] WARNING registration inside a transient scope` prints family, source and the last named
+  scope (`reverse_reference_note_scope_v1`; an unnamed scope shows the one before it). That scope lacks the batch.
+  The build stays correct, but every family counts as incomplete and more is rebuilt.
+- Never fill a module-level list or dictionary while a transient scope may be open. A new array, `push` and an
+  index store all allocate in that scope. `remove` is safe: it only moves slots. Otherwise pause and promote. Record: `doc/08_tracking/bug/db/typecheck_scope_leaves_freed_unit_queues_2026-12-24.sdn`.
 - Record: `doc/08_tracking/bug/db/native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24.sdn`.
 
 ## Neither `push` nor an index store promotes (2026-12-24)

@@ -1,0 +1,47 @@
+#!/bin/sh
+# Nothing stays in memory when values in a kept table are replaced, removed or
+# cleared (kept_table_main.spl). Native only: a spec never reaches that lane.
+#
+#   kept_table.shs <kept_table_main binary> [events]
+#
+#   SIMPLE_BOOTSTRAP=1 simple native-build --release --source src/lib --entry-closure \
+#       --entry test/03_system/net_service/kept_table_main.spl -o kept_table_main
+#
+# For every mode the peak memory of N and of 2N events is compared. It may differ
+# by LIMIT kB, whatever N is. The mode `leak` breaks the rule on purpose and has to
+# grow by four times as much, or the comparison shows nothing. Then each mode runs
+# with freed memory overwritten, where reading a freed value gives a wrong one.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+LIMIT=512
+[ $# -ge 1 ] && [ -x "$1" ] || { echo "ERROR — nothing was checked (pass the kept_table_main binary)"; exit 2; }
+case ${2:-20000} in *[!0-9]*) echo "ERROR — nothing was checked (events must be a number)"; exit 2;; esac
+bin=$1; events=${2:-20000}
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+checked=0; failed=0
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+# peak <mode> <events>: sets rc and kb
+peak() {
+    /usr/bin/time -f '%M' -o "$work/peak" "$bin" "$1" "$2" >"$work/out" 2>&1; rc=$?
+    kb=$(tail -1 "$work/peak" 2>/dev/null)
+    case $kb in ''|*[!0-9]*) echo "ERROR — no peak memory from /usr/bin/time (GNU time is needed)"; exit 2;; esac
+    grep -q "^kept_table $1 events=$2 " "$work/out" || rc=1
+}
+for mode in replace remove clear filter slot large largeget module model misuse empty apart leak; do
+    peak "$mode" "$events"; rc1=$rc; kb1=$kb
+    peak "$mode" $((2 * events)); grown=$((kb - kb1))
+    what="$kb1 kB for $events events, $kb kB for twice as many"
+    if [ "$rc1" -ne 0 ] || [ "$rc" -ne 0 ]; then item 1 "$mode" "exit $rc1 and $rc: $(tail -1 "$work/out")"
+    elif [ "$mode" = leak ]; then [ "$grown" -ge $((4 * LIMIT)) ]; item $? "leak has to grow" "$what"
+    else [ "$grown" -le "$LIMIT" ]; item $? "$mode" "$what"; fi
+done
+for mode in replace remove clear filter slot large largeget module model misuse empty apart; do
+    MALLOC_PERTURB_=165 "$bin" "$mode" 5000 >"$work/out" 2>&1; rc=$?
+    item $rc "$mode, freed memory overwritten" "exit $rc: $(tail -1 "$work/out")"
+done
+"$bin" inside 3 >"$work/out" 2>&1; rc=$?
+[ "$rc" -ne 0 ] && grep -q "a kept table is made inside an event" "$work/out"
+item $? "a table made inside an event stops the process" "exit $rc"
+[ "$failed" -eq 0 ] && [ "$checked" -eq 26 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1
