@@ -1,0 +1,75 @@
+"""
+# Every published program has a page table
+
+Starts one program after the other with a falling number of free page frames, by
+image and by exec. However far a start comes before memory ends, no task of a program
+may be left without a page table of its own, and a refused start keeps no kernel stack.
+
+Prevention for simpleos_process_without_page_table_is_published_2026-12-24.
+"""
+# @cover src/os/kernel/scheduler/scheduler_exec.spl
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_alloc_page, pmm_free_pages, pmm_get_manager}
+use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
+use os.kernel.memory.vmm_core.{vmm_map_page}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.kernel_stack_pool.{kstack_active_count, kstack_reset_for_test}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{TaskPriority, UserProcessImage, UserLoadSegment}
+
+fn _image() -> UserProcessImage:
+    UserProcessImage(
+        binary_path: "/bin/mapped", entry: 0x40000000,
+        stack_top: 0x00007FFFFFFFF000, stack_size: 8192,
+        argv: ["/bin/mapped"], envp: [],
+        segments: [UserLoadSegment(
+            virt_addr: 0x40000000, file_offset: 0u64, mem_size: 4, file_size: 4, flags: 5,
+            align: 0x1000, data: [0x13.to_u8(), 0, 0, 0]
+        )],
+        segment_count: 1, file_bytes: [0x13.to_u8(), 0, 0, 0],
+        initial_sp: 0x00007FFFFFFFEFF0, initial_stack_bytes: [0x01.to_u8(), 0x02, 0x03, 0x04]
+    )
+
+# A new scheduler, and this many free frames.
+fn _with_free_frames(left: u64) -> Scheduler:
+    mmio_reset_for_test()
+    kstack_reset_for_test()
+    expect(pmm_init_identity_range(0x240000u64, 0x100000u64, 0x200000u64)).to_equal(true)
+    expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+    expect(vmm_map_page(VirtAddr(addr: 0x100000), PhysAddr(addr: 0x100000), VmFlags.kernel_rw())).to_equal(true)
+    val sched = Scheduler.new()
+    while pmm_free_pages() > left:
+        val _taken = pmm_alloc_page()
+    sched
+
+# 0 is no table and 1 is the answer when none could be made.
+fn _programs_without_table(sched: Scheduler) -> i64:
+    var count = 0
+    for slot in sched.tasks:
+        if val task = slot:
+            if task.is_user and task.address_space <= 1u64:
+                count = count + 1
+    count
+
+val FRAMES: [u64] = [0u64, 1u64, 2u64, 4u64, 8u64]
+
+describe "a program that starts while memory ends":
+    it "is refused without a trace, or has a page table":
+        for left in FRAMES:
+            val sched = _with_free_frames(left)
+            val stacks = kstack_active_count()
+            val pid = sched.create_user_task_pid(_image(), TaskPriority.Normal, CapabilitySet.empty())
+            expect("{left} frames: {_programs_without_table(sched)} without a table").to_equal("{left} frames: 0 without a table")
+            if left == 0u64:
+                expect(pid).to_equal(0u64)
+            if pid == 0u64:
+                expect(kstack_active_count()).to_equal(stacks)
+
+    it "does not become a program by an exec that is refused":
+        val sched = _with_free_frames(0u64)
+        val id = sched.create_task(0x1000, TaskPriority.Normal, CapabilitySet.empty())
+        expect(sched.exec_image(id, _image())).to_equal(-12)
+        expect(_programs_without_table(sched)).to_equal(0)
+        expect(sched.get_task(id).unwrap().is_user).to_equal(false)
