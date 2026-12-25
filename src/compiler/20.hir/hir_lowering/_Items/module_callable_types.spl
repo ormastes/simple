@@ -316,7 +316,13 @@ impl HirLowering:
             if val tail_value = self.tail_value_return_type_v1(fn_decl):
                 return tail_value
             return HirType(kind: HirTypeKind.Unit, span: fn_decl.span)
-        if scan.ambiguous or scan.resolved_name == "":
+        # A key that starts with "(" is the agreed type of returned tuple
+        # literals (tuple_scan_key_v1); it is never a simple type name.
+        val scan_is_tuple_key: bool = scan.resolved_name.starts_with("(")
+        if scan_is_tuple_key and not scan.ambiguous and not self.ambient_bootstrap_enabled():
+            if val returned_tuple = self.returned_tuple_type_v1(fn_decl, scan.resolved_name):
+                return returned_tuple
+        if scan.ambiguous or scan.resolved_name == "" or scan_is_tuple_key:
             if self.ambient_bootstrap_enabled():
                 # The bootstrap route has no whole-program inference pass.
                 # Preserve the value dynamically; Unit would discard it.
@@ -364,6 +370,13 @@ impl HirLowering:
                     if tail_elements.len() == 0:
                         return None
                     value_shape = true
+                    # Bug native_undeclared_return_tuple_shifted_2026-12-24: with
+                    # every element type known the function returns that tuple;
+                    # Any made each caller read the tuple pointer as a tagged word.
+                    val tail_items: [Expr] = tail_elements
+                    if not self.ambient_bootstrap_enabled():
+                        if val tail_tuple = self.tuple_literal_hir_type_v1(tail_items, fn_body_stmts, tail_index, fn_params, 0, fn_decl.span):
+                            return Some(tail_tuple)
                 case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.StructLit(_, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
                     value_shape = true
                 case _: ()
@@ -559,6 +572,231 @@ impl HirLowering:
                     out = self.bare_tuple_literal_elements_v1(rve, params)
             case _: ()
         out
+
+    me tuple_literal_hir_type_v1(items: [Expr], stmts: [Stmt], bound_before: i64, params: [Param], depth: i64, span: Span) -> HirType?:
+        """Tuple type of a literal whose element types are all known, or nil.
+
+        Bug native_undeclared_return_tuple_shifted_2026-12-24. One element
+        without a known type leaves the whole literal untyped: a partly typed
+        tuple would still read that member through the wrong representation.
+        """
+        if items.len() == 0:
+            return None
+        var elems: [HirType] = []
+        for raw_item in items:
+            val item: Expr = raw_item
+            val elem_opt: HirType? = self.tuple_element_hir_type_v1(item, stmts, bound_before, params, depth)
+            if val elem = elem_opt:
+                elems.push(elem)
+            else:
+                return None
+        Some(HirType(kind: HirTypeKind.Tuple(elems), span: span))
+
+    me tuple_element_hir_type_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of one element of a returned tuple literal, or nil.
+
+        Known: a nested literal of known elements, a name (see
+        tuple_ident_hir_type_v1), a cast, and what infer_simple_type_name_ast
+        names (literals, arithmetic on typed parameters, comparisons).
+        `stmts[0..bound_before)` are the bindings in scope: the body before
+        the tail, or none at a `return` site.
+        """
+        if depth > 4:
+            return None
+        match e.kind:
+            case ExprKind.TupleLit(items):
+                val nested_items: [Expr] = items
+                return self.tuple_literal_hir_type_v1(nested_items, stmts, bound_before, params, depth + 1, e.span)
+            case ExprKind.Ident(name):
+                return self.tuple_ident_hir_type_v1(name, stmts, bound_before, params, depth)
+            case ExprKind.Cast(_, target):
+                val target_type: Type = target
+                return tuple_known_hir_type_v1(self.lower_type(target_type))
+            case _: ()
+        if not self.tuple_operand_names_are_params_v1(e, stmts, bound_before, params):
+            return None
+        val simple_name: text = self.infer_simple_type_name_ast(e, params) ?? ""
+        val simple_kind: HirTypeKind = hir_type_kind_from_simple_name(simple_name)
+        match simple_kind:
+            case HirTypeKind.Unit: return None
+            case _: ()
+        Some(HirType(kind: simple_kind, span: e.span))
+
+    me tuple_ident_hir_type_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of a name used as a tuple element, or nil.
+
+        The newest binding of `name` in `stmts[0..bound_before)` decides: its
+        annotation, else the type of its initializer. A destructuring binding
+        hides every name. With no binding the name is a typed parameter that
+        no enclosing scope rebinds.
+        """
+        var found_binding = false
+        var found_type: HirType? = None
+        var si: i64 = 0
+        while si < bound_before:
+            match stmts[si].kind:
+                case StmtKind.Val(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        if val declared_bound = bound_type_opt:
+                            found_type = Some(self.lower_type(declared_bound))
+                        else:
+                            val init_expr: Expr = init
+                            found_type = self.tuple_element_hir_type_v1(init_expr, stmts, si, params, depth + 1)
+                case StmtKind.Var(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        if val declared_bound = bound_type_opt:
+                            found_type = Some(self.lower_type(declared_bound))
+                        else:
+                            val init_opt: Expr? = init
+                            if val init_e = init_opt:
+                                found_type = self.tuple_element_hir_type_v1(init_e, stmts, si, params, depth + 1)
+                case StmtKind.SharedVal(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case StmtKind.SharedVar(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case _: ()
+            si = si + 1
+        if not found_binding and not tuple_scan_param_shadowed_v1(params, name):
+            for raw_param in params:
+                val param: Param = raw_param
+                if param.name == name and param.has_type_:
+                    found_type = Some(self.lower_type(param.type_))
+        if val ident_type = found_type:
+            return tuple_known_hir_type_v1(ident_type)
+        None
+
+    me tuple_operand_names_are_params_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param]) -> bool:
+        """Whether every name in an operator expression is still the parameter.
+
+        infer_simple_type_name_ast reads a name as the parameter of that name;
+        a local binding of the same name would be given the parameter's type.
+        """
+        match e.kind:
+            case ExprKind.Ident(name):
+                if tuple_scan_param_shadowed_v1(params, name):
+                    return false
+                var si: i64 = 0
+                while si < bound_before:
+                    match stmts[si].kind:
+                        case StmtKind.Val(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case StmtKind.Var(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case _: ()
+                    si = si + 1
+                true
+            case ExprKind.Unary(_, operand):
+                val operand_expr: Expr = operand
+                self.tuple_operand_names_are_params_v1(operand_expr, stmts, bound_before, params)
+            case ExprKind.Binary(_, left, right):
+                val left_expr: Expr = left
+                val right_expr: Expr = right
+                if not self.tuple_operand_names_are_params_v1(left_expr, stmts, bound_before, params):
+                    return false
+                self.tuple_operand_names_are_params_v1(right_expr, stmts, bound_before, params)
+            case _: true
+
+    me tuple_scan_key_v1(e: Expr, params: [Param], depth: i64) -> text:
+        """Key of a returned tuple literal for the return scan, "" if untyped.
+
+        merge_return_scan compares names, so two `return` sites agree only
+        when their keys are equal. A scalar element is its type name; any
+        other known element is a typed parameter and is keyed by its name, as
+        the same parameter has the same type at every site.
+        """
+        var key = "("
+        match e.kind:
+            case ExprKind.TupleLit(items):
+                val key_items: [Expr] = items
+                if key_items.len() == 0 or depth > 4:
+                    return ""
+                val no_bindings: [Stmt] = []
+                for raw_item in key_items:
+                    val item: Expr = raw_item
+                    var part = ""
+                    var item_name = ""
+                    var item_is_tuple = false
+                    match item.kind:
+                        case ExprKind.TupleLit(_): item_is_tuple = true
+                        case ExprKind.Ident(name): item_name = name
+                        case _: ()
+                    if item_is_tuple:
+                        part = self.tuple_scan_key_v1(item, params, depth + 1)
+                    else:
+                        val elem_opt: HirType? = self.tuple_element_hir_type_v1(item, no_bindings, 0, params, depth)
+                        if val elem = elem_opt:
+                            part = tuple_scan_scalar_key_v1(elem)
+                            if part == "" and item_name != "":
+                                part = "@" + item_name
+                    if part == "":
+                        return ""
+                    key = key + part + ","
+            case _:
+                return ""
+        key + ")"
+
+    me returned_value_scan_name_v1(v: Expr, params: [Param]) -> text:
+        """Name the return scan records for `return v`: a simple type name,
+        the key of a typed tuple literal, or "" when the type is unknown."""
+        val simple_name: text = self.infer_simple_type_name_ast(v, params) ?? ""
+        if simple_name != "":
+            return simple_name
+        self.tuple_scan_key_v1(v, params, 0)
+
+    me returned_tuple_type_v1(fn_decl: ParserFunction, key: text) -> HirType?:
+        """Tuple type of a function whose every `return` gives a tuple literal
+        of the agreed `key`, or nil.
+
+        The scan never looks at the tail, so the last statement has to agree
+        too: a `return`, a tuple literal of the same key, or a call of the
+        function itself. Any other tail may be a value of another type and
+        keeps the result this function had before.
+        """
+        val fn_params: [Param] = fn_decl.params
+        val fn_body_stmts: [Stmt] = fn_decl.body.stmts
+        if fn_body_stmts.len() == 0:
+            return None
+        val tail_index: i64 = fn_body_stmts.len() - 1
+        var tail_agrees = false
+        match fn_body_stmts[tail_index].kind:
+            case StmtKind.Return(_): tail_agrees = true
+            case _: ()
+        val tail_opt: Expr? = hir_ast_expr_statement_payload_v1(fn_body_stmts[tail_index].kind)
+        if val tail_expr = tail_opt:
+            match tail_expr.kind:
+                case ExprKind.TupleLit(_):
+                    tail_agrees = self.tuple_scan_key_v1(tail_expr, tuple_scan_block_params_v1(fn_decl.body, fn_params), 0) == key
+                case ExprKind.Return(_):
+                    tail_agrees = true
+                case ExprKind.Call(callee, _):
+                    val callee_expr: Expr = callee
+                    match callee_expr.kind:
+                        case ExprKind.Ident(callee_name): tail_agrees = callee_name == fn_decl.name
+                        case _: ()
+                case _: ()
+        if not tail_agrees:
+            return None
+        val found: [Expr] = self.bare_tuple_returned_literal_v1(fn_decl.body, fn_params)
+        if found.len() == 0:
+            return None
+        if self.tuple_scan_key_v1(Expr(kind: ExprKind.TupleLit(found), span: fn_decl.span), fn_params, 0) != key:
+            return None
+        val no_bindings: [Stmt] = []
+        self.tuple_literal_hir_type_v1(found, no_bindings, 0, fn_params, 0, fn_decl.span)
 
     me declared_callable_type(fn_decl: ParserFunction, owner_symbol: SymbolId?) -> HirType?:
         # Generic callables keep the existing untyped-symbol behavior.
@@ -1316,6 +1554,7 @@ impl HirLowering:
 
     me scan_ast_block_for_returns(b: Block, params: [Param]) -> ReturnScan:
         var acc = return_scan_empty()
+        val block_params: [Param] = tuple_scan_block_params_v1(b, params)
         for raw_stmt in b.stmts:
             # ANY-transport hazard sweep round 3: annotated rebind. Unannotated,
             # the stage2-compiled compiler read erased Stmt words here and the
@@ -1324,7 +1563,7 @@ impl HirLowering:
             val stmt: Stmt = raw_stmt
             # ANY-transport: rebind scan results before the by-value merge (cycle-62).
             val merge_arg_0: ReturnScan = acc
-            val merge_arg_1: ReturnScan = self.scan_ast_stmt_for_returns(stmt, params)
+            val merge_arg_1: ReturnScan = self.scan_ast_stmt_for_returns(stmt, block_params)
             val merge_result: ReturnScan = merge_return_scan(merge_arg_0, merge_arg_1)
             acc = merge_result
         acc
@@ -1359,14 +1598,14 @@ impl HirLowering:
                 val value_opt: Expr? = value
                 if val v = value_opt:
                     if not ast_expr_is_unit_literal_v1(v):
-                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
+                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.returned_value_scan_name_v1(v, params), ambiguous: false)
                 ret_scan
-            case StmtKind.For(_, iter, body):
+            case StmtKind.For(binder, iter, body):
                 val iter_expr: Expr = iter
                 val body_block: Block = body
                 # ANY-transport: rebind scan results before the by-value merge (cycle-62).
                 val merge_arg_0: ReturnScan = self.scan_ast_expr_for_returns(iter_expr, params)
-                val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(body_block, params)
+                val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(body_block, tuple_scan_shadow_binder_v1(params, binder))
                 val merge_result: ReturnScan = merge_return_scan(merge_arg_0, merge_arg_1)
                 merge_result
             case StmtKind.While(cond, body):
@@ -1388,7 +1627,7 @@ impl HirLowering:
                 yield_scan
             case StmtKind.With(_, body):
                 val body_block: Block = body
-                self.scan_ast_block_for_returns(body_block, params)
+                self.scan_ast_block_for_returns(body_block, tuple_scan_shadow_v1(params, "*"))
             case _:
                 return_scan_empty()
 
@@ -1445,7 +1684,7 @@ impl HirLowering:
                 val value_opt: Expr? = value
                 if val v = value_opt:
                     if not ast_expr_is_unit_literal_v1(v):
-                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.infer_simple_type_name_ast(v, params) ?? "", ambiguous: false)
+                        ret_scan = ReturnScan(found_value_return: true, resolved_name: self.returned_value_scan_name_v1(v, params), ambiguous: false)
                 ret_scan
             case ExprKind.If(cond, then_, else_):
                 val cond_expr: Expr = cond
@@ -1484,10 +1723,12 @@ impl HirLowering:
             case ExprKind.MatchCase(scrutinee, arms):
                 val scrut_expr: Expr = scrutinee
                 var acc = self.scan_ast_expr_for_returns(scrut_expr, params)
+                # An arm pattern can bind any name; no parameter keeps its type there.
+                val arm_params: [Param] = tuple_scan_shadow_v1(params, "*")
                 for raw_arm in arms:
                     val arm: MatchArm = raw_arm
                     # ANY-transport: rebind scan results before the by-value merge (cycle-62).
-                    val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(arm.body, params)
+                    val merge_arg_1: ReturnScan = self.scan_ast_block_for_returns(arm.body, arm_params)
                     val merge_result: ReturnScan = merge_return_scan(acc, merge_arg_1)
                     acc = merge_result
                     if arm.has_guard:
@@ -1666,3 +1907,81 @@ pub fn hir_imported_bound_erases_builtin_v1(name: text, arg_count: i64, owner_de
     match name:
         case "Clone" | "Copy" | "Debug" | "Default" | "Drop" | "Eq" | "Ord": true
         case _: false
+
+fn tuple_known_hir_type_v1(t: HirType) -> HirType?:
+    """`t` when it names a type a tuple member can be read with, else nil."""
+    match t.kind:
+        case HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Never | HirTypeKind.Nil | HirTypeKind.TypeParam(_, _):
+            return None
+        case HirTypeKind.Tuple(elements):
+            val members: [HirType] = elements
+            for raw_member in members:
+                val member: HirType = raw_member
+                if tuple_known_hir_type_v1(member).is_none():
+                    return None
+        case _: ()
+    Some(t)
+
+fn tuple_scan_scalar_key_v1(t: HirType) -> text:
+    """Return-scan key of a scalar type, "" for every other type."""
+    match t.kind:
+        case HirTypeKind.Int(bits, signed):
+            if signed:
+                return "i{bits}"
+            return "u{bits}"
+        case HirTypeKind.Float(bits): return "f{bits}"
+        case HirTypeKind.Bool: return "bool"
+        case HirTypeKind.Str: return "text"
+        case _: ()
+    ""
+
+fn tuple_scan_param_shadowed_v1(params: [Param], name: text) -> bool:
+    """Whether a marker of tuple_scan_shadow_v1 hides the parameter `name`."""
+    val own_marker: text = "@shadow:" + name
+    for raw_param in params:
+        val param: Param = raw_param
+        if param.name == "@shadow:*" or param.name == own_marker:
+            return true
+    false
+
+fn tuple_scan_shadow_v1(params: [Param], name: text) -> [Param]:
+    """`params` plus a marker that an enclosing scope rebinds `name`
+    ("*": any name). The return scan carries only the parameter list down,
+    so the marker travels in it; no source name starts with "@"."""
+    if params.len() == 0:
+        return params
+    val first: Param = params[0]
+    var out: [Param] = []
+    for raw_param in params:
+        val param: Param = raw_param
+        out.push(param)
+    out.push(Param(name: "@shadow:" + name, has_type_: false, type_: first.type_, has_default: false, default: first.default, span: first.span, is_mutable: false))
+    out
+
+fn tuple_scan_shadow_binder_v1(params: [Param], binder: text) -> [Param]:
+    """`params` for the body of a loop whose binder is `binder`."""
+    if binder.starts_with("(") or binder.contains(","):
+        return tuple_scan_shadow_v1(params, "*")
+    for raw_param in params:
+        val param: Param = raw_param
+        if param.name == binder:
+            return tuple_scan_shadow_v1(params, binder)
+    params
+
+fn tuple_scan_block_params_v1(b: Block, params: [Param]) -> [Param]:
+    """`params` with a marker for each parameter that block `b` rebinds."""
+    if params.len() == 0:
+        return params
+    var scoped: [Param] = params
+    for raw_stmt in b.stmts:
+        val stmt: Stmt = raw_stmt
+        var bound = ""
+        match stmt.kind:
+            case StmtKind.Val(bound_name, _, _): bound = bound_name
+            case StmtKind.Var(bound_name, _, _): bound = bound_name
+            case StmtKind.SharedVal(bound_name, _, _): bound = bound_name
+            case StmtKind.SharedVar(bound_name, _, _): bound = bound_name
+            case _: ()
+        if bound != "":
+            scoped = tuple_scan_shadow_binder_v1(scoped, bound)
+    scoped
