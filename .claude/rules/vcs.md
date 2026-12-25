@@ -88,6 +88,11 @@ gh pr merge <n> --admin --merge                   # 4. lands past BEHIND / pendi
 git ls-remote origin refs/heads/main && git push origin --delete <branch>   # 5. verify + clean
 ```
 
+Directly before step 4 run `git fetch origin <base> && git merge-tree --write-tree origin/<base> <head>`
+and on exit 1 sync the PR first (`sh scripts/vcs/gh-pr-sdn-sync.shs <n>`): GitHub merged
+three PRs whose reseals crossed without reporting the conflict (#20533, #20649, #20655)
+and left two seals on the release line. `pr-fix-land.shs` does this itself.
+
 **Release lines too (2026-09-28).** `spipe-vcs-v3-release-lines` (`release/*`)
 carries the same owner PR-only bypass. `SPipe Self Review Admission` is a
 user/LLM review, not a hard lock: every push to `main` or `release/**`
@@ -619,8 +624,9 @@ own merge-tree + CRC + rt-delta checks. Details:
   a writer fills a new sidecar with the fixed line `seal-of <repo-relative path of X.sdn>`
   (`csm_anchor` / `csm_anchor_text`), so each reseal is an exact git rename and
   two of them meet as `CONFLICT (rename/rename)` on a git merge, rebase or
-  cherry-pick — GitHub marks the second PR DIRTY, which even `--admin` cannot
-  merge. Empty sidecars are never rename-detected: PR #17499's rebased commit
+  cherry-pick. **(2026-12-25)** GitHub does not reliably mark the second PR DIRTY:
+  #20533, #20649 and #20655 were merged with both seals, so check with
+  `git merge-tree` before merging (§ "Force-landing a PR"). Empty sidecars are never rename-detected: PR #17499's rebased commit
   kept its own new seal beside the base's, was admin-merged, and left release
   red (`tracking_seal_drift_after_release_merge_2026-12-11`, repaired by
   #17505). Resolve with `gh-pr-sdn-sync.shs <pr>` or `pr-fix-land.shs` (both
@@ -630,11 +636,14 @@ own merge-tree + CRC + rt-delta checks. Details:
   merges by path, without rename detection. After any merge touching a sealed file run
   `sh scripts/check/reseal-sdn-crc32.shs <file.sdn>` (it strips legacy headers
   and keeps exactly one sidecar) and commit the `.csm` changes with the data.
-  On a `bug_db.sdn` conflict: union the rows, delete every `bug_db.*.csm`, run
+  `bug_db.sdn` is frozen: `push-sdn-row-shape` refuses a new row there (it belongs in
+  `db/<bug_id>.sdn`). On a conflict in it: union the rows, delete every `bug_db.*.csm`, run
   reseal. `sdn-rows-merge.shs` / `gh-pr-sdn-sync.shs` still union rows; the
   latter now leaves exactly one resealed `.csm` in the merge tree. Writers
   (`bug.spl`, `todo.spl`, `core.spl`, `bug-claim.shs`, `sync-tracking-db-status.shs`)
   add the new seal first, publish the data, then prune the old seals.
+  **(2026-12-25)** The blocking row `push-sdn-seal-presence` judges the sealed files a push
+  touches completely (exactly one seal, right hash); untouched drift stays a NOTE.
 - **`bug_db.sdn` row conflicts resolve automatically (2026-11-03).** Its (pre-sidecar) line 1
   `#sdn-crc32:` seal changes on every row edit, so any two PRs touching rows
   used to conflict. `.gitattributes` maps it to `merge=sdn-rows`;

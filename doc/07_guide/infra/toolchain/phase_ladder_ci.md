@@ -204,6 +204,8 @@ Registry: `config/ci/components.sdn`. Each component lists:
 
 `scripts/ci/plan-components.shs` maps `git diff --name-only base..head` to
 components. An unreachable base selects everything, never nothing.
+A run is green without a build only when it says `0 selected`. A selected component
+that is not built is red: no proven compiler, no output, or an unknown name.
 `--selftest` runs first in CI.
 
 Current components:
