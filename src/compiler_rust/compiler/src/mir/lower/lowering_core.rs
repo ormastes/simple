@@ -680,6 +680,8 @@ pub struct MirLowerer<'a> {
     pub(super) len_local_sources: HashMap<usize, usize>,
     /// Array locals known to have been created with a capacity local.
     pub(super) array_capacity_local_sources: HashMap<usize, usize>,
+    /// Locals whose current value is provably integer 0 along straight-line flow.
+    pub(super) zero_int_locals: HashSet<usize>,
     /// Active loop-body proofs of `index < array.len()`.
     pub(super) active_array_len_bounds: Vec<ArrayLenBoundProof>,
     /// Active loop-body proofs that `array.push(x)` targets slot `index`.
@@ -906,6 +908,7 @@ impl<'a> MirLowerer<'a> {
             tagged_locals: std::collections::HashSet::new(),
             len_local_sources: HashMap::new(),
             array_capacity_local_sources: HashMap::new(),
+            zero_int_locals: HashSet::new(),
             active_array_len_bounds: Vec::new(),
             active_array_append_bounds: Vec::new(),
             active_array_append_ptrs: Vec::new(),
@@ -1039,6 +1042,7 @@ impl<'a> MirLowerer<'a> {
             tagged_locals: std::collections::HashSet::new(),
             len_local_sources: HashMap::new(),
             array_capacity_local_sources: HashMap::new(),
+            zero_int_locals: HashSet::new(),
             active_array_len_bounds: Vec::new(),
             active_array_append_bounds: Vec::new(),
             active_array_append_ptrs: Vec::new(),
@@ -1171,9 +1175,100 @@ impl<'a> MirLowerer<'a> {
 
     pub(super) fn record_array_capacity_local_source(&mut self, local_index: usize, value: Option<&HirExpr>) {
         self.array_capacity_local_sources.remove(&local_index);
+        self.array_capacity_local_sources
+            .retain(|_, cap_idx| *cap_idx != local_index);
         if let Some(capacity_local_index) = value.and_then(Self::capacity_local_for_new_array_expr) {
             self.array_capacity_local_sources
                 .insert(local_index, capacity_local_index);
+        }
+    }
+
+    pub(super) fn forget_stale_capacity_sources(&mut self, stmt: &HirStmt) {
+        if self.array_capacity_local_sources.is_empty() {
+            return;
+        }
+        if matches!(stmt, HirStmt::InlineAsm { .. }) {
+            self.array_capacity_local_sources.clear();
+            return;
+        }
+        let own = match stmt {
+            HirStmt::Let { local_index, .. } => Some(*local_index),
+            HirStmt::Assign { target, .. } => Self::local_index_for_expr(target),
+            _ => None,
+        };
+        let stmt = std::slice::from_ref(stmt);
+        self.array_capacity_local_sources.retain(|array_local, cap_local| {
+            let array_ok = own == Some(*array_local) || !Self::body_may_mutate_or_escape_array(stmt, *array_local);
+            let cap_ok =
+                own != Some(*cap_local) && !super::array_move::stmts_write_through_local(stmt, *cap_local, &|_| false);
+            array_ok && cap_ok
+        });
+    }
+
+    fn expr_is_int_const(expr: &HirExpr, expected: i64) -> bool {
+        match &expr.kind {
+            HirExprKind::Integer(n) => *n == expected,
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.is_empty() && matches!(method.as_str(), "to_u64" | "to_i64" | "to_usize") => {
+                Self::expr_is_int_const(receiver, expected)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_is_unit_increment(stmt: &HirStmt, index_local: usize) -> bool {
+        let HirStmt::Assign { target, value } = stmt else {
+            return false;
+        };
+        if Self::local_index_for_expr(target) != Some(index_local) {
+            return false;
+        }
+        match &value.kind {
+            HirExprKind::Binary {
+                op: BinOp::Add,
+                left,
+                right,
+            } => {
+                (Self::local_index_for_expr(left) == Some(index_local) && Self::expr_is_int_const(right, 1))
+                    || (Self::expr_is_int_const(left, 1) && Self::local_index_for_expr(right) == Some(index_local))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn record_zero_int_local(&mut self, local_index: usize, value: Option<&HirExpr>) {
+        if value.is_some_and(|v| Self::expr_is_int_const(v, 0)) {
+            self.zero_int_locals.insert(local_index);
+        } else {
+            self.zero_int_locals.remove(&local_index);
+        }
+    }
+
+    pub(super) fn forget_stale_zero_int_locals(&mut self, stmt: &HirStmt) {
+        if self.zero_int_locals.is_empty() {
+            return;
+        }
+        match stmt {
+            HirStmt::Let { local_index, .. } => {
+                let stmt = std::slice::from_ref(stmt);
+                self.zero_int_locals.retain(|local| {
+                    *local == *local_index || !super::array_move::stmts_write_through_local(stmt, *local, &|_| false)
+                });
+            }
+            HirStmt::Assign { target, .. } => {
+                let own = Self::local_index_for_expr(target);
+                let stmt = std::slice::from_ref(stmt);
+                self.zero_int_locals.retain(|local| {
+                    own == Some(*local) || !super::array_move::stmts_write_through_local(stmt, *local, &|_| false)
+                });
+            }
+            HirStmt::Expr(_) | HirStmt::ProofHint { .. } | HirStmt::Calc { .. } => {
+                let stmt = std::slice::from_ref(stmt);
+                self.zero_int_locals
+                    .retain(|local| !super::array_move::stmts_write_through_local(stmt, *local, &|_| false));
+            }
+            _ => self.zero_int_locals.clear(),
         }
     }
 
@@ -1201,16 +1296,24 @@ impl<'a> MirLowerer<'a> {
         let HirExprKind::Binary { op, left, right } = &condition.kind else {
             return None;
         };
-        if *op != BinOp::Lt || !Self::is_unsigned_int_type(left.ty) {
+        if *op != BinOp::Lt || !Self::is_unsigned_int_type(left.ty) || !Self::is_unsigned_int_type(right.ty) {
             return None;
         }
         let index_local_index = Self::local_index_for_expr(left)?;
         let capacity_local_index = Self::local_index_for_expr(right)?;
+        if !self.zero_int_locals.contains(&index_local_index) {
+            return None;
+        }
         self.array_capacity_local_sources
             .iter()
             .find_map(|(array_local_index, cap_idx)| {
                 (*cap_idx == capacity_local_index
-                    && Self::body_is_single_append_loop(body, *array_local_index, index_local_index))
+                    && Self::body_is_single_append_loop(
+                        body,
+                        *array_local_index,
+                        index_local_index,
+                        capacity_local_index,
+                    ))
                 .then_some(ArrayAppendBoundProof {
                     array_local_index: *array_local_index,
                     index_local_index,
@@ -1384,7 +1487,23 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn body_is_single_append_loop(body: &[HirStmt], array_local_index: usize, _index_local_index: usize) -> bool {
+    fn body_is_single_append_loop(
+        body: &[HirStmt],
+        array_local_index: usize,
+        index_local_index: usize,
+        capacity_local_index: usize,
+    ) -> bool {
+        let Some((last, before)) = body.split_last() else {
+            return false;
+        };
+        if !Self::stmt_is_unit_increment(last, index_local_index) {
+            return false;
+        }
+        if super::array_move::stmts_write_through_local(before, index_local_index, &|_| false)
+            || super::array_move::stmts_write_through_local(body, capacity_local_index, &|_| false)
+        {
+            return false;
+        }
         let mut append_count = 0usize;
         for stmt in body {
             match stmt {
@@ -1401,10 +1520,14 @@ impl<'a> MirLowerer<'a> {
                     _ if Self::expr_may_escape_array(expr, array_local_index) => return false,
                     _ => {}
                 },
-                HirStmt::Let { value, .. } => {
-                    if value
-                        .as_ref()
-                        .is_some_and(|expr| Self::expr_may_escape_array(expr, array_local_index))
+                HirStmt::Let {
+                    local_index, value, ..
+                } => {
+                    if *local_index == index_local_index
+                        || *local_index == capacity_local_index
+                        || value
+                            .as_ref()
+                            .is_some_and(|expr| Self::expr_may_escape_array(expr, array_local_index))
                     {
                         return false;
                     }
@@ -1430,8 +1553,9 @@ impl<'a> MirLowerer<'a> {
                 | HirStmt::While { .. }
                 | HirStmt::Loop { .. }
                 | HirStmt::For { .. }
-                | HirStmt::Defer { .. } => return false,
-                HirStmt::ProofHint { .. } | HirStmt::Calc { .. } | HirStmt::InlineAsm { .. } => {}
+                | HirStmt::Defer { .. }
+                | HirStmt::InlineAsm { .. } => return false,
+                HirStmt::ProofHint { .. } | HirStmt::Calc { .. } => {}
             }
         }
         append_count == 1
@@ -5740,6 +5864,7 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
+        self.zero_int_locals.clear();
         (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
             &func.body,
             &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
