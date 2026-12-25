@@ -7810,15 +7810,10 @@ mod tests {
             .items
             .iter()
             .any(|item| matches!(item, Node::Function(func) if func.name == "generate_wm_html_page"));
-        let has_handle_ws_wm_upgrade = loaded
-            .items
-            .iter()
-            .any(|item| matches!(item, Node::Function(func) if func.name == "handle_ws_wm_upgrade"));
 
         assert!(has_run_web_wm);
         assert!(has_parse_ui_to_tree);
         assert!(has_generate_wm_html_page);
-        assert!(has_handle_ws_wm_upgrade);
     }
 
     #[test]

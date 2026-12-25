@@ -1700,22 +1700,6 @@ RuntimeValue rt_arm32_context_switch(uint32_t from_ptr_val, uint32_t to_ptr_val)
     return NIL_VALUE;
 }
 
-RuntimeValue rt_arm_stage_raw_image(RuntimeValue dst_phys_val, RuntimeValue bytes_val)
-{
-    uint32_t dst_phys = (uint32_t)dst_phys_val;
-    RuntimeArray *bytes = (RuntimeArray *)(IS_HEAP(bytes_val) ? DECODE_PTR(bytes_val) : (void *)(uintptr_t)(uint32_t)bytes_val);
-    if (!dst_phys || !bytes || bytes->hdr.type != HEAP_ARRAY || bytes->len > bytes->cap) return 0;
-    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)dst_phys;
-    for (uint32_t i = 0; i < bytes->len; i++) {
-        dst[i] = (uint8_t)arm32_array_byte_at_raw_index(bytes_val, i);
-    }
-    uint32_t padded = (bytes->len + 4095U) & ~4095U;
-    for (uint32_t i = bytes->len; i < padded; i++) {
-        dst[i] = 0;
-    }
-    return (RuntimeValue)((bytes->len + 4095U) / 4096U);
-}
-
 RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)
 {
     uint32_t id = (uint32_t)id_val;
@@ -1919,13 +1903,30 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
     return -1;
 }
 
-RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end)
+/* Self-hosted compilers call this for `.slice` on a list. release/1.0.0 arm32
+ * still uses inline RuntimeValue items[] rather than common/boot/baremetal_arrays.h,
+ * so reuse arm32_array_of() and copy into a fresh rt_array_new_with_cap() array. */
+RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
         if (h && h->type == HEAP_STRING) return rt_string_slice(value, start, end);
     }
-    return NIL_VALUE;
+    RuntimeArray *a = arm32_array_of(value);
+    int64_t from = (int64_t)start, to = (int64_t)end, by = (int64_t)step;
+    if (!a || by < 1) return NIL_VALUE;
+    if (from < 0) from += a->len;
+    if (to < 0) to += a->len;
+    if (from < 0) from = 0;
+    if (to > a->len) to = a->len;
+    RuntimeValue out = rt_array_new_with_cap(ENCODE_INT(by == 1 && from < to ? (int64_t)(uint32_t)(to - from) : 0));
+    if (IS_NIL(out)) return NIL_VALUE;
+    while (from < to) {
+        out = rt_array_push(out, a->items[(uint32_t)from]);
+        if (by >= to - from) break;
+        from += by;
+    }
+    return out;
 }
 
 RuntimeValue str_substring_impl(RuntimeValue str, RuntimeValue start, RuntimeValue end) __asm__("str.substring");

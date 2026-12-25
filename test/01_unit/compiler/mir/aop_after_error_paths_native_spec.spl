@@ -1,0 +1,149 @@
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# Native after_success / after_error on Result returns and live-local release on denial
+
+Reproducer for `after_advice_error_paths_incomplete_2026-12-24`:
+1. `after_error` must run when a Result-returning function returns `Err`, and must
+   not run when it returns `Ok`.
+2. `after_success` must run when a Result-returning function returns `Ok`, and must
+   not run when it returns `Err`; an `Err` returned by `after_success` is honoured.
+3. A mid-body denial at a field access (`get(Safe.key)`) must release live owned
+   records on the denial exit path (`@rt_free` emitted in the woven denial path).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    apply_weaving_result_checked_v1,
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.array_element_program.{ae_link_run}
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn compile_woven_ir(source: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>) -> MirModule) -> (MirModule?, text):
+    val ast = parse_full_frontend(source, "ae_err.spl", "ae_err", Logger(level: 0))
+    if parser_has_errors():
+        return (None, "parse: " + parser_get_errors().join("; "))
+    var hir_lowering = HirLowering.with_filename("ae_err.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return (None, "hir: " + error.message)
+    val facts = aop_function_facts_v1(hir)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.mark_field_access = mark_fields
+    mir_lowering.prescan_module_struct_names({"ae_err": hir}, "ae_err")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return (None, "mir: " + error.message)
+    val mir = weave(lowered, facts)
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("ae_err", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return (Some(checked), "llvm: " + llvm.codegen_errors[0])
+    (Some(checked), ir)
+
+fn compile_and_run(source: text, name: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>) -> MirModule) -> text:
+    val (_, ir) = compile_woven_ir(source, mark_fields, weave)
+    if not ir.contains("define "):
+        return ir
+    ae_link_run(ir, name)
+
+fn weave_exec(mir: MirModule, target_short: text, calls_spec: [(text, AdviceForm, AdviceDenial)]) -> MirModule:
+    var woven = mir
+    for key in mir.functions.keys():
+        val func: MirFunction = mir.functions[key]
+        if is_fn(func.name, target_short):
+            var calls: [AdviceCallInfo] = []
+            for item in calls_spec:
+                val adv_name = find_fn_name(mir, item.0)
+                calls.push(AdviceCallInfo(
+                    join_point_kind: JoinPointKind.Execution,
+                    advice_function: adv_name,
+                    form: item.1,
+                    block_id: 0,
+                    instruction_index: 0,
+                    on_error: item.2
+                ))
+            woven.functions[key] = apply_weaving_result_checked_v1(func,
+                WeavingResult(join_points_woven: calls.len(), advices_inserted: calls.len(), advice_calls: calls, diagnostics: [])).unwrap()
+    woven
+
+fn result_advice_program() -> text:
+    "var LOG = \"\"\n\nfn on_ok():\n    LOG = LOG + \"ok,\"\n\nfn on_err():\n    LOG = LOG + \"err,\"\n\nfn after_deny() -> Result<i64, text>:\n    LOG = LOG + \"deny,\"\n    Err(\"after blocked\")\n\nfn work(n: i64) -> Result<i64, text>:\n    LOG = LOG + \"work(\{n\}),\"\n    if n < 0:\n        return Err(\"neg\")\n    Ok(n * 2)\n\nfn show(r: Result<i64, text>) -> text:\n    match r:\n        case Ok(v): \"Ok(\{v\})\"\n        case Err(e): \"Err(\{e\})\"\n\nfn main():\n    val a = show(work(3))\n    val b = show(work(-1))\n    print \"\{a\}|\{b\}|\{LOG\}\"\n"
+
+fn field_deny_owned_record_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n    c: i64\n    d: i64\n\nclass Safe:\n    key: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"denied\")\n    Ok(1)\n\nfn row(i: i64) -> Row:\n    Row(a: i, b: i + 1, c: i + 2, d: i + 3)\n\nfn guarded(s: Safe, i: i64) -> Result<i64, text>:\n    val r = row(i)\n    val k = s.key\n    Ok(k + r.a + r.b)\n\nfn main():\n    val s = Safe(key: 10)\n    var ok_sum = 0\n    var err_count = 0\n    for i in 0..2000:\n        match guarded(s, i):\n            case Ok(v): ok_sum = ok_sum + v\n            case Err(_): err_count = err_count + 1\n    print \"ok=\{ok_sum\} err=\{err_count\}\"\n"
+
+describe "Native after_error / after_success on Result and denial local release":
+    if host_os() != "linux":
+        skip("native after_error and denial release checks", "the link line uses Linux linker flags")
+    else:
+        it "runs after_error on Result Err returns and after_success only on Ok returns":
+            step("Weave both after_success and after_error onto Result-returning work()")
+            val out = compile_and_run(result_advice_program(), "after_err_and_ok", false, \mir, facts:
+                weave_exec(mir, "work", [
+                    ("on_ok", AdviceForm.AfterSuccess, AdviceDenial.Ignored),
+                    ("on_err", AdviceForm.AfterError, AdviceDenial.Ignored)
+                ]))
+            expect(out).to_equal("Ok(6)|Err(neg)|work(3),ok,work(-1),err,\n")
+
+        it "honours Err returned by after_success advice only on Ok returns":
+            step("Weave denying after_success onto work() and check both Ok and Err inputs")
+            val out = compile_and_run(result_advice_program(), "after_success_deny_res", false, \mir, facts:
+                weave_exec(mir, "work", [
+                    ("after_deny", AdviceForm.AfterSuccess, AdviceDenial.ReturnErr),
+                    ("on_err", AdviceForm.AfterError, AdviceDenial.Ignored)
+                ]))
+            expect(out).to_equal("Err(after blocked)|Err(neg)|work(3),deny,work(-1),err,\n")
+
+        it "releases live owned records on a denied field-access exit":
+            step("Lower and weave get(Safe.key) denial onto guarded() with live returned Row")
+            val (mir_opt, ir) = compile_woven_ir(field_deny_owned_record_program(), true, \mir, facts:
+                val advice = find_fn_name(mir, "deny")
+                val rule = WeavingRule(predicate_text: "get(Safe.key)", advice_function: advice, form: AdviceForm.Before, priority: 50)
+                val errors: Dict<text, AopAdviceErrorV1> = {advice: AopAdviceErrorV1(error_type: "text", makes_result: true)}
+                weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([rule]), "ae_err", errors, {"ae_err": facts}).0)
+            expect(mir_opt.?).to_equal(true)
+            var has_deny_rel = false
+            if val woven_mir = mir_opt:
+                for func in woven_mir.functions.values():
+                    if is_fn(func.name, "guarded"):
+                        for blk in func.blocks:
+                            if (blk.label ?? "").starts_with("aop_deny_rel_"):
+                                has_deny_rel = true
+            expect(has_deny_rel).to_equal(true)
+            expect(ir.contains("rt_free")).to_equal(true)
+            val out = ae_link_run(ir, "field_deny_record_release")
+            # 1000 even i (0,2,4,...,1998): sum of (10 + i + i + 1) = 1000*11 + 2*(999*1000) = 11000 + 1998000 = 2009000
+            expect(out).to_equal("ok=2009000 err=1000\n")

@@ -27,6 +27,10 @@ fails (`Runtime source directory not found`). That was a test artifact: the
 compiler was run from outside its package. It finds `src/runtime` by walking up
 from the executable.
 
+**Windows (2026-12-25):** the rc.84 Windows compiler fails `native-build` of a program that
+imports `std` with `visibility-manifest-source-binding-invalid`. rc.84 has neither fix. No
+Windows compiler with #20539 and #20560 has been tested yet, so Windows is not verified.
+
 ## Causes
 
 - The import resolver looked for `src/lib` only in the project's SCV snapshot.

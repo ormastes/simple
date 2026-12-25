@@ -71,6 +71,19 @@ ABSENT=scripts/check/smf_host_symbol_absent_elf.txt
 # calls that carry no rt_ prefix.
 EXTRAS='memcpy memmove memset memcmp fmod fmodf pow sqrt sin cos tan exp log floor ceil round trunc print_raw sys_get_args spl_str_slice'
 
+# An absent name is a hole when compiled code does call it, so the list may not
+# take one silently:
+#   - a name the backend passes to a function call, returns or binds (emitted
+#     below; a name that is only compared or listed does not count) needs its
+#     reason on the line: "rt_x  # emitted: <why it has no address>";
+#   - --refresh-absent marks a name it adds with "# NEW"; replace the mark by a
+#     reason, or define the function;
+#   - "# names without a reason: <n>" may only fall, so a line added by hand
+#     needs a reason too. The number stands in the list itself, so a hand edit
+#     can raise both: the review of the list's diff is what holds it.
+# Not seen: a call whose name stands on another line than its bracket, and a
+# name inside emitted LLVM text.
+
 # names <root>: sorted unique names, one per line.
 names() {
     {
@@ -85,11 +98,71 @@ names() {
         for n in $EXTRAS; do echo "$n"; done
     } | /usr/bin/grep -vE '_$' | sort -u > "${TMPDIR:-/tmp}/smf-host-names.$$"
     if [ -f "$1/$ABSENT" ]; then
-        /usr/bin/grep -vE '^(#|$)' "$1/$ABSENT" | sort -u | comm -23 "${TMPDIR:-/tmp}/smf-host-names.$$" -
+        absent_names "$1" | comm -23 "${TMPDIR:-/tmp}/smf-host-names.$$" -
     else
         cat "${TMPDIR:-/tmp}/smf-host-names.$$"
     fi
     rm -f "${TMPDIR:-/tmp}/smf-host-names.$$"
+}
+
+# absent_names <root>: the names on the list, sorted, without their reasons.
+absent_names() { sed -E 's/[[:space:]]*#.*//; /^$/d' "$1/$ABSENT" | sort -u; }
+
+# bare_count <root>: how many listed names carry no reason.
+bare_count() { awk '!/#/ && NF' "$1/$ABSENT" | wc -l | tr -d ' '; }
+
+# emitted <root>: runtime names the backend passes to a function call, returns
+# or binds. Calls that only test or record a name are left out.
+emitted() {
+    for d in "$1/src/compiler/50.mir" "$1/src/compiler/60.mir_opt" "$1/src/compiler/70.backend"; do
+        [ -d "$d" ] && find "$d" -name '*.spl' ! -name 'interpreter*' -exec cat {} +
+    done | awk '
+    !/"(rt|__simple)_/ { next }
+    {
+        depth = 0; before = ""; word = ""; n = length($0)
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (c == "#") break
+            if (c == "\"") {
+                len = index(substr($0, i + 1), "\"")
+                if (len == 0) break
+                name = substr($0, i + 1, len - 1); i += len
+                if (name ~ /^(rt|__simple_rt|__simple_intrinsic)_[a-z0-9_]*[a-z0-9]$/) {
+                    by = depth > 0 ? callee[depth] : ""
+                    sub(/.*\./, "", by)
+                    if (before ~ /[=!]= *$/) ;
+                    else if (by != "") { if (by !~ /^(starts_with|ends_with|contains|has|index_of|split|print|remember_function_.*|and|or|not|if|elif|while|in|return|match|val|case)$/) print name }
+                    else if (before ~ /(^|[^A-Za-z_])(return|else) *$/ || before ~ /[^=!<>]= *$/ || (depth == 0 && before ~ /(:|->|=>) *$/)) print name
+                }
+                before = before "\""; word = ""; continue
+            }
+            before = before c
+            if (c == "(") { callee[++depth] = word; word = "" }
+            else if (c == ")") { if (depth > 0) depth--; word = "" }
+            else if (c ~ /[A-Za-z0-9_.]/) word = word c
+            else if (c != " " || substr($0, i + 1, 1) != "(") word = ""
+        }
+    }' | sort -u
+}
+
+# unreviewed <root>: why the absent list is not acceptable, or nothing.
+unreviewed() {
+    [ -f "$1/$ABSENT" ] || return 0
+    new=$(sed -nE 's/^([A-Za-z0-9_]+)[[:space:]]*# NEW.*/\1/p' "$1/$ABSENT" | tr '\n' ' ')
+    [ -z "$new" ] || printf 'added to the absent list without a reason: %s; ' "$new"
+    called_by_backend=${TMPDIR:-/tmp}/smf-host-emitted.$$
+    emitted "$1" > "$called_by_backend"
+    # The scan of a whole tree always finds names; none means that it failed.
+    if [ ! -s "$called_by_backend" ]; then
+        rm -f "$called_by_backend"; echo "no name found that the backend emits"; return 2
+    fi
+    called=$(awk '!/^#/ && NF && !/# emitted: *[^ ]/ { print $1 }' "$1/$ABSENT" | sort -u | comm -12 - "$called_by_backend" | tr '\n' ' ')
+    rm -f "$called_by_backend"
+    [ -z "$called" ] || printf 'emitted by the backend but on the absent list without "# emitted: <reason>": %s; ' "$called"
+    limit=$(sed -nE 's/^# names without a reason: ([0-9]+).*/\1/p' "$1/$ABSENT")
+    [ "$(bare_count "$1")" -le "${limit:-0}" ] ||
+        printf '%s names on the absent list have no reason, %s allowed; ' "$(bare_count "$1")" "${limit:-0}"
+    return 0
 }
 
 # refresh_absent <root> <archive>: every candidate name that the archive's
@@ -103,11 +176,19 @@ refresh_absent() {
           NF == 3 && $2 ~ /^[TDBRWV]$/ && index(skip, " " member " ") == 0 { print $3 }'
       for n in $EXTRAS; do echo "$n"; done; } | sort -u > "$tmp.defined"
     [ -s "$tmp.defined" ] || { rm -f "$tmp" "$tmp.defined"; echo "ERROR — nothing was checked (no symbols read from $2)"; return 2; }
-    mv "$1/$ABSENT" "$tmp.old" 2>/dev/null
+    if [ -f "$1/$ABSENT" ]; then mv "$1/$ABSENT" "$tmp.old"; else : > "$tmp.old"; fi
     names "$1" > "$tmp.all"
     { echo "# Names std or the backend can reference that the hosted ELF runtime does not define"
       echo "# outside its profile-only members. Generated: check-smf-host-symbol-table.shs --refresh-absent <libsimple_rt.a>"
-      comm -23 "$tmp.all" "$tmp.defined"; } > "$1/$ABSENT"
+      comm -23 "$tmp.all" "$tmp.defined" | awk -v old="$tmp.old" '
+          BEGIN { while ((getline line < old) > 0) if (line !~ /^#/) { split(line, w, " "); had[w[1]] = line } }
+          { l[NR] = ($1 in had) ? had[$1] : $1 "  # NEW"; if (l[NR] !~ /#/) bare++ }
+          END { print "# names without a reason: " bare + 0 " (may only fall)"; for (i = 1; i <= NR; i++) print l[i] }'; } > "$1/$ABSENT"
+    added=$(/usr/bin/grep -c '# NEW' "$1/$ABSENT")
+    if [ "$added" -ne 0 ]; then
+        echo "FAIL — $added new absent name(s) marked # NEW in $ABSENT: define each in the runtime, or give its reason"
+        rm -f "$tmp" "$tmp.defined" "$tmp.all" "$tmp.old"; return 1
+    fi
     echo "PASS — $(/usr/bin/grep -vc '^#' "$1/$ABSENT") absent name(s) of $(wc -l < "$tmp.all" | tr -d ' ') candidates written to $ABSENT"
     rm -f "$tmp" "$tmp.defined" "$tmp.all" "$tmp.old"
 }
@@ -150,6 +231,10 @@ verify() { # root
     if [ "$count" -eq 0 ]; then
         rm -f "$tmp" "$tmp.names"; echo "ERROR — nothing was checked (no names found under $1)"; return 2
     fi
+    why=$(unreviewed "$1") || { rm -f "$tmp" "$tmp.names"; echo "ERROR — nothing was checked (${why:-the absent list could not be read})"; return 2; }
+    if [ -n "$why" ]; then
+        rm -f "$tmp" "$tmp.names"; echo "FAIL — $count name(s) checked, ${why%; } (see the head of $0)"; return 1
+    fi
     region "$1/$TABLE" > "$tmp.region"
     if cmp -s "$tmp" "$tmp.region"; then
         rm -f "$tmp.region"
@@ -171,7 +256,7 @@ selftest() {
     printf 'extern fn rt_alpha(x: i64) -> i64\nextern fn rt_sdl2_open() -> i64\nextern fn lua_x() -> i64\n' > "$d/src/lib/a.spl"
     printf 'val n = "rt_beta"\n' > "$d/src/compiler/50.mir/b.spl"
     printf 'val n = "rt_gamma"\n' > "$d/src/compiler/50.mir/interpreter_x.spl"
-    mkdir -p "$d/scripts/check"; printf '# absent\nrt_sdl2_open\n' > "$d/$ABSENT"
+    mkdir -p "$d/scripts/check"; printf '# names without a reason: 1\nrt_sdl2_open\n' > "$d/$ABSENT"
     printf '%s\n%s\n' "$BEGIN_MARK" "$END_MARK" > "$d/$TABLE"
     names "$d" | render | splice "$d/$TABLE"
     fails=0
@@ -181,10 +266,35 @@ selftest() {
     printf 'val m = "rt_new_helper"\n' >> "$d/src/compiler/50.mir/b.spl"
     out=$(verify "$d"); rc=$?
     { [ $rc -eq 1 ] && echo "$out" | /usr/bin/grep -q 'missing: rt_new_helper'; } || fails=$((fails + 1))
+    # A listed name that the backend only compares is accepted; one that it
+    # passes to a call needs a reason, and so does a name added by hand.
+    printf 'val n = "rt_beta"\nif name == "rt_sdl2_open" or name.starts_with("rt_sdl2_open"):\n' > "$d/src/compiler/50.mir/b.spl"
+    verify "$d" > /dev/null || fails=$((fails + 1))
+    printf '    b.emit_call(self.operand(1), "rt_sdl2_open")\n' >> "$d/src/compiler/50.mir/b.spl"
+    out=$(verify "$d"); rc=$?
+    { [ $rc -eq 1 ] && echo "$out" | /usr/bin/grep -q 'emitted by the backend.*: rt_sdl2_open'; } || fails=$((fails + 1))
+    printf '# names without a reason: 0\nrt_sdl2_open  # emitted: only with SDL\n' > "$d/$ABSENT"
+    verify "$d" > /dev/null || fails=$((fails + 1))
+    echo rt_by_hand >> "$d/$ABSENT"
+    out=$(verify "$d"); rc=$?
+    { [ $rc -eq 1 ] && echo "$out" | /usr/bin/grep -q '1 names on the absent list have no reason, 0 allowed'; } || fails=$((fails + 1))
+    # --refresh-absent may not hide a forgotten function: rt_beta has no
+    # definition in this archive.
+    mkdir "$d/bin"; : > "$d/rt.a"
+    printf '#!/bin/sh\nprintf "a.o:\\n0 T rt_alpha\\n"\n' > "$d/bin/llvm-nm"; chmod +x "$d/bin/llvm-nm"
+    out=$(PATH="$d/bin:$PATH"; refresh_absent "$d" "$d/rt.a"); rc=$?
+    { [ $rc -eq 1 ] && /usr/bin/grep -q '^rt_beta  # NEW$' "$d/$ABSENT" && /usr/bin/grep -q '^rt_sdl2_open  # emitted: only with SDL$' "$d/$ABSENT"; } || fails=$((fails + 1))
+    out=$(verify "$d"); rc=$?
+    { [ $rc -eq 1 ] && echo "$out" | /usr/bin/grep -q 'without a reason: rt_beta'; } || fails=$((fails + 1))
+    # Without the backend sources nothing can be said about the list.
+    mv "$d/src/compiler" "$d/compiler-away"
+    out=$(verify "$d"); rc=$?
+    { [ $rc -eq 2 ] && echo "$out" | /usr/bin/grep -q 'no name found that the backend emits'; } || fails=$((fails + 1))
+    mv "$d/compiler-away" "$d/src/compiler"
     rm -f "$d/$TABLE"; verify "$d" > /dev/null; [ $? -eq 2 ] || fails=$((fails + 1))
     rm -rf "$d"
-    if [ "$fails" -ne 0 ]; then echo "FAIL — selftest: $fails of 5 fixture(s) wrong"; return 1; fi
-    echo "PASS — 5 selftest fixture(s) checked"
+    if [ "$fails" -ne 0 ]; then echo "FAIL — selftest: $fails of 12 fixture(s) wrong"; return 1; fi
+    echo "PASS — 12 selftest fixture(s) checked"
 }
 
 case "${1:-}" in

@@ -1928,6 +1928,39 @@ impl MirLowering:
             case _: ()
         projected
 
+    me null_coalesce_expr_optional_type_v1(expr: HirExpr) -> HirType?:
+        """Static `T?` type of an expression used as the default operand of `??`,
+        including a nested or parenthesised `b ?? c` whose own left and right
+        both yield compatible `T?` (or `None` on the right of an optional left).
+        Returns None when the expression yields a plain `T`, has mismatched
+        owners, or is unresolved. Nothing is lowered here.
+        bug=mir_null_coalesce_parenthesised_default_refused_2026-12-24"""
+        var direct = self.enum_match_expr_type(expr)
+        if direct.is_none():
+            direct = self.owner_row_method_return_type_v1(expr)
+        if direct.is_none():
+            direct = self.declared_container_read_type(expr)
+        if val found = direct:
+            match found.kind:
+                case HirTypeKind.Optional(_): return Some(found)
+                case _: return None
+        match expr.kind:
+            case HirExprKind.NullCoalesce(inner_left, inner_right):
+                if val left_opt_ty = self.null_coalesce_expr_optional_type_v1(inner_left):
+                    match left_opt_ty.kind:
+                        case HirTypeKind.Optional(left_inner):
+                            if self.enum_payload_is_builtin_none(inner_right):
+                                return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: expr.span))
+                            if val right_opt_ty = self.null_coalesce_expr_optional_type_v1(inner_right):
+                                match right_opt_ty.kind:
+                                    case HirTypeKind.Optional(right_inner):
+                                        if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
+                                            return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: expr.span))
+                                    case _: ()
+                        case _: ()
+            case _: ()
+        None
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -1940,10 +1973,9 @@ impl MirLowering:
         still rejects a mismatched owner). Nothing is lowered here."""
         val left_nominal = self.null_coalesce_nominal_join_type(left, left_local)
         if val present_left = left_nominal:
-            var nominal_right = self.enum_match_expr_type(right)
-            if nominal_right.is_none():
-                nominal_right = self.owner_row_method_return_type_v1(right)
-            if val right_type = nominal_right:
+            if self.enum_payload_is_builtin_none(right):
+                return Some(HirType(kind: HirTypeKind.Optional(present_left), span: right.span))
+            if val right_type = self.null_coalesce_expr_optional_type_v1(right):
                 match right_type.kind:
                     case HirTypeKind.Optional(right_inner):
                         if enum_payload_types_alias_compatible(present_left, right_inner, self.symbols):
@@ -1968,10 +2000,7 @@ impl MirLowering:
             if left_is_scalar:
                 if self.enum_payload_is_builtin_none(right):
                     return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: right.span))
-                var right_opt = self.enum_match_expr_type(right)
-                if right_opt == None:
-                    right_opt = self.declared_container_read_type(right)
-                if val right_type = right_opt:
+                if val right_type = self.null_coalesce_expr_optional_type_v1(right):
                     match right_type.kind:
                         case HirTypeKind.Optional(right_inner):
                             if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
@@ -2898,21 +2927,22 @@ impl MirLowering:
         its MIR type may be the erased I64: a struct-name provenance entry, or
         a remembered HIR type naming a Struct/Class symbol. Enums are left
         out on purpose (unit variants may be immediates), and so are bitfield
-        values, which are plain integer words. A `unit` or `newtype` value is
-        a record as well (lower_type)."""
+        values, which are plain integer words."""
         if self.bitfield_value_syms.contains(local.id):
             return false
         if self.struct_value_syms.contains(local.id):
             val record_name = self.struct_value_syms[local.id]
             # Only a name with a registered record layout: struct_value_syms
             # also carries sentinels (`__runtime_array__`, a bare generic
-            # parameter name such as `T`).
+            # parameter name such as `T`). Units and newtypes are one-field
+            # records (`MirTypeKind.Struct`), so they are records here too.
             if record_name != "" and self.struct_field_order.contains(record_name):
                 return true
         if val record_hir_type = self.find_local_hir_type(local.id):
             match record_hir_type.kind:
                 case HirTypeKind.Named(record_owner, _):
-                    # Bitfields are declared as SymbolKind.Struct.
+                    # Bitfields are declared as SymbolKind.Struct but lowered
+                    # as plain integer words. Units/newtypes are one-field records.
                     if self.bitfield_map.contains(record_owner.id):
                         return false
                     val record_kind = enum_payload_nominal_kind(record_owner, self.symbols)
@@ -2947,7 +2977,7 @@ impl MirLowering:
                     case _: ()
         if name == "" or not self.struct_field_order.contains(name):
             return ""
-        if self.class_type_names.contains(name) or custom_primitive_layout_v1(name, self.struct_field_order[name]):
+        if self.class_type_names.contains(name):
             return ""
         name
 
@@ -2972,7 +3002,7 @@ impl MirLowering:
                             val name = self.mir_struct_symbol_name(owner)
                             if name == "" or not self.struct_field_order.contains(name):
                                 return ""
-                            if self.class_type_names.contains(name) or custom_primitive_key_of_symbol_v1(self.symbols, owner.id, name):
+                            if self.class_type_names.contains(name):
                                 return ""
                             return name
                         case _: ()
@@ -3013,8 +3043,6 @@ impl MirLowering:
         if self.class_type_names.contains(name):
             return false
         if not self.struct_field_order.contains(name) or self.struct_field_order[name].len() != 1:
-            return false
-        if custom_primitive_layout_v1(name, self.struct_field_order[name]):
             return false
         if not self.struct_field_hir_type.contains(name):
             return false
@@ -5759,6 +5787,7 @@ impl MirLowering:
         val saved_46 = self.returned_struct_wrapped_syms
         val saved_47 = self.returned_struct_wrapped_array_syms
         val saved_48 = self.returned_struct_release_frames
+        val saved_loop_copies = self.loop_list_copies
         val saved_49 = self.literal_struct_release_syms
         val saved_50 = self.literal_struct_lend_count
         self.reset_function_local_tracking()
@@ -5831,6 +5860,7 @@ impl MirLowering:
         self.returned_struct_wrapped_syms = saved_46
         self.returned_struct_wrapped_array_syms = saved_47
         self.returned_struct_release_frames = saved_48
+        self.loop_list_copies = saved_loop_copies
         self.literal_struct_release_syms = saved_49
         self.literal_struct_lend_count = saved_50
         var thunks = self.native_trait_thunks
@@ -7158,7 +7188,7 @@ impl MirLowering:
                 return local
             case HirTypeKind.Named(named_sym, _):
                 val rec_layout = self.optional_payload_struct_name(payload)
-                if not self.bitfield_map.has(named_sym.id) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, named_sym.id) < 0 and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
+                if not self.bitfield_map.has(named_sym.id) and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
                     if rec_layout != "" and not self.struct_value_syms.contains(local.id):
                         self.struct_value_syms[local.id] = rec_layout
                     self.option_value_locals[local.id] = true
@@ -13873,6 +13903,12 @@ impl MirLowering:
             case StructLit(struct_type, fields):
                 match struct_type.kind:
                     case HirTypeKind.Named(struct_symbol, struct_type_args):
+                        var bf_lit_args: [HirCallArg] = []
+                        val bf_fields: [(text, HirExpr)] = fields
+                        for bf_field in bf_fields:
+                            bf_lit_args = bf_lit_args.push(HirCallArg(has_name: true, name: bf_field.0, value: bf_field.1, span: bf_field.1.span))
+                        if val bf_constructed = self.try_lower_bitfield_construct_for_symbol(struct_symbol, bf_lit_args):
+                            return bf_constructed
                         if val literal_owner = self.symbols.get_symbol_raw(struct_symbol.id):
                             self.provider_layout_demand_v1(literal_owner.name)
                             var struct_name = self.declared_struct_layout_key(self.composite_layout_key(literal_owner))

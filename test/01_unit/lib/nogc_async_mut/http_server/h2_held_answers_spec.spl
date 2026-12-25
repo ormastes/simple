@@ -6,7 +6,7 @@ use std.concurrent.channel.{channel_new}
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.middleware.{MiddlewarePipeline}
 use std.http_server.router.{AsyncRouter}
-use std.http_server.h2_connection.{H2_MAX_WORKER_HELD_BYTES}
+use std.http_server.h2_connection.{H2_MAX_ANSWER_BYTES, H2_MAX_WORKER_HELD_BYTES}
 use std.http_server.send_queue.{SEND_PIECE_BYTES}
 use std.http_server.server.{build_default_pipeline}
 use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, Phase, PhaseResult, default_response_data, default_server_config}
@@ -107,8 +107,9 @@ fn data_bytes(wire: [u8]) -> i64:
 fn app(req: HttpRequestData, seen: Seen) -> HttpResponseData:
     var log = seen
     log.handled.push(req.path)
-    var resp = default_response_data(201, "Created", "{req.method} {req.path}?{req.query}")
-    resp.headers = [("Content-Type", "text/plain")]
+    val body = if req.path == "/app/huge": "x".repeat(H2_MAX_ANSWER_BYTES + 1) else: "{req.method} {req.path}?{req.query}"
+    var resp = default_response_data(201, "Created", body)
+    resp.headers = [("Content-Type", if req.path == "/app/huge": "application/octet-stream" else: "text/plain")]
     resp
 
 fn log_to(req: HttpRequestData, seen: Seen) -> PhaseResult:
@@ -158,10 +159,13 @@ fn held(peer: Peer) -> i64:
 
 fn taken_slowly(peer: Peer, began: i64):
     """130 seconds go by, and the client takes 120000 bytes in them."""
+    taken(peer, began, 120000)
+
+fn taken(peer: Peer, began: i64, count: i64):
     peer.worker.reap_expired(began)
     for fd in peer.worker.h2_connections.keys():
         var conn = peer.worker.h2_connections[fd]
-        conn.taken_bytes = conn.taken_bytes + 120000
+        conn.taken_bytes = conn.taken_bytes + count
         conn.taken_at = began + 130000
         conn.progress_at = began + 130000
         peer.worker.h2_connections[fd] = conn
@@ -299,12 +303,64 @@ describe "the answers that an HTTP/2 connection waits for":
             expect(peer.worker.h2_held.stalled).to_equal(1)
         )
 
+    it "of a trusted proxy may fill the limit, but have to be taken as fast as those of others":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.share.trusted_proxies = ["127.0.0.1"]
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)).to_equal(["1 GET /app/a?"])
+            sent(peer, request(3, "/large"))
+            val began = current_time_ms()
+            taken(peer, began, 1300000)
+            expect(peer.worker.h2_held.stalled).to_equal(0)
+            taken_slowly(peer, began + 130000)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+        )
+
     it "are started one by one on a connection while the limit is scarce":
         with_peer(no_requests(), \peer:
             started(peer)
             peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
             sent(peer, request(1, "/large") + request(3, "/large"))
             expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+        )
+
+describe "a large answer of a handler":
+    it "is replaced by an error when it is above the limit":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            expect(frames(sent(peer, request(1, "/app/huge")), 0)[0]).to_contain("500")
+            expect(held(peer)).to_equal(0)
+            expect(peer.worker.h2_held.too_large).to_equal(1)
+        )
+
+    it "is refused when the connection or the client holds too much with it":
+        with_peer(no_requests(), \peer:
+            var w = peer.worker
+            val asked = HttpRequestData(method: "GET", path: "/app", query: "", version: "HTTP/2",
+                headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1")
+            val answer = default_response_data(200, "OK", "x".repeat(1000))
+            expect(w._bounded_answer(H2_MAX_ANSWER_BYTES - 1000, asked.peer_addr, answer).status).to_equal(200)
+            expect(w._bounded_answer(H2_MAX_ANSWER_BYTES - 999, asked.peer_addr, answer).status).to_equal(503)
+            w.h2_held.hold(-1, "192.0.2.2:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            w.h2_held.hold(-2, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 8 - 999)
+            expect(w._bounded_answer(0, asked.peer_addr, answer).status).to_equal(503)
+        )
+
+    it "of an async handler is refused when the connection holds too much by then":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            val waiting = "x".repeat(H2_MAX_ANSWER_BYTES).bytes()
+            for fd in peer.worker.h2_connections.keys():
+                var conn = peer.worker.h2_connections[fd]
+                var stream = conn.streams[1]
+                stream.answer = waiting
+                conn.streams[1] = stream
+                peer.worker.h2_connections[fd] = conn
+                peer.worker.deliver_h2_async_response(fd, 3, HttpRequestData(method: "GET", path: "/app", query: "", version: "HTTP/2",
+                    headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1"), default_response_data(200, "OK", "late"), current_time_ms())
+            expect(peer.worker.h2_held.refused).to_equal(1)
         )
 
 describe "an HTTP/2 connection without a request":

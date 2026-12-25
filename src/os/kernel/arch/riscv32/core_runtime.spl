@@ -5,7 +5,7 @@
 # the core symbols the riscv32 kernel link needs:
 #   rt_alloc rt_pool_safepoint rt_string_new_literal rt_string_concat
 #   rt_value_to_string rt_raw_i64_to_string rt_array_get rt_array_set rt_array_set_text
-#   rt_index_set rt_value_u64 rt_typed_words_{u32,u64}_{at,set}
+#   rt_index_set rt_value_u64 rt_typed_words_{u32,u64}_{at,set} rt_bytes_u8_at
 #
 # ABI: RuntimeValue is a 64-bit word on every arch (PR #10816; codegen/llvm/
 # backend_core.rs runtime_int_type is i64), so `i64` below is a true 64-bit value.
@@ -305,6 +305,14 @@ fn rt_value_u64(bits: i64) -> i64:
 
 @cfg(riscv32)
 @no_mangle
+fn rt_bytes_u8_at(array: u32, index: i64) -> i64:
+    # Compiled code reads a [u8] with this. Outside the array the answer is 0, also before its start.
+    if index < 0:
+        return 0
+    _rv32_words_at(array as i64, index) & 255
+
+@cfg(riscv32)
+@no_mangle
 fn rt_typed_words_u32_at(array: i64, index: i64) -> i64:
     _rv32_words_at(array, index)
 
@@ -366,14 +374,67 @@ fn rt_string_byte_at(value: i64, index: i64) -> i64:
     _rv32_ld8(s + 12 + index)
 
 @cfg(riscv32)
-@no_mangle
-fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
-    """Byte slice [start, end) clamped to the string; step != 1 -> empty.
-    Non-string receivers answer nil (hosted falls back to the generic
-    rt_slice, which riscv32 does not provide)."""
+fn _rv32_array_slice(value: i64, start: i64, end: i64, step: i64) -> i64:
+    # Copy a list into a new array using the {type=2, size, len, cap, items_ptr}
+    # layout documented at the top of this file (release/1.0.0 riscv32 boot C
+    # does not include baremetal_arrays.h or define simpleos_array_slice).
+    val src: i64 = _rv32_heap_obj(value, 2)
+    if src == 0 or step < 1:
+        return 3
+    val src_len: i64 = _rv32_ld32(src + 8)
+    var from: i64 = start
+    var to: i64 = end
+    if from < 0:
+        from = from + src_len
+    if to < 0:
+        to = to + src_len
+    if from < 0:
+        from = 0
+    if to > src_len:
+        to = src_len
+    var count: i64 = 0
+    var probe: i64 = from
+    while probe < to:
+        count = count + 1
+        if step >= to - probe:
+            probe = to
+        else:
+            probe = probe + step
+    if count > 0x0FFFFFFF:
+        return 3
+    val hdr: i64 = _rv32_alloc(24)
+    if hdr == 0:
+        return 3
+    # Reserve one 8-byte slot before items[0] for the owner back-pointer (baremetal_arrays.h).
+    val block: i64 = _rv32_alloc((count + 1) * 8)
+    if block == 0:
+        return 3
+    val items: i64 = block + 8
+    _rv32_st64(block, hdr)
+    _rv32_st32(hdr, 2)
+    _rv32_st32(hdr + 4, 24)
+    _rv32_st32(hdr + 8, count)
+    _rv32_st32(hdr + 12, count)
+    _rv32_st32(hdr + 16, items)
+    val src_items: i64 = _rv32_ld32(src + 16)
+    var dst_i: i64 = 0
+    var cur: i64 = from
+    while cur < to:
+        _rv32_st64(items + dst_i * 8, _rv32_ld64(src_items + cur * 8))
+        dst_i = dst_i + 1
+        if step >= to - cur:
+            cur = to
+        else:
+            cur = cur + step
+    hdr | 1
+
+@cfg(riscv32)
+fn _rv32_slice(value: i64, start: i64, end: i64, step: i64) -> i64:
+    # Byte slice [start, end) clamped to the string; step != 1 -> empty.
+    # A list is copied into a new array matching baremetal_arrays.h.
     val s: i64 = _rv32_heap_obj(value, 1)
     if s == 0:
-        return 3
+        return _rv32_array_slice(value, start, end, step)
     if step < 1:
         return 3
     val finish: i64 = rv32_rt_clamp(end, 0, _rv32_ld32(s + 8))
@@ -381,6 +442,18 @@ fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
     if step != 1:
         return _rv32_str_copy(s, 0, 0)
     _rv32_str_copy(s, begin, finish - begin)
+
+@cfg(riscv32)
+@no_mangle
+fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
+    # `.slice` on a text, and on a list when the Rust seed compiled it.
+    _rv32_slice(value, start, end, step)
+
+@cfg(riscv32)
+@no_mangle
+fn rt_slice(value: i64, start: i64, end: i64, step: i64) -> i64:
+    # `.slice` on a list when a self-hosted compiler compiled it.
+    _rv32_slice(value, start, end, step)
 
 @cfg(riscv32)
 @no_mangle
