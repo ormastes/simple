@@ -2992,7 +2992,22 @@ RuntimeValue rt_array_sort(RuntimeValue a) {
     }
     return a;
 }
-S3(rt_array_insert)
+/* Puts val before element idx, or at the end for idx == len; 0 for any other idx. */
+int8_t rt_array_insert(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
+    if (!IS_HEAP(arr)) return 0; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return 0;
+    int64_t i = (int64_t)idx; uint64_t len = a->len;
+    if (i < 0 || (uint64_t)i > len) return 0;
+    /* The caller keeps its handle. In the inline layout push can move the array. */
+    if (rt_array_push(arr, val) != arr || a->len != len + 1) {
+        serial_puts("FATAL: rt_array_insert: no room in place\n");
+        for (;;) __asm__ volatile("wfe");
+    }
+    RuntimeValue added = a->items[len];
+    for (uint64_t j = len; j > (uint64_t)i; j--) a->items[j] = a->items[j - 1];
+    a->items[i] = added;
+    return 1;
+}
 S2(rt_array_sort_by)
 S2(rt_array_map)
 S2(rt_array_filter)

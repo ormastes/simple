@@ -1,0 +1,26 @@
+#!/bin/sh
+# Not for SIMPLE_MEM_HARDEN=1, which ends a program that frees a text with rt_free.
+# Links the C runtime with rt_transient_heap_scope_selfcheck.c and runs its checks on
+# a text that rt_free or rt_realloc gets.
+#   rt_free_text_registry_test.shs plain|asan [runtime directory]
+set -u
+cd "$(dirname "$0")/../../.." || exit 2
+mode=$1; runtime=${2:-src/runtime}
+command -v "${CC:-clang}" >/dev/null || { echo "ERROR no clang"; exit 2; }
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+sources=$(sed -n '/^SOURCE_FILES="$/,/^"$/p' scripts/check/build-core-c-bootstrap-runtime-capsule.shs | grep '\.c$')
+[ "$(echo "$sources" | wc -l)" -gt 20 ] || { echo "ERROR no list of runtime sources"; exit 2; }
+flags="-std=gnu11 -O1 -g -w -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -I$runtime -I$runtime/platform"
+[ "$mode" = plain ] || flags="$flags -fsanitize=address"
+libs="-lm -lpthread"; [ "$(uname -s)" != Linux ] || libs="$libs -ldl"
+files=; for f in $sources; do files="$files $runtime/$f"; done
+# shellcheck disable=SC2086
+"${CC:-clang}" $flags src/runtime/test/rt_transient_heap_scope_selfcheck.c $files $libs -o "$work/check" > "$work/log" 2>&1 ||
+    { tail -5 "$work/log"; echo "ERROR no program"; exit 2; }
+# The address of a freed block must come back at once.
+export ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=0:thread_local_quarantine_size_kb=0
+"$work/check" --freed-text-only > "$work/out" 2>&1; code=$?
+grep -E 'FAIL|ERROR: AddressSanitizer|double free' "$work/out"
+[ "$code" -eq 0 ] && grep -q '^SELFCHECK PASSED (0 failures)$' "$work/out" || { echo "BAD exit=$code"; exit 1; }
+echo "ok $mode checks=$(grep -c '^  ok ' "$work/out")"
