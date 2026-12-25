@@ -420,7 +420,32 @@ fn parser_lower_derived_unit_decl(name: text, lhs: text, formula: text) -> ():
     val derived_conflict = unit_decl_last_conflict_error()
     if derived_conflict != "":
         parser_error(derived_conflict)
+    val is_quotient = formula.contains("/")
+    val rhs = formula.split(if is_quotient: "/" else: "*")[1]
+    parser_derive_unit_operator(name, lhs, rhs, if is_quotient: "__div__" else: "__mul__", if is_quotient: 63 else: 62)
+    if not is_quotient and rhs != lhs:
+        parser_derive_unit_operator(name, rhs, lhs, "__mul__", 62)
     ()
+
+fn parser_unit_type_tag(name: text) -> i64:
+    val known = named_type_find(name)
+    TYPE_NAMED_BASE + (if known >= 0: known else: named_type_register(name, [], []))
+
+# `unit Speed = Meter / Second` gives `Meter` the method
+# `__div__Second(self, other: Second) -> Speed`. The UnitDecl row is gone once
+# the file is parsed; the method reaches every later phase and module.
+fn parser_derive_unit_operator(name: text, lhs: text, rhs: text, method: text, op_tok: i64) -> ():
+    val left_field = expr_field_access(expr_ident("self", 0), "value", 0)
+    val right_field = expr_field_access(expr_ident("other", 0), "value", 0)
+    var ctor_args: [i64] = []
+    ctor_args.push(expr_binary(op_tok, left_field, right_field, 0))
+    var body: [i64] = []
+    body.push(stmt_expr_stmt(expr_call(expr_ident(name, 0), ctor_args, 0), 0))
+    var pnames: [text] = ["self", "other"]
+    var ptypes: [i64] = [parser_unit_type_tag(lhs), parser_unit_type_tag(rhs)]
+    var tparams: [text] = []
+    val methods: [i64] = [decl_fn(method + rhs, pnames, ptypes, parser_unit_type_tag(name), body, 0, tparams, 0)]
+    module_add_decl(decl_impl_block(lhs, methods, 0))
 
 fn current_ident_is_resource_decl() -> bool:
     val pos = lex_skip_inline_ws_after_token()
@@ -2658,11 +2683,11 @@ pub fn parse_module_body() -> ():
                     val m = decl_fn(op_name, pnames, ptypes, nt_type_tag, body, 0, tparams, 0)
                     nt_method_ids.push(m)
 
-                # Generate comparison dunder methods: __eq__, __lt__, __gt__
+                # Generate comparison dunder methods: __eq__, __lt__, __gt__, __le__, __ge__
                 # Each: fn __op__(self, other: T) -> bool: self.value OP other.value
-                var cmp_ops: [text] = ["__eq__", "__lt__", "__gt__"]
-                var cmp_toks: [i64] = [80, 82, 83]
-                for ci in 0..3:
+                var cmp_ops: [text] = ["__eq__", "__lt__", "__gt__", "__le__", "__ge__"]
+                var cmp_toks: [i64] = [80, 82, 83, 84, 85]
+                for ci in 0..5:
                     val cmp_name = cmp_ops[ci]
                     val cmp_tok = cmp_toks[ci]
                     val self_c = expr_ident("self", 0)

@@ -623,10 +623,102 @@ impl InterpreterBackendImpl:
         val fields = self.resolve_decl_fields_for_type(type_identity, ctx)
         if fields.len() == 1 and fields[0].name == "value": Some(fields[0].type_) else: None
 
+    fn eval_unit_binop_v1(op: HirBinOp, left: Value, right: Value, left_unsigned: bool, right_unsigned: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        """`left op right` with a `unit` or `newtype` value on a side: works on
+        the fields and gives what the unit operator matrix (30.types/units/
+        unit_ops.spl) says; the twin of lower_unit_binop_v1 (50.mir). None: no
+        unit, or an operator that units do not have."""
+        val is_order = match op:
+            case HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+            case _: false
+        val is_sum = op == HirBinOp.Add or op == HirBinOp.Sub
+        val is_product = op == HirBinOp.Mul or op == HirBinOp.Div
+        if not is_order and not is_sum and not is_product:
+            return None
+        val left_field = self.unit_field_type_of_value_v1(left, ctx)
+        val right_field = self.unit_field_type_of_value_v1(right, ctx)
+        if left_field.is_none() and right_field.is_none():
+            return None
+        val left_identity = if left_field.is_some(): interp_value_type_identity(left, ctx) else: ""
+        val right_identity = if right_field.is_some(): interp_value_type_identity(right, ctx) else: ""
+        var admitted = is_product and left_identity != "" and right_identity != ""
+        var result_identity = ""
+        if left_identity == right_identity:
+            if val own = self.eval_binop_dunder(op, left, right, ctx):
+                return Some(own)
+            # A unit that declares `<` alone has no `<=` to fall back on.
+            admitted = not is_order or not (self.type_has_method_v1(left_identity, "__lt__", ctx) or self.type_has_method_v1(left_identity, "__gt__", ctx))
+            if is_sum:
+                result_identity = left_identity
+        elif left_identity == "" or right_identity == "":
+            val factor = if left_identity == "": left else: right
+            val field_is_float = match (left_field ?? right_field.unwrap()).kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            val factor_fits = match factor:
+                case Value.Int(_): true
+                case Value.Float(_): field_is_float
+                case _: false
+            admitted = factor_fits and (op == HirBinOp.Mul or (op == HirBinOp.Div and left_identity != ""))
+            result_identity = if left_identity != "": left_identity else: right_identity
+        if not admitted:
+            return Some(self.eval_binop(op, left, right, span, left_unsigned, right_unsigned))
+        val left_word = self.unit_word_v1(left)
+        val right_word = self.unit_word_v1(right)
+        if op == HirBinOp.Div:
+            match (left_word, right_word):
+                case (Value.Int(l), Value.Int(r)):
+                    if r != 0 and l % r != 0:
+                        return Some(Err(BackendError.runtime_error("SPL-UNIT-002: integer unit division is inexact (remainder is not zero); use an exact ratio", Some(span))))
+                case _: ()
+        if left_identity != "" and right_identity != "" and is_product:
+            # `unit Speed = Meter / Second` declares `Meter::__div__Second`.
+            val derived = (if op == HirBinOp.Mul: "__mul__" else: "__div__") + right_identity.split("\u001f")[0]
+            val derived_args: [Value] = [left, right]
+            if val quantity = self.call_method_by_key("{left_identity}::{derived}", derived_args, ctx):
+                return Some(quantity)
+        val value_result = self.eval_binop_values(op, left_word, right_word,
+            if val l_type = left_field: hir_type_is_unsigned_v1(l_type) else: left_unsigned,
+            if val r_type = right_field: hir_type_is_unsigned_v1(r_type) else: right_unsigned, ctx, span)
+        if result_identity == "" or value_result.is_err():
+            return Some(value_result)
+        if val result_field = self.unit_field_type_v1(result_identity, ctx):
+            val payload_result = self.eval_cast_value(value_result.unwrap(), result_field, span)
+            if payload_result.is_err():
+                return Some(payload_result)
+            return Some(self.unit_value_v1(payload_result.unwrap(), result_field, result_identity.split("\u001f")[0], result_identity, span))
+        Some(value_result)
+
+    fn type_has_method_v1(identity: text, method: text, ctx: EvalContext) -> bool:
+        """Whether a method of the type is known; asked after a call by key has
+        filled the tables."""
+        val key = "{identity}::{method}"
+        if ctx.method_by_key.has(key) or ctx.env.owned_methods.has(key):
+            return true
+        if ctx.has_provider_method_index and ctx.provider_method_by_key.has(key):
+            return true
+        not ctx.has_method_index and self.ensure_module_index(ctx.module, ctx).method_by_key.has(key)
+
+    fn unit_field_type_of_value_v1(v: Value, ctx: EvalContext) -> HirType?:
+        match v:
+            case Value.Struct(identity, _): self.unit_field_type_v1(identity, ctx)
+            case _: None
+
+    fn unit_word_v1(v: Value) -> Value:
+        """The field of a unit value; any other value stays as it is."""
+        match v:
+            case Value.Struct(_, fields):
+                val present_fields: Dict<text, Value> = fields
+                present_fields.get("value") ?? v
+            case _: v
+
     fn eval_cast_to_unit_v1(inner: HirExpr, field_type: HirType, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`v as Port` builds the record from `v as i64` and checks its range."""
         val payload = self.eval_cast(inner, field_type, ctx, span)?
-        val unit_name = interp_hir_type_name(target, ctx)
+        self.unit_value_v1(payload, field_type, interp_hir_type_name(target, ctx), interp_hir_type_identity(target, ctx), span)
+
+    fn unit_value_v1(payload: Value, field_type: HirType, unit_name: text, identity: text, span: Span) -> Result<Value, BackendError>:
+        """The unit value whose field is `payload`, after its range check."""
         val predicate = unit_constraint_predicate(unit_name)
         if predicate != "":
             val number = match payload:
@@ -638,7 +730,7 @@ impl InterpreterBackendImpl:
                 case _: "{number}"
             if unit_constraint_eval(predicate, number) != 1:
                 return Err(BackendError.runtime_error(unit_constraint_violation_message(unit_name, written, predicate), Some(span)))
-        Ok(backend_value_struct_v1(interp_hir_type_identity(target, ctx), {"value": payload}))
+        Ok(backend_value_struct_v1(identity, {"value": payload}))
 
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         match target.kind:

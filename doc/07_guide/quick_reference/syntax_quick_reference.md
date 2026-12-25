@@ -530,6 +530,19 @@ unit Byte: i64 in 0..256                         #     exclusive upper bound
 unit Even: i64 where self % 2 == 0               #     non-range predicate
 ```
 
+Operators work on the field, equally in the interpreter and in native code. A
+`newtype` keeps `*` and `/` of two values as a value of its own type.
+
+| operands | operators | result |
+|---|---|---|
+| same unit | `+` `-` | that unit |
+| same unit | `<` `<=` `>` `>=` | bool |
+| two units | `*` `/` | the declared derived unit, else the plain number |
+| unit and number | `u * n`, `n * u`, `u / n` | that unit |
+| anything else (`u + n`, `u < n`, `u % u`, `n / u`) | | refused; use `.value` |
+
+A quotient of two integers must be exact: 7 / 2 stops with SPL-UNIT-002.
+
 Both forms register ONE `where` predicate (the range form is rewritten to
 `lo <= self and self <= hi`) through the refinement registry.
 
