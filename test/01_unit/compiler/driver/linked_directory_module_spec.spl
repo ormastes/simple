@@ -1,0 +1,94 @@
+# Modules imported through a linked directory
+# (linked_directory_module_refused_as_foreign_owner_2026-12-25).
+# src/app/zzlnk is a link to examples/zzreal: the loader names the module after
+# the real directory, so its symbols must carry that name too.
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use std.nogc_sync_mut.io_runtime.{env_get_or, env_set_process, env_remove_process, process_run}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_api_compile_single.{compile_to_smf}
+use compiler.driver.driver_api_interpret.{driver_interpret_compile_options_v1}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_entry_closure_core.{driver_module_owner_filename_v1}
+
+extern fn rt_getpid() -> i64
+extern fn rt_set_current_dir(path: text) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn interpret_status() -> text:
+    var options = driver_interpret_compile_options_v1("test/main.spl")
+    options.capture_interpreter_command_status = true
+    match compiler_driver_run_compile(compiler_driver_create(options)):
+        case CompileResult.Success(status): status ?? "none"
+        case refused: "{refused}"
+
+# The closure walk that `simple compile FILE --format=smf` asks for.
+fn smf_status() -> text:
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY", "test/main.spl")
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "0")
+    val built = match compile_to_smf("test/main.spl", "out.smf"):
+        case Ok(_): "smf"
+        case Err(refused): refused
+    env_remove_process("SIMPLE_NATIVE_BUILD_ENTRY")
+    env_remove_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    built
+
+# Runs `program` and compiles it to SMF in a project of its own.
+fn run_and_compile(label: text, provider: text, program: text) -> [text]:
+    val home = sosix_cwd()
+    val root = home + "/build/test_tmp/linked-module-{label}-{rt_getpid()}"
+    val (_, _, made) = process_run("mkdir", ["-p", root + "/examples/zzreal", root + "/src/app", root + "/test"])
+    expect(made).to_equal(0)
+    val (_, _, linked) = process_run("ln", ["-s", "../../examples/zzreal", root + "/src/app/zzlnk"])
+    expect(linked).to_equal(0)
+    expect(rt_file_write_text(root + "/examples/zzreal/m.spl", provider)).to_equal(true)
+    expect(rt_file_write_text(root + "/test/main.spl", program)).to_equal(true)
+    # The real directory is recognised below the working directory.
+    expect(rt_set_current_dir(root)).to_equal(true)
+    # The test runner's MC/DC mode imports a std module, which this project lacks.
+    val mcdc = env_get_or("SIMPLE_MCDC_MODE", "")
+    env_set_process("SIMPLE_MCDC_MODE", "off")
+    val built = smf_status()
+    val status = interpret_status()
+    env_set_process("SIMPLE_MCDC_MODE", mcdc)
+    expect(rt_set_current_dir(home)).to_equal(true)
+    val (_, _, removed) = process_run("rm", ["-r", root])
+    expect(removed).to_equal(0)
+    [status, built]
+
+val VARIABLE = "pub var zz_count = 0\n\npub fn zz_bump() -> i64:\n    zz_count = zz_count + 1\n    zz_count\n"
+
+describe "a module imported through a linked directory":
+    it "gives the method of a struct":
+        expect(run_and_compile("method",
+            "pub struct ZzRec:\n    a: i64\n\nimpl ZzRec:\n    pub fn sum(b: i64) -> i64: self.a + b\n",
+            "use app.zzlnk.m.\{ZzRec\}\n\nfn main() -> i64:\n    ZzRec(a: 2).sum(3)\n")).to_equal(["5", "smf"])
+
+    it "gives a class":
+        expect(run_and_compile("class",
+            "pub class ZzBox:\n    n: i64\n    pub fn twice() -> i64: self.n * 2\n",
+            "use app.zzlnk.m.\{ZzBox\}\n\nfn main() -> i64:\n    ZzBox(n: 21).twice()\n")).to_equal(["42", "smf"])
+
+    it "gives a module val":
+        expect(run_and_compile("val",
+            "pub val ZZ_BASE = 40\npub val ZZ_LIST: [i64] = [1, 2]\n",
+            "use app.zzlnk.m.\{ZZ_BASE, ZZ_LIST\}\n\nfn main() -> i64:\n    ZZ_BASE + ZZ_LIST[1]\n")).to_equal(["42", "smf"])
+
+    it "gives a module var":
+        expect(run_and_compile("var", VARIABLE,
+            "use app.zzlnk.m.\{zz_bump, zz_count\}\n\nfn main() -> i64:\n    val first = zz_bump()\n    val second = zz_bump()\n    first * 100 + second * 10 + zz_count\n")).to_equal(["122", "smf"])
+
+    it "keeps one state behind the link's name and the real name":
+        expect(run_and_compile("both", VARIABLE,
+            "use app.zzlnk.m.\{zz_bump\}\nuse examples.zzreal.m.\{zz_bump as zz_bump2\}\n\nfn main() -> i64:\n    val first = zz_bump()\n    val second = zz_bump2()\n    first * 10 + second\n")).to_equal(["12", "smf"])
+
+    it "names the owner after the module only where the path spells another one":
+        val real = "examples.10_tooling.trace32_tools.t32_cli.access_error"
+        val link = "src/app/t32_cli/access_error.spl"
+        expect(driver_module_owner_filename_v1(real, link)).to_equal(real)
+        # Another module's name, an alias spelling and an ordinary file keep the path.
+        expect(driver_module_owner_filename_v1("app.t32_cli.access_error", link)).to_equal(link)
+        expect(driver_module_owner_filename_v1("examples.other.access_error", link)).to_equal(link)
+        val types = "src/lib/common/types.spl"
+        expect(driver_module_owner_filename_v1("std.common.types", types)).to_equal(types)
+        expect(driver_module_owner_filename_v1("lib.common.types", types)).to_equal(types)
