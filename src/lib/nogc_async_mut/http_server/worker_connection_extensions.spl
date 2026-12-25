@@ -162,19 +162,11 @@ impl Worker:
         if h2c_ok:
             self.connections.remove(fd)
             val peer = tcp_backend_peer_addr(fd) ?? "unknown"
+            # The first bytes may carry requests as well: handle them like all others.
             var h2conn = H2Connection.new(fd, peer, now)
-            # Send server SETTINGS (empty = use defaults)
-            var server_settings: [u8] = [0, 0, 0, 4, 0, 0, 0, 0, 0]
-            self._send_bytes(fd, server_settings, false, now)
-            h2conn.settings_sent = true
-            # Process initial bytes (preface + client SETTINGS)
-            h2conn.h2_on_data_received(raw_bytes, now)
-            h2conn.consume_frames()
-            # Flush pending writes (SETTINGS ACK from consume_frames)
-            val out = h2conn.take_pending_writes()
+            h2conn.limit_bodies(self.config)
             self.h2_connections[fd] = h2conn
-            if out.len() > 0:
-                self._send_bytes(fd, out, h2conn.is_goaway_sent(), now)
+            self.handle_h2_recv(fd, raw_bytes, now)
             return
 
         # TLS application data decryption path. Complete records are consumed
@@ -522,6 +514,7 @@ impl Worker:
 
         val peer = tcp_backend_peer_addr(fd) ?? "unknown"
         var h2conn = H2Connection.new(fd, peer, now)
+        h2conn.limit_bodies(self.config)
 
         # Publish ownership before sending so encryption failure can reclaim
         # the H2 transport through the same close path.
@@ -583,7 +576,7 @@ impl Worker:
         val out_bytes = conn.take_pending_writes()
         self.h2_connections[fd] = conn
 
-        val closing = not keep_going or conn.is_goaway_sent()
+        val closing = not keep_going or conn.is_finished()
         if out_bytes.len() > 0:
             self._send_bytes(fd, out_bytes, closing, now)
         elif not closing:

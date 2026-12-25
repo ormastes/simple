@@ -96,23 +96,3 @@ describe "HTTP server runtime worker policy":
         match TcpListener.bind(config.listen_addr):
             Ok(listener): listener.close()
             Err(_): expect("address").to_equal("free")
-
-    it "keeps the h2c transition ordered: settings, consume, flush, rearm":
-        # The h2c transition moved to worker_connection_extensions.spl and now
-        # queues TWO writes in order by design: server SETTINGS first, then the
-        # flushed client-SETTINGS ACK from take_pending_writes(). Reading goes
-        # on when both are sent (handle_send_complete).
-        val worker_source = file_read_text(
-            "src/lib/nogc_async_mut/http_server/worker_connection_extensions.spl")
-        val transition_start = worker_source.index_of("val h2c_ok =")
-        val transition_end = worker_source.index_of(
-            "# TLS application data decryption path")
-        val transition = worker_source.slice(transition_start, transition_end)
-        expect(transition).to_contain("H2Connection.new(fd, peer, now)")
-        expect(transition).to_contain("h2conn.h2_on_data_received(raw_bytes, now)")
-        expect(transition).to_contain("h2conn.consume_frames()")
-        expect(transition).to_contain("h2conn.take_pending_writes()")
-        expect(transition).to_contain("h2conn.settings_sent = true")
-        val settings_at = transition.index_of("self._send_bytes(fd, server_settings") ?? -1
-        val flush_at = transition.index_of("self._send_bytes(fd, out,") ?? -1
-        expect(settings_at >= 0 and flush_at > settings_at).to_equal(true)
