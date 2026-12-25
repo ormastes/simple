@@ -21,6 +21,10 @@ fn connected() -> [TcpStream]:
 
 fn proxied(fields: [text]) -> bool:
     """Whether the synchronous proxy passes on an upstream answer with these header lines."""
+    passed_on(fields) != ""
+
+fn passed_on(fields: [text]) -> text:
+    """What the client receives of it: all of its lines or nothing."""
     val client = connected()
     val upstream = connected()
     var wire = "HTTP/1.1 200 OK\r\n"
@@ -29,9 +33,16 @@ fn proxied(fields: [text]) -> bool:
     val sent = upstream[0].write_text(wire + "\r\n")
     val ended = upstream[0].shutdown(Shutdown.Write)
     val status = reverse_proxy_write_response_headers(client[1], upstream[1], reverse_proxy_route("/", "127.0.0.1:1"))
+    val answered = client[1].shutdown(Shutdown.Write)
+    var received = ""
+    while val line = client[0].read_line().ok():
+        if line == "":
+            break
+        received = received + line.trim() + "|"
     for stream in client + upstream:
         val closed = stream.close()
-    status == HttpStatus.Ok
+    expect(received != "").to_equal(status == HttpStatus.Ok)
+    received
 
 describe "the Content-Length of a header list":
     it "is read when it is digits, also above 2 GiB, and is 0 when there is none":
@@ -49,6 +60,11 @@ describe "the synchronous proxy":
     it "passes on an upstream answer whose length is usable or absent":
         for fields in [[], ["Content-Length: 5"], ["content-length: 67108864"], ["Content-Length: 5", "Content-Length: 5"]]:
             expect("{fields}: {proxied(fields)}").to_equal("{fields}: true")
+
+    it "sends the client nothing of an answer that it refuses":
+        expect(passed_on(["X-One: 1", "Content-Length: 5"])).to_equal("HTTP/1.1 200 OK|X-One: 1|Content-Length: 5|Connection: close||")
+        for last in ["Content-Length: x", "no colon"]:
+            expect("{last}: {passed_on(["X-One: 1", last])}").to_equal("{last}: ")
 
     it "refuses an upstream answer when the length is above its limit":
         expect(proxied(["Content-Length: 67108865"])).to_equal(false)
