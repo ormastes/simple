@@ -51,6 +51,34 @@ pub enum SectionType {
 }
 
 impl SmfSection {
+    /// Decodes entry `idx` of the section table of a file that will be run.
+    ///
+    /// The pure-Simple `SmfWriter` writes entries of 64 bytes, this toolchain
+    /// reads 56. It puts every section before the table and the symbols right
+    /// behind it; the writers here put the sections behind the table. Reading
+    /// such a file as 56 misses its relocation section, so it is refused.
+    pub fn decode(
+        entry: &[u8; std::mem::size_of::<SmfSection>()],
+        idx: u32,
+        count: u32,
+        table_offset: u64,
+        symbol_table_offset: u64,
+    ) -> Result<SmfSection, String> {
+        // Bytes to a type outside the enum would be undefined behaviour.
+        if !(SectionType::Code as u8..=SectionType::InterpSnapshot as u8).contains(&entry[0]) {
+            return Err(format!("section {idx} has unknown type {}", entry[0]));
+        }
+        let section = unsafe { std::ptr::read_unaligned(entry.as_ptr() as *const SmfSection) };
+        let behind_wide_table = table_offset.checked_add(64 * count as u64);
+        if idx == 0 && section.offset < table_offset && behind_wide_table == Some(symbol_table_offset) {
+            return Err(format!(
+                "section entries of 64 bytes, this loader reads {}; the file was not written by this toolchain",
+                entry.len()
+            ));
+        }
+        Ok(section)
+    }
+
     pub fn name_str(&self) -> &str {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
         std::str::from_utf8(&self.name[..end]).unwrap_or("")
