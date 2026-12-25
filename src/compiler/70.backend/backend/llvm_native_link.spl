@@ -11,7 +11,7 @@ use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocat
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
 use compiler.backend.llvm_capability.{find_nm_portable, find_archive_portable}
 use compiler.backend.linker.archive_parser.{ar_check_magic, ar_check_thin_magic}
-use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_WEAK_EXTERNAL}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, coff_weak_external_bodies, CoffWeakExternalBody}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_result}
@@ -38,6 +38,16 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_resu
 #   legitimately absent at compile time and those links run their own
 #   fabricated-stub ratchet (simpleos_check_no_fabricated_rt_stubs).
 # - MSVC toolchains are skipped rather than misparsed.
+# - COFF objects (any host, 2026-12-25) are never judged by nm sizes: COFF
+#   records none and llvm-nm prints 0 for every symbol, which accused every
+#   real SPL_WEAK runtime function of a Windows cross link. Each weak external
+#   is judged by the body of its default symbol
+#   (hosted_coff_weak_body_is_fabricated).
+#   Not covered: COFF members of an archive input still go through nm, where
+#   every weak one is refused (fail closed, not sound). Also not refused: a
+#   body that only traps. LLVM gives an ARM64 COFF function with no
+#   instructions `brk #1`, the same bytes as a real `__builtin_trap()` body;
+#   a call to it stops loudly instead of returning garbage.
 # - Linux requires a successful fallback scan for existing inputs that the
 #   object readers cannot classify. Empty output on success is legitimate.
 #   Other hosts retain the seed policy for incompatible nm variants.
@@ -65,6 +75,25 @@ fn hosted_nm_address(field: text) -> bool:
         if not "0123456789abcdefABCDEF".contains(ch.to_text()):
             return false
     true
+
+pub fn hosted_coff_weak_body_is_fabricated(body: CoffWeakExternalBody) -> bool:
+    """COFF form of the weak, empty definition. COFF has no symbol sizes, so
+    the body of a weak external is the extent of its default symbol.
+
+    - default symbol in a section, extent 0: a definition with no bytes of
+      its own (nothing before the next symbol or the section end): fabricated.
+    - default symbol in a code section whose extent is padding only (x86 nop
+      and int3, ARM64 nop): LLVM gives a function with no instructions one
+      nop on COFF, so this is the same empty definition: fabricated.
+    - default symbol in a section, any other extent > 0: a real weak function
+      or datum.
+    - default symbol absolute or undefined: a weak REFERENCE. The object
+      defines nothing under that name, so nothing was fabricated; it is the
+      COFF spelling of an ELF undefined weak symbol, which `nm
+      --defined-only` never lists either. The C runtime uses it for optional
+      hooks (`worker_loop_entry`), bound by the linker when another input
+      defines the name and null, behind a null test, when none does."""
+    body.default_section > 0 and (body.extent <= 0 or body.filler_only)
 
 pub fn hosted_nm_fabricated_extern_names(nm_output: text, sizes_meaningful: bool) -> [text]:
     """Classify one `nm --defined-only -S` output: names of weak, empty
@@ -174,7 +203,7 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                 for weak_name in weak_names:
                     fabricated.push("{weak_name} (weak empty definition in {obj})")
             case None:
-                var coff_clean = false
+                var coff_judged = false
                 var archive_input = false
                 match file_read_bytes_result(obj):
                     case Ok(obj_bytes):
@@ -182,19 +211,28 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                         archive_input = ar_check_magic(obj_bytes) or ar_check_thin_magic(obj_bytes)
                         match coff_scan_symbols_only(obj_bytes):
                             case Ok(coff_syms):
-                                var has_weak = false
-                                for csym in coff_syms:
-                                    if csym.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
-                                        has_weak = true
-                                        break
-                                if not has_weak:
-                                    coff_clean = true
+                                # COFF records no symbol sizes: nm prints 0 for every
+                                # symbol, so each weak external is judged here by the
+                                # body of its default symbol instead.
+                                match coff_weak_external_bodies(obj_bytes, coff_syms):
+                                    case Ok(weak_bodies):
+                                        coff_judged = true
+                                        for weak_body in weak_bodies:
+                                            if hosted_coff_weak_body_is_fabricated(weak_body):
+                                                var detail = ""
+                                                if weak_body.shared_with != "":
+                                                    detail = "; its COFF default symbol has no bytes of its own before {weak_body.shared_with}"
+                                                elif weak_body.filler_only:
+                                                    detail = "; its COFF default symbol holds {weak_body.extent} byte(s) of padding and no instruction"
+                                                fabricated.push("{weak_body.name} (weak empty definition in {obj}{detail})")
+                                    case Err(reason):
+                                        return Err("native link refused: cannot judge the weak externals of {obj}: {reason}")
                             case Err(_):
                                 ()
                     case Err(read_error):
                         if platform == "linux":
                             return Err("native link refused: cannot inspect input {obj}: {read_error}")
-                if coff_clean and not archive_input:
+                if coff_judged and not archive_input:
                     continue
                 if not nm_probed:
                     nm = find_nm_portable()
@@ -241,4 +279,4 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
             ()
     orchestrator_link_with_receipt_v2(user_objects, output, options)
 
-export NativeLinkOptions, link_llvm_native, link_llvm_native_with_receipt_v2, compile_entry_point_c, hosted_c_target_matches_host, llvm_nm_output_has_strong_definition, llvm_stage4_candidate_archive_inventory, is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, link_simpleos_x86_64_external, hosted_nm_fabricated_extern_names, hosted_check_no_fabricated_extern_definitions
+export NativeLinkOptions, link_llvm_native, link_llvm_native_with_receipt_v2, compile_entry_point_c, hosted_c_target_matches_host, llvm_nm_output_has_strong_definition, llvm_stage4_candidate_archive_inventory, is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, link_simpleos_x86_64_external, hosted_nm_fabricated_extern_names, hosted_coff_weak_body_is_fabricated, hosted_check_no_fabricated_extern_definitions

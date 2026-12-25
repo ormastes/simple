@@ -25,6 +25,7 @@ val COFF_STORAGE_CLASS_WEAK_EXTERNAL: i64 = 105
 val COFF_WEAK_SEARCH_NOLIBRARY: i64 = 1
 val COFF_WEAK_SEARCH_LIBRARY: i64 = 2
 val COFF_WEAK_SEARCH_ALIAS: i64 = 3
+val COFF_SECTION_CNT_CODE: i64 = 0x00000020
 val COFF_SECTION_CNT_UNINITIALIZED_DATA: i64 = 0x00000080
 pub val COFF_SECTION_LNK_INFO: i64 = 0x00000200
 val COFF_SECTION_LNK_REMOVE: i64 = 0x00000800
@@ -439,6 +440,153 @@ fn coff_parse_object(data: [u8]) -> Result<CoffObject, text>:
         sections: sections, symbols: symbols, symbol_table_offset: symbol_table_offset,
         symbol_table_count: symbol_count))
 
+# What one weak external's default symbol offers inside its own object.
+# COFF records no symbol sizes, so a body is measured as an extent: from the
+# default symbol to the next symbol of the same section, or to the end of the
+# section's raw data. default_section <= 0 (absolute, undefined) is a weak
+# REFERENCE: this object defines nothing under `name`.
+# filler_only: the extent lies in a code section and holds nothing but
+# padding (x86 nop and int3, ARM64 nop). LLVM gives a function with no
+# instructions one nop on COFF, so such a body is still an empty one.
+struct CoffWeakExternalBody:
+    name: text
+    default_name: text
+    default_section: i64
+    extent: i64
+    shared_with: text
+    filler_only: bool
+
+fn _coff_x86_filler_only(data: [u8], start: i64, limit: i64) -> bool:
+    """True when [start, limit) decodes as nop (90, 66 90, 0f 1f /0 with
+    66 and 2e prefixes) and int3 (cc) only: bytes no function can return from."""
+    var at = start
+    while at < limit:
+        val first = data[at] as i64
+        if first == 0x90 or first == 0xcc:
+            at = at + 1
+            continue
+        var cursor = at
+        while cursor < limit and (data[cursor] as i64) == 0x66: cursor = cursor + 1
+        if cursor < limit and (data[cursor] as i64) == 0x2e: cursor = cursor + 1
+        if cursor > at and cursor < limit and (data[cursor] as i64) == 0x90:
+            at = cursor + 1
+            continue
+        if cursor + 2 >= limit or (data[cursor] as i64) != 0x0f or (data[cursor + 1] as i64) != 0x1f:
+            return false
+        val modrm = data[cursor + 2] as i64
+        val mode = modrm >> 6
+        val rm = modrm & 7
+        if ((modrm >> 3) & 7) != 0: return false
+        var length: i64 = 3
+        if mode != 3 and rm == 4:
+            if cursor + 3 >= limit: return false
+            length = 4
+            if mode == 0 and ((data[cursor + 3] as i64) & 7) == 5: length = 8
+        if mode == 0 and rm == 5: length = 7
+        if mode == 1: length = length + 1
+        if mode == 2: length = length + 4
+        at = cursor + length
+    at == limit and limit > start
+
+fn _coff_arm64_filler_only(data: [u8], start: i64, limit: i64) -> bool:
+    var at = start
+    while at + 4 <= limit:
+        if _coff_u32(data, at) != 0xd503201f: return false
+        at = at + 4
+    at == limit and limit > start
+
+fn coff_weak_external_bodies(data: [u8], symbols: [CoffSymbol]) -> Result<[CoffWeakExternalBody], text>:
+    """Measure the default body of every weak external in `symbols`, which must
+    be `coff_scan_symbols_only(data)`.
+
+    A symbol at the default's own address ends the body at zero bytes: without
+    sizes an alias of that symbol and an empty definition falling through into
+    it are the same bytes, so `shared_with` names it and `extent` stays 0.
+    Section-definition symbols (static, with an auxiliary record) and other
+    weak externals mark no code and are not counted as a next symbol."""
+    var weak_positions: [i64] = []
+    var position: i64 = 0
+    while position < symbols.len():
+        if symbols[position].storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+            weak_positions.push(position)
+        position = position + 1
+    var bodies: [CoffWeakExternalBody] = []
+    if weak_positions.len() == 0: return Ok(bodies)
+    val header = pe_coff_header_v1(data)
+    var default_positions: [i64] = []
+    var limits: [i64] = []
+    var shared: [text] = []
+    var by_section: {i64: [i64]} = {}
+    for weak_position in weak_positions:
+        val weak = symbols[weak_position]
+        var low: i64 = 0
+        var high: i64 = symbols.len() - 1
+        var found: i64 = -1
+        while low <= high:
+            val mid = (low + high) / 2
+            val index = symbols[mid].table_index
+            if index == weak.weak_default_index:
+                found = mid
+                break
+            if index < weak.weak_default_index: low = mid + 1
+            else: high = mid - 1
+        if found < 0:
+            return Err("weak external COFF symbol '{weak.name}' names an auxiliary or missing fallback record")
+        val fallback = symbols[found]
+        if found == weak_position or fallback.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+            return Err("weak external COFF symbol '{weak.name}' has an invalid fallback")
+        var limit: i64 = 0
+        if fallback.section_number > 0:
+            if fallback.section_number > header.section_count:
+                return Err("weak external COFF symbol '{weak.name}' fallback section {fallback.section_number} is out of bounds")
+            limit = _coff_u32(data, header.header_size +
+                (fallback.section_number - 1) * COFF_SECTION_HEADER_SIZE + 16)
+            val slot = default_positions.len()
+            if by_section.has(fallback.section_number):
+                by_section[fallback.section_number] = by_section[fallback.section_number].push(slot)
+            else:
+                by_section[fallback.section_number] = [slot]
+        default_positions.push(found)
+        limits.push(limit)
+        shared.push("")
+    position = 0
+    while position < symbols.len():
+        val candidate = symbols[position]
+        if candidate.section_number > 0 and by_section.has(candidate.section_number) and
+                candidate.storage_class != COFF_STORAGE_CLASS_WEAK_EXTERNAL and
+                not (candidate.storage_class == COFF_STORAGE_CLASS_STATIC and candidate.auxiliary_count > 0):
+            for slot in by_section[candidate.section_number]:
+                if default_positions[slot] != position:
+                    val start = symbols[default_positions[slot]].value
+                    if candidate.value == start and shared[slot] == "":
+                        shared[slot] = candidate.name
+                    if candidate.value >= start and candidate.value < limits[slot]:
+                        limits[slot] = candidate.value
+        position = position + 1
+    var slot: i64 = 0
+    while slot < weak_positions.len():
+        val fallback = symbols[default_positions[slot]]
+        var extent: i64 = 0
+        if fallback.section_number > 0 and limits[slot] > fallback.value:
+            extent = limits[slot] - fallback.value
+        var filler_only = false
+        if extent > 0:
+            val section_header = header.header_size +
+                (fallback.section_number - 1) * COFF_SECTION_HEADER_SIZE
+            val raw_pointer = _coff_u32(data, section_header + 20)
+            val body_start = raw_pointer + fallback.value
+            if (_coff_u32(data, section_header + 36) & COFF_SECTION_CNT_CODE) != 0 and
+                    raw_pointer > 0 and body_start + extent <= data.len():
+                if header.machine == COFF_MACHINE_AMD64 or header.machine == COFF_MACHINE_I386:
+                    filler_only = _coff_x86_filler_only(data, body_start, body_start + extent)
+                elif header.machine == COFF_MACHINE_ARM64:
+                    filler_only = _coff_arm64_filler_only(data, body_start, body_start + extent)
+        bodies.push(CoffWeakExternalBody(name: symbols[weak_positions[slot]].name,
+            default_name: fallback.name, default_section: fallback.section_number,
+            extent: extent, shared_with: shared[slot], filler_only: filler_only))
+        slot = slot + 1
+    Ok(bodies)
+
 fn coff_symbol_at_table_index(object: CoffObject, table_index: i64) -> Result<CoffSymbol, text>:
     """Resolve a relocation's raw symbol-table index without confusing aux rows.
 
@@ -737,6 +885,7 @@ export COFF_REL_ARM64_SECTION, COFF_REL_ARM64_ADDR64
 export COFF_REL_ARM64_BRANCH19, COFF_REL_ARM64_BRANCH14, COFF_REL_ARM64_REL32
 export coff_parse_object, coff_scan_symbols_only, coff_symbol_at_table_index, coff_symbol_resolution_name
 export coff_is_bigobj
+export CoffWeakExternalBody, coff_weak_external_bodies
 export coff_is_weak_alias, coff_weak_primary_map
 export coff_weak_primary_searches_library_for_fallback, coff_symbol_is_relocated
 export coff_apply_amd64_relocation, coff_apply_i386_relocation
