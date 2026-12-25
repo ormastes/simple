@@ -2,6 +2,7 @@
 use app.pkg.install.{PackageInstallLayout, install_package_layout}
 use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
 use app.pkg.tools_gh.{
+    SplitRepoInstallV1,
     SplitRepoReleaseRequest,
     ToolsInstallResult,
     default_tools_cache_dir,
@@ -64,6 +65,7 @@ fn _print_spm_install_help():
     print "  --git=<url>              Git repository URL"
     print "  --branch=<name>          Git branch (default: main)"
     print "  --tag=<name>             Git tag"
+    print "  --version=<v>            Only this version: its release, or with --source its tag or full commit id"
     print "  --install-dir=<dir>      Standalone install root (default: ~/.local/share/simple/packages)"
     print "  --force                  Re-fetch existing standalone checkout"
     print "  --frozen | --dry-run | --dev"
@@ -76,12 +78,15 @@ fn _install_repo_org_name(repo: text) -> text:
         return parts[0]
     ""
 
-fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
+# source_reason: why the Git source was used ("requested", or why no release archive was).
+fn _ecosystem_summary_text(summary: EcosystemInstallSummary, source_reason: text, as_json: bool) -> text:
     val is_dry_run = summary.status == "dry-run"
     if as_json:
-        print json_value_serialize(json_value_object_from([
+        return json_value_serialize(json_value_object_from([
             ("command", JsonValue.Str("spm install")),
             ("status", JsonValue.Str("ok")),
+            ("source", JsonValue.Str("git")),
+            ("source_reason", JsonValue.Str(source_reason)),
             ("id", JsonValue.Str(summary.id)),
             ("git_url", JsonValue.Str(summary.git_url)),
             ("branch", JsonValue.Str(summary.branch)),
@@ -91,17 +96,19 @@ fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
             ("mode", JsonValue.Str(summary.mode)),
             ("dry_run", JsonValue.Bool(is_dry_run))
         ]))
-        return
     if is_dry_run:
-        print "Dry run: would install {summary.id} ({summary.git_url}) -> {summary.install_path} [{summary.mode}]"
+        "Dry run: would install {summary.id} ({summary.git_url}) -> {summary.install_path} [{summary.mode}]"
     else:
-        print "Installed {summary.id} ({summary.commit}) -> {summary.install_path} [{summary.mode}]"
+        "Installed {summary.id} ({summary.commit}) -> {summary.install_path} [{summary.mode}]"
 
-fn _print_split_release_summary(result: ToolsInstallResult, as_json: bool):
+fn _split_release_summary_text(result: ToolsInstallResult, as_json: bool) -> text:
+    val source_reason = if result.archive_url.starts_with("file://"): "local archive" else: "published release archive"
     if as_json:
-        print json_value_serialize(json_value_object_from([
+        return json_value_serialize(json_value_object_from([
             ("command", JsonValue.Str("spm install")),
             ("status", JsonValue.Str(result.status)),
+            ("source", JsonValue.Str("release")),
+            ("source_reason", JsonValue.Str(source_reason)),
             ("repo", JsonValue.Str(result.repo)),
             ("tag", JsonValue.Str(result.tag)),
             ("version", JsonValue.Str(result.version)),
@@ -114,11 +121,10 @@ fn _print_split_release_summary(result: ToolsInstallResult, as_json: bool):
             ("receipt_path", JsonValue.Str(result.receipt_path)),
             ("dry_run", JsonValue.Bool(result.dry_run))
         ]))
-        return
     if result.dry_run:
-        print "Dry run: would install {result.asset_name} from {result.repo}@{result.tag} -> {result.install_dir}"
+        "Dry run: would install {result.asset_name} from {result.repo}@{result.tag} -> {result.install_dir}"
     else:
-        print "Installed {result.asset_name} ({result.installed.len()} item(s)) from {result.repo}@{result.tag} -> {result.install_dir}"
+        "Installed {result.asset_name} ({result.installed.len()} item(s)) from {result.repo}@{result.tag} -> {result.install_dir}"
 
 struct ResolvedEcosystemTarget:
     spec: EcosystemRepoSpec
@@ -204,15 +210,17 @@ fn _install_single_ecosystem_git(
     install_dir: text,
     dry_run: bool,
     force: bool,
-    as_json: bool
+    as_json: bool,
+    source_reason: text,
+    version: text = ""
 ) -> i64:
     val eff_branch = if branch_override != "": branch_override else: spec.branch
     match install_ecosystem_git_package(
         spec.id, spec.git_url, eff_branch, tag_override, is_dev, install_dir,
-        dry_run, force, as_json, config.manifest_name, config.modules_dir
+        dry_run, force, as_json, config.manifest_name, config.modules_dir, version
     ):
         case Ok(summary):
-            _print_ecosystem_summary(summary, as_json)
+            print _ecosystem_summary_text(summary, source_reason, as_json)
             0
         case Err(msg):
             error("spm", msg)
@@ -227,11 +235,12 @@ fn _install_resolved_ecosystem_specs(
     install_dir: text,
     dry_run: bool,
     force: bool,
-    as_json: bool
+    as_json: bool,
+    version: text
 ) -> i64:
     for spec in specs:
         val rc = _install_single_ecosystem_git(
-            config, spec, branch_override, tag_override, is_dev, install_dir, dry_run, force, as_json
+            config, spec, branch_override, tag_override, is_dev, install_dir, dry_run, force, as_json, "requested", version
         )
         if rc != 0:
             return rc
@@ -252,6 +261,7 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
     var install_dir = ""
     var gh_repo_override = ""
     var rel_version = ""
+    var version_unclear = false
     var rel_platform = ""
     var rel_variant = "release"
     var cache_dir = ""
@@ -327,7 +337,8 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
         elif arg.starts_with("--repo="):
             gh_repo_override = arg.substring(7)
         elif arg.starts_with("--version="):
-            rel_version = arg.substring(10)
+            version_unclear = version_unclear or rel_version != "" or arg.substring(10).trim() == ""
+            rel_version = arg.substring(10).trim()
         elif arg.starts_with("--platform="):
             rel_platform = arg.substring(11)
         elif arg.starts_with("--variant="):
@@ -356,6 +367,14 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
     if is_registry_install_request(norm_args) and not has_source_flag and not has_dual_tool and not is_split_ecosystem_request:
         return run_registry_install_command(norm_args, as_json)
 
+    if git_url != "" or is_split_ecosystem_request:
+        if version_unclear:
+            error("spm", "Empty or repeated --version=<v> option")
+            return 1
+        if rel_version != "" and local_archive == "" and (git_tag != "" or git_branch != ""):
+            error("spm", "Use only one of --version, --tag and --branch")
+            return 1
+
     if git_url != "":
         if has_binary_only:
             error("spm", "Cannot combine --git=<url> with --binary-only")
@@ -367,10 +386,10 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                 return 1
         match install_ecosystem_git_package(
             pkg_name, git_url, git_branch, git_tag, include_dev, install_dir,
-            dry_run, force, as_json, config.manifest_name, config.modules_dir
+            dry_run, force, as_json, config.manifest_name, config.modules_dir, rel_version
         ):
             case Ok(summary):
-                _print_ecosystem_summary(summary, as_json)
+                print _ecosystem_summary_text(summary, "requested", as_json)
                 return 0
             case Err(msg):
                 error("spm", msg)
@@ -383,7 +402,7 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                 for t in targets:
                     specs.push(t.spec)
                 return _install_resolved_ecosystem_specs(
-                    config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
+                    config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json, rel_version
                 )
             val eff_cache = if cache_dir.trim() != "": cache_dir.trim() else: default_tools_cache_dir()
             val pkg_root_dir = default_ecosystem_packages_dir()
@@ -418,11 +437,18 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                     channel_mode: pre_policy.download_mode
                 )
                 match download_and_install_split_repo_release(req):
-                    case Ok(res):
-                        _print_split_release_summary(res, as_json)
+                    case Ok(SplitRepoInstallV1.Installed(res)):
+                        print _split_release_summary_text(res, as_json)
+                    # The Git source may replace a release that does not exist, never one that failed.
                     case Err(msg):
+                        error("spm", "Installing the release of '{spec.id}' from '{target_repo}' failed: {msg}")
+                        return 1
+                    case Ok(SplitRepoInstallV1.NotPublished(reason)):
+                        if rel_version != "":
+                            error("spm", "'{spec.id}' version '{rel_version}' is not published: {reason}. For its Git tag or commit use: spm install {spec.id} --source --version={rel_version}")
+                            return 1
                         val diag = format_cmd_install_missing_release_diagnostic(
-                            spec, target_repo, rel_platform, msg
+                            spec, target_repo, rel_platform, reason
                         )
                         if has_binary_only:
                             error("spm", diag)
@@ -431,7 +457,7 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
                             print diag
                             print "Falling back to Git source install from {spec.git_url}..."
                         val git_rc = _install_single_ecosystem_git(
-                            config, spec, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
+                            config, spec, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json, reason
                         )
                         if git_rc != 0:
                             return git_rc
@@ -446,8 +472,8 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
         error("spm", "Unsupported install argument: {selectors[0]}. Registry package selectors require @scope/name.")
         return 1
 
-    if git_branch != "" or git_tag != "" or install_dir != "" or has_source_flag:
-        error("spm", "Specify a package name or --git=<url> with --source/--branch/--tag/--install-dir")
+    if git_branch != "" or git_tag != "" or rel_version != "" or install_dir != "" or has_source_flag:
+        error("spm", "Specify a package name or --git=<url> with --source/--branch/--tag/--version/--install-dir")
         return 1
 
     val project = cwd()
