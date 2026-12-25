@@ -211,6 +211,9 @@ pub struct LocalVar {
     /// Exact declared trait owner for dispatch only; never used for DI/security.
     pub trait_dispatch_owner: Option<HirTraitDispatch>,
     pub mutability: Mutability,
+    /// A `&mut T` parameter, lowered as a mutable parameter of type `T`:
+    /// assigning to it replaces the caller's value.
+    pub borrowed_mut: bool,
     /// Per-parameter DI injection flag (#1013)
     pub inject: bool,
     /// Ghost variable - only exists for verification, erased at runtime
