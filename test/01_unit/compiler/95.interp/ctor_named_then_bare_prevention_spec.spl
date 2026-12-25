@@ -1,0 +1,58 @@
+"""Prevention spec for interp_ctor_bare_argument_after_name_takes_first_field_2026-12-24.
+
+Covers:
+- named-first then bare (S(b: 1, v))
+- bare-first then named claiming field 0 (A(v, a: 1))
+- 3-field middle/last/first gaps (D(a: 1, c: 3, 2), D(c: 4, b: 2, 1))
+- class without custom init, generic struct, constructors in lists and nested constructors
+"""
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(src: text) -> text:
+    val file = "testdata/ctor_named_then_bare_prevention.spl"
+    val parsed = parse_full_frontend(src, file, "ctor_named_then_bare_prevention", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.lowering_error_count() > 0:
+        return "refused:" + hir_lowering.lowering_error_message_at(0, file)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter constructor mixed named/positional prevention":
+    it "handles 3-field gaps, bare-before-named, classes, generics, lists, and nesting":
+        val src = (
+            "struct D:\n" +
+            "    a: i64\n" +
+            "    b: i64\n" +
+            "    c: i64\n" +
+            "class C:\n" +
+            "    x: i64\n" +
+            "    y: i64\n" +
+            "struct Pair<T>:\n" +
+            "    first: i64\n" +
+            "    second: T\n" +
+            "struct Outer:\n" +
+            "    tag: i64\n" +
+            "    inner: D\n" +
+            "fn main() -> text:\n" +
+            "    val d1 = D(c: 3, b: 2, 1)\n" +
+            "    val d2 = D(a: 10, c: 30, 20)\n" +
+            "    val d3 = D(200, a: 100, c: 300)\n" +
+            "    val c1 = C(x: 7, 8)\n" +
+            "    val p1 = Pair(first: 4, 9)\n" +
+            "    val xs = [D(b: 5, 4, 6)]\n" +
+            "    val o = Outer(tag: 1, D(a: 2, 3, 4))\n" +
+            "    \"{{d1.a}},{{d1.b}},{{d1.c}}|{{d2.a}},{{d2.b}},{{d2.c}}|{{d3.a}},{{d3.b}},{{d3.c}}|{{c1.x}},{{c1.y}}|{{p1.first}},{{p1.second}}|{{xs[0].a}},{{xs[0].b}},{{xs[0].c}}|{{o.tag}},{{o.inner.b}}\"\n"
+        )
+        expect(run_interp(src)).to_equal("1,2,3|10,20,30|100,200,300|7,8|4,9|4,5,6|1,3")
