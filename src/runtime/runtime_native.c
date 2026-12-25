@@ -10485,6 +10485,18 @@ int64_t rt_any_cast_int(int64_t value) {
     return rt_any_to_int(value);
 }
 
+/* `v as <int>` where `v` is text or `any`: text must be exactly one character,
+ * other text is the interpreter's type error (exit 1). `target` is the width of
+ * the integer type, negative for an unsigned one.
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
+    if (!rt_core_as_string(value)) return rt_any_to_int(value);
+    if (rt_string_char_count(value) == 1) return rt_string_char_code_at(value, 0);
+    fprintf(stderr, "error: semantic: type mismatch: cannot cast str to %c%d\n",
+            target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+    exit(1);
+}
+
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR
  * lowering (switch_operators_calls.spl). rt_string_to_int above requires an
  * ALREADY-tagged receiver (rt_core_as_string-checked, 0 otherwise) -- the

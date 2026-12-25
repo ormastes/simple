@@ -256,7 +256,7 @@ extern "C" {
 /// one with guest-chosen arguments has not been audited.
 #[rustfmt::skip]
 const LANGUAGE_RUNTIME: &[&str] = &[
-    "rt_alloc", "rt_any_add", "rt_any_cast_int", "rt_any_div", "rt_any_ge", "rt_any_gt", "rt_any_le", "rt_any_lt",
+    "rt_alloc", "rt_any_add", "rt_any_cast_int", "rt_any_cast_int_checked", "rt_any_div", "rt_any_ge", "rt_any_gt", "rt_any_le", "rt_any_lt",
     "rt_any_mod", "rt_any_mul", "rt_any_sub", "rt_any_to_int", "rt_any_to_int_opt", "rt_array_all", "rt_array_all_truthy", "rt_array_any",
     "rt_array_any_truthy", "rt_array_at", "rt_array_clear", "rt_array_concat", "rt_array_concat_checked", "rt_array_copy", "rt_array_count",
     "rt_array_data_ptr_text", "rt_array_each", "rt_array_enumerate", "rt_array_extend_i64", "rt_array_fill",
