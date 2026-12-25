@@ -5,7 +5,7 @@
 # For compiled mode with JIT, prefer JitInterpreterBackend from jit_interpreter.spl.
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
-use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement}
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement, module_initializers_by_need}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
 use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits}
@@ -531,15 +531,16 @@ impl InterpreterBackendImpl:
         # initialization order: without a binding a NamedVar read fell back to
         # a Function value, so `_aggregate_ledger_paths.len()` in std.spec
         # failed with "unresolved method call: len (receiver kind function)".
-        # A `val` that fails is retried after the others bind (it may name a
-        # later one, `val A = B + 1; val B = 41`, or one of a module in an
-        # import cycle), until no pass makes progress. A statement waits for
-        # every earlier initializer and is never retried: its effects happen
-        # once. The rest of its module waits with it; when nothing else makes
-        # progress, one `val` behind a waiting statement is bound early
-        # (`val a = b + 1; note(a); val b = 41`), but only one whose value no
-        # statement can change; any other stays an error. The main module
-        # comes last, evaluated in its own ctx.
+        # Within a module they run in the order of `module_initializers_by_need`,
+        # as in native code: `val A = B + 1; val B = 41` runs `B` first.
+        # That order does not see a need through a method or through another
+        # module, so a `val` that fails is retried after the others bind, until
+        # no pass makes progress. A statement waits for every earlier
+        # initializer and is never retried: its effects happen once. The rest
+        # of its module waits with it; when nothing else makes progress, one
+        # `val` behind a waiting statement is bound early, but only one whose
+        # value no statement can change; any other stays an error. The main
+        # module comes last, evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
         ctx.env.note_shared_globals(module, imported)
         var pending: [HirModule] = []
@@ -553,8 +554,12 @@ impl InterpreterBackendImpl:
             if pm2.name == module.name:
                 left0 = interp_entry_initializers(left0, script_replayed)
             if left0.len() > 0:
+                var by_need: [HirConst] = []
+                for position in module_initializers_by_need(left0, pm2.functions.values()).positions:
+                    val needed: HirConst = left0[position]
+                    by_need.push(needed)
                 pending.push(pm2)
-                pending_left.push(left0)
+                pending_left.push(by_need)
         var progress = true
         var bind_early = false
         while pending.len() > 0 and (progress or not bind_early):

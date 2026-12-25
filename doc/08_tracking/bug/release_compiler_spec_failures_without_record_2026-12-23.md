@@ -71,6 +71,14 @@ Release source at `6c281957acb`, seed sha256 471f3e4839dc, one spec per run. A "
 | `mir/verification_region_effects_spec.spl` | 10 of 11 | binds the frame identity to the exact written region set | expected false to equal true |
 | `parser/module_noinit_named_nil_parity_spec.spl` | 8 of 9 | retains one owner-qualified global and matching initializer assign and read operands | expected 0 to equal 1 |
 
+Added 2026-12-24, same lane, at `2b6654af882`:
+
+| spec | passed | failing test | cause |
+|---|---|---|---|
+| `bootstrap_regressions/imported_enum_owner_logical_name_memo_guard_spec.spl` | 7 of 8 | exposes a warm entry point that sets and clears the retaining flag | a source scan: it looks for `module_logical_name_cache_warm(path: text):`, the function is now declared `-> ():` |
+| `driver/bootstrap_context_mir_source_spec.spl` | 1 of 16 | all but one | a source scan. `bootstrap_context_mir_source_spec_stale_source_assertions_2026-08-22` recorded it as repaired with 17 of 17 |
+| `mir/bootstrap_hir_owner_mir_source_spec.spl` | 0 of 2 | both | a source scan: 20 of its texts (`lower_function_from_module_owner`, `bootstrap_register_flat_type_defs_owner` and others) are not in the files it reads, and no file in `src` has these functions |
+
 `transient_owner_promotes_every_field_spec` is the one that may show a defect in the product, not only in the test: the field `erased_scalar_result_types` of `MirLowering` is not kept when a module scope is released. It is emptied at the start of each function, which limits the effect. Not measured on a native compiler.
 
 ## Related records
