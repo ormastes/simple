@@ -131,12 +131,13 @@ Precedence: `@source_mode(...)` in the file header, then `--source-mode`, then
 examples are compiled mode. None of this is enforced in default builds yet
 (the arm rule lands with plan stage S1); see the design doc §3.2, §6 and §12.
 
-**One definition per signature.** Two top-level functions of one module with
-the same name and the same parameter types are a mistake: the interpreter would
-call one of them, a native build the other. The self-hosted compiler warns and
-names both places (`file:line`); with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it
-refuses the module. `@when` / `@cfg` variants, a forward declaration and an
-`extern fn` beside a definition are fine.
+**One function per name.** A module has one top-level function per name,
+whatever the parameters: there are no overloads. Use a default parameter, a
+second name or a generic instead. The self-hosted compiler warns about a second
+one and names both places (`file:line`), because a native build would run one
+of them for every call; with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it refuses
+the module. The seed still picks one by the argument types. `@when` / `@cfg`
+variants, a forward declaration and an `extern fn` beside a definition are fine.
 
 ---
 
