@@ -4168,7 +4168,18 @@ impl MirLowering:
 
     fn slot_types_literals_v1(declared: HirType) -> bool:
         """Whether a literal in a slot of this type is stored by the declared type."""
-        self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared) or self.slot_holds_function_v1(declared)
+        self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared) or self.slot_holds_function_v1(declared) or self.slot_holds_wrapper_v1(declared)
+
+    fn slot_holds_wrapper_v1(declared: HirType) -> bool:
+        """Whether `Some(p)`, `Ok(p)` or `Err(p)` can stand in a literal for this slot."""
+        match declared.kind:
+            case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _): true
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): self.slot_holds_wrapper_v1(element)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.slot_holds_wrapper_v1(slot): return true
+                false
+            case _: false
 
     fn slot_holds_function_v1(declared: HirType) -> bool:
         """Whether a lambda can stand in a literal for a slot of this type."""
@@ -4224,11 +4235,12 @@ impl MirLowering:
                 false
             case _: false
 
-    me int_slot_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+    me int_slot_value_v1(source: HirExpr, declared: HirType) -> HirExpr:
         """Wrap the integers of `value` that land in a narrow slot INSIDE
         `declared`: an optional payload, or an element of an array, tuple or
         dict literal. A plain integer slot wraps where it is stored; these are
         boxed at 64 bits, so `[300]` in `[[u8]]` kept 300."""
+        val value = self.opened_wrapper_v1(source, declared)
         if not self.slot_types_literals_v1(declared):
             return value
         var joined = value
@@ -5284,8 +5296,8 @@ impl MirLowering:
                     arg_local = self.ensure_option_handle(arg_local, declared_param_type)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
-                # plain scalar is declared hands over its payload.
-                arg_local = self.decode_erased_word_v1(self.option_scalar_payload_of(arg_local), self.lower_type(declared_param_type), true)
+                # plain scalar is declared hands over its payload; an absent one stops.
+                arg_local = self.decode_erased_word_v1(self.option_scalar_payload_via(arg_local, "rt_unwrap_or_trap"), self.lower_type(declared_param_type), true)
             case HirTypeKind.Named(_, _):
                 # Same for a nil-checked `T?` record into a declared `T` (skip traits).
                 if self.native_trait_owner_for_type(declared_param_type) == "":
