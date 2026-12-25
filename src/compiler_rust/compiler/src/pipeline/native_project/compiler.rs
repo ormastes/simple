@@ -1066,6 +1066,8 @@ pub(crate) fn compile_file_to_object(
             use crate::codegen::llvm::LlvmBackend;
 
             let mut mir = mir;
+            // Renaming the calls leaves the table's source names behind.
+            let result_types = super::mangle::callee_result_types(&mir, &function_return_types);
 
             if !no_mangle {
                 let prefix = module_prefix.clone();
@@ -1103,6 +1105,7 @@ pub(crate) fn compile_file_to_object(
                     .map_err(|e| format!("{}: llvm init: {e}", file_path.display()))?;
             llvm.set_import_map(imports.import_map.clone());
             llvm.set_fn_arities(imports.fn_arities.clone());
+            llvm.set_function_return_types(super::mangle::result_types_by_callee(&mir, result_types));
             llvm.set_data_exports(imports.data_exports.clone());
             llvm.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
             llvm.set_runtime_shadow_exports(imports.runtime_shadow_exports.clone());
