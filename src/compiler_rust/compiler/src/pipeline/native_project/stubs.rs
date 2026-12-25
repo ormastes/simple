@@ -145,6 +145,8 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_box_flat_f64_option_for_any"
             | "rt_box_tagged_option_for_any"
             | "rt_opt_f64_value_to_string"
+            | "rt_mut_param_set"
+            | "rt_mut_param_take"
     )
 }
 
@@ -2044,6 +2046,7 @@ mod coff_gc_parity_tests {
     fn typed_float_option_reader_is_never_weak_stubbed() {
         assert!(is_unstubbable_core_runtime_symbol("rt_option_float_bits"));
         assert!(is_unstubbable_core_runtime_symbol("rt_enum_payload"));
+        assert!(is_unstubbable_core_runtime_symbol("rt_mut_param_take"));
         assert!(!is_unstubbable_core_runtime_symbol("rt_array_filter"));
     }
 
