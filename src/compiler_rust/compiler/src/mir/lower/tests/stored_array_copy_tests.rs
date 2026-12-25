@@ -164,6 +164,23 @@ fn f() -> i64:
     assert_eq!(copies_in(src, "f"), 0);
 }
 
+/// `r.arr = r.arr + [5]` through `&mut` was lost: the callee reads the list field, so
+/// the caller handed it a private copy of the struct.
+#[test]
+fn argument_to_mut_reference_parameter_stays_an_alias() {
+    for body in ["r.arr = r.arr + [5]", "val t = r.arr\n    r.arr = [8]\n    r.n = t.len()"] {
+        let src = with_p(&format!(
+            "fn grow(r: &mut P):\n    {body}\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    grow(p)\n    p.arr.push(2)\n    p.arr.len()\n"
+        ));
+        assert_eq!((agg_copies_in(&src, "f"), copies_in(&src, "f")), (0, 0), "{body}");
+    }
+    let swap = with_p("fn swap(a: &mut P, b: &mut P):\n    val t = a.arr\n    a.arr = b.arr\n    b.arr = t\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    var q = P(arr: [2], n: 0)\n    swap(p, q)\n    p.arr[0] = 5\n    q.arr[0]\n");
+    assert_eq!(agg_copies_in(&swap, "f"), 0);
+    // COUNTERPART: a plain parameter still gets its copy.
+    let plain = with_p("fn keep(r: P) -> P:\n    r\n\nfn f() -> i64:\n    var p = P(arr: [1], n: 0)\n    val k = keep(p)\n    p.arr[0] = 5\n    k.arr[0]\n");
+    assert!(agg_copies_in(&plain, "f") + agg_copies_in(&plain, "keep") > 0);
+}
+
 #[test]
 fn field_source_copies_only_when_written_through_an_index() {
     let written = with_p("fn f() -> i64:\n    var st = P(arr: [1, 2], n: 0)\n    val outer = [st.arr]\n    st.arr[0] = 5\n    outer[0][0]\n");
