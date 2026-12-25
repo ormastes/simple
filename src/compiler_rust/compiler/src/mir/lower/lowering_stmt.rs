@@ -1270,19 +1270,22 @@ impl<'a> MirLowerer<'a> {
                             index_reg = self.position_of_index(index, index.ty, index_reg)?;
                         }
 
-                        let is_u8_array_set = matches!(
-                            index.ty,
-                            TypeId::I16
-                                | TypeId::I32
-                                | TypeId::I64
-                                | TypeId::U8
-                                | TypeId::U16
-                                | TypeId::U32
-                                | TypeId::U64
-                        ) && self
-                            .type_registry
-                            .and_then(|tr| tr.get(receiver.ty))
-                            .is_some_and(|ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8));
+                        // An `any` value is a tagged word (7 is 56); the typed
+                        // store writes its low byte, so it takes the generic one.
+                        let is_u8_array_set = value.ty != TypeId::ANY
+                            && matches!(
+                                index.ty,
+                                TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                            )
+                            && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
+                                |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8),
+                            );
                         let is_u32_array_set = value.ty == TypeId::U32
                             && matches!(
                                 index.ty,
