@@ -1,0 +1,98 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: u64 unsigned /, %, /=, %=, and mixed signed/u64 comparisons
+
+Reproducer for `selfhosted_u64_divide_and_order_signed_2026-12-23`:
+1. The HIR interpreter divided/ordered high-bit `u64` values (`>= 2^63`) as
+   negative `i64` in binary `/`, `%`, `<`, `<=`, `>`, `>=` and compound `/=`, `%=`.
+2. Native MIR/LLVM ordered a signed integer against a `u64` unsigned, making
+   `below(-1, 5u64)` false instead of true.
+
+Runs both the self-hosted HIR interpreter and native LLVM (`native_program_output`)
+and checks exact parity on the canonical fixture plus compound `/=` and `%=`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+val FIXTURE_EXPECTED: text =
+    "div=3725290298 rem=784 third=5333333333333333333 half=9223372036854775807\n" +
+    "lt=false le=false gt=true ge=true big_gt_5=true\n" +
+    "mixed: below=true below_big=true above=true under=false\n"
+
+val INTERP_FIXTURE_BODY: text = r"""
+fn below(a: i64, b: u64) -> bool:
+    a < b
+
+fn above(a: u64, b: i64) -> bool:
+    a > b
+
+fn under(a: u64, b: i64) -> bool:
+    a < b
+
+fn main() -> text:
+    val wide: u64 = 16000000000000000000
+    val four: u64 = 4294967296
+    val all: u64 = 18446744073709551615
+    val five: u64 = 5
+    var cd: u64 = 16000000000000000000
+    cd /= 4294967296u64
+    var cm: u64 = 16000000000000000000
+    cm %= 1000000007u64
+    val l1 = "div={wide / four} rem={wide % 1000000007u64} third={wide / 3} half={all / 2}"
+    val l2 = "lt={wide < five} le={wide <= five} gt={wide > five} ge={wide >= five} big_gt_5={wide > 5}"
+    val l3 = "mixed: below={below(0 - 1, five)} below_big={below(0 - 1, wide)} above={above(wide, 0 - 1)} under={under(wide, 7)}"
+    val l4 = "comp: cd={cd} cm={cm}"
+    l1 + "\n" + l2 + "\n" + l3 + "\n" + l4 + "\n"
+"""
+
+val COMPOUND_NATIVE: text = r"""
+fn main() -> i64:
+    var cd: u64 = 16000000000000000000
+    cd /= 4294967296u64
+    var cm: u64 = 16000000000000000000
+    cm %= 1000000007u64
+    print "comp: cd={cd} cm={cm}"
+    0
+"""
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "u64_repro.spl", "u64_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("u64_repro.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "u64 divide, remainder, and mixed-sign ordering reproducer":
+    it "evaluates the fixture and compound /= %= unsigned on the HIR interpreter":
+        step("Run u64 divide/order fixture plus compound /= and %= on the HIR interpreter")
+        expect(run_hir_interp(INTERP_FIXTURE_BODY)).to_equal(FIXTURE_EXPECTED + "comp: cd=3725290298 cm=784\n")
+
+    if host_os() != "linux":
+        skip("matches on native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "matches on native LLVM for the fixture and compound /= %=":
+            step("Compile and run test/fixtures/repro/rel100_value_gaps/u64_divide_order.spl natively")
+            val fixture = file_read("test/fixtures/repro/rel100_value_gaps/u64_divide_order.spl")
+            expect(native_program_output(fixture, "u64_divide_order_repro_fixture")).to_equal(FIXTURE_EXPECTED)
+            step("Compile and run compound u64 /= and %= natively")
+            expect(native_program_output(COMPOUND_NATIVE, "u64_divide_order_repro_comp")).to_equal("comp: cd=3725290298 cm=784\n")

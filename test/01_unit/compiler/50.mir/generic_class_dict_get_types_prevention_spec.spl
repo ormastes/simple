@@ -1,0 +1,163 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for generic class `Dict<K, T>` methods and static helpers across all T types
+
+Prevents regressions of `native_generic_class_dict_get_float_or_record_2026-12-25`:
+- Records, wide u64 (> 2^60), f64, f32, i64 (0, 3, -5), bool, text through:
+  `get_opt`, `at`, `at_unwrap`, `at_bang` (`!`), `get_or` (`??`), `match_or`, `if_val_or`,
+  `pick(T?)`, `from_list([T])`, `from_dict(Dict<i64, T>)`
+- Static functions on generic classes returning `T` and `T?` across text, i64, f64, u64, bool, Rec
+- Callback field (`Cache<T>` with `fn() -> T?`) and callback param (`calc(fn() -> T?)`) not double-decoded
+- Cross-module generic dict class + static helper via `native_modules_output`
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val MOD_LIB =
+    "export Opt, TextBox\n\n" +
+    "class Opt<T>:\n" +
+    "    hash: Dict<i64, T>\n" +
+    "impl Opt<T>:\n" +
+    "    fn get_opt(k: i64) -> T?:\n" +
+    "        self.hash.get(k)\n" +
+    "    fn at(k: i64) -> T:\n" +
+    "        self.hash[k]\n" +
+    "    fn at_unwrap(k: i64) -> T:\n" +
+    "        self.hash.get(k).unwrap()\n" +
+    "    fn at_bang(k: i64) -> T:\n" +
+    "        self.hash.get(k)!\n" +
+    "    fn get_or(k: i64, d: T) -> T:\n" +
+    "        self.hash.get(k) ?? d\n" +
+    "    fn pick(d: T?) -> T?:\n" +
+    "        d\n" +
+    "    fn pick_or_get(k: i64, d: T?) -> T?:\n" +
+    "        if d.?:\n" +
+    "            d\n" +
+    "        else:\n" +
+    "            self.hash.get(k)\n" +
+    "    fn calc(f: fn() -> T?) -> T?:\n" +
+    "        f()\n" +
+    "class TextBox<T>:\n" +
+    "    m: Dict<text, T>\n" +
+    "impl TextBox<T>:\n" +
+    "    static fn get_or_static(b: TextBox<T>, k: text, d: T) -> T:\n" +
+    "        b.m.get(k) ?? d\n" +
+    "    static fn get_opt_static(b: TextBox<T>, k: text) -> T?:\n" +
+    "        b.m.get(k)\n"
+
+describe "generic class Dict<K, T> prevention across all types and forms":
+    if host_os() != "linux":
+        skip("preserves all types through instance methods, static fns, callbacks, and modules natively", "the link line uses Linux linker flags")
+    else:
+        it "preserves records, wide u64, f64, f32, i64, bool, text, static fns, and callbacks natively":
+            val src =
+                "struct Rec:\n" +
+                "    x: i64\n" +
+                "    y: text\n" +
+                "class Opt<T>:\n" +
+                "    hash: Dict<i64, T>\n" +
+                "impl Opt<T>:\n" +
+                "    fn get_opt(k: i64) -> T?:\n" +
+                "        self.hash.get(k)\n" +
+                "    fn at(k: i64) -> T:\n" +
+                "        self.hash[k]\n" +
+                "    fn at_unwrap(k: i64) -> T:\n" +
+                "        self.hash.get(k).unwrap()\n" +
+                "    fn at_bang(k: i64) -> T:\n" +
+                "        self.hash.get(k)!\n" +
+                "    fn get_or(k: i64, d: T) -> T:\n" +
+                "        self.hash.get(k) ?? d\n" +
+                "    fn if_val_or(k: i64, d: T) -> T:\n" +
+                "        if val v = self.hash.get(k): v else: d\n" +
+                "    fn pick(d: T?) -> T?:\n" +
+                "        d\n" +
+                "    fn calc(f: fn() -> T?) -> T?:\n" +
+                "        f()\n" +
+                "class Cache<T>:\n" +
+                "    m: Dict<text, T>\n" +
+                "    make: fn() -> T?\n" +
+                "impl Cache<T>:\n" +
+                "    fn made() -> T?:\n" +
+                "        self.make()\n" +
+                "class TextBox<T>:\n" +
+                "    m: Dict<text, T>\n" +
+                "impl TextBox<T>:\n" +
+                "    static fn get_or_static(b: TextBox<T>, k: text, d: T) -> T:\n" +
+                "        b.m.get(k) ?? d\n" +
+                "    static fn get_opt_static(b: TextBox<T>, k: text) -> T?:\n" +
+                "        b.m.get(k)\n" +
+                "fn mk_f64() -> f64?:\n" +
+                "    Some(0.25)\n" +
+                "fn main() -> i64:\n" +
+                "    val or_ = Opt(hash: \{1: Rec(x: 42, y: \"rec\")\})\n" +
+                "    val ra = or_.at(1)\n" +
+                "    val ru = or_.at_unwrap(1)\n" +
+                "    val rb = or_.at_bang(1)\n" +
+                "    val ro = or_.get_or(1, Rec(x: 0, y: \"def\"))\n" +
+                "    val rm = or_.get_or(9, Rec(x: 9, y: \"miss\"))\n" +
+                "    val ri = or_.if_val_or(1, Rec(x: 0, y: \"no\"))\n" +
+                "    val rma = match or_.get_opt(1):\n" +
+                "        case Some(v): v\n" +
+                "        case None: Rec(x: 0, y: \"no\")\n" +
+                "    print(\"rec:\{ra.x}:\{ra.y}|\{ru.x}:\{ru.y}|\{rb.x}:\{rb.y}|\{ro.x}:\{ro.y}|\{rm.x}:\{rm.y}|\{ri.x}:\{ri.y}|\{rma.x}:\{rma.y}\")\n" +
+                "    val hu: Dict<i64, u64> = \{1: 3u64, 2: 10000000000000000000u64\}\n" +
+                "    val ou = Opt(hash: hu)\n" +
+                "    print(\"u64:\{ou.get_opt(1)}|\{ou.get_opt(2)}|\{ou.at(2)}|\{ou.at_unwrap(2)}|\{ou.at_bang(1)}|\{ou.get_or(9, 7u64)}\")\n" +
+                "    val of = Opt(hash: \{1: 3.5, 2: -1.25\})\n" +
+                "    val qf: f64? = Some(0.5)\n" +
+                "    val fma = match of.get_opt(1):\n" +
+                "        case Some(v): v\n" +
+                "        case None: 9.0\n" +
+                "    print(\"f64:\{of.at_bang(1)}|\{of.if_val_or(2, 9.0)}|\{fma}|\{of.pick(qf)}|\{of.calc(mk_f64)}\")\n" +
+                "    val cf = Cache(m: \{\"a\": 0.5\}, make: mk_f64)\n" +
+                "    print(\"cache:\{cf.made()}\")\n" +
+                "    val ot = Opt(hash: \{1: \"hello\", 2: \"\"})\n" +
+                "    val tma = match ot.get_opt(9):\n" +
+                "        case Some(v): v\n" +
+                "        case None: \"def\"\n" +
+                "    print(\"text:\{ot.at_bang(1)}|[\{ot.at(2)}]|\{ot.if_val_or(1, \"no\")}|\{tma}\")\n" +
+                "    val tbt = TextBox(m: \{\"a\": \"world\"})\n" +
+                "    val tbi = TextBox(m: \{\"a\": 3\})\n" +
+                "    val tbf = TextBox(m: \{\"a\": 1.5\})\n" +
+                "    val tbu_m: Dict<text, u64> = \{\"a\": 3u64\}\n" +
+                "    val tbu = TextBox(m: tbu_m)\n" +
+                "    val tbr = TextBox(m: \{\"a\": Rec(x: 11, y: \"st\")\})\n" +
+                "    val sr = TextBox.get_or_static(tbr, \"a\", Rec(x: 0, y: \"no\"))\n" +
+                "    print(\"st:\{TextBox.get_or_static(tbt, \"a\", \"d\")}|\{TextBox.get_or_static(tbi, \"a\", 9)}|\{TextBox.get_or_static(tbf, \"a\", 9.0)}|\{TextBox.get_or_static(tbu, \"a\", 9u64)}|\{sr.x}:\{sr.y}|\{TextBox.get_opt_static(tbi, \"a\")}|\{TextBox.get_opt_static(tbf, \"a\")}|\{TextBox.get_opt_static(tbu, \"a\")}\")\n" +
+                "    0\n"
+            val expected =
+                "rec:42:rec|42:rec|42:rec|42:rec|9:miss|42:rec|42:rec\n" +
+                "u64:3|10000000000000000000|10000000000000000000|10000000000000000000|3|7\n" +
+                "f64:3.5|-1.25|3.5|0.5|0.25\n" +
+                "cache:0.25\n" +
+                "text:hello|[]|hello|def\n" +
+                "st:world|3|1.5|3|11:st|3|1.5|3\n"
+            expect(native_program_output(src, "c7_dict_get_types_prevention")).to_equal(expected)
+
+        it "preserves cross-module generic dict class and static fn natively":
+            val main_src =
+                "use c7_dgt_lib.\{Opt, TextBox\}\n" +
+                "struct Rec:\n" +
+                "    x: i64\n" +
+                "    y: text\n" +
+                "fn main() -> i64:\n" +
+                "    val or_ = Opt(hash: \{1: Rec(x: 7, y: \"mod\")\})\n" +
+                "    val r = or_.get_opt(1).unwrap()\n" +
+                "    val hu: Dict<i64, u64> = \{1: 3u64\}\n" +
+                "    val ou = Opt(hash: hu)\n" +
+                "    val ot = Opt(hash: \{1: \"hi\"})\n" +
+                "    val of = Opt(hash: \{1: 2.5\})\n" +
+                "    val qf: f64? = Some(0.5)\n" +
+                "    val tb = TextBox(m: \{\"a\": \"world\"})\n" +
+                "    print(\"\{r.x}:\{r.y}|\{ou.get_opt(1)}|\{ot.at(1)}|\{ot.at_unwrap(1)}|\{of.at(1)}|\{of.pick(qf)}|\{of.pick_or_get(1, None)}|\{TextBox.get_or_static(tb, \"a\", \"d\")}\")\n" +
+                "    0\n"
+            expect(native_modules_output(["c7_dgt_lib", "c7_dgt_main"], [MOD_LIB, main_src], "c7_dict_get_types_modules")).to_equal("7:mod|3|hi|hi|2.5|0.5|2.5|world\n")

@@ -216,6 +216,8 @@ class HttpServer:
     drain_complete: bool
     drained_workers: [bool]
     status_channels: [Channel]
+    # A worker ended its listener because the event loop refused it
+    listener_refused: bool
     worker_started: [bool]
     closed: bool
     cancel_requested: bool
@@ -245,6 +247,7 @@ class HttpServer:
             drain_complete: false,
             drained_workers: [],
             status_channels: [],
+            listener_refused: false,
             worker_started: [],
             closed: false,
             cancel_requested: false,
@@ -309,6 +312,7 @@ class HttpServer:
         self.drain_complete = false
         self.drained_workers = []
         self.status_channels = []
+        self.listener_refused = false
         self.worker_started = []
         self.bind_identity = ""
         self.probe_identity = ""
@@ -485,6 +489,8 @@ class HttpServer:
                 if val msg = status:
                     if msg == "drained":
                         self.drained_workers[i] = true
+                    elif msg == "listener refused":
+                        self.listener_refused = true
             i = i + 1
         var all_drained = true
         for drained in self.drained_workers:
@@ -538,11 +544,26 @@ class HttpServer:
         Ok(())
 
     me wait():
-        """Block until all workers exit."""
+        """Block until all workers exit. They do so without stop() only when
+        the event loop refuses their listener: then listener_error() says it."""
         for wh in self.workers:
             if wh.is_alive:
                 val _joined = thread_join_by_id(wh.thread_handle)
         self.mark_workers_stopped()
+        for channel in self.status_channels:
+            var reading = true
+            while reading:
+                val status: text? = channel.try_recv()
+                if val message = status:
+                    if message == "listener refused":
+                        self.listener_refused = true
+                else:
+                    reading = false
+
+    fn listener_error() -> text:
+        """Why the server takes no new connections although nobody stopped it,
+        "" when it does. Known after wait()."""
+        if self.listener_refused: "the event loop refuses the listener" else: ""
 
     fn is_running() -> bool:
         """Check if the server is running."""
@@ -587,6 +608,8 @@ class HttpServer:
                 if message == "protocol:http-h1" and not self.config.tls_enabled:
                     self.h1_live_evidence = true
                     self.evidence_identity = self.evidence_identity + ";h1-request-response-generation={self.generation};worker={i}"
+                elif message == "listener refused":
+                    self.listener_refused = true
                 elif message == "protocol:https-h1" and self.config.tls_enabled:
                     self.h1_live_evidence = true
                     self.evidence_identity = self.evidence_identity + ";tls12-aes-cert-h1-request-response-generation={self.generation};worker={i}"

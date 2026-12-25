@@ -261,19 +261,34 @@ fn _interp_sum_values(elements: [Value], span: Span) -> Result<Value, BackendErr
         return Ok(backend_value_float_v1(fsum))
     Ok(backend_value_int_v1(isum))
 
+fn _interp_value_order_kind(v: Value) -> i64:
+    match v:
+        case Value.Int(_): 1
+        case Value.Float(_): 2
+        case Value.String(_): 3
+        case _: 0
+
+fn _interp_minmax_refused(method: text, span: Span) -> Result<Value, BackendError>:
+    Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+
 fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
     """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
     is a negative `Value.Int`: `unsigned` orders it as a u64."""
     if elements.len() == 0:
         return Ok(backend_value_option_v1(None))
-    match elements[0]:
-        case Value.Int(_) | Value.Float(_) | Value.String(_): ()
-        case _: return Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+    val first_kind = _interp_value_order_kind(elements[0])
+    if first_kind == 0:
+        return _interp_minmax_refused(method, span)
     val find_max = method == "max"
     var best = elements[0]
     var i = 1
     while i < elements.len():
         val cur = elements[i]
+        val cur_kind = _interp_value_order_kind(cur)
+        if cur_kind == 0:
+            return _interp_minmax_refused(method, span)
+        if cur_kind != first_kind:
+            return Err(BackendError.type_error("array.{method}() requires homogeneous orderable elements; write the loop", Some(span)))
         val low = if find_max: best else: cur
         val high = if find_max: cur else: best
         val better = match (low, high):
@@ -2103,10 +2118,14 @@ impl InterpreterBackendImpl:
                             return _interp_sum_values(elements, span)
                     case "min":
                         if a.len() == 0:
+                            if self.receiver_array_elem_is_optional(receiver, ctx):
+                                return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("min")
                             return _interp_minmax_value(elements, method_name, self.elements_are_unsigned(receiver, ctx), span)
                     case "max":
                         if a.len() == 0:
+                            if self.receiver_array_elem_is_optional(receiver, ctx):
+                                return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("max")
                             return _interp_minmax_value(elements, method_name, self.elements_are_unsigned(receiver, ctx), span)
                     case "all_truthy":
@@ -2735,6 +2754,20 @@ impl InterpreterBackendImpl:
                     return decl.params.len()
             case _: ()
         -1
+
+    fn receiver_array_elem_is_optional(receiver: HirExpr, ctx: EvalContext) -> bool:
+        if receiver.has_type_:
+            match receiver.type_.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if interp_type_is_optional(element):
+                        return true
+                case _: ()
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return interp_type_is_optional(element)
+                case _: ()
+        false
 
     fn narrow_for_receiver(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Value:
         """`value` as an element of the array type `receiver` is declared with."""

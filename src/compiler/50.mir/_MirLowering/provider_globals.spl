@@ -53,6 +53,9 @@ fn mir_global_demanded_owners(demanded: Dict<text, [i64]>) -> Dict<text, bool>:
     owners
 
 fn mir_global_reference_ids(functions: [HirFunction], constants: [HirConst]) -> [i64]:
+    mir_global_reference_ids_with_extra_v1(functions, constants, [])
+
+fn mir_global_reference_ids_with_extra_v1(functions: [HirFunction], constants: [HirConst], extra_exprs: [HirExpr]) -> [i64]:
     # One bounded-to-this-module traversal; ambient imported declarations that
     # are never referenced must not require their providers to join the closure.
     var pending: [HirNode] = []
@@ -71,6 +74,9 @@ fn mir_global_reference_ids(functions: [HirFunction], constants: [HirConst]) -> 
     for raw_constant in constants:
         val constant: HirConst = raw_constant
         pending = pending.push(HirNode.Expr(constant.value))
+    for raw_extra in extra_exprs:
+        val extra: HirExpr = raw_extra
+        pending = pending.push(HirNode.Expr(extra))
     mir_global_reference_ids_drain_v1(pending)
 
 # Cycle-92: the array-based entry above corrupts twice over on stage2 draws
@@ -98,6 +104,42 @@ fn mir_global_reference_ids_of_module_v1(module: HirModule) -> [i64]:
             continue
         val constant: HirConst = module.constants[key]
         pending = pending.push(HirNode.Expr(constant.value))
+    # Field defaults on local classes, structs, and struct-variant enums can
+    # reference imported module constants even when no function body in this
+    # module names the constant directly (imported_constant_as_field_default_
+    # undefined_in_native_2026-12-25).
+    val class_keys: [SymbolId] = module.classes.keys()
+    for key in class_keys:
+        if module.classes[key] == None:
+            continue
+        val class_def: HirClass = module.classes[key]
+        for raw_field in class_def.fields:
+            val field: HirField = raw_field
+            if field.has_default:
+                pending = pending.push(HirNode.Expr(field.default))
+    val struct_keys: [SymbolId] = module.structs.keys()
+    for key in struct_keys:
+        if module.structs[key] == None:
+            continue
+        val struct_def: HirStruct = module.structs[key]
+        for raw_field in struct_def.fields:
+            val field: HirField = raw_field
+            if field.has_default:
+                pending = pending.push(HirNode.Expr(field.default))
+    val enum_keys: [SymbolId] = module.enums.keys()
+    for key in enum_keys:
+        if module.enums[key] == None:
+            continue
+        val enum_def: HirEnum = module.enums[key]
+        for raw_variant in enum_def.variants:
+            val variant: HirVariant = raw_variant
+            match variant.kind:
+                case HirVariantKind.Struct(vfields):
+                    for raw_field in vfields:
+                        val field: HirField = raw_field
+                        if field.has_default:
+                            pending = pending.push(HirNode.Expr(field.default))
+                case _: ()
     mir_global_reference_ids_drain_v1(pending)
 
 fn mir_global_reference_ids_drain_v1(pending: [HirNode]) -> [i64]:

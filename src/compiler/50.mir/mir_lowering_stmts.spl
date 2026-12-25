@@ -1797,6 +1797,10 @@ impl MirLowering:
             val ael_name = ael_sym ?? ""
             if ael_name != "":
                 self.array_element_struct_syms[result_arr.id] = ael_name
+        if self.runtime_elem_value_type.contains(init_local.id):
+            self.runtime_elem_value_type[result_arr.id] = self.runtime_elem_value_type[init_local.id]
+        if self.inferred_array_elem_state.contains(init_local.id):
+            self.inferred_array_elem_state[result_arr.id] = self.inferred_array_elem_state[init_local.id]
         result_arr
 
     me array_move_ctor_tables(body: HirBlock) -> ArrayMoveCtorTables:
@@ -5348,7 +5352,7 @@ impl MirLowering:
             return slot_lowered
         self.lower_expr(value)
 
-    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64) -> LocalId:
+    me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64, encode_erased_dict_opt: bool = false) -> LocalId:
         """Lower one explicit method-call argument for the declared parameter
         `param_types[param_index]` (an empty list or an out-of-range index
         means "unknown": the argument stays raw, as before).
@@ -5393,17 +5397,24 @@ impl MirLowering:
                     case _: ()
                 if erased_scalar_slot:
                     # Synthesized by erased_method_param_types_v1 (generic
-                    # class with Dict<K, T> storage): only an integer word is
-                    # encoded; text/records keep their existing representation.
+                    # class with Dict<K, T> storage): encode into the tagged
+                    # RuntimeValue ABI shared with free generic calls.
                     arg_local = self.box_erased_scalar_arg_v1(arg_local)
                 else:
-                    arg_local = self.box_runtime_value(arg_local)
+                    arg_local = self.box_runtime_generic_argument_v1(arg_local)
             case HirTypeKind.Optional(optional_inner):
-                val scalar_payload = match optional_inner.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
-                    case _: false
-                if scalar_payload:
-                    arg_local = self.ensure_option_handle(arg_local, declared_param_type)
+                var erased_opt_slot = false
+                match optional_inner.kind:
+                    case HirTypeKind.TypeParam(slot_name, _): erased_opt_slot = slot_name == "__erased_scalar_slot__"
+                    case _: ()
+                if erased_opt_slot or (encode_erased_dict_opt and self.hir_type_is_bare_type_param(optional_inner)):
+                    arg_local = self.encode_erased_scalar_opt_arg_v1(arg_local, arg.value, [], None)
+                else:
+                    val scalar_payload = match optional_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+                        case _: false
+                    if scalar_payload:
+                        arg_local = self.ensure_option_handle(arg_local, declared_param_type)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload; an absent one stops.
@@ -5873,6 +5884,7 @@ impl MirLowering:
             if arg.has_name:
                 has_named = true
                 break
+        val encode_erased_dict_opt = self.method_owner_is_erased_dict_class_v1(callee_symbol)
         if not has_named:
             var explicit_index = 0
             for arg in args:
@@ -5889,7 +5901,7 @@ impl MirLowering:
                         operands = operands.push(adapted_tp_fn)
                         handled_mut_ref = true
                 if not handled_mut_ref:
-                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index)
+                    val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index, encode_erased_dict_opt)
                     operands = operands.push(mir_operand_copy(arg_local))
                 explicit_index = explicit_index + 1
             return MirMethodCallOperands(operands: operands, writebacks: writebacks)
@@ -5943,7 +5955,7 @@ impl MirLowering:
                     handled_mut_ref = true
             if not handled_mut_ref:
                 val positional_view = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
-                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index)
+                val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index, encode_erased_dict_opt)
                 lowered_op = mir_operand_copy(arg_local)
             supplied_by_slot[target_slot] = lowered_op
             supplied_in_source_order = supplied_in_source_order.push(lowered_op)
@@ -8925,6 +8937,8 @@ impl MirLowering:
                                             match me_.kind:
                                                 case MirTypeKind.I64: true
                                                 case _: false
+                                        # The bare handle of `if val l = maybe()`.
+                                        case MirTypeKind.I64: true
                                         case _: false
                                 case None: true
                             val no_noted_elem = self.noted_runtime_elem_type(collection_local).is_none()
@@ -9020,8 +9034,9 @@ impl MirLowering:
                             case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
                             case _: ()
                 case _: ()
+        val for_needs_snapshot = mir_expr_kind_may_alias_place(iter.kind) and self.for_body_may_change_list_v1(body, iter)
         if self.local_is_runtime_array(collection_local) or ((collection_is_erased_word or array_iter_local.id != collection_local.id) and element_type_from_hir):
-            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id)
+            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot)
 
         # Erased-collection lane: `for x in v` where v's declared type is the
         # type-erasure slot (`Any` / `Optional(Any)` — the JSON facade's `any?`
@@ -9044,7 +9059,7 @@ impl MirLowering:
                         case MirTypeKind.Tuple(_):
                             erased_coll_local = self.option_payload_or_self(collection_local)
                         case _: ()
-            return self.lower_for_array_indexed(var_, erased_coll_local, MirType.i64(), body, source_span, None, None)
+            return self.lower_for_array_indexed(var_, erased_coll_local, MirType.i64(), body, source_span, None, None, collection_sym_id, for_needs_snapshot)
 
         # `for (k, v) in dict` / `for e in dict`: iterate the dict's
         # (key, value) 2-tuples, exactly the form the interpreter yields and
@@ -9130,6 +9145,41 @@ impl MirLowering:
         self.builder = b_panic
         for_result
 
+    me snapshot_for_array_collection_v1(collection_local: LocalId, element_type: MirType) -> LocalId:
+        """Snapshot a runtime array before a counted `for` loop so in-body
+        reassignment (`r = [...]`) or mutation (`r.clear()`, `r.pop()`, `r.push(...)`)
+        iterates the pre-loop elements, matching the seed and HIR interpreter."""
+        var snap_type = MirType(kind: MirTypeKind.Array(element_type, 0))
+        if val coll_mir = self.local_mir_type_of(collection_local):
+            match coll_mir.kind:
+                case MirTypeKind.Unit: ()
+                case _: snap_type = coll_mir
+        if self.packed_f64_lane_target_v1():
+            var b_snap = self.builder
+            val copy_call = b_snap.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_copy"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [snap_type], return_type: snap_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(collection_local)], snap_type)
+            val snap_local = copy_call ?? b_snap.new_temp(snap_type)
+            self.builder = b_snap
+            self.runtime_array_locals[snap_local.id] = true
+            self.mark_runtime_value_local(snap_local.id)
+            # Freed after the loop, and by a `return` or `?` inside it. A freestanding
+            # runtime has no rt_array_free: there the copy stays.
+            self.loop_list_copies.push(snap_local.id)
+            return self.finish_array_copy_v1(collection_local, snap_local)
+        if val copied = self.maybe_copy_array_value(collection_local, snap_type, true):
+            return copied
+        var b_hold = self.builder
+        val held = b_hold.new_temp(snap_type)
+        b_hold.emit_copy(held, collection_local)
+        self.builder = b_hold
+        if self.runtime_array_locals.contains(collection_local.id):
+            self.runtime_array_locals[held.id] = true
+        if self.is_runtime_value_local(collection_local.id):
+            self.mark_runtime_value_local(held.id)
+        self.finish_array_copy_v1(collection_local, held)
+
     me lower_for_array_indexed(
         var_: SymbolId,
         collection_local: LocalId,
@@ -9138,15 +9188,17 @@ impl MirLowering:
         source_span: Span,
         declared_element_type: HirType?,
         erased_element_hir: HirType?,
-        collection_sym_id: i64 = -1
+        collection_sym_id: i64 = -1,
+        snapshot_collection: bool = false
     ) -> LocalId:
         """Lower `for x in arr` over a runtime array as a counted index loop.
 
         Emits the equivalent of:
+            val snap = rt_array_copy(arr)   # when arr may be mutated/rebound
             var i = 0
-            val n = rt_array_len(arr)
+            val n = rt_array_len(snap)
             while i < n:
-                val x = rt_array_get(arr, i)
+                val x = rt_array_get(snap, i)
                 body
                 i = i + 1
 
@@ -9155,6 +9207,11 @@ impl MirLowering:
         generic iterator protocol whose null-funcptr callees SIGSEGV natively.
         """
         val loop_ty = MirType.i64()
+        val outer_copies = self.loop_list_copies.len()
+        val iter_collection = if snapshot_collection:
+            self.snapshot_for_array_collection_v1(collection_local, element_type)
+        else:
+            collection_local
 
         # Length: n = rt_array_len(arr)
         val len_func = MirOperand(kind: MirOperandKind.Const(
@@ -9162,7 +9219,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b_len = self.builder
-        val len_call = b_len.emit_call(len_func, [mir_operand_copy(collection_local)], MirType.i64())
+        val len_call = b_len.emit_call(len_func, [mir_operand_copy(iter_collection)], MirType.i64())
         var len_local: LocalId = 0
         if val len_value = len_call:
             len_local = len_value
@@ -9231,13 +9288,13 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
         ))
         var elem_local: LocalId = 0
-        if for_raw_unsigned_getter == "" and self.array_elem_is_erased_v1(collection_local):
-            elem_local = self.emit_array_slot_word_v1(collection_local, counter, None)
+        if for_raw_unsigned_getter == "" and self.array_elem_is_erased_v1(iter_collection):
+            elem_local = self.emit_array_slot_word_v1(iter_collection, counter, None)
         else:
             var b_get = self.builder
             val get_call = b_get.emit_call(
                 get_func,
-                [mir_operand_copy(collection_local), mir_operand_copy(counter)],
+                [mir_operand_copy(iter_collection), mir_operand_copy(counter)],
                 MirType.i64()
             )
             if val get_value = get_call:
@@ -9267,7 +9324,7 @@ impl MirLowering:
         # local array literals. Gating strictly on a real name keeps this a
         # no-op for int/text/bool arrays (an earlier unconditional version
         # corrupted int-array for-in sums by leaving them tagged <<3).
-        val for_elem_struct_name = self.array_element_struct_syms.get(collection_local.id)
+        val for_elem_struct_name = self.array_element_struct_syms.get(iter_collection.id)
         val fesn = for_elem_struct_name ?? ""
         val for_has_real_struct_name = fesn != "" and fesn != "__runtime_array__"
         val decode_elem_type = if for_has_real_struct_name:
@@ -9285,7 +9342,7 @@ impl MirLowering:
             # Erased `[T]` element: tagged word, no decode (see the
             # erased_element_hir declaration above).
             self.mark_runtime_value_local(elem_local.id)
-        elif val optional_element = self.scalar_optional_element_type(collection_local):
+        elif val optional_element = self.scalar_optional_element_type(iter_collection):
             decoded_elem = self.optional_slot_value_v1(elem_local, optional_element)
         else:
             decoded_elem = self.decode_runtime_value(elem_local, decode_elem_type)
@@ -9346,7 +9403,7 @@ impl MirLowering:
             # mcp_record_array_owner_loss_2026_10_11 (#3079).
             # Like indexing, iteration must retain the element declaration on
             # the binding; an i64 storage word alone cannot resolve row.get.
-            self.remember_array_index_projection_provenance(collection_local, loop_var)
+            self.remember_array_index_projection_provenance(iter_collection, loop_var)
 
         # Lower the loop body
         var elided_destr_syms: [i64] = []
@@ -9400,6 +9457,9 @@ impl MirLowering:
         b_exit.switch_to_block(exit_block)
         val for_result = b_exit.new_temp(MirType.unit())
         self.builder = b_exit
+        if self.loop_list_copies.len() > outer_copies:
+            self.emit_array_buffer_free_v1(iter_collection)
+            self.loop_list_copies = self.loop_list_copies[0:outer_copies]
         for_result
 
 # ============================================================================

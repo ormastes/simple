@@ -171,6 +171,11 @@ fn interp_is_accessor_call(e: HirExpr) -> bool:
         case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and ["pop", "first", "last", "min", "max"].contains(method)
         case _: false
 
+fn interp_is_get_call(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 1 and method == "get"
+        case _: false
+
 fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
     """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`,
     `a.last()`, `a.min()` or `a.max()` on an array."""
@@ -232,6 +237,16 @@ fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value,
     (decision 21); any other value as it is."""
     if not interp_is_option(v) or not interp_is_accessor_call(e): return Ok(v)
     if ctx.env.take_array_accessor() != "": interp_open_element(e, v) else: Ok(v)
+
+fn interp_open_cast_option(e: HirExpr, v: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    """Open direct container reads (`pop`/`first`/`last` and 1-arg `get`) for
+    checked cast targets (`Int`/`Float`/`Bool`), stopping when absent."""
+    val opened = interp_open_accessor(e, v, ctx)?
+    if interp_is_option(opened) and interp_is_get_call(e):
+        if interp_absent(opened):
+            return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+        return Ok(interp_present_inner(opened))
+    Ok(opened)
 
 fn interp_goes_to_optional_place(symbol_id: i64, ctx: EvalContext) -> bool:
     """Whether the module uses the variable as an optional: the marking that MIR
@@ -829,7 +844,7 @@ impl InterpreterBackendImpl:
                     is_unsigned = hir_type_is_unsigned_v1(field_type)
             case _: ()
         val v = match target.kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_accessor(inner, written, ctx)?
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_cast_option(inner, written, ctx, span)?
             case _: written
         match target.kind:
             case HirTypeKind.Float(bits):

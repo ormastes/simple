@@ -1,0 +1,38 @@
+"""Reproducer for interp_cast_of_get_option_refused_2026-12-24.
+
+Verifies the self-hosted HIR interpreter opens present elements from xs.get(i)
+and d.get(k) when cast directly to int/float/bool, and stops when absent.
+"""
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(src: text) -> text:
+    val file = "testdata/cast_of_get_option_repro.spl"
+    val parsed = parse_full_frontend(src, file, "cast_of_get_option_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.lowering_error_count() > 0:
+        return "refused:" + hir_lowering.lowering_error_message_at(0, file)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter cast of xs.get(i) and d.get(k) reproducer":
+    it "converts present list and dict get results to i64, f64, and bool":
+        val src = "fn main() -> text:\n    val xs: [i64] = [0, 5, 7]\n    val d: Dict<text, i64> = {\"a\": 3}\n    val a = (xs.get(2) as i64)\n    val b = (d.get(\"a\") as f64)\n    val c = (xs.get(0) as bool)\n    val e = (xs.get(1) as bool)\n    \"{{a}} {{b}} {{c}} {{e}}\"\n"
+        expect(run_interp(src)).to_equal("7 3.0 false true")
+
+    it "stops when xs.get(i) or d.get(k) is absent":
+        val missing_list = "fn main() -> text:\n    val xs: [i64] = [5, 7]\n    val a = (xs.get(9) as i64)\n    \"{{a}}\"\n"
+        val missing_dict = "fn main() -> text:\n    val d: Dict<text, i64> = {\"a\": 3}\n    val b = (d.get(\"z\") as f64)\n    \"{{b}}\"\n"
+        expect(run_interp(missing_list)).to_start_with("error:")
+        expect(run_interp(missing_dict)).to_start_with("error:")

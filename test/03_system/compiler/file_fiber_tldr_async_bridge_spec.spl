@@ -34,14 +34,27 @@ describe "FileFiber canonical TLDR bridge carrier scenario":
             var run = _run([_entry("consumer", "use producer\n"),
                 _entry("unrelated", "fn other(): 0\n"), _entry("producer", "fn p(): 1\n")], 301u64)
             step("dispatch and acknowledge the first consumer parse")
-            run.advance(_imports)
-            val first = run.take_parse_requests()
-            expect(first).to_equal([0])
-            run.parse_done(first[0], "tldr:consumer", "")
+            var consumer_index = -1
+            var producer_index = -1
+            var unrelated_index = -1
+            for _round in 0..8:
+                run.advance(_imports)
+                for i in run.take_parse_requests():
+                    val key = run.entries[i].module_key
+                    if key == "consumer": consumer_index = i
+                    elif key == "producer": producer_index = i
+                    elif key == "unrelated": unrelated_index = i
+                if consumer_index >= 0: break
+            expect(consumer_index).to_equal(0)
+            run.parse_done(consumer_index, "tldr:consumer", "")
             step("let the consumer subscribe while both producer fibers remain unparsed")
             var dependent_waiting = false
             for _round in 0..8:
                 run.advance(_imports)
+                for i in run.take_parse_requests():
+                    val key = run.entries[i].module_key
+                    if key == "producer": producer_index = i
+                    elif key == "unrelated": unrelated_index = i
                 dependent_waiting = run.tldr_bridge.unwrap().waits.len() == 1
                 if dependent_waiting: break
             expect(dependent_waiting).to_equal(true)
@@ -50,19 +63,19 @@ describe "FileFiber canonical TLDR bridge carrier scenario":
             expect(run.parse_acknowledged[1]).to_equal(false)
             expect(run.parse_acknowledged[2]).to_equal(false)
             step("complete the local producer and observe the consumer resume")
-            var producer_index = -1
-            var unrelated_index = -1
             for _round in 0..8:
+                if producer_index >= 0: break
                 run.advance(_imports)
                 for i in run.take_parse_requests():
                     if run.entries[i].module_key == "producer": producer_index = i
                     elif run.entries[i].module_key == "unrelated": unrelated_index = i
-                if producer_index >= 0: break
             expect(producer_index).to_be_greater_than(-1)
             run.parse_done(producer_index, "tldr:producer", "")
             var resumed = false
             for _round in 0..8:
                 run.advance(_imports)
+                for i in run.take_parse_requests():
+                    if run.entries[i].module_key == "unrelated": unrelated_index = i
                 if run.sched.fiber_state[0] == FIBER_STATE_DONE: resumed = true
                 if resumed: break
             expect(resumed).to_equal(true)

@@ -49,6 +49,16 @@ pub fn sanitize_c_name(name: text) -> text:
     s = s.split(",").join("_")
     s = s.split(" ").join("")
     s = s.split("::").join("_")
+    s = s.split(".").join("_")
+    s = s.split("/").join("_")
+    s = s.split("\\").join("_")
+    s = s.split("-").join("_")
+    s = s.split("$").join("_")
+    s = s.split(":").join("_")
+    if s.len() > 0:
+        val first = s[0]
+        if first >= "0" and first <= "9":
+            s = "_" + s
     s
 
 fn c_operand_is_unsigned_const(operand: MirOperand) -> bool:
@@ -71,8 +81,12 @@ class MirToC:
     local_types: Dict<i64, text>
     stack_slots: Dict<i64, text>
     stack_slot_sizes: Dict<i64, i64>
+    escaping_locals: Dict<i64, bool> = {}
     string_counter: i64
     source_function_symbols: Dict<text, text> = {}
+    function_param_types: Dict<text, [text]> = {}
+    function_return_types: Dict<text, text> = {}
+    current_return_type: text = "void"
 
 impl MirToC:
     static fn create(module_name: text) -> MirToC:
@@ -83,8 +97,12 @@ impl MirToC:
             local_types: {},
             stack_slots: {},
             stack_slot_sizes: {},
+            escaping_locals: {},
             string_counter: 0,
-            source_function_symbols: {}
+            source_function_symbols: {},
+            function_param_types: {},
+            function_return_types: {},
+            current_return_type: "void"
         )
 
     static fn create_for_target(module_name: text, target: CodegenTarget) -> MirToC:
@@ -95,8 +113,12 @@ impl MirToC:
             local_types: {},
             stack_slots: {},
             stack_slot_sizes: {},
+            escaping_locals: {},
             string_counter: 0,
-            source_function_symbols: {}
+            source_function_symbols: {},
+            function_param_types: {},
+            function_return_types: {},
+            current_return_type: "void"
         )
 
     me emit_unsupported_panic(message: text):
@@ -127,7 +149,7 @@ impl MirToC:
                 self.source_function_symbols[source_function.name] = if mir_runtime_owned_call_name(source_function.name):
                     mir_runtime_owned_local_symbol(source_function.name)
                 else:
-                    source_function.name
+                    sanitize_c_name(source_function.name)
         # Keep the Simple ABI for calls within the module. Only the hosted
         # entry wrapper has the C++-required int return type.
         var entry_symbol = ""
@@ -154,6 +176,9 @@ impl MirToC:
         # Emit named type definitions (sanitizes generic names like Box<i64> -> Box_i64)
         self.emit_type_definitions(module)
 
+        self.function_param_types = {}
+        self.function_return_types = {}
+
         # Forward declarations go to BOTH header and impl
         self.builder.emit_header_raw(r"// Forward declarations")
         self.builder.emit_raw(r"// Forward declarations")
@@ -162,6 +187,8 @@ impl MirToC:
             val func: MirFunction = module.functions[_sym]
             val fn_name = self.source_function_symbol(func.name)
             val body = MirBody.from_function(func)
+            self.function_param_types[fn_name] = self.collect_function_param_types(body)
+            self.function_return_types[fn_name] = self.type_mapper.map_return_type(body.return_ty)
             self.emit_forward_declaration(fn_name, body, func.is_comdat)
         self.builder.emit_header_raw("")
         self.builder.emit_blank()
@@ -192,9 +219,15 @@ impl MirToC:
         """Build the header file content."""
         self.builder.build_header()
 
+    me emit_header_and_impl_raw(line: text):
+        self.builder.emit_header_raw(line)
+        self.builder.emit_raw(line)
+
     me emit_type_definitions(module: MirModule):
         """Register and emit C struct/enum definitions for all named types in the module.
-        Sanitizes generic type names (e.g. Box<i64> -> Box_i64) to valid C identifiers."""
+        Sanitizes generic type names (e.g. Box<i64> -> Box_i64) to valid C identifiers.
+        Guarded definitions are emitted into both header and impl so standalone .cpp
+        translation units compile even without an accompanying .h file."""
         # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
         # Pass 1: register all C names so cross-referencing field types resolve correctly
         for key in module.types.keys():
@@ -202,26 +235,31 @@ impl MirToC:
             val c_name = sanitize_c_name(type_def.name)
             self.type_mapper.register_type(type_def.symbol.id, c_name)
 
-        # Pass 2: forward declarations (typedef) to header
+        # Pass 2: forward declarations (typedef) to header and impl
         for key in module.types.keys():
             val type_def = module.types[key]
             val c_name = sanitize_c_name(type_def.name)
             match type_def.kind:
-                case Struct(_):
-                    self.builder.emit_header_raw("typedef struct " + c_name + "_s " + c_name + ";")
-                case Enum(_):
-                    self.builder.emit_header_raw("typedef struct " + c_name + "_s " + c_name + ";")
+                case Struct(_) | Enum(_):
+                    val fwd_guard = r"SPL_TYPE_" + c_name + r"_FWD"
+                    self.emit_header_and_impl_raw(r"#ifndef " + fwd_guard)
+                    self.emit_header_and_impl_raw(r"#define " + fwd_guard)
+                    self.emit_header_and_impl_raw("typedef struct " + c_name + "_s " + c_name + ";")
+                    self.emit_header_and_impl_raw(r"#endif")
                 case _:
                     eprint("Warning: [C-backend] unhandled type kind in emit_type_definitions forward decl, skipping")
-        self.builder.emit_header_raw("")
+        self.emit_header_and_impl_raw("")
 
-        # Pass 3: full struct/enum definitions to header
+        # Pass 3: full struct/enum definitions to header and impl
         for key in module.types.keys():
             val type_def = module.types[key]
             val c_name = sanitize_c_name(type_def.name)
+            val def_guard = r"SPL_TYPE_" + c_name + r"_DEF"
             match type_def.kind:
                 case Struct(fields):
-                    self.builder.emit_header_raw("struct " + c_name + "_s {{")
+                    self.emit_header_and_impl_raw(r"#ifndef " + def_guard)
+                    self.emit_header_and_impl_raw(r"#define " + def_guard)
+                    self.emit_header_and_impl_raw(r"struct " + c_name + r"_s {")
                     for field_raw in fields:
                         val field: MirFieldDef = field_raw
                         val field_c_type = self.type_mapper.map_type(field.type_)
@@ -232,24 +270,82 @@ impl MirToC:
                             val bit_c_type = match field.type_.kind:
                                 case Bool: "bool"
                                 case _: field_c_type
-                            self.builder.emit_header_raw("    " + bit_c_type + " " + field.name + " : " + field.bits_width + ";")
+                            self.emit_header_and_impl_raw("    " + bit_c_type + " " + field.name + " : " + field.bits_width + ";")
                         else:
-                            self.builder.emit_header_raw("    " + field_c_type + " " + field.name + ";")
-                    self.builder.emit_header_raw("};")
-                    self.builder.emit_header_raw("")
+                            self.emit_header_and_impl_raw("    " + field_c_type + " " + field.name + ";")
+                    self.emit_header_and_impl_raw(r"};")
+                    self.emit_header_and_impl_raw(r"#endif")
+                    self.emit_header_and_impl_raw("")
                 case Enum(variants):
-                    self.builder.emit_header_raw("struct " + c_name + "_s {{")
-                    self.builder.emit_header_raw("    int64_t tag;")
-                    self.builder.emit_header_raw("    union {{")
+                    self.emit_header_and_impl_raw(r"#ifndef " + def_guard)
+                    self.emit_header_and_impl_raw(r"#define " + def_guard)
+                    self.emit_header_and_impl_raw(r"struct " + c_name + r"_s {")
+                    self.emit_header_and_impl_raw("    int64_t tag;")
+                    self.emit_header_and_impl_raw(r"    union {")
                     for variant in variants:
                         if variant.payload.?:
                             val payload_ty = self.type_mapper.map_type(variant.payload.unwrap())
-                            self.builder.emit_header_raw("        " + payload_ty + " " + variant.name + "_payload;")
-                    self.builder.emit_header_raw("    } data;")
-                    self.builder.emit_header_raw("};")
-                    self.builder.emit_header_raw("")
+                            self.emit_header_and_impl_raw("        " + payload_ty + " " + variant.name + "_payload;")
+                    self.emit_header_and_impl_raw(r"    } data;")
+                    self.emit_header_and_impl_raw(r"};")
+                    self.emit_header_and_impl_raw(r"#endif")
+                    self.emit_header_and_impl_raw("")
                 case _:
                     eprint("Warning: [C-backend] unhandled type kind in emit_type_definitions full def, skipping")
+
+    me collect_function_param_types(body: MirBody) -> [text]:
+        var arg_ty_by_pos: Dict<i64, text> = {}
+        for local in body.locals:
+            match local.kind:
+                case LocalKind.Arg(arg_idx):
+                    arg_ty_by_pos[arg_idx] = self.type_mapper.map_type(local.type_)
+                case _:
+                    pass_dn
+        var types: [text] = []
+        for i in 0..body.arg_count:
+            if arg_ty_by_pos.contains_key(i):
+                types = types.push(arg_ty_by_pos[i])
+            else:
+                types = types.push(self.get_local_type_from_body(body, i))
+        types
+
+    fn coerce_c_expr(expr: text, from_ty: text, to_ty: text) -> text:
+        if from_ty == to_ty or to_ty == "" or to_ty == "void":
+            return expr
+        val from_ptr = from_ty.ends_with("*")
+        val to_ptr = to_ty.ends_with("*")
+        if from_ptr and to_ptr:
+            return r"(" + to_ty + r")(void*)(" + expr + r")"
+        if from_ptr and not to_ptr and to_ty != "double" and to_ty != "float":
+            return r"(" + to_ty + r")(intptr_t)(" + expr + r")"
+        if to_ptr and not from_ptr and from_ty != "double" and from_ty != "float":
+            return r"(" + to_ty + r")(intptr_t)(" + expr + r")"
+        expr
+
+    me format_function_params(body: MirBody) -> text:
+        """Build the C parameter list using actual LocalKind.Arg local IDs and types.
+
+        Non-Unit MIR functions allocate LocalId(0) for LocalKind.Return and
+        LocalId(1..N) for LocalKind.Arg(0..N-1). Reading parameters from
+        LocalKind.Arg keeps head declarations aligned with body uses and
+        prevents redeclaring _l0 inside the body."""
+        var arg_id_by_pos: Dict<i64, i64> = {}
+        var arg_ty_by_pos: Dict<i64, text> = {}
+        for local in body.locals:
+            match local.kind:
+                case LocalKind.Arg(arg_idx):
+                    arg_id_by_pos[arg_idx] = local.id.id
+                    arg_ty_by_pos[arg_idx] = self.type_mapper.map_type(local.type_)
+                case _:
+                    pass_dn
+        var params: [text] = []
+        for i in 0..body.arg_count:
+            if arg_id_by_pos.contains_key(i):
+                params = params.push(arg_ty_by_pos[i] + r" _l" + arg_id_by_pos[i])
+            else:
+                val param_ty = self.get_local_type_from_body(body, i)
+                params = params.push(param_ty + r" _l" + i)
+        if params.len() == 0: "void" else: params.join(", ")
 
     me emit_forward_declaration(name: text, body: MirBody, is_comdat: bool = false):
         """Emit forward declaration for a function to both header and impl.
@@ -257,11 +353,7 @@ impl MirToC:
         A COMDAT instance is private to each requesting object (it is
         re-instantiated wherever used), so it is declared in the impl only."""
         val ret_ty = self.type_mapper.map_return_type(body.return_ty)
-        var params: [text] = []
-        for i in 0..body.arg_count:
-            val param_ty = self.get_local_type_from_body(body, i)
-            params = params.push(param_ty + r" _l" + i)
-        val params_str = if params.len() == 0: "void" else: params.join(", ")
+        val params_str = self.format_function_params(body)
         if is_comdat:
             self.builder.emit_forward_decl(r"SPL_COMDAT_INSTANCE " + ret_ty, name, params_str)
             return
@@ -279,13 +371,10 @@ impl MirToC:
         self.prepare_stack_slots(body)
 
         # Build parameter list
-        var params: [text] = []
-        for i in 0..body.arg_count:
-            val param_ty = self.get_local_type(i)
-            params = params.push(param_ty + r" _l" + i)
-        val params_str = if params.len() == 0: "void" else: params.join(", ")
+        val params_str = self.format_function_params(body)
 
         val ret_ty = self.type_mapper.map_return_type(body.return_ty)
+        self.current_return_type = ret_ty
         self.builder.start_function(if is_comdat: r"SPL_COMDAT_INSTANCE " + ret_ty else: ret_ty, name, params_str)
 
         # Declare all non-argument locals at function top
@@ -569,6 +658,30 @@ impl MirToC:
     me prepare_stack_slots(body: MirBody):
         self.stack_slots = {}
         self.stack_slot_sizes = {}
+        self.escaping_locals = {}
+        for block in body.blocks:
+            match block.terminator:
+                case MirTerminator.Ret(value):
+                    if value.?:
+                        match value.unwrap().kind:
+                            case Copy(loc) | Move(loc):
+                                self.escaping_locals[loc.id] = true
+                            case _:
+                                pass_dn
+                case _:
+                    pass_dn
+        var changed = true
+        while changed:
+            changed = false
+            for block in body.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case Copy(dest, src) | Move(dest, src):
+                            if self.escaping_locals.contains_key(dest.id) and not self.escaping_locals.contains_key(src.id):
+                                self.escaping_locals[src.id] = true
+                                changed = true
+                        case _:
+                            pass_dn
         val tm: CTypeMapper = self.type_mapper
         for block in body.blocks:
             for inst in block.instructions:
@@ -576,7 +689,8 @@ impl MirToC:
                     case Alloc(dest, type_):
                         self.ensure_stack_slot(dest.id, tm.size_of(type_))
                     case Aggregate(dest, kind, operands):
-                        self.ensure_stack_slot(dest.id, operands.len() * 8)
+                        if not self.escaping_locals.contains_key(dest.id):
+                            self.ensure_stack_slot(dest.id, operands.len() * 8)
                     case GpuSharedAlloc(dest, type_, size):
                         self.ensure_stack_slot(dest.id, size)
                     case Const(dest, value, type_):
@@ -613,6 +727,8 @@ impl MirToC:
         val dest_ty = self.get_local_type(dest_local_id)
         if dest_ty == "void*":
             self.builder.emit_assign(dest_name, r"(void*)" + ptr_expr)
+        elif dest_ty.ends_with("*"):
+            self.builder.emit_assign(dest_name, r"(" + dest_ty + r")(void*)" + ptr_expr)
         else:
             self.builder.emit_assign(dest_name, r"(int64_t)(intptr_t)((void*)" + ptr_expr + r")")
 
@@ -662,7 +778,7 @@ impl MirToC:
     fn source_function_symbol(name: text) -> text:
         if self.source_function_symbols.has(name):
             return self.source_function_symbols[name]
-        name
+        sanitize_c_name(name)
 
     me translate_call_target(operand: MirOperand) -> text:
         # A symbol in a callable position is not a text literal. Data operands
@@ -765,8 +881,8 @@ impl MirToC:
 
     me get_operand_type(operand: MirOperand) -> text:
         match operand.kind:
-            case Copy(local): self.get_local_type(local)
-            case Move(local): self.get_local_type(local)
+            case Copy(local): self.get_local_type(local.id)
+            case Move(local): self.get_local_type(local.id)
             case Const(value, type_):
                 val t: MirType = type_
                 val tm: CTypeMapper = self.type_mapper
@@ -775,12 +891,10 @@ impl MirToC:
                 todo("handle remaining cases")
 
     fn zero_value(ty: text) -> text:
-        if ty == "void*":
+        if ty == "void*" or ty == "const char*" or ty.ends_with("*"):
             "nullptr"
         elif ty == "double" or ty == "float":
             "0.0"
-        elif ty == "const char*":
-            "nullptr"
         else:
             "0"
 

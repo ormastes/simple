@@ -6921,9 +6921,14 @@ pub extern "C" fn rt_string_ends_with(string: RuntimeValue, suffix: RuntimeValue
 #[no_mangle]
 pub extern "C" fn rt_string_eq(string1: RuntimeValue, string2: RuntimeValue) -> i64 {
     let len1 = rt_string_len(string1);
+    if len1 < 0 {
+        return 0;
+    }
+    if string1 == string2 {
+        return 1;
+    }
     let len2 = rt_string_len(string2);
-
-    if len1 < 0 || len2 < 0 {
+    if len2 < 0 {
         return 0;
     }
 

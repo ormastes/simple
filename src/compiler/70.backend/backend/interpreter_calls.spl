@@ -3779,12 +3779,26 @@ impl InterpreterBackendImpl:
                     return on_units
                 if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
                     return dunder_res
+        var unsigned_div_mod = false
+        match op:
+            case HirAssignOp.Div | HirAssignOp.Mod:
+                if left.is_int() and right.is_int():
+                    if target.has_type_:
+                        match target.type_.kind:
+                            case HirTypeKind.Int(_, signed): unsigned_div_mod = not signed
+                            case _: ()
+                    if not unsigned_div_mod:
+                        if val slot_ty = self.resolve_assign_slot_type(target, ctx):
+                            match slot_ty.kind:
+                                case HirTypeKind.Int(_, signed): unsigned_div_mod = not signed
+                                case _: ()
+            case _: ()
         val combined = match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
             case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)
             case HirAssignOp.Mul: self.eval_binop(HirBinOp.Mul, left, right, span, false, false)
-            case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
-            case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
+            case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, unsigned_div_mod, unsigned_div_mod)
+            case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, unsigned_div_mod, unsigned_div_mod)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
         if not target.has_type_:
             # `a += 1.0` on a declared f32 variable: the target carries no
@@ -4129,6 +4143,17 @@ impl InterpreterBackendImpl:
                 for elem in elements:
                     parts.push(self.value_to_string(elem))
                 "[{parts.join(\", \")}]"
+            # Insertion-order entries matching native rt_core_format_dict
+            # (bug interpreter_prints_every_dictionary_as_dict_2026-12-24).
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                var parts: [text] = []
+                for k in de.keys():
+                    val decoded_key = backend_dict_key_decode_v1(k)
+                    val entry_opt: Value? = de.get(k)
+                    val val_text = if val entry_val = entry_opt: self.value_to_string(entry_val) else: "nil"
+                    parts.push(self.value_to_string(decoded_key) + ": " + val_text)
+                "{" + parts.join(", ") + "}"
             # Same text as the compiled lanes (rt_opt_value_to_string, owner
             # rule 2026-11-06): `Option::Some(v)` / `Option::None`.
             case Value.Option(inner):
