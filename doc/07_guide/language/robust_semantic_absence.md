@@ -203,6 +203,33 @@ fn execute(cmd: Command<Ready>) -> Completion
 
 The representation must be backed by real all-path proof and private constructors. A later `Ready` method cannot simply call `.assume_init()` on unverified memory. If an asynchronous DMA engine can revoke the state, the proof must be invalidated or replaced with a runtime enum; retaining a stale static handle is an error.
 
+## An optional value does not go into a plain place
+
+`T?` is not `T`. A `T?` given to a binding with a written type, a field, an element, an argument or a branch of a returned
+`if` where `T` is expected gives the warning `W-OPTION-INTO-PLAIN` (an error later); `return o` and `n = o` are errors
+already. Open the value there:
+
+```simple
+val n: i64 = o ?? 0
+val m: i64 = o.unwrap()          # stops if it is absent
+if val v = o:
+    use(v)
+if o.is_none(): return 0         # from here on `o` is an i64
+use(o)
+```
+
+A guard counts for an immutable local only. A `var`, a field and an index can change after the test: bind them with
+`if val`. A guard is `.is_some()`, `.is_none()`, `.?` or a comparison with `None`; it also holds for the right side of `and`
+and `or` in the same condition. No guard, so all of these still warn: `o != nil` and `o == nil`, a `match o` with
+`case None: return 0` before the use, a stored test (`val h = o.is_some()`, then `if h`), and a copy `val p = o` made after
+the guard. Use `if val` there. `SIMPLE_OPTION_CENSUS=1` (with a new `SIMPLE_CACHE_SCOPE`) also counts behind an error that ends the check of a
+function; it is slower. State and count: `doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md`.
+
+A function that gives back another type than it declares gets the warning `W-RETURN-TYPE`: an early `return`, the last
+value, a last `return`, and a `?` whose operand fails with another error type. `?` does not convert the error; match it
+and return an error of your own type (`case Err(_): return Err("ConfigSyntax")`). An integer for a float result is fine.
+For two different plain types (integer, float, bool, text) it becomes an error.
+
 ## A dictionary key is never absent
 
 An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type

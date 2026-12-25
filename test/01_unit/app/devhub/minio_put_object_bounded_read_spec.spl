@@ -1,0 +1,67 @@
+# Diagnostic spec for the native_minio_binary_put `file.bin` failure recorded
+# under bug windows_core_http_client_unavailable_2026_10_27 (wave5a lane2,
+# 2026-12-23): on Windows the native fixture uploaded the literal-array
+# `direct.bin` but exited 1 on `minio_put_object(cfg, "bucket", "file.bin",
+# path)` before any HTTP request reached the loopback server. That call differs
+# from the passing one in three stages, pinned here one by one:
+#   (a) file_read_regular_no_follow_bounded_bytes on a NUL-led binary file and
+#       on an empty file (a runtime-born byte array, not a literal);
+#   (b) the `val body: [u8] = match ...: case Err(..): return ...` shape in
+#       minio_put_object, both arms;
+#   (c) the SigV4 payload hash over the runtime-born array.
+# @cover src/app/devhub/adapter_minio.spl
+# @cover src/lib/nogc_sync_mut/io/file_ops.spl
+use std.spec.*
+use app.io.mod.{cwd, secure_temp_dir, dir_remove_all, file_write_bytes,
+    file_read_regular_no_follow_bounded_bytes}
+use app.devhub.adapter_minio.{MinioConfig, minio_put_object, _minio_binary_payload_hash}
+
+val FIXTURE_BYTES_SHA256 = "27041e6e01b219382c3f088ed30b721653d18a97734e7bad9ad05c97fcdff0fb"
+val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn _closed_loopback_cfg() -> MinioConfig:
+    MinioConfig(url: "http://127.0.0.1:1", region: "us-east-1",
+        access_key: "fixture-access", secret_key: "fixture-signing-key", tls_skip_verify: false)
+
+describe "minio_put_object bounded file read path":
+    it "(a) reads a NUL-led binary file and an empty file byte-exactly":
+        val root = secure_temp_dir(cwd(), "minio-bounded-read-spec").unwrap()
+        val bytes: [u8] = [0, 128, 255, 65, 10]
+        expect(file_write_bytes(root + "/binary.bin", bytes)).to_be(true)
+        expect(file_write_bytes(root + "/empty.bin", [])).to_be(true)
+        val read = file_read_regular_no_follow_bounded_bytes(root + "/binary.bin", 67108864)
+        expect(read.is_ok()).to_be(true)
+        expect(read.unwrap()).to_equal(bytes)
+        val empty = file_read_regular_no_follow_bounded_bytes(root + "/empty.bin", 67108864)
+        expect(empty.is_ok()).to_be(true)
+        expect(empty.unwrap().len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "(c) hashes the runtime-born array exactly like the literal array":
+        val root = secure_temp_dir(cwd(), "minio-bounded-hash-spec").unwrap()
+        val bytes: [u8] = [0, 128, 255, 65, 10]
+        expect(file_write_bytes(root + "/binary.bin", bytes)).to_be(true)
+        val read = file_read_regular_no_follow_bounded_bytes(root + "/binary.bin", 67108864)
+        expect(read.is_ok()).to_be(true)
+        expect(_minio_binary_payload_hash(read.unwrap())).to_equal(FIXTURE_BYTES_SHA256)
+        expect(_minio_binary_payload_hash(bytes)).to_equal(FIXTURE_BYTES_SHA256)
+        val empty_body: [u8] = []
+        expect(_minio_binary_payload_hash(empty_body)).to_equal(EMPTY_SHA256)
+        dir_remove_all(root)
+
+    it "(b) returns the read error for a missing file without touching the network":
+        val root = secure_temp_dir(cwd(), "minio-bounded-missing-spec").unwrap()
+        val missing = minio_put_object(_closed_loopback_cfg(), "bucket", "missing.bin", root + "/absent.bin")
+        expect(missing.0).to_be(false)
+        expect(missing.2).to_contain("bounded file read")
+        dir_remove_all(root)
+
+    it "(b) passes a readable file on to the transport instead of failing the read":
+        val root = secure_temp_dir(cwd(), "minio-bounded-transport-spec").unwrap()
+        val bytes: [u8] = [0, 128, 255, 65, 10]
+        expect(file_write_bytes(root + "/binary.bin", bytes)).to_be(true)
+        val sent = minio_put_object(_closed_loopback_cfg(), "bucket", "file.bin", root + "/binary.bin")
+        expect(sent.0).to_be(false)
+        expect(sent.2 != "").to_be(true)
+        expect(sent.2.contains("bounded file read")).to_be(false)
+        dir_remove_all(root)

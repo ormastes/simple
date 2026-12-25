@@ -6,6 +6,7 @@ use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{EnumPatternPayload}
+use compiler.common.value_access.{rt_enum_discriminant}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.{HirLowering, HirDeclaredPatternEnumSlots}
 use compiler.hir.hir_lowering._Expressions.source_union_pattern_v1.*
@@ -95,8 +96,10 @@ impl HirLowering:
     me lower_interpolation_list(interps: [Interpolation]) -> [HirInterpolation]:
         var result: [HirInterpolation] = []
         for i in interps:
+            val part = self.lower_hir_expr(i.expr)
+            val _ = self.refuse_placeholder_callback(part, "the text template part")
             result = result.push(HirInterpolation(
-                expr: self.lower_hir_expr(i.expr),
+                expr: part,
                 has_format: i.has_format,
                 format: i.format,
                 span: i.span
@@ -289,6 +292,15 @@ impl HirLowering:
         val known = names.join(", ")
         self.error("`case {name}` is not a variant of enum `{enum_name}` (variants: {known}); use one of them, `_`, or a lowercase name to bind the value", span)
         HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+    me refuse_unseen_enum(enum_name: text, variant_name: text, span: Span) -> bool:
+        """`case Nope.Off` where no type `Nope` is visible. Without the enum
+        the arm was matched by the variant name alone, so it took the `Off` of
+        any enum. Option and Result need no import."""
+        if enum_name == "" or enum_name == "Option" or enum_name == "Result" or self.symbols.lookup_or_invalid(enum_name).is_valid():
+            return false
+        self.error("`case {enum_name}.{variant_name}`: no enum `{enum_name}` is visible here; import it or correct the name", span)
+        true
 
     me warn_bare_variant(name: text, message: text):
         """Advisory on stderr, once per (module, name); lowering is unchanged.
@@ -636,6 +648,7 @@ impl HirLowering:
             val builtin_wrapper = enum_name == "" and (variant_name == "Some" or variant_name == "Ok" or variant_name == "Err")
             if owner.is_valid() and not builtin_wrapper and self.enum_lacks_variant(owner.id, variant_name):
                 return Some(self.refuse_unknown_variant(owner.id, variant_name, p.span))
+            val _ = self.refuse_unseen_enum(enum_name, variant_name, p.span)
             return None
         if enum_name != "" and subject_owner.is_valid() and self.pattern_enum_owner_provably_differs(owner, subject_owner):
             # Only a proven enum slot participates; struct patterns retain
@@ -854,10 +867,10 @@ impl HirLowering:
                         val symbol = self.symbols.define(name, SymbolKind.Variable, Some(binding_type), p.span, Visibility.Private, mutable, nil)
                         return HirPattern(kind: HirPatternKind.Binding(symbol, mutable), has_type_: true, type_: binding_type, span: p.span)
             case PatternKind.Enum(enum_name, variant_name, payload):
-                val errors_before = self.errors.len()
+                val errors_before = self.errors.len() + self.warnings.len()
                 if val declared_pattern = self.lower_declared_enum_pattern(p, enum_name, variant_name, payload, subject_type):
                     return declared_pattern
-                if self.errors.len() != errors_before:
+                if self.errors.len() + self.warnings.len() != errors_before:
                     # Preserve the fatal; do not run old lowering and create
                     # extra bindings after owner/arity/shape validation failed.
                     return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
@@ -1098,6 +1111,8 @@ impl HirLowering:
                 # rejects with a genuine "unknown variant" compile error
                 # (verified empirically: build fails loudly, no binary --
                 # never silently wrong), so this branch is purely additive.
+                if self.refuse_unseen_enum(enum_, variant, p.span):
+                    return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
                 val positional_struct_symbol = self.symbols.lookup_or_invalid(variant)
                 self.mark_import_name_use_v1(variant, positional_struct_symbol.id)
                 val positional_record_owner: text = self.symbols.record_owner_identity_scalar_raw(positional_struct_symbol.id)

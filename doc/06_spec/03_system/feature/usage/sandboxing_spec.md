@@ -63,6 +63,10 @@ Simple provides two complementary isolation models for secure code execution:
 
 ## CLI Usage
 
+Required form, not available in the self-hosted CLI today: it refuses these
+options with exit code 2 and starts nothing. Use operating system restrictions
+instead. Only the Rust bootstrap seed applies them.
+
 ```bash
 # Basic sandboxing
 simple script.spl --sandbox
@@ -104,7 +108,7 @@ print(result.stdout)
 
 ### Resource Limits
 
-#### limits CPU time for long-running scripts
+#### refuses --time-limit, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -123,12 +127,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # Exits with timeout error after 5 seconds
 # ```
 # Process API available: process.run_timeout()
-expect true  # Time limit enforced by runtime
+expect(refused(["infinite_loop.spl", "--time-limit", "5"])).to_equal("--time-limit")
 ```
 
 </details>
 
-#### limits memory allocation
+#### refuses --memory-limit, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -147,12 +151,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # Exits with out-of-memory error
 # ```
 # Process API available: process.run(), process.output()
-expect true  # Memory limit enforced by runtime
+expect(refused(["memory_hog.spl", "--memory-limit", "100M"])).to_equal("--memory-limit")
 ```
 
 </details>
 
-#### limits file descriptors
+#### refuses --fd-limit, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -171,12 +175,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # File open fails after 10 files
 # ```
 # File system API available: io.fs
-expect true  # FD limit enforced by runtime
+expect(refused(["many_files.spl", "--fd-limit", "10"])).to_equal("--fd-limit")
 ```
 
 </details>
 
-#### limits thread creation
+#### refuses --thread-limit, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -195,14 +199,14 @@ Reproduction: this block contains the complete executable scenario source.
 # # Thread creation fails after 4 threads
 # ```
 # Threading API available: concurrency.threads
-expect true  # Thread limit enforced by runtime
+expect(refused(["thread_spawn.spl", "--thread-limit", "4"])).to_equal("--thread-limit")
 ```
 
 </details>
 
 ### Network Isolation
 
-#### blocks all network access with --no-network
+#### refuses --no-network, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -221,12 +225,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # All network calls fail with "network access denied"
 # ```
 # Network API available: io.net, host.common.net.http
-expect true  # Network blocking enforced by sandbox
+expect(refused(["network_script.spl", "--no-network"])).to_equal("--no-network")
 ```
 
 </details>
 
-#### allows only specified domains with --network-allow
+#### refuses --network-allow, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -246,12 +250,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # Requests to other domains fail
 # ```
 # Network API available: io.net, host.common.net.http
-expect true  # AllowList mode enforced
+expect(refused(["fetch_data.spl", "--network-allow", "api.github.com"])).to_equal("--network-allow")
 ```
 
 </details>
 
-#### blocks specified domains with --network-block
+#### refuses --network-block, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -271,14 +275,14 @@ Reproduction: this block contains the complete executable scenario source.
 # # Requests to other domains succeed
 # ```
 # Network API available: io.net, host.common.net.http
-expect true  # BlockList mode enforced
+expect(refused(["web_client.spl", "--network-block", "malicious.com,evil.org"])).to_equal("--network-block")
 ```
 
 </details>
 
 ### Filesystem Isolation
 
-#### restricts to read-only paths
+#### refuses --read-only, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -299,12 +303,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # Cannot read from other paths
 # ```
 # File system API available: io.fs
-expect true  # Read-only mode enforced
+expect(refused(["read_write.spl", "--read-only", "/tmp,/usr/lib"])).to_equal("--read-only")
 ```
 
 </details>
 
-#### allows read-write to specific paths
+#### refuses --read-write, which it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -324,12 +328,12 @@ Reproduction: this block contains the complete executable scenario source.
 # # Cannot write to other paths
 # ```
 # File system API available: io.fs
-expect true  # Restricted write mode enforced
+expect(refused(["data_processor.spl", "--read-write", "/app/data"])).to_equal("--read-write")
 ```
 
 </details>
 
-#### uses overlay filesystem for isolation
+#### has no option for an overlay filesystem and refuses --sandbox
 
 <details>
 <summary>Executable SSpec</summary>
@@ -345,14 +349,15 @@ Reproduction: this block contains the complete executable scenario source.
 # **Note:** Overlay mode creates a copy-on-write layer so scripts
 # can "write" files that are discarded after execution.
 # Overlay implemented in src/runtime/src/sandbox/linux.rs
-expect true  # Overlay mode provides isolation
+expect(cli_restriction_option_name_v1("--overlay")).to_equal("")
+expect(refused(["script.spl", "--sandbox"])).to_equal("--sandbox")
 ```
 
 </details>
 
 ### Combined Sandbox Configuration
 
-#### applies multiple restrictions simultaneously
+#### refuses combined restrictions, whichever comes first
 
 <details>
 <summary>Executable SSpec</summary>
@@ -373,12 +378,13 @@ Reproduction: this block contains the complete executable scenario source.
 # # Network: blocked
 # ```
 # Combined limits are all enforced
-expect true
+expect(refused(["risky.spl", "--sandbox", "--time-limit", "60", "--memory-limit", "256M", "--no-network"])).to_equal("--sandbox")
+expect(refused(["risky.spl", "--no-network", "--sandbox"])).to_equal("--no-network")
 ```
 
 </details>
 
-#### provides secure defaults with --sandbox
+#### refuses --sandbox, whose defaults it does not enforce
 
 <details>
 <summary>Executable SSpec</summary>
@@ -397,7 +403,7 @@ Reproduction: this block contains the complete executable scenario source.
 # - File descriptors: 256
 # - Threads: 64
 # Default sandbox limits applied
-expect true
+expect(refused(["script.spl", "--sandbox"])).to_equal("--sandbox")
 ```
 
 </details>

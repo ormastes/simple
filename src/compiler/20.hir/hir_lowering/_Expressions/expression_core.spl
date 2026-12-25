@@ -24,6 +24,7 @@ use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_
 use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond, cfg_when_chain_is_marker}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_lowering._Expressions.call_arity.*
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_root_kind, receiver_copy_write_match_mut_arg_root, receiver_copy_write_arg_warning, receiver_copy_write_method_warning}
 
@@ -1622,6 +1623,8 @@ impl HirLowering:
                     val mc_lowered_receiver = self.lower_static_owner_receiver(method_receiver_t)
                     self.note_foreign_method_return(mc_lowered_receiver, method_name_t, e.span)
                     self.check_char_int_method(mc_lowered_receiver, method_name_t, e.span)
+                    if method_name_t == "contains" or method_name_t == "index_of":
+                        self.warn_class_equality_v1("`{method_name_t}`", mc_lowered_receiver, mc_lowered_receiver, e.span)
                     val mc_static_resolution = self.declared_static_method_resolution(mc_lowered_receiver.kind, method_name_t)
                     val mc_enum_owner = self.declared_enum_constructor_owner(mc_lowered_receiver, mc_static_resolution)
                     # Same-owner instance method on a declared-type binding:
@@ -1752,14 +1755,16 @@ impl HirLowering:
                             if val mc_fn_field_type = mc_field_type:
                                 match mc_fn_field_type.kind:
                                     case HirTypeKind.Function(_, _, _):
+                                        val mc_field_callee = HirExpr(
+                                            kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
+                                            has_type_: true,
+                                            type_: mc_fn_field_type,
+                                            span: e.span
+                                        )
+                                        self.warn_named_arg_function_value_v1(mc_field_callee, hir_args, e.span)
                                         return HirExpr(
                                             kind: HirExprKind.Call(
-                                                HirExpr(
-                                                    kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
-                                                    has_type_: true,
-                                                    type_: mc_fn_field_type,
-                                                    span: e.span
-                                                ),
+                                                mc_field_callee,
                                                 hir_args,
                                                 []
                                             ),
@@ -2154,7 +2159,7 @@ impl HirLowering:
                     # builds, and the entry closure module's own
                     # same-module calls) round-trips to `ident_name_t`
                     # unchanged, so this is a no-op there.
-                    val display_name = self.symbols.symbol_display_name(found_symbol, ident_name_t)
+                    var display_name = self.symbols.symbol_display_name(found_symbol, ident_name_t)
                     # A found symbol that is NOT a local/parameter while the
                     # enclosing class declares a same-named field is a bare
                     # field reference binding to the module-level name
@@ -2165,6 +2170,17 @@ impl HirLowering:
                             case _:
                                 self.mark_import_name_use_v1(ident_name_t, found_symbol.id)
                                 self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
+                        # `use m.{x as y}`: y names m's variable; x may be
+                        # another variable of this module.
+                        if found_def.kind == SymbolKind.Const or found_def.kind == SymbolKind.Variable:
+                            display_name = ident_name_t
+                            # A `use` inside a function names a variable that
+                            # the module scope may name otherwise.
+                            val owner = found_def.defining_module ?? ""
+                            if owner != "" and (self.symbols.root_scope_symbols.get(ident_name_t) ?? -1) != found_symbol.id:
+                                val declared_in = hir_symbol_owner_module(owner)
+                                if declared_in != hir_symbol_owner_module(self.module_filename):
+                                    display_name = declared_in + "." + found_def.name
                     val named_var_kind = HirExprKind.NamedVar(found_symbol, display_name)
                     named_var_kind
                 else:
@@ -2345,7 +2361,7 @@ impl HirLowering:
                             return HirExpr(kind: HirExprKind.StructLit(cast_target, unit_fields),
                                 has_type_: true, type_: cast_target, span: e.span)
                     case _: ()
-                # `T? as <numeric>` outside `unsafe` is a type error, never a
+                # `T? as <number or bool>` outside `unsafe` is a type error, never a
                 # value (nil-only-in-unsafe, ERR-01). The seed produced a
                 # silent 0 / garbage for it; the seed's HIR lowerer now
                 # rejects it (LowerError::OptionalCast) and this is the
@@ -2373,12 +2389,13 @@ impl HirLowering:
                         # symbol type stayed unknown (generic `T?`), marked at
                         # its `val`/`var` (mark_optional_call_init).
                         operand_is_optional = self.cast_operand_is_optional_call_local(operand)
-                    val target_is_numeric = match cast_target.kind:
+                    val target_is_value = match cast_target.kind:
                         case HirTypeKind.Int(_, _): true
                         case HirTypeKind.Float(_): true
+                        case HirTypeKind.Bool: true
                         case _: false
-                    if operand_is_optional and target_is_numeric:
-                        self.error("[E-OPT-CAST-001] cannot cast an optional `T?` to a numeric type with `as` outside `unsafe`; narrow it first with `?? <default>`, `if val x = ...`, or `match`", e.span)
+                    if operand_is_optional and target_is_value:
+                        self.error("[E-OPT-CAST-001] cannot cast an optional `T?` to a number or a bool with `as` outside `unsafe`; narrow it first with `?? <default>`, `if val x = ...`, `match`, or test it with `.is_some()`", e.span)
                 HirExprKind.Cast(cast_operand, cast_target)
 
             case ExprKind.Binary(op, left, right):
@@ -2405,6 +2422,7 @@ impl HirLowering:
                 else:
                     val plain_left: HirExpr = self.lower_hir_expr(bin_left_t)
                     val plain_right: HirExpr = self.lower_hir_expr(bin_right_t)
+                    self.check_placeholder_operands(hir_op, plain_left, plain_right)
                     # A plain literal beside an f32 is f32 (decision 13).
                     val lowered_left: HirExpr = self.f32_literal_operand_v1(hir_op, plain_left, plain_right, e.span)
                     val lowered_right: HirExpr = self.f32_literal_operand_v1(hir_op, plain_right, plain_left, e.span)
@@ -2416,6 +2434,11 @@ impl HirLowering:
                         case HirBinOp.And | HirBinOp.Or:
                             self.check_char_condition(lowered_left)
                             self.check_char_condition(lowered_right)
+                        case HirBinOp.Eq | HirBinOp.NotEq:
+                            if not self.warn_class_equality_v1("`==` or `!=`", lowered_left, lowered_right, e.span):
+                                self.warn_class_equality_v1("`==` or `!=`", lowered_right, lowered_left, e.span)
+                        case HirBinOp.In | HirBinOp.NotIn:
+                            self.warn_class_equality_v1("`in`", lowered_right, lowered_right, e.span)
                         case _: pass
                     # `a ** b` on a bare `T`: integer and float power differ and
                     # one generic body cannot tell which `T` it runs for
@@ -2553,6 +2576,8 @@ impl HirLowering:
                 val lowered_method_receiver = self.lower_static_owner_receiver(method_receiver_t)
                 self.note_foreign_method_return(lowered_method_receiver, method_name_t, e.span)
                 self.check_char_int_method(lowered_method_receiver, method_name_t, e.span)
+                if method_name_t == "contains" or method_name_t == "index_of":
+                    self.warn_class_equality_v1("`{method_name_t}`", lowered_method_receiver, lowered_method_receiver, e.span)
                 val fallback_static_resolution = self.declared_static_method_resolution(lowered_method_receiver.kind, method_name_t)
                 val fallback_enum_owner = self.declared_enum_constructor_owner(lowered_method_receiver, fallback_static_resolution)
                 # Same instance-method resolution as arm A above (both arms are
@@ -2687,7 +2712,8 @@ impl HirLowering:
                 val literal_arms: [HirMatchArm] = match self.u64_literal_arms_kind_v1(HirExprKind.MatchCase(hir_scrutinee, hir_arms), e.span):
                     case HirExprKind.MatchCase(_, typed_arms): typed_arms
                     case _: hir_arms
-                self.build_match_expr(hir_scrutinee, literal_arms, scrutinee.span)
+                # An integer arm beside a float arm is converted (decision 26).
+                self.build_match_expr(hir_scrutinee, self.float_join_match_arms_v1(literal_arms, e.span), scrutinee.span)
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
@@ -2754,11 +2780,15 @@ impl HirLowering:
                 self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
+                self.lambda_literal_count = self.lambda_literal_count + 1
                 HirExprKind.Lambda(hir_params, hir_body, [])
 
             case ExprKind.Return(value):
-                val rv = self.float_slot_return_v1(self.lower_hir_expr(value))
-                self.validate_contextual_integer_return(rv)
+                var rv: HirExpr? = None
+                if val rv_src = value:
+                    val lowered_rv = self.float_slot_return_v1(self.lower_hir_expr(rv_src))
+                    self.validate_contextual_integer_return(lowered_rv)
+                    rv = lowered_rv
                 HirExprKind.Return(rv)
 
             case ExprKind.Break(label):
@@ -2993,9 +3023,11 @@ impl HirLowering:
         if optional_chain_spine_depth(receiver) > 0:
             return false
         val saved_errors = self.errors
+        val saved_warnings = self.warnings
         val saved_messages = self.diagnostic_messages
         val probe = self.lower_hir_expr(receiver)
         self.errors = saved_errors
+        self.warnings = saved_warnings
         self.diagnostic_messages = saved_messages
         val probe_type = self.binding_source_type(probe)
         match probe_type.kind:

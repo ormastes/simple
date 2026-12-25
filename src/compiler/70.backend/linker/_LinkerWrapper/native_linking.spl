@@ -1769,6 +1769,31 @@ fn _darwin_host_os_version() -> text:
                     return "{major}.{minor}"
     "14.0"
 
+# The oldest macOS the program must run on: MACOSX_DEPLOYMENT_TARGET when it is a
+# usable version, as clang and ld do, else the host version.
+fn _darwin_minimum_os_version(requested: text, host_ver: text) -> text:
+    val parts = requested.trim().split(".")
+    if parts.len() > 3: return host_ver
+    for part in parts:
+        if part == "" or part.byte_len() > 2: return host_ver
+        for i in 0..part.byte_len():
+            val c = part.byte_at(i)
+            if c < 48 or c > 57: return host_ver
+    if (parts[0].to_int() ?? 0) < 11: return host_ver
+    requested.trim()
+
+# The SDK version to stamp: the host version, raised to the minimum when that is
+# newer, because the internal linker rejects an SDK older than the minimum.
+# Compared part by part as numbers; a missing part is 0.
+fn _darwin_sdk_version(minimum: text, host_ver: text) -> text:
+    val wanted = minimum.split(".")
+    val host = host_ver.split(".")
+    for i in 0..3:
+        val w = if i < wanted.len(): wanted[i].to_int() ?? 0 else: 0
+        val h = if i < host.len(): host[i].to_int() ?? 0 else: 0
+        if w != h: return if w > h: minimum else: host_ver
+    host_ver
+
 fn _darwin_signing_identifier_for_output(output: text) -> text:
     val normalized = output.replace("\\", "/")
     val slash_parts = normalized.split("/")
@@ -2004,8 +2029,9 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
     val host_ver = _darwin_host_os_version()
     extra.push("-platform_version")
     extra.push("macos")
-    extra.push(host_ver)
-    extra.push(host_ver)
+    val min_ver = _darwin_minimum_os_version(env_get("MACOSX_DEPLOYMENT_TARGET") ?? "", host_ver)
+    extra.push(min_ver)
+    extra.push(_darwin_sdk_version(min_ver, host_ver))
     val final_sign_id = if sign_id != "": sign_id else: _darwin_signing_identifier_for_output(output)
     extra.push("--macho-signing-identifier")
     extra.push(final_sign_id)

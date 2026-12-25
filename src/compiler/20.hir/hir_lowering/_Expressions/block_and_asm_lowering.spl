@@ -4,6 +4,7 @@ use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_env_get}
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
+use compiler.common.value_access.{rt_enum_discriminant}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.attributes.{raw_asm_rejected_directive, is_known_asm_clobber}
 use compiler.hir.hir_lowering.types.HirLowering
@@ -39,18 +40,6 @@ fn hir_block_tail_value(expr: HirExpr, type_ok: bool, span: Span) -> HirExpr:
 # `pop`, `first`, and `last` on an array return Option<T> (Some/None). A binding
 # `val x = a.pop()` (no T?/any/Option annotation, and no presence test of `x`
 # later in its block) must stop at the binding when the array is empty.
-
-fn _ea_is_plain_place(e: Expr) -> bool:
-    match e.kind:
-        case ExprKind.Ident(_): true
-        case ExprKind.Field(recv, _): _ea_is_plain_place(recv)
-        case ExprKind.Index(recv, idx):
-            if not _ea_is_plain_place(recv):
-                return false
-            match idx.kind:
-                case ExprKind.IntLit(_): true
-                case _: _ea_is_plain_place(idx)
-        case _: false
 
 fn _ea_is_nil_or_none(e: Expr) -> bool:
     match e.kind:
@@ -287,40 +276,11 @@ impl HirLowering:
                     case _: false
             case _: false
 
-    me _maybe_emit_empty_accessor_guard(s: Stmt, tail_stmts: [Stmt], start_idx: i64) -> Stmt?:
-        self.accessor_binding_opens = false
-        val init = match self._accessor_binding(s, tail_stmts, start_idx):
-            case Some(e): e
-            case None: return None
-        self.accessor_binding_opens = true
-        var recv_opt: Expr? = None
-        var method_name = ""
-        match init.kind:
-            case ExprKind.MethodCall(recv, method, _):
-                recv_opt = Some(recv)
-                method_name = method
-            case _: return None
-        val recv = match recv_opt:
-            case Some(r): r
-            case None: return None
-        if not _ea_is_plain_place(recv):
-            return None
-        val lowered_recv = self.lower_hir_expr(recv)
-        val recv_ty = if lowered_recv.has_type_: lowered_recv.type_ else: self.binding_kind_type(lowered_recv.kind, s.span)
-        val is_array = match recv_ty.kind:
-            case HirTypeKind.Array(_, _): true
-            case _: false
-        if not is_array:
-            return None
-        val sp = s.span
-        val len_expr = Expr(kind: ExprKind.MethodCall(recv, "len", []), span: sp)
-        val zero_expr = Expr(kind: ExprKind.IntLit(0), span: sp)
-        val cond_expr = Expr(kind: ExprKind.Binary(BinOp.Eq, len_expr, zero_expr), span: sp)
-        val msg_expr = Expr(kind: ExprKind.StringLit("{method_name} on empty array", None), span: sp)
-        val panic_arg = CallArg(has_name: false, name: "", value: msg_expr, span: sp)
-        val panic_call = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("panic"), span: sp), [panic_arg]), span: sp)
-        val then_block = Block(stmts: [Stmt(kind: StmtKind.Expr(panic_call), span: sp)], span: sp)
-        Some(Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(cond_expr, then_block, None), span: sp)), span: sp))
+    me note_accessor_binding(s: Stmt, tail_stmts: [Stmt], start_idx: i64):
+        """Tell the lowering of the binding `s` whether it opens. MIR lowering and
+        the interpreter stop at the binding on an empty array, unless
+        hir_optional_use_symbols_v1 says that the name goes to a `T?` place."""
+        self.accessor_binding_opens = self._accessor_binding(s, tail_stmts, start_idx).is_some()
 
     me strip_discarded_string_interps(s: Stmt) -> Stmt:
         """Docstring guard: a bare string-literal expression STATEMENT whose
@@ -396,8 +356,7 @@ impl HirLowering:
                             case _: ()
                     case _: ()
             val src_stmt = b.stmts[stmt_idx]
-            if val ea_guard = self._maybe_emit_empty_accessor_guard(src_stmt, b.stmts, stmt_idx + 1):
-                stmts = stmts.push(self.lower_hir_stmt(ea_guard))
+            self.note_accessor_binding(src_stmt, b.stmts, stmt_idx + 1)
             # Preserve the typed, fresh return for the common value-tail path.
             # lower_hir_stmt_multi returns [HirStmt]; re-indexing its sole
             # element erases the enum payload to ANY in the Stage-3 compiler,
@@ -632,8 +591,7 @@ impl HirLowering:
                             continue
                         case _: ()
                 case _: ()
-            if val ea_guard = self._maybe_emit_empty_accessor_guard(unit_stmt, b.stmts, stmt_idx + 1):
-                stmts = stmts.push(self.lower_hir_stmt(ea_guard))
+            self.note_accessor_binding(unit_stmt, b.stmts, stmt_idx + 1)
             if self.hir_stmt_requires_multi_lowering(unit_stmt):
                 val lowered_list: [HirStmt] = self.lower_hir_stmt_multi(unit_stmt)
                 var li = 0

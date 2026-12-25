@@ -147,6 +147,12 @@ val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
 
+A `mut` parameter is the caller's place: `r.n = 9` and `r.push(9)` arrive there.
+Replacing the whole parameter (`r = ...`) does not yet arrive in compiled code
+and is the warning `W-MUT-PARAM-REPLACE` (a build prints the first 10 places,
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` more); return the value and assign it at the
+call. A list that grows in place (`r += [v]`, `r = r.push(v)`) does arrive. Only `r: mut i64` (also `f64`, `bool`, `char`) hands the new value back.
+
 After transferring an isolated value, read it through its new owner.
 
 ```sdoctest:tag=example-ownership-move
@@ -1258,6 +1264,17 @@ pairs.reduce(_2 - _1)               # \__p0, __p1: __p1 - __p0
 # Nested scoping: each call's args are independent
 _.items.any(_ > 3)                   # outer: \__p0: __p0.items.any(INNER)
                                      # inner: \__p0: __p0 > 3
+```
+
+A bare `_` or `_1` argument belongs to the call around it, and without one to
+the `val` or `var`; an expression with a placeholder is a callback at its own
+argument. Parameter types never decide. `apply(_1, 4)` passes no callback:
+write `apply(\x: x, 4)`.
+
+```text
+show(dbl(_1), 5)                     # show(\__p0: dbl(__p0), 5)
+show(dbl(_1 + 1), 5)                 # show(dbl(\__p0: __p0 + 1), 5)
+val f = _1 * 2                       # val f = \__p0: __p0 * 2
 ```
 
 ### Method Reference

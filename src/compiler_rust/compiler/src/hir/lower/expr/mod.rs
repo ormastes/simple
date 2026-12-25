@@ -338,13 +338,47 @@ impl Lowerer {
             return expr;
         }
         let Some(inner) = self.module.types.optional_inner(expr.ty) else { return expr };
-        HirExpr {
+        let checked = HirExpr {
             kind: HirExprKind::BuiltinCall {
                 name: "rt_unwrap_or_trap".to_string(),
-                args: vec![expr],
+                args: vec![expr.clone()],
+            },
+            ty: inner,
+        };
+        // The checked helper also opens a `Result`, so a present `Result`
+        // element is read as the word it is (`f.is_ok()` was false for
+        // `Ok(3)`); only the absent one goes to the helper, which stops.
+        if !matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name == "Result") {
+            return checked;
+        }
+        HirExpr {
+            kind: HirExprKind::If {
+                condition: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_is_some".to_string(),
+                        args: vec![expr.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                }),
+                then_branch: Box::new(HirExpr { kind: expr.kind, ty: inner }),
+                else_branch: Some(Box::new(checked)),
             },
             ty: inner,
         }
+    }
+
+    /// The element type behind `ty` (`T` or `T?`) answers `method` itself:
+    /// it declares the method, or it is a `Result` and the method is one of
+    /// `Result` (every Option reader but the two presence tests and
+    /// `unwrap_or`, which stays the default for an absent element).
+    fn element_answers(&self, ty: TypeId, method: &str) -> bool {
+        let element = self.module.types.optional_inner(ty).unwrap_or(ty);
+        let result_method = matches!(
+            method,
+            "unwrap" | "expect" | "unwrap_or_else" | "unwrap_or_default" | "and_then" | "or_else"
+        );
+        self.has_declared_user_method(element, method)
+            || (result_method && matches!(self.module.types.get(element), Some(HirType::Enum { name, .. }) if name == "Result"))
     }
 
     fn has_declared_user_method(&self, ty: TypeId, method: &str) -> bool {
@@ -994,6 +1028,8 @@ impl Lowerer {
     /// The tested accessor binding behind the checked read `expr`.
     fn tested_accessor_subject(expr: &HirExpr, ctx: &FunctionContext) -> Option<usize> {
         match &expr.kind {
+            // The `Result` form of `tested_accessor_payload`.
+            HirExprKind::If { else_branch: Some(checked), .. } => Self::tested_accessor_subject(checked, ctx),
             HirExprKind::BuiltinCall { name, args } if name == "rt_unwrap_or_trap" => match args.as_slice() {
                 [HirExpr { kind: HirExprKind::Local(index), .. }] if ctx.tested_accessor_locals.contains(index) => Some(*index),
                 _ => None,
@@ -2432,6 +2468,11 @@ impl Lowerer {
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
+        // `p.unwrap()` with `p` a tested accessor binding whose element
+        // answers `unwrap` itself (a `Result`, or a type that declares the
+        // method): the call is the element's, on the checked payload.
+        let own_method = self.element_answers(receiver_hir.ty, method);
+        let receiver_hir = if own_method { self.tested_accessor_payload(receiver_hir, ctx) } else { receiver_hir };
         let receiver_hir = if super::stmt_lowering::keeps_option_receiver(method) {
             receiver_hir
         } else {
@@ -2442,7 +2483,7 @@ impl Lowerer {
         // (`[3].last().unwrap_or(9)` gave 9). Retyped here, so a reader that no
         // builtin arm takes still sees it.
         let receiver_hir = match method {
-            "is_some" | "is_none" => self.array_accessor_as_optional(receiver_hir),
+            "is_some" | "is_none" if !own_method => self.array_accessor_as_optional(receiver_hir),
             "expect" | "unwrap_or" => self.scalar_accessor_as_optional(receiver_hir),
             _ => receiver_hir,
         };
@@ -3704,7 +3745,7 @@ impl Lowerer {
         };
         if self.enforce_val_array_immutability
             && element_ty.is_some()
-            && matches!(method, "push" | "append")
+            && crate::interpreter::ARRAY_MUTATING_METHODS.contains(&method)
             && !self.body_diagnostic_file().replace('\\', "/").contains("src/compiler/")
         {
             if let HirExprKind::Local(local_idx) = receiver.kind {
@@ -4210,7 +4251,17 @@ impl Lowerer {
                             }));
                         }
                     }
-                    if let Some(payload_ty) = self.enum_payload_type_for_builtin_method(receiver.ty) {
+                    // `xs.pop()` on `[E]` is typed as the bare element. A user
+                    // enum there IS the unwrapped value: the payload read below
+                    // would hand back the payload of `E` in place of `E`.
+                    // doc/08_tracking/bug/seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25.md
+                    let is_enum_element = self.is_slot_yielding_array_accessor(&receiver)
+                        && matches!(self.module.types.get(receiver.ty),
+                            Some(HirType::Enum { name, .. }) if name != "Result" && name != "Option");
+                    if let Some(payload_ty) = self
+                        .enum_payload_type_for_builtin_method(receiver.ty)
+                        .filter(|_| !is_enum_element)
+                    {
                         let name = match self.module.types.get(receiver.ty) {
                             Some(HirType::Enum { name, .. }) if name == "Result" || name == "Option" => {
                                 "rt_unwrap_or_trap"
@@ -4500,6 +4551,9 @@ impl Lowerer {
                 // no declared type its JIT result was printed/compared as a
                 // tagged word (jit_text_byte_len_untagged_int_boxing_2026-11-06).
                 "char_count" | "byte_len" => Some(TypeId::I64),
+                // A raw machine address. Untyped, `s.ptr() as i64` unboxed it
+                // like a tagged number and gave an eighth of the address.
+                "ptr" if hir_args.is_empty() => Some(TypeId::I64),
                 "capitalize" | "swapcase" | "title" | "titlecase" | "chomp" | "trim_start_matches"
                 | "trim_end_matches" | "removeprefix" | "remove_prefix" | "removesuffix" | "remove_suffix"
                 | "squeeze" | "replace_first" | "push_str" | "pad_left" | "pad_start" | "pad_right" | "pad_end"
@@ -4675,6 +4729,8 @@ impl Lowerer {
             let result_ty = match method {
                 // "length" synonym — see the string-methods comment above.
                 "len" | "length" => Some(TypeId::I64),
+                // A raw machine address, see `ptr` in the string table.
+                "ptr" | "data_ptr" if hir_args.is_empty() => Some(TypeId::I64),
                 "push" => Some(receiver.ty), // Returns the new array (same type)
                 // Commit the checked floating inputs lowered above. Falling
                 // through to generic dispatch would lower the AST arguments

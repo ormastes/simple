@@ -1,0 +1,55 @@
+# @cover src/lib/nogc_sync_mut/web_framework/auth_middleware.spl
+# @cover src/lib/nogc_sync_mut/security/sso/dpop_v1.spl
+"""The web middleware names the user that was signed, also outside ASCII. It and DPoP
+refuse claims that are not UTF-8, so two different claims never become one.
+
+Prevention for jwt_base64url_decode_breaks_text_above_127_2026-12-24."""
+
+use std.spec
+use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.nogc_sync_mut.security.sso.dpop_v1.{verify_dpop_proof}
+use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
+
+fn user_of(subject: [u8]) -> text:
+    var claims = "{\"sub\":\"".bytes()
+    for b in subject: claims.push(b)
+    for b in "\",\"exp\":99999999999}".bytes(): claims.push(b)
+    val input = base64url_encode("{\"alg\":\"HS256\"}") + "." + base64url_encode_bytes(claims)
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: ["exp"], issuer: nil, audience: nil)
+    match verify_and_decode_jwt(input + "." + compute_jwt_signature(input, "s3cret"), config):
+        Ok(found): "user " + found.user_id
+        Err(reason): "refused: " + reason
+
+val KEY: [u8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+
+fn obj(members: text) -> text:
+    "{" + members + "}"
+
+# A right signed DPoP proof whose id is the given bytes.
+fn proof_with(id: [u8]) -> text:
+    val public_key = ed25519_pubkey(KEY)
+    val jwk = obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + base64url_encode_bytes(public_key) + "\"")
+    val header = obj("\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":" + jwk)
+    var claims = ("{" + "\"htm\":\"GET\",\"htu\":\"u\",\"iat\":1000,\"jti\":\"").bytes()
+    for b in id: claims.push(b)
+    for b in "\"}".bytes(): claims.push(b)
+    val input = base64url_encode(header) + "." + base64url_encode_bytes(claims)
+    val signature = pure_ed25519_sign(KEY, public_key, input.bytes())
+    match verify_dpop_proof(input + "." + base64url_encode_bytes(signature), "GET", "u", "", "", 1000, 60):
+        Ok(found): "ok " + found
+        Err(reason): "refused: " + reason
+
+describe "the user of a web token":
+    it "is the signed name":
+        for name in ["한글", "é", "è", "plain"]:
+            expect(user_of(name.bytes())).to_equal("user " + name)
+
+    it "is nobody when the name is not UTF-8":
+        expect(user_of([97u8, 0xE9u8])).to_start_with("refused: ")
+        expect(user_of([97u8, 0xE8u8])).to_start_with("refused: ")
+
+describe "a DPoP proof":
+    it "is read as text and refused when it is not":
+        expect(proof_with("한é".bytes())).to_start_with("ok ")
+        expect(proof_with([97u8, 0xE9u8])).to_equal("refused: malformed JWT: segment is not UTF-8 text")

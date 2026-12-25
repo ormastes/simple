@@ -4537,7 +4537,7 @@ impl Lowerer {
     fn optional_reference_payload_inner(&self, subject_ty: TypeId) -> Option<TypeId> {
         let inner = self.module.types.optional_inner(subject_ty)?;
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -4584,7 +4584,7 @@ impl Lowerer {
             return Some(inner);
         }
         match self.module.types.get(inner) {
-            Some(HirType::Array { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::String | HirType::Struct { .. } | HirType::Enum { .. }) => {
                 Some(inner)
             }
             _ => None,
@@ -7172,7 +7172,18 @@ impl Lowerer {
             }
 
             "before_each" => {
-                // For now, just execute the block inline (simplified)
+                // The block is lowered in place and so runs once, where it is
+                // written, and a failed expectation in it is cleared by the next
+                // example. Record it: the JIT run lane hands the spec to the
+                // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
+                // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
+                // The spec library registers its own env-gated hooks
+                // (`_dir_prevention_init` in `src/lib/**/spec.spl`); those are
+                // in every spec and are not the spec's, so they are not
+                // recorded.
+                if !self.in_spec_library_file() {
+                    crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
+                }
                 if !args.is_empty() {
                     let mut stmts = Vec::new();
                     self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
@@ -7184,12 +7195,21 @@ impl Lowerer {
             }
 
             "after_each" => {
-                // For now, skip after_each (simplified)
+                // Not lowered at all; see before_each.
+                if !self.in_spec_library_file() {
+                    crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
+                }
                 Ok(Some(vec![]))
             }
 
             _ => Ok(None),
         }
+    }
+
+    /// The file being lowered is the spec library itself.
+    fn in_spec_library_file(&self) -> bool {
+        let file = self.body_diagnostic_file().replace('\\', "/");
+        file.contains("src/lib/") && file.ends_with("/spec.spl")
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).
@@ -7645,6 +7665,36 @@ mod optional_bool_binding_tests {
             _ => None,
         }).expect("guard body returns the declared method result");
         assert_eq!(call.ty, TypeId::STRING, "custom Measure.len return signature is preserved");
+    }
+
+    // Bug: seed_if_val_dict_contains_key_bool_mistyped_2026-12-24 (shard
+    // doc/08_tracking/bug/db/). A Dict bound by `if val` from a call returning
+    // `Dict<K, V>?` must be typed as the Dict, so `contains_key` is a BOOL
+    // dict membership test (rt_contains -> raw bool), not an untyped
+    // `Option.contains_key` whose result printed as nil / a raw word.
+    #[test]
+    fn if_val_binds_dict_from_optional_call_and_contains_key_is_bool() {
+        let source = "fn some_dict() -> Dict<text, i64>?:\n    nil\n\nfn inspect() -> bool:\n    if val od = some_dict():\n        return od.contains_key(\"b\")\n    false\n";
+        let ast = Parser::new(source).parse().expect("optional dict call fixture parses");
+        let module = lower(&ast).expect("optional dict call fixture lowers");
+        let function = module.functions.iter().find(|function| function.name == "inspect")
+            .expect("inspect function exists");
+        let binding = function.locals.iter().find(|local| local.name == "od")
+            .expect("if-val binding exists");
+        assert!(
+            matches!(module.types.get(binding.ty), Some(crate::hir::types::HirType::Dict { .. })),
+            "if-val over Dict? call binds the Dict payload, got {:?}",
+            module.types.get(binding.ty)
+        );
+        let then_block = function.body.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::If { then_block, .. } => Some(then_block),
+            _ => None,
+        }).expect("optional payload must remain nested under its presence guard");
+        let call = then_block.iter().find_map(|stmt| match stmt {
+            crate::hir::types::HirStmt::Return(Some(expr)) => Some(expr),
+            _ => None,
+        }).expect("guard body returns contains_key");
+        assert_eq!(call.ty, TypeId::BOOL, "Dict.contains_key on the bound payload is a bool");
     }
 
     #[test]

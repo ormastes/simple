@@ -1,0 +1,35 @@
+# @req REQ-01
+# A program started by the CLI sees the words after its command: none is lost,
+# and the bare command prints help, not an error about its own name
+# (cli_run_file_drops_program_args_2026-12-24). The programs run as processes
+# of the binary that runs this spec.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.cli_util.{args_after_named_command}
+use app.io.cli_ops.{cli_current_exe_path}
+use app.io.mod.{process_run}
+
+fn entry_output(entry: text, words: [text]) -> text:
+    val (out, err, _code) = process_run(cli_current_exe_path(), ["src/app/cli/" + entry] + words)
+    out + err
+
+describe "the words after a command":
+    it "keeps the first word when the script path is already gone":
+        expect(args_after_named_command(["publish", "a.vsix"], "vscode_entry.spl", "vscode")).to_equal(["publish", "a.vsix"])
+        expect(args_after_named_command([], "vscode_entry.spl", "vscode")).to_equal([])
+        expect(args_after_named_command(["simple", "vscode_entry.spl", "build", "x.spl"], "vscode_entry.spl", "vscode")).to_equal(["build", "x.spl"])
+        expect(args_after_named_command(["simple", "vscode", "build"], "vscode_entry.spl", "vscode")).to_equal(["build"])
+
+    it "vscode and electron see their subcommand":
+        # Without a package, publish stops before it starts anything.
+        expect(entry_output("vscode_entry.spl", ["publish"])).to_contain("error: vscode publish requires a .vsix path")
+        expect(entry_output("electron_entry.spl", ["nosuch", "a"])).to_contain("error: unknown electron subcommand 'nosuch'")
+
+    it "a bare command that has help ends with 0":
+        # Here the dispatcher stops at its backend policy, so its two routes are
+        # read; the status is that of the program they start.
+        val dispatcher = file_read("src/app/cli/_CliMain/main_and_help.spl")
+        for command in ["release", "optimize"]:
+            expect(dispatcher).to_contain("cli_run_file(\"src/app/" + command + "/main.spl\", _cli_args_from(filtered_args, 1), ")
+        val (_o, _e, bare) = process_run(cli_current_exe_path(), ["src/app/release/main.spl"])
+        expect(bare as i64).to_equal(0)

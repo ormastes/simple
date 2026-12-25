@@ -31,6 +31,8 @@ use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_pri
 use app.io._CliCommands.bundled_source_path.{cli_installed_asset_root_v1}
 use app.io.cli_compile.{cli_compile, cli_native_build}
 use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.cli._CliMain.restriction_gate.{cli_command_line_restriction_v1}
+use app.cli._CliMain.unenforced_restriction.{cli_unenforced_restriction_error_v1}
 use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
     cli_run_verify,
     cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
@@ -58,7 +60,7 @@ use app.compiler_entrypoint.admission.{
     CompilerEntrypointAdmissionV1,
     compiler_entrypoint_admit_v1,
     compiler_entrypoint_inherited_admit_v1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1, compiler_source_authority_resolve_checkout_root_v1}
 use app.cli.standalone_run.{ordinary_standalone_run, run_ordinary_standalone}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.cli.bootstrap_internal_worker_routing.{
@@ -72,7 +74,7 @@ use app.cli.native_build_main.{run_native_build_worker}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
-use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_srcless_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
@@ -273,7 +275,7 @@ fn _cli_run_script_v1(script: text, args: [text], flags: GlobalFlags) -> i64:
     if plan.error != "":
         print_error(plan.error)
         return 1
-    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs, script_argv: true)
+    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs)
 
 fn _cli_args_from(args: [text], start_idx: i64) -> [text]:
     var tail: [text] = []
@@ -360,6 +362,13 @@ fn _cli_try_inherited_test_child_admit_v1(
     None
 
 fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepared_args: [text]) -> i64:
+    # Fail closed before any route can start a program: this binary enforces
+    # none of the seed's restriction options (unenforced_restriction.spl).
+    val restriction = cli_command_line_restriction_v1(
+        cli_clean_log_args(if has_prepared_args: prepared_args else: get_cli_args()))
+    if restriction != "":
+        _cli_eprint(cli_unenforced_restriction_error_v1(restriction))
+        return CLI_USAGE_ERROR_EXIT_CODE
     val selected_k1_policy = selected_k1_backend_policy_v1()
     # env_get is total (unset -> ""), so `??` never supplied this default: an
     # unset SIMPLE_KERNEL_K1_POLICY made every command of a correctly
@@ -492,6 +501,9 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
                 case Err(reason):
                     _cli_eprint("SCV-E-ADMISSION: " + reason)
                     return CLI_USAGE_ERROR_EXIT_CODE
+        match compiler_source_authority_resolve_checkout_root_v1():
+            case Ok(checkout): admission_roots = cli_srcless_admission_roots_v1(args, checkout, admission_roots)
+            case Err(_): pass
         val admission = if val reused = _cli_try_inherited_test_child_admit_v1(args, admission_roots):
             reused
         else:
@@ -745,7 +757,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "todo-gen"):
         return cli_run_todo_gen(filtered_args)
     elif str_eq(first, "bug-add"):
-        return cli_run_file("src/app/bug_add/main.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
+        return cli_run_file("src/app/bug_add/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "bug-gen"):
         return cli_run_file("src/app/bug_gen/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "bug-resolve"):
@@ -767,7 +779,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "plugin"):
         return cli_run_file("src/app/plugin/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "desugar"):
-        return cli_run_file("src/app/desugar/mod.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/desugar/mod.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "dashboard"):
         return run_dashboard(_cli_args_from(filtered_args, 1))
     elif str_eq(first, "agents"):
@@ -815,13 +827,13 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "perf"):
         return cli_run_file("src/app/perf/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "spy"):
-        return cli_run_file("src/app/spy/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off, script_argv: true)
+        return cli_run_file("src/app/spy/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "init"):
         return handle_init(filtered_args)
     elif str_eq(first, "add"):
         return cli_run_file("src/app/add/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "remove"):
-        return cli_run_file("src/app/remove/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/remove/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "pkg"):
         return cli_run_file("src/app/pkg/main.spl", filtered_args, flags.gc_log, flags.gc_off, true)
     elif str_eq(first, "spm"):
@@ -842,17 +854,17 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "release"):
         if filtered_args.len() > 1 and str_eq(filtered_args[1], "products"):
             return cli_run_file("src/app/release/product_inventory_cli.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
-        return cli_run_file("src/app/release/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/release/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "list"):
         return cli_run_file("src/app/list/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "tree"):
         return cli_run_file("src/app/tree/main.spl", filtered_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "cache"):
-        return cli_run_file("src/app/cache/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/cache/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "scv"):
         return cli_run_file("src/app/scv/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "env"):
-        return cli_run_file("src/app/env/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/env/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "run"):
         if standalone_run: return run_ordinary_standalone(args, flags.gc_off, flags.gc_log)
         return cli_handle_run(_cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
@@ -887,7 +899,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "theme-sync"):
         return optional_tool_dispatch_v1("theme-sync", _cli_args_from(filtered_args, 1))
     elif str_eq(first, "optimize"):
-        return cli_run_file("src/app/optimize/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/optimize/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     # ---------------------------------------------------------------------
     # Commands declared in src/app/cli/dispatch/table.spl that had no
     # executing branch (measured 2026-08-11: 24 unreachable table entries).

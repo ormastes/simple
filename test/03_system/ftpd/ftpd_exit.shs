@@ -13,6 +13,8 @@ export LC_ALL=C
 for tool in ftp busybox nc ss cksum perl python3; do
     command -v "$tool" >/dev/null || { echo "ERROR — nothing was checked (no $tool)"; exit 2; }
 done
+# nc ends only when its input has ended too: a caller may hold ours open.
+exec </dev/null
 bin=$1; work=$(mktemp -d /tmp/ftpd-exit-XXXXXX) || exit 2
 home="$work/home"; server=""; port=0; checked=0; failed=0; unclear=0; held=""
 cleanup() { [ -n "$server" ] && kill -9 "$server" 2>/dev/null; [ -n "$held" ] && kill $held 2>/dev/null; rm -rf "$work"; }
@@ -80,9 +82,12 @@ bad=0; for args in "--help" "serve --help" "serve -h --config $work/ftpd.sdn"; d
 done; item $bad "help that is asked for goes to stdout with 0" "$bad of 3 not"
 timeout 10 "$bin" >"$work/log" 2>"$work/err"; rc=$?
 [ $rc -eq 2 ] && [ ! -s "$work/log" ] && grep -q '^usage: ftpd' "$work/err"; item $? "a missing command explains itself on stderr" "rc=$rc"
-if unshare -r true 2>/dev/null; then
+# Root of a user namespace; some hosts allow one to podman only.
+for as in "unshare -r" "podman unshare" ""; do [ "$($as id -u 2>/dev/null)" = 0 ] && break; done
+if [ -n "$as" ]; then
     # Asked first: this configuration does not exist.
-    timeout 10 unshare -r "$bin" serve --config "$work/none.sdn" >"$work/log" 2>&1; rc=$?
+    # shellcheck disable=SC2086
+    timeout 10 $as "$bin" serve --config "$work/none.sdn" >"$work/log" 2>&1; rc=$?
     [ $rc -eq 3 ] && grep -q 'refused to run as root' "$work/log"; item $? "serve refuses to run as root" "$(head -1 "$work/log")"
 else echo "info not checked: serve as root (this host allows no user namespace)"; fi
 config; sed -i 's/127.0.0.1:0/0.0.0.0:0/' "$work/ftpd.sdn"
@@ -297,7 +302,11 @@ item $? "SIGTERM lets a running upload finish, then the server ends with 0" "ser
 # ---- the cost of a command does not depend on who else is connected
 # CPU time of the server per NOOP. One value moves by a factor of two on a busy
 # host, so: 20000 commands a value, without and with a crowd in turn, medians.
+# With fast and slow cores a change of core looks like a dearer command: the
+# server stays on one, the last of those that it may use.
 config "limits:" "  max_connections: 300" "  max_connections_per_peer: 300" "  preauth_deadline_ms: 300000"; start
+core=$(taskset -cp "$server" 2>/dev/null | sed -n 's/.*[^0-9]\([0-9][0-9]*\)$/\1/p')
+taskset -acp "${core:-none}" "$server" >/dev/null 2>&1 || core="any, not tied"
 cpu_ns() { cut -d' ' -f1 "/proc/$server/schedstat"; }
 cost() { # nanoseconds of server CPU per NOOP, one command at a time
     before=$(cpu_ns)
@@ -317,7 +326,7 @@ done
 # shellcheck disable=SC2086
 { m_alone=$(median $alone); m_beside=$(median $beside); }
 [ $opened -eq 5 ] && ! echo " $alone $beside " | grep -q ' 0 ' && [ $((m_beside * 2)) -le $((m_alone * 3)) ]
-item $? "a command costs the same beside 250 idle connections" "median $m_alone ns alone, $m_beside beside; alone $alone, beside$beside"; stop
+item $? "a command costs the same beside 250 idle connections" "core $core, median $m_alone ns alone, $m_beside beside; alone $alone, beside$beside"; stop
 
 # ---- limits of a transfer
 config "stall_timeout_ms: 2000" "max_upload_bytes: 1000000"; start; hold

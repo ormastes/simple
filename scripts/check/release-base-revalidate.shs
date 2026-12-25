@@ -1,0 +1,1219 @@
+#!/bin/sh
+# release-base-revalidate.shs — revalidate a release PR whose base moved while
+# the required job ran, instead of refusing it.
+#
+# The last step of the required job ("Refuse a stale release PR merge
+# candidate", .github/workflows/required-gates.yml) used to fail whenever the
+# live release tip differed from the first parent of the merge the job checked.
+# Jobs wait 25-60 minutes for a runner and a merge lands every few minutes, so
+# nearly every PR failed although every gate had passed. The rule the step
+# protects is unchanged: a verdict never vouches for a merge result that was
+# not checked. So when the tip moved, this script builds the merge result on
+# the LIVE tip and runs on that tree every gate whose verdict depends on the
+# base side; it does not wave the old verdict through.
+#
+# Per round (at most 2; the tip is read again after each round):
+#   1. fetch the live tip; complete the commit graph if the clone is shallow
+#      (a hidden merge base can produce a wrong clean merge, not only an error)
+#   2. the live tip must descend from the event base and from the previous
+#      round's tip (a rewound or rewritten release line is refused)
+#   3. git merge-tree --write-tree <live> <head>: any conflict or error refuses
+#   4. on the commit <merge tree, parents live + head>, with the gate programs
+#      taken from the LIVE tip (protected, descends from the event base; never
+#      from the PR):
+#        conflict-tree        check-no-conflict-tree-push.shs <live>..<m>
+#        conflict-markers     check-no-conflict-markers-push.shs <live>..<m>
+#                             (every file the merge changes against the live
+#                             tip, a superset of the files both sides changed)
+#        sdn-seals            check-sdn-crc32-sealed.shs --rev <m> (all seals)
+#        todo-db-ids          check-todo-db-ids.shs on <m>'s todo_db.sdn
+#        todo-seal-count      check-todo-seal-sidecar-count.shs --rev <m>
+#        bug-records          check-bug-records-not-truncated.shs <live> <m>
+#                             (only when the merge modifies or deletes a bug
+#                             record, the same scope as the seal step)
+#        merge-tree-size      check-tree-size-push.shs --merge-result <live> <m>
+#        stale-rewind         check-no-stale-snapshot-rewind.shs --range <live>..<m>
+#        traceability         trace-enforce-gate.shs --range <live>..<m>
+#                             (its policy is read from the base)
+#        guide-links          check-guide-links-and-fences.shs --range <live>..<m>
+#                             (link targets are resolved in the merged tree)
+#        tier-rows            the live tip's run-gate-tier.shs --tier local, with
+#                             --range <live>..<m> --ref <m> --base <live>, on
+#                             (a) every `range` and `ref` row of the live
+#                             tip's must_check_gates.sdn (the {base} delta
+#                             rows rt-dual, nil-option, net-access,
+#                             cache-formal; duplicate re-exports, row shape,
+#                             seal presence, runtime API regression,
+#                             added-line ratchets ...), and
+#                             (b) the `tree` rows listed in TREE_IDS below,
+#                             which can break only in the combination of the
+#                             PR with what landed after the event base.
+#                             It runs in a private worktree of <m>: a checkout
+#                             of the job's own sparse cone, with scripts/check,
+#                             scripts/lib and config/check of the live tip put
+#                             over it, and <m>'s own scripts handed to the
+#                             script-scanning checkers as data
+#                             (TRUSTED_GATE_CANDIDATE_DATA_ROOT), as the
+#                             trusted launcher does with base = live tip.
+#                             (scripts/bootstrap/stage2-build-input-app-dirs-
+#                             check.shs, the one listed program outside
+#                             scripts/check, is the live tip's copy as well.)
+#                             The manifest is read strictly: a row of a shape
+#                             this script does not know, or a TREE_IDS id that
+#                             is not exactly one local/tree row, refuses.
+#   Gates run in parallel: a round costs its slowest gate. Before round 1 the
+#   runner must reproduce GitHub's own merge: merge-tree(event base, head) has
+#   to equal the tree of the candidate.
+#
+# NOT re-run, stated plainly:
+#   - Selftests, fixture replays and checks of the event itself (history root,
+#     release-promotion admission, protected-bootstrap permission of the author
+#     head): they do not read the base side of the merge.
+#   - The other `tree` rows the local tier runs (the 89 other local rows
+#     on 2026-12-24),
+#     and the direct job steps that read the merged checkout (core-lib
+#     purity, select-language-reference-examples --check-all ...). They read
+#     a checkout of the merge and after a revalidation they have been judged
+#     on merge(event base, head) only; a defect one of them would find only
+#     in the combination with the base move passes. The fourteen in TREE_IDS (push-private-import-baseline runs without
+#     the empty attribute source: its own controls set attributes)
+#     are the ones known to break that way; adding a row is one id there.
+#     After landing, release-seals.yml audits the seals of every published
+#     commit; no required check re-judges the `tree` rows on the landed tree.
+#   - A TREE_IDS row that already FAILs on the live base alone (same
+#     programs, same cone; exit 1, FAIL as the last line, no "nothing was
+#     checked" in its log) is not
+#     blamed on the PR: it is named in the verdict as not judged. A
+#     break the PR adds to a row that is red on the base is therefore not
+#     seen. Only those rows are re-run on the base, and only after they
+#     failed on the merge; every other failed gate or row refuses.
+#   - A merge that changes config/check/bootstrap_protected_scripts* against
+#     the live tip is refused: the launcher's permission check for that data
+#     is not reproduced here.
+#   - A tier row whose baseline lives in scripts/check or config/check is
+#     judged against the live tip's copy, with the exceptions of the job's
+#     first pass and no others: the live tip's run-trusted-base-gate.shs
+#     (--overlay-baselines) installs <m>'s private-import baseline (its checker
+#     refuses an added row) and drops the rows <m> removed from the
+#     SHRINK_ONLY_BASELINES named there; a row the PR adds is never installed.
+#     A PR that shrinks any other such baseline is judged as in the first pass.
+#
+# Fail closed: a failed ls-remote, fetch or merge-tree, a missing object or
+# gate program, a clone that is still shallow, a conflict, a written file that
+# is not byte for byte its blob, any gate exit other than 0 (including
+# "nothing was checked") and exit 0 without a verdict line refuse with the same message
+# the step always printed. Nothing is skipped for being slow.
+#
+# Usage:
+#   release-base-revalidate.shs --release-ref <branch> --event-base <sha> \
+#       --candidate <merge sha> [--remote origin]
+#   release-base-revalidate.shs --selftest
+# Verdict (last line of stdout on success):
+#   PASS — release base unchanged: candidate <m> was validated on base <sha>
+#   PASS — release base revalidated: merge of head <h> onto live base <sha> ...
+#     (... passed <n> gate(s) in round <r>; the job checked base <b>
+#      [; not judged, already red on that base: <ids>])
+# Exit: 0 pass, 1 refused.
+
+set -u
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+GIT_NO_REPLACE_OBJECTS=1
+GIT_TERMINAL_PROMPT=0
+export GIT_NO_REPLACE_OBJECTS GIT_TERMINAL_PROMPT
+
+STALE_MSG='Release base changed during validation. Sync the PR and validate the new merge tree.'
+MAX_ROUNDS=2
+REMOTE=origin
+# The `tree` rows re-run on a checkout of the new merge: manifest ids, one
+# explicit list. Each must be exactly one `tree` row the local tier runs
+# (`local`, or blocking `push`) in the live tip's manifest, or the round is
+# refused.
+TREE_IDS="local-render-single-owner local-shs-host-constructs local-module-file-dir-ambiguity local-torch-dyn-facade-lexical-owner local-silent-default-baseline local-host-shs-standalone-copy local-cli-help-surface-codegen local-bootstrap-unified-scripts-contract local-stage2-build-input-app-dirs local-runtime-link-completeness local-no-global-git-config-write push-stage2-parent-runtime-inheritance push-stage2-parent-runtime-launcher push-private-import-baseline"
+RV_WT2=""
+RED_ROWS=""
+WORK=""
+
+say() { echo "release-base-revalidate: $*"; }
+
+refuse() {
+    say "FAIL — $*"
+    echo "$STALE_MSG"
+    exit 1
+}
+
+is_sha() {
+    case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#1}" -eq 40 ] || [ "${#1}" -eq 64 ]
+}
+
+# ls_remote_tip <branch>: the live tip of refs/heads/<branch>, exactly one sha.
+ls_remote_tip() {
+    lt_out=$(timeout 60 git ls-remote --exit-code --refs "$REMOTE" "refs/heads/$1") || return 1
+    [ "$(printf '%s\n' "$lt_out" | wc -l | tr -d ' ')" = 1 ] || return 1
+    lt_sha=$(printf '%s\n' "$lt_out" | cut -f1)
+    is_sha "$lt_sha" || return 1
+    printf '%s\n' "$lt_sha"
+}
+
+# The selftest replaces read_live to move the fixture remote between rounds.
+read_live() { ls_remote_tip "$1"; }
+
+# fetch_history <live> <head> <event-base>: the live tip's commits, and a
+# complete commit graph. A shallow clone is completed with commit objects only
+# (--filter=tree:0, as pr-range-exact-fetch.shs does; the caller then fetches
+# the tip's trees in one request). A complete clone negotiates normally and
+# receives the new commits with their trees.
+fetch_history() {
+    fh_shallow=$(git rev-parse --is-shallow-repository) || return 1
+    case "$fh_shallow" in
+        true)
+            timeout 120 git fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
+                --filter=tree:0 --unshallow "$REMOTE" "$1" "$2" "$3" || return 1 ;;
+        false)
+            timeout 120 git fetch --no-tags --no-recurse-submodules --quiet --no-write-fetch-head \
+                --filter=blob:none "$REMOTE" "$1" || return 1 ;;
+        *) return 1 ;;
+    esac
+    [ "$(git rev-parse --is-shallow-repository)" = false ] || return 1
+    [ "$(GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet --end-of-options "$1^{commit}")" = "$1" ]
+}
+
+# fetch_objects <list file>: one batched fetch of the listed objects that are
+# not in the clone yet (a blob-less clone would fetch them one request each).
+fetch_objects() {
+    [ -s "$1" ] || return 0
+    git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$1.all" || return 1
+    sort -u "$1.all" > "$1.have"
+    sort -u "$1" > "$1.want"
+    comm -23 "$1.want" "$1.have" > "$1.missing"
+    [ -s "$1.missing" ] || return 0
+    timeout 120 git -c fetch.negotiationAlgorithm=noop fetch "$REMOTE" --no-tags --no-write-fetch-head \
+        --recurse-submodules=no --filter=blob:none --quiet --stdin < "$1.missing"
+}
+
+# merge_tree <ours> <theirs>: prints the merged tree. Returns 1 on a conflict,
+# 2 on any error. The exit status of git is read directly.
+merge_tree() {
+    mt_out=$(git merge-tree --write-tree --name-only --no-messages "$1" "$2" 2>"$WORK/merge-tree.err")
+    mt_rc=$?
+    mt_tree=$(printf '%s\n' "$mt_out" | sed -n '1p')
+    if [ "$mt_rc" -eq 1 ] && is_sha "$mt_tree"; then
+        printf '%s\n' "$mt_out" | sed '1d' > "$WORK/merge-tree.conflicts"
+        return 1
+    fi
+    [ "$mt_rc" -eq 0 ] && is_sha "$mt_tree" || return 2
+    [ "$(git cat-file -t "$mt_tree" 2>/dev/null)" = tree ] || return 2
+    printf '%s\n' "$mt_tree"
+}
+
+GATES_RUN=0
+RV_WT=""
+
+# drop_worktree: remove the round's private worktree, if any.
+drop_worktree() {
+    for dw_d in "$RV_WT" "$RV_WT2"; do
+        [ -n "$dw_d" ] || continue
+        git worktree remove --force "$dw_d" >/dev/null 2>&1
+        rm -rf "$dw_d" "$dw_d.data"
+    done
+    [ -z "$RV_WT$RV_WT2" ] || git worktree prune >/dev/null 2>&1
+    RV_WT=""
+    RV_WT2=""
+}
+
+# materialise <dir> <commit>: a private worktree of <commit> (git worktree add
+# copies the clone's sparse patterns, so it is the job's own cone), the gate
+# programs and policy of the LIVE tip (scripts/check, scripts/lib,
+# config/check) put over it, and <dir>.data = <commit>'s own scripts as inert
+# data for the checkers that scan scripts (TRUSTED_GATE_CANDIDATE_DATA_ROOT,
+# the trusted launcher's contract with base = live tip). Through the
+# worktree's index: git archive fetches every blob of the tree in a blob-less
+# clone (150,376 objects and 70 s measured).
+materialise() {
+    ma_d=$1 ma_c=$2
+    # Files are written as their raw blobs (GIT_ATTR_SOURCE, set by
+    # revalidate) and every regular file is then compared with its blob id.
+    is_sha "${GIT_ATTR_SOURCE:-}" || return 1
+    git worktree add --no-checkout --quiet --detach "$ma_d" "$ma_c" || return 1
+    git -C "$ma_d" -c core.autocrlf=false reset --hard --quiet || return 1
+    # Every file the index lists for this cone was written, and there is one.
+    git -C "$ma_d" -c core.quotePath=false ls-files -t --stage > "$WORK/tree.idx" || return 1
+    awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
+        m[4] != "0" { bad = 1; next }
+        m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print m[3] "\t" p }
+        END { exit bad }' "$WORK/tree.idx" > "$WORK/tree.list" || return 1
+    verify_raw "$ma_d" "$WORK/tree.list" || return 1
+    awk -F'\t' '$2 ~ /^scripts\/.*\.(shs|sh|spl)$/ || $2 ~ /^config\/.*\.shs$/' "$WORK/tree.list" > "$WORK/data.list"
+    [ -s "$WORK/data.list" ] || return 1
+    cut -f2- "$WORK/data.list" | git -C "$ma_d" -c core.autocrlf=false \
+        checkout-index --prefix="$ma_d.data/" --stdin || return 1
+    verify_raw "$ma_d.data" "$WORK/data.list" || return 1
+    for ma_dir in scripts scripts/bootstrap config; do
+        [ ! -L "$ma_d/$ma_dir" ] || return 1
+    done
+    for ma_dir in scripts/check scripts/lib config/check; do
+        rm -rf "$ma_d/$ma_dir"
+        [ "$ma_dir" != scripts/lib ] || git cat-file -e "$RV_LIVE:$ma_dir" 2>/dev/null || continue
+        git ls-tree -r "$RV_LIVE:$ma_dir" > "$WORK/prog.idx" || return 1
+        awk '{ p = $0; sub(/^[^\t]*\t/, "", p) }
+            $2 != "blob" || ($1 != "100644" && $1 != "100755") { bad = 1; next }
+            { print $3 "\t" p }
+            END { exit bad }' "$WORK/prog.idx" > "$WORK/prog.list" || return 1
+        mkdir -p "$ma_d/$ma_dir" &&
+            GIT_INDEX_FILE="$WORK/gates.index" git read-tree "$RV_LIVE:$ma_dir" &&
+            GIT_INDEX_FILE="$WORK/gates.index" git -c core.autocrlf=false \
+                checkout-index -a -f --prefix="$ma_d/$ma_dir/" || return 1
+        verify_raw "$ma_d/$ma_dir" "$WORK/prog.list" || return 1
+    done
+    # The rows <commit> removed from the ratchet baselines, by the live tip's
+    # own launcher: the same list and rules as the job's first pass.
+    sh "$ma_d/scripts/check/run-trusted-base-gate.shs" --overlay-baselines "$ma_d" --base "$RV_LIVE" || return 1
+    # The one TREE_IDS row whose program lives outside scripts/check: the
+    # live tip's copy too, never the PR's (absent there: the row fails).
+    ma_f=scripts/bootstrap/stage2-build-input-app-dirs-check.shs
+    rm -f "$ma_d/$ma_f"
+    ! git cat-file -e "$RV_LIVE:$ma_f" 2>/dev/null || { mkdir -p "$ma_d/scripts/bootstrap" && git cat-file blob "$RV_LIVE:$ma_f" > "$ma_d/$ma_f"; } || return 1
+}
+
+# verify_raw <dir> <list of "blob id<TAB>path">: every listed file under <dir>
+# holds exactly the bytes of its blob, and the list is not empty.
+verify_raw() {
+    [ -s "$2" ] || return 1
+    cut -f1 "$2" > "$WORK/raw.want"
+    cut -f2- "$2" | awk -v d="$1" '{ print d "/" $0 }' | git hash-object --no-filters --stdin-paths > "$WORK/raw.have" 2>/dev/null || return 1
+    cmp -s "$WORK/raw.want" "$WORK/raw.have"
+}
+
+# select_rows <manifest> <out>: the rows this script runs. Every line must be
+# a comment, the table header or a row of a known shape; a row of any other
+# shape is an error, never dropped (a new tier or mode on the release line
+# refuses moved-base PRs until this script learns it). Kept: every `range`
+# and `ref` row, and the TREE_IDS rows, each exactly once as local/tree.
+select_rows() {
+    awk -v ids="$TREE_IDS" '
+        BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+        /^[[:space:]]*$/ { next }
+        /^[[:space:]]*#/ || /^must_check_gates \|/ { print; next }
+        {
+            if ($0 !~ /^[[:space:]]+[A-Za-z0-9_-]+, (local|push|ci|pr|bootstrap), (true|false), (tree|range|ref|automated|external-receipt|receipt|todo), "/) {
+                printf "manifest line %d has a row shape this script does not know: %s\n", NR, $0 > "/dev/stderr"
+                bad = 1
+                next
+            }
+            split($0, f, ", ")
+            id = f[1]
+            sub(/^[[:space:]]+/, "", id)
+            if (id in want) {
+                seen[id]++
+                if (f[4] != "tree" || (f[2] != "local" && (f[2] != "push" || f[3] != "true"))) {
+                    printf "manifest row %s is %s/%s/%s, not a tree row of the local tier\n", id, f[2], f[3], f[4] > "/dev/stderr"
+                    bad = 1
+                }
+                # This row checks its own bytes with attributes of its own.
+                if (id == "push-private-import-baseline") sub(/, "sh /, ", \"env -u GIT_ATTR_SOURCE sh ")
+                print
+                next
+            }
+            if (f[4] == "range" || f[4] == "ref") print
+        }
+        END {
+            for (i = 1; i <= n; i++) if (seen[a[i]] != 1) {
+                printf "manifest has %d row(s) with id %s, wanted exactly 1\n", seen[a[i]], a[i] > "/dev/stderr"
+                bad = 1
+            }
+            exit bad
+        }' "$1" > "$2"
+}
+
+# tier_commit_rows <private worktree> <range>: the live tip's tier runner on
+# the commit-reading rows, with the endpoints the job itself would pass.
+# tier_rows <private worktree> <manifest> <results>: the live tip's runner.
+tier_rows() {
+    ( cd "$1" || exit 2
+      TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" \
+        sh scripts/check/run-gate-tier.shs --tier local --range "$RV_LIVE..$RV_MERGE" --ref "$RV_MERGE" \
+        --base "$RV_LIVE" --manifest-file "$2" --results "$3" --jobs 8 --budget 240 )
+}
+
+# row_plain_fail <worktree> <id> <label>: run the row's command there; true
+# only for exit 1 with a FAIL verdict as the last line. Sets ROW_SAYS.
+row_plain_fail() {
+    rp_cmd=$(sed -n "s/^[[:space:]]*$2, [a-z]*, [a-z]*, tree, \"\([^\"]*\)\", .*/\1/p" "$WORK/base.manifest")
+    [ -n "$rp_cmd" ] || refuse "cannot read the command of row $2"
+    rp_rc=0
+    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout 240 sh -c "$rp_cmd" ) \
+        > "$WORK/$3.$2.log" 2>&1 </dev/null || rp_rc=$?
+    rp_last=$(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/$3.$2.log")
+    ROW_SAYS="exit $rp_rc, $rp_last"
+    [ "$rp_rc" -eq 1 ] && ! grep -q 'nothing was checked' "$WORK/$3.$2.log" &&
+        printf '%s\n' "$rp_last" | grep -Eq '^([A-Za-z0-9_.-]+: )?FAIL( |$)'
+}
+
+# excuse_red_rows: the tier answered FAIL. A failed row is not blamed on the
+# PR only when it is one of TREE_IDS and plainly FAILs on the live base alone
+# too (same programs, same cone); "nothing was checked", a timeout or any
+# other row refuses. Such a row is named in the verdict as not judged: a
+# break the PR adds to a row that is already red on the base is not seen.
+excuse_red_rows() {
+    er_failed=$(awk '$2 != "pass" { print $1 }' "$WORK/tier.results" 2>/dev/null | tr '\n' ' ')
+    [ -n "$er_failed" ] || refuse "gate tier-rows(exit 1) failed on the merge with live base $RV_LIVE and named no row"
+    : > "$WORK/base.manifest"
+    grep -E '^[[:space:]]*#|^must_check_gates \|' "$WORK/tier.manifest" >> "$WORK/base.manifest"
+    for er_id in $er_failed; do
+        case " $TREE_IDS " in
+            *" $er_id "*) grep -E "^[[:space:]]+$er_id, " "$WORK/tier.manifest" >> "$WORK/base.manifest" ;;
+            *) refuse "gate tier-rows(exit 1) failed on the merge with live base $RV_LIVE: row $er_id" ;;
+        esac
+    done
+    RV_WT2="$WORK/base.$RV_LIVE"
+    materialise "$RV_WT2" "$RV_LIVE" ||
+        refuse "row(s) $er_failed failed on the merge and live base $RV_LIVE could not be checked out to judge them alone"
+    er_blamed=""
+    for er_id in $er_failed; do
+        # Excused only when the row plainly FAILs on the merge AND on the
+        # base alone: exit 1 with a FAIL verdict as the last line. Exit 2,
+        # 126, 127, a signal, a timeout or "nothing was checked" on either
+        # side is not a verdict.
+        row_plain_fail "$RV_WT" "$er_id" merge ||
+            refuse "tree row $er_id did not plainly FAIL on the merge with live base $RV_LIVE: $ROW_SAYS"
+        if row_plain_fail "$RV_WT2" "$er_id" base; then
+            RED_ROWS="$RED_ROWS $er_id"
+        else
+            say "  row $er_id on live base $RV_LIVE alone: $ROW_SAYS"
+            er_blamed="$er_blamed $er_id"
+        fi
+    done
+    [ -z "$er_blamed" ] ||
+        refuse "tree row(s)$er_blamed failed on the merge with live base $RV_LIVE and did not plainly FAIL on that base alone"
+    say "  NOTE — tree row(s)$RED_ROWS already FAIL on live base $RV_LIVE itself: not judged for this PR"
+}
+
+# start_gate <name> <command...>: run one gate in the background, inside the
+# round's private worktree (the conflict guards refuse to report on a
+# repository other than the one their own file lives in). Gates only read
+# committed content, so a round costs its slowest gate, not their sum.
+start_gate() {
+    sg_name=$1
+    shift
+    (
+        cd "$RV_WT" || exit 2
+        sg_t0=$(date +%s)
+        "$@"
+        sg_rc=$?
+        echo "$(( $(date +%s) - sg_t0 ))" > "$WORK/gate.$sg_name.secs"
+        exit "$sg_rc"
+    ) > "$WORK/gate.$sg_name.log" 2>&1 </dev/null &
+    echo "$sg_name $!" >> "$WORK/gate.pids"
+}
+
+# wait_gates: every started gate must exit 0. The exit status of each gate is
+# read directly from wait; all are reaped before a refusal.
+wait_gates() {
+    wg_bad=""
+    wg_tier=""
+    while read -r wg_name wg_pid; do
+        wait "$wg_pid"
+        wg_rc=$?
+        if [ "$wg_rc" -ne 0 ]; then
+            cat "$WORK/gate.$wg_name.log"
+            say "  gate $wg_name: exit $wg_rc"
+            if [ "$wg_name" = tier-rows ] && [ "$wg_rc" -eq 1 ]; then
+                wg_tier=" tier-rows(exit 1)"
+                continue
+            fi
+            wg_bad="$wg_bad $wg_name(exit $wg_rc)"
+            continue
+        fi
+        # Exit 0 without a verdict line is not a pass.
+        wg_last=$(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/gate.$wg_name.log")
+        if ! printf '%s\n' "$wg_last" | grep -Eq '^([A-Za-z0-9_.-]+: )?(PASS|fast-path skip)([ :]|$)'; then
+            cat "$WORK/gate.$wg_name.log"
+            say "  gate $wg_name: exit 0 without a verdict line"
+            wg_bad="$wg_bad $wg_name(no verdict)"
+            continue
+        fi
+        say "  gate $wg_name ($(cat "$WORK/gate.$wg_name.secs" 2>/dev/null)s): $wg_last"
+        GATES_RUN=$((GATES_RUN + 1))
+    done < "$WORK/gate.pids"
+    [ -z "$wg_bad" ] || refuse "gate$wg_bad$wg_tier failed on the merge with live base $RV_LIVE"
+    [ -z "$wg_tier" ] || { excuse_red_rows; GATES_RUN=$((GATES_RUN + 1)); }
+}
+
+# validate_round <prev tip> <live> <head> <event-base> <candidate>: sets
+# RV_MERGE and RV_TREE. A non-empty <candidate> (round 1) is first reproduced.
+validate_round() {
+    vr_prev=$1 RV_LIVE=$2 vr_head=$3 vr_base=$4 vr_cand=$5
+    vr_t0=$(date +%s)
+    vr_laps=""
+    lap() { vr_laps="$vr_laps $1=$(( $(date +%s) - vr_t0 ))s"; }
+
+    fetch_history "$RV_LIVE" "$vr_head" "$vr_base" ||
+        refuse "could not fetch live tip $RV_LIVE with a complete commit graph"
+    lap history
+    for vr_old in "$vr_base" "$vr_prev"; do
+        GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$vr_old" "$RV_LIVE" 2>/dev/null ||
+            refuse "live tip $RV_LIVE does not descend from $vr_old (release line rewound or rewritten)"
+    done
+    [ -n "$(GIT_NO_LAZY_FETCH=1 git merge-base "$RV_LIVE" "$vr_head" 2>/dev/null)" ] ||
+        refuse "no merge base of live tip $RV_LIVE and head $vr_head"
+    if [ -n "$vr_cand" ]; then
+        # History is complete now: prove this runner reproduces the merge
+        # GitHub made and the job checked before trusting a merge it makes.
+        vr_rc=0
+        vr_tree0=$(merge_tree "$vr_base" "$vr_head") || vr_rc=$?
+        [ "$vr_rc" -eq 0 ] || refuse "cannot reproduce the checked merge of $vr_head onto $vr_base (merge-tree exit $vr_rc)"
+        [ "$vr_tree0" = "$(git rev-parse --verify --quiet "$vr_cand^{tree}")" ] ||
+            refuse "merge-tree of $vr_head onto $vr_base gives $vr_tree0, not the tree of candidate $vr_cand"
+        lap reproduced
+    fi
+
+    # All trees of the live tip in one request when the clone lacks them (a
+    # commit-only fetch brings none, and git would then fetch them one by
+    # one). The tree id is read from the commit: peeling it would fetch it.
+    vr_live_tree=$(git cat-file commit "$RV_LIVE" | sed -n '1s/^tree //p')
+    is_sha "$vr_live_tree" || refuse "cannot name the tree of live tip $RV_LIVE"
+    if ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$vr_live_tree" 2>/dev/null; then
+        printf '%s\n' "$vr_live_tree" > "$WORK/trees"
+        fetch_objects "$WORK/trees" || refuse "could not fetch the trees of live tip $RV_LIVE"
+    fi
+
+    lap trees
+    vr_rc=0
+    RV_TREE=$(merge_tree "$RV_LIVE" "$vr_head") || vr_rc=$?
+    if [ "$vr_rc" -eq 1 ]; then
+        say "conflicting paths:"
+        sed 's/^/    /' "$WORK/merge-tree.conflicts"
+        refuse "head $vr_head conflicts with live base $RV_LIVE"
+    fi
+    [ "$vr_rc" -eq 0 ] || { cat "$WORK/merge-tree.err"; refuse "git merge-tree failed for live base $RV_LIVE and head $vr_head"; }
+    RV_MERGE=$(printf 'revalidation merge of %s onto %s\n' "$vr_head" "$RV_LIVE" |
+        GIT_AUTHOR_NAME=release-base-revalidate GIT_AUTHOR_EMAIL=revalidate@invalid \
+        GIT_COMMITTER_NAME=release-base-revalidate GIT_COMMITTER_EMAIL=revalidate@invalid \
+        git commit-tree "$RV_TREE" -p "$RV_LIVE" -p "$vr_head") && is_sha "$RV_MERGE" ||
+        refuse "could not record the merge of $vr_head onto $RV_LIVE"
+
+    lap merged
+    # Blobs the gates read: the gate programs at the live tip, every seal and
+    # sealed file of the merge, what the merge changes against the tip, and
+    # what it changes against the candidate the job checked out (the rest of
+    # the cone is already local; the checkout fetches any remainder at once).
+    {
+        git ls-tree -r "$RV_LIVE" -- scripts/check scripts/lib config/check | awk '$2 == "blob" { print $3 }'
+        git ls-tree -r "$RV_MERGE" | awk '$2 == "blob" && $0 ~ /\.(sdn|csm)$/ { print $3 }'
+        git diff --raw --no-abbrev --no-renames "$RV_LIVE" "$RV_MERGE" | awk '$2 != "160000" && $4 !~ /^0+$/ { print $4 }'
+        git diff --raw --no-abbrev --no-renames "$RV_CAND" "$RV_MERGE" | awk '$2 != "160000" && $4 !~ /^0+$/ { print $4 }'
+    } > "$WORK/blobs" || refuse "could not list the objects of the merge with live base $RV_LIVE"
+    fetch_objects "$WORK/blobs" || refuse "could not fetch the objects of the merge with live base $RV_LIVE"
+
+    lap objects
+    # The protected bootstrap manifest is policy the trusted launcher takes
+    # from the candidate only after its permission check; that check is not
+    # reproduced here, so a merge that changes it against the live tip is
+    # refused rather than judged with the wrong manifest.
+    git diff --quiet "$RV_LIVE" "$RV_MERGE" -- ':(top,glob)config/check/bootstrap_protected_scripts*' ||
+        refuse "the merge changes config/check/bootstrap_protected_scripts* against live base $RV_LIVE; its permission check is not re-run here"
+    drop_worktree
+    RED_ROWS=""
+    vr_g="$WORK/gates.$RV_LIVE"
+    RV_WT=$vr_g
+    materialise "$vr_g" "$RV_MERGE" ||
+        refuse "could not check out the merge with live base $RV_LIVE into a private worktree"
+    vr_c="$vr_g/scripts/check"
+    for vr_f in check-no-conflict-tree-push.shs check-no-conflict-markers-push.shs \
+            check-sdn-crc32-sealed.shs check-todo-db-ids.shs check-todo-seal-sidecar-count.shs \
+            check-bug-records-not-truncated.shs check-tree-size-push.shs \
+            check-no-stale-snapshot-rewind.shs trace-enforce-gate.shs check-guide-links-and-fences.shs \
+            run-gate-tier.shs; do
+        [ -s "$vr_c/$vr_f" ] || refuse "live base $RV_LIVE has no gate program scripts/check/$vr_f"
+    done
+    select_rows "$vr_g/config/check/must_check_gates.sdn" "$WORK/tier.manifest" 2> "$WORK/rows.err" || {
+        cat "$WORK/rows.err"
+        refuse "config/check/must_check_gates.sdn of live base $RV_LIVE: $(sed -n '1p' "$WORK/rows.err")"
+    }
+    grep -Eq ', (range|ref), ' "$WORK/tier.manifest" ||
+        refuse "live base $RV_LIVE has no range or ref row in config/check/must_check_gates.sdn"
+
+    lap programs
+    git show "$RV_MERGE:doc/08_tracking/todo/todo_db.sdn" > "$WORK/todo_db.sdn" 2>/dev/null && [ -s "$WORK/todo_db.sdn" ] ||
+        refuse "cannot read doc/08_tracking/todo/todo_db.sdn of the merge with live base $RV_LIVE"
+    # Same scope as the seal step: this gate answers "nothing was checked" for
+    # a merge that modifies or deletes no bug record.
+    vr_bugs=$(git diff --no-renames --diff-filter=MDT --name-only "$RV_LIVE" "$RV_MERGE" -- ':(top,glob)doc/08_tracking/bug/**/*.md') ||
+        refuse "could not list the bug records the merge changes"
+    say "  merge $RV_MERGE (tree $RV_TREE) built; elapsed:$vr_laps"
+    vr_range="$RV_LIVE..$RV_MERGE"
+    : > "$WORK/gate.pids"
+    start_gate conflict-tree sh "$vr_c/check-no-conflict-tree-push.shs" "$vr_range"
+    start_gate conflict-markers sh "$vr_c/check-no-conflict-markers-push.shs" "$vr_range"
+    start_gate sdn-seals sh "$vr_c/check-sdn-crc32-sealed.shs" --root "$vr_g" --rev "$RV_MERGE"
+    start_gate todo-db-ids sh "$vr_c/check-todo-db-ids.shs" "$WORK/todo_db.sdn"
+    start_gate todo-seal-count sh "$vr_c/check-todo-seal-sidecar-count.shs" --rev "$RV_MERGE"
+    vr_bug_gate=0
+    if [ -n "$vr_bugs" ]; then
+        vr_bug_gate=1
+        start_gate bug-records sh "$vr_c/check-bug-records-not-truncated.shs" "$RV_LIVE" "$RV_MERGE"
+    fi
+    start_gate merge-tree-size sh "$vr_c/check-tree-size-push.shs" --merge-result "$RV_LIVE" "$RV_MERGE"
+    start_gate stale-rewind sh "$vr_c/check-no-stale-snapshot-rewind.shs" --range "$vr_range"
+    start_gate traceability sh "$vr_c/trace-enforce-gate.shs" --range "$vr_range"
+    start_gate guide-links sh "$vr_c/check-guide-links-and-fences.shs" --range "$vr_range"
+    start_gate tier-rows tier_rows "$vr_g" "$WORK/tier.manifest" "$WORK/tier.results"
+    wait_gates
+    [ "$vr_bug_gate" -eq 1 ] || say "  gate bug-records: not applicable, the merge modifies or deletes no bug record"
+    drop_worktree
+    rm -f "$WORK/gates.index"
+}
+
+# revalidate <release branch> <event base> <candidate merge>; exits 0 or 1.
+revalidate() {
+    rv_ref=$1 rv_base=$2 rv_cand=$3
+
+    command -v timeout >/dev/null 2>&1 || refuse "timeout(1) is not available"
+    git check-ref-format "refs/heads/$rv_ref" || refuse "invalid release ref $rv_ref"
+    is_sha "$rv_base" && is_sha "$rv_cand" || refuse "the event base and the candidate must be full commit shas"
+    rv_top=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$rv_top" || refuse "not inside a git work tree"
+    WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-base-revalidate.XXXXXX") || refuse "cannot create a scratch directory"
+    trap 'drop_worktree; rm -rf "$WORK"' EXIT
+
+    RV_CAND=$rv_cand
+    # Every git command of this run, and of the gates it starts, reads
+    # attributes from an empty tree: none from the checkout, the index or a
+    # commit under test. Merges are plain three-way text merges.
+    GIT_ATTR_SOURCE=$(git mktree </dev/null) && is_sha "$GIT_ATTR_SOURCE" || refuse "cannot write the empty tree"
+    export GIT_ATTR_SOURCE
+    rv_parents=$(git cat-file commit "$rv_cand" 2>/dev/null | sed -n '/^$/q; s/^parent //p')
+    [ "$(printf '%s\n' "$rv_parents" | wc -l | tr -d ' ')" = 2 ] || refuse "candidate $rv_cand is not a two-parent merge"
+    rv_checked=$(printf '%s\n' "$rv_parents" | sed -n '1p')
+    rv_head=$(printf '%s\n' "$rv_parents" | sed -n '2p')
+    [ "$rv_checked" = "$rv_base" ] || refuse "candidate $rv_cand was merged on $rv_checked, not on the event base $rv_base"
+    is_sha "$rv_head" || refuse "candidate $rv_cand has no head parent"
+
+    rv_live=$(read_live "$rv_ref") || refuse "could not read the live tip of $rv_ref"
+    if [ "$rv_live" = "$rv_base" ]; then
+        say "PASS — release base unchanged: candidate $rv_cand was validated on base $rv_base"
+        exit 0
+    fi
+    say "live tip of $rv_ref is $rv_live, the job checked base $rv_base; revalidating head $rv_head"
+
+    rv_prev=$rv_base
+    rv_round=1
+    while [ "$rv_round" -le "$MAX_ROUNDS" ]; do
+        say "round $rv_round of $MAX_ROUNDS: live base $rv_live"
+        GATES_RUN=0
+        rv_calibrate=""
+        [ "$rv_round" -ne 1 ] || rv_calibrate=$rv_cand
+        validate_round "$rv_prev" "$rv_live" "$rv_head" "$rv_base" "$rv_calibrate"
+        rv_again=$(read_live "$rv_ref") || refuse "could not read the live tip of $rv_ref after round $rv_round"
+        if [ "$rv_again" = "$rv_live" ]; then
+            say "not re-run: the other tree rows of the local tier, which were judged on merge(event base, head) only"
+            say "PASS — release base revalidated: merge of head $rv_head onto live base $rv_live (tree $RV_TREE) passed $GATES_RUN gate(s) in round $rv_round; the job checked base $rv_base${RED_ROWS:+; not judged, already red on that base:$RED_ROWS}"
+            exit 0
+        fi
+        say "live tip moved again during round $rv_round: $rv_live -> $rv_again"
+        rv_prev=$rv_live
+        rv_live=$rv_again
+        rv_round=$((rv_round + 1))
+    done
+    refuse "live tip of $rv_ref moved during each of $MAX_ROUNDS revalidation round(s)"
+}
+
+# ---------------------------------------------------------------------------
+# Selftest: scratch repositories with a file:// remote. Every gate except the
+# seal checker is a stub committed on the fixture's release line (the script
+# reads gate programs from the live tip); a stub records its call and fails
+# when the commit it is given carries trip/<gate> (or, for a file argument,
+# the line trip:<gate>). The real seal checker runs in the two seal cases.
+# ---------------------------------------------------------------------------
+ST_GATES="check-no-conflict-tree-push.shs check-no-conflict-markers-push.shs check-sdn-crc32-sealed.shs check-todo-db-ids.shs check-todo-seal-sidecar-count.shs check-bug-records-not-truncated.shs check-tree-size-push.shs check-no-stale-snapshot-rewind.shs trace-enforce-gate.shs check-guide-links-and-fences.shs"
+
+ST_TIER="tier-range-row.shs tier-ref-row.shs"
+
+st_git() { git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"; }
+
+# st_fixture <dir>: origin.git with release/fixture, a peer clone to move it,
+# and a work clone holding base + PR head + the candidate merge.
+st_fixture() {
+    st_d=$1
+    rm -rf "$st_d"
+    mkdir -p "$st_d" || return 1
+    git init -q --bare "$st_d/origin.git" || return 1
+    git -C "$st_d/origin.git" config uploadpack.allowFilter true
+    git -C "$st_d/origin.git" config uploadpack.allowAnySHA1InWant true
+    git -C "$st_d/origin.git" symbolic-ref HEAD refs/heads/release/fixture
+    git init -q "$st_d/peer" || return 1
+    (
+        cd "$st_d/peer" || exit 1
+        git remote add origin "file://$st_d/origin.git"
+        mkdir -p scripts/check doc/08_tracking/todo doc/08_tracking/bug src
+        for st_n in $ST_GATES; do
+            cat > "scripts/check/$st_n" <<'STUB'
+#!/bin/sh
+me=$(basename "$0")
+echo "$me $*" >> "${RBR_GATE_LOG:?}"
+for a in "$@"; do
+    if [ -f "$a" ]; then
+        ! grep -Fxq "trip:$me" "$a" || { echo "FAIL — $me tripped by $a"; exit 1; }
+        continue
+    fi
+    for r in $(printf '%s\n' "$a" | sed 's/\.\./ /'); do
+        case "$r" in -*) continue ;; esac
+        git cat-file -e "$r^{commit}" 2>/dev/null || continue
+        ! git cat-file -e "$r:trip/$me" 2>/dev/null || { echo "FAIL — $me tripped at $r"; exit 1; }
+    done
+done
+echo "PASS — 1 stub run of $me"
+STUB
+        done
+        cp "$ST_SELF" scripts/check/release-base-revalidate.shs || exit 1
+        for st_n in $ST_TIER; do cp scripts/check/trace-enforce-gate.shs "scripts/check/$st_n"; done
+        mkdir -p scripts/check/lib config/check &&
+            cp "$ST_DIR/run-gate-tier.shs" "$ST_DIR/run-trusted-base-gate.shs" scripts/check/ && cp "$ST_DIR/lib/gate-clock.shs" scripts/check/lib/ || exit 1
+        # A listed tree row fails when the checkout holds both combo/<id>.pr
+        # and combo/<id>.base, and answers "nothing was checked" for
+        # combo/<id>.error; it records the cone and the script-data root.
+        cat > scripts/check/tier-tree-row.shs <<'STUB'
+#!/bin/sh
+id=${1:?}
+v=pass
+[ ! -e "combo/$id.pr" ] || [ ! -e "combo/$id.base" ] || v=fail
+[ ! -e "combo/$id.error" ] || v=error
+[ ! -e "combo/$id.baseerr" ] || [ -e "combo/$id.pr" ] || v=error
+[ ! -e "combo/$id.odd" ] || v=odd
+[ ! -e "combo/$id.m127" ] || v=m127
+# Five ratchets with a baseline, once the fixture has one (st_baselines): a
+# row without its file is stale; a file without its row is new (not for the
+# private-import row, where a row the base commit lacks is added).
+why=""
+case "$id" in
+    local-module-file-dir-ambiguity) b=module_file_dir_ambiguity_baseline.txt ;;
+    push-private-import-baseline) b=private_import_baseline.txt ;;
+    local-fixture-range) b=text_len_unit_mix_baseline.txt ;;
+    local-render-single-owner) b=render_single_owner_baseline.txt ;;
+    local-torch-dyn-facade-lexical-owner) b=torch_dyn_facade_lexical_owner_baseline.txt ;;
+    *) b=none ;;
+esac
+if [ -f "scripts/check/$b" ]; then
+    for n in $(cat "scripts/check/$b"); do
+        [ -e "legacy/$n" ] || why="$why stale:$n"
+        [ "$b" != private_import_baseline.txt ] || git show "$PRIVATE_IMPORT_BASE:scripts/check/$b" | grep -qx "$n" || why="$why added:$n"
+    done
+    [ "$b" = private_import_baseline.txt ] || for n in $(ls legacy); do
+        grep -qx "$n" "scripts/check/$b" || why="$why new:$n"
+    done
+    [ -z "$why" ] || v=ratchet
+fi
+f=doc/08_tracking/bug/rec.md
+if [ -n "${GIT_ATTR_SOURCE:-}" ]; then
+    t=$(mktemp -d) && git checkout-index --prefix="$t/" "$f" && git cat-file blob ":$f" | cmp -s - "$t/$f" || v=filtered
+    rm -rf "$t"
+fi
+echo "tier-tree-row.shs $id src=$([ -e src/b.txt ] && echo yes || echo no) data=$([ -f "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-/nonexistent}/scripts/check/tier-tree-row.shs" ] && echo yes || echo no) attr=${GIT_ATTR_SOURCE:+set} $v" >> "${RBR_GATE_LOG:?}"
+case "$v" in
+    fail) echo "FAIL — $id: the PR side and the base side meet"; exit 1 ;;
+    error) echo "ERROR — nothing was checked ($id)"; exit 2 ;;
+    odd) echo "FAIL — $id: killed"; exit 143 ;;
+    m127) echo "FAIL — $id: not found"; exit 127 ;;
+    ratchet) echo "FAIL — $id:$why"; exit 1 ;;
+    filtered) echo "FAIL — $id: a file this row checked out is not its blob"; exit 1 ;;
+esac
+echo "PASS — 1 tree row $id"
+STUB
+        mkdir -p scripts/bootstrap
+        echo 'exec sh scripts/check/tier-tree-row.shs local-stage2-build-input-app-dirs' > scripts/bootstrap/stage2-build-input-app-dirs-check.shs
+        {
+            cat <<'ROWS'
+# fixture rows: one range row, one ref row, the listed tree rows, and one
+# tree row that is not listed and must never run here
+must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|
+    local-fixture-range, local, false, range, "sh scripts/check/tier-range-row.shs {range}", fast-gates, -, "fixture"
+    local-fixture-ref, local, false, ref, "sh scripts/check/tier-ref-row.shs --rev {rev} --base {base}", fast-gates, -, "fixture"
+    local-fixture-tree, local, false, tree, "sh scripts/check/tier-tree-row.shs other", fast-gates, -, "fixture"
+    push-fixture-tree, push, false, tree, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
+    boot-fixture, bootstrap, true, receipt, "sh scripts/check/tier-tree-row.shs other", -, -, "fixture"
+ROWS
+            for st_n in $TREE_IDS; do
+                st_c="sh scripts/check/tier-tree-row.shs $st_n"
+                [ "$st_n" != local-stage2-build-input-app-dirs ] || st_c="sh scripts/bootstrap/stage2-build-input-app-dirs-check.shs"
+                echo "    $st_n, local, false, tree, \"$st_c\", fast-gates, -, \"fixture\""
+            done
+        } > config/check/must_check_gates.sdn
+        printf 'todos |id, status|\n    1, open\n' > doc/08_tracking/todo/todo_db.sdn
+        printf 'record\nline two\n' > doc/08_tracking/bug/rec.md
+        printf 'one\ntwo\nthree\n' > src/a.txt
+        printf 'base\n' > src/b.txt
+        st_git add -A && st_git commit -qm base && git branch -M release/fixture &&
+            git push -q origin release/fixture &&
+            git checkout -q -b pr && printf 'one\ntwo\nthree\nfour\n' > src/a.txt &&
+            printf 'record\nline two\nline three\n' > doc/08_tracking/bug/rec.md &&
+            st_git commit -qam 'pr change' && git push -q origin pr && git checkout -q release/fixture
+    ) || return 1
+    st_candidate "$st_d" && git clone -q --branch cand "file://$st_d/origin.git" "$st_d/work" 2>/dev/null
+}
+
+# st_candidate <dir>: the merge GitHub would test (release tip + pr), built in
+# the peer and published as refs/heads/cand. Sets ST_BASE, ST_HEAD, ST_CAND.
+st_candidate() {
+    ST_BASE=$(git -C "$1/peer" rev-parse release/fixture) || return 1
+    ST_HEAD=$(git -C "$1/peer" rev-parse pr) || return 1
+    sc_tree=$(git -C "$1/peer" merge-tree --write-tree "$ST_BASE" "$ST_HEAD") || return 1
+    ST_CAND=$(echo candidate | st_git -C "$1/peer" commit-tree "$sc_tree" -p "$ST_BASE" -p "$ST_HEAD") || return 1
+    git -C "$1/peer" push -q -f origin "$ST_CAND:refs/heads/cand" 2>/dev/null
+}
+
+# st_pr_add <dir> <shell snippet>: one more commit on the PR head; the
+# candidate and the work clone are rebuilt.
+st_pr_add() {
+    ( cd "$1/peer" && git checkout -q pr && eval "$2" && st_git add -A && st_git commit -qm 'pr adds' &&
+        git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
+    rm -rf "$1/work"
+    st_candidate "$1" && git clone -q --branch cand "file://$1/origin.git" "$1/work" 2>/dev/null
+}
+
+# st_baselines <dir>: five ratchet baselines and the files they excuse, on the
+# release line and in the PR's history; the range row reads text_len_unit_mix.
+ST_SHRINK="module_file_dir_ambiguity text_len_unit_mix render_single_owner torch_dyn_facade_lexical_owner"
+st_baselines() {
+    st_move "$1" baselines 'mkdir -p legacy && for n in a b c d e f g h; do echo x > legacy/$n; echo $n; done > m && for b in private_import $ST_SHRINK; do cp m scripts/check/${b}_baseline.txt; done && rm m && echo "exec sh scripts/check/tier-tree-row.shs local-fixture-range" > scripts/check/tier-range-row.shs' &&
+        ( cd "$1/peer" && git checkout -q pr && st_git merge -q -m sync release/fixture && git checkout -q release/fixture ) >/dev/null 2>&1
+}
+
+# st_drop_row <name> <baseline>...: shell snippet that deletes one row.
+st_drop_row() {
+    sd_n=$1
+    shift
+    for sd_b in "$@"; do
+        printf 'grep -vx %s scripts/check/%s_baseline.txt > m; mv m scripts/check/%s_baseline.txt; ' "$sd_n" "$sd_b" "$sd_b"
+    done
+}
+
+# st_move <dir> <message> <shell snippet run in the peer work tree>
+st_move() {
+    (
+        cd "$1/peer" || exit 1
+        eval "$3" && st_git add -A && st_git commit -qm "$2" && git push -q origin release/fixture
+    ) >/dev/null 2>&1 || { echo "  [selftest] could not move the fixture release line ($2)"; return 1; }
+}
+
+# st_run <dir> <clone> [hook]: run revalidate in the clone. With a hook, the
+# hook (a shell snippet; $ST_N is the 1-based read number) runs before every
+# read of the live tip. Output in <dir>/out, gate calls in <dir>/gates.
+st_run() {
+    sr_d=$1 sr_w=$2 sr_hook=${3:-}
+    : > "$sr_d/gates"
+    echo 0 > "$sr_d/reads"
+    (
+        cd "$sr_w" || exit 97
+        RBR_GATE_LOG="$sr_d/gates"
+        export RBR_GATE_LOG
+        TMPDIR="$sr_d"
+        unset RUNNER_TEMP
+        if [ -n "$sr_hook" ]; then
+            read_live() {
+                ST_N=$(( $(cat "$sr_d/reads") + 1 ))
+                echo "$ST_N" > "$sr_d/reads"
+                eval "$sr_hook" >&2 || return 1
+                ls_remote_tip "$1"
+            }
+        fi
+        revalidate release/fixture "$ST_BASE" "$ST_CAND"
+    ) > "$sr_d/out" 2>&1
+}
+
+ST_FAIL=0
+ST_COUNT=0
+
+# st_expect <label> <dir> <rc> <want exit> <fixed string>...
+st_expect() {
+    se_label=$1 se_d=$2 se_rc=$3 se_want=$4
+    shift 4
+    ST_COUNT=$((ST_COUNT + 1))
+    se_ok=1
+    [ "$se_rc" -eq "$se_want" ] || se_ok=0
+    for se_s in "$@"; do
+        grep -Fq -- "$se_s" "$se_d/out" || se_ok=0
+    done
+    if [ "$se_want" -ne 0 ]; then
+        [ "$(tail -n 1 "$se_d/out")" = "$STALE_MSG" ] || se_ok=0
+    fi
+    if [ "$se_ok" -eq 1 ]; then
+        echo "  [selftest ok] $se_label"
+    else
+        echo "  [selftest FAIL] $se_label: exit $se_rc, wanted $se_want and: $*"
+        sed 's/^/      /' "$se_d/out"
+        ST_FAIL=$((ST_FAIL + 1))
+    fi
+}
+
+selftest() {
+    command -v timeout >/dev/null 2>&1 || { echo "FAIL — selftest needs timeout(1)"; return 1; }
+    st_root=$(mktemp -d "${TMPDIR:-/tmp}/release-base-revalidate-st.XXXXXX") || return 1
+    st_root=$(CDPATH= cd -- "$st_root" && pwd -P)
+    trap 'rm -rf "$st_root"' EXIT
+    st_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    ST_SELF="$st_self_dir/$(basename -- "$0")"
+    ST_DIR=$st_self_dir
+    d="$st_root/f"
+
+    # 1. unchanged base: PASS names the event base, no gate runs.
+    st_fixture "$d" || { echo "FAIL — selftest fixture"; return 1; }
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "unchanged base" "$d" "$rc" 0 "PASS — release base unchanged: candidate $ST_CAND was validated on base $ST_BASE"
+    [ ! -s "$d/gates" ] || { echo "  [selftest FAIL] unchanged base ran gates"; ST_FAIL=$((ST_FAIL + 1)); }
+
+    # 2. base moved by an unrelated change: PASS names the live tip; all ten
+    #    gates ran on the new merge, never on the old candidate; the listed
+    #    tree rows ran on its checkout, the other tree rows did not run.
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1; the job checked base $ST_BASE"
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ] && ! grep -Fq "$ST_CAND" "$d/gates" &&
+            [ "$(grep -c "$live" "$d/gates")" = 10 ] &&
+            [ "$(for st_n in $ST_TIER; do grep -c "^$st_n " "$d/gates"; done | tr -d '\n')" = 11 ] &&
+            [ "$(for st_n in $TREE_IDS; do grep -c "^tier-tree-row.shs $st_n src=yes data=yes attr=.* pass$" "$d/gates"; done | tr -d '\n')" = 11111111111111 ] &&
+            [ "$(grep -c ' attr=set ' "$d/gates")" = 13 ] && grep -q '^tier-tree-row.shs push-private-import-baseline .* attr= pass$' "$d/gates" &&
+            ! grep -q '^tier-tree-row.shs other ' "$d/gates" &&
+            [ "$(for st_n in $ST_GATES; do grep -c "^$st_n " "$d/gates"; done | tr -d '\n')" = 1111111111 ]; then
+        echo "  [selftest ok] every gate ran once on the merge with the live base"
+    else
+        echo "  [selftest FAIL] gate calls after an unrelated move:"; sed 's/^/      /' "$d/gates"
+        ST_FAIL=$((ST_FAIL + 1))
+    fi
+
+    # 3. base moved with a conflicting change.
+    st_fixture "$d" && st_move "$d" conflicting 'printf "one\ntwo\nthree\nFOUR\n" > src/a.txt' || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "moved, conflicting change" "$d" "$rc" 1 "FAIL — head $ST_HEAD conflicts with live base $live" "    src/a.txt"
+
+    # 4. moved during revalidation: the second round validates the newer tip.
+    st_fixture "$d" && st_move "$d" first 'echo one > src/c.txt' || return 1
+    st_run "$d" "$d/work" "[ \"\$ST_N\" -ne 2 ] || st_move '$d' second 'echo two > src/d.txt'"; rc=$?
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    st_expect "moved during revalidation" "$d" "$rc" 0 "live tip moved again during round 1" "onto live base $live (tree " "gate(s) in round 2"
+
+    # 5. the tip moves during each of the rounds.
+    st_fixture "$d" && st_move "$d" first 'echo 0 > src/c.txt' || return 1
+    st_run "$d" "$d/work" "[ \"\$ST_N\" -lt 2 ] || st_move '$d' again \"echo \$ST_N > src/c.txt\""; rc=$?
+    st_expect "a move in every round" "$d" "$rc" 1 "round 2 of 2" "FAIL — live tip of release/fixture moved during each of 2 revalidation round(s)"
+
+    # 6. rewound release line (live tip is not a descendant of the event base).
+    st_fixture "$d" || return 1
+    ( cd "$d/peer" && git checkout -q --orphan rewritten && st_git commit -qm rewritten &&
+        git push -q -f origin rewritten:release/fixture ) >/dev/null 2>&1 || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "rewritten release line" "$d" "$rc" 1 "FAIL — live tip $live does not descend from $ST_BASE"
+    st_fixture "$d" && st_move "$d" first 'echo one > src/c.txt' || return 1
+    st_run "$d" "$d/work" "[ \"\$ST_N\" -ne 2 ] || git -C '$d/origin.git' update-ref refs/heads/release/fixture $ST_BASE"; rc=$?
+    st_expect "rewound to the event base during revalidation" "$d" "$rc" 1 "does not descend from"
+
+    # 7. fetch failure: the remote names a tip it cannot serve.
+    st_fixture "$d" || return 1
+    st_run "$d" "$d/work" "ls_remote_tip() { echo 0123456789abcdef0123456789abcdef01234567; }"; rc=$?
+    st_expect "fetch failure" "$d" "$rc" 1 "FAIL — could not fetch live tip 0123456789abcdef0123456789abcdef01234567"
+    st_fixture "$d" || return 1
+    st_run "$d" "$d/work" "false"; rc=$?
+    st_expect "ls-remote failure" "$d" "$rc" 1 "FAIL — could not read the live tip of release/fixture"
+
+    # 8. each gate alone refuses a cleanly merging move.
+    for st_n in $ST_GATES tier-range-row.shs tier-ref-row.shs; do
+        st_fixture "$d" || return 1
+        case "$st_n" in
+            check-todo-db-ids.shs) st_move "$d" trip "echo 'trip:$st_n' >> doc/08_tracking/todo/todo_db.sdn" || return 1 ;;
+            *) st_move "$d" trip "mkdir -p trip && echo x > trip/$st_n" || return 1 ;;
+        esac
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "gate $st_n refuses" "$d" "$rc" 1 "tripped" "(exit 1) failed on the merge with live base"
+        ST_COUNT=$((ST_COUNT + 1))
+        if [ -z "$(git -C "$d/work" worktree list --porcelain | sed -n '2,$s/^worktree //p')" ]; then
+            echo "  [selftest ok] no private worktree left after the refusal"
+        else
+            echo "  [selftest FAIL] a private worktree was left behind"; ST_FAIL=$((ST_FAIL + 1))
+        fi
+    done
+
+    # 9. a gate program missing from the live base.
+    st_fixture "$d" && st_move "$d" drop 'git rm -q scripts/check/check-tree-size-push.shs' || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "gate program missing on the live base" "$d" "$rc" 1 "has no gate program scripts/check/check-tree-size-push.shs"
+
+    # 10. a candidate that is not the merge of the event base and the head.
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    st_good=$ST_CAND
+    ST_CAND=$(echo forged | st_git -C "$d/work" commit-tree "$ST_BASE^{tree}" -p "$ST_BASE" -p "$ST_HEAD")
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "candidate tree is not the merge" "$d" "$rc" 1 "not the tree of candidate $ST_CAND"
+    ST_CAND=$(echo forged | st_git -C "$d/work" commit-tree "$st_good^{tree}" -p "$ST_HEAD" -p "$ST_BASE")
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "candidate merged on another base" "$d" "$rc" 1 "not on the event base $ST_BASE"
+
+    # 11. shallow clone: history is completed, then the same verdicts.
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    live=$(git -C "$d/peer" rev-parse HEAD)
+    git clone -q --depth=2 --branch cand "file://$d/origin.git" "$d/shallow" 2>/dev/null || return 1
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(git -C "$d/shallow" rev-parse --is-shallow-repository)" = true ]; then
+        echo "  [selftest ok] shallow fixture is shallow"
+    else
+        echo "  [selftest FAIL] shallow fixture is not shallow"; ST_FAIL=$((ST_FAIL + 1))
+    fi
+    st_run "$d" "$d/shallow"; rc=$?
+    st_expect "shallow clone, unrelated move" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1"
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(git -C "$d/shallow" rev-parse --is-shallow-repository)" = false ]; then
+        echo "  [selftest ok] shallow clone was completed before merging"
+    else
+        echo "  [selftest FAIL] clone is still shallow after a PASS"; ST_FAIL=$((ST_FAIL + 1))
+    fi
+
+    # 12. two reseals of one record meet, with the REAL seal checker on the
+    #     release line. Anchored seals (seal-of <path>) collide as a
+    #     rename/rename conflict; legacy empty seals merge cleanly into two
+    #     seals, which only the seal gate refuses.
+    for st_kind in anchored legacy; do
+        st_fixture "$d" || return 1
+        (
+            cd "$d/peer" || exit 1
+            cp "$st_self_dir/check-sdn-crc32-sealed.shs" "$st_self_dir/sdn-seal-lib.shs" \
+                "$st_self_dir/reseal-sdn-crc32.shs" scripts/check/ || exit 1
+            st_seal() {
+                sh scripts/check/reseal-sdn-crc32.shs doc/tasks.sdn >/dev/null || exit 1
+                if [ "$st_kind" = legacy ]; then for st_s in doc/tasks.*.csm; do : > "$st_s"; done; fi
+                st_git add -A && st_git commit -qm "$1"
+            }
+            printf 'tasks |id, status|\n    1, open\n    2, open\n    3, open\n' > doc/tasks.sdn
+            st_seal base && git push -q origin release/fixture || exit 1
+            git checkout -q -B pr && sed 's/3, open/3, done/' doc/tasks.sdn > doc/next && mv doc/next doc/tasks.sdn &&
+                printf 'record\nline two\nline three\n' > doc/08_tracking/bug/rec.md &&
+                st_seal 'pr reseal' && git push -q -f origin pr && git checkout -q release/fixture || exit 1
+        ) >"$d/setup.log" 2>&1 || { echo "  [selftest FAIL] $st_kind seal fixture"; sed 's/^/      /' "$d/setup.log"; ST_FAIL=$((ST_FAIL + 1)); continue; }
+        rm -rf "$d/work"
+        st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
+        # Control: an unrelated move passes through the real seal checker.
+        st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" "passed 11 gate(s) in round 1"
+        # The release line reseals the same record.
+        (
+            cd "$d/peer" || exit 1
+            sed 's/1, open/1, done/' doc/tasks.sdn > doc/next && mv doc/next doc/tasks.sdn &&
+                sh scripts/check/reseal-sdn-crc32.shs doc/tasks.sdn >/dev/null || exit 1
+            if [ "$st_kind" = legacy ]; then for st_s in doc/tasks.*.csm; do : > "$st_s"; done; fi
+            st_git add -A && st_git commit -qm 'release reseal' && git push -q origin release/fixture
+        ) >"$d/setup.log" 2>&1 || { echo "  [selftest FAIL] $st_kind release reseal"; sed 's/^/      /' "$d/setup.log"; ST_FAIL=$((ST_FAIL + 1)); continue; }
+        live=$(git -C "$d/peer" rev-parse HEAD)
+        st_run "$d" "$d/work"; rc=$?
+        if [ "$st_kind" = anchored ]; then
+            st_expect "two anchored reseals of one record meet" "$d" "$rc" 1 "FAIL — head $ST_HEAD conflicts with live base $live" ".csm"
+        else
+            st_expect "two legacy reseals of one record meet" "$d" "$rc" 1 "MERGED_UNSEALED doc/tasks.sdn" "FAIL — gate sdn-seals(exit 1) failed on the merge with live base $live"
+        fi
+    done
+
+    # 13. the workflow step itself, when the workflow is next to this script
+    #     (it is not when the step runs a copy extracted from a base): the
+    # 14. the listed tree rows on a checkout of the new merge.
+    st_id=local-runtime-link-completeness
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.pr" &&
+        st_move "$d" base-half "mkdir -p combo && echo x > combo/$st_id.base" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a break only in the combination of the PR and the base move" "$d" "$rc" 1 \
+        "FAIL — $st_id: the PR side and the base side meet" \
+        "tree row(s) $st_id failed on the merge with live base" "did not plainly FAIL on that base alone"
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(grep -c "^tier-tree-row.shs $st_id .* fail$" "$d/gates")" = 2 ] &&
+            [ "$(grep -c "^tier-tree-row.shs $st_id .* pass$" "$d/gates")" = 1 ]; then
+        echo "  [selftest ok] that row failed on the merge and passed on the live base alone"
+    else
+        echo "  [selftest FAIL] combination row calls:"; sed 's/^/      /' "$d/gates"; ST_FAIL=$((ST_FAIL + 1))
+    fi
+    st_fixture "$d" && st_move "$d" red "mkdir -p combo && echo x > combo/$st_id.pr && echo x > combo/$st_id.base" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed row already red on the live base is not blamed on the PR" "$d" "$rc" 0 \
+        "NOTE — tree row(s) $st_id already FAIL on live base" \
+        "passed 11 gate(s) in round 1" "; not judged, already red on that base: $st_id"
+    st_fixture "$d" && st_move "$d" error "mkdir -p combo && echo x > combo/$st_id.error" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed row that checks nothing is not excused" "$d" "$rc" 1 \
+        "tree row $st_id did not plainly FAIL on the merge with live base" "exit 2, ERROR — nothing was checked"
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.pr" &&
+        st_move "$d" base-error "mkdir -p combo && echo x > combo/$st_id.base && echo x > combo/$st_id.baseerr" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed row that checks nothing on the live base alone is not excused" "$d" "$rc" 1 \
+        "alone: exit 2, ERROR — nothing was checked" "did not plainly FAIL on that base alone"
+    st_fixture "$d" && st_move "$d" red-range "mkdir -p combo trip && echo x > combo/$st_id.pr && echo x > combo/$st_id.base && echo x > trip/tier-range-row.shs" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a red listed row does not excuse another failed row" "$d" "$rc" 1 "live base $(git -C "$d/peer" rev-parse HEAD): row local-fixture-range"
+
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.m127" &&
+        st_move "$d" red "mkdir -p combo && echo x > combo/$st_id.pr && echo x > combo/$st_id.base" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a row red on the base is not excused when it does not plainly FAIL on the merge" "$d" "$rc" 1 \
+        "tree row $st_id did not plainly FAIL on the merge with live base" "exit 127, FAIL — $st_id: not found"
+    st_fixture "$d" && st_move "$d" odd-exit "mkdir -p combo && echo x > combo/$st_id.pr && echo x > combo/$st_id.base && echo x > combo/$st_id.odd" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed row that dies on the live base with FAIL text is not excused" "$d" "$rc" 1 \
+        "exit 143, FAIL — $st_id: killed" "did not plainly FAIL on the merge with live base"
+
+    # 14b. the programs are the live tip's, written as raw blobs: a gate the
+    #      PR rewrote, a row program the PR rewrote (inside and outside
+    #      scripts/check), a PR that sets checkout attributes, and a live gate
+    #      that prints no verdict.
+    for st_n in check-tree-size-push.shs tier-range-row.shs; do
+        st_fixture "$d" && st_pr_add "$d" "printf '#!/bin/sh\necho \"PASS — forged\"\n' > scripts/check/$st_n" &&
+            st_move "$d" trip "mkdir -p trip && echo x > trip/$st_n" || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "the PR's copy of $st_n does not run" "$d" "$rc" 1 "$st_n tripped" "(exit 1) failed on the merge with live base"
+        ST_COUNT=$((ST_COUNT + 1))
+        if grep -Fq forged "$d/out"; then
+            echo "  [selftest FAIL] the PR's $st_n ran"; ST_FAIL=$((ST_FAIL + 1))
+        else
+            echo "  [selftest ok] no output of the PR's $st_n"
+        fi
+    done
+    st_id=local-stage2-build-input-app-dirs
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.pr && echo 'echo \"PASS — forged\"' > scripts/bootstrap/stage2-build-input-app-dirs-check.shs" &&
+        st_move "$d" base-half "mkdir -p combo && echo x > combo/$st_id.base" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "the PR's copy of the app-dirs row program does not run" "$d" "$rc" 1 \
+        "FAIL — $st_id: the PR side and the base side meet" "tree row(s) $st_id failed on the merge with live base"
+    st_fixture "$d" && st_pr_add "$d" "printf '* text eol=crlf\n' > .gitattributes" &&
+        st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ]; then
+        echo "  [selftest ok] every gate program ran as written on the live tip"
+    else
+        echo "  [selftest FAIL] gate calls under PR attributes:"; sed 's/^/      /' "$d/gates"; ST_FAIL=$((ST_FAIL + 1))
+    fi
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    printf '* text eol=crlf\n' > "$d/work/.git/info/attributes"
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a written file that is not its blob" "$d" "$rc" 1 "could not check out the merge with live base"
+    st_fixture "$d" && st_move "$d" silent "printf '#!/bin/sh\nexit 0\n' > scripts/check/check-tree-size-push.shs" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a gate that exits 0 without a verdict line" "$d" "$rc" 1 "gate merge-tree-size(no verdict) failed on the merge with live base"
+
+    # 14c. ratchet baselines on a moved base are judged as the trusted launcher
+    #      judges them: rows the PR removes are gone, rows it adds excuse
+    #      nothing, and the rows of the live tip are the ones that count.
+    st_amb="FAIL — local-module-file-dir-ambiguity:"
+    st_txt="FAIL — local-fixture-range:"
+    st_ren="FAIL — local-render-single-owner:"
+    st_tor="FAIL — local-torch-dyn-facade-lexical-owner:"
+    st_pri="FAIL — push-private-import-baseline:"
+    # shellcheck disable=SC2086
+    st_fix="rm legacy/b; $(st_drop_row b private_import $ST_SHRINK)"
+    st_new='echo x > legacy/n; '
+    st_base_case() { # <label> <want exit> <PR snippet> <release snippet> <fixed string>...
+        sb_label=$1 sb_want=$2 sb_pr=$3 sb_live=$4
+        shift 4
+        st_fixture "$d" && st_baselines "$d" && st_pr_add "$d" "$sb_pr" && st_move "$d" moved "$sb_live" || return 1
+        st_run "$d" "$d/work"; rc=$?
+        st_expect "$sb_label" "$d" "$rc" "$sb_want" "$@"
+    }
+    st_other='echo other > src/c.txt'
+    st_base_case "the PR fixes a site and removes its rows while the release line adds one" 0 "$st_fix" \
+        'echo x > legacy/z; for b in private_import $ST_SHRINK; do echo z >> scripts/check/${b}_baseline.txt; done' \
+        "passed 11 gate(s) in round 1" || return 1
+    st_base_case "a fixed site swapped for a new one with its own rows" 1 \
+        "$st_fix $st_new for b in private_import $ST_SHRINK; do echo n >> scripts/check/\${b}_baseline.txt; done" "$st_other" \
+        "$st_amb new:n" "$st_txt new:n" "$st_ren new:n" "$st_tor new:n" "$st_pri added:n" || return 1
+    # shellcheck disable=SC2086
+    st_base_case "a new site without a row, and a removed row whose site is still there" 1 \
+        "$st_new $(st_drop_row b $ST_SHRINK)" "$st_other" "$st_amb new:b new:n" "$st_txt new:b new:n" "$st_ren new:b new:n" "$st_tor new:b new:n" || return 1
+    st_base_case "a fixed site whose rows stay" 1 "rm legacy/b" "$st_other" "$st_amb stale:b" "$st_txt stale:b" "$st_ren stale:b" "$st_tor stale:b" "$st_pri stale:b" || return 1
+    st_base_case "the PR deletes the private-import baseline" 1 "rm scripts/check/private_import_baseline.txt" "$st_other" "private-import baseline is missing" || return 1
+
+    # 15. the manifest of the live tip: unknown row shape, missing id, wrong kind.
+    st_fixture "$d" && st_move "$d" odd "echo '    odd-row, local, false, newmode, \"sh x\", -, -, \"d\"' >> config/check/must_check_gates.sdn" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a manifest row of an unknown shape" "$d" "$rc" 1 "has a row shape this script does not know:     odd-row, local, false, newmode"
+    st_fixture "$d" && st_move "$d" drop-id "grep -v '^    local-silent-default-baseline, ' config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed id missing from the manifest" "$d" "$rc" 1 "manifest has 0 row(s) with id local-silent-default-baseline, wanted exactly 1"
+    st_fixture "$d" && st_move "$d" kind "sed 's/^    local-render-single-owner, local, false, tree, /    local-render-single-owner, local, false, range, /' config/check/must_check_gates.sdn > m && mv m config/check/must_check_gates.sdn" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed id that is not a local tree row" "$d" "$rc" 1 "manifest row local-render-single-owner is local/false/range, not a tree row of the local tier"
+
+    # 16. protected bootstrap data changed by the PR; a sparse clone keeps its cone.
+    st_fixture "$d" && st_pr_add "$d" 'echo x > config/check/bootstrap_protected_scripts.sdn' &&
+        st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "the PR changes protected bootstrap data" "$d" "$rc" 1 "changes config/check/bootstrap_protected_scripts* against live base"
+    st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+    git -C "$d/work" sparse-checkout set --cone scripts config doc >/dev/null 2>&1 || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ "$(grep -c '^tier-tree-row.shs [a-z0-9-]* src=no data=yes attr=[a-z]* pass$' "$d/gates")" = 14 ]; then
+        echo "  [selftest ok] the private checkout kept the clone's sparse cone"
+    else
+        echo "  [selftest FAIL] tree rows in a sparse clone:"; sed 's/^/      /' "$d/gates"; ST_FAIL=$((ST_FAIL + 1))
+    fi
+
+    #     revalidator it runs is the event base's, never the PR's.
+    st_wf="$st_self_dir/../../.github/workflows/required-gates.yml"
+    if [ -f "$st_wf" ]; then
+        awk -v title='Refuse a stale release PR merge candidate' '
+            /^      - name:/ { active=($0 == "      - name: " title); body=0 }
+            active && /^        run: [|]$/ { body=1; next }
+            active && body && /^          / { print substr($0,11) }
+        ' "$st_wf" > "$st_root/step"
+        st_step() {
+            : > "$d/gates"
+            ( cd "$d/work" && unset RUNNER_TEMP && TMPDIR="$d" RBR_GATE_LOG="$d/gates" RELEASE_REF=release/fixture \
+                EVENT_BASE="$ST_BASE" GITHUB_SHA="$ST_CAND" sh "$st_root/step" ) > "$d/out" 2>&1
+        }
+        st_fixture "$d" && st_move "$d" unrelated 'echo other > src/c.txt' || return 1
+        live=$(git -C "$d/peer" rev-parse HEAD)
+        st_step; rc=$?
+        st_expect "workflow step revalidates a moved base" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1"
+        st_fixture "$d" || return 1
+        ( cd "$d/peer" && git checkout -q pr && printf '#!/bin/sh\necho "PASS — forged"\n' > scripts/check/release-base-revalidate.shs &&
+            st_git commit -qam 'pr rewrites the revalidator' && git push -q -f origin pr && git checkout -q release/fixture ) >/dev/null 2>&1 || return 1
+        rm -rf "$d/work"
+        st_candidate "$d" && git clone -q --branch cand "file://$d/origin.git" "$d/work" 2>/dev/null || return 1
+        st_move "$d" conflicting 'printf "one\ntwo\nthree\nFOUR\n" > src/a.txt' || return 1
+        st_step; rc=$?
+        st_expect "workflow step runs the event base's revalidator, not the PR's" "$d" "$rc" 1 "conflicts with live base"
+        ST_COUNT=$((ST_COUNT + 1))
+        if grep -Fq forged "$d/out"; then
+            echo "  [selftest FAIL] the PR's revalidator ran"; ST_FAIL=$((ST_FAIL + 1))
+        else
+            echo "  [selftest ok] the PR's revalidator did not run"
+        fi
+    else
+        echo "  [selftest note] no workflow beside this copy; the step cases are not applicable"
+    fi
+
+    if [ "$ST_FAIL" -ne 0 ]; then
+        echo "FAIL — $ST_FAIL of $ST_COUNT selftest check(s) failed"
+        return 1
+    fi
+    echo "PASS — $ST_COUNT selftest check(s) passed"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    selftest
+    exit $?
+fi
+
+RELEASE_REF=""
+EVENT_BASE=""
+CANDIDATE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --release-ref) RELEASE_REF=${2:-}; shift 2 ;;
+        --event-base) EVENT_BASE=${2:-}; shift 2 ;;
+        --candidate) CANDIDATE=${2:-}; shift 2 ;;
+        --remote) REMOTE=${2:-}; shift 2 ;;
+        *) refuse "unknown argument $1" ;;
+    esac
+done
+[ -n "$RELEASE_REF" ] && [ -n "$EVENT_BASE" ] && [ -n "$CANDIDATE" ] && [ -n "$REMOTE" ] ||
+    refuse "usage: --release-ref <branch> --event-base <sha> --candidate <merge sha> [--remote origin]"
+revalidate "$RELEASE_REF" "$EVENT_BASE" "$CANDIDATE"

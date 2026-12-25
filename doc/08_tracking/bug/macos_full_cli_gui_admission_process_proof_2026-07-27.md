@@ -1,7 +1,7 @@
 # macOS Full-CLI GUI Admission Process Proof
 ## Update 2026-09-21 — focused contracts pass on macOS arm64
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: verification_pending (2026-12-24): collector and admission code complete with passing source contracts; waits for one live capture with an Apple signing identity that has com.apple.developer.endpoint-security.client
 
 ## Update 2026-12-16 (`rel100-closeout4-w3`, `440f06928e84`)
 

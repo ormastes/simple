@@ -601,9 +601,8 @@ fn parse_der_length(bytes: &[u8]) -> Option<(usize, usize)> {
 /// Try to interpret raw DER key bytes as a private key.
 /// Attempts PKCS8 first, then falls back to PKCS1 (RSA) and SEC1 (EC).
 fn parse_der_private_key(bytes: &[u8]) -> Result<rustls::pki_types::PrivateKeyDer<'static>, String> {
-    let owned = bytes.to_vec();
     // Try PKCS8 (most common for modern tooling)
-    let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(owned.clone());
+    let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(bytes.to_vec());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8);
     // Validate by attempting to build a signing key — if that fails, try other formats.
     // rustls doesn't expose a cheap validation, so we try each variant and let
@@ -612,7 +611,6 @@ fn parse_der_private_key(bytes: &[u8]) -> Result<rustls::pki_types::PrivateKeyDe
     //
     // For now, return PKCS8 and let rustls validate during config build.
     // If users hit issues with PKCS1/SEC1 DER keys, extend the fallback here.
-    let _ = owned; // consumed by pkcs8 clone above
     Ok(key)
 }
 
@@ -630,6 +628,7 @@ pub extern "C" fn rt_tls_server_create_from_der(
         eprintln!("rt_tls_server_create_from_der: failed to read key_der as [u8]");
         return -1;
     };
+    let key_bytes = zeroize::Zeroizing::new(key_bytes); // wiped on every return
     if cert_bytes.is_empty() || key_bytes.is_empty() {
         eprintln!("rt_tls_server_create_from_der: cert_der or key_der is empty");
         return -1;

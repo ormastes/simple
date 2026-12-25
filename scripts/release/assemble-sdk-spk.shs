@@ -18,6 +18,10 @@ DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 
 SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 
+# An SDK without any of these is refused; sdk-release.yml reads this list to
+# check a tools archive and to choose what its fallback build compiles.
+REQUIRED_TOOLS="simple_build_runner simple_test_runner spm simple_lint simple_doc_coverage"
+
 usage() {
   cat <<'EOF'
 Usage: sh scripts/release/assemble-sdk-spk.shs [OPTIONS]
@@ -31,7 +35,8 @@ Required (except --selftest):
 
 Optional:
   --compiler-dir <dir>           Extracted compiler dir (auto-discovers compiler, PHASE, RUNTIME_ABI, lib, src/lib)
-  --tools-dir <dir>              Tools dir (auto-discovers simple_build_runner, simple_test_runner, spm, lib)
+  --tools-dir <dir>              Tools dir (auto-discovers simple_build_runner, simple_test_runner, spm, simple_lint, simple_doc_coverage, lib)
+  --backends-dir <dir>           Extracted simple-backends archive; its libbackend_* go into lib/backends/
   --build-runner <file>          Path to simple_build_runner[.exe]
   --test-runner <file>           Path to simple_test_runner[.exe]
   --spm <file>                   Path to standalone spm[.exe] (otherwise verifies embedded simple spm)
@@ -52,6 +57,7 @@ Optional:
   --cap-doctor <val>             Override cap_doctor token (default: embedded:doctor)
   --probe-mode <auto|execute|metadata>
                                  Host binary verification mode (default: auto)
+  --list-required-tools          Print the tools every SDK must contain and exit
   --selftest                     Run isolated self-tests and exit
   --help, -h                     Show this help
 EOF
@@ -242,6 +248,7 @@ assemble_sdk() {
   _cap_cfld_override=$4
   _cap_doctor_override=$5
   _probe_mode=$6
+  _backends_dir=$7
 
   [ -n "$_version" ] || { echo "assemble-sdk-spk: --version is required" >&2; exit 2; }
   _triple=$(platform_triple "$_platform" 2>/dev/null || true)
@@ -407,10 +414,15 @@ assemble_sdk() {
     esac
   fi
 
+  # The slim compiler refuses lint/fmt/fix and doc-coverage itself: it runs these
+  # executables from its own directory, and qualification gate 1 calls them.
+  for _opt in simple_lint simple_doc_coverage; do
+    [ -n "$_tools_dir" ] && discover_file "$_tools_dir/$_opt${_exe}" "$_tools_dir/bin/$_opt${_exe}" >/dev/null || \
+      fail_refuse "missing capability cap_check_fmt_lint_doc: required SDK tool $_opt${_exe} not found (provide it in --tools-dir)"
+  done
+
   # Verify cap_check_fmt_lint_doc and cap_doctor
-  _cap_cfld_default=embedded:cli
-  if [ -n "$_tools_dir" ] && discover_file "$_tools_dir/simple_lint${_exe}" "$_tools_dir/bin/simple_lint${_exe}" >/dev/null; then _cap_cfld_default="bin/simple_lint${_exe}"; fi
-  _cap_cfld="${_cap_cfld_override:-$_cap_cfld_default}"
+  _cap_cfld="${_cap_cfld_override:-bin/simple_lint${_exe}}"
   _cap_doctor="${_cap_doctor_override:-embedded:doctor}"
   case "$(printf '%s' "$_cap_cfld" | tr 'A-Z' 'a-z')" in
     ''|none|missing) fail_refuse "missing capability cap_check_fmt_lint_doc" ;;
@@ -523,10 +535,20 @@ assemble_sdk() {
       _copied_lib=1
     fi
   done
+  if [ -n "$_backends_dir" ]; then
+    # Release archives keep the plugins flat or under lib/backends/.
+    mkdir -p "$_pkg/lib/backends"
+    find "$_backends_dir" -type f \( -name 'libbackend_*.so' -o -name 'libbackend_*.dll' -o -name 'libbackend_*.dylib' \) \
+      -exec cp {} "$_pkg/lib/backends"/ \;
+    [ -n "$(find "$_pkg/lib/backends" -type f -name 'libbackend_*' | head -n 1)" ] || \
+      fail_refuse "missing capability cap_runtime_stdlib: no libbackend_* library under --backends-dir '$_backends_dir'"
+    find "$_backends_dir" -type f -name STATUS -exec cp {} "$_pkg/lib/backends"/ \;
+    _copied_lib=1
+  fi
   find "$_pkg/lib" -type l -exec rm -f {} + 2>/dev/null || true
-  _lib_files=$(find "$_pkg/lib" -type f | head -n 1 | wc -l | tr -d ' ')
+  _lib_files=$(find "$_pkg/lib" -type f ! -name STATUS | head -n 1 | wc -l | tr -d ' ')
   if [ "$_copied_lib" -eq 0 ] || [ "${_lib_files:-0}" -lt 1 ]; then
-    fail_refuse "missing capability cap_runtime_stdlib: runtime lib/ directory is empty (provide --lib-dir)"
+    fail_refuse "missing capability cap_runtime_stdlib: runtime lib/ directory is empty (provide --backends-dir from a simple-backends archive, or --lib-dir; simple-libs noarch holds only src/lib)"
   fi
   _cap_runtime_stdlib="lib"
   if [ -e "$_pkg/lib/core" ]; then
@@ -560,6 +582,8 @@ assemble_sdk() {
     cp "$_source_root/scripts/check/private_import_baseline.txt" "$_pkg/scripts/check/"
   fi
   rm -rf "$_pkg/src/runtime/test" "$_pkg/src/app/vscode_extension/node_modules" "$_pkg/src/app/vscode_extension/.vscode-test"
+
+  sh "$SCRIPT_DIR/write-stdlib-inventory.shs" "$_pkg" || fail_refuse "STDLIB_INVENTORY was not written"
 
   # Required metadata & legal files
   printf '%s\n' "$_phase" > "$_pkg/PHASE"
@@ -689,7 +713,9 @@ EOF
   chmod +x "$_st_tmp/bin/"*
 
   # 1. Valid non-seed SDK assembly passes
-  mkdir -p "$_st_tmp/tools"; cp "$_st_tmp/bin/simple-ok" "$_st_tmp/tools/simple_lint"
+  mkdir -p "$_st_tmp/tools"
+  cp "$_st_tmp/bin/simple-ok" "$_st_tmp/tools/simple_lint"
+  cp "$_st_tmp/bin/simple-ok" "$_st_tmp/tools/simple_doc_coverage"
   _res=$(sh "$0" \
     --version "1.0.0-rc.77" \
     --platform "linux-x86_64" \
@@ -715,7 +741,7 @@ EOF
   mkdir -p "$_st_tmp/inspect"
   tar -xzf "$_spk" -C "$_st_tmp/inspect"
   _top="$_st_tmp/inspect/simple-sdk-1.0.0-rc.77-linux-x86_64"
-  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint src/runtime/runtime.c scripts/check/private_import_baseline.txt; do
+  for _req in SDK_INVENTORY.sdn STDLIB_INVENTORY PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint bin/simple_doc_coverage src/runtime/runtime.c scripts/check/private_import_baseline.txt; do
     [ -f "$_top/$_req" ] || { echo "SELFTEST FAIL: missing $_req in archive" >&2; exit 1; }
   done
   grep -Fq "cap_check_fmt_lint_doc: bin/simple_lint" "$_top/SDK_INVENTORY.sdn" || {
@@ -723,6 +749,11 @@ EOF
   }
   grep -Fq 'cap_scv_local: embedded:buildrunner-scv' "$_top/SDK_INVENTORY.sdn" || {
     echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
+  }
+  _hello="$_top/src/lib/core/hello.spl"
+  _want_row="src/lib/core/hello.spl|sha256_$(host_sha256_file "$_hello")|$(wc -c < "$_hello" | tr -d ' ')"
+  printf 'simple-stdlib-inventory/1\n%s\n' "$_want_row" | cmp -s - "$_top/STDLIB_INVENTORY" || {
+    echo "SELFTEST FAIL: STDLIB_INVENTORY does not list exactly the shipped stdlib" >&2; exit 1;
   }
 
   [ -f "$_top/tools/counterpart/sdk/c/simple_counterpart_abi.h" ] || { echo "SELFTEST FAIL: counterpart header not packaged" >&2; exit 1; }
@@ -737,6 +768,7 @@ EOF
     --compiler "$_st_tmp/bin/simple-ok" \
     --test-runner "$_st_tmp/bin/test_runner-ok" \
     --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" \
     --lib-dir "$_st_tmp/lib" \
     --source-root "$_st_tmp/repo" \
     --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
@@ -753,6 +785,7 @@ EOF
     --build-runner "$_st_tmp/bin/build_runner-noscv" \
     --test-runner "$_st_tmp/bin/test_runner-ok" \
     --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" \
     --lib-dir "$_st_tmp/lib" \
     --source-root "$_st_tmp/repo" \
     --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
@@ -769,6 +802,7 @@ EOF
     --build-runner "$_st_tmp/bin/build_runner-ok" \
     --test-runner "$_st_tmp/bin/test_runner-ok" \
     --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" \
     --lib-dir "$_st_tmp/lib" \
     --source-root "$_st_tmp/repo" \
     --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
@@ -785,13 +819,66 @@ EOF
     --build-runner "$_st_tmp/bin/build_runner-ok" \
     --test-runner "$_st_tmp/bin/test_runner-ok" \
     --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" \
     --lib-dir "$_st_tmp/lib" \
     --source-root "$_st_tmp/repo" \
     --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: phase=seed unexpectedly succeeded" >&2; exit 1
   fi
 
-  echo "PASS — assemble-sdk-spk selftest (valid SDK passed, missing build_runner/SCV and seed binary/phase rejected)"
+  # 6. Required tools: every one is in the release tool catalog, and an SDK
+  # without simple_lint or simple_doc_coverage is refused by name.
+  _required=$(sh "$0" --list-required-tools) || { echo "SELFTEST FAIL: --list-required-tools failed" >&2; exit 1; }
+  _catalog=$(sh "$SCRIPT_DIR/cross-compile-platform-tools.shs" --list-tools | awk -F'\t' '{ print $1 }')
+  for _req in simple_build_runner simple_test_runner spm simple_lint simple_doc_coverage; do
+    printf '%s\n' "$_required" | grep -Fxq "$_req" || { echo "SELFTEST FAIL: $_req is not listed as required" >&2; exit 1; }
+    printf '%s\n' "$_catalog" | grep -Fxq "$_req" || { echo "SELFTEST FAIL: $_req is not in the tool catalog" >&2; exit 1; }
+  done
+
+  # st_assemble <refusal text, or empty for success> <tools-dir> [extra options]
+  st_assemble() {
+    _sa_want=$1; _sa_tools=$2; shift 2
+    _sa_rc=0
+    _sa_out=$(sh "$0" --version "1.0.0-rc.77" --platform linux-x86_64 --phase 4 --source-revision "$_sha" \
+      --compiler "$_st_tmp/bin/simple-ok" --build-runner "$_st_tmp/bin/build_runner-ok" \
+      --test-runner "$_st_tmp/bin/test_runner-ok" --spm "$_st_tmp/bin/spm-ok" --tools-dir "$_sa_tools" \
+      --source-root "$_st_tmp/repo" --out-dir "$_st_tmp/out_st" "$@" 2>&1) || _sa_rc=$?
+    if [ -z "$_sa_want" ]; then
+      [ "$_sa_rc" -eq 0 ] || { echo "SELFTEST FAIL: assembly refused: $_sa_out" >&2; exit 1; }
+    else
+      [ "$_sa_rc" -ne 0 ] && printf '%s\n' "$_sa_out" | grep -Fq "$_sa_want" || {
+        echo "SELFTEST FAIL: wanted refusal '$_sa_want', got rc=$_sa_rc: $_sa_out" >&2; exit 1; }
+    fi
+  }
+  for _gone in simple_lint simple_doc_coverage; do
+    rm -rf "$_st_tmp/tools_partial"; cp -R "$_st_tmp/tools" "$_st_tmp/tools_partial"
+    rm "$_st_tmp/tools_partial/$_gone"
+    st_assemble "required SDK tool $_gone not found" "$_st_tmp/tools_partial" --lib-dir "$_st_tmp/lib"
+  done
+
+  # 7. lib/ comes from a simple-backends archive, in either published layout.
+  mkdir -p "$_st_tmp/be_flat/simple-backends-1-linux-x86_64" "$_st_tmp/be_tree/simple-backends-1-linux-x86_64/lib/backends" \
+    "$_st_tmp/be_none/simple-backends-1-linux-x86_64"
+  for _be in be_flat/simple-backends-1-linux-x86_64 be_tree/simple-backends-1-linux-x86_64/lib/backends; do
+    printf 'so\n' > "$_st_tmp/$_be/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+    printf 'backend_c=ok\n' > "$_st_tmp/$_be/STATUS"
+  done
+  printf 'backend_c=failed\n' > "$_st_tmp/be_none/simple-backends-1-linux-x86_64/STATUS"
+  for _be in be_flat be_tree; do
+    rm -rf "$_st_tmp/out_st" "$_st_tmp/inspect_be"; mkdir -p "$_st_tmp/inspect_be"
+    st_assemble "" "$_st_tmp/tools" --backends-dir "$_st_tmp/$_be"
+    tar -xzf "$_st_tmp/out_st/simple-sdk-1.0.0-rc.77-linux-x86_64.spk" -C "$_st_tmp/inspect_be"
+    for _req in STATUS libbackend_c-x86_64-unknown-linux-gnu-v1.so; do
+      [ -f "$_st_tmp/inspect_be/simple-sdk-1.0.0-rc.77-linux-x86_64/lib/backends/$_req" ] || {
+        echo "SELFTEST FAIL: $_be: lib/backends/$_req not packaged" >&2; exit 1; }
+    done
+  done
+  st_assemble "no libbackend_* library under" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_none"
+  # A STATUS file alone is not a runtime library.
+  mkdir -p "$_st_tmp/lib_status/backends"; printf 'backend_c=failed\n' > "$_st_tmp/lib_status/backends/STATUS"
+  st_assemble "runtime lib/ directory is empty" "$_st_tmp/tools" --lib-dir "$_st_tmp/lib_status"
+
+  echo "PASS — assemble-sdk-spk selftest (valid SDK passed; lib/ from backends archive; missing required tools, lib/, build_runner/SCV and seed binary/phase rejected)"
 }
 
 VERSION=""
@@ -818,10 +905,14 @@ CAP_SCV_OVERRIDE=""
 CAP_CFLD_OVERRIDE=""
 CAP_DOCTOR_OVERRIDE=""
 PROBE_MODE="auto"
+BACKENDS_DIR=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --selftest) run_selftest; exit 0 ;;
+    --list-required-tools) printf '%s\n' $REQUIRED_TOOLS; exit 0 ;;
+    --backends-dir) BACKENDS_DIR=${2:?}; shift 2 ;;
+    --backends-dir=*) BACKENDS_DIR=${1#*=}; shift ;;
     --version) VERSION=${2:?}; shift 2 ;;
     --version=*) VERSION=${1#*=}; shift ;;
     --platform) PLATFORM=${2:?}; shift 2 ;;
@@ -880,4 +971,4 @@ assemble_sdk \
   "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OPTIONAL_TOOLS_PIN" \
   "$COMPILER" "$COMPILER_DIR" "$TOOLS_DIR" "$BUILD_RUNNER" "$TEST_RUNNER" \
   "$SPM" "$LIB_DIR" "$STDLIB_DIR" "$SOURCE_ROOT" "$OUT_DIR" \
-  "$CAP_SPM_OVERRIDE" "$CAP_SCV_OVERRIDE" "$CAP_CFLD_OVERRIDE" "$CAP_DOCTOR_OVERRIDE" "$PROBE_MODE"
+  "$CAP_SPM_OVERRIDE" "$CAP_SCV_OVERRIDE" "$CAP_CFLD_OVERRIDE" "$CAP_DOCTOR_OVERRIDE" "$PROBE_MODE" "$BACKENDS_DIR"
