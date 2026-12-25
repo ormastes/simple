@@ -2,7 +2,10 @@
 # @req: REQ-COMPILER-SHB-001
 """The interface cache on real files: the two-level decision (source, then
 interface), `validate_shb`, the dependency check and the batch run.
-The extractor reads the parsed module, so every fixture is parsed first."""
+Another module is parsed before every case step: the cache has to parse the
+source it is asked about, not describe the module that was parsed last.
+
+Bug: shb_cache_process_file_never_parses_the_source_2026-12-25"""
 use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_exists, file_read_bytes, file_write, file_write_bytes, file_delete, mkdir_p, getpid}
 use compiler.core.ast.{ast_reset}
@@ -31,10 +34,10 @@ fn save(name: text, source: text) -> text:
     expect(file_write(path, source)).to_equal(true)
     reset_all_pools()
     ast_reset()
-    parse_module(source, path)
+    parse_module("pub enum Unrelated:\n    One\n", "unrelated.spl")
     path
 
-# File times count seconds: without this an edit in the same second is not seen.
+# A file without a stored source time is compared by its source hash.
 fn forget_mtime(shb_path: text):
     var bytes = file_read_bytes(shb_path) ?? []
     for i in MTIME_AT..(MTIME_AT + 8):
@@ -58,6 +61,9 @@ describe "the interface cache":
         expect(first.old_interface_hash).to_equal(0)
         expect(file_exists(shb)).to_equal(true)
         expect(file_exists(shb + ".tmp")).to_equal(false)
+        val stored = ShbReader.open(shb).read_all().enums
+        expect(stored.len()).to_equal(1)
+        expect(stored[0].name).to_equal("Color")
         step("Same source: by file time, then by source hash")
         expect(cache.process_file(path).status).to_equal(SHB_CACHE_UNCHANGED)
         forget_mtime(shb)
@@ -67,8 +73,7 @@ describe "the interface cache":
         val body = cache.process_file(path)
         expect(body.status).to_equal(SHB_CACHE_BODY_ONLY)
         expect(body.interface_hash).to_equal(first.interface_hash)
-        step("One more public name")
-        forget_mtime(shb)
+        step("One more public name, saved within the same second")
         save("levels", MORE_NAMES)
         val changed = cache.process_file(path)
         expect(changed.status).to_equal(SHB_CACHE_INTERFACE)
@@ -80,6 +85,18 @@ describe "the interface cache":
         val result = new_cache().process_file(DIR + "/absent.spl")
         expect(result.status).to_equal(SHB_CACHE_ERROR)
         expect(result.interface_hash).to_equal(0)
+
+    it "answers an error for a source that does not parse and keeps the last good file":
+        val cache = new_cache()
+        val path = save("broken", ONE_NAME)
+        val shb = cache.source_to_shb_path(path)
+        val good = cache.process_file(path)
+        save("broken", "pub enum Color:\n    Red\npub fn (:\n")
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_ERROR)
+        expect(ShbReader.open(shb).interface_hash()).to_equal(good.interface_hash)
+        step("Repaired again: the file is still right")
+        save("broken", ONE_NAME)
+        expect(cache.process_file(path).status).to_equal(SHB_CACHE_UNCHANGED)
 
     it "validate_shb answers missing, fresh, stale and error":
         val cache = new_cache()
