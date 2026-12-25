@@ -40,7 +40,8 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
     launch_metadata_sidecar_path, render_launch_metadata_sidecar}
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use compiler.driver.cache.native_build_environment_identity.{native_build_link_environment_digest_v1}
+use compiler.driver.cache.native_build_environment_identity.{native_build_link_environment_digest_v1,
+    native_build_module_environment_snapshot_fingerprint_v1}
 use std.env.variables.{env_list_checked}
 use compiler.driver.driver_log_helpers.{native_build_coordinator_span_start_v1,
     native_build_coordinator_span_end_v1, log_build_trace}
@@ -128,6 +129,7 @@ pub class NativeBuildWarmReceiptState:
     args: [text]
     closure_count: i64
     runtime_source_identity: text = ""
+    link_identity: text = ""
     counters: NativeBuildWarmReadCountersV1 = _warm_empty_counters()
     witnessed_sources: Dict<text, text> = {}
     snapshot_root: text = ""
@@ -533,9 +535,36 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".",
         env_set("SIMPLE_SCV_SOURCE_DRIFTED", "")
     bound
 
+# Module settings that stay out of the key of the finished binary.
+val _WARM_ENVIRONMENT_DROPPED_V1: [text] = [
+    # Stops a failing build earlier; only exit 0 is stored. The worker request sets it after the early check.
+    "SIMPLE_COMPILE_FAIL_FAST",
+    # A counter that every start raises; the `scv` row holds the tree itself.
+    "SIMPLE_SCV_INVENTORY_GENERATION",
+    # Set only where the caller holds the source authority; the `scv` row holds the inventory digest.
+    "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+    # A process count, as --threads.
+    "SIMPLE_NATIVE_BUILD_THREADS",
+    # Read only by the admission of workers.
+    "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY",
+]
+
+# The settings that can change compiled code (the list of the object cache),
+# with llc and clang by content. "" = unknown: no finished binary is reused.
+fn _warm_module_environment_v1() -> text:
+    match env_list_checked():
+        case Err(_): ""
+        case Ok(snapshot):
+            var kept: [(text, text)] = []
+            for pair in snapshot:
+                if not _WARM_ENVIRONMENT_DROPPED_V1.contains(pair.0):
+                    kept.push(pair)
+            val fingerprint = native_build_module_environment_snapshot_fingerprint_v1(kept)
+            if fingerprint.valid: fingerprint.digest else: ""
+
 fn _warm_frontend_identity(
     args: [text], binary_digest: text, environment_variant_policy_identity: text,
-    index_binding: text, runtime_source_identity: text
+    index_binding: text, runtime_source_identity: text, link_identity: text
 ) -> (text, text):
     if not _warm_valid_digest(binary_digest):
         return ("", "")
@@ -545,8 +574,13 @@ fn _warm_frontend_identity(
     val profile_identity = native_build_warm_collection_profile_digest(args)
     if not profile_identity[0]:
         return ("", "")
+    val module_environment = _warm_module_environment_v1()
+    if module_environment == "" or link_identity == "":
+        return ("", "")
     var rows = [
         "binary=" + binary_digest,
+        "module_environment=" + module_environment,
+        "link_identity=" + link_identity,
         "scv=" + scv_binding,
         "package_index=" + index_binding,
         "runtime_sources=" + runtime_source_identity,
@@ -1618,18 +1652,17 @@ fn _warm_link_file_v1(path: text) -> bool:
     false
 
 # Everything outside the objects that decides the bytes of the linked output:
-# link settings, linker programs, the runtime C sources, runtime archives,
-# linker scripts and provider objects, by content. When a part cannot be read
-# the answer is unique to this call, so it never equals a recorded one.
-pub fn native_build_link_identity_v1(args: [text]) -> text:
-    val unavailable = "unavailable-{getpid()}-{time_now_unix_micros()}"
+# link settings, linker programs, the runtime C sources (`sources`), runtime
+# archives, linker scripts and provider objects, by content. "" when a part
+# cannot be read.
+fn _warm_link_identity_v1(args: [text], sources: text) -> text:
     var environment = ""
     match env_list_checked():
-        case Err(_): return unavailable
+        case Err(_): return ""
         case Ok(snapshot): environment = native_build_link_environment_digest_v1(snapshot)
     val (listed, inputs_ok) = _warm_runtime_and_link_inputs(args)
     if not inputs_ok:
-        return unavailable
+        return ""
     var paths = listed
     for field in _WARM_LINK_PATH_FIELDS_V1:
         val value = env_get(field) ?? ""
@@ -1652,14 +1685,17 @@ pub fn native_build_link_identity_v1(args: [text]) -> text:
         if _warm_link_file_v1(value) and _warm_lexical_abs(value) != output:
             paths.push(value)
     val (rows, _hashed) = _warm_rows_for_paths_with_settled_v1([], paths)
-    if paths.len() > 0 and rows.len() == 0:
-        return unavailable
+    if (paths.len() > 0 and rows.len() == 0) or environment == "" or sources == "":
+        return ""
+    _warm_digest_text("simple-native-link-identity-v1\n" + environment + "\n" + sources + "\n" + rows.join("\n"))
+
+# The same for a record that is compared later: an unreadable part gives an
+# answer unique to this call, so it never equals a recorded one.
+pub fn native_build_link_identity_v1(args: [text]) -> text:
     # A compiler installed without runtime sources links archives only.
     val sources = if find_runtime_source_dir() == "": "none" else: _warm_runtime_source_identity(args)
-    if environment == "" or sources == "":
-        return unavailable
-    val identity = _warm_digest_text("simple-native-link-identity-v1\n" + environment + "\n" + sources + "\n" + rows.join("\n"))
-    if identity == "": unavailable else: identity
+    val identity = _warm_link_identity_v1(args, sources)
+    if identity == "": "unavailable-{getpid()}-{time_now_unix_micros()}" else: identity
 
 pub fn native_build_warm_candidate_publish_with_snapshot_v1(
     paths: [text], witnessed: Dict<text, text>
@@ -1918,8 +1954,9 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
     if runtime_source_identity == "" or (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return (_warm_empty_state(), None)
     val (binary_digest, selected) = _warm_measure_compiler_with_memo_v1(simple_bin)
+    val link_identity = _warm_link_identity_v1(args, runtime_source_identity)
     val identity = _warm_frontend_identity(
-        args, binary_digest, environment_variant_policy_identity, index_binding, runtime_source_identity)
+        args, binary_digest, environment_variant_policy_identity, index_binding, runtime_source_identity, link_identity)
     val key = identity[0]
     if key == "":
         return (_warm_empty_state(), selected)
@@ -1946,6 +1983,7 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
         collection_profile_digest: identity[1],
         index_binding: index_binding,
         closure_count: closure_count, runtime_source_identity: runtime_source_identity,
+        link_identity: link_identity,
         counters: counters_after_hit,
         witnessed_sources: active_reader.witnessed_digests,
         snapshot_root: active_reader.snapshot_root,
@@ -2173,7 +2211,8 @@ pub fn native_build_warm_receipt_finish_with_counters_v1(
         _warm_package_keyed_v1() and
         _warm_index_binding() == state.index_binding and
         file_exists(state.candidate_path) and state.runtime_source_identity != "" and
-        runtime_identity_now == state.runtime_source_identity
+        runtime_identity_now == state.runtime_source_identity and
+        _warm_link_identity_v1(state.args, runtime_identity_now) == state.link_identity
     native_build_coordinator_span_end_v1("warm_finish_runtime_validate", runtime_start_ms)
     if finish_admitted:
         val candidate_start_ms = native_build_coordinator_span_start_v1()

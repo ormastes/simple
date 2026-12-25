@@ -34,6 +34,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.hir.hir_types.*
+use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal_constant_v1}
@@ -1451,9 +1452,8 @@ impl MirLowering:
                     if self.result_try_tuple_payload_type(payload_type) != None:
                         supported = true
             case HirTypeKind.Bool:
-                if default_expr == None or is_nil_projection:
-                    result_type = MirType.bool()
-                    supported = true
+                result_type = MirType.bool()
+                supported = true
             case HirTypeKind.Char:
                 # A char payload is a raw scalar word; enum_payload_value
                 # passes it through, as the Ok(c) match binding does.
@@ -1631,6 +1631,11 @@ impl MirLowering:
                             var b_fallback = self.builder
                             fallback = b_fallback.emit_cast(mir_operand_copy(fallback), result_type)
                             self.builder = b_fallback
+                    case HirTypeKind.Bool:
+                        # A default read from a runtime word is not an i1 yet.
+                        val fallback_type = self.local_mir_type_of(fallback) ?? MirType.unit()
+                        if fallback_type.kind != MirTypeKind.Bool:
+                            fallback = self.enum_payload_value(fallback, result_type)
                     case _: ()
                 b_err = self.builder
                 b_err.emit_copy(result_local, fallback)
@@ -3941,6 +3946,8 @@ impl MirLowering:
         """
         val chain_depth_here = self.push_chain_copy_depth
         self.push_chain_copy_depth = 0
+        if method == TRY_EXITS_METHOD:
+            return self.lower_try_exits_v1(receiver)
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
         # bracket_slice (HirExpr flag, set only for the bracket form `x[a:b]`)
         # lowers exactly like `.slice` except that a TEXT receiver is cut by
