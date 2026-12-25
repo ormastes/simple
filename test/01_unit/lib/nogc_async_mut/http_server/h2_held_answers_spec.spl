@@ -156,6 +156,17 @@ fn held(peer: Peer) -> i64:
         return peer.worker.h2_connections[fd].held_answer_bytes()
     -1
 
+fn taken_slowly(peer: Peer, began: i64):
+    """130 seconds go by, and the client takes 120000 bytes in them."""
+    peer.worker.reap_expired(began)
+    for fd in peer.worker.h2_connections.keys():
+        var conn = peer.worker.h2_connections[fd]
+        conn.taken_bytes = conn.taken_bytes + 120000
+        conn.taken_at = began + 130000
+        conn.progress_at = began + 130000
+        peer.worker.h2_connections[fd] = conn
+    peer.worker.reap_expired(began + 130000)
+
 describe "the answers that an HTTP/2 connection waits for":
     it "come all, 8 in a turn, without another frame of the client":
         val seen = no_requests()
@@ -238,20 +249,62 @@ describe "the answers that an HTTP/2 connection waits for":
             peer.worker.reap_expired(began + 31000)
             expect(held(peer)).to_equal(-1)
             expect(peer.worker.h2_held.stalled).to_equal(1)
-            expect(peer.worker.h2_held.held_bytes).to_equal(0)
+            expect(peer.worker.h2_held.share.used).to_equal(0)
         )
 
     it "count for all connections of the worker, and a new one gets 503 above the limit":
         with_peer(no_requests(), \peer:
             started(peer)
-            sent(peer, request(1, "/large"))
-            expect(peer.worker.h2_held.held_bytes).to_equal(SEND_PIECE_BYTES)
-            peer.worker.h2_held.hold(-1, H2_MAX_WORKER_HELD_BYTES - SEND_PIECE_BYTES)
-            sent(peer, window_update(0, 1000))
-            expect(frames(sent(peer, request(3, "/app/a")), 0)[0]).to_contain("503")
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)[0]).to_contain("503")
             expect(peer.worker.h2_held.refused).to_equal(1)
-            peer.worker.h2_held.hold(-1, 0)
-            expect(frames(sent(peer, request(5, "/app/b")), 0)).to_equal(["5 GET /app/b?"])
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", 0)
+            expect(frames(sent(peer, request(3, "/app/b")), 0)).to_equal(["3 GET /app/b?"])
+            sent(peer, request(5, "/large"))
+            expect(peer.worker.h2_held.share.used).to_equal(SEND_PIECE_BYTES)
+        )
+
+    it "of one client are refused above its share, those of others are not":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(1, "/app/a")), 0)[0]).to_contain("503")
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", 0)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            expect(frames(sent(peer, request(3, "/app/b")), 0)).to_equal(["3 GET /app/b?"])
+        )
+
+    it "of a slow client may wait while another one makes the limit scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            taken_slowly(peer, current_time_ms())
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+        )
+
+    it "have to be taken faster by a client that holds much, from the time the limit is scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            sent(peer, request(1, "/large"))
+            peer.worker.h2_held.hold(-1, "127.0.0.1:1", H2_MAX_WORKER_HELD_BYTES / 4)
+            val began = current_time_ms()
+            taken_slowly(peer, began)
+            peer.worker.h2_held.hold(-2, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 4)
+            peer.worker.reap_expired(began + 130000)
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
+            for fd in peer.worker.h2_connections.keys():
+                expect(peer.worker.h2_connections[fd].hurried_since).to_equal(began + 130000)
+            taken_slowly(peer, began + 130000)
+            expect(peer.worker.h2_held.stalled).to_equal(1)
+        )
+
+    it "are started one by one on a connection while the limit is scarce":
+        with_peer(no_requests(), \peer:
+            started(peer)
+            peer.worker.h2_held.hold(-1, "192.0.2.1:1", H2_MAX_WORKER_HELD_BYTES / 2)
+            sent(peer, request(1, "/large") + request(3, "/large"))
+            expect(held(peer)).to_equal(SEND_PIECE_BYTES)
         )
 
 describe "an HTTP/2 connection without a request":

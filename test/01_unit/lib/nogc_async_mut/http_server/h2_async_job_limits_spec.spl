@@ -146,11 +146,10 @@ describe "the jobs that an HTTP/2 client starts":
         val seen = Started(jobs: [])
         with_worker(seen, \bench:
             var w = bench.worker
-            for index in 0..1024:
-                w.async_running.jobs[0 - index - 1] = 0
+            w.async_running.places.change("192.0.2.1:1", 1024)
             val client = opened(bench)
             expect(answers(bench, client, request(1, "/slow"))).to_equal(["1:other"])
-            w.deliver_async_completion(-1, current_time_ms())
+            w.async_running.places.change("192.0.2.1:1", -1)
             expect(answers(bench, client, request(3, "/slow"))).to_equal([])
             expect(seen.jobs.len()).to_equal(1)
             client.close()
@@ -173,11 +172,31 @@ describe "the request bodies in running jobs":
         val large = HttpRequestData(method: "POST", path: "/slow", query: "", version: "HTTP/2",
             headers: [], body: "x".repeat(100), params: {}, peer_addr: "127.0.0.1")
         var running = RunningAsyncJobs.none()
-        running.body_bytes = 268435456 - 150
+        running.body_bytes.change("192.0.2.1:1", 268435456 - 150)
         expect(running.start(1, large)).to_equal(true)
         expect(running.start(2, large)).to_equal(false)
         running.end(1)
         expect(running.start(2, large)).to_equal(true)
+
+describe "the running jobs of one client":
+    it "are at most an eighth of the places when half of them are taken":
+        val from_one = HttpRequestData(method: "GET", path: "/slow", query: "", version: "HTTP/2",
+            headers: [], body: "", params: {}, peer_addr: "192.0.2.1:1000")
+        val from_other = HttpRequestData(method: "GET", path: "/slow", query: "", version: "HTTP/2",
+            headers: [], body: "", params: {}, peer_addr: "192.0.2.2:1000")
+        var running = RunningAsyncJobs.none()
+        var taken = 0
+        for index in 0..600:
+            if running.start(index, from_one):
+                taken = taken + 1
+        expect(taken).to_equal(512)
+        for index in 600..900:
+            if running.start(index, from_other):
+                taken = taken + 1
+        expect(taken).to_equal(512 + 128)
+        running.end(600)
+        expect(running.start(900, from_one)).to_equal(false)
+        expect(running.start(900, from_other)).to_equal(true)
 
 describe "the answer of a job whose HTTP/2 client has left":
     it "is dropped":
