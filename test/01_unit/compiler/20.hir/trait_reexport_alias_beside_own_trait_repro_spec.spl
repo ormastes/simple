@@ -1,0 +1,74 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: trait_through_reexport_alias_beside_own_trait_unresolved_2026-12-24
+# @tag:unix
+"""
+# Re-exported aliased trait beside exporting module's own trait of original name (reproducer)
+
+When `mid` has `export use vlib.{Namer as N2}` AND its own `trait Namer`, and
+`main` imports `use mid.{N2}` and writes `impl N2 for Mine:`, lowering `N2`
+used to fail with `unresolved type: Namer` because `lower_trait` looked up the
+synthesized `self: Namer` type in `main`'s scope where `Namer` had two owners
+(`vlib` and `mid`).
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn src_file(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_checked(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "err:" + lowering.errors[0].message
+        for w in lowering.warnings:
+            if w.message.contains("[W-IMPORT-UNLISTED]"):
+                return "warn:" + w.message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "interp:" + e.message
+
+val VLIB =
+    "trait Namer:\n" +
+    "    fn id(self) -> i64\n" +
+    "    fn who(self) -> i64: self.id() + 10\n"
+
+val MID_OWN =
+    "trait Namer:\n" +
+    "    fn id(self) -> i64\n" +
+    "    fn who(self) -> i64: self.id() + 20\n"
+
+describe "trait_through_reexport_alias_beside_own_trait_unresolved_2026-12-24 reproducer":
+    it "resolves export use vlib.{Namer as N2} beside mid's own trait Namer without unresolved type: Namer":
+        val mid_src = "export use vlib.\{Namer as N2\}\n" + MID_OWN
+        val main_src =
+            "use mid.\{N2\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl N2 for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Mine(v: 4).who()\n"
+        # vlib.Namer.who adds 10 -> 4 + 10 = 14 (not mid.Namer's +20 = 24)
+        expect(run_checked([src_file("main", main_src), src_file("mid", mid_src), src_file("vlib", VLIB)])).to_equal("int:14")
