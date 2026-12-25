@@ -1035,6 +1035,17 @@ if val name = input.?:
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
 
+# In a place declared bool (also a `-> bool` result) it asks whether the value is
+# present, also as an arm
+val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
+# (an empty list or dict is absent for `.?`, also inside Some)
+# Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
+# bool or write `.is_some()`. `bool?` beside bool is a `bool?`, with a warning.
+# Beside `nil` the value is a `T?`: `val x = if ready: 3 else: nil` is an `i64?`.
+# The robust and critical profiles want that type written (E-OPT-JOIN).
+# Beside another type (`i64?` beside 0.5, `i32?` beside an i64) it is E-OPT-JOIN in
+# every profile: declare the type of the place. A number literal that fits is fine.
+
 # Still works in boolean context (truthiness of T?)
 if str.?:                     # truthy if non-None, non-empty
     use(str)

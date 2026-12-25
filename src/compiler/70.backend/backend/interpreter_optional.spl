@@ -175,7 +175,7 @@ pub fn interp_type_is_any(t: HirType) -> bool:
 
 fn interp_is_accessor_call(e: HirExpr) -> bool:
     match e.kind:
-        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and (method == "pop" or method == "first" or method == "last")
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and ["pop", "first", "last", "min", "max"].contains(method)
         case _: false
 
 fn interp_is_get_call(e: HirExpr) -> bool:
@@ -184,10 +184,9 @@ fn interp_is_get_call(e: HirExpr) -> bool:
         case _: false
 
 fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
-    """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`
-    or `a.last()` on an array."""
-    if not interp_is_accessor_call(e): return false
-    ctx.env.take_array_accessor() != ""
+    """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`,
+    `a.last()`, `a.min()` or `a.max()` on an array."""
+    interp_is_accessor_call(e) and ctx.env.take_array_accessor() != ""
 
 fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
     if interp_absent(v):
@@ -223,9 +222,27 @@ pub fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -
             return Ok(v)
     if not interp_is_plain_slot(slot, ctx):
         return Ok(v)
+    interp_open_number(v, span)
+
+fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
+    """The payload of a `T?` operand; an absent one stops the program."""
+    if not interp_is_option(v):
+        return Ok(v)
     if interp_absent(v):
         return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
     Ok(interp_present_inner(v))
+
+fn interp_open_number(v: Value, span: Span) -> Result<Value, BackendError>:
+    """The payload of a `T?` where a value is needed; nil and None stop."""
+    if interp_absent(v):
+        return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
+    Ok(interp_present_inner(v))
+
+fn interp_open_scalar(v: Value) -> Value:
+    """`Some(3)` as 3, for a method of the number; anything else as it is."""
+    match interp_present_inner(v):
+        case Value.Int(_) | Value.Float(_) | Value.Bool(_): interp_present_inner(v)
+        case _: v
 
 fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value, BackendError>:
     """The element for a direct array accessor call in a place of type T
@@ -404,7 +421,7 @@ impl InterpreterBackendImpl:
     fn eval_let_init(symbol_id: i64, let_type: HirType, init: HirExpr, declared_slot: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """A binding `val v = e.?` (the `if val v = e` / `?.` desugar) holds
         the payload or nil; elsewhere `.?` is the presence bool. A declared
-        bool binder keeps presence unless `e` itself is `bool?` (MIR rule,
+        bool binder keeps presence, for every payload (MIR rule,
         mir_lowering_stmts.spl). An `if val`/`while val` binder is never a
         declared slot: its Bool type is the payload type of a `bool?` base,
         which often carries no recorded type (a local, a call result)."""
@@ -414,13 +431,6 @@ impl InterpreterBackendImpl:
                 match let_type.kind:
                     case HirTypeKind.Bool:
                         payload_mode = init.implicit_option_binding or not declared_slot
-                        if not payload_mode and base.has_type_:
-                            match base.type_.kind:
-                                case HirTypeKind.Optional(inner_t):
-                                    match inner_t.kind:
-                                        case HirTypeKind.Bool: payload_mode = true
-                                        case _: ()
-                                case _: ()
                     case _: ()
                 if payload_mode:
                     val bv = self.eval_expr(base, ctx)?
@@ -432,7 +442,9 @@ impl InterpreterBackendImpl:
                     return Ok(interp_present_inner(bv))
             case HirExprKind.MethodCall(_, _, _, _):
                 if init.implicit_option_binding:
-                    val found = self.eval_expr(init, ctx)?
+                    var call = init
+                    call.implicit_option_binding = false
+                    val found = self.eval_expr(call, ctx)?
                     if interp_absent(found) and interp_is_accessor_call(init) and interp_goes_to_optional_place(symbol_id, ctx):
                         ctx.env.take_array_accessor()
                         return Ok(found)

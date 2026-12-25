@@ -26,3 +26,38 @@ branch and for a unary operand. The argument of type `char` should be refused li
 | `Ok(p)` for `Result<i64, _>`, `Some(p)`, `id(p)` with a generic `id` | an address |
 | `p + "x"` on a text | an address in front of the text |
 | `pl(p)` with a parameter `i64`, `p` absent | passes 3 and does not stop |
+
+## Remeasured 2026-12-25 on the option-operand branch (release 42a87131305 merged)
+
+Right in both lanes now: the first three rows of the first table; `-p`, `0..p`, `z = p`, `z += p`, `[p, 1]`,
+`val z = if c: p else: 0` (also as a `match`, beside nil and for texts), `id(p)`, `p + "x"`. Specs: option_number_places_native_spec,
+interpreter_option_number_places_spec.
+
+Still wrong natively, the interpreter is right:
+
+| Program | Native | Interpreter |
+|---|---|---|
+| `Ok(p)` for `Result<i64, text>`, then `.unwrap()`, with `p = xs.get(1)` tested and 6 | an address | `6` |
+| `val s = Some(p)`, then `s.is_some()` | does not compile (unresolved method) | `true` |
+| `pl(p)` with a parameter `i64`, `p` absent | passes 3 | stops, "unwrap called on None" |
+| `use_(cs.pop())` with `fn use_(c: char)` | no output | `b` |
+
+The first and the third are P1, silent wrong numbers, and next to repair:
+
+```simple
+fn r(xs: [i64]) -> Result<i64, text>:
+    val p = xs.get(1)
+    if p.is_none(): return Err("none")
+    Ok(p)
+fn main():
+    print "{r([5, 6]).unwrap()}"      # 6; native 212529123214145
+```
+
+```simple
+fn pl(n: i64) -> i64: n + 1
+fn main():
+    val xs = [5, 6]
+    val p = xs.get(7)
+    val h = p.is_none()
+    print "{h} {pl(p)}"               # stops, "unwrap called on None"; native: true 4
+```
