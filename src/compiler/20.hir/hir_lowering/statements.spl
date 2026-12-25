@@ -1143,15 +1143,30 @@ impl HirLowering:
             case HirExprKind.IntLit(_, None): return HirType(kind: HirTypeKind.Int(64, true), span: span)
             case HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None): return HirType(kind: HirTypeKind.Float(64), span: span)
             # `k + 1` over `u32` is a `u32`; the pass above knows only `i64`.
-            case HirExprKind.Binary(HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod, left, right):
+            case HirExprKind.Binary(HirBinOp.Shl | HirBinOp.Shr, left, _): return self.join_arm_value_type_v1(left, span)
+            case HirExprKind.Binary(HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor, left, right):
                 val left_type: HirType = self.join_arm_value_type_v1(left, span)
                 val right_type: HirType = self.join_arm_value_type_v1(right, span)
                 if hir_value_is_number_literal_v1(right): return left_type
                 if hir_value_is_number_literal_v1(left): return right_type
                 return if hir_types_equal(left_type, right_type): left_type else: known
-            case HirExprKind.Unary(HirUnaryOp.Neg, operand): return self.join_arm_value_type_v1(operand, span)
+            case HirExprKind.Unary(HirUnaryOp.Neg | HirUnaryOp.BitNot, operand): return self.join_arm_value_type_v1(operand, span)
+            # `t.0`: a slot of a tuple.
+            case HirExprKind.Index(base, index_value):
+                match index_value.kind:
+                    case HirExprKind.IntLit(slot, _):
+                        val tuple_type: HirType = if base.has_type_: base.type_ else: self.binding_kind_type(base.kind, span)
+                        val slot_types = hir_binding_tuple_elements(tuple_type, span)
+                        if slot >= 0 and slot < slot_types.len(): return slot_types[slot]
+                    case _: ()
             # `Mark(on: c)` of a record without type parameters.
-            case HirExprKind.Call(callee, _, type_args):
+            case HirExprKind.Call(callee, args, type_args):
+                val wraps = match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name == "Some" and args.len() == 1
+                    case _: false
+                if wraps:
+                    val wrapped: HirType = self.join_arm_value_type_v1(args[0].value, span)
+                    return if binding_type_is_unknown(wrapped): known else: HirType(kind: HirTypeKind.Optional(wrapped), span: span)
                 val owner = _hir_expr_symbol_or_invalid(callee.kind)
                 if type_args.len() == 0 and owner.is_valid():
                     if val info = self.symbols.get_symbol_raw(owner.id):

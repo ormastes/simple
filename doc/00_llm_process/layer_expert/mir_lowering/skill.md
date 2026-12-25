@@ -2328,6 +2328,7 @@ bool tells them apart. Row: `dotq_match_arm_value_compiled_reads_true_2026-12-24
 An i64 slot can hold a number, an option handle or a tagged word, and `mir_merge_arm_types` sees only MIR types.
 `check_float_join_words_v1` looks at the HIR type of each arm: option, `T` and `any` beside a float are refused, a word
 without a type is converted and counted (`W-JOIN-UNTYPED-WORD`). Do not refuse "unknown": `d.len()` was such a word.
+Beside nil `join_untyped_optional_arms` gives the same warning. The one classifier of arm types is HIR `join_arm_value_type_v1`; add a missing form there, not a second classifier in MIR.
 A declared f64 place puts its type on the join node (`hir_float_slot_part_v1`), so MIR sees it as declared.
 A builtin that returns an integer needs its type in two places: HIR `builtin_call_int_type_v1`, and MIR
 `remember_local_hir_type` on the result, else its 3 is read as nil in an `i64?` place (`val n: i64? = s.len()` gave nil).

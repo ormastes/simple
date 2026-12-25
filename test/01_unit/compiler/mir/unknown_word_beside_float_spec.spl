@@ -2,13 +2,14 @@
 # @cover src/compiler/20.hir/hir_lowering/statements.spl
 # @req REQ-SSPEC-UNIT
 """
-# An integer word beside a float in an if or match without a type
+# A word of unknown type beside a float or nil in an if or match without a type
 
 An integer beside a float becomes that float. Compiled, an option, a `T` or an
 `any` is the same kind of word as an integer, and converting its handle or tag
 gave a wrong number, so these are refused. Where the compiler does not know the
 type of the word it converts and says so (W-JOIN-UNTYPED-WORD); the robust and
-critical profiles refuse it. A place with a declared type decides alone.
+critical profiles refuse it. Beside nil such a word is a warning too: a present 3
+is the word of nil. A place with a declared type decides alone.
 
 Bug: native_undeclared_optional_arm_beside_other_number_is_garbage_2026-12-25
 """
@@ -102,6 +103,21 @@ describe "an integer word beside a float":
             val got = undeclared("xs: [i64]", UNTYPED)
             env_set("SIMPLE_SAFETY_PROFILE", before)
             expect(got).to_equal("error W-JOIN-UNTYPED-WORD: the type of this arm is not known beside a float arm")
+
+    it "warns beside nil, where a present 3 would read as nil":
+        val source = "fn f(c: bool, xs: [i64]) -> i64:\n    val v = if c: " + UNTYPED + " else: nil\n    v ?? -1\n"
+        expect(said(source)).to_start_with("warning W-JOIN-UNTYPED-WORD: a present 3 reads as nil")
+        expect(said(source.replace("val v =", "val v: i64? ="))).to_equal("")
+        expect(said(file_read("test/fixtures/repro/rel100_c21f/nil_arm_joins.spl"))).to_equal("")
+
+    it "refuses it beside nil in the robust and critical profiles":
+        val before = env_get("SIMPLE_SAFETY_PROFILE") ?? ""
+        for profile in ["robust", "critical"]:
+            step("Lower under " + profile)
+            env_set("SIMPLE_SAFETY_PROFILE", profile)
+            val got = said("fn f(c: bool, xs: [i64]) -> i64:\n    val v = if c: " + UNTYPED + " else: nil\n    v ?? -1\n")
+            env_set("SIMPLE_SAFETY_PROFILE", before)
+            expect(got).to_start_with("error E-OPT-JOIN: untyped if/match binding joins nil")
 
     it "refuses a type parameter":
         expect(said("fn f<T>(c: bool, x: T) -> text:\n    val v = if c: x else: 0.5\n    \"\{v}\"\n")).to_equal("error E-OPT-JOIN: the arms are `T` and `f64`")

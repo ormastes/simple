@@ -94,7 +94,8 @@ fn second(items) -> i64:           # `items: [Rec]` has no warning
 `W-JOIN-UNTYPED-WORD` names an integer word of unknown type beside a float in an
 `if` or `match` without a declared type. It is converted as an integer, which is
 wrong if the word is something else, so declare the type of the place. The robust
-and critical profiles refuse it; the other profiles follow when a build of the
+and critical profiles refuse it. Beside `nil` the same word is a warning, because a
+present 3 is the word of nil there. Beside a float, the other profiles follow when a build of the
 compiler, the library and the applications reports none.
 
 ```simple
