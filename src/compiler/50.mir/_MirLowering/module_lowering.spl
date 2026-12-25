@@ -4,6 +4,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1,
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
 use compiler.common.value_access.{rt_enum_discriminant}
+use compiler.hir.module_initialization_order.{module_initializers_by_need}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -726,6 +727,23 @@ fn runtime_module_initializer_type_fallback(const_: HirConst) -> bool:
         # here; `lower_runtime_module_initializers_named` lowers `None` with
         # the ordinary expression path, giving a none-initialized slot.
         case Optional(_): true
+        # No type: the name of a function or a type stays what it is, any other
+        # expression is a value.
+        case Infer(_, _) | Error | Any | Function(_, _, _):
+            module_initializer_reads_value_v1(const_.value.kind)
+        case Unit | Char: false
+        # A record, list, dict or tuple named by, or taken out of, another
+        # module value. Without a slot each read evaluated the initializer
+        # again and saw what the other one holds by then.
+        case _:
+            match const_.value.kind:
+                case Lambda(_, _, _): false
+                case _: true
+
+fn module_initializer_reads_value_v1(kind: HirExprKind) -> bool:
+    match kind:
+        case Field(_, _, _) | Index(_, _) | TupleIndex(_, _) | Unwrap(_) | NullCoalesce(_, _) | OptionalChain(_, _): true
+        case If(_, _, _) | IfChain(_, _) | MatchCase(_, _) | Block(_) | StructLit(_, _): true
         case _: false
 
 fn runtime_module_initializers_in_declaration_order(consts: [HirConst], script_steps: Dict<i64, text> = {}) -> [HirConst]:
@@ -4729,6 +4747,11 @@ impl MirLowering:
             match const_.value.kind:
                 case DictLit(_, _, _): return
                 case _: ()
+            # The same for a value whose type only its lowering knows.
+            match const_.type_.kind:
+                case Infer(_, _) | Error | Any | Function(_, _, _):
+                    if module_initializer_reads_value_v1(const_.value.kind): return
+                case _: ()
         val static_type = match folded:
             case Some(const_value):
                 match const_.type_.kind:
@@ -4825,7 +4848,7 @@ impl MirLowering:
             self.global_statics_by_id[sym_id] = lowered_static
 
     me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1):
-        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index)
+        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index, module.functions.values())
 
     me hir_const_is_function_slot(const_: HirConst) -> bool:
         """True for a module-level `var` whose initializer NAMES a top-level
@@ -4852,7 +4875,13 @@ impl MirLowering:
         # A typed trait val (`val t: Tag = Alpha(..)`) converts here
         # exactly as an in-function typed let does (lower_let_stmt); a
         # no-op for every non-trait declared type.
-        val value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, const_.type_), const_.type_), const_.value.kind, const_.type_, const_.value.span)
+        var value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, const_.type_), const_.type_), const_.value.kind, const_.type_, const_.value.span)
+        # `val OLD = list`: a list and a record are values, as in a function.
+        if mir_expr_kind_may_alias_place(const_.value.kind):
+            if val record_copy = self.maybe_copy_struct_value(value, self.struct_value_syms.get(value.id), true):
+                value = record_copy
+            elif val list_copy = self.maybe_copy_array_value(value, self.lookup_local_type(value), true):
+                value = list_copy
         var value_type = self.lookup_local_type(value)
         # A dict initializer's SSA local is an i64 handle, but its MIR type
         # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
@@ -4909,7 +4938,7 @@ impl MirLowering:
         self.builder = value_builder
         Some(runtime_static)
 
-    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1):
+    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1, functions: [HirFunction] = []):
         # Bootstrap helpers invoke this entry before lower_function, and its
         # initializer bodies lower expressions directly.
         self.begin_expr_trace_session()
@@ -4964,6 +4993,12 @@ impl MirLowering:
             script_builder.module = script_module
             self.builder = script_builder
             dynamic = startup
+        # Indices again, as in runtime_module_initializers_in_declaration_order.
+        var by_need: [HirConst] = []
+        for position in module_initializers_by_need(dynamic, functions).positions:
+            val needed: HirConst = dynamic[position]
+            by_need.push(needed)
+        dynamic = by_need
         var initializer_steps: [MirInitializerStepV1] = []
         for raw_planned in dynamic:
             val planned: HirConst = raw_planned
