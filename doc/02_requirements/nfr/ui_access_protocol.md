@@ -21,7 +21,8 @@
 ## Compatibility
 
 - NFR-UAP-004: The new protocol shall be additive and shall not break existing
-  `/api/test/*`, widget tools, or screen-read flows.
+  `/api/test/*`, widget tools, or screen-read flows. An access guard in front of
+  the routes is not a change of the protocol.
 - NFR-UAP-005: Consumers that ignore the new UI access tools/routes shall
   continue to work without code changes.
 

@@ -69,8 +69,15 @@ Census, one file at a time through `parse_and_build_module`, HIR lowering and `H
 
 ## Not fixed
 
-- The Rust seed: its JIT orders a signed value against a `u64` unsigned (`below(-1, 5)` is false), both lanes compare `-1 == 18446744073709551615u64` as true, and both accept the mixed `/` and `%`.
+- The Rust seed interpreter: it compares `-1 == 18446744073709551615u64` as true and reads an unsuffixed u64-maximum literal beside a `u64` as -1 (`five < 18446744073709551615` is false). Both seed lanes accept the mixed `/` and `%`.
 - A mixed `/` or `%` whose operand types HIR lowering does not know (a call result without a typed binding) is not refused.
+
+## Seed JIT repair (2026-12-25, rel100-p1-u64-div-order)
+
+- `src/compiler_rust/compiler/src/codegen/instr/core.rs`: a signed operand against an unsigned one orders by value (`neg | ucmp` when the comparison holds for a negative signed side, `!neg & ucmp` otherwise), and `==` / `!=` require the signed side to be non-negative. A literal operand keeps the old unsigned compare, so a literal beside a `u64` still stands for a `u64`. "Literal" is decided on MIR (`literal_int_vregs`: a `ConstInt` dest or a `Copy` of one, computed once per function), not on Cranelift `iconst`, because a local read in the same block returns its defining value: `val a: i64 = -1` then `a < five_u64` takes the mixed path. `Neg` is not followed, so `-1` (and an inlined `a: i64` parameter bound to it) is signed.
+- Known limit: a negative value that MIR folds into one `ConstInt` (a hex literal of 2^63 or more passed to an `i64` parameter of an inlined function) is still read as a `u64`; the mixed-sign rule makes that source a warning.
+- `src/compiler_rust/compiler/tests/unsigned_semantics_engine_parity.rs`: `signed_against_u64_orders_by_value_on_interpreter_and_jit` (26 rows on both engines: all four orderings with the signed side on either side, i8/i16/i32 signed sides, u8/u32 unsigned sides, a literal-initialised local, a value out of a loop) and `signed_against_u64_equality_by_value_on_jit` (9 rows, JIT only, including i32 -1 against u32 max).
+- The reproducer on a rebuilt seed with `SIMPLE_EXECUTION_MODE=jit` prints `mixed: below=true below_big=true above=true under=false`; the released seed printed `below=false below_big=false above=false`.
 
 ## Verification
 
