@@ -178,6 +178,7 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_tls_server_accept", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_close_connection", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_create", "see rt_tls_get_cipher_suite"),
+    ("rt_tls_server_create_on", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_read_checked", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_shutdown", "see rt_tls_get_cipher_suite"),
     ("rt_tls_server_write", "see rt_tls_get_cipher_suite"),

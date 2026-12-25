@@ -1,0 +1,123 @@
+"""
+Lines that the terminal broke itself, and the scrollback as cells.
+
+A program that copies text out of the screen (smux capture) has to know which
+rows are one line of the program that was too long, and it wants the colours
+of old lines, not only their text.
+"""
+use std.spec
+use std.common.term.cell.{style_fg}
+use std.common.term.screen.{TerminalScreen}
+
+fn _screen(cols: i64, rows: i64, history: i64, input: text) -> TerminalScreen:
+    var made = TerminalScreen.sized(cols, rows, history)
+    made.feed_text(input)
+    made
+
+describe "Rows that continue in the next row":
+    it "marks the row that the terminal broke, not the one a newline ended":
+        val screen = _screen(4, 3, 10, "abcdef\r\nxy")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.grid.row_joined(0)).to_equal(true)
+        expect(screen.grid.row_joined(1)).to_equal(false)
+        expect(screen.grid.row_joined(2)).to_equal(false)
+
+    it "does not mark a row that is exactly full":
+        val screen = _screen(4, 3, 10, "abcd\r\nxy")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "forgets the mark when the whole row is erased":
+        var screen = _screen(4, 3, 10, "abcdef")
+        screen.feed_text("\x1b[1;1H\x1b[2K")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "gives a row that is used again no old mark":
+        var screen = _screen(4, 2, 0, "abcdef\r\n1\r\n2\r\n3")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+        expect(screen.grid.row_joined(1)).to_equal(false)
+
+    it "answers false outside the screen":
+        val screen = _screen(4, 3, 10, "abcdef")
+        expect(screen.grid.row_joined(-1)).to_equal(false)
+        expect(screen.grid.row_joined(3)).to_equal(false)
+
+describe "Scrollback as cells":
+    it "keeps the mark of a row that scrolled away":
+        val screen = _screen(4, 2, 10, "abcdef\r\n1\r\n2")
+        expect(screen.grid.history_len).to_equal(2)
+        expect(screen.grid.history_text(0)).to_equal("abcd")
+        expect(screen.grid.history_joined(0)).to_equal(true)
+        expect(screen.grid.history_joined(1)).to_equal(false)
+
+    it "hands out the characters and colours of an old line":
+        val screen = _screen(4, 2, 10, "a\x1b[31mb\x1b[0m\r\n1\r\n2")
+        expect(screen.grid.history_len).to_equal(1)
+        expect(screen.grid.history_glyph_at(0, 0)).to_equal(97)
+        expect(screen.grid.history_glyph_at(0, 1)).to_equal(98)
+        expect(style_fg(screen.grid.history_style_at(0, 0))).to_equal(0)
+        expect(style_fg(screen.grid.history_style_at(0, 1))).to_equal(2)
+
+    it "answers a blank for a line or a column that is not there":
+        val screen = _screen(4, 2, 10, "ab\r\n1\r\n2")
+        expect(screen.grid.history_glyph_at(5, 0)).to_equal(32)
+        expect(screen.grid.history_glyph_at(0, 9)).to_equal(32)
+        expect(screen.grid.history_glyph_at(-1, 0)).to_equal(32)
+        expect(screen.grid.history_style_at(5, 0)).to_equal(0)
+        expect(screen.grid.history_joined(5)).to_equal(false)
+
+# After the re-review: the mark says "the next row continues this one", so it
+# must end when the next row becomes another line.
+describe "Join mark when lines move":
+    it "ends when a line is inserted below the broken row":
+        val screen = _screen(4, 5, 10, "abcdef\r\nzz\x1b[2;1H\x1b[L")
+        expect(screen.grid.row_text(1)).to_equal("")
+        expect(screen.grid.row_text(2)).to_equal("ef")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "ends when the line below the broken row is deleted":
+        val screen = _screen(4, 5, 10, "abcdef\r\nzz\x1b[2;1H\x1b[M")
+        expect(screen.grid.row_text(1)).to_equal("zz")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "ends for the row above a region that scrolls down":
+        val screen = _screen(4, 5, 10, "abcdef\x1b[2;4r\x1b[2;1H\x1bM")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.grid.row_text(1)).to_equal("")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "ends for the row above a region that scrolls up":
+        val screen = _screen(4, 5, 10, "abcdef\x1b[2;4r\x1b[S")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.grid.row_text(1)).to_equal("")
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "ends when the rest of the line is scrolled off the bottom":
+        val screen = _screen(4, 3, 10, "abcdef\x1b[2T")
+        expect(screen.grid.row_text(2)).to_equal("abcd")
+        expect(screen.grid.row_joined(2)).to_equal(false)
+
+    it "ends for the last row of a region that scrolls away from its next row":
+        val screen = _screen(4, 5, 10, "\x1b[3;1Habcdef\x1b[1;3r\x1b[S")
+        expect(screen.grid.row_text(1)).to_equal("abcd")
+        expect(screen.grid.row_text(3)).to_equal("ef")
+        expect(screen.grid.row_joined(1)).to_equal(false)
+
+    it "travels with a broken line that scrolls down as a whole":
+        val screen = _screen(4, 4, 10, "abcdef\x1b[T")
+        expect(screen.grid.row_text(1)).to_equal("abcd")
+        expect(screen.grid.row_text(2)).to_equal("ef")
+        expect(screen.grid.row_joined(1)).to_equal(true)
+        expect(screen.grid.row_joined(0)).to_equal(false)
+
+    it "stays when the terminal breaks a line at the bottom of a region":
+        val screen = _screen(4, 3, 10, "\x1b[1;2r\x1b[2;1Habcdef")
+        expect(screen.grid.row_text(0)).to_equal("abcd")
+        expect(screen.grid.row_text(1)).to_equal("ef")
+        expect(screen.grid.row_joined(0)).to_equal(true)
+
+    it "stays on a broken line that goes into the scrollback":
+        val screen = _screen(4, 2, 10, "abcdefghij")
+        expect(screen.grid.history_text(0)).to_equal("abcd")
+        expect(screen.grid.history_joined(0)).to_equal(true)
+        expect(screen.grid.row_joined(0)).to_equal(true)
+        expect(screen.grid.row_joined(1)).to_equal(false)
