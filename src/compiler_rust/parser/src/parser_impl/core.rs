@@ -625,6 +625,32 @@ impl<'a> Parser<'a> {
                 | TokenKind::Admit
         ) && (self.peek_is(&TokenKind::Assign) || self.peek_is(&TokenKind::Dot)))
             || (matches!(&self.current.kind, TokenKind::Use) && self.peek_is(&TokenKind::Assign));
+        // `skip` alone and `skip:` are the statement. An operator after it means a
+        // variable: `skip + 1`, `skip += 1`, `skip < n`.
+        let is_skip_operand = matches!(&self.current.kind, TokenKind::Skip)
+            && matches!(
+                self.peek_next().kind,
+                TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+                    | TokenKind::PlusAssign
+                    | TokenKind::MinusAssign
+                    | TokenKind::StarAssign
+                    | TokenKind::SlashAssign
+                    | TokenKind::PercentAssign
+                    | TokenKind::Eq
+                    | TokenKind::NotEq
+                    | TokenKind::Lt
+                    | TokenKind::Gt
+                    | TokenKind::LtEq
+                    | TokenKind::GtEq
+                    | TokenKind::And
+                    | TokenKind::Or
+                    | TokenKind::As
+                    | TokenKind::DoubleQuestion
+            );
         // `common` keyword: only treat as `common use` when followed by `use`.
         // Otherwise it's used as a variable name (e.g., `common.push(x)`).
         let is_common_use = matches!(&self.current.kind, TokenKind::Common) && self.peek_is(&TokenKind::Use);
@@ -1015,7 +1041,7 @@ impl<'a> Parser<'a> {
             TokenKind::Break => self.parse_break(),
             TokenKind::Continue => self.parse_continue(),
             TokenKind::Pass => self.parse_pass(),
-            TokenKind::Skip if soft_kw_stmt_as_ident => self.parse_expression_or_assignment(),
+            TokenKind::Skip if soft_kw_stmt_as_ident || is_skip_operand => self.parse_expression_or_assignment(),
             TokenKind::Skip => self.parse_skip(),
             TokenKind::Defer => self.parse_defer(),
             TokenKind::Errdefer => self.parse_errdefer(),

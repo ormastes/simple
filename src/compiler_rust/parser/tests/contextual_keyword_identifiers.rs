@@ -250,13 +250,37 @@ fn soft_keywords_are_names_at_every_binding_place() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
+/// `skip + 1` at the start of a line was the statement `skip` followed by `+1`.
+#[test]
+fn skip_starts_an_expression_when_an_operator_follows() {
+    use simple_parser::ast::{Expr, Node};
+    for source in ["skip + 1", "skip - 1", "skip < 2", "skip == 1", "skip as i64"] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(module.items.len(), 1, "{source}: {:?}", module.items);
+        assert!(
+            matches!(
+                &module.items[0],
+                Node::Expression(Expr::Binary { .. } | Expr::Cast { .. })
+            ),
+            "{source}: {:?}",
+            module.items[0]
+        );
+    }
+    let module = Parser::new("skip += 1").parse().expect("compound store");
+    assert!(matches!(module.items[..], [Node::Assignment(_)]), "{:?}", module.items);
+}
+
 /// COUNTERPART: `skip` stays a statement, a label and a test word.
 #[test]
 fn skip_is_still_a_statement_and_a_test_word() {
     use simple_parser::ast::Node;
     for source in ["skip", "skip:\n    print 1", "skip\nval a = 1"] {
         let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
-        assert!(matches!(module.items[0], Node::Skip(_)), "{source}: {:?}", module.items[0]);
+        assert!(
+            matches!(module.items[0], Node::Skip(_)),
+            "{source}: {:?}",
+            module.items[0]
+        );
     }
     parse_ok("fn f():\n    if true:\n        skip\n    skip");
     parse_ok("describe \"a\":\n    skip:\n        print 1");
