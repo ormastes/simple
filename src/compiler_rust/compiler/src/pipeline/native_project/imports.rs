@@ -97,6 +97,7 @@ pub(crate) struct ImportMapResult {
     /// to receive nil in its first register instead of the real argument.
     pub fn_arities: std::collections::HashMap<String, usize>,
     pub fn_return_types: std::collections::HashMap<String, simple_parser::Type>,
+    pub borrowed_params: crate::hir::lower::BorrowedParams,
     /// Defaults for uniquely resolved Owner.method symbols, excluding self.
     pub method_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
     /// Every declared parameter default in the closure, keyed by the
@@ -939,6 +940,8 @@ pub(crate) fn build_import_map(
     // returns: losing `u64` here turns native comparisons into mixed ANY/scalar
     // operations whose tagged ABI differs from raw machine integers.
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
+    let mut borrowed_params = crate::hir::lower::BorrowedParams::default();
+    let mut value_kinds: HashMap<String, Option<bool>> = HashMap::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_decls: Vec<InterfaceDeclRow> = Vec::new();
@@ -974,9 +977,11 @@ pub(crate) fn build_import_map(
             arity: usize,
             interface_defaults: Option<(String, Vec<Option<simple_parser::ast::Expr>>)>,
             return_type: Option<simple_parser::Type>,
+            borrowed: Vec<Option<crate::hir::lower::BorrowedParam>>,
         },
         Class {
             name: String,
+            is_value_type: bool,
             type_mangled: String,
             fields: Vec<(String, simple_parser::Type)>,
             field_defaults: Vec<(String, simple_parser::ast::Expr)>,
@@ -1185,6 +1190,7 @@ pub(crate) fn build_import_map(
                                 arity: f.params.len(),
                                 interface_defaults,
                                 return_type: f.return_type.clone(),
+                                borrowed: crate::hir::Lowerer::borrowed_param_row(&f.params, &f.generic_params),
                             });
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
@@ -1194,6 +1200,7 @@ pub(crate) fn build_import_map(
                                 arity: 0,
                                 interface_defaults: Some((k, v)),
                                 return_type: None,
+                                borrowed: Vec::new(),
                             });
                         }
                     }
@@ -1226,6 +1233,7 @@ pub(crate) fn build_import_map(
                             .collect();
                         items.push(ItemSummary::Class {
                             name: c.name.clone(),
+                            is_value_type: c.is_value_type,
                             type_mangled,
                             fields,
                             field_defaults,
@@ -1525,6 +1533,7 @@ pub(crate) fn build_import_map(
                     arity,
                     interface_defaults,
                     return_type,
+                    borrowed,
                 } => {
                     if bodied_runtime {
                         // A bare C symbol has no module segment. Preserve the
@@ -1538,6 +1547,9 @@ pub(crate) fn build_import_map(
                     if !mangled.is_empty() {
                         fn_arities.insert(mangled.clone(), arity);
                         raw_to_mangled.entry(name.clone()).or_default().push(mangled.clone());
+                        if borrowed.iter().any(Option::is_some) {
+                            borrowed_params.functions.insert(mangled.clone(), borrowed);
+                        }
                         if let Some(cap) = return_type {
                             fn_return_types.insert(mangled, cap.clone());
                             merge_return_type(&mut fn_return_types, name, Some(cap));
@@ -1546,6 +1558,7 @@ pub(crate) fn build_import_map(
                 }
                 ItemSummary::Class {
                     name,
+                    is_value_type,
                     type_mangled,
                     fields,
                     field_defaults,
@@ -1553,6 +1566,7 @@ pub(crate) fn build_import_map(
                     own_methods,
                     methods,
                 } => {
+                    record_value_kind(&mut value_kinds, &name, is_value_type);
                     raw_to_mangled.entry(name.clone()).or_default().push(type_mangled.clone());
                     data_exports.insert(type_mangled);
                     if !fields.is_empty() {
@@ -1618,6 +1632,7 @@ pub(crate) fn build_import_map(
                     field_defaults,
                     methods,
                 } => {
+                    record_value_kind(&mut value_kinds, &name, true);
                     type_method_sources.push((prefix.clone(), name.clone(), methods.iter().map(|m| m.bare.clone()).collect()));
                     if let Some(trait_name) = implements_trait {
                         let own_names = methods.iter().map(|m| m.bare.clone()).collect();
@@ -2130,6 +2145,8 @@ pub(crate) fn build_import_map(
     map.entry("get_errors".to_string())
         .or_insert_with(|| compile_result_get_errors.clone());
 
+    borrowed_params.value_kinds = value_kinds.into_iter().filter_map(|(name, kind)| Some((name, kind?))).collect();
+
     // A bare payload owner that has multiple definitions is not safe to
     // resolve through the global name table. Erase the whole field, including
     // nested wrappers, so discovery order cannot invent an owner.
@@ -2185,6 +2202,7 @@ pub(crate) fn build_import_map(
         data_literals,
         fn_arities,
         fn_return_types,
+        borrowed_params,
     }
 }
 
@@ -2243,6 +2261,14 @@ fn record_struct_field_defaults<'a>(
         .collect();
     if !defaults.is_empty() {
         struct_field_defaults.insert(owner, defaults);
+    }
+}
+
+/// Two kinds under one name leave `None`.
+fn record_value_kind(kinds: &mut std::collections::HashMap<String, Option<bool>>, name: &str, is_value: bool) {
+    let kind = kinds.entry(name.to_string()).or_insert(Some(is_value));
+    if *kind != Some(is_value) {
+        *kind = None;
     }
 }
 

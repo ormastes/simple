@@ -10,6 +10,7 @@ use std.spec.{describe, it, expect}
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.error.{FsError}
 use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_parsers.{_lfn_short_name_checksum}
 use std.fs_driver.fat32_stub.{FsFat32Driver}
 use std.fs_driver.types.{FileHandle, MountOptions, OpenFlags, Path}
 
@@ -739,3 +740,159 @@ describe "FAT32 driver errors":
         expect(driver.unlink(Path(raw: "/DOCS/SUB")).is_err()).to_equal(true)
         expect(driver.rmdir(Path(raw: "/DOCS/SUB")).is_ok()).to_equal(true)
         expect(driver.rmdir(Path(raw: "/DOCS")).is_ok()).to_equal(true)
+
+fn _ds_edit_sub(disk: i64, sector: i64, off: i64, bytes: [u8]):
+    var state = _ds_disks[disk]
+    var data = state.sectors[sector]
+    var i = 0
+    while i < bytes.len():
+        data[off + i] = bytes[i]
+        i = i + 1
+    state.sectors[sector] = data
+    _ds_disks[disk] = state
+
+fn _ds_long_slot(name: text, checksum: u8) -> [u8]:
+    # One long-name slot for a name of at most 12 ASCII characters.
+    var slot: [u8] = []
+    while slot.len() < 32:
+        slot.push(0u8)
+    slot[0] = 0x41u8
+    slot[11] = 0x0Fu8
+    slot[13] = checksum
+    val places: [i64] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+    val bytes = name.bytes()
+    var i = 0
+    while i < 13:
+        if i < bytes.len():
+            slot[places[i]] = bytes[i]
+        elif i > bytes.len():
+            slot[places[i]] = 0xFFu8
+            slot[places[i] + 1] = 0xFFu8
+        i = i + 1
+    slot
+
+describe "FAT32 short names of another system":
+    it "never lists or finds a name with a byte that no name can have":
+        for byte in [0x00, 0x01, 0x1B, 0x1F, 0x22, 0x2A, 0x2F, 0x3A, 0x3C, 0x3E, 0x3F, 0x5C, 0x7C, 0x7F]:
+            for at in [1, 7, 8, 10]:
+                val device = DsDevice.new()
+                var core = _ds_core(device)
+                _ds_write(core, "/A.TXT", [65u8])
+                _ds_write(core, "/B.TXT", [66u8])
+                _ds_edit_entry(device.disk, 0x41u8, at, byte)
+                var after = _ds_core(device)
+                expect(_ds_names(after, "/")).to_equal("b.txt;")
+
+    it "passes over an entry whose field is no name, or is blank":
+        val up: [u8] = [0x2Eu8, 0x2Eu8, 0x2Fu8, 0x58u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8]
+        val blank: [u8] = [0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8]
+        for field in [up, blank]:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            _ds_write(core, "/A.TXT", [65u8])
+            _ds_write(core, "/B.TXT", [66u8])
+            _ds_edit_sub(device.disk, DS_DATA, 0, field)
+            var after = _ds_core(device)
+            expect(_ds_names(after, "/")).to_equal("b.txt;")
+            # An empty name finds nothing either.
+            expect(after.find_entry_in_dir(2u32, "").is_err()).to_equal(true)
+            expect(after.find_entry_in_dir(2u32, "b.txt").is_ok()).to_equal(true)
+
+    it "keeps every other name that a system can write":
+        # First byte 0x05 stands for 0xE5, which would mark the entry as deleted.
+        for change in [[0, 0x05], [1, 0x82], [1, 0xE5], [1, 0xFF], [0, 0x61], [1, 0x2B], [1, 0x2C], [1, 0x3B], [1, 0x3D], [1, 0x5B], [1, 0x5D]]:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            _ds_write(core, "/A.TXT", [65u8])
+            _ds_edit_entry(device.disk, 0x41u8, change[0], change[1])
+            var after = _ds_core(device)
+            val listed = after.readdir("/").unwrap()
+            expect(listed.len()).to_equal(1)
+            expect(_ds_first_byte(after, "/" + listed[0].name)).to_equal(65)
+            if change[1] == 0x05:
+                expect(listed[0].name).to_equal("å.txt")
+            expect(_ds_error(after.unlink("/" + listed[0].name))).to_equal("no error")
+
+    it "keeps a sound long name whose short name is not sound":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/L.TXT", [76u8])
+        _ds_write(core, "/G.TXT", [65u8])
+        _ds_edit_entry(device.disk, 0x47u8, 1, 0x2F)
+        val root = _ds_disks[device.disk].sectors[DS_DATA]
+        _ds_edit_sub(device.disk, DS_DATA, 0, _ds_long_slot("good.txt", _lfn_short_name_checksum(root, 32)))
+        var after = _ds_core(device)
+        expect(_ds_names(after, "/")).to_equal("good.txt;")
+        expect(_ds_error(after.mkdir("/GOOD.TXT"))).to_equal("already exists")
+        expect(_ds_error(after.unlink("/good.txt"))).to_equal("no error")
+        expect(_ds_names(after, "/")).to_equal("")
+
+    it "does not take a directory for empty when it holds such an entry":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        expect(_ds_error(core.mkdir("/SUB"))).to_equal("no error")
+        _ds_write(core, "/SUB/A.TXT", [65u8])
+        _ds_edit_sub(device.disk, DS_DATA + _ds_entry_byte(device.disk, 0x53u8, 26) - 2, 65, [0x2Fu8])
+        var after = _ds_core(device)
+        expect(_ds_names(after, "/SUB")).to_equal("")
+        expect(_ds_error(after.rmdir("/SUB"))).to_equal("directory not empty")
+
+    it "never frees the clusters that such an entry uses":
+        # A directory that a damaged file entry points at.
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        expect(_ds_error(core.mkdir("/SUB"))).to_equal("no error")
+        _ds_write(core, "/A.TXT", [65u8])
+        val directory = _ds_entry_byte(device.disk, 0x53u8, 26)
+        _ds_edit_entry(device.disk, 0x41u8, 26, directory)
+        _ds_edit_entry(device.disk, 0x53u8, 1, 0x2F)
+        var after = _ds_core(device)
+        expect(_ds_error(after.unlink("/A.TXT"))).to_equal("FAT32 directory entry is damaged")
+        expect(_ds_disks[device.disk].sectors[DS_FAT][directory * 4].to_i64() != 0).to_equal(true)
+
+    it "keeps the data and the readable name of a cut rename":
+        # A is the marked source; B has the same data under a name nobody can use.
+        for state_bits in [DS_EOC, 0x07FFFFFF]:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            _ds_write(core, "/A.TXT", [65u8])
+            _ds_write(core, "/B.TXT", [66u8])
+            val data = _ds_entry_byte(device.disk, 0x41u8, 26)
+            _ds_edit_entry(device.disk, 0x41u8, 12, 0x40)
+            _ds_edit_entry(device.disk, 0x42u8, 26, data)
+            _ds_edit_entry(device.disk, 0x42u8, 1, 0x2F)
+            _ds_set_fat(device.disk, 1, state_bits)
+            var after = _ds_core(device)
+            expect(_ds_names(after, "/")).to_equal("a.txt;")
+            expect(_ds_error(after.unlink("/A.TXT"))).to_equal("no error")
+            expect(_ds_disks[device.disk].sectors[DS_FAT][data * 4].to_i64() != 0).to_equal(true)
+
+    it "still mounts and lists after the readable name of a cut rename is emptied":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/A.TXT", [65u8])
+        _ds_write(core, "/B.TXT", [66u8])
+        val data = _ds_entry_byte(device.disk, 0x41u8, 26)
+        _ds_edit_entry(device.disk, 0x41u8, 12, 0x40)
+        _ds_edit_entry(device.disk, 0x42u8, 26, data)
+        _ds_edit_entry(device.disk, 0x42u8, 1, 0x2F)
+        _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+        var after = _ds_core(device)
+        val handle = after.open("/A.TXT").unwrap()
+        expect(_ds_error(after.truncate(handle, 0))).to_equal("no error")
+        expect(_ds_error(after.close(handle))).to_equal("no error")
+        var again = _ds_core(device)
+        expect(_ds_names(again, "/")).to_equal("a.txt;")
+
+    it "counts and gives out no cluster that such an entry uses":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/A.TXT", [65u8])
+        val data = _ds_entry_byte(device.disk, 0x41u8, 26)
+        val free = core.count_free_clusters().unwrap()
+        _ds_edit_entry(device.disk, 0x41u8, 1, 0x2F)
+        var after = _ds_core(device)
+        expect(after.count_free_clusters().unwrap()).to_equal(free)
+        _ds_write(after, "/B.TXT", [66u8])
+        expect(_ds_entry_byte(device.disk, 0x42u8, 26) != data).to_equal(true)
+        expect(_ds_entry_byte(device.disk, 0x41u8, 26)).to_equal(data)

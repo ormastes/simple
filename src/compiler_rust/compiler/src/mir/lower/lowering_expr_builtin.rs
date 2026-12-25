@@ -390,6 +390,21 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
+        // The value a `&mut` parameter ended with, tagged for a scalar type.
+        if let ("rt_mut_param_take", [index]) = (name, args) {
+            let index = self.lower_expr(index)?;
+            let tagged = self.with_func(|func, current_block| {
+                let taken = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(taken),
+                    target: CallTarget::from_name(name),
+                    args: vec![index],
+                });
+                taken
+            })?;
+            return self.unbox_scalar_for_raw_slot(expr_ty, TypeId::ANY, tagged);
+        }
+
         // Optional bool payloads use rt_value_bool, not BoxInt. After HIR
         // peels bool? for an if-val binding, decode the tagged payload into
         // a native bool. Do not use rt_is_some: Some(false) is present.

@@ -19,7 +19,8 @@ use compiler.backend.interpreter.{
 }
 use compiler.backend.interpreter_calls.*
 use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result}
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_open_present, interp_present_inner}
+use compiler.hir.presence_tested_symbols_v1.{hir_operator_reads_value_v1}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_open_operand, interp_open_present, interp_present_inner}
 use compiler.backend.interpreter_places.{INTERP_OBJECT_ROOT, interp_object_place, interp_place_has_range, interp_place_root_runs_code, interp_is_builtin_collection}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
@@ -334,14 +335,23 @@ impl InterpreterBackendImpl:
                 # `a.pop() + 1`: an accessor call in an operand is a place of
                 # type T (decision 21); `==` with an option or nil tests it.
                 if lv_opt or rv_opt:
+                    if expr.implicit_option_binding: return Ok(Value.Bool(true))
                     val is_equality = match bin_op_t:
                         case HirBinOp.Eq | HirBinOp.NotEq: true
                         case _: false
+                    if is_equality and ((not lv_opt and interp_absent(lv)) or (not rv_opt and interp_absent(rv))):
+                        # `o == nil` asks whether `o` is absent, as in native code.
+                        return Ok(Value.Bool((interp_absent(lv) and interp_absent(rv)) == (bin_op_t == HirBinOp.Eq)))
                     val right_opens = rv_opt and interp_is_array_accessor(right, ctx)
                     val left_tested = is_equality and (rv_opt or interp_absent(rv))
                     val right_tested = is_equality and (lv_opt or interp_absent(lv))
                     if left_opens and not left_tested: lv = interp_open_element(left, lv)?
                     if right_opens and not right_tested: rv = interp_open_element(right, rv)?
+                    # A `T?` operand of any other operator is read as its `T`,
+                    # as in native code (decision 34).
+                    if hir_operator_reads_value_v1(bin_op_t):
+                        lv = interp_open_operand(lv, left.span)?
+                        rv = interp_open_operand(rv, right.span)?
                 if tracing:
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
                 val is_shr = match bin_op_t:
@@ -599,6 +609,11 @@ impl InterpreterBackendImpl:
             # instead of rt_enum_payload (stage4 iteration 15). Same for the
             # Block/Expr arms below.
             case HirExprKind.MethodCall(receiver, method_name, args, resolution):
+                if expr.implicit_option_binding:
+                    # An untested binding or an arm beside a plain value: the element.
+                    var call = expr
+                    call.implicit_option_binding = false
+                    return interp_open_accessor(expr, self.eval_expr(call, ctx)?, ctx)
                 if interp_copyout_pin_candidate(receiver) and interp_place_root_runs_code(receiver) and not interp_is_builtin_collection(resolution):
                     ctx.env.push_scope()
                     val pinned_res = self.eval_pinned_method_call(expr, receiver, method_name, args, resolution, ctx)
@@ -847,7 +862,8 @@ impl InterpreterBackendImpl:
                 self.eval_null_coalesce(left, right, ctx)
 
             case HirExprKind.ExistsCheck(base):
-                self.eval_exists(base, ctx)
+                # An arm of an optional `if` or `match` is the option itself.
+                if expr.implicit_option_binding: self.eval_let_init(-1, expr.type_, expr, false, ctx) else: self.eval_exists(base, ctx)
 
             case HirExprKind.Unwrap(base):
                 self.eval_unwrap(base, ctx, expr.span)
