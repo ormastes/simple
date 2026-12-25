@@ -2808,6 +2808,16 @@ impl MirLowering:
                 return false
             case _: return false
 
+    me hir_type_is_plainly_free_of_t_v1(ty: HirType, symbols: SymbolTable) -> bool:
+        """No value of a type parameter can come out of `ty`. False where that is not
+        plain: hir_type_mentions_type_param_v1 does not look into a function type."""
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
+            case HirTypeKind.Named(_, args): args.len() == 0 and not self.hir_type_mentions_type_param_v1(ty, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
+            case _: false
+
     me hir_type_is_bare_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
         match ty.kind:
             case HirTypeKind.TypeParam(_, _): return true
@@ -2827,8 +2837,11 @@ impl MirLowering:
         param there would turn a coherent field round-trip into a x8."""
         if class_def.type_params.len() == 0: return
         var has_dict_t = false
+        var only_dicts = true
         for field in class_def.fields:
-            if not self.hir_type_mentions_type_param_v1(field.type_, symbols): continue
+            if not self.hir_type_mentions_type_param_v1(field.type_, symbols):
+                if not self.hir_type_is_plainly_free_of_t_v1(field.type_, symbols): only_dicts = false
+                continue
             match field.type_.kind:
                 case HirTypeKind.Dict(key, value):
                     if self.hir_type_mentions_type_param_v1(key, symbols): return
@@ -2849,6 +2862,8 @@ impl MirLowering:
             # another module is distinct (see erased_method_owner_key_v1).
             if val class_info = symbols.get_symbol_raw(class_def.symbol.id):
                 bootstrap_fn_ret_err_shape_register((class_info.defining_module ?? "") + "|" + class_info.name + "#erased-dict-class", "1")
+                if only_dicts:
+                    bootstrap_fn_ret_err_shape_register((class_info.defining_module ?? "") + "|" + class_info.name + "#erased-dict-class-only", "1")
 
     me erased_method_owner_name_v1(method_symbol_name: text) -> text:
         """Module-qualified owner class of a method symbol name
@@ -2875,18 +2890,15 @@ impl MirLowering:
         if owner == "": return
         if (bootstrap_fn_ret_err_shape_lookup(class_marker) ?? "") != "1":
             return
-        # `-> T?` where every parameter is plainly free of `T`: the payload can only be a word the
-        # dict stored, which the caller decodes (decode_erased_dict_float_result_v1).
+        # `-> T?` where every parameter is plainly free of `T`, in a class whose other
+        # fields are too: the payload can only be a word the dict stored, which the
+        # caller decodes (decode_erased_dict_float_result_v1).
         match fn_return_type.kind:
             case HirTypeKind.Optional(word_inner):
-                var stored_word = self.hir_type_is_bare_type_param_v1(word_inner, module_symbols)
+                var stored_word = self.hir_type_is_bare_type_param_v1(word_inner, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
                 for word_param in fn_params:
-                    if word_param.name == "self": continue
-                    match word_param.type_.kind:
-                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: ()
-                        case HirTypeKind.Named(_, _):
-                            if self.hir_type_mentions_type_param_v1(word_param.type_, module_symbols): stored_word = false
-                        case _: stored_word = false
+                    if word_param.name != "self" and not self.hir_type_is_plainly_free_of_t_v1(word_param.type_, module_symbols):
+                        stored_word = false
                 if stored_word:
                     bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
                     bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
