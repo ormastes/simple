@@ -73,8 +73,33 @@ csm_seal_file doc/record.sdn crc32 >/dev/null
 printf 'seal-of doc/record.sdn\n' > doc/record.crc32_00000000.csm
 check_merge merge_group 1 'MERGED_UNSEALED doc/record.sdn'
 cp "$tmp/valid" doc/record.sdn
+printf '    2, TODO\n' >> "$todo"
+csm_seal_file "$todo" crc32 >/dev/null
 check_merge pull_request 0 '0 stale'
 grep -Fq '1 todo seal sidecar' "$tmp/out" || { echo 'FAIL missing todo seal count verdict'; exit 1; }
+
+# A second todo seal already on the base stops only a merge that touches the
+# todo database or its seals; removing it passes.
+clean_base=$QUEUE_BASE
+extra=doc/08_tracking/todo/todo_db.crc32_00000000.csm
+cp "$tmp/valid" doc/record.sdn
+printf 'seal-of %s\n' "$todo" > "$extra"
+git add . && git commit -qm 'Base with two todo seals'
+QUEUE_BASE=$(git rev-parse HEAD)
+echo note > note.txt
+check_merge pull_request 0 'NOTE: todo seal count not applicable'
+echo note > note.txt
+check_merge merge_group 0 'NOTE: todo seal count not applicable'
+git rm -q "$extra"
+check_merge pull_request 0 'PASS — 1 todo seal sidecar'
+# The count gate alone (the seal check above it would stop this one as well).
+printf 'seal-of %s\n' other > doc/08_tracking/todo/other.crc32_00000000.csm
+sed '/check-sdn-crc32-sealed.shs" --root/d' "$tmp/gate" > "$tmp/gate.count"
+mv "$tmp/gate" "$tmp/gate.full" && mv "$tmp/gate.count" "$tmp/gate"
+check_merge merge_group 1 'FAIL — 3 .csm sidecar(s)'
+mv "$tmp/gate.full" "$tmp/gate"
+QUEUE_BASE=$clean_base
+git checkout -q --detach "$QUEUE_BASE"
 
 # The runner has a shallow, blob-filtered, sparse clone: the range needs both
 # commits and trees, and the blobs the step prefetches.
@@ -100,4 +125,4 @@ sparse_run 0 'NOTE drift (not in range): doc/record.sdn'
 printf '    3\n' >> doc/record.sdn
 check_merge pull_request 1 ' 1 stale: doc/record.sdn'
 sparse_run 1 ' 1 stale: doc/record.sdn'
-echo "PASS — base drift is a NOTE, drift in a changed file and a second seal block, repair accepted; same in a shallow sparse clone"
+echo "PASS — base drift is a NOTE, drift in a changed file and a second seal block, repair accepted; todo seal count scoped; same in a shallow sparse clone"
