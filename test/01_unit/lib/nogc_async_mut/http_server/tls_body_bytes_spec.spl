@@ -1,0 +1,123 @@
+"""A worker carries the exact bytes of bodies over TLS, in both directions.
+
+The plaintext of a record used to pass through text. One byte that is not
+UTF-8 made the record empty: an upload lost it, and a whole answer with a
+picture became nothing at all.
+
+The session keys are given, because the server's own handshake is not complete
+(async_http_tls_listener_incomplete_2026-12-22).
+Row: http_server_tls_request_body_that_is_not_text_is_lost_2026-12-25."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_location_config, default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_record, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val PNG: [u8] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255]
+val KOREAN: [u8] = [237, 149, 156, 237, 149, 156]
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val SALT = "salt"
+
+fn joined(parts: [[u8]]) -> [u8]:
+    var all: [u8] = []
+    for part in parts:
+        for byte in part:
+            all.push(byte)
+    all
+
+fn echo(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    var answer = default_response_data(200, "OK", "")
+    answer.body_bytes = request.body_bytes
+    answer
+
+fn head(length: i64) -> [u8]:
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n".bytes()
+
+fn opened(wire: [u8]) -> [u8]:
+    """The plaintext of the server's records."""
+    var plain: [u8] = []
+    var at = 0
+    var seq = 1
+    while at + 5 <= wire.len():
+        val end = at + 5 + wire[at + 3].to_i64() * 256 + wire[at + 4].to_i64()
+        if end > wire.len():
+            return []
+        plain = joined([plain, tls12_gcm_open_record(wire.slice(at, end), SERVER_KEY, SALT, seq) ?? []])
+        seq = seq + 1
+        at = end
+    plain
+
+fn answer_to(client: TcpStream, fd: i64, reads: [[[u8]]]) -> [u8]:
+    """Each read holds whole records, one for each part."""
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:0"
+    var location = default_location_config()
+    location.handler_type = "echo"
+    var registry = HandlerRegistry.new()
+    registry.register("echo", echo)
+    var plain: [u8] = []
+    match Worker.create(0, config, AsyncRouter.new([location]), build_default_pipeline(), registry, channel_new(), None):
+        Err(_): expect("worker").to_equal("created")
+        Ok(created):
+            var worker = created
+            worker.tls_sessions[fd] = TlsSessionState(keys: TlsSessionKeys(client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY,
+                client_write_iv: SALT, server_write_iv: SALT, client_write_mac_key: "", server_write_mac_key: ""),
+                cipher_suite: 156, client_seq: 1, server_seq: 1)
+            worker.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+            var seq = 1
+            for parts in reads:
+                var wire: [u8] = []
+                for part in parts:
+                    wire = joined([wire, tls12_gcm_seal_record(part, CLIENT_KEY, SALT, seq)])
+                    seq = seq + 1
+                worker.handle_recv(fd, wire, 0)
+            # The driver sends when it is polled.
+            val _done = worker.driver.poll_count(8, 200)
+            var wire: [u8] = []
+            var open = client.set_read_timeout_status(500)
+            while open:
+                match client.read(65536):
+                    Err(_): open = false
+                    Ok(chunk):
+                        open = chunk.len() > 0
+                        wire = joined([wire, chunk])
+            plain = opened(wire)
+            worker.abort_start()
+    plain
+
+fn echoed(reads: [[[u8]]]) -> [u8]:
+    """The answer to a request on a new connection."""
+    var plain: [u8] = []
+    match TcpListener.bind("127.0.0.1:0"):
+        Err(_): expect("listener").to_equal("bound")
+        Ok(listener):
+            match TcpStream.connect(listener.local_addr() ?? ""):
+                Err(_): expect("client").to_equal("connected")
+                Ok(client):
+                    match listener.accept():
+                        Err(_): expect("client").to_equal("accepted")
+                        Ok(server): plain = answer_to(client, server.fd, reads)
+                    val _client = client.close_status()
+            val _listener = listener.close()
+    plain
+
+fn expect_body(answer: [u8], body: [u8]):
+    expect(answer.slice(0, 15)).to_equal("HTTP/1.1 200 OK".bytes())
+    expect(answer.slice(answer.len() - body.len() - 4, answer.len())).to_equal(joined(["\r\n\r\n".bytes(), body]))
+
+describe "a body over TLS":
+    it "keeps every byte of the upload and of the answer":
+        # A character split between two records of one read, then bytes that are
+        # never UTF-8 in a read of their own. One request, because the seed
+        # interpreter needs about 20 ms for each encrypted byte.
+        val reads = [[joined([head(16), KOREAN.slice(0, 4)]), KOREAN.slice(4, 6)], [PNG]]
+        expect_body(echoed(reads), joined([KOREAN, PNG]))

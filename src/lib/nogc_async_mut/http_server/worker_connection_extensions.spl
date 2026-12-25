@@ -25,8 +25,6 @@ use std.http_server.worker_wire.{
     worker_static_file_route,
     worker_static_file_fallback_response,
     worker_sendfile_open_path_for_pending,
-    tls_bytes_to_wire,
-    tls_wire_to_bytes,
     tls_decrypt_record,
     tls_encrypt_record
 }
@@ -204,7 +202,7 @@ impl Worker:
                 ingest.is_sequence_exhausted() or ingest.is_proposal_pending()):
                 self.close_wire_connection(fd)
                 return
-            var plaintext_all = ""
+            var plaintext_all: [u8] = []
             var malformed = false
             var record_index = 0
             val framed_records = ingest.framed_records()
@@ -218,7 +216,11 @@ impl Worker:
                         nil:
                             malformed = true
                         Some(plaintext):
-                            plaintext_all = plaintext_all + plaintext
+                            if plaintext_all.len() == 0:
+                                plaintext_all = plaintext
+                            else:
+                                for byte in plaintext:
+                                    plaintext_all.push(byte)
                             # Advance only after authenticated decrypt.
                             session.client_seq = session.client_seq + 1
                 record_index = record_index + 1
@@ -255,7 +257,7 @@ impl Worker:
                 self.op_type[op] = OP_RECV
                 return
             if self.h2_connections.contains_key(fd):
-                self.handle_h2_recv(fd, tls_wire_to_bytes(plaintext_all), now)
+                self.handle_h2_recv(fd, plaintext_all, now)
                 return
             # Feed decrypted plaintext into the connection parser
             # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
@@ -263,7 +265,7 @@ impl Worker:
             if not self.connections.contains_key(fd):
                 return
             var c_tls = self.connections[fd]
-            val action_tls = c_tls.on_bytes_received(tls_wire_to_bytes(plaintext_all), now)
+            val action_tls = c_tls.on_bytes_received(plaintext_all, now)
             self.connections[fd] = c_tls
             match action_tls:
                 ConnectionAction.ContinueReading:
@@ -361,16 +363,15 @@ impl Worker:
         if not self.tls_sessions.contains_key(fd):
             return false
         var session = self.tls_sessions[fd]
-        val plaintext = tls_bytes_to_wire(bytes)
         var encrypted: [u8] = []
         var offset = 0
-        while offset < plaintext.len():
+        while offset < bytes.len():
             if not tls_application_record_sequence_can_advance_v1(session.server_seq):
                 self.close_wire_connection(fd)
                 return false
-            val remaining = plaintext.len() - offset
+            val remaining = bytes.len() - offset
             val chunk_len = if remaining > TLS_MAX_FRAGMENT_LENGTH_V1: TLS_MAX_FRAGMENT_LENGTH_V1 else: remaining
-            val chunk = plaintext.slice(offset, offset + chunk_len)
+            val chunk = bytes.slice(offset, offset + chunk_len)
             val record = tls_encrypt_record(chunk, session)
             if record.len() == 0:
                 self.close_wire_connection(fd)
