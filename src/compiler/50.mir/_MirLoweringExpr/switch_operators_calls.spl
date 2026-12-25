@@ -7585,11 +7585,17 @@ impl MirLowering:
         """TRY_EXITS_METHOD: the exit condition of `lower_try_expr`, as a bool."""
         val base_local = self.lower_expr(base)
         var optional = false
-        for known in [self.enum_match_expr_type(base), self.find_local_hir_type(base_local.id)]:
-            if val base_type = known:
-                match base_type.kind:
-                    case HirTypeKind.Optional(_): optional = true
-                    case _: ()
+        # No loop over the two: see optional_inner_eq_type_v1.
+        val scrutinee = self.enum_match_expr_type(base)
+        val held = self.find_local_hir_type(base_local.id)
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Optional(_): optional = true
+                case _: ()
+        if val held_type = held:
+            match held_type.kind:
+                case HirTypeKind.Optional(_): optional = true
+                case _: ()
         val none_disc = if optional: self.option_none_discriminant_v1() else: 1
         val disc = self.emit_word_query_v1("rt_enum_discriminant", base_local, MirType.i64())
         var b = self.builder
@@ -12928,7 +12934,7 @@ impl MirLowering:
             if self.erased_type_param_name_v1(ep) != "":
                 has_expected_tp = true
         if not has_expected_tp:
-            return None
+            return self.adapt_any_param_callable_arg_v1(arg_value, expected_params, expected_fn_type)
         val actual_fn_opt = self.resolve_callable_arg_actual_hir_type_v1(arg_value)
         if actual_fn_opt == None:
             return None
@@ -12963,6 +12969,67 @@ impl MirLowering:
             val p_sym = SymbolId(id: 1060000000 + lift_peek * 1024 + ai)
             val arg_expr = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: expected_params[ai], span: arg_value.span)
             adapter_params = adapter_params.push(HirParam(symbol: p_sym, name: "__erased_tp_arg_{ai}", type_: expected_params[ai], has_default: false, default: arg_expr, span: arg_value.span, is_mutable: false))
+            adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: arg_value.span))
+            ai = ai + 1
+        val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
+        val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
+        self.lower_lambda_value_for_type(adapter, Some(expected_fn_type))
+
+    me adapt_any_param_callable_arg_v1(arg_value: HirExpr, expected_params: [HirType], expected_fn_type: HirType) -> MirOperand?:
+        """A named function whose body reads a tagged word for an untyped
+        (`any`) parameter, used as a value of a typed function type
+        (`ap(k)` with `fn ap(f: fn(bool) -> i64)`, `fn k(value)`). The
+        indirect call knows only the slot type and passes the raw word, so the
+        value becomes an adapter with the slot's parameters whose body calls
+        the function directly; that direct call tags every `any` argument as
+        any other caller does.
+        Bug: typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24"""
+        var fn_sym = SymbolId(id: -1)
+        match arg_value.kind:
+            case HirExprKind.Var(s): fn_sym = s
+            case HirExprKind.NamedVar(s, fn_name):
+                fn_sym = s
+                if not fn_sym.is_valid():
+                    fn_sym = self.symbols.lookup_or_invalid(fn_name)
+            case _: return None
+        if not fn_sym.is_valid():
+            return None
+        var is_function = false
+        if val sym_info = self.symbols.get_symbol_raw(fn_sym.id):
+            is_function = sym_info.kind == SymbolKind.Function
+        if not is_function:
+            return None
+        val actual_params = self.resolved_call_hir_param_types(fn_sym)
+        if actual_params.len() != expected_params.len():
+            return None
+        val actual_ret_opt = self.resolved_call_hir_return_type(fn_sym)
+        if actual_ret_opt == None:
+            return None
+        val actual_ret: HirType = actual_ret_opt.unwrap()
+        # A result read back as a tagged word is not adapted here: the
+        # adapter would only move the mismatch from the argument to the result.
+        if actual_ret.kind == HirTypeKind.Any:
+            return None
+        # The adapter takes the slot's parameter types; an unresolved one
+        # (Infer, Error) would only trade the raw word for a lowering error.
+        if not lambda_abi_type_resolved(expected_fn_type):
+            return None
+        var needs_adapt = false
+        var pi = 0
+        while pi < expected_params.len():
+            if actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
+                needs_adapt = true
+            pi = pi + 1
+        if not needs_adapt:
+            return None
+        var adapter_params: [HirParam] = []
+        var adapter_args: [HirCallArg] = []
+        var ai = 0
+        while ai < expected_params.len():
+            val lift_peek = _mir_lambda_lift_peek_index(self.current_module_id)
+            val p_sym = SymbolId(id: 1060000000 + lift_peek * 1024 + ai)
+            val arg_expr = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: expected_params[ai], span: arg_value.span)
+            adapter_params = adapter_params.push(HirParam(symbol: p_sym, name: "__any_param_arg_{ai}", type_: expected_params[ai], has_default: false, default: arg_expr, span: arg_value.span, is_mutable: false))
             adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: arg_value.span))
             ai = ai + 1
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
