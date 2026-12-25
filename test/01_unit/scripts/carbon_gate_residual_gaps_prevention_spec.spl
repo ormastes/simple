@@ -1,0 +1,91 @@
+"""
+# Carbon version gate residual gaps prevention
+
+Prevention for:
+- carbon_gate_base_row_awk_status_unchecked_2026-12-23
+- carbon_gate_full_tmpdir_empty_file_list_2026-12-23
+- carbon_gate_signal_error_line_in_redirected_file_2026-12-23
+- carbon_gate_selftest_count_text_stale_2026-12-23
+"""
+# @req carbon_gate_base_row_awk_status_unchecked_2026-12-23
+# @req carbon_gate_full_tmpdir_empty_file_list_2026-12-23
+# @req carbon_gate_signal_error_line_in_redirected_file_2026-12-23
+# @req carbon_gate_selftest_count_text_stale_2026-12-23
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+val FIXTURE = r"""set -u
+gate=$PWD/scripts/build/build-carbon-libs.shs
+fx=$(mktemp -d) || exit 3
+trap 'rm -rf "$fx"' EXIT
+r=$fx/repo
+mkdir -p "$r/config/build" "$r/src/lib/common"
+printf 'schema: "simple.carbon-lib-packs/v1"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n' > "$r/config/build/carbon_lib_packs.sdn"
+printf 'pub fn base_id() -> i64: 1\n' > "$r/src/lib/common/mod.spl"
+git -C "$r" init -q
+git -C "$r" add -f -A 2>/dev/null
+git -C "$r" -c user.name=t -c user.email=t@invalid commit -q -m base
+"""
+
+fn run_script(scenario: text) -> text:
+    val dir = "build/native_probe/carbon-gate-residual-prev-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(dir + "/run.sh", FIXTURE + scenario)).to_equal(true)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + dir + "/run.sh")
+    val (out, _err, _rc) = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(dir)
+    out.trim()
+
+describe "carbon version gate residual gaps prevention":
+    it "refuses a truncated base pack row with fewer than 8 fields":
+        step("Shadow awk to drop trailing columns from base_raw.tsv")
+        val got = run_script(r"""mkdir -p "$fx/bin"
+cat > "$fx/bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NF != 8'*base_raw.tsv*) printf 'simple_common\tcommon\tlibrary\n'; exit 0 ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+chmod +x "$fx/bin/awk"
+printf 'pub fn base_id(x: i64) -> i64: x\n' > "$r/src/lib/common/mod.spl"
+out=$(PATH="$fx/bin:$PATH" sh "$gate" --check-versions --root "$r" --base HEAD 2>/dev/null)
+printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot read the base row of simple_common")
+
+    it "fails closed when find exits non-zero while building the file list":
+        step("Shadow find to fail with exit 1 under an unbumped interface change")
+        val got = run_script(r"""mkdir -p "$fx/bin"
+cat > "$fx/bin/find" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$fx/bin/find"
+printf 'pub fn base_id(x: i64) -> i64: x\n' > "$r/src/lib/common/mod.spl"
+out=$(PATH="$fx/bin:$PATH" sh "$gate" --check-versions --root "$r" --base HEAD 2>/dev/null)
+printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot compute simple_common digests; nothing was verified")
+
+    it "keeps the interrupted verdict off a redirected file when TERM arrives during a helper":
+        step("Interrupt during sort (whose stdout is redirected to files.sorted) and verify stdout gets ERROR while files.sorted stays empty")
+        val got = run_script(r"""mkdir -p "$fx/bin"
+cat > "$fx/bin/sort" <<EOF
+#!/bin/sh
+kill -TERM "\$(cat "$fx/gate.pid")"
+sleep 1
+exit 1
+EOF
+chmod +x "$fx/bin/sort"
+out=$(PATH="$fx/bin:$PATH" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$fx/gate.pid" "$gate" --check-versions --root "$r" --base HEAD 2>/dev/null)
+printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+""")
+        expect(got).to_equal("rc=143 last=ERROR — interrupted by a signal; nothing was verified")
+
+    it "passes full --selftest with the dynamically counted verdict":
+        step("Run live scripts/build/build-carbon-libs.shs --selftest")
+        val (out, _err, code) = process_run("/bin/sh", ["scripts/build/build-carbon-libs.shs", "--selftest"])
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS — all 13 carbon lib pack selftests passed")

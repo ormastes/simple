@@ -132,7 +132,7 @@ pub fn _pp_tokenize_condition(condition: text) -> [text]:
             i = i + 1
             continue
 
-        val is_paren = ch == "(" or ch == ")"
+        val is_paren = ch == "(" or ch == ")" or ch == ","
         if is_paren:
             if current.len() > 0:
                 tokens.push(current.join(""))
@@ -230,6 +230,28 @@ fn _pp_parse_not() -> bool:
         return not _pp_parse_not()
     _pp_parse_primary()
 
+fn _pp_parse_combinator(is_all: bool, name: text) -> bool:
+    _pp_take()
+    if _pp_peek() == ")":
+        _pp_take()
+        return _pp_unsupported("empty {name}() target cfg condition")
+    var acc = is_all
+    while true:
+        val item = _pp_parse_or()
+        acc = if is_all: (acc and item) else: (acc or item)
+        if _pp_peek() == ",":
+            _pp_take()
+            if _pp_peek() == ")":
+                _pp_take()
+                return _pp_unsupported("malformed target cfg condition: trailing comma in {name}()")
+            continue
+        break
+    if _pp_peek() == ")":
+        _pp_take()
+    else:
+        _pp_unsupported("malformed target cfg condition: unclosed {name}()")
+    acc
+
 fn _pp_parse_primary() -> bool:
     val tok = _pp_peek()
     if tok == "(":
@@ -240,6 +262,9 @@ fn _pp_parse_primary() -> bool:
         return value
 
     val atom = _pp_take()
+    val lower_atom = atom.to_lower()
+    if (lower_atom == "any" or lower_atom == "all") and _pp_peek() == "(":
+        return _pp_parse_combinator(lower_atom == "all", lower_atom)
     # Task #105: the tokenizer splits a SPACED key/value @cfg condition
     # (`@cfg(arch = "x86_64")`) into separate whitespace-delimited tokens
     # (["arch", "=", "\"x86_64\""] or, for `==`, two single "=" tokens).
@@ -438,10 +463,35 @@ fn _pp_attributed_declaration(lines: [text], start: i64) -> (i64, text):
         i = i + 1
     (lines.len(), "")
 
+# The code on `line` before any `#` comment outside strings, trimmed.
+fn _pp_strip_trailing_comment(line: text) -> text:
+    if not line.contains("#"):
+        return line.trim()
+    var out: [text] = []
+    var quote = ""
+    var escaped = false
+    var raw = false
+    var before = ""
+    var last = ""
+    for ch in line:
+        if quote != "":
+            if escaped: escaped = false
+            elif ch == "\\" and not raw: escaped = true
+            elif ch == quote: quote = ""
+        elif ch == "\"" or ch == "'":
+            quote = ch
+            raw = last == "r" and not _pp_is_word_char(before)
+        elif ch == "#":
+            return out.join("").trim()
+        out.push(ch)
+        before = last
+        last = ch
+    line.trim()
+
 fn _pp_target_decl_end(lines: [text], start: i64) -> i64:
     if start < 0 or start >= lines.len(): return start + 1
-    val first = lines[start].trim()
-    if not first.ends_with(":") and _pp_line_bracket_delta(lines[start]) <= 0:
+    val first = _pp_strip_trailing_comment(lines[start])
+    if not first.ends_with(":") and not first.ends_with("{{") and _pp_line_bracket_delta(lines[start]) <= 0:
         return start + 1
     val indent = _pp_target_indent(lines[start])
     var end = start + 1
@@ -453,10 +503,19 @@ fn _pp_target_decl_end(lines: [text], start: i64) -> i64:
     var depth = _pp_line_bracket_delta(lines[start])
     while i < lines.len():
         if lines[i].trim() != "":
-            depth = depth + _pp_line_bracket_delta(lines[i])
-            if depth <= 0 and _pp_target_indent(lines[i]) <= indent:
+            val depth_before = depth
+            if depth_before > 0:
+                depth = depth + _pp_line_bracket_delta(lines[i])
+            val just_closed = depth_before > 0 and depth <= 0
+            val closed_code = if just_closed: _pp_strip_trailing_comment(lines[i]) else: ""
+            val header_closed = just_closed and (closed_code.ends_with(":") or closed_code.ends_with("{{"))
+            if header_closed or depth > 0 or _pp_target_indent(lines[i]) > indent:
                 end = i + 1
-                break
+                i = i + 1
+                continue
+            if just_closed:
+                end = i + 1
+            break
         end = i + 1
         i = i + 1
     end
@@ -749,14 +808,11 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                     pp_state._pp_target_error = "empty @elif condition at line {source_line}"
                 if pp_state._pp_target_mode and stack_else_seen[idx]:
                     pp_state._pp_target_error = "@elif after @else at line {source_line}"
-                var condition_result = false
+                val condition_result = _pp_eval_condition(cond)
                 if parent and not taken:
-                    condition_result = _pp_eval_condition(cond)
                     current = condition_result
                     if current:
                         taken = true
-                elif pp_state._pp_target_mode:
-                    condition_result = _pp_eval_condition(cond)
                 stack_branch_taken[idx] = taken
                 stack_branch_active[idx] = current
                 active = current
@@ -875,8 +931,9 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
             if depth_before > 0:
                 skip_bracket_depth = skip_bracket_depth + _pp_line_bracket_delta(ol)
             val brackets_just_closed = depth_before > 0 and skip_bracket_depth <= 0
+            val header_code = if brackets_just_closed: _pp_strip_trailing_comment(ol) else: ""
             val header_just_closed = brackets_just_closed and
-                (ot.ends_with(":") or ot.ends_with("{{"))
+                (header_code.ends_with(":") or header_code.ends_with("{{"))
             if header_just_closed or skip_bracket_depth > 0 or cur_indent > skip_indent:
                 final_lines.push("")
                 i = i + 1

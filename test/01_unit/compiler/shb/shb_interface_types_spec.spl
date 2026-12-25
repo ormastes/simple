@@ -1,0 +1,43 @@
+# @cover src/compiler/80.driver/shb/shb_extractor.spl 60%
+# @req REQ-COMPILER-SHB-001
+"""The .shb file of a source with typed declarations: it holds the types as
+text, and two declarations with different types never have the same interface
+hash, because a dependent file would then count as fresh.
+
+Bug: shb_extractor_puts_type_numbers_into_text_fields_2026-12-25"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, mkdir_p, getpid}
+use compiler.driver.shb.shb_extractor.{parse_extract_write_shb}
+use compiler.driver.shb.shb_reader.{ShbReader}
+
+val DIR = "build/test/shb_types_{getpid()}"
+
+fn stored_hash(source: text) -> i64:
+    val written = parse_extract_write_shb(source, DIR + "/module.spl", DIR + "/module.shb")
+    expect(written.error).to_equal("")
+    expect(ShbReader.open(DIR + "/module.shb").interface_hash()).to_equal(written.interface_hash)
+    written.interface_hash
+
+describe "types in a .shb file":
+    it "are the written types of parameters, results and fields":
+        expect(mkdir_p(DIR)).to_equal(true)
+        val _hash = stored_hash("pub fn count(name: text, sizes: [u8], limit: i64?) -> Dict<text, i64>:\n    \{\}\npub fn quiet():\n    ()\npub struct Point:\n    x: f64\n    tags: [text]\npub class Box:\n    held: Point?\n")
+        val iface = ShbReader.open(DIR + "/module.shb").read_all()
+        step("Functions")
+        expect(iface.functions[0].params.map(\p: p.type_name)).to_equal(["text", "[u8]", "Option<i64,>"])
+        expect(iface.functions[0].return_type).to_equal("Dict<text,i64,>")
+        expect(iface.functions[1].return_type).to_equal("")
+        step("Fields")
+        expect(iface.structs[0].fields.map(\f: f.type_name)).to_equal(["f64", "[text]"])
+        expect(iface.structs[1].fields[0].type_name).to_equal("Option<Point,>")
+
+    it "change the interface hash when one of them changes":
+        expect(mkdir_p(DIR)).to_equal(true)
+        val types = ["i64", "u8", "f32", "f64", "bool", "text", "any", "Point", "Other", "i64?", "Point?", "[i64]", "[Point]", "[[i64]]", "(i64, text)", "(i64, f64)", "Dict<text, i64>", "Dict<text, text>", "Result<i64, text>", "Result<text, text>", "fn(i64) -> i64", "fn(i64) -> text", "fn(text) -> i64"]
+        for form in ["pub fn use_it(p: TYPE):\n    ()\n", "pub fn use_it() -> TYPE:\n    make()\n", "pub struct Holder:\n    f: TYPE\n", "pub class Holder:\n    f: TYPE\n"]:
+            step("In " + form.split("\n")[0])
+            var seen: {i64: text} = {}
+            for t in types:
+                val hash = stored_hash(form.replace("TYPE", t))
+                expect(t + " has the hash of " + (seen.get(hash) ?? "no other type")).to_equal(t + " has the hash of no other type")
+                seen[hash] = t

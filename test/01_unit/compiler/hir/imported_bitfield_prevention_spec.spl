@@ -1,0 +1,87 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `imported_bitfield_type_is_refused_by_hir_2026-12-23`.
+
+Guards imported bitfield construction and field access across all forms:
+- reversed named args (`Packet(payload: 12, kind: 3)`),
+- omitted/partial named args (defaulting omitted fields to 0),
+- single positional raw integer construction (`Packet(raw)`),
+- cross-module parameter passing and return values,
+- reserved gap bit offsets and single-owner layout digest integrity.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val BF_DEP_SRC: text = """
+bitfield Packet(u32):
+    kind: 4
+    _reserved: 4
+    payload: 16
+
+pub fn make_packet(k: i64, p: i64) -> Packet:
+    Packet(payload: p, kind: k)
+
+pub fn read_kind(pkt: Packet) -> i64:
+    pkt.kind
+"""
+
+val BF_MAIN_SRC: text = """
+use bfdep.{Packet, make_packet, read_kind}
+
+fn main():
+    val a = Packet(payload: 300, kind: 6)
+    val b = Packet(kind: 3)
+    val c = make_packet(5, 42)
+    val d = Packet(0)
+    print "{a.kind} {a.payload} | {b.kind} {b.payload} | {c.kind} {c.payload} | {read_kind(a)} {d.kind}"
+"""
+
+describe "imported bitfield construction and field layout boundaries (prevention)":
+    it "keeps single layout owner count when importer carries foreign bitfield fields":
+        val log = Logger(level: 0)
+        val dep_mod = parse_full_frontend(BF_DEP_SRC, "bfdep.spl", "bfdep", log)
+        val main_mod = parse_full_frontend(BF_MAIN_SRC, "bfmain.spl", "bfmain", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["bfdep"] = dep_mod
+        modules["bfmain"] = main_mod
+        val surfaces = module_surfaces_from_test_modules(modules, [
+            SourceFile(path: "bfdep.spl", content: BF_DEP_SRC, module_name: "bfdep"),
+            SourceFile(path: "bfmain.spl", content: BF_MAIN_SRC, module_name: "bfmain")
+        ]).unwrap()
+        var hl_dep = hirlowering_for_module("bfdep", surfaces)
+        val hir_dep = hl_dep.lower_module(dep_mod)
+        var hl_main = hirlowering_for_module("bfmain", surfaces)
+        val hir_main = hl_main.lower_module(main_mod)
+        expect(hir_main.bitfields.len()).to_equal(1)
+
+        var ml_dep = MirLowering.new(hir_dep.symbols)
+        val _mir_dep = ml_dep.lower_module(hir_dep)
+        expect(ml_dep.composite_layout_owner_counts["bfdep::Packet"]).to_equal(1)
+
+        var ml_main = MirLowering.new(hir_main.symbols)
+        val _mir_main = ml_main.lower_module(hir_main)
+        expect(ml_main.errors.len()).to_equal(0)
+        expect(ml_main.composite_layout_owner_counts.has("bfdep::Packet")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("builds and runs imported bitfield with reserved bits, reversed args, partial args, and raw ctor natively", "the link line uses Linux linker flags")
+    else:
+        it "builds and runs imported bitfield with reserved bits, reversed args, partial args, and raw ctor natively":
+            val out = native_modules_output(["bfdep", "bfmain"], [BF_DEP_SRC, BF_MAIN_SRC], "imported_bitfield_prev")
+            expect(out).to_equal("6 300 | 3 0 | 5 42 | 6 0\n")

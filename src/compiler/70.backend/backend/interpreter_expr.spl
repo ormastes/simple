@@ -19,7 +19,8 @@ use compiler.backend.interpreter.{
 }
 use compiler.backend.interpreter_calls.*
 use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result}
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_open_present, interp_present_inner}
+use compiler.hir.presence_tested_symbols_v1.{hir_operator_reads_value_v1}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_open_operand, interp_open_present, interp_present_inner}
 use compiler.backend.interpreter_places.{INTERP_OBJECT_ROOT, interp_object_place, interp_place_has_range, interp_place_root_runs_code, interp_is_builtin_collection}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
@@ -334,14 +335,23 @@ impl InterpreterBackendImpl:
                 # `a.pop() + 1`: an accessor call in an operand is a place of
                 # type T (decision 21); `==` with an option or nil tests it.
                 if lv_opt or rv_opt:
+                    if expr.implicit_option_binding: return Ok(Value.Bool(true))
                     val is_equality = match bin_op_t:
                         case HirBinOp.Eq | HirBinOp.NotEq: true
                         case _: false
+                    if is_equality and ((not lv_opt and interp_absent(lv)) or (not rv_opt and interp_absent(rv))):
+                        # `o == nil` asks whether `o` is absent, as in native code.
+                        return Ok(Value.Bool((interp_absent(lv) and interp_absent(rv)) == (bin_op_t == HirBinOp.Eq)))
                     val right_opens = rv_opt and interp_is_array_accessor(right, ctx)
                     val left_tested = is_equality and (rv_opt or interp_absent(rv))
                     val right_tested = is_equality and (lv_opt or interp_absent(lv))
                     if left_opens and not left_tested: lv = interp_open_element(left, lv)?
                     if right_opens and not right_tested: rv = interp_open_element(right, rv)?
+                    # A `T?` operand of any other operator is read as its `T`,
+                    # as in native code (decision 34).
+                    if hir_operator_reads_value_v1(bin_op_t):
+                        lv = interp_open_operand(lv, left.span)?
+                        rv = interp_open_operand(rv, right.span)?
                 if tracing:
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
                 val is_shr = match bin_op_t:
@@ -362,6 +372,12 @@ impl InterpreterBackendImpl:
                         left_u = interp_hir_expr_unsigned(left)
                     if right.has_type_ and (by_value_op or (rv.is_int() and not lv.is_int())):
                         right_u = interp_hir_expr_unsigned(right)
+                match lv:
+                    case Value.Array(_):
+                        match bin_op_t:
+                            case HirBinOp.Add: rv = self.joined_value(left, right, rv, ctx, expr.span)?
+                            case _: ()
+                    case _: ()
                 val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
@@ -393,6 +409,11 @@ impl InterpreterBackendImpl:
                         val v = match raw_u:
                             case Value.Ref(_, _): self.deref_value(raw_u, ctx)
                             case _: raw_u
+                        if op_t == HirUnaryOp.Neg:
+                            if val unit_field_ty = self.unit_field_type_of_value_v1(v, ctx):
+                                val neg_word = self.eval_unaryop(op_t, self.unit_word_v1(v), expr.span)?
+                                val unit_id = interp_value_type_identity(v, ctx)
+                                return self.unit_value_v1(neg_word, unit_field_ty, unit_id.split("\u001f")[0], unit_id, expr.span)
                         val un_res = self.eval_unaryop(op_t, v, expr.span)
                         return if expr.has_type_: interp_wrap_narrow_result(un_res, hir_narrow_int_code(expr.type_)) else: un_res
 
@@ -474,6 +495,10 @@ impl InterpreterBackendImpl:
                                 cp_gate = if self.copyout_pin_gate(call_callee_t, ctx): 1 else: 2
                             if cp_gate == 1:
                                 cp_pargs = self.copyout_pin_arg_at(cp_pargs, call_args_t, cp_i, ctx)
+                    if cp_i + 1 < call_args_t.len():
+                        match arg_values[arg_values.len() - 1]:
+                            case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_call_arg(call_callee_t, call_args_t, cp_i, arg_values[arg_values.len() - 1], ctx)?
+                            case _: ()
                     cp_i = cp_i + 1
                 val cp_args: [HirCallArg] = if cp_pargs.len() > 0: cp_pargs else: call_args_t
                 val cp_kept = self.xfer_release(cp_xfer, ctx)
@@ -503,7 +528,11 @@ impl InterpreterBackendImpl:
                             if special_code == 17:
                                 return self.call_spec_catch_panic(arg_values, ctx, expr.span)
                             elif special_code <= 16:
-                                val builtin_result = self.try_call_builtin(cname_t, arg_values)
+                                val builtin_arg0_ty: HirType? = if (special_code == 3 or special_code == 4 or special_code == 5) and cp_args.len() > 0:
+                                    self.resolve_expr_hir_type(cp_args[0].value, ctx)
+                                else:
+                                    None
+                                val builtin_result = self.try_call_builtin_typed(cname_t, arg_values, builtin_arg0_ty)
                                 if builtin_result.?:
                                     return builtin_result.unwrap()
                             else:
@@ -580,6 +609,11 @@ impl InterpreterBackendImpl:
             # instead of rt_enum_payload (stage4 iteration 15). Same for the
             # Block/Expr arms below.
             case HirExprKind.MethodCall(receiver, method_name, args, resolution):
+                if expr.implicit_option_binding:
+                    # An untested binding or an arm beside a plain value: the element.
+                    var call = expr
+                    call.implicit_option_binding = false
+                    return interp_open_accessor(expr, self.eval_expr(call, ctx)?, ctx)
                 if interp_copyout_pin_candidate(receiver) and interp_place_root_runs_code(receiver) and not interp_is_builtin_collection(resolution):
                     ctx.env.push_scope()
                     val pinned_res = self.eval_pinned_method_call(expr, receiver, method_name, args, resolution, ctx)
@@ -627,6 +661,10 @@ impl InterpreterBackendImpl:
                                 arg_values.push(v)
                                 if interp_copyout_pin_candidate(arg.value):
                                     sm_pargs = self.copyout_pin_arg_at(sm_pargs, args, sm_i, ctx)
+                            if sm_i + 1 < args.len():
+                                match arg_values[arg_values.len() - 1]:
+                                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_method_arg(method_id.id, method_name, 0, args, sm_i, arg_values[arg_values.len() - 1], ctx)?
+                                    case _: ()
                             sm_i = sm_i + 1
                         val sm_args: [HirCallArg] = if sm_pargs.len() > 0: sm_pargs else: args
                         val sm_kept = self.xfer_release(sm_xfer, ctx)
@@ -672,6 +710,10 @@ impl InterpreterBackendImpl:
                                 arg_values.push(v)
                                 if interp_copyout_pin_candidate(arg.value):
                                     im_pargs = self.copyout_pin_arg_at(im_pargs, args, im_i, ctx)
+                            if im_i + 1 < args.len():
+                                match arg_values[arg_values.len() - 1]:
+                                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_method_arg(method_id.id, method_name, 1, args, im_i, arg_values[arg_values.len() - 1], ctx)?
+                                    case _: ()
                             im_i = im_i + 1
                         val im_args: [HirCallArg] = if im_pargs.len() > 0: im_pargs else: args
                         val im_kept = self.xfer_release(im_xfer, ctx)
@@ -713,6 +755,10 @@ impl InterpreterBackendImpl:
                                 arg_values.push(v)
                                 if interp_copyout_pin_candidate(arg.value):
                                     ufcs_pargs = self.copyout_pin_arg_at(ufcs_pargs, args, ufcs_i, ctx)
+                            if ufcs_i + 1 < args.len():
+                                match arg_values[arg_values.len() - 1]:
+                                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_method_arg(func_id.id, method_name, 1, args, ufcs_i, arg_values[arg_values.len() - 1], ctx)?
+                                    case _: ()
                             ufcs_i = ufcs_i + 1
                         val ufcs_args: [HirCallArg] = if ufcs_pargs.len() > 0: ufcs_pargs else: args
                         var ufcs_full_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: receiver, span: receiver.span)]
@@ -753,6 +799,10 @@ impl InterpreterBackendImpl:
                                 arg_values.push(v)
                                 if interp_copyout_pin_candidate(arg.value):
                                     sc_pargs = self.copyout_pin_arg_at(sc_pargs, args, sc_i, ctx)
+                            if sc_i + 1 < args.len():
+                                match arg_values[arg_values.len() - 1]:
+                                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_method_arg(method_id.id, method_name, 0, args, sc_i, arg_values[arg_values.len() - 1], ctx)?
+                                    case _: ()
                             sc_i = sc_i + 1
                         val sc_args: [HirCallArg] = if sc_pargs.len() > 0: sc_pargs else: args
                         val sc_kept = self.xfer_release(sc_xfer, ctx)
@@ -812,7 +862,8 @@ impl InterpreterBackendImpl:
                 self.eval_null_coalesce(left, right, ctx)
 
             case HirExprKind.ExistsCheck(base):
-                self.eval_exists(base, ctx)
+                # An arm of an optional `if` or `match` is the option itself.
+                if expr.implicit_option_binding: self.eval_let_init(-1, expr.type_, expr, false, ctx) else: self.eval_exists(base, ctx)
 
             case HirExprKind.Unwrap(base):
                 self.eval_unwrap(base, ctx, expr.span)

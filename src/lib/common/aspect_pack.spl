@@ -819,7 +819,7 @@ fn apk_open_pack_v1(data: [u8]) -> ApkHandleV1:
         return _apk_open_error("APK_BAD_GEOMETRY", "unreasonable module_count")
     if total_size != data.len():
         return _apk_open_error("APK_TRUNCATED_PACK", "declared total_size does not match available bytes")
-    if APK_HEADER_SIZE_V1 + dir_size > data.len():
+    if dir_size < 0 or dir_size > data.len() - APK_HEADER_SIZE_V1:
         return _apk_open_error("APK_TRUNCATED_PACK", "directory extends past the end of the pack")
     ApkHandleV1(ok: true, error_code: "", error_message: "",
         schema_version: schema, flags: flags, module_count: module_count,
@@ -929,11 +929,11 @@ fn apk_load_module_v1(data: [u8], handle: ApkHandleV1, module_id: text) -> ApkMo
             val flags = _apk_read_u32(data, fix_off + 52)
             val alignment = _apk_read_u32(data, fix_off + 56)
             val want_crc = _apk_read_u32(data, fix_off + 60)
-            if payload_off < dir_end or payload_off + comp_size > data.len():
+            if payload_off < dir_end or comp_size < 0 or comp_size > data.len() - payload_off:
                 return _apk_load_error("APK_TRUNCATED_PACK", "module payload lies outside the pack data area", examined)
             if alignment > 1 and (payload_off % alignment) != 0:
                 return _apk_load_error("APK_CHUNK_MISALIGNED", "chunk declares alignment {alignment} but starts at {payload_off}", examined)
-            if member_off < 0 or member_len < 0 or member_off + member_len > uncomp_size:
+            if member_off < 0 or member_len < 0 or member_len > uncomp_size - member_off:
                 return _apk_load_error("APK_CLUSTER_CORRUPT", "module slice lies outside its frame", examined)
             var comp: [u8] = []
             var i = 0
@@ -1093,7 +1093,7 @@ fn apk_load_cluster_v1(data: [u8], handle: ApkHandleV1, cluster_id: text) -> Apk
         return ApkClusterLoadV1(ok: true, found: false, error_code: "", error_message: "",
             cluster_id: cluster_id, module_ids: nids, member_offs: noffs, member_lens: nlens,
             blob: empty, member_count: 0, frames_inflated: 0, bytes_decompressed: 0)
-    if payload_off < dir_end or payload_off + comp_size > data.len():
+    if payload_off < dir_end or comp_size < 0 or comp_size > data.len() - payload_off:
         return _apk_cluster_error("APK_TRUNCATED_PACK", "cluster frame lies outside the pack data area", cluster_id)
     var comp: [u8] = []
     var i = 0
@@ -1117,7 +1117,7 @@ fn apk_load_cluster_v1(data: [u8], handle: ApkHandleV1, cluster_id: text) -> Apk
         return _apk_cluster_error("APK_MODULE_CORRUPT", "decompressed cluster size does not match directory", cluster_id)
     var k = 0
     while k < ids.len():
-        if offs[k] < 0 or lens[k] < 0 or offs[k] + lens[k] > uncomp_size:
+        if offs[k] < 0 or lens[k] < 0 or lens[k] > uncomp_size - offs[k]:
             return _apk_cluster_error("APK_CLUSTER_CORRUPT", "member {ids[k]} lies outside its cluster frame", cluster_id)
         k = k + 1
     ApkClusterLoadV1(ok: true, found: true, error_code: "", error_message: "",
@@ -1189,9 +1189,9 @@ fn apk_build_catalog_v3(entries: [ApkCatalogEntryV2], profiles: [ApkProfileRecor
         if profiles[pi].profile_id == "":
             return ApkBuildResultV1(ok: false, error_code: "APK_PROFILE_EMPTY_ID",
                 error_message: "a profile record must carry a non-empty profile id", bytes: empty, module_count: 0)
-        if profiles[pi].entry_start < 0 or profiles[pi].entry_count < 0 or profiles[pi].entry_start + profiles[pi].entry_count > entries.len():
+        if profiles[pi].entry_start < 0 or profiles[pi].entry_count < 0 or profiles[pi].entry_count > entries.len() - profiles[pi].entry_start:
             return ApkBuildResultV1(ok: false, error_code: "APK_PROFILE_RANGE",
-                error_message: "profile {profiles[pi].profile_id} names entries [{profiles[pi].entry_start}, {profiles[pi].entry_start + profiles[pi].entry_count}) outside the {entries.len()}-entry catalog", bytes: empty, module_count: 0)
+                error_message: "profile {profiles[pi].profile_id} names {profiles[pi].entry_count} entries from {profiles[pi].entry_start}, outside the {entries.len()}-entry catalog", bytes: empty, module_count: 0)
         var pj = pi + 1
         while pj < pn:
             if profiles[pi].profile_id == profiles[pj].profile_id:
@@ -1634,7 +1634,7 @@ fn apk_catalog_select_profile_v1(data: [u8], handle: ApkCatalogHandleV1, profile
             _apk_push_u64(joined, count)
             if _apk_crc(joined) != _apk_read_u32(data, off + 4 + id_len + 16):
                 return _apk_profile_error("APK_CATALOG_CORRUPT", "selected profile record failed its checksum", profile_id, examined)
-            if start < 0 or count < 0 or start + count > handle.entry_count:
+            if start < 0 or count < 0 or count > handle.entry_count - start:
                 return _apk_profile_error("APK_PROFILE_RANGE", "profile {profile_id} names entries outside the catalog", profile_id, examined)
             return ApkProfileSelectV1(ok: true, found: true, error_code: "", error_message: "",
                 profile_id: pid, entry_start: start, entry_count: count, profiles_examined: examined)

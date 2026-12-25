@@ -5,6 +5,17 @@
 # gives a session factory, opens the audit chain and then loops on run_once();
 # on shutdown it calls run_until_drained().
 #
+# Sending: a `Send` goes into the connection's queue of `max_send_queue_bytes`
+# (default 64 KB); one that does not fit closes the connection, and the audit
+# entry names the limit. Send anything long in pieces of at most
+# SVC_SEND_PIECE_BYTES (32 KB, limits.spl): one more piece fits whenever
+# `on_sent(bytes, queued, now_ms)`, which is called each time the client took
+# some, reports `queued` <= SVC_SEND_PIECE_BYTES. An answer to `on_bytes` that
+# is no longer than the input fits, too: the pump never reads more than the free
+# part of the queue. That holds when the session queues nothing else between two
+# inputs and has not paused reading.
+# svc_program_run prints svc_limits_memory_note(limits) in the start log.
+#
 # Memory: every run_once() is one event of std.nogc_async_mut.service
 # .event_reclaim with the pump as its root. The wait for readiness happens
 # before the event and allocates nothing; all work on connections happens
@@ -16,14 +27,14 @@ use std.common.contracts.execution.simpleos_server_v1.{
     ServerLifecycleV1, ServerLifecycleState, ServerLifecycleReceipt
 }
 use std.common.text_ascii.{text_from_bytes_pure}
-use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.driver.{IoDriver, IO_LISTENER_OVER}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
     tcp_backend_set_nodelay, tcp_backend_set_nonblocking
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos, sleep_ms}
 use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open}
-use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_invalid_field}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_error}
 use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN, PUMP_RECV_MAX_BYTES}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPool, PasswordPoolConfig}
 use std.nogc_async_mut.net_service.pump_types.{SvcPeer, SvcChildPhase, SvcSession, PumpOp}
@@ -130,9 +141,9 @@ pub class ServicePump:
         val state = self.lifecycle.state
         if state != ServerLifecycleState.Created and state != ServerLifecycleState.Validated and state != ServerLifecycleState.Ready:
             return Err("service is not accepting listeners")
-        val bad = svc_limits_invalid_field(self.core.limits)
+        val bad = svc_limits_error(self.core.limits)
         if bad != "":
-            return Err("limit {bad} must be positive")
+            return Err("limit {bad}")
         if self.core.limits.max_connections > self.lifecycle.quota.max_connections:
             return Err("limit max_connections exceeds the lifecycle quota")
         if self.core.limits.max_connections >= PUMP_SLOT_SPAN:
@@ -467,6 +478,7 @@ pub class ServicePump:
                 # already be among the results of this poll.
                 listener.active = false
                 listener.fd = -1
+                self.listeners[i] = listener
             i = i + 1
 
     # Slot of the socket of a live connection, or -1.
@@ -523,14 +535,14 @@ pub class ServicePump:
                 elif result == 0:
                     self.core.peer_eof(self.core.conns[i].sock_conn, now_ms)
                 else:
-                    self.core.finish(self.core.conns[i].sock_conn, "peer_reset", now_ms)
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
                 return
             if self.core.conns[i].sock_write == op_id:
                 self.core.conns[i].sock_write = 0
                 if result > 0:
                     self.core.sent(self.core.conns[i].sock_conn, result, now_ms)
                 else:
-                    self.core.finish(self.core.conns[i].sock_conn, "peer_reset", now_ms)
+                    self.core.finish(self.core.conns[i].sock_conn, self._failed_io_reason(index), now_ms)
                 return
         if self.password_workers.completed(op_id, result, self.driver.poll_recv_bytes(index), self.driver, now_ms):
             return
@@ -544,6 +556,9 @@ pub class ServicePump:
                     listener.accept_op = 0
                     if result >= 0:
                         tcp_backend_close(result)
+                    return
+                if self.driver.poll_flags(index) == IO_LISTENER_OVER:
+                    self._listener_over(i, now_ms)
                     return
                 listener.accept_op = self.driver.submit_accept(listener.fd)
                 if result >= 0:
@@ -570,6 +585,26 @@ pub class ServicePump:
                     self._adopt(result, -1, parent_id, kind, now_ms)
                 return
             i = i + 1
+
+    # The peer has reset a connection only when the event loop took its socket.
+    fn _failed_io_reason(index: i64) -> text:
+        if self.driver.poll_flags(index) == 0: "peer_reset" else: "event_loop_refused"
+
+    # The event loop refuses the listener for good. Its parent is told, or for
+    # a listener of the service the caller of the pump.
+    me _listener_over(i: i64, now_ms: i64):
+        val parent_id = self.listeners[i].parent_id
+        val listener_id = self.listeners[i].listener_id
+        val kind = self.listeners[i].kind
+        val addr = self.listener_addr(listener_id)
+        self._drop_listener(parent_id, listener_id)
+        self.listeners[i].accept_op = 0
+        if parent_id > 0:
+            self.core.child_event(parent_id, SvcChildPhase.Failed, kind, listener_id, -1, addr, "", "listen failed", now_ms)
+        else:
+            self.error_note.clear()
+            for byte in "the event loop refuses the listener on {addr}".bytes():
+                self.error_note.push(byte)
 
     me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64):
         val peer_addr = _peer_addr_of(fd)

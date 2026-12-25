@@ -1,0 +1,70 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""Reproducer for `lambda_call_ignores_argument_names_2026-12-24`.
+
+Calling a lambda or function value with named arguments previously ignored the
+argument names and bound positionally (`lam(b: 1, a: 2)` answered 12 instead of
+being refused). Per Decision 35, HIR lowering and the HIR interpreter now refuse
+named arguments when the callee is a lambda or function value.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_definitions.{HirCallArg, HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_errors(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "lambda_named_repro.spl", "lambda_named_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("lambda_named_repro.spl")
+    val _hir = lowering.lower_module(ast)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+fn has_named_arg_fn_val_error(errs: [text]) -> bool:
+    for msg in errs:
+        if msg.contains("[E-NAMED-ARG-FUNCTION-VALUE]"):
+            return true
+    false
+
+val TOTAL_FN: text = "fn total(k: i64, n: i64) -> i64:\n    k * 10 + n\n"
+
+describe "lambda and function-value calls with named arguments (repro)":
+    it "refuses named arguments on a local lambda":
+        val errs = lower_errors("fn main() -> i64:\n    val lam = \\a, b: a * 10 + b\n    lam(b: 1, a: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(has_named_arg_fn_val_error(errs)).to_equal(true)
+
+    it "refuses named arguments on an immediately invoked lambda":
+        val errs = lower_errors("fn main() -> i64:\n    (\\a, b: a * 10 + b)(b: 1, a: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(has_named_arg_fn_val_error(errs)).to_equal(true)
+
+    it "refuses named arguments on a function-holding local variable":
+        val errs = lower_errors(TOTAL_FN + "fn main() -> i64:\n    val fv = total\n    fv(n: 1, k: 2)\n")
+        expect(errs.len()).to_equal(1)
+        expect(has_named_arg_fn_val_error(errs)).to_equal(true)
+
+    it "refuses named arguments on a function-typed parameter":
+        val errs = lower_errors(TOTAL_FN + "fn apply(g: fn(i64, i64) -> i64) -> i64:\n    g(n: 1, k: 2)\nfn main() -> i64:\n    apply(total)\n")
+        expect(errs.len()).to_equal(1)
+        expect(has_named_arg_fn_val_error(errs)).to_equal(true)
+
+    it "also refuses named arguments if a Closure call reaches the HIR interpreter directly":
+        val src = "fn main() -> i64:\n    val lam = \\a, b: a * 10 + b\n    lam(b: 1, a: 2)\n"
+        val ast = parse_full_frontend(src, "lambda_named_interp.spl", "lambda_named_interp", Logger(level: 0))
+        var lowering = HirLowering.with_filename("lambda_named_interp.spl")
+        val hir = lowering.lower_module(ast)
+        expect(has_named_arg_fn_val_error(lower_errors(src))).to_equal(true)
+        var backend = InterpreterBackendImpl.new()
+        val outcome = match backend.interpret_hir_module(hir):
+            case Ok(_): "ok"
+            case Err(e): e.message
+        expect(outcome).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")

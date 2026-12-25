@@ -1,0 +1,92 @@
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+# @cover src/compiler/80.driver/cache/module_tldr_sections_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_from_tldr_v1.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `tldr_surface_callable_order_differs_from_source_surface_2026-12-24`.
+
+Guards source-order preservation for TLDR-rebuilt ModuleSurfaces across
+non-alphabetical functions, types, enums, traits, constants, serialized
+`.tldrs` summaries, TLDRP1 binary packs, and legacy summaries lacking `decls|`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.driver.cache.tldr_summary_v1.{
+    tldr_summary_entries_v1, tldr_summary_produce_v1, tldr_summary_parse_v1,
+    TldrPackModuleInputV1, tldr_pack_encode_v1, tldr_pack_open_bytes_v1, tldr_pack_lookup_v1}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_owner, ModuleSurfaceParserOwner}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+
+val NON_ALPHA_SOURCE: text = """
+pub fn zeta(a: i64) -> i64:
+    a + 1
+
+fn mu(b: i64) -> i64:
+    b + 2
+
+pub fn alpha(c: i64) -> i64:
+    c + 3
+
+pub struct ZBox:
+    v: i64
+
+pub struct ABox:
+    v: i64
+
+enum ZColor:
+    Red
+
+enum AColor:
+    Blue
+
+pub trait ZTrait:
+    fn z_m(self) -> i64
+
+pub trait ATrait:
+    fn a_m(self) -> i64
+
+const Z_CONST: i64 = 1
+const A_CONST: i64 = 2
+"""
+
+describe "TLDR surface declaration source order (prevention)":
+    it "matches source-parsed surface order across all declaration categories":
+        val parsed = parse_and_build_module(NON_ALPHA_SOURCE, "test/non_alpha.spl")
+        val source_file = SourceFile(path: "test/non_alpha.spl", module_name: "test.non_alpha", content: NON_ALPHA_SOURCE)
+        val source_surface = module_surface_from_owner(ModuleSurfaceParserOwner.new(parsed), source_file, 0).unwrap()
+
+        val rows = tldr_summary_entries_v1("test.non_alpha", NON_ALPHA_SOURCE)
+        val tldr_surface = module_surface_from_tldr_v1("test.non_alpha", rows).unwrap()
+
+        expect(tldr_surface.callable_names).to_equal(["zeta", "mu", "alpha"])
+        expect(tldr_surface.callable_names).to_equal(source_surface.callable_names)
+        expect(tldr_surface.composite_names).to_equal(source_surface.composite_names)
+        expect(tldr_surface.enum_names).to_equal(source_surface.enum_names)
+        expect(tldr_surface.trait_names).to_equal(source_surface.trait_names)
+        expect(tldr_surface.constant_names).to_equal(source_surface.constant_names)
+
+    it "preserves source declaration order across .tldrs text serialization and TLDRP1 binary pack round-trip":
+        val produced = tldr_summary_produce_v1("test.non_alpha", NON_ALPHA_SOURCE)
+        val parsed_rows = tldr_summary_parse_v1(produced)
+        expect(parsed_rows.is_some()).to_equal(true)
+        val from_text = module_surface_from_tldr_v1("test.non_alpha", parsed_rows.unwrap()).unwrap()
+        expect(from_text.callable_names).to_equal(["zeta", "mu", "alpha"])
+
+        val blob = tldr_pack_encode_v1([TldrPackModuleInputV1(module_id: "test.non_alpha", source: NON_ALPHA_SOURCE)], 1).unwrap()
+        val view = tldr_pack_open_bytes_v1(blob).unwrap()
+        val lk = tldr_pack_lookup_v1(view, "test.non_alpha", sha256_text(NON_ALPHA_SOURCE))
+        expect(lk.hit).to_equal(true)
+        val from_pack = module_surface_from_tldr_v1("test.non_alpha", lk.entries).unwrap()
+        expect(from_pack.callable_names).to_equal(["zeta", "mu", "alpha"])
+
+    it "remains backward-compatible when legacy summary rows omit decls|":
+        val rows = tldr_summary_entries_v1("test.non_alpha", NON_ALPHA_SOURCE)
+        var legacy_rows: [text] = []
+        for r in rows:
+            if not r.starts_with("decls|"):
+                legacy_rows.push(r)
+        val surf = module_surface_from_tldr_v1("test.non_alpha", legacy_rows)
+        expect(surf.is_some()).to_equal(true)
+        expect(surf.unwrap().callable_names.len()).to_equal(3)

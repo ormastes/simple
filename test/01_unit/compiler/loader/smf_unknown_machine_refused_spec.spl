@@ -1,0 +1,85 @@
+# An SMF whose machine byte names no known machine was read as x86_64 and
+# loaded. Every reader must refuse it. Nothing loaded here is ever called.
+# Bug: smf_unknown_machine_byte_read_as_x86_64_2026-12-25
+# @cover src/compiler/70.backend/linker/smf_header.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_delete, file_write_bytes, getpid}
+use compiler.driver.smf_group_object_adapter.{smf_group_object_from_bytes_v1}
+use compiler.loader.module_loader_compat.{ModuleLoader, LoadResult}
+use compiler.loader.loader.module_loader.{lazymoduleloader_with_defaults, moduleloader_load}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.smf_header.{smf_header_from_bytes}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, elf_write_object, elf_writer_config_x86_64
+}
+
+# One function, no relocations; the machine byte (trailer byte 7) is arch_byte.
+fn _wire(arch_byte: i64) -> [u8]:
+    var object: [u8] = []
+    for byte in elf_write_object(elf_writer_config_x86_64(),
+            [ElfWriterSection(".text", 1, 6, [0, 0, 0, 0, 0, 0, 0, 0], 0, 0)],
+            [ElfWriterSymbol("main", 0x12, 0, 1, 0, 8)], []):
+        object.push(byte as u8)
+    var wire = smf_group_object_from_bytes_v1(object, "linux", "x86_64").unwrap()
+    wire[wire.len() - 96 + 7] = arch_byte as u8
+    wire
+
+fn _file(arch_byte: i64) -> text:
+    val path = "build/smf_machine_{getpid()}_{arch_byte}.smf"
+    expect(file_write_bytes(path, _wire(arch_byte))).to_equal(true)
+    path
+
+fn _compat(path: text) -> text:
+    var loader = ModuleLoader.with_defaults()
+    val result = loader.load(path)
+    val _deleted = file_delete(path)
+    match result:
+        case LoadResult.Success(_): "loaded"
+        case LoadResult.AlreadyLoaded(_): "already"
+        case LoadResult.Error(message): message
+
+fn _lazy(path: text) -> text:
+    val loader = lazymoduleloader_with_defaults()
+    val result = moduleloader_load(loader, path)
+    val _deleted = file_delete(path)
+    match result:
+        case Success(_): "loaded"
+        case AlreadyLoaded(_): "already"
+        case Error(message): message
+
+fn _memory(arch_byte: i64) -> text:
+    match SmfReaderMemory.from_data(_wire(arch_byte)):
+        case Ok(_): "read"
+        case Err(message): message
+
+fn _header(arch_byte: i64) -> text:
+    match smf_header_from_bytes(_wire(arch_byte)):
+        case Ok(_): "read"
+        case Err(message): message
+
+fn _image(arch_byte: i64) -> text:
+    match smf_image_plan_v1(_wire(arch_byte)):
+        case Ok(_): "read"
+        case Err(message): message
+
+describe "an SMF with a machine byte that names no machine":
+    it "is refused by both header decoders":
+        for byte in [8, 99, 255]:
+            expect(_header(byte)).to_contain("unknown machine {byte}")
+            expect(_memory(byte)).to_contain("unknown machine {byte}")
+
+    it "is refused by the per-symbol loaders":
+        expect(_compat(_file(99))).to_contain("unknown machine 99")
+        expect(_lazy(_file(99))).to_contain("unknown machine 99")
+
+    it "is refused by the image loader":
+        expect(_image(99)).to_contain("unknown machine 99")
+
+    it "leaves every known machine readable":
+        for byte in [0, 1, 2, 3, 4, 5, 6, 7]:
+            expect(_header(byte)).to_equal("read")
+            expect(_memory(byte)).to_equal("read")
+        expect(_compat(_file(0))).to_equal("loaded")
+        expect(_lazy(_file(0))).to_equal("loaded")

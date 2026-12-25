@@ -542,6 +542,12 @@ extern fn rt_string_builder_push(handle: i64, value: text) -> i64
 extern fn rt_string_builder_finish(handle: i64) -> text
 @unsafe(reason: "inspect rejected append input without dereferencing an unvalidated string", capabilities: [ffi])
 extern fn rt_string_len(value: text) -> i64
+@unsafe(reason: "read raw text-pool element handle before rt_interp_cstr coercion", capabilities: [ffi])
+extern fn rt_array_get(pool: [text], index: i64) -> i64
+@unsafe(reason: "check whether a raw word is a registered heap string without strlen fallback", capabilities: [ffi])
+extern fn rt_string_eq(left: i64, right: i64) -> i64
+@unsafe(reason: "distinguish interpreter value arrays from native raw-handle arrays", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
 
 # Capture-time sanitize mode (armed only around the parse-cache capture dump):
 # a text handle that dangles across a transient scope must refuse the cache
@@ -719,22 +725,69 @@ fn flat_pool_enc_i64_into(handle: i64, pool: [i64]) -> ():
         flat_pool_builder_push(handle, "{v}\n", 1, item)
         item = item + 1
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_text_slot_valid_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_text_slot_valid_v1(pool: [text], item: i64) -> bool:
+    val raw_word =
+        unsafe(capabilities: [ffi]):
+            rt_array_get(pool, item)
+    val valid =
+        unsafe(capabilities: [ffi]):
+            rt_string_eq(raw_word, raw_word)
+    valid == 1
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_enc_text_into", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn flat_pool_enc_text_into(handle: i64, pool: [text]) -> ():
+    val interpreted =
+        unsafe(capabilities: [ffi]):
+            rt_is_interpreter_runtime()
     if _flat_pool_validate_only:
+        if interpreted:
+            var vitem = 0
+            for v in pool:
+                flat_pool_validate_text(v, vitem)
+                vitem = vitem + 1
+            return
+        val vn = pool.len()
         var vitem = 0
-        for v in pool:
-            flat_pool_validate_text(v, vitem)
+        while vitem < vn:
+            if not flat_pool_text_slot_valid_v1(pool, vitem):
+                if not _flat_pool_capture_poisoned:
+                    _flat_pool_capture_poisoned = true
+                    print("[flat-pool] capture refused: invalid text handle site=text.value item={vitem} input_length=-1; cache store skipped")
             vitem = vitem + 1
         return
     flat_pool_builder_push(handle, "{pool.len()}\n", 2, -1)
     if flat_pool_pooldbg() and pool.len() > 1:
-        val item1_len = unsafe(capabilities: [ffi]):
-            rt_string_len(pool[1])
-        if item1_len >= 0:
-            print("[pooldbg] enc_pool_head n={pool.len()} item1='{pool[1]}'")
+        if interpreted or flat_pool_text_slot_valid_v1(pool, 1):
+            val item1_len = unsafe(capabilities: [ffi]):
+                rt_string_len(pool[1])
+            if item1_len >= 0:
+                print("[pooldbg] enc_pool_head n={pool.len()} item1='{pool[1]}'")
+    if interpreted:
+        var item = 0
+        for v in pool:
+            if flat_pool_pooldbg():
+                val probe_len = unsafe(capabilities: [ffi]):
+                    rt_string_len(v)
+                print("[pooldbg] enc_text item={item} len={probe_len}")
+                if probe_len >= 0 and probe_len < 48:
+                    print("[pooldbg]   val='{v}'")
+            if not flat_pool_text_handle_valid_v1(v):
+                flat_pool_reject_invalid_text(item)
+                item = item + 1
+                continue
+            flat_pool_builder_push(handle, flat_pool_escape(v), 3, item)
+            flat_pool_builder_push(handle, "\n", 4, item)
+            item = item + 1
+        return
+    val n = pool.len()
     var item = 0
-    for v in pool:
+    while item < n:
+        if not flat_pool_text_slot_valid_v1(pool, item):
+            flat_pool_reject_invalid_text(item)
+            item = item + 1
+            continue
+        val v = pool[item]
         if flat_pool_pooldbg():
             val probe_len = unsafe(capabilities: [ffi]):
                 rt_string_len(v)

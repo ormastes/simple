@@ -193,6 +193,25 @@ Not fixed by this: the required job is still about 145 s of work once it has
 a runner (the local tier grew from 10 rows to 84), and long
 `workflow_dispatch` runs share the same pool as the required check.
 
+## A release PR that landed before its job ran (2026-12-26)
+
+Most release PRs are merged before their required job gets a runner (47 of 56
+runs measured). The live tip then contains the head, the merge to judge is the
+live tip itself, and five such runs failed only because the tip moved in both
+rounds. So before each round, and before the refusal after the last one, the
+last step of the job (`scripts/check/release-base-revalidate.shs`) asks whether
+the head is an ancestor of the live tip of the PR's own base (`ls-remote`,
+complete history). If it is, the step ends with a verdict of its own, which it
+also writes to the run's summary:
+
+```
+PASS — NOTE, nothing revalidated: head <h> is already in <branch> at <sha>; the job checked it on base <b>, <branch> has moved on
+```
+
+It judges nothing, and only this step ends: all other steps ran. The commit
+must be contained, an equal tree does not count. A failed fetch or a rewound
+line gives no NOTE, and an open PR is judged as before.
+
 ## Notes
 
 - Run the loop detached from anything slow. Every minute spent between step 3

@@ -14,7 +14,7 @@
 #
 # Reference: RFC 9000 §5, §7
 
-use std.io.driver.{IoDriver, IoCompletion}
+use std.io.driver.{IoDriver, IoCompletion, IO_LISTENER_OVER}
 use std.io.event_loop.{EventLoop}
 use std.io.quic.quic_transport.{QuicTransport, TransportEvent}
 use std.io.quic.quic_connection.{QuicConnection, QuicAction}
@@ -73,6 +73,8 @@ class QuicServer:
     running: bool
     pending_recv_ops: [i64]
     local_addr: text
+    # Why the server ended by itself, "" when it did not
+    end_reason: text
     stats_packets_in: i64
     stats_packets_out: i64
     stats_bytes_in: i64
@@ -88,6 +90,7 @@ class QuicServer:
             running: false,
             pending_recv_ops: [],
             local_addr: "",
+            end_reason: "",
             stats_packets_in: 0,
             stats_packets_out: 0,
             stats_bytes_in: 0,
@@ -115,6 +118,7 @@ class QuicServer:
         self.local_addr = addr
         self.transport = QuicTransport.create_server(fd, addr)
         self.running = true
+        self.end_reason = ""
 
         # Arm initial recv operations via IoDriver
         self._arm_recv_ops()
@@ -164,6 +168,10 @@ class QuicServer:
             if i >= completions.len():
                 break
             val c = completions[i]
+            if c.flags == IO_LISTENER_OVER:
+                self.stop()
+                self.end_reason = "the event loop refuses the UDP socket"
+                break
 
             if c.result > 0:
                 # Successful UDP recv — binary-safe via poll_recv_bytes

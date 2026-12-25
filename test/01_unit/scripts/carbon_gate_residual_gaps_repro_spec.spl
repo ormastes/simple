@@ -1,0 +1,80 @@
+"""
+# Carbon version gate residual gaps reproducer
+
+Reproducer for:
+- carbon_gate_base_row_awk_status_unchecked_2026-12-23
+- carbon_gate_full_tmpdir_empty_file_list_2026-12-23
+- carbon_gate_signal_error_line_in_redirected_file_2026-12-23
+- carbon_gate_selftest_count_text_stale_2026-12-23
+"""
+# @req carbon_gate_base_row_awk_status_unchecked_2026-12-23
+# @req carbon_gate_full_tmpdir_empty_file_list_2026-12-23
+# @req carbon_gate_signal_error_line_in_redirected_file_2026-12-23
+# @req carbon_gate_selftest_count_text_stale_2026-12-23
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, read_file_text_result, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+val FIXTURE = r"""set -u
+gate=$PWD/scripts/build/build-carbon-libs.shs
+fx=$(mktemp -d) || exit 3
+trap 'rm -rf "$fx"' EXIT
+r=$fx/repo
+mkdir -p "$r/config/build" "$r/src/lib/common"
+printf 'schema: "simple.carbon-lib-packs/v1"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n' > "$r/config/build/carbon_lib_packs.sdn"
+printf 'pub fn base_id() -> i64: 1\n' > "$r/src/lib/common/mod.spl"
+git -C "$r" init -q
+git -C "$r" add -f -A 2>/dev/null
+git -C "$r" -c user.name=t -c user.email=t@invalid commit -q -m base
+"""
+
+fn run_script(scenario: text) -> text:
+    val dir = "build/native_probe/carbon-gate-residual-repro-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(dir + "/run.sh", FIXTURE + scenario)).to_equal(true)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + dir + "/run.sh")
+    val (out, _err, _rc) = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(dir)
+    out.trim()
+
+describe "carbon version gate residual gaps reproducer":
+    it "refuses a failing awk on the base pack row instead of printing PASS":
+        step("Shadow awk to fail on base_raw.tsv while a public signature changed")
+        val got = run_script(r"""mkdir -p "$fx/bin"
+cat > "$fx/bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NF != 8'*base_raw.tsv*) exit 1 ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+chmod +x "$fx/bin/awk"
+printf 'pub fn base_id(x: i64) -> i64: x\n' > "$r/src/lib/common/mod.spl"
+out=$(PATH="$fx/bin:$PATH" sh "$gate" --check-versions --root "$r" --base HEAD 2>/dev/null)
+printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot read the base row of simple_common")
+
+    it "refuses a 0-file pack digest when the pack root directory exists":
+        step("Remove .spl files inside an existing pack root to simulate truncated list")
+        val got = run_script(r"""rm -f "$r/src/lib/common/mod.spl"
+out=$(sh "$gate" --check-versions --root "$r" --base HEAD 2>/dev/null)
+printf 'rc=%s last=%s\n' "$?" "$(printf '%s\n' "$out" | tail -n 1)"
+""")
+        expect(got).to_equal("rc=2 last=ERROR — cannot compute simple_common digests; nothing was verified")
+
+    it "writes the signal ERROR verdict to original stdout even when fd 1 is redirected":
+        step("Verify interrupted_verdict uses saved fd 3 after exec 3>&1")
+        val script = match read_file_text_result("scripts/build/build-carbon-libs.shs"):
+            case Ok(s): s
+            case Err(_): ""
+        expect(script).to_contain("exec 3>&1")
+        expect(script).to_contain("ERROR — interrupted by a signal; nothing was verified\\n' >&3")
+
+    it "computes the selftest case count dynamically instead of hardcoding all 13":
+        step("Verify run_selftest emits $_st_cases instead of a hardcoded 13")
+        val script = match read_file_text_result("scripts/build/build-carbon-libs.shs"):
+            case Ok(s): s
+            case Err(_): ""
+        expect(script).to_contain("pass_verdict \"all $_st_cases carbon lib pack selftests passed")
+        expect(script.contains("pass_verdict \"all 13 carbon")).to_equal(false)

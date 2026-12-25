@@ -1,6 +1,6 @@
 # A function left by a denying advice does not run its defer blocks
 
-**Status:** OPEN (P1)
+**Status:** FIXED (P1)
 
 When a `before` advice returns Err, the woven function returns that Err at once (inject_denying_advice). A `defer` block the function has already passed does not run: cleanup the program promised (a lock released, a secret wiped) is silently left out. Same for a denied field read or write (get/set rules) and for a denial before a call instruction. A denial at function entry comes before any `defer` statement of the body, so nothing is skipped there. Native code, pure-Simple compiler; found in review 167.
 

@@ -386,12 +386,13 @@ impl MirLowering:
                 case _: ()
         None
 
-    me lower_enum_constructor_slot_v1(slot_key: text, slot_index: i64, typed_slots: bool, untyped_owner: text, value: HirExpr, err_span: Span, err_loc: text) -> LocalId?:
+    me lower_enum_constructor_slot_v1(slot_key: text, slot_index: i64, typed_slots: bool, untyped_owner: text, given: HirExpr, err_span: Span, err_loc: text) -> LocalId?:
         """Lower and adapt one enum constructor payload slot uniformly across
         single-field, multi-field, and method-call constructors.
         `Full(idg(n))` stores the scalar, as `Full(n)` does, not its tagged word
         (native_generic_result_merge_leftovers_2026-12-24)."""
         if val expected = self.declared_enum_payload_slot_for_construct(slot_key, slot_index, typed_slots):
+            val value = self.some_of_optional_v1(given, expected)
             val lowered = self.lower_declared_enum_payload_expression(expected, value)
             val local = self.decode_scalar_call_arm_v1(lowered, [], None, true)
             if not self.enum_payload_local_compatible(expected, value, local):
@@ -399,7 +400,7 @@ impl MirLowering:
                 self.error_fatal(self.enum_payload_mismatch_message(err_loc, slot_index, expected, value), Some(err_span))
                 return None
             return Some(self.adapt_declared_enum_payload(expected, local))
-        val untyped = self.lower_untyped_enum_payload_expression(untyped_owner, value)
+        val untyped = self.lower_untyped_enum_payload_expression(untyped_owner, given)
         Some(self.decode_scalar_call_arm_v1(untyped, [], None, true))
 
     me lower_declared_enum_payload_expression(expected: HirType, expression: HirExpr) -> LocalId:
@@ -664,7 +665,7 @@ impl MirLowering:
             case HirExprKind.MethodCall(_, method, method_args, _):
                 if method_args.len() == 0: method_name = method
             case _: ()
-        if method_name != "pop" and method_name != "first" and method_name != "last": return None
+        if not ["pop", "first", "last", "min", "max"].contains(method_name): return None
         if val actual = self.find_local_hir_type(arg_local.id):
             match actual.kind:
                 case HirTypeKind.Optional(actual_inner):
@@ -786,6 +787,10 @@ impl MirLowering:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 if not self.runtime_array_locals.contains(slot.id):
                     return self.decode_declared_enum_payload_slot(slot, instantiated)
+                match instantiated.kind:
+                    case HirTypeKind.Array(inst_elem, _) | HirTypeKind.Slice(inst_elem):
+                        self.note_enum_array_element_metadata_v1(slot.id, inst_elem)
+                    case _: ()
             case HirTypeKind.Dict(_, _):
                 if not self.runtime_dict_locals.contains(slot.id):
                     return self.decode_declared_enum_payload_slot(slot, instantiated)
@@ -814,7 +819,7 @@ impl MirLowering:
                 # A remembered HIR type alone does not admit native iteration.
                 self.runtime_array_locals[value.id] = true
                 self.mark_runtime_value_local(value.id)
-                self.runtime_elem_value_type[value.id] = self.lower_type(element)
+                self.note_enum_array_element_metadata_v1(value.id, element)
             case HirTypeKind.Dict(_, element):
                 self.runtime_dict_locals[value.id] = true
                 self.mark_runtime_value_local(value.id)
@@ -846,6 +851,20 @@ impl MirLowering:
             case _: ()
         self.remember_local_hir_type(value.id, expected, 0, 0)
         value
+
+    me note_enum_array_element_metadata_v1(local_id: i64, element: HirType):
+        """Record concrete element MIR type and record owner for an enum-payload
+        array local without clobbering it with an erased placeholder `I64`."""
+        match element.kind:
+            case HirTypeKind.Str:
+                self.runtime_elem_value_type[local_id] = self.bootstrap_text_type()
+            case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                ()
+            case _:
+                self.runtime_elem_value_type[local_id] = self.lower_type(element)
+        val elem_owner = self.optional_payload_struct_name(element)
+        if elem_owner != "":
+            self.array_element_struct_syms[local_id] = elem_owner
 
     fn sanitize_deep_slot_hir_type_v1(ty: HirType, span: Span) -> HirType:
         """Rebuild a pattern HirType with a fresh safe Span so stage3 native

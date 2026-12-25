@@ -1312,6 +1312,7 @@ main = 0
                 type_name_hint: None,
                 trait_dispatch_owner: None,
                 mutability: simple_parser::ast::Mutability::Immutable,
+                borrowed_mut: false,
                 inject: false,
                 is_ghost: false,
             }],

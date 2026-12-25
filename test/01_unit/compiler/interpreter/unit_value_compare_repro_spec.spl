@@ -1,0 +1,65 @@
+# @cover src/compiler/10.frontend/core/interpreter/value.spl
+# @cover src/compiler/10.frontend/core/interpreter/ops.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval.spl
+# @req REQ-SSPEC-UNIT
+"""Reproducer for `interpreters_do_not_compare_units_by_value_2026-12-24`.
+
+In the core interpreter, two equal `unit` or `newtype` values previously compared
+as not equal (`val_equals` returned false for all structs), `[a].contains(b)` was
+false, and ordering (`<`, `<=`, `>`, `>=`), arithmetic (`+`, `-`, `*`, `/`, `-a`),
+and casts (`a as f64`, `a as Len`, `5 as Dist`) failed with struct type errors.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+
+fn core_eval_text(source: text) -> text:
+    val result = core_interpret(source + "\n", "unit_value_compare_repro.spl")
+    val err = eval_get_error()
+    if err != "":
+        return "ERR:" + err
+    val_to_text(result)
+
+val PRELUDE: text =
+    "unit Dist: i64 as dd\n" +
+    "unit Len: i64\n" +
+    "unit Ratio: f64\n" +
+    "newtype Name = text\n"
+
+describe "core interpreter unit/newtype value comparison, arithmetic, and casts (repro)":
+    it "compares equal and unequal unit and newtype values by payload":
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\nval b = Dist(5)\na == b")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\nval b = Dist(5)\na != b")).to_equal("false")
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\nval b = Dist(6)\na == b")).to_equal("false")
+        expect(core_eval_text(PRELUDE + "5_dd == 5_dd")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\na == 5_dd")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "Name(\"ab\") == Name(\"ab\")")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "Name(\"ab\") != Name(\"cd\")")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\nval b = Dist(5)\n[a].contains(b)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "val a = Dist(5)\nval b = Dist(5)\n[a].index_of(b)")).to_equal("0")
+
+    it "orders two values of the same unit by payload":
+        expect(core_eval_text(PRELUDE + "Dist(5) < Dist(6)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "Dist(5) <= Dist(5)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "Dist(6) > Dist(5)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "Dist(5) >= Dist(6)")).to_equal("false")
+        expect(core_eval_text(PRELUDE + "Dist(5) < 6_dd")).to_equal("true")
+
+    it "evaluates same-unit arithmetic, scalar scaling, and unary negation":
+        expect(core_eval_text(PRELUDE + "(Dist(5) + Dist(6)) as i64")).to_equal("11")
+        expect(core_eval_text(PRELUDE + "(Dist(5) + Dist(6)) == Dist(11)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(Dist(10) - Dist(4)) == Dist(6)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(Dist(5) * 2) == Dist(10)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(2 * Dist(5)) == Dist(10)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(Dist(10) / 2) == Dist(5)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(-Dist(5)) == Dist(-5)")).to_equal("true")
+
+    it "supports casts between units and underlying scalar types":
+        expect(core_eval_text(PRELUDE + "Dist(5) as i64")).to_equal("5")
+        expect(core_eval_text(PRELUDE + "Dist(5) as f64")).to_equal("5.0")
+        expect(core_eval_text(PRELUDE + "Ratio(2.5) as i64")).to_equal("2")
+        expect(core_eval_text(PRELUDE + "Name(\"ab\") as text")).to_equal("ab")
+        expect(core_eval_text(PRELUDE + "(5 as Dist) == Dist(5)")).to_equal("true")
+        expect(core_eval_text(PRELUDE + "(Dist(5) as Len) == Len(5)")).to_equal("true")

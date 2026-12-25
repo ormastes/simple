@@ -416,6 +416,38 @@ old or the new content. This needs a disk that honours flush.
 The volume stays marked as "not clean" after such a repair. Run a disk checker
 after the mount to free clusters that no file uses.
 
+### FAT32: what a write, a truncate and a delete promise
+
+- `write` and `truncate` store the size at once. `close` writes nothing to the
+  file. All open handles of one file see the same size.
+- When a file grows, its bytes reach the disk before the new size, with a flush
+  between them, so a cut never shows bytes of an older file. Every write that
+  makes a file longer therefore costs at least one flush: write in large pieces.
+- `write` behind the end, and `truncate` to a larger size, fill the gap with zeros.
+- A delete takes the name away, flushes, then frees the clusters. A cut can leave
+  clusters that no file has, never one cluster in two files.
+- A sector that cannot be read is an error, never "file not found" or zeros. A
+  damaged cluster chain is an error too; a part does not pass for the whole.
+- A file whose clusters end before its size cannot be written. A read across
+  that end fails as a whole, so a program that saves the rest reads in pieces
+  that stop before it. `truncate` to a size that the clusters have makes it good again.
+- A disk whose flush fails is not mounted (`FsError.IoError`). A disk without
+  flush is mounted, but then a cut can break the promises above. A device tells
+  the two apart with the error of `flush`: see `block_flush_unsupported`.
+- After a disk error in a rename two names can have the same data. Changes are
+  then refused ("FAT32 changes are blocked") until a repair works. The change
+  that starts a good repair is refused as well: read the directory again first.
+  The driver answers `FsError.IoError` while the repair does not work, and
+  `FsError.Transient` when it has worked. Then read the folder again and decide;
+  never blindly repeat a delete or a replace.
+- An open handle stays with its file through a rename or replace that failed.
+- A full disk is `FsError.NoSpace`, for `write`, `pwrite` and `ftruncate` too.
+- This is safety against a cut, not durability. Call `sync` when the data must
+  be on the disk.
+
+Proof: `test/02_integration/storage/fat32_fault_sweep.shs` with the natively
+built `fat32_image_tool.spl`. It puts a fault at every read and write.
+
 ## 7. Decision Tree: What If My FS Needs Feature X?
 
 ```

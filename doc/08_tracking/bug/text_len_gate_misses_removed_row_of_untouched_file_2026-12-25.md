@@ -1,6 +1,6 @@
 # The text-len gate does not see a baseline row removed without its file
 
-Status: open. Priority: P3. Found 2026-12-25 in the review of
+Status: CLOSED (Fixed). Priority: P3. Found 2026-12-25 in the review of
 `work/overlay-render-baseline-20261225`.
 
 ## Symptom
