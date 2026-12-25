@@ -1,0 +1,44 @@
+# Native-run spec: the HTTP library reads numbers correctly in a compiled program.
+# Binary: env HTTP_NUMBERS_NATIVE_BIN, built from test/fixtures/native/http_numbers_probe.spl.
+# Bug: imported_function_loses_to_seed_name_list_2026-12-25.
+
+use std.spec.*
+use std.io_runtime.{process_run, env_get_opt}
+use std.nogc_sync_mut.http.common.{parse_int as sync_parse_int}
+
+val BUILD_CMD: text = "SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_BOOTSTRAP=1 $SEED native-build --source src/lib --backend cranelift --opt-level=aggressive --entry-closure --entry test/fixtures/native/http_numbers_probe.spl -o build/nb/http_numbers"
+
+fn probe_output() -> text:
+    match env_get_opt("HTTP_NUMBERS_NATIVE_BIN"):
+        case Some(path): process_run(path, []).0
+        case None: ""
+
+val output = probe_output()
+
+describe "HTTP numbers":
+    it "reads digits and refuses other text in the interpreter":
+        expect(sync_parse_int("42")).to_equal(42)
+        expect(sync_parse_int("0")).to_equal(0)
+        expect(sync_parse_int("-1")).to_equal(-1)
+        expect(sync_parse_int("")).to_equal(-1)
+        expect(sync_parse_int("abc")).to_equal(-1)
+
+    it "reads the same numbers in a compiled program":
+        if output == "":
+            pending("BLOCKED: HTTP_NUMBERS_NATIVE_BIN unset; build with: {BUILD_CMD}")
+            return
+        expect(output).to_contain("[42] sync=42 async=42 gc=42\n")
+        expect(output).to_contain("[0] sync=0 async=0 gc=0\n")
+        expect(output).to_contain("[] sync=-1 async=-1 gc=-1\n")
+        expect(output).to_contain("[abc] sync=-1 async=-1 gc=-1\n")
+        expect(output).to_contain("[-1] sync=-1 async=-1 gc=-1\n")
+
+    it "reads status, length, range and cookie age in a compiled program":
+        if output == "":
+            pending("BLOCKED: HTTP_NUMBERS_NATIVE_BIN unset; build with: {BUILD_CMD}")
+            return
+        expect(output).to_contain("status sync=200 async=200 gc=200\n")
+        expect(output).to_contain("content_length=1234\n")
+        for tier in ["sync", "async", "gc"]:
+            expect(output).to_contain("range {tier}=100-199\n")
+        expect(output).to_contain("max_age sync=3600 async=3600 gc=3600\n")
