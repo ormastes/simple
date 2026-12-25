@@ -113,28 +113,35 @@ class H2AsyncDispatch:
 val MAX_RUNNING_ASYNC_JOBS: i64 = 1024
 val MAX_ASYNC_BODY_BYTES: i64 = 268435456
 
+class RunningAsyncJob:
+    peer_addr: text
+    body_bytes: i64
+
 class RunningAsyncJobs:
     """Every job that a handler has taken and not ended yet, also when its
     connection is gone."""
-    # The bytes of the request body of each job, and the sum of them
-    jobs: Dict<i64, i64>
-    body_bytes: i64
+    jobs: Dict<i64, RunningAsyncJob>
+    places: ClientShare
+    body_bytes: ClientShare
 
     static fn none() -> RunningAsyncJobs:
-        RunningAsyncJobs(jobs: {}, body_bytes: 0)
+        RunningAsyncJobs(jobs: {}, places: ClientShare.of(MAX_RUNNING_ASYNC_JOBS), body_bytes: ClientShare.of(MAX_ASYNC_BODY_BYTES))
 
     me start(job_id: i64, request: HttpRequestData) -> bool:
         """False: too many jobs, or too many bytes in them."""
         val added = request.body_byte_len()
-        if self.jobs.len() >= MAX_RUNNING_ASYNC_JOBS or self.body_bytes + added > MAX_ASYNC_BODY_BYTES:
+        if not self.places.admits(request.peer_addr, 1) or not self.body_bytes.admits(request.peer_addr, added):
             return false
-        self.jobs[job_id] = added
-        self.body_bytes = self.body_bytes + added
+        self.jobs[job_id] = RunningAsyncJob(peer_addr: request.peer_addr, body_bytes: added)
+        self.places.change(request.peer_addr, 1)
+        self.body_bytes.change(request.peer_addr, added)
         true
 
     me end(job_id: i64):
         if self.jobs.contains_key(job_id):
-            self.body_bytes = self.body_bytes - self.jobs[job_id]
+            val job = self.jobs[job_id]
             self.jobs.remove(job_id)
+            self.places.change(job.peer_addr, -1)
+            self.body_bytes.change(job.peer_addr, 0 - job.body_bytes)
 
 export H2AsyncDispatch, H2DispatchEntry, RunningAsyncJobs

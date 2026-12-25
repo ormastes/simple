@@ -581,19 +581,19 @@ impl Worker:
             self.h2_connections[fd] = conn
             return
         var answered = 0
-        while answered < H2_ANSWERS_PER_TURN and conn.takes_request():
+        while answered < H2_ANSWERS_PER_TURN and conn.takes_request(self.h2_held.connection_limit()):
             for pair in conn.take_decoded_requests(1):
                 val request = pair.1
                 if val resp = self._h2_answer_for(fd, pair.0, request):
                     conn.queue_h2_response(pair.0, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
-                    self.h2_held.hold(fd, conn.held_answer_bytes())
+                    self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
                     answered = answered + 1
                 self.pipeline.run_log_phase(request, self.config)
         conn.send_answers()
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
         val out_bytes = conn.take_pending_writes()
-        self.h2_held.hold(fd, conn.held_answer_bytes())
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
         self.h2_connections[fd] = conn
 
         if out_bytes.len() > 0:
@@ -606,7 +606,8 @@ impl Worker:
     me _h2_answer_for(fd: i64, stream_id: i64, request: HttpRequestData) -> HttpResponseData?:
         """The answer of the phases or of the handler. None: an async handler
         has taken the request and answers later."""
-        if self.h2_held.is_full():
+        # The size is not known yet, so the last answer can go above the share.
+        if not self.h2_held.share.admits(request.peer_addr, 1):
             return Some(self._refuse_h2_answer())
         match self.pipeline.run_all_phases(request, self.config):
             PhaseResult.Respond(status, reason, headers, body):
@@ -646,12 +647,12 @@ impl Worker:
         """Queue and flush a completed async handler response on its HTTP/2 stream."""
         if not self.h2_connections.contains_key(fd):
             return
-        val resp = if self.h2_held.is_full(): self._refuse_h2_answer() else: compress_response(request, response)
+        val resp = if self.h2_held.share.admits(request.peer_addr, 1): compress_response(request, response) else: self._refuse_h2_answer()
         var conn = self.h2_connections[fd]
         self.h2_connections.remove(fd)
         conn.last_activity = now
         conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
-        self.h2_held.hold(fd, conn.held_answer_bytes())
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
         self._answer_h2(fd, conn, now)
 
     pub(package) me close_h2_connection(fd: i64):
@@ -664,8 +665,8 @@ impl Worker:
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
         tcp_backend_close(fd)
+        self.h2_held.hold(fd, self.h2_connections[fd].peer_addr, 0)
         self.h2_connections.remove(fd)
-        self.h2_held.hold(fd, 0)
         if self.active_count > 0:
             self.active_count = self.active_count - 1
 
