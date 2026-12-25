@@ -1,6 +1,6 @@
 # A module imported through a linked directory is refused
 
-**Status:** open (the first refusal is repaired, three later ones are not)
+**Status:** verification_pending
 **Severity:** P1, a valid program does not compile
 **Found:** 2026-12-25, combined Stage 2 of source 7183100e1a6
 
@@ -19,7 +19,7 @@ real directory, so path and name agree.
 Another file with the same last name, and a link that points nowhere, are still refused (spec
 `test/01_unit/compiler/driver/frontend_overlay_module_name_binding_spec.spl`).
 
-## Still refused behind the owner check
+## The refusals behind the owner check
 
 Found in the review of the repair with the same Stage 2 and a link that passes the old check by its suffix rule
 (`src/app/zzlnk -> ../zzlnk`), `compile --format=smf`. The same programs without the link pass.
@@ -34,8 +34,11 @@ Found in the review of the repair with the same Stage 2 and a link that passes t
 By reading: symbols carry the name of the link (`module_filename`), the provider tables the real name (`module.name`).
 `t32_cli/mod.spl` imports module variables through `app.mcp_t32`, so the real T32 CLI is expected to fail still (not run).
 
-Possible repair, not tried: `driver_module_owner_filename_v1` answers the module name for such a module, as it does for
-a composition overlay.
+Repaired: `driver_module_owner_filename_v1` answers the module name, as it does for a composition overlay, when the
+path spells another name and the resolved directory gives exactly the module's name.
+`test/01_unit/compiler/driver/linked_directory_module_spec.spl` compiles to SMF and runs one program per line, and one
+that uses both names of the module. With an empty cache 5 of 6 cases fail before and none after; a module `val` alone in
+its file compiled before too. Interpreting all of them already worked with the owner check alone.
 
-To do: that repair with a spec per line of the table, then compile and run the program above with a self-hosted
-compiler that has both repairs.
+To do: compile and run the program above and the T32 CLI (`src/app/t32_cli/main.spl`) with a self-hosted compiler that
+has both repairs. So far measured only with the driver from source under the seed.
