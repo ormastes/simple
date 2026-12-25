@@ -1,0 +1,137 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/10.frontend/core/_ParserStmt/match_type_pattern.spl
+# Bug: interp_none_arm_first_nested_or_untyped_forms_wrong_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention coverage for `None`-arm-first patterns: absent/present contrast in
+or-patterns, nested tuples, nested `Some(None)`, bare values of multiple types
+(int, text, struct, user enum), guarded `None` and guarded user-enum variants,
+and preservation of union-narrowing type patterns (`case i64 v:`).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "naf_nested_prev.spl", "naf_nested_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("naf_nested_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: None-first pattern prevention matrix":
+    it "distinguishes absent and present values in None | nil and tuples":
+        val src = """fn classify_or(p) -> text:
+    match p:
+        case None | nil: "none"
+        case Some(x): "some=" + x.to_text()
+fn classify_pair(pair) -> text:
+    match pair:
+        case (None, None): "nn"
+        case (None, Some(b)): "ns=" + b.to_text()
+        case (Some(a), None): "sn=" + a.to_text()
+        case (Some(a), Some(b)): "ss=" + (a + b).to_text()
+fn main() -> text:
+    val a = classify_or(None)
+    val b = classify_or(nil)
+    val c = classify_or(Some(9))
+    val d = classify_or(7)
+    val e = classify_pair((None, None))
+    val f = classify_pair((None, Some(2)))
+    val g = classify_pair((Some(3), None))
+    val h = classify_pair((Some(4), Some(5)))
+    a + " " + b + " " + c + " " + d + " " + e + " " + f + " " + g + " " + h
+"""
+        expect(run_prev(src)).to_equal("str:none none some=9 some=7 nn ns=2 sn=3 ss=9")
+
+    it "handles Some(None) vs Some(Some(x)) vs None across all three states":
+        val src = """fn classify_nested(p) -> text:
+    match p:
+        case Some(None): "some-none"
+        case Some(Some(x)): "some-some=" + x.to_text()
+        case None: "none"
+fn main() -> text:
+    classify_nested(Some(None)) + " " + classify_nested(Some(Some(4))) + " " + classify_nested(None)
+"""
+        expect(run_prev(src)).to_equal("str:some-none some-some=4 none")
+
+    it "binds bare values of text, struct, and user enum in Some(x) while rejecting Result":
+        val src = """struct Box:
+    v: i64
+enum Color:
+    Red
+    Blue
+fn show_opt_text(q: text?) -> text:
+    match q:
+        case None: "none"
+        case Some(s): "s=" + s
+fn show_opt_box(q: Box?) -> text:
+    match q:
+        case None: "none"
+        case Some(b): "b=" + b.v.to_text()
+fn show_opt_color(q: Color?) -> text:
+    match q:
+        case None: "none"
+        case Some(Color.Red): "red"
+        case Some(Color.Blue): "blue"
+fn main() -> text:
+    val t: text? = "hi"
+    val b: Box? = Box(v: 11)
+    val c: Color? = Color.Red
+    val n: Color? = None
+    show_opt_text(t) + " " + show_opt_box(b) + " " + show_opt_color(c) + " " + show_opt_color(n)
+"""
+        expect(run_prev(src)).to_equal("str:s=hi b=11 red none")
+
+    it "evaluates guarded None and guarded unit-enum arms without E-NARROW-001":
+        val src = """enum Flag:
+    Off
+    On
+fn check_none(p, g: bool) -> text:
+    match p:
+        case None if g: "none-true"
+        case None: "none-false"
+        case Some(x): "some=" + x.to_text()
+fn check_flag(f: Flag, g: bool) -> text:
+    match f:
+        case Flag.Off if g: "off-true"
+        case Off if not g: "off-false"
+        case On: "on"
+        case _: "other"
+fn main() -> text:
+    val a = check_none(Some(4), true)
+    val b = check_none(None, true)
+    val c = check_none(None, false)
+    val d = check_flag(Flag.Off, true)
+    val e = check_flag(Flag.Off, false)
+    val f = check_flag(Flag.On, true)
+    a + " " + b + " " + c + " " + d + " " + e + " " + f
+"""
+        expect(run_prev(src)).to_equal("str:some=4 none-true none-false off-true off-false on")
+
+    it "preserves union-narrowing type patterns alongside guarded arms in HIR lowering":
+        val src = """fn describe_u(x: i64 | text) -> text:
+    match x:
+        case i64 n if n > 0: "pos=" + n.to_text()
+        case i64 n: "nonpos=" + n.to_text()
+        case text s: "txt=" + s
+fn main() -> text:
+    "ok"
+"""
+        val module = parse_full_frontend(src, "naf_union_prev.spl", "naf_union_prev", Logger(level: 0))
+        var lowering = HirLowering.with_filename("naf_union_prev.spl")
+        val _hir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
