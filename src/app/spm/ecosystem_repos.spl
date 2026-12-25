@@ -12,9 +12,11 @@ use app.io.env_ops.{cwd, env_get}
 use app.pkg.add_manifest.{PackageAddRequest, PackageAddSection, package_add_request}
 use app.pkg.install.{PackageInstallLayout, add_package_layout, install_package_layout}
 use app.pkg.manifest.{parse_install_manifest}
+use app.pkg.resolver.{git_commit_at, is_git_commit_id}
+use app.pkg.tools_gh.{split_repo_version_tags}
 use std.common.string_core.{str_to_lower}
 use std.io_runtime.{read_file_text_result}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 
@@ -152,7 +154,7 @@ pub fn resolve_ecosystem_repo(selector: text) -> EcosystemRepoSpec?:
                 git_url: "https://github.com/ormastes/simple-browser",
                 gh_repo: "ormastes/simple-browser",
                 archive_prefix: "simple-browser",
-                supports_noarch_spk: false,
+                supports_noarch_spk: true,
                 branch: "main",
                 member_path: ".",
                 description: "Simple Browser with Ego"
@@ -163,7 +165,7 @@ pub fn resolve_ecosystem_repo(selector: text) -> EcosystemRepoSpec?:
                 git_url: "https://github.com/ormastes/simple-ide",
                 gh_repo: "ormastes/simple-ide",
                 archive_prefix: "simple-ide",
-                supports_noarch_spk: false,
+                supports_noarch_spk: true,
                 branch: "main",
                 member_path: ".",
                 description: "Simple IDE"
@@ -186,7 +188,7 @@ pub fn resolve_ecosystem_repo(selector: text) -> EcosystemRepoSpec?:
                 git_url: "https://github.com/ormastes/simple-media-editor",
                 gh_repo: "ormastes/simple-media-editor",
                 archive_prefix: "simple-media-editor",
-                supports_noarch_spk: false,
+                supports_noarch_spk: true,
                 branch: "main",
                 member_path: ".",
                 description: "Simple Media Editor — layered image, vector, 3D, animation, video, audio, and color workbench"
@@ -293,6 +295,36 @@ pub fn derive_package_name_from_git_url(git_url: text) -> text:
         base = base.substring(0, base.byte_len() - 4)
     base.trim()
 
+# The full ref of the tag that carries `version`, or the commit id itself; never a branch.
+fn _git_version_ref(name: text, url: text, version: text) -> Result<text, text>:
+    if is_git_commit_id(version):
+        return Ok(version)
+    var refs: [text] = []
+    for tag in split_repo_version_tags(version, name)?:
+        refs.push("refs/tags/" + tag)
+    val (out, err, code) = process_run("git", ["ls-remote", "--tags", "--", url] + refs)
+    if code != 0:
+        return Err("git ls-remote failed for '{url}': {err.trim()}")
+    for ref in refs:
+        for line in out.split("\n"):
+            if line.trim().ends_with("\t" + ref):
+                return Ok(ref)
+    Err("'{url}' has no tag for version '{version}'; give a tag name or a full commit id")
+
+# Put the checkout at `ref`. Without `move_head` a checkout of another commit is an error.
+fn _checkout_version(dest: text, url: text, ref: text, move_head: bool) -> Result<(), text>:
+    val (_, fetch_err, fetch_code) = process_run("git", ["-C", dest, "fetch", "--depth", "1", "--", url, ref])
+    if fetch_code != 0:
+        return Err("git fetch of '{ref}' from '{url}' failed: {fetch_err.trim()}")
+    if not move_head:
+        if git_commit_at(dest, "FETCH_HEAD")? != _git_head_commit(dest):
+            return Err("'{dest}' is a checkout of another commit than '{ref}'; use --force to replace it")
+        return Ok(())
+    val (_, co_err, co_code) = process_run("git", ["-C", dest, "checkout", "--detach", "FETCH_HEAD"])
+    if co_code != 0:
+        return Err("git checkout of '{ref}' failed: {co_err.trim()}")
+    Ok(())
+
 fn _git_head_commit(repo_dir: text) -> text:
     val res = process_run("git", ["-C", repo_dir, "rev-parse", "HEAD"])
     if res.2 == 0:
@@ -325,12 +357,14 @@ pub fn install_ecosystem_git_package(
     force: bool,
     quiet: bool,
     manifest_name: text,
-    modules_dir: text
+    modules_dir: text,
+    version: text = ""
 ) -> Result<EcosystemInstallSummary, text>:
     val clean_name = _valid_package_id(name)?
     val clean_url = _valid_git_url(git_url)?
-    val eff_tag = tag.trim()
-    val eff_branch = if branch.trim() != "": branch.trim() else: "main"
+    val version_ref = if version.trim() != "": _git_version_ref(clean_name, clean_url, version.trim())? else: ""
+    val eff_tag = if version_ref.starts_with("refs/tags/"): version_ref.substring(10) else: tag.trim()
+    val eff_branch = if version_ref != "": "" elif branch.trim() != "": branch.trim() else: "main"
     val explicit_dir = install_dir.trim()
 
     val project = cwd()
@@ -340,6 +374,10 @@ pub fn install_ecosystem_git_package(
         val dest_path = "{view_path}/{clean_name}"
         val source = read_file_text_result(manifest_path)?
         val manifest = parse_install_manifest(source)?
+        if version_ref != "" and manifest.has_dep(clean_name):
+            return Err("'{clean_name}' is already in {manifest_path}; set its version there")
+        if version_ref != "" and eff_tag == "":
+            return Err("A project dependency is added by tag; use --install-dir=<dir> to install the commit '{version_ref}'")
         if dry_run:
             return Ok(EcosystemInstallSummary(
                 id: clean_name, git_url: clean_url, branch: eff_branch, tag: eff_tag,
@@ -375,7 +413,19 @@ pub fn install_ecosystem_git_package(
 
     dir_create_all(base_dir)
     val checkout_ref = if eff_tag != "": eff_tag else: eff_branch
-    if dir_is_real_no_follow("{dest}/.git"):
+    if version_ref != "":
+        val existed = dir_is_real_no_follow("{dest}/.git")
+        if not existed:
+            val (_, clone_err, clone_code) = process_run("git", ["clone", "--depth", "1", "--no-checkout", "--", clean_url, dest])
+            if clone_code != 0:
+                return Err("git clone failed for '{clean_url}': {clone_err.trim()}")
+        match _checkout_version(dest, clean_url, version_ref, force or not existed):
+            case Ok(_): ()
+            case Err(reason):
+                if not existed:
+                    dir_remove_all(dest)
+                return Err(reason)
+    elif dir_is_real_no_follow("{dest}/.git"):
         if force:
             val fetch_res = process_run("git", ["-C", dest, "fetch", "--depth", "1", "origin", checkout_ref])
             if fetch_res.2 != 0:
