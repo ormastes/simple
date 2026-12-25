@@ -428,6 +428,9 @@ scan_file() {
 # Committed mode copies the imports out with one `git show` each before the
 # awk pass: `cmd | getline` starts /bin/sh per import, which took ~25 s each on
 # a Windows host (~160 imports, so the push gate ran for over an hour).
+# A failed `git show` leaves an empty copy on purpose: fieldmap_awk gets no rows
+# from a missing and from an empty file alike (both poison the imported names),
+# and the copy stops every later file from asking git for the same path again.
 build_fieldmap() {
   if [ -n "$scope_tip" ]; then
     fieldmap_awk "$use_base" 1 "$1" | sort -u | while IFS= read -r use_file; do
@@ -442,7 +445,10 @@ build_fieldmap() {
 }
 
 # fieldmap_awk BASE LIST FILE — the field map of FILE with imports read under
-# BASE; LIST=1 prints the import paths of FILE instead.
+# BASE; LIST=1 prints the import paths of FILE instead. A path with an empty
+# segment (`use std..x` -> src/lib//x.spl) names no git object, but a file
+# system reads it as src/lib/x.spl: it is never listed or read, so it counts as
+# unreadable. A CR before the line end is not part of a name or a type.
 fieldmap_awk() {
   awk -v MEMO="$memo" -v BASE="$1" -v LIST="$2" '
     function fm_feed(line, out,   ind, name, ty) {
@@ -467,6 +473,7 @@ fieldmap_awk() {
       if (out == "") print ty; else print ty > out
     }
     function add_use(path, items) { nuse++; use_path[nuse] = path; use_items[nuse] = items }
+    { sub(/\r$/, "") }
     !LIST { fm_feed($0, "") }
     /^[ \t]*use[ \t]+/ || collecting {
       line = $0; sub(/#.*$/, "", line)
@@ -489,15 +496,17 @@ fieldmap_awk() {
       add_use(q ".spl", seg[n])
     }
     END {
-      if (LIST) { for (u = 1; u <= nuse; u++) print use_path[u]; exit }
+      if (LIST) { for (u = 1; u <= nuse; u++) if (!index(use_path[u], "//")) print use_path[u]; exit }
       for (u = 1; u <= nuse; u++) {
         cache = use_path[u]; gsub(/\//, "%", cache); cache = MEMO "/" cache
         if ((getline row < cache) < 0) {
           printf "" > cache
           inblock = 0; bind = -1
           src = BASE "/" use_path[u]
-          while ((getline row < src) > 0) fm_feed(row, cache)
-          close(src)
+          if (!index(use_path[u], "//")) {
+            while ((getline row < src) > 0) { sub(/\r$/, "", row); fm_feed(row, cache) }
+            close(src)
+          }
         }
         close(cache)
         delete keep; all = (use_items[u] == "*")
@@ -900,7 +909,34 @@ FIXTURE
   printf 'struct Raw:\n    data: [u8]\n' > "$gr/src/lib/ty.spl"
   printf 'src/lib/t2.spl\n' > "$fx/scope_t2"
   v=$(cd "$gr" && use_base="$gr"; scope_tip=HEAD; scope_files="$fx/scope_t2"; run_scan); rc=$?; [ $rc -eq 1 ] || { echo "selftest: committed import (text at tip, [u8] in working copy) must FAIL, got rc=$rc: $v"; exit 2; }
-  echo "selftest: existing ratchets, 20 unsafe typed-binding fixtures, 17 struct-field receiver fixtures and 4 named-field pattern fixtures OK"
+  # `use std..ty.Raw` (src/lib//ty.spl) names nothing in git, in either scan
+  # order: it must not read the copy of src/lib/ty.spl made for an earlier file
+  # (false PASS), nor leave an empty copy there for a later one (false FAIL).
+  printf 'struct Raw:\n    data: [u8]\n' > "$gr/src/lib/ty.spl"
+  printf 'use std.ty.Raw\n\nfn ok(a: text, r: Raw) -> bool:\n    a.byte_len() == r.data.len()\n' > "$gr/src/lib/one_dot.spl"
+  printf 'use std..ty.Raw\n\nfn bad(a: text, r: Raw) -> bool:\n    a.byte_len() == r.data.len()\n' > "$gr/src/lib/two_dots.spl"
+  # CRLF sources: the imported name and the imported field type must not keep
+  # the CR. crlf_bad (CR on the import line only) imports a text field whose
+  # same-named local [u8] struct must not vouch for it.
+  printf 'struct Raw:\r\n    data: [u8]\r\n' > "$gr/src/lib/crlf_ty.spl"
+  printf 'use std.crlf_ty.Raw\n\nfn ok(a: text, r: Raw) -> bool:\n    a.byte_len() == r.data.len()\n' > "$gr/src/lib/crlf_type.spl"
+  printf 'use std.ty.Raw\r\n\r\nfn ok(a: text, r: Raw) -> bool:\r\n    a.byte_len() == r.data.len()\r\n' > "$gr/src/lib/crlf_ok.spl"
+  printf 'struct Doc:\n    data: text\n' > "$gr/src/lib/doc.spl"
+  printf 'use std.doc.Doc\r\n\nstruct Doc:\n    data: [u8]\n\nfn bad(a: text, d: Doc) -> bool:\n    a.byte_len() == d.data.len()\n' > "$gr/src/lib/crlf_bad.spl"
+  (cd "$gr" && git -c core.autocrlf=false add -A && git -c user.name=t -c user.email=t@t commit -qm f)
+  for order in "one_dot two_dots" "two_dots one_dot"; do
+    printf 'src/lib/%s.spl\n' $order > "$fx/scope_dots"
+    v=$(cd "$gr" && use_base="$gr"; scope_tip=HEAD; scope_files="$fx/scope_dots"; run_scan)
+    printf '%s\n' "$v" | grep -q 'two_dots.spl data (len() as byte width) (NEW' || { echo "selftest: std..ty import ($order) must stay unresolved: $v"; exit 2; }
+    printf '%s\n' "$v" | grep -q 'one_dot.spl' && { echo "selftest: std..ty import ($order) broke the std.ty import: $v"; exit 2; }
+  done
+  for fixture in crlf_ok crlf_type; do
+    printf 'src/lib/%s.spl\n' "$fixture" > "$fx/scope_crlf"
+    v=$(cd "$gr" && use_base="$gr"; scope_tip=HEAD; scope_files="$fx/scope_crlf"; run_scan); rc=$?; [ $rc -eq 0 ] || { echo "selftest: $fixture CRLF import of a [u8] field must PASS, got rc=$rc: $v"; exit 2; }
+  done
+  printf 'src/lib/crlf_bad.spl\n' > "$fx/scope_crlf"
+  v=$(cd "$gr" && use_base="$gr"; scope_tip=HEAD; scope_files="$fx/scope_crlf"; run_scan); rc=$?; [ $rc -eq 1 ] || { echo "selftest: CRLF import of a text field must FAIL despite a local [u8] twin, got rc=$rc: $v"; exit 2; }
+  echo "selftest: existing ratchets, 20 unsafe typed-binding fixtures, 17 struct-field receiver fixtures, 4 named-field pattern fixtures, 2 empty-segment import orders and 3 CRLF import fixtures OK"
 }
 
 do_selftest=0
