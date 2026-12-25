@@ -1002,7 +1002,8 @@ if val name = input.?:
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
 
-# In a place declared bool it asks whether the value is present, also as an arm
+# In a place declared bool (also a `-> bool` result) it asks whether the value is
+# present, also as an arm
 val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
 # (an empty list or dict is absent for `.?`, also inside Some)
 # Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
