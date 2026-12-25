@@ -572,7 +572,7 @@ pub extern "C" fn rt_event_loop_deregister(loop_fd: i64, fd: i64) -> bool {
 #[cfg(unix)]
 mod event_loop_sys {
     pub use libc::{pollfd as PollFd, POLLIN as READ, POLLOUT as WRITE};
-    pub use std::os::unix::io::AsRawFd as AsRaw;
+    use std::os::unix::io::AsRawFd as AsRaw;
 
     pub const FAILED: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
@@ -587,7 +587,7 @@ mod event_loop_sys {
 
 #[cfg(windows)]
 mod event_loop_sys {
-    pub use std::os::windows::io::AsRawSocket as AsRaw;
+    use std::os::windows::io::AsRawSocket as AsRaw;
     use std::os::windows::io::RawSocket;
 
     /// WSAPOLLFD
