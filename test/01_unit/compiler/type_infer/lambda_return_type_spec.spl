@@ -1,0 +1,80 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+"""
+# A `return` in a lambda is held against the lambda
+
+The type checker compared every `return` with the result of the function around
+the lambda. It refused a right program (`return` of an optional in a lambda in
+`main`) and accepted a wrong one (the same lambda where a plain value is wanted,
+in a function that returns an optional). These examples run the type checker.
+Bug: type_check_return_of_optional_in_lambda_uses_outer_function_2026-12-26
+"""
+
+# @tag: unit, compiler, type_infer, return, lambda
+
+use std.spec.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val LR_PRE = "fn oi(n: i64) -> i64?:\n    if n < 0: return None\n    Some(n)\n\nfn rs(n: i64) -> Result<i64, text>: Ok(n)\n\nfn apply<T, U>(x: T, f: fn(T) -> U) -> U: f(x)\nfn plain(x: i64, f: fn(i64) -> i64) -> i64: f(x)\nfn opt(x: i64, f: fn(i64) -> i64?) -> i64?: f(x)\n\n"
+
+fn lr_check(source: text) -> text:
+    """`lambda;` or `function;` for each refused `return` of a default build, or the error itself. A body that is
+    inferred twice reports a place twice; it counts once."""
+    var lowering = HirLowering.with_filename("lr.spl")
+    val hir = lowering.lower_module(parse_and_build_module(LR_PRE + source + "\n", "lr.spl"))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var out = ""
+    var seen: [text] = []
+    for line in collect_module_fn_value_receipt_v1("lr", hir).errors:
+        if seen.contains(line): continue
+        seen.push(line)
+        val refused = line.contains("cannot satisfy the non-optional return type")
+        val in_lambda = line.contains("of a lambda in function")
+        out = out + (if refused and in_lambda: "lambda;" elif refused: "function;" else: line + ";")
+    out
+
+describe "a `return` in a lambda":
+    it "may give an optional in a function without that result":
+        expect(lr_check("fn main():\n    val o = apply(3, \\x:\n        return oi(x)\n    )\n    print \"\{o ?? -1\}\"")).to_equal("")
+        expect(lr_check("fn main():\n    val o = apply(3, fn(x):\n        return oi(x)\n    )\n    print \"\{o ?? -1\}\"")).to_equal("")
+        expect(lr_check("fn f() -> i64:\n    val o = opt(3, \\x:\n        return oi(x)\n    )\n    o ?? -1")).to_equal("")
+        expect(lr_check("fn f() -> i64:\n    val o = apply(3, \\x:\n        if x == 3:\n            return oi(3)\n        oi(x)\n    )\n    o ?? -1")).to_equal("")
+
+    it "may give an optional in the lambda of a list method":
+        expect(lr_check("fn f(ns: [i64]) -> i64:\n    val m = ns.map(\\x:\n        return oi(x)\n    )\n    m.len()")).to_equal("")
+
+    it "is refused where the lambda has to give a plain value":
+        expect(lr_check("fn f() -> i64:\n    plain(3, \\x:\n        return oi(x)\n    )")).to_equal("lambda;")
+        expect(lr_check("fn f() -> i64?:\n    val p = plain(3, \\x:\n        return oi(x)\n    )\n    Some(p)")).to_equal("lambda;")
+
+    it "is refused beside a plain value when the result is inferred":
+        expect(lr_check("fn f() -> i64:\n    apply(3, \\x:\n        if x == 3:\n            return oi(3)\n        5\n    )")).to_equal("lambda;")
+        expect(lr_check("fn f() -> i64?:\n    val p = apply(3, \\x:\n        if x == 3:\n            return oi(3)\n        return 5\n    )\n    Some(p)")).to_equal("lambda;")
+
+    it "is held against the inner one of two lambdas, and the outer one after it":
+        expect(lr_check("fn f() -> i64:\n    plain(3, \\x:\n        val o = opt(x, \\y:\n            return oi(y)\n        )\n        return o ?? 0\n    )")).to_equal("")
+        expect(lr_check("fn f() -> i64:\n    plain(3, \\x:\n        val o = opt(x, \\y:\n            return oi(y)\n        )\n        return o\n    )")).to_equal("lambda;")
+        expect(lr_check("fn f() -> i64?:\n    opt(3, \\x:\n        val o = plain(x, \\y:\n            return oi(y)\n        )\n        return oi(o)\n    )")).to_equal("lambda;")
+
+    it "compares the values of two arms that both return":
+        expect(lr_check("fn f() -> i64:\n    val o = apply(3, \\x:\n        if x == 3: return oi(1)\n        else: return oi(2)\n    )\n    o ?? 0")).to_equal("")
+        expect(lr_check("fn f() -> i64?:\n    val p = apply(3, \\x:\n        if x == 3: return oi(1)\n        else: return 2\n    )\n    Some(p)")).to_equal("lambda;")
+
+    it "leaves the function's own result as it was after the lambda":
+        expect(lr_check("fn f() -> i64:\n    val o = opt(3, \\x:\n        return oi(x)\n    )\n    return o")).to_equal("function;")
+        expect(lr_check("fn f() -> i64?:\n    val p = plain(3, \\x:\n        return x\n    )\n    return oi(p)")).to_equal("")
+
+    it "works beside `?` in a lambda in a function that returns a Result":
+        expect(lr_check("fn f() -> Result<i64, text>:\n    val g = apply(3, \\x:\n        val v = rs(x)?\n        return rs(v)\n    )\n    return g")).to_equal("")
+        expect(lr_check("fn f() -> Result<i64, text>:\n    val g = apply(3, \\x:\n        val v = oi(x)?\n        return oi(v)\n    )\n    return Ok(g ?? 0)")).to_equal("")
+
+    it "is held against the lambda inside a loop as well":
+        expect(lr_check("fn f() -> i64:\n    var n = 0\n    for k in [1, 2]:\n        val o = opt(k, \\x:\n            return oi(x)\n        )\n        n = n + (o ?? 0)\n    while n < 0:\n        val o = opt(n, \\x:\n            return oi(x)\n        )\n        n = n + (o ?? 1)\n    return n")).to_equal("")
+
+    it "is held against the lambda inside a `defer` body as well":
+        # A `defer` in the lambda itself is refused before the types (defer_in_block_refused_with_unresolved_name_message_2026-12-24).
+        expect(lr_check("fn f() -> i64:\n    defer:\n        val o = opt(3, \\x:\n            return oi(x)\n        )\n        print \"\{o ?? 0\}\"\n    return 1")).to_equal("")
+        expect(lr_check("fn f() -> i64?:\n    defer:\n        val p = plain(3, \\x:\n            return oi(x)\n        )\n        print \"\{p\}\"\n    return None")).to_equal("lambda;")

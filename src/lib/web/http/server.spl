@@ -148,6 +148,160 @@ impl HttpResponse:
 type HttpHandler = fn(HttpRequest) -> HttpResponse
 
 # ============================================================================
+# Unfinished-request memory and connection bounds
+# ============================================================================
+
+val DEFAULT_MAX_BODY_BYTES: i64 = 1048576
+val DEFAULT_MAX_UNFINISHED_BYTES: i64 = 16777216
+val DEFAULT_MAX_READING_CONNECTIONS: i64 = 1024
+
+struct HttpByteLimit:
+    bytes: i64
+
+struct HttpConnectionLimit:
+    count: i64
+
+struct HttpConnSlot:
+    fd: i64
+
+struct HttpTimeMs:
+    ms: i64
+
+struct HttpServerLimits:
+    max_unfinished_bytes: HttpByteLimit
+    max_body_bytes: HttpByteLimit
+    max_reading_connections: HttpConnectionLimit
+
+fn default_http_server_limits() -> HttpServerLimits:
+    val cfg = default_server_config()
+    val body_cap = if cfg.client_max_body_size > 0: cfg.client_max_body_size else: DEFAULT_MAX_BODY_BYTES
+    HttpServerLimits(
+        max_unfinished_bytes: HttpByteLimit(bytes: DEFAULT_MAX_UNFINISHED_BYTES),
+        max_body_bytes: HttpByteLimit(bytes: body_cap),
+        max_reading_connections: HttpConnectionLimit(count: DEFAULT_MAX_READING_CONNECTIONS)
+    )
+
+fn _normalize_limits(limits: HttpServerLimits) -> HttpServerLimits:
+    val defaults = default_http_server_limits()
+    val max_unfinished = if limits.max_unfinished_bytes.bytes > 0:
+        limits.max_unfinished_bytes.bytes
+    else:
+        defaults.max_unfinished_bytes.bytes
+    val max_body = if limits.max_body_bytes.bytes > 0:
+        limits.max_body_bytes.bytes
+    else:
+        defaults.max_body_bytes.bytes
+    val max_conns = if limits.max_reading_connections.count > 0:
+        limits.max_reading_connections.count
+    else:
+        defaults.max_reading_connections.count
+    HttpServerLimits(
+        max_unfinished_bytes: HttpByteLimit(bytes: max_unfinished),
+        max_body_bytes: HttpByteLimit(bytes: max_body),
+        max_reading_connections: HttpConnectionLimit(count: max_conns)
+    )
+
+enum ReadingAdmit:
+    Admitted
+    Rejected(text)
+
+enum ReadingStep:
+    ContinueReading
+    Respond(text)
+    Close
+
+class UnfinishedRequestTable:
+    """Tracks all connections currently reading an unfinished HTTP request and
+    enforces a shared memory budget and connection cap across them.
+
+    Every byte accepted into the reading table is accounted against
+    `limits.max_unfinished_bytes` before buffering; bytes are released as soon
+    as a request finishes, errors, times out, disconnects, or is rejected.
+    """
+    connections: Dict<i64, Connection>
+    held_bytes: Dict<i64, i64>
+    total_bytes: i64
+    limits: HttpServerLimits
+
+impl UnfinishedRequestTable:
+    static fn create(limits: HttpServerLimits) -> UnfinishedRequestTable:
+        UnfinishedRequestTable(
+            connections: {},
+            held_bytes: {},
+            total_bytes: 0,
+            limits: _normalize_limits(limits)
+        )
+
+    fn active_connections() -> HttpConnectionLimit:
+        HttpConnectionLimit(count: self.connections.len())
+
+    fn unfinished_bytes() -> HttpByteLimit:
+        HttpByteLimit(bytes: self.total_bytes)
+
+    fn held_for(slot: HttpConnSlot) -> HttpByteLimit:
+        HttpByteLimit(bytes: self.held_bytes.get(slot.fd) ?? 0)
+
+    me admit(slot: HttpConnSlot, now: HttpTimeMs) -> ReadingAdmit:
+        if self.connections.len() >= self.limits.max_reading_connections.count:
+            return ReadingAdmit.Rejected(error_response_text(503, "Service Unavailable"))
+        if self.total_bytes >= self.limits.max_unfinished_bytes.bytes:
+            return ReadingAdmit.Rejected(error_response_text(503, "Service Unavailable"))
+        var conn = Connection.new(slot.fd, "", now.ms)
+        val body_cap = if self.limits.max_body_bytes.bytes < self.limits.max_unfinished_bytes.bytes:
+            self.limits.max_body_bytes.bytes
+        else:
+            self.limits.max_unfinished_bytes.bytes
+        conn.set_max_body(body_cap)
+        self.connections[slot.fd] = conn
+        self.held_bytes[slot.fd] = 0
+        ReadingAdmit.Admitted
+
+    me feed_bytes(slot: HttpConnSlot, chunk: [u8], now: HttpTimeMs, server: HttpServer) -> ReadingStep:
+        if not self.connections.contains_key(slot.fd):
+            return ReadingStep.Close
+        val incoming = chunk.len()
+        if incoming <= 0:
+            self.release(slot)
+            return ReadingStep.Close
+        if self.total_bytes + incoming > self.limits.max_unfinished_bytes.bytes:
+            self.release(slot)
+            return ReadingStep.Respond(error_response_text(503, "Service Unavailable"))
+        val prev = self.held_bytes.get(slot.fd) ?? 0
+        self.held_bytes[slot.fd] = prev + incoming
+        self.total_bytes = self.total_bytes + incoming
+        # contains_key + index read, not .get(): see worker_connection_extensions.spl
+        var conn = self.connections[slot.fd]
+        match conn.on_bytes_received(chunk, now.ms):
+            ConnectionAction.ContinueReading:
+                self.connections[slot.fd] = conn
+                ReadingStep.ContinueReading
+            ConnectionAction.RequestReady:
+                val answer = match conn.request:
+                    Some(request_data): server.dispatch_request(request_data)
+                    None: error_response_text(500, "Internal Server Error")
+                self.release(slot)
+                ReadingStep.Respond(answer)
+            ConnectionAction.Error(status, message):
+                self.release(slot)
+                ReadingStep.Respond(error_response_text(status, message))
+            _:
+                self.release(slot)
+                ReadingStep.Close
+
+    me release(slot: HttpConnSlot):
+        if self.held_bytes.contains_key(slot.fd):
+            val held = self.held_bytes[slot.fd]
+            self.total_bytes = self.total_bytes - held
+            if self.total_bytes < 0:
+                self.total_bytes = 0
+            self.held_bytes.remove(slot.fd)
+        if self.connections.contains_key(slot.fd):
+            self.connections.remove(slot.fd)
+
+fn _table_read_timed_out(table: UnfinishedRequestTable, fd: i64, now: i64, timeout_ms: i64) -> bool:
+    table.connections.contains_key(fd) and table.connections[fd].is_read_timeout(now, timeout_ms)
+
+# ============================================================================
 # HttpServer
 # ============================================================================
 
@@ -156,19 +310,52 @@ class HttpServer:
     host: text
     port: i64
     handler_fn: HttpHandler?
+    limits: HttpServerLimits
 
 impl HttpServer:
     static fn localhost(port: i64) -> HttpServer:
         """Create a server bound to localhost."""
-        HttpServer(host: "127.0.0.1", port: port, handler_fn: nil)
+        HttpServer(host: "127.0.0.1", port: port, handler_fn: None, limits: default_http_server_limits())
 
     static fn bind(host: text, port: i64) -> HttpServer:
         """Create a server bound to the given host and port."""
-        HttpServer(host: host, port: port, handler_fn: nil)
+        HttpServer(host: host, port: port, handler_fn: None, limits: default_http_server_limits())
 
     me handler(h: HttpHandler) -> HttpServer:
         """Register the request handler function."""
         self.handler_fn = Some(h)
+        self
+
+    me with_limits(limits: HttpServerLimits) -> HttpServer:
+        """Configure unfinished-request memory, per-request body, and reading-connection caps."""
+        self.limits = _normalize_limits(limits)
+        self
+
+    me max_unfinished_bytes(limit: HttpByteLimit) -> HttpServer:
+        """Set the shared memory budget across all unfinished requests."""
+        self.limits = _normalize_limits(HttpServerLimits(
+            max_unfinished_bytes: limit,
+            max_body_bytes: self.limits.max_body_bytes,
+            max_reading_connections: self.limits.max_reading_connections
+        ))
+        self
+
+    me max_body_bytes(limit: HttpByteLimit) -> HttpServer:
+        """Set the largest request body size allowed on a single connection."""
+        self.limits = _normalize_limits(HttpServerLimits(
+            max_unfinished_bytes: self.limits.max_unfinished_bytes,
+            max_body_bytes: limit,
+            max_reading_connections: self.limits.max_reading_connections
+        ))
+        self
+
+    me max_reading_connections(limit: HttpConnectionLimit) -> HttpServer:
+        """Set the maximum number of simultaneous unfinished-request connections."""
+        self.limits = _normalize_limits(HttpServerLimits(
+            max_unfinished_bytes: self.limits.max_unfinished_bytes,
+            max_body_bytes: self.limits.max_body_bytes,
+            max_reading_connections: limit
+        ))
         self
 
     fn dispatch_raw(raw_request: text) -> text:
@@ -211,8 +398,10 @@ impl HttpServer:
         Binds to host:port, accepts connections via std.io.driver's IoDriver
         (the same completion-based I/O backend the production async server
         and EmbeddedHttpServer use), reads until the head and the whole body have
-        arrived, and gives the request to the registered handler. The limits
-        for sizes and the read timeout are those of std.http_server. Single-threaded,
+        arrived, and gives the request to the registered handler. Enforces the
+        shared unfinished-request memory budget, per-request body limit, and
+        reading-connection cap configured on `self.limits`, plus read/write
+        timeouts from std.http_server. Single-threaded,
         connection-close-after-response (no keepalive) -- matching this
         facade's "simple blocking HTTP server" contract. Runs until the
         process is terminated.
@@ -232,8 +421,9 @@ impl HttpServer:
 
         var op_to_fd: Dict<i64, i64> = {}
         var op_is_recv: Dict<i64, bool> = {}
-        # Connections whose request has not arrived completely.
-        var reading: Dict<i64, Connection> = {}
+        # Connections whose request has not arrived completely, bounded by
+        # shared memory and connection limits.
+        var reading = UnfinishedRequestTable.create(self.limits)
         # Answers that the client has not taken completely.
         var sending: Dict<i64, SendQueue> = {}
         val read_timeout_ms = default_server_config().read_timeout_ms
@@ -258,10 +448,20 @@ impl HttpServer:
                         val client_fd = result
                         tcp_backend_set_nonblocking(client_fd, true)
                         tcp_backend_set_nodelay(client_fd, true)
-                        reading[client_fd] = Connection.new(client_fd, "", current_time_ms())
-                        val recv_op = driver.submit_recv_raw(client_fd, 8192)
-                        op_to_fd[recv_op] = client_fd
-                        op_is_recv[recv_op] = true
+                        match reading.admit(HttpConnSlot(fd: client_fd), HttpTimeMs(ms: current_time_ms())):
+                            ReadingAdmit.Admitted:
+                                val recv_op = driver.submit_recv_raw(client_fd, 8192)
+                                op_to_fd[recv_op] = client_fd
+                                op_is_recv[recv_op] = true
+                            ReadingAdmit.Rejected(answer):
+                                if sending.len() >= reading.limits.max_reading_connections.count:
+                                    tcp_backend_close(client_fd)
+                                else:
+                                    val queue = SendQueue.of(answer.bytes(), current_time_ms())
+                                    val send_op = driver.submit_send_span(client_fd, queue.buffers[0], 0, queue.next_length())
+                                    sending[client_fd] = queue
+                                    op_to_fd[send_op] = client_fd
+                                    op_is_recv[send_op] = false
                 else:
                     val fd_opt = op_to_fd.get(op_id)
                     if fd_opt.is_some():
@@ -270,36 +470,24 @@ impl HttpServer:
                         op_to_fd.remove(op_id)
                         op_is_recv.remove(op_id)
                         if is_recv:
-                            var answer = ""
-                            var more = false
-                            if result > 0 and reading.contains_key(fd):
-                                # contains_key + index read, not .get(): see worker_connection_extensions.spl
-                                var conn = reading[fd]
-                                match conn.on_bytes_received(driver.poll_recv_bytes(idx), current_time_ms()):
-                                    ConnectionAction.ContinueReading:
-                                        reading[fd] = conn
-                                        more = true
-                                    ConnectionAction.RequestReady:
-                                        answer = match conn.request:
-                                            Some(request_data): self.dispatch_request(request_data)
-                                            None: error_response_text(500, "Internal Server Error")
-                                    ConnectionAction.Error(status, message):
-                                        answer = error_response_text(status, message)
-                                    _: ()
-                            if more:
-                                val next_op = driver.submit_recv_raw(fd, 8192)
-                                op_to_fd[next_op] = fd
-                                op_is_recv[next_op] = true
+                            val slot = HttpConnSlot(fd: fd)
+                            if result > 0:
+                                match reading.feed_bytes(slot, driver.poll_recv_bytes(idx), HttpTimeMs(ms: current_time_ms()), self):
+                                    ReadingStep.ContinueReading:
+                                        val next_op = driver.submit_recv_raw(fd, 8192)
+                                        op_to_fd[next_op] = fd
+                                        op_is_recv[next_op] = true
+                                    ReadingStep.Respond(answer):
+                                        val queue = SendQueue.of(answer.bytes(), current_time_ms())
+                                        val send_op = driver.submit_send_span(fd, queue.buffers[0], 0, queue.next_length())
+                                        sending[fd] = queue
+                                        op_to_fd[send_op] = fd
+                                        op_is_recv[send_op] = false
+                                    ReadingStep.Close:
+                                        tcp_backend_close(fd)
                             else:
-                                reading.remove(fd)
-                                if answer == "":
-                                    tcp_backend_close(fd)
-                                else:
-                                    val queue = SendQueue.of(answer.bytes(), current_time_ms())
-                                    val send_op = driver.submit_send_span(fd, queue.buffers[0], 0, queue.next_length())
-                                    sending[fd] = queue
-                                    op_to_fd[send_op] = fd
-                                    op_is_recv[send_op] = false
+                                reading.release(slot)
+                                tcp_backend_close(fd)
                         else:
                             var queue = sending[fd]
                             sending.remove(fd)
@@ -315,13 +503,14 @@ impl HttpServer:
             val now = current_time_ms()
             for op_id in op_to_fd.keys():
                 val fd = op_to_fd[op_id]
-                if (reading.contains_key(fd) and reading[fd].is_read_timeout(now, read_timeout_ms) or
+                val slot = HttpConnSlot(fd: fd)
+                if (_table_read_timed_out(reading, fd, now, read_timeout_ms) or
                     sending.contains_key(fd) and sending[fd].is_stalled(now, write_timeout_ms)):
                     val _cancelled = driver.cancel(op_id)
                     sending.remove(fd)
                     op_to_fd.remove(op_id)
                     op_is_recv.remove(op_id)
-                    reading.remove(fd)
+                    reading.release(slot)
                     tcp_backend_close(fd)
 
         tcp_backend_close(listen_fd)

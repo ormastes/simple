@@ -1,6 +1,6 @@
 # An inline assembly operand was written as the native integer, whatever its type
 
-**Status:** verification_pending 2026-12-24 (P2), found by review 84 on 2026-12-24, repaired the same day.
+**Status:** closed 2026-12-26 (P2), found by review 84 on 2026-12-24, repaired the same day.
 
 The LLVM backend of the self-hosted compiler gave each `asm` operand and result the type of the native integer. For a `u32` variable that is
 `i64 %l1` for a value of type i32, and llc refuses the module: "'%l1' defined with type 'i32' but expected 'i64'". The build stops; no wrong
@@ -27,6 +27,6 @@ A float tied to another type is refused with a message, because a conversion wou
 
 On AArch64 a `u32` in a general register is printed as the x register, and its upper half is not defined, as with the seed and with clang.
 
-Open: a self-hosted compiler with the repair, on aarch64, must build and run the fixture, which prints 12:
-`<simple> native-build --backend llvm --entry test/fixtures/repro/rel100_c21f_b/inline_asm_u32_operand.spl -o out && ./out`. rc.78 refuses it with the
-llc error above; the repaired text of the fixture passes llc 23.
+Closed on 2026-12-26: the admitted Stage 2 of source e8138068680 (sha256 997d73348f4e) builds the fixture on aarch64 with
+`native-build --backend llvm --entry test/fixtures/repro/rel100_c21f_b/inline_asm_u32_operand.spl --entry-closure`, and it prints 12. rc.78 and simple-p3
+refuse it with the llc error above. Not run: x86_64, a bare-metal build of `msr.spl` or `volatile_mmio.spl`, Cranelift, a Phase 3 binary.

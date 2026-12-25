@@ -1,0 +1,92 @@
+# Purpose and audience: a shortened token, row, proof or time is refused by its length, not by a stop.
+# @req REQ-SSOD-HARDENING-TRUNCATION
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+#
+# Native code reads zero past the end of an array or a text, cuts slices
+# silently and wraps sums. The compiled lanes run the same cases with
+# test/03_system/ssod/truncated_input_native.spl.
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceFlowStoreV1}
+use std.nogc_sync_mut.security.sso.dpop_v1.{DpopVerifierV1, create_dpop_proof}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{_restore_row, ssod_pack_fields_v1, ssod_unpack_fields_v1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, IssuerSessionTokensV1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{begin_device_enrollment}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+
+val _MAX: i64 = 9223372036854775807
+
+describe "shortened input":
+    it "refuses every shortened or lengthened access token":
+        var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+            "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+        srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:1/cb", allowed_scopes: ["openid"], is_public_client: true))
+        srv.store.register_principal("alice")
+        val session = srv.store.create_issuer_session_v1("alice", "dev", "test", 1800000000000, 1000000,
+            \_session: Ok(IssuerSessionTokensV1(access_token: "", id_token: ""))).unwrap().session
+        val token = srv._mint_token_pair(session, "cli", "n", "openid", 1800000000, "", "").unwrap().access_token
+        expect(srv.verify_access_session(token, "cli", 1800000000).is_ok()).to_equal(true)
+        var accepted: [i64] = []
+        for size in 0..token.byte_len():
+            if srv.verify_access_session(token.slice(0, size), "cli", 1800000000).is_ok():
+                accepted.push(size)
+        for more in ["A", "=", ".", " "]:
+            if srv.verify_access_session(token + more, "cli", 1800000000).is_ok():
+                accepted.push(token.byte_len() + 1)
+        expect(accepted).to_equal([])
+
+    it "refuses every shortened DPoP proof":
+        val proof = create_dpop_proof([1u8; 32], "GET", "https://sso.corp.local/api", "one", 1800000000, "token").unwrap()
+        var verifier = DpopVerifierV1.new(60)
+        val thumb = bytes_to_hex(sha256_bytes(ed25519_pubkey([1u8; 32])))
+        # The last cuts are the ones that reach the signature.
+        for size in [0, 1, 40, proof.byte_len() - 87, proof.byte_len() - 86, proof.byte_len() - 85, proof.byte_len() - 43, proof.byte_len() - 2, proof.byte_len() - 1]:
+            expect(verifier.accept_v1(proof.slice(0, size), "GET", "https://sso.corp.local/api", "token", thumb, 1800000000).is_err()).to_equal(true)
+        expect(verifier.accept_v1(proof, "GET", "https://sso.corp.local/api", "token", thumb, 1800000000).is_ok()).to_equal(true)
+
+    it "refuses every shortened row of the store":
+        val rows = [("meta", ["corp.local", "1", "2", "3", "4", "5", "2", "0", "0", "0", "0"]), ("link/a", ["https://idp", "sub", "alice", "5"]),
+            ("challenge/a", ["a", "corp.local", "alice", "laptop", "07", "fp", "nonce", "99"]),
+            ("device/a", ["a", "corp.local", "alice", "07", "fp", "laptop", "approved", "2", "99"]),
+            ("session/a", ["a", "corp.local", "alice", "dev", "1", "1", "99", "false", "pwd"]),
+            ("family/a", ["a", "cli", "alice", "sess", "digest", "shared", "false", "2", "openid"])]
+        for pair in rows:
+            val row = ssod_pack_fields_v1(pair.1)
+            var store = AuthorityStoreV1.new("corp.local")
+            expect(_restore_row(store, pair.0, row)).to_equal(Ok(()))
+            var accepted: [i64] = []
+            for size in 0..row.byte_len():
+                if _restore_row(store, pair.0, row.slice(0, size)).is_ok():
+                    accepted.push(size)
+            expect(accepted).to_equal([])
+        var store = AuthorityStoreV1.new("corp.local")
+        for row in ["", "7", "1:", "3:7,8", "n1", "n1:", "n2:7", "n999999999:7", "n9999999999:7", "n9223372036854775807:7"]:
+            expect(_restore_row(store, "revoked-serials", row).is_err()).to_equal(true)
+        expect(ssod_unpack_fields_v1("2:ab1:c", 2).unwrap()).to_equal(["ab", "c"])
+
+    it "refuses a time that a sum would wrap":
+        var store = AuthorityStoreV1.new("corp.local")
+        store.register_principal("alice")
+        expect(store.create_session("alice", "dev", "test", _MAX - 5, 10).is_err()).to_equal(true)
+        expect(store.create_session("alice", "dev", "test", 1000, _MAX).is_err()).to_equal(true)
+        expect(store.create_session("alice", "dev", "test", -1, 10).is_err()).to_equal(true)
+        expect(store.create_session("alice", "dev", "test", _MAX - 10, 10).is_ok()).to_equal(true)
+        var flow = DeviceFlowStoreV1.new()
+        for time in [(_MAX - 5, 10), (1000, _MAX), (-1, 10), (1000, 0)]:
+            expect(flow.begin_device_authorization("cli", "openid", "https://sso.corp.local", time.0, time.1, "192.0.2.1").is_err()).to_equal(true)
+        var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+            "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+        for clock in [-1, 0, 1000, 1796083199, 253402300800, _MAX / 1000, _MAX]:
+            expect(srv.handle_http_request("GET", "/.well-known/jwks.json", "", clock).status).to_equal(503)
+            expect(srv.ssh_ca.issue_host_certificate(srv.store, [7u8; 32], ["h.corp.local"], clock, 60).unwrap_err()).to_equal("clock out of range")
+        expect(srv.handle_http_request("GET", "/.well-known/jwks.json", "", 1800000000).status).to_equal(200)
+        expect(srv.ssh_ca.issue_host_certificate(srv.store, [7u8; 32], ["h.corp.local"], 1800000000, 60).is_ok()).to_equal(true)
+        srv.store.register_principal("alice")
+        var authority = srv.descriptor(0, 1900000000)
+        authority.policy_verify_pubkey_hex = "07".repeat(32)
+        val session = srv.store.create_session("alice", "dev", "test", 1800000000000, 1000000).unwrap()
+        for ttl in [0, -1, 86401, _MAX]:
+            expect(begin_device_enrollment(srv.store, authority, session, 1, ed25519_pubkey([7u8; 32]), "laptop", 1000, ttl).unwrap_err()).to_equal("enrollment expiry is out of range")

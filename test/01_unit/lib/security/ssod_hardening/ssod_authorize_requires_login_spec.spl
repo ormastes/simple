@@ -1,0 +1,52 @@
+# Purpose and audience: ssod must not issue a code to an unauthenticated caller, nor a guessable one.
+# @req REQ-SSOD-HARDENING-AUTHORIZE
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (lane L2)
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+
+fn _fixture_seed(tag: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag + i * 5) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _server() -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", _fixture_seed(1), _fixture_seed(2),
+        _fixture_seed(3), _fixture_seed(4), "sso.corp.local", ["https://app.corp.local"]).unwrap()
+    srv.store.register_principal("alice")
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:49152/cb",
+        allowed_scopes: ["openid"], is_public_client: true))
+    srv
+
+fn _challenge() -> text:
+    create_pkce_pair("verifier-0123456789012345678901234567890123456789").unwrap().code_challenge
+
+describe "ssod authorize":
+    it "refuses a body principal without a login and creates no session":
+        var srv = _server()
+        val body = "{\"client_id\":\"cli\",\"redirect_uri\":\"http://127.0.0.1:49152/cb\",\"state\":\"s\",\"nonce\":\"n\",\"code_challenge\":\"" + _challenge() + "\",\"code_challenge_method\":\"S256\",\"principal_id\":\"alice\",\"scope\":\"openid\"}"
+        val resp = srv.handle_http_request("POST", "/oauth2/authorize", body, 1800002000)
+        expect(resp.status).to_equal(401)
+        expect(srv.store.session_rows.keys().len()).to_equal(0)
+        expect(srv.auth_codes.keys().len()).to_equal(0)
+
+    it "issues codes that differ and are not derived from the counter and time":
+        var srv = _server()
+        val one = srv.authorize_pkce("cli", "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", "alice", "openid", 1800002000).unwrap()
+        val two = srv.authorize_pkce("cli", "http://127.0.0.1:49152/cb", "s", "n", _challenge(), "S256", "alice", "openid", 1800002000).unwrap()
+        expect(one == two).to_equal(false)
+        var derived = false
+        var seq = 0
+        while seq <= 1000:
+            val guess = sha256_text("authcode|{seq}|cli|alice|2000")
+            if guess == one or guess == two:
+                derived = true
+            seq = seq + 1
+        expect(derived).to_equal(false)
+        # The store keeps only a digest of the code.
+        expect(srv.auth_codes.contains_key(one)).to_equal(false)

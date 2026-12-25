@@ -1,0 +1,219 @@
+#![allow(primitive_api)] # interface fixed by plan section 4.7: the clock is Unix milliseconds, as in AuthThrottle
+# Password logins at the ssod server itself: the cookie that `/oauth2/authorize`
+# needs. Held in memory only, so a restart asks everyone to log in again.
+#
+# Failures only slow down, they never lock. Each one doubles two waits: the one
+# of the address, up to the bound the throttle was made with (32 seconds), and the
+# one of the account name, up to 4 seconds. Three rules keep an attacker from
+# using this against others:
+# - The wait of a name stays short, because anyone can cause it.
+# - A shared address (loopback: every local user has it) is not counted at all.
+#   Checks run one after the other, so a flood makes everyone wait, not fail.
+# - A browser that logged in before holds a device cookie and is counted by it
+#   alone, so guesses made elsewhere do not slow it down. An account that is
+#   attacked and has no such browser competes for one check per wait.
+
+use std.common.account.{AccountPasswordWorkspace, AccountStore, account_find, account_verify_password, account_verify_password_with}
+use std.common.contracts.security.authority_v1.{PrincipalId}
+use std.common.net.peer_address.{peer_is_loopback, peer_limit_key}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodBrowserTableV1, SsodFailedTableV1, SsodKnownTableV1, ssod_small_limits_v1}
+
+val _SESSION_MS: i64 = 28800000
+val _MAX_NAME_BYTES: i64 = 128
+val _MAX_DEVICES: i64 = 8
+val _MAX_LOGINS_PER_ACCOUNT: i64 = 64
+# A browser is known this long after its last login.
+val _DEVICE_MS: i64 = 15552000000
+val _HOUR_MS: i64 = 3600000
+
+# Of addresses and known browsers. Nothing is ever locked: the wait for one key stops growing at 32 seconds
+# and is forgotten 15 minutes after the first failure. `secret` is for a table that is saved.
+pub fn ssod_login_throttle_v1(secret: [u8] = []) -> AuthThrottle:
+    AuthThrottle.with_secret(9223372036854775807, 900000, 32000, secret)
+
+# Of account names.
+pub fn ssod_name_throttle_v1(secret: [u8] = []) -> AuthThrottle:
+    AuthThrottle.with_secret(9223372036854775807, 900000, 4000, secret)
+
+# Which waits a try counts for; "" is none.
+struct _Counted:
+    source: text
+    name: text
+
+pub struct SsodLoginFloodV1:
+    account: text
+    count: i64
+
+pub class SsodLoginSessionsV1:
+    # Keyed by the digest of the cookie.
+    sessions: SsodBrowserTableV1
+    # "<digest of the cookie>:<time of its login>" for the known browsers of each
+    # account, oldest first. Every login gives a new cookie.
+    devices: SsodKnownTableV1
+    # Accounts whose device list has changed since a front saved it.
+    changed_devices: Dict<text, bool>
+    # Failures of each account since an hour began, "" for names without one, and
+    # what to report.
+    failures: SsodFailedTableV1
+    floods: [SsodLoginFloodV1]
+    # Accounts that lost their oldest login to a new one, to report.
+    crowded: [text]
+    # The waits of account names.
+    names: AuthThrottle
+    # Set by a server at its start; without it every check allocates 64 MiB.
+    workspace: Option<AccountPasswordWorkspace>
+
+    pub static fn new() -> SsodLoginSessionsV1:
+        SsodLoginSessionsV1.sized(ssod_small_limits_v1().sessions)
+
+    # `rows` is the number of logins at one time.
+    pub static fn sized(rows: i64) -> SsodLoginSessionsV1:
+        SsodLoginSessionsV1(sessions: SsodBrowserTableV1.new(rows), devices: SsodKnownTableV1.new(rows), changed_devices: {},
+            failures: SsodFailedTableV1.new(rows), floods: [], crowded: [],
+            names: ssod_name_throttle_v1(), workspace: None)
+
+    # The new cookie, or SSOD_LOGIN_FAILED / _THROTTLED / _BUSY / _FULL. No answer
+    # tells whether the account exists.
+    pub me login_password(accounts: AccountStore, throttle: AuthThrottle, name: text, password: [u8], peer_addr: text, now_ms: i64) -> Result<text, text>:
+        self.login_from_device_v1(accounts, throttle, name, password, peer_addr, "", now_ms)
+
+    # `device_cookie` is "" or a value that new_device_v1 gave to this browser.
+    pub me login_from_device_v1(accounts: AccountStore, throttle: AuthThrottle, name: text, password: [u8], peer_addr: text, device_cookie: text, now_ms: i64) -> Result<text, text>:
+        # Over-long names share one throttle entry instead of filling the table.
+        val account = if name.byte_len() > _MAX_NAME_BYTES: "" else: name
+        self._drop_old_devices(account, now_ms)
+        val counted = self._counted_as(account, peer_addr, device_cookie)
+        if self._wait_ms(throttle, counted, now_ms) != 0:
+            return Err("SSOD_LOGIN_THROTTLED")
+        # Run password checks on one thread only: the hash frees its 64 MB through
+        # a process-wide scope, and leaks the block when another thread holds it.
+        val verified = match self.workspace:
+            case Some(ws):
+                # Nothing was checked, so nothing is counted.
+                if ws.in_use():
+                    return Err("SSOD_LOGIN_BUSY")
+                if not self._granted(throttle, counted, now_ms):
+                    return Err("SSOD_LOGIN_THROTTLED")
+                account_verify_password_with(ws, accounts, account, password)
+            case None:
+                if not self._granted(throttle, counted, now_ms):
+                    return Err("SSOD_LOGIN_THROTTLED")
+                account_verify_password(accounts, account, password)
+        # Invented names share one count: they take no room, and the audit entry
+        # after a hundred failures does not tell them from an account.
+        if not verified:
+            self._count_failure(if account_find(accounts, account).is_some(): account else: "", now_ms)
+        _finish_login(self, throttle, account, counted, now_ms, verified)
+
+    me _count_failure(account: text, now_ms: i64):
+        val count = self.failures.count(account, now_ms, _HOUR_MS)
+        if count > 100 and count % 100 == 1:
+            self.floods.push(SsodLoginFloodV1(account: account, count: count))
+
+    # Accounts with more than 100 failed logins in an hour, with the count, since
+    # the last call. Reported again after every further hundred.
+    pub me take_floods_v1() -> [SsodLoginFloodV1]:
+        var taken: [SsodLoginFloodV1] = []
+        for entry in self.floods:
+            taken.push(entry)
+        self.floods.clear()
+        taken
+
+    # Accounts that lost a login since the last call.
+    pub me take_crowded_v1() -> [text]:
+        var taken: [text] = []
+        for entry in self.crowded:
+            taken.push(entry)
+        self.crowded.clear()
+        taken
+
+    me _drop_old_devices(account: text, now_ms: i64):
+        val known = self.devices.at(account)
+        var kept: [text] = []
+        for entry in known:
+            val parts = entry.split(":")
+            if parts.len() == 2 and now_ms - (parts[1].to_int() ?? -_DEVICE_MS) < _DEVICE_MS:
+                kept.push(entry)
+        if kept.len() != known.len() and self.devices.put(account, kept):
+            self.changed_devices[account] = true
+
+    fn _knows(account: text, device: text) -> bool:
+        for entry in self.devices.at(account):
+            if entry.starts_with(device + ":"):
+                return true
+        false
+
+    # True when login_from_device_v1 would answer SSOD_LOGIN_THROTTLED. Reads only.
+    pub fn throttled_v1(throttle: AuthThrottle, name: text, peer_addr: text, device_cookie: text, now_ms: i64) -> bool:
+        val account = if name.byte_len() > _MAX_NAME_BYTES: "" else: name
+        self._wait_ms(throttle, self._counted_as(account, peer_addr, device_cookie), now_ms) != 0
+
+    # Digests, because the throttle reads a peer as host:port and an account name
+    # can look like one.
+    fn _counted_as(account: text, peer_addr: text, device_cookie: text) -> _Counted:
+        val device = ssod_secret_digest_v1("device:" + device_cookie)
+        if device_cookie != "" and self._knows(account, device):
+            return _Counted(source: device, name: "")
+        _Counted(source: if peer_is_loopback(peer_addr): "" else: ssod_secret_digest_v1("host:" + peer_limit_key(peer_addr)),
+            name: ssod_secret_digest_v1("account:" + account))
+
+    # Asked right before a check; every check that is granted is counted.
+    me _granted(throttle: AuthThrottle, counted: _Counted, now_ms: i64) -> bool:
+        (counted.source == "" or throttle.grant(counted.source, counted.source, now_ms) == 0) and
+            (counted.name == "" or self.names.grant(counted.name, counted.name, now_ms) == 0)
+
+    fn _wait_ms(throttle: AuthThrottle, counted: _Counted, now_ms: i64) -> i64:
+        val by_source = if counted.source == "": 0 else: throttle.delay_ms(counted.source, counted.source, now_ms)
+        val by_name = if counted.name == "": 0 else: self.names.delay_ms(counted.name, counted.name, now_ms)
+        if by_source > by_name: by_source else: by_name
+
+    # A device cookie for a browser that has just logged in to `account`. Each
+    # account keeps its newest eight.
+    pub me new_device_v1(account: text, now_ms: i64) -> Result<text, text>:
+        val cookie = ssod_secret_token_v1()?
+        var kept: [text] = []
+        val known = self.devices.at(account)
+        for i in 0..known.len():
+            if known.len() as i64 - i as i64 < _MAX_DEVICES:
+                kept.push(known[i])
+        kept.push(ssod_secret_digest_v1("device:" + cookie) + ":{now_ms}")
+        # Without room the login counts all the same; the browser is not known
+        # the next time.
+        if self.devices.put(account, kept):
+            self.changed_devices[account] = true
+        Ok(cookie)
+
+    # Ends every login of `account`.
+    pub me end_principal_v1(account: text):
+        self.devices.remove(account)
+        self.changed_devices[account] = true
+        self.sessions.drop_of(account)
+
+    pub fn principal_for_cookie(cookie: text, now_ms: i64) -> PrincipalId?:
+        if cookie == "":
+            return None
+        val principal = self.sessions.principal_of(ssod_secret_digest_v1(cookie), now_ms)
+        if principal == "": None else: Some(PrincipalId(value: principal))
+
+    pub me logout(cookie: text):
+        self.sessions.remove(ssod_secret_digest_v1(cookie))
+
+# Everything after the password check, apart so that specs need no Argon2 run.
+fn _finish_login(mut logins: SsodLoginSessionsV1, mut throttle: AuthThrottle, account: text, counted: _Counted, now_ms: i64, verified: bool) -> Result<text, text>:
+    if counted.source != "":
+        throttle.record(counted.source, counted.source, verified, now_ms)
+    if counted.name != "":
+        logins.names.record(counted.name, counted.name, verified, now_ms)
+    if not verified or account == "":
+        return Err("SSOD_LOGIN_FAILED")
+    logins.sessions.drop_ended(now_ms)
+    if logins.sessions.make_room(account, _MAX_LOGINS_PER_ACCOUNT):
+        logins.crowded.push(account)
+    val cookie = ssod_secret_token_v1()?
+    if not logins.sessions.put(ssod_secret_digest_v1(cookie), account, now_ms + _SESSION_MS):
+        return Err("SSOD_LOGIN_FULL")
+    Ok(cookie)
+
+export SsodLoginSessionsV1, SsodLoginFloodV1, ssod_login_throttle_v1

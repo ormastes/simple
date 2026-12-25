@@ -2802,16 +2802,25 @@ impl MirLowering:
         plain: hir_type_mentions_type_param_v1 does not look into a function type."""
         match ty.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
-            case HirTypeKind.Named(_, args): args.len() == 0 and not self.hir_type_mentions_type_param_v1(ty, symbols)
-            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
-            case HirTypeKind.Dict(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
+            case HirTypeKind.Unit: true
+            case HirTypeKind.Named(_, args): self.hir_types_are_plainly_free_of_t_v1(args, symbols) and not self.hir_type_mentions_type_param_v1(ty, symbols)
+            case HirTypeKind.Tuple(items): self.hir_types_are_plainly_free_of_t_v1(items, symbols)
+            case HirTypeKind.Function(params, ret, _): self.hir_types_are_plainly_free_of_t_v1(params, symbols) and self.hir_type_is_plainly_free_of_t_v1(ret, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value) | HirTypeKind.Result(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
             case _: false
+
+    me hir_types_are_plainly_free_of_t_v1(types: [HirType], symbols: SymbolTable) -> bool:
+        for ty in types:
+            if not self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return false
+        true
 
     me hir_type_is_erased_dict_param_safe_v1(ty: HirType, symbols: SymbolTable) -> bool:
         """True when a parameter of an `#erased-dict-class` method can only
         carry values compatible with the tagged RuntimeValue `T` ABI (concrete
-        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). Function
-        parameters stay false because callbacks return concrete raw `T?`."""
+        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). A function
+        is one when each `T` in its type is bare: a callback returns a concrete
+        raw `T?`."""
         if self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return true
         if self.hir_type_is_bare_type_param_v1(ty, symbols): return true
         match ty.kind:
@@ -2827,6 +2836,10 @@ impl MirLowering:
                         if dict_info.name == "Dict":
                             return self.hir_type_is_plainly_free_of_t_v1(dict_args[0], symbols) and (self.hir_type_is_bare_type_param_v1(dict_args[1], symbols) or self.hir_type_is_plainly_free_of_t_v1(dict_args[1], symbols))
                 return false
+            case HirTypeKind.Function(params, ret, _):
+                for param in params + [ret]:
+                    if not self.hir_type_is_bare_type_param_v1(param, symbols) and not self.hir_type_is_plainly_free_of_t_v1(param, symbols): return false
+                return true
             case _: return false
 
     me hir_type_fn_mentions_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
@@ -2916,20 +2929,18 @@ impl MirLowering:
         if owner == "": return
         if (bootstrap_fn_ret_err_shape_lookup(class_marker) ?? "") != "1":
             return
-        # `-> T?` where every parameter is compatible with the tagged dict-class
-        # `T` ABI (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class
-        # whose other fields are plainly free of `T`: the payload is a tagged
-        # RuntimeValue word, which the caller decodes (decode_erased_dict_opt_result_v1).
-        match fn_return_type.kind:
-            case HirTypeKind.Optional(word_inner):
-                var stored_word = self.hir_type_is_bare_type_param_v1(word_inner, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
-                for word_param in fn_params:
-                    if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
-                        stored_word = false
-                if stored_word:
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
-            case _: ()
+        # A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) where
+        # every parameter is compatible with the tagged dict-class `T` ABI
+        # (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class whose
+        # other fields are plainly free of `T`: each `T` is a tagged
+        # RuntimeValue word, which the caller decodes (decode_erased_dict_result_v1).
+        var stored_word = self.hir_type_mentions_type_param_v1(fn_return_type, module_symbols) and not self.hir_type_is_bare_type_param_v1(fn_return_type, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
+        for word_param in fn_params:
+            if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
+                stored_word = false
+        if stored_word:
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
         var erased_flags = ""
         var erased_any = false
         for erased_param in fn_params:

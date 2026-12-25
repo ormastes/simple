@@ -1,0 +1,67 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+"""
+# A float cast to any integer width saturates in a native program
+
+`300.7 as u8` is 255, `-300.7 as i8` is -128 and NaN gives 0, for every width.
+The program has the values next to 2^63 and 2^64 on both sides, negative values
+into unsigned types, NaN and both infinities, for f64 and f32.
+The interpreters, the Rust seed and the LLVM backend agree. The Cranelift
+backend of the self-hosted compiler stops at such a cast by decision, so this
+spec is not for that backend.
+
+`SIMPLE_BINARY` is the compiler under test; `simple test` sets it. Run it with a
+self-hosted compiler to test the LLVM backend; a Rust seed builds with its own.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set_process, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+val SOURCE = "test/fixtures/native/float_cast_every_width"
+val MAIN = "test/fixtures/native/float_cast_every_width/main.spl"
+
+val WANTED = "small 5 5 5 5 5 5 5 5\n" +
+    "small_neg -5 0 -5 0 -5 0 -5 0\n" +
+    "byte 127 255 300 300 300 300 300 300\n" +
+    "byte_neg -128 0 -300 0 -300 0 -300 0\n" +
+    "half 127 255 32767 65535 70000 70000 70000 70000\n" +
+    "word 127 255 32767 65535 2147483647 4294967295 5000000000 5000000000\n" +
+    "i64_below 127 255 32767 65535 2147483647 4294967295 9223372036854774784 9223372036854774784\n" +
+    "i64_edge 127 255 32767 65535 2147483647 4294967295 9223372036854775807 9223372036854775808\n" +
+    "i64_above 127 255 32767 65535 2147483647 4294967295 9223372036854775807 9223372036854777856\n" +
+    "i64_low_edge -128 0 -32768 0 -2147483648 0 -9223372036854775808 0\n" +
+    "i64_low_below -128 0 -32768 0 -2147483648 0 -9223372036854775808 0\n" +
+    "u64_below 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709549568\n" +
+    "u64_edge 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "u64_above 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "huge 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "huge_neg -128 0 -32768 0 -2147483648 0 -9223372036854775808 0\n" +
+    "nan 0 0 0 0 0 0 0 0\n" +
+    "inf 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "inf_neg -128 0 -32768 0 -2147483648 0 -9223372036854775808 0\n" +
+    "f32_byte 127 255 300 300 300 300 300 300\n" +
+    "f32_neg -128 0 -32768 0 -40000 0 -40000 0\n" +
+    "f32_i64_below 127 255 32767 65535 2147483647 4294967295 9223371487098961920 9223371487098961920\n" +
+    "f32_i64_edge 127 255 32767 65535 2147483647 4294967295 9223372036854775807 9223372036854775808\n" +
+    "f32_u64_below 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446742974197923840\n" +
+    "f32_u64_edge 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "f32_nan 0 0 0 0 0 0 0 0\n" +
+    "f32_inf 127 255 32767 65535 2147483647 4294967295 9223372036854775807 18446744073709551615\n" +
+    "f32_inf_neg -128 0 -32768 0 -2147483648 0 -9223372036854775808 0"
+
+describe "a float cast to an integer":
+    it "saturates in the interpreter":
+        expect(env_set_process("SIMPLE_EXECUTION_MODE", "interpret")).to_equal(true)
+        val (out, err, code) = process_run_timeout(env_get("SIMPLE_BINARY") ?? "", ["run", MAIN], 120000)
+        expect(if code == 0: out.trim() else: "{code} {err}").to_equal(WANTED)
+
+    it "saturates in a native program":
+        val root = "build/tmp/float_cast_every_width_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val program = root + "/probe"
+        val (built, refused, status) = process_run_timeout(env_get("SIMPLE_BINARY") ?? "", ["native-build",
+            "--source", SOURCE, "--entry-closure", "--entry", MAIN, "-o", program], 900000)
+        expect(if status == 0: "built" else: "refused: " + built + refused).to_equal("built")
+        val (out, err, code) = process_run_timeout(program, [], 30000)
+        expect("{code} {out.trim()}").to_equal("0 " + WANTED)
