@@ -1,0 +1,231 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/30.types/type_infer/inference_expr_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @req REQ-AOP-MIRINJ-003
+"""
+# A function left by a denying advice runs its pending defer blocks, natively
+
+When a `before` advice returns Err at a call or field access (or an `after`
+advice returns Err), the woven function must run every `defer` block it has
+already passed, in LIFO order, once, before returning the Err. A `defer`
+registered after the denial site or after a function-entry denial must not run.
+Row: `denied_advice_return_skips_defer_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    apply_weaving_result_checked_v1,
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.array_element_program.{ae_link_run}
+
+fn lower_and_run(source: text, name: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>) -> MirModule) -> text:
+    val ast = parse_full_frontend(source, "ad.spl", "ad", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ad.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    val facts = aop_function_facts_v1(hir)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.mark_field_access = mark_fields
+    mir_lowering.prescan_module_struct_names({"ad": hir}, "ad")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    val mir = weave(lowered, facts)
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("ad", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ae_link_run(ir, name)
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn find_call_slots(func: MirFunction, callee_short: text) -> [(i64, i64)]:
+    var slots: [(i64, i64)] = []
+    for block in func.blocks:
+        var idx = 0
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if is_fn(name, callee_short):
+                                slots.push((block.id.id, idx))
+                        case _: ()
+                case _: ()
+            idx = idx + 1
+    slots
+
+fn deny_before_call(mir: MirModule, target_fn: text, callee_short: text, advice_short: text, denial: AdviceDenial) -> MirModule:
+    val advice = find_fn_name(mir, advice_short)
+    var woven = mir
+    for key in mir.functions.keys():
+        val func: MirFunction = mir.functions[key]
+        if is_fn(func.name, target_fn):
+            val slots = find_call_slots(func, callee_short)
+            expect(slots.len() > 0).to_equal(true)
+            var calls: [AdviceCallInfo] = []
+            for slot in slots:
+                calls.push(AdviceCallInfo(
+                    join_point_kind: JoinPointKind.FunctionCall,
+                    advice_function: advice,
+                    form: AdviceForm.Before,
+                    block_id: slot.0,
+                    instruction_index: slot.1,
+                    on_error: denial
+                ))
+            woven.functions[key] = apply_weaving_result_checked_v1(func,
+                WeavingResult(join_points_woven: calls.len(), advices_inserted: calls.len(), advice_calls: calls, diagnostics: [])).unwrap()
+    woven
+
+fn deny_entry(mir: MirModule, target_fn: text, advice_short: text, denial: AdviceDenial) -> MirModule:
+    val advice = find_fn_name(mir, advice_short)
+    var woven = mir
+    for key in mir.functions.keys():
+        val func: MirFunction = mir.functions[key]
+        if is_fn(func.name, target_fn):
+            val call = AdviceCallInfo(
+                join_point_kind: JoinPointKind.Execution,
+                advice_function: advice,
+                form: AdviceForm.Before,
+                block_id: func.entry_block.id,
+                instruction_index: 0,
+                on_error: denial
+            )
+            woven.functions[key] = apply_weaving_result_checked_v1(func,
+                WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call], diagnostics: [])).unwrap()
+    woven
+
+fn deny_after_exec(mir: MirModule, target_fn: text, advice_short: text, denial: AdviceDenial) -> MirModule:
+    val advice = find_fn_name(mir, advice_short)
+    var woven = mir
+    for key in mir.functions.keys():
+        val func: MirFunction = mir.functions[key]
+        if is_fn(func.name, target_fn):
+            val call = AdviceCallInfo(
+                join_point_kind: JoinPointKind.Execution,
+                advice_function: advice,
+                form: AdviceForm.AfterSuccess,
+                block_id: 0,
+                instruction_index: 0,
+                on_error: denial
+            )
+            woven.functions[key] = apply_weaving_result_checked_v1(func,
+                WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call], diagnostics: [])).unwrap()
+    woven
+
+fn call_program() -> text:
+    "class Safe:\n    key: i64\n\nvar CALLS = 0\nvar DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 3 == 0:\n        return Err(\"no \{CALLS\}\")\n    Ok(1)\n\nfn helper(i: i64) -> i64:\n    i + 1\n\nfn f(s: Safe, i: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    val k = helper(i)\n    Ok(k + i + DEFERS)\n\nfn main():\n    val s = Safe(key: 7)\n    var parts: [text] = []\n    for i in 0..7:\n        match f(s, i):\n            case Ok(v): parts.push(\"\{v\}\")\n            case Err(e): parts.push(e)\n    print parts.join(\",\")\n"
+
+fn field_program() -> text:
+    "class Safe:\n    key: i64\n\nvar CALLS = 0\nvar DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 3 == 0:\n        return Err(\"no \{CALLS\}\")\n    Ok(1)\n\nfn f(s: Safe, i: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    val k = s.key\n    Ok(k + i + DEFERS)\n\nfn main():\n    val s = Safe(key: 7)\n    var parts: [text] = []\n    for i in 0..7:\n        match f(s, i):\n            case Ok(v): parts.push(\"\{v\}\")\n            case Err(e): parts.push(e)\n    print parts.join(\",\")\n"
+
+fn lifo_program() -> text:
+    "var LOG = \"\"\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS == 1:\n        return Err(\"d1\")\n    Ok(1)\n\nfn helper(i: i64) -> i64:\n    i\n\nfn f(i: i64) -> Result<i64, text>:\n    var x = i\n    defer:\n        LOG = LOG + \"A\{x\}\"\n    defer:\n        LOG = LOG + \"B\{x\}\"\n    x = x + 1\n    val k = helper(x)\n    defer:\n        LOG = LOG + \"C\"\n    Ok(k)\n\nfn main():\n    val r1 = f(1)\n    val r2 = f(2)\n    val s1 = match r1:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    val s2 = match r2:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    print \"\{s1\}|\{s2\}|\{LOG\}\"\n"
+
+fn reenter_defer_program() -> text:
+    "var LOG = \"\"\n\nfn deny() -> Result<i64, text>:\n    Err(\"stop\")\n\nfn guard_a(i: i64) -> i64:\n    LOG = LOG + \"ga\"\n    i\n\nfn guard_b(i: i64) -> i64:\n    LOG = LOG + \"gb\"\n    i\n\nfn f(i: i64) -> Result<i64, text>:\n    defer:\n        LOG = LOG + \"A\"\n    defer:\n        LOG = LOG + \"B\"\n        val _ = guard_b(i)\n        LOG = LOG + \"b2\"\n    val _ = guard_a(i)\n    Ok(i)\n\nfn main():\n    val r = f(1)\n    val s = match r:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    print \"\{s\}|\{LOG\}\"\n"
+
+fn entry_and_after_program() -> text:
+    "var DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    Err(\"no\")\n\nfn f(i: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    Ok(i)\n\nfn main():\n    val r = f(1)\n    val s = match r:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    print \"\{s\}|\{DEFERS\}\"\n"
+
+fn stored_err_program() -> text:
+    "var DENIED: Result<i64, text> = Err(\"unset\")\nvar DEFERS = 0\n\nfn reason(n: i64) -> text: \"no \{n\}\"\n\nfn deny() -> Result<i64, text>:\n    DENIED\n\nfn helper(i: i64) -> i64:\n    i + 1\n\nfn f(i: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    val k = helper(i)\n    Ok(k)\n\nfn stored() -> text:\n    match DENIED:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n\nfn main():\n    DENIED = Err(reason(7))\n    val _ = f(1)\n    val _ = f(2)\n    print \"\{DEFERS\}|\{stored()\}\"\n"
+
+fn explicit_return_program() -> text:
+    "var DEFERS = 0\n\nfn deny() -> Result<i64, text>:\n    Err(\"no\")\n\nfn helper(i: i64) -> i64:\n    i + 1\n\nfn f(i: i64) -> Result<i64, text>:\n    defer:\n        DEFERS = DEFERS + 1\n    return Ok(helper(i))\n\nfn main():\n    val r = f(1)\n    val s = match r:\n        case Ok(v): \"ok \{v\}\"\n        case Err(e): \"err \{e\}\"\n    print \"\{s\}|\{DEFERS\}\"\n"
+
+describe "A function left by a denying advice runs its pending defer blocks":
+    if host_os() != "linux":
+        skip("denying advice defer native checks", "the link line uses Linux linker flags")
+    else:
+        it "runs defer before returning Err on a denied call":
+            step("Weave deny before helper(i) and compare against plain count")
+            val plain = lower_and_run(call_program(), "defer_call_plain", false, \mir, facts: mir)
+            val woven = lower_and_run(call_program(), "defer_call_denied", false, \mir, facts:
+                deny_before_call(mir, "f", "helper", "deny", AdviceDenial.ReturnErr))
+            expect(plain).to_equal("1,4,7,10,13,16,19\n")
+            expect(woven).to_equal("1,4,no 3,10,13,no 6,19\n")
+
+        it "runs defer before returning Err on a denied field get":
+            step("Weave get(Safe.key) via weave_mir_field_markers_v1")
+            val plain = lower_and_run(field_program(), "defer_field_plain", true, \mir, facts:
+                weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([]), "ad", {}, {"ad": facts}).0)
+            val woven = lower_and_run(field_program(), "defer_field_denied", true, \mir, facts:
+                val advice = find_fn_name(mir, "deny")
+                val rule = WeavingRule(predicate_text: "get(Safe.key)", advice_function: advice, form: AdviceForm.Before, priority: 50)
+                val errors: Dict<text, AopAdviceErrorV1> = {advice: AopAdviceErrorV1(error_type: "text", makes_result: true)}
+                weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([rule]), "ad", errors, {"ad": facts}).0)
+            expect(plain).to_equal("7,9,11,13,15,17,19\n")
+            expect(woven).to_equal("7,9,no 3,13,15,no 6,19\n")
+
+        it "runs multiple defers in LIFO order with current local values and skips later defers":
+            step("Weave deny before helper(x) between defer B and defer C")
+            val out = lower_and_run(lifo_program(), "defer_lifo_denied", false, \mir, facts:
+                deny_before_call(mir, "f", "helper", "deny", AdviceDenial.ReturnErr))
+            expect(out).to_equal("err d1|ok 3|B2A2CB3A3\n")
+
+        it "does not re-run a defer when a denying advice fires inside that defer":
+            step("Weave deny before both guard_a and guard_b")
+            val out = lower_and_run(reenter_defer_program(), "defer_reenter_denied", false, \mir, facts:
+                val once = deny_before_call(mir, "f", "guard_a", "deny", AdviceDenial.ReturnErr)
+                deny_before_call(once, "f", "guard_b", "deny", AdviceDenial.ReturnErr))
+            expect(out).to_equal("err stop|BA\n")
+
+        it "does not run defers on a function-entry denial":
+            step("Weave deny at entry of f")
+            val out = lower_and_run(entry_and_after_program(), "defer_entry_denied", false, \mir, facts:
+                deny_entry(mir, "f", "deny", AdviceDenial.ReturnErr))
+            expect(out).to_equal("err no|0\n")
+
+        it "does not double-run defers on an after-execution denial":
+            step("Weave deny after execution of f")
+            val out = lower_and_run(entry_and_after_program(), "defer_after_denied", false, \mir, facts:
+                deny_after_exec(mir, "f", "deny", AdviceDenial.ReturnErr))
+            expect(out).to_equal("err no|1\n")
+
+        it "runs defers and preserves a stored Err under ReturnNewErr":
+            step("Weave ReturnNewErr deny before helper(i)")
+            val out = lower_and_run(stored_err_program(), "defer_stored_err_denied", false, \mir, facts:
+                deny_before_call(mir, "f", "helper", "deny", AdviceDenial.ReturnNewErr))
+            expect(out).to_equal("2|err no 7\n")
+
+        it "runs defers when a denied call sits inside a final explicit return":
+            step("Weave deny before helper(i) inside return Ok(helper(i))")
+            val out = lower_and_run(explicit_return_program(), "defer_explicit_ret_denied", false, \mir, facts:
+                deny_before_call(mir, "f", "helper", "deny", AdviceDenial.ReturnErr))
+            expect(out).to_equal("err no|1\n")
