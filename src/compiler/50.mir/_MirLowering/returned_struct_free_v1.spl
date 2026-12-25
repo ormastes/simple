@@ -720,6 +720,50 @@ fn rsf_block_may_change_place_v1(blk: HirBlock, place: HirExpr, root: i64, captu
         return rsf_expr_may_change_place_v1(blk.value, place, root, captured, print_callees)
     false
 
+fn rsf_block_hands_out_place_v1(body: HirBlock, place: HirExpr) -> bool:
+    """`place` or an owner of it gets another name in `body`: `val o = owner`, `[owner]`, `Row(owner)`."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        # These read a part of the place, or rsf_expr_may_change_place_v1 has judged them.
+        val judged = match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.Call(_, _, _) | HirExprKind.For(_, _, _, _): true
+                    case _: false
+            case _: false
+        for child in hir_children_of(node):
+            work.push(child)
+            if not judged:
+                match child:
+                    case HirNode.Expr(part):
+                        if rsf_is_place_prefix_v1(part, place):
+                            return true
+                    case _: ()
+    false
+
+fn rsf_mentioned_in_block_v1(body: HirBlock, sym_id: i64) -> bool:
+    for node in hir_children_of_block(body):
+        if rsf_mentioned_v1(node, sym_id):
+            return true
+    false
+
+fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
+    """The variable that a looped-over place starts from, also through an index or an unwrap; else -1."""
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+        case HirExprKind.Field(owner, _, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.Index(owner, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.TupleIndex(owner, _): rsf_loop_list_root_v1(owner)
+        case HirExprKind.Unwrap(owner): rsf_loop_list_root_v1(owner)
+        case HirExprKind.NullCoalesce(owner, other):
+            match other.kind:
+                case HirExprKind.ArrayLit(_, _): rsf_loop_list_root_v1(owner)
+                case _: -1
+        case _: -1
+
 fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, bound_sym: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     """True when statements after `stmt_index` in `blk` may change `place` or `bound_sym`."""
     match place.kind:
@@ -3548,38 +3592,26 @@ impl MirLowering:
                 work = work.push(child)
         rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
 
-    me rsf_for_collection_unmutated_in_body_v1(body: HirBlock, collection_sym_id: i64) -> bool:
-        """True when a local variable `collection_sym_id` iterated by `for x in r`
-        cannot be rebound, cleared, popped, or otherwise mutated while `body` runs.
-        A `mut` parameter only qualifies when `body` contains no calls (an indirect
-        call could mutate a caller-owned alias). Any mention of `r` in `body` other
-        than `r.len()` / `r.is_empty()` disqualifies elision so the loop snapshots `r`
-        before iterating (native_for_over_list_shrunk_in_body_reads_past_end_2026-12-25)."""
-        if collection_sym_id < 0:
-            return false
-        if self.find_local(collection_sym_id).id < 0:
-            return false
-        if self.global_symbol_ids.contains(collection_sym_id):
-            return false
-        if self.mut_param_syms.contains(collection_sym_id) and self.rsf_body_has_calls_v1(body):
-            return false
-        var safe_coll_reads: i64 = 0
-        var work: [HirNode] = hir_children_of_block(body)
-        var index = 0
-        while index < work.len():
-            val node: HirNode = work[index]
-            index = index + 1
-            match node:
-                case HirNode.Expr(expr):
-                    match expr.kind:
-                        case HirExprKind.MethodCall(receiver, method, args, _):
-                            if (method == "len" or method == "is_empty") and args.len() == 0 and rsf_bare_symbol_v1(receiver) == collection_sym_id:
-                                safe_coll_reads = safe_coll_reads + 1
-                        case _: ()
-                case _: ()
-            for child in hir_children_of(node):
-                work = work.push(child)
-        rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
+    me for_body_may_change_list_v1(body: HirBlock, list: HirExpr) -> bool:
+        """`for x in list`: may one round of `body` change or replace the list? Then the
+        loop runs over a copy. A `me` call on an owner of the list, an owner handed to a
+        call or bound to another name, and a call when the owner is global, captured by a
+        lambda or handed in as `mut` count as a change. Not seen: a change through another
+        name that existed before the loop."""
+        val root = rsf_loop_list_root_v1(list)
+        if root < 0:
+            return true
+        var reached_by_calls = self.global_symbol_ids.contains(root)
+        if self.mut_param_syms.contains(root) and rsf_bare_symbol_v1(list) == root:
+            reached_by_calls = true
+        for lambda_captures in self.lambda_capture_snapshot.values():
+            if lambda_captures.has(root):
+                reached_by_calls = true
+        if reached_by_calls and self.rsf_body_has_calls_v1(body):
+            return true
+        if rsf_place_root_local_v1(list) != root:
+            return rsf_mentioned_in_block_v1(body, root)
+        rsf_block_may_change_place_v1(body, list, root, {}, {}) or rsf_block_hands_out_place_v1(body, list)
 
     me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
         """Return destructured value-struct binding symbol IDs from leading
@@ -6140,6 +6172,8 @@ impl MirLowering:
         self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me emit_pending_struct_releases_for_return_v1():
+        for copied_list in self.loop_list_copies:
+            self.emit_array_buffer_free_v1(LocalId(id: copied_list))
         if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:
             return
         var fi = 0
