@@ -100,6 +100,9 @@ struct MirNamedCallPlanV1:
 fn assigned_expression_v1(kind: HirExprKind, span: Span) -> HirExpr:
     HirExpr(kind: kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false)
 
+fn optional_join_error_v1(reason: text) -> text:
+    "E-OPT-JOIN: untyped if/match binding joins nil / T / T? arms ambiguously ({reason}); annotate the binding as `T?`"
+
 fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
     """An array literal in a slot declared `[T]` stores its elements as `T`."""
     match declared.kind:
@@ -7490,9 +7493,13 @@ impl MirLowering:
         var payload_index = -1
         var payload_from_optional = false
         # The word of an `any` says itself whether it is `nil`: a present 3 stays 3.
-        if self.arms_are_list_words_or_nil_v1(arm_locals):
-            return dest
         var ambiguous = ""
+        if self.arms_are_list_words_or_nil_v1(arm_locals):
+            for arm in arm_locals:
+                if not self.local_is_list_element_word_v1(arm): ambiguous = "bare scalar or generic arm"
+            if ambiguous != "" and optional_join_strict_v1():
+                self.error_fatal(optional_join_error_v1(ambiguous), None)
+            return dest
         if self.find_local_hir_type(dest.id) == None:
             self.remember_merged_arm_identity(dest, arm_locals, false)
         var arm_i = 0
@@ -7538,7 +7545,7 @@ impl MirLowering:
             return dest
         if ambiguous != "":
             if optional_join_strict_v1():
-                self.error_fatal("E-OPT-JOIN: untyped if/match binding joins nil / T / T? arms ambiguously ({ambiguous}); annotate the binding as `T?`", None)
+                self.error_fatal(optional_join_error_v1(ambiguous), None)
             else:
                 self.advisory("W-JOIN-UNTYPED-WORD", "a present 3 reads as nil in this if or match ({ambiguous}); declare the type of the place (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", None)
             self.optional_join_word_slot(dest)
