@@ -16,14 +16,21 @@
 #   - .push(item) mutates the array in-place (O(1) amortized)
 #   - x = x + [item] creates a NEW array each time (O(n) per call → O(n²) in loop)
 #   - The patterns only match when LHS target == LHS of + (same variable)
+#   - For a plain name, sum_owner_scan.spl shows that nobody else holds the
+#     list; otherwise the sum stays, and `x += v` becomes `x = x + v`, because
+#     MIR extends a list in place for `+=`.
+#   A field or an element (`h.items = h.items + [v]`, `d[k] = d[k] + [v]`) is
+#   still extended in place: whoever holds that list as well sees it. That is
+#   the general sharing of lists, not repaired here
+#   (native_array_store_shares_source_2026-12-24).
 
 use compiler.frontend.core._AstExpr.accessors.{expr_get_span, expr_set_span}
 use compiler.frontend.core._AstExpr.nodes.{expr_owner_args, expr_owner_args_set, expr_owner_int, expr_owner_left, expr_owner_left_set, expr_owner_right, expr_owner_right_set, expr_owner_str, expr_owner_str_set, expr_owner_tag, expr_owner_tag_set}
 use compiler.frontend.core._AstExpr.nodes.{
     EXPR_ASSIGN, EXPR_BINARY, EXPR_ARRAY_LIT, EXPR_IDENT,
     EXPR_METHOD_CALL, EXPR_COMPOUND_ASSIGN, EXPR_INDEX,
-    EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_LIST_COMP,
-    expr_count
+    EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_LIST_COMP,
+    expr_binary, expr_count
 }
 use compiler.core.ast_stmt.{STMT_FOR, STMT_ASSIGN, STMT_EXPR, stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_set_expr, stmt_set_tag, stmt_count}
 use compiler.core.tokens.{TOK_PLUS}
@@ -31,7 +38,19 @@ use compiler.blocks.sugar_registry.{
     apply_sugar_rules_ast, has_ast_rewrite_rules, ast_rewrite_rule_generation
 }
 
+use compiler.frontend.desugar.sum_owner_scan.{SumOwnerScan}
+
 var _collection_desugar_rewrites: i64 = 0
+
+# The owner scan of the current file, made at its first sum on a plain name.
+var _sum_owner_scan: SumOwnerScan? = None
+
+fn sum_owner_scan() -> SumOwnerScan:
+    if _sum_owner_scan.is_none():
+        val scan = SumOwnerScan.empty()
+        scan.module()
+        _sum_owner_scan = Some(scan)
+    _sum_owner_scan.unwrap()
 
 fn collection_desugar_rewrite_count() -> i64:
     _collection_desugar_rewrites
@@ -47,6 +66,7 @@ pub fn desugar_collections(start_from: i64, stmt_start: i64) -> ():
     are processed.
     """
     _collection_desugar_rewrites = 0
+    _sum_owner_scan = None
     var i = start_from
     val count = expr_count()
     # Avoid scanning the whole registry for every arena node on the normal
@@ -95,8 +115,8 @@ pub fn desugar_collections(start_from: i64, stmt_start: i64) -> ():
     # Scan statement arena: STMT_FOR stores iterable in stmt_expr;
     # STMT_ASSIGN holds `name = rhs` plain identifier assignments.
     var j = stmt_start
-    val s_count = stmt_count()
-    while j < s_count:
+    # The owner scan can add statements while this loop runs.
+    while j < stmt_count():
         val stag = stmt_get_tag(j)
         if stag == STMT_FOR:
             try_rewrite_chars_iter_stmt(j)
@@ -107,6 +127,7 @@ pub fn desugar_collections(start_from: i64, stmt_start: i64) -> ():
 fn desugar_collections_static(start_from: i64, stmt_start: i64) -> ():
     """Built-in rewrites only, for targets that deliberately exclude plugins."""
     _collection_desugar_rewrites = 0
+    _sum_owner_scan = None
     var i = start_from
     val count = expr_count()
     while i < count:
@@ -119,8 +140,8 @@ fn desugar_collections_static(start_from: i64, stmt_start: i64) -> ():
             try_rewrite_chars_iter_expr(i)
         i = i + 1
     var j = stmt_start
-    val s_count = stmt_count()
-    while j < s_count:
+    # The owner scan can add statements while this loop runs.
+    while j < stmt_count():
         val stag = stmt_get_tag(j)
         if stag == STMT_FOR:
             try_rewrite_chars_iter_stmt(j)
@@ -178,6 +199,8 @@ fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: 
     if expr_owner_tag(rhs_right) == EXPR_ARRAY_LIT:
         val elements = expr_owner_args(rhs_right)
         if elements.len() == 1:
+            if expr_owner_tag(target) == EXPR_IDENT and not sum_owner_scan().in_place.contains(out_expr):
+                return
             expr_owner_tag_set(out_expr, EXPR_METHOD_CALL)
             expr_owner_left_set(out_expr, target)
             expr_owner_str_set(out_expr, "push")
@@ -202,7 +225,12 @@ fn try_rewrite_assign_stmt(s: i64) -> ():
     if body.len() < 1:
         return
     val value = body[0]
-    try_rewrite_assign_pair(stmt_get_expr(s), value, value, s)
+    val target = stmt_get_expr(s)
+    if target >= 0 and value >= 0 and expr_owner_tag(target) == EXPR_IDENT and expr_owner_tag(value) == EXPR_BINARY and expr_owner_right(value) >= 0 and expr_owner_tag(expr_owner_right(value)) == EXPR_ARRAY_LIT:
+        # The scan may put a copy before this statement; the assignment is then a later statement.
+        sum_owner_scan()
+        if stmt_get_tag(s) != STMT_ASSIGN: return
+    try_rewrite_assign_pair(target, value, value, s)
 
 # ============================================================================
 # Pattern C: x += [item] → x.push(item)
@@ -218,6 +246,13 @@ fn try_rewrite_compound_assign(e: i64) -> ():
     val value = expr_owner_right(e)
     if target < 0 or value < 0:
         return
+
+    if expr_owner_tag(target) == EXPR_IDENT and sum_right_side_may_be_list(value):
+        val scan = sum_owner_scan()
+        if scan.as_sum.contains(e) or (expr_owner_tag(value) == EXPR_ARRAY_LIT and not scan.in_place.contains(e)):
+            expr_owner_right_set(e, expr_binary(TOK_PLUS, target, value, expr_get_span(e)))
+            expr_owner_tag_set(e, EXPR_ASSIGN)
+            return
 
     if expr_owner_tag(value) == EXPR_ARRAY_LIT:
         val elements = expr_owner_args(value)
@@ -241,6 +276,11 @@ fn try_rewrite_compound_assign(e: i64) -> ():
     # lower_compound_combine classifies `+=` by operand type instead (array
     # extend in place, text concat, else arithmetic). Bug:
     # doc/08_tracking/bug/compound_plus_assign_call_rhs_rewritten_to_merge_2026-11-06.md
+
+fn sum_right_side_may_be_list(value: i64) -> bool:
+    """`n += 1` and `t += "a"` need no owner scan."""
+    val tag = expr_owner_tag(value)
+    tag == EXPR_ARRAY_LIT or tag == EXPR_IDENT or tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX or tag == EXPR_METHOD_CALL or tag == EXPR_CALL
 
 # ============================================================================
 # Pattern F: for x in s.chars() → for x in s
