@@ -47,6 +47,16 @@ only_overlays_blocked() {
   ! grep -Fq '[first-compile-error]' "$1"
 }
 
+# The build's exit code from its file. Anything but a number (a full disk
+# leaves the file empty) is a failure: `[ "" -ne 0 ] || ...` would pass it.
+read_exit_code() {
+  _code=$(cat "$1" 2>/dev/null) || _code=""
+  case "$_code" in
+    ''|*[!0-9]*) echo "[ledger-retry] the build left no exit code" >&2; echo 1 ;;
+    *) echo "$_code" ;;
+  esac
+}
+
 run_build() {
   _cache=$1; _log=$2; _max=$3; shift 3
   _run=1; _dropped_once=0
@@ -54,7 +64,7 @@ run_build() {
     _before=$(record_count "$_cache")
     rm -f "$_log" "$_log.rc"
     { _rc=0; "$@" 2>&1 || _rc=$?; echo "$_rc" > "$_log.rc"; } | tee "$_log"
-    _rc=$(cat "$_log.rc")
+    _rc=$(read_exit_code "$_log.rc")
     [ "$_rc" -ne 0 ] || return 0
     _after=$(record_count "$_cache")
     if [ "$_run" -ge "$_max" ]; then
@@ -108,6 +118,12 @@ E
     if [ "$_got" -eq "$2" ] && [ "$_runs" -eq "$3" ]; then echo "ok $1"; else
       echo "FAIL $1: rc=$_got want $2, runs=$_runs want $3"; _fail=1; fi
   }
+  # An exit code that could not be written (full disk) is never a success.
+  for _bad in "" "x" "0 0"; do
+    printf '%s' "$_bad" > "$_t/bad.rc"
+    if [ "$(read_exit_code "$_t/bad.rc" 2>/dev/null)" = 1 ]; then echo "ok lost exit code '$_bad'"; else
+      echo "FAIL lost exit code '$_bad'"; _fail=1; fi
+  done
   check ok 0 1        # success is untouched
   check full 0 3      # refusal, then blocked link, then success
   check stuck 1 1     # refusal without progress is not retried
