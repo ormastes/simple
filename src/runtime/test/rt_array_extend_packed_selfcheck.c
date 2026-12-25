@@ -13,6 +13,7 @@
 #include <string.h>
 
 extern int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count);
+extern int8_t rt_array_insert(int64_t array_value, int64_t index, int64_t value);
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line=%d check=%u\n", __LINE__, checks); return 1; } } while (0)
@@ -67,6 +68,22 @@ int main(void) {
     CHECK(rt_array_extend_i64(H(r), H(b), 2));
     CHECK(rt_array_len(r) == 4 && rt_array_get(r, 2) == 0x10 && rt_array_get(r, 3) == 0x78);
 
-    printf("PASS rt_array_extend_packed checks=%u u64_u64=1 self=1 u64_generic=1 generic_u64=1 bytes=1\n", checks);
+    /* A boxed u64 (2^63 or more) keeps its low byte, not one of its address;
+     * inline and signed wide integers and other values are stored as before. */
+    SplArray* n = rt_byte_array_new(1);
+    CHECK(n);
+    CHECK(rt_array_push(n, rt_value_u64(-1)));
+    CHECK(rt_array_push(n, rt_value_int(300)));
+    CHECK(rt_array_push(n, rt_value_int(((int64_t)1 << 61) + 3)));
+    CHECK(rt_array_get(n, 0) == 255 && rt_array_get(n, 1) == 44 && rt_array_get(n, 2) == 3);
+    CHECK(rt_array_set(n, 1, rt_value_u64(INT64_MIN + 5)));
+    CHECK(rt_array_insert(H(n), 0, rt_value_u64(INT64_MIN + 6)));
+    CHECK(rt_array_insert(H(n), 4, rt_value_u64(INT64_MIN + 7)));
+    CHECK(rt_array_get(n, 0) == 6 && rt_array_get(n, 1) == 255 && rt_array_get(n, 2) == 5);
+    CHECK(rt_array_get(n, 3) == 3 && rt_array_get(n, 4) == 7);
+    CHECK(rt_array_set(n, 0, rt_value_nil()));
+    CHECK(rt_array_get(n, 0) == (rt_value_nil() & 0xff));
+
+    printf("PASS rt_array_extend_packed checks=%u u64_u64=1 self=1 u64_generic=1 generic_u64=1 bytes=1 boxed_u64=1\n", checks);
     return 0;
 }

@@ -751,10 +751,20 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
     if (*arr).is_f64_packed() {
         return f64_store_bits(value);
     }
-    if slot_is_int_like(value) {
-        slot_word(value) as u64
-    } else {
-        value.as_int() as u64
+    int_store_word(value) as u64
+}
+
+/// The word an integer-packed array stores for `value`; a byte array keeps its
+/// low byte. `as_int` decodes every integer except a boxed u64 (2^63 or more),
+/// for which it gives bits of the box's address.
+#[inline]
+fn int_store_word(value: RuntimeValue) -> i64 {
+    if value.is_int() {
+        return value.as_int();
+    }
+    match value.as_heap_u64() {
+        Some(wide) => wide as i64,
+        None => value.as_int(),
     }
 }
 
@@ -2252,7 +2262,7 @@ pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeVa
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add(idx as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add(idx as usize) = int_store_word(value) as u8;
             return true;
         }
         if (*arr).is_u64_packed() {
@@ -3280,7 +3290,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
@@ -3380,14 +3390,7 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
                 }
             }
             for i in 0..n as usize {
-                let item = (*src_arr).element_at(i);
-                // The word of a boxed u64: its slot holds an address.
-                let stored = if (*dst_arr).is_byte_packed() {
-                    rt_typed_bytes_u8_push(dst, slot_word(item))
-                } else {
-                    rt_array_push_grow(dst, item)
-                };
-                if !stored {
+                if !rt_array_push_grow(dst, (*src_arr).element_at(i)) {
                     return false;
                 }
             }
@@ -3528,7 +3531,7 @@ pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue
             return false;
         }
         if (*arr).is_byte_packed() {
-            *((*arr).data as *mut u8).add((*arr).len as usize) = (value.as_int() & 0xff) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
             (*arr).len += 1;
             return true;
         }
