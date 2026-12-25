@@ -472,6 +472,8 @@ pub fn mir_expected_join_type_v1(expected: HirType?) -> HirType?:
                 return Some(found)
     None
 
+val JOIN_UNTYPED_WORD_TEXT = "the type of this arm is not known beside a float arm; declare the type of the place"
+
 fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     """Pick the more specific of two branch result types at a merge block.
 
@@ -7664,35 +7666,34 @@ impl MirLowering:
         self.builder.emit_const(result, MirConstValue.Int(0), MirType.i64())
         true
 
-    me word_beside_float_v1(arms: [LocalId], inferred_ty: MirType) -> text:
-        """What an integer word among `arms` is when the join is a float and the
-        word is no known number; "" otherwise. Converted as a number, an option
-        handle or a tagged word became 195783909835649.0."""
-        match inferred_ty.kind:
-            case MirTypeKind.F64 | MirTypeKind.F32: ()
-            case _: return ""
+    me check_float_join_words_v1(arms: [LocalId], inferred_ty: MirType):
+        """An i64 word that joins a float in a place without a type. A known
+        option, `T` or `any` is refused: converted as a number its handle or tag
+        became 195783909835649.0. A word of unknown type is converted as an
+        integer, wrong for a float whose type was lost, and counted."""
+        val shown = match inferred_ty.kind:
+            case MirTypeKind.F64: "`f64`"
+            case MirTypeKind.F32: "`f32`"
+            case _: return
         for arm in arms:
-            if val word = self.local_mir_type_of(arm):
-                if word.kind == MirTypeKind.I64 and not self.static_scalar_locals.contains(arm.id):
-                    if val known = self.find_local_hir_type(arm.id):
-                        match known.kind:
-                            case HirTypeKind.Int(_, _): ()
-                            case HirTypeKind.Any: return "`any`"
-                            case HirTypeKind.TypeParam(name, _): return "`{name}`"
-                            case HirTypeKind.Optional(inner): return "`{join_scalar_type_name_v1(inner)}?`"
-                            case _: return "a value that is no number"
-                    else:
-                        return "a value of unknown type"
-        ""
+            val is_word = if val word = self.local_mir_type_of(arm): word.kind == MirTypeKind.I64 else: false
+            if not is_word or self.static_scalar_locals.contains(arm.id): continue
+            if val known = self.find_local_hir_type(arm.id):
+                val refused = match known.kind:
+                    case HirTypeKind.Any: "`any`"
+                    case HirTypeKind.TypeParam(name, _): "`{name}`"
+                    case HirTypeKind.Optional(inner): "`{join_scalar_type_name_v1(inner)}?`"
+                    case _: ""
+                if refused != "": self.error_fatal(join_clash_text_v1(refused, shown), None)
+            elif optional_join_strict_v1():
+                self.error_fatal("W-JOIN-UNTYPED-WORD: {JOIN_UNTYPED_WORD_TEXT} (fn {self.mir_tag_probe_active_function})", None)
+            else:
+                self.advisory("W-JOIN-UNTYPED-WORD", "{JOIN_UNTYPED_WORD_TEXT} (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", None)
 
     me retype_join_slot_v1(result: LocalId, inferred_ty: MirType, result_slot_unit: bool, arms: [LocalId] = []):
         """Retype a value-join temp to the merged arm type while guaranteeing it
         can never transition to or from a payloadless (`Unit`/`Never`) slot."""
-        val word = self.word_beside_float_v1(arms, inferred_ty)
-        if word != "":
-            val shown = if inferred_ty.kind == MirTypeKind.F32: "`f32`" else: "`f64`"
-            self.error_fatal(join_clash_text_v1(word, shown), None)
-            return
+        self.check_float_join_words_v1(arms, inferred_ty)
         if result_slot_unit or mir_join_slot_is_payloadless(inferred_ty):
             return
         if val cur_ty = self.local_mir_type_of(result):
@@ -7959,7 +7960,7 @@ impl MirLowering:
                 if effective_expected == None:
                     if val narrow_lit_ty = mir_narrow_int_literal_join_v1(narrow_arm_types, narrow_arm_lit_has, narrow_arm_lit_vals):
                         inferred_ty = narrow_lit_ty
-                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit, merged_arm_locals)
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit, if effective_expected == None: merged_arm_locals else: [])
 
         var joined_result = result
         if effective_expected == None and else_ != None:
@@ -8255,7 +8256,7 @@ impl MirLowering:
                 if effective_expected == None:
                     if val narrow_lit_ty = mir_narrow_int_literal_join_v1(chain_narrow_types, chain_narrow_lit_has, chain_narrow_lit_vals):
                         inferred_ty = narrow_lit_ty
-                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit, merged_arm_locals)
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit, if effective_expected == None: merged_arm_locals else: [])
 
         var joined_result = result
         if effective_expected == None and chain_has_else:

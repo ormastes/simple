@@ -631,7 +631,7 @@ impl HirLowering:
             return instantiated_return
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
             return method_return
-        unknown
+        self.builtin_call_int_type_v1(source_kind, span)
 
     # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
     # `a.last()`, Error otherwise: these builtins carry no declared signature.
@@ -801,7 +801,56 @@ impl HirLowering:
         val known: HirType = self.binding_block_value_type(arm_kind, declared, span)
         if not binding_type_is_unknown(known):
             return known
+        val builtin: HirType = self.builtin_call_int_type_v1(arm_kind, span)
+        if not binding_type_is_unknown(builtin):
+            return builtin
         self.binding_generic_call_number_v1(arm_kind, known)
+
+    # `d.len()`, `s.chars().len()`, `xs.first().unwrap()`, `d.values()[0]`:
+    # the integer type of builtins without a declared signature, Error otherwise.
+    fn builtin_call_int_type_v1(kind: HirExprKind, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var element: HirType = unknown
+        match kind:
+            case HirExprKind.MethodCall(receiver, "len", args, _):
+                val counted = args.len() == 0 and self.builtin_container_v1(receiver, span)
+                return if counted: HirType(kind: HirTypeKind.Int(64, true), span: span) else: unknown
+            case HirExprKind.MethodCall(receiver, "unwrap", args, _):
+                if args.len() == 0:
+                    element = self.binding_optional_read_element(receiver.kind, span)
+            # `d.get(k) ?? 2`, `s.to_int() ?? 0`.
+            case HirExprKind.NullCoalesce(left, fallback):
+                var present: HirType = self.binding_coalesce_sized_payload(kind, span)
+                match left.kind:
+                    case HirExprKind.MethodCall(receiver, method, _, _):
+                        if ["to_int", "index_of", "last_index_of"].contains(method) and self.builtin_container_v1(receiver, span):
+                            present = HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case _: ()
+                if hir_is_plain_int_literal(fallback.kind) or hir_types_equal(self.join_arm_value_type_v1(fallback, span), present):
+                    element = present
+            case HirExprKind.Index(base, _):
+                match base.kind:
+                    case HirExprKind.MethodCall(owner, "values", args, _):
+                        val owner_type: HirType = if owner.has_type_: owner.type_ else: self.binding_kind_type(owner.kind, span)
+                        match owner_type.kind:
+                            case HirTypeKind.Dict(_, value): element = value
+                            case _: ()
+                    case _: ()
+            case _: ()
+        match element.kind:
+            case HirTypeKind.Int(_, _): element
+            case _: unknown
+
+    # A text, array or dictionary, or the list a builtin makes of one.
+    fn builtin_container_v1(value: HirExpr, span: Span) -> bool:
+        val value_type: HirType = if value.has_type_: value.type_ else: self.binding_kind_type(value.kind, span)
+        match value_type.kind:
+            case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): return true
+            case _: ()
+        match value.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                ["keys", "values", "chars", "bytes", "split", "lines"].contains(method) and self.builtin_container_v1(receiver, span)
+            case _: false
 
     # The number type a generic call's arguments bind `T` to, `known` otherwise.
     fn binding_generic_call_number_v1(arm_kind: HirExprKind, known: HirType) -> HirType:
@@ -1101,6 +1150,14 @@ impl HirLowering:
                 if hir_value_is_number_literal_v1(left): return right_type
                 return if hir_types_equal(left_type, right_type): left_type else: known
             case HirExprKind.Unary(HirUnaryOp.Neg, operand): return self.join_arm_value_type_v1(operand, span)
+            # `Mark(on: c)` of a record without type parameters.
+            case HirExprKind.Call(callee, _, type_args):
+                val owner = _hir_expr_symbol_or_invalid(callee.kind)
+                if type_args.len() == 0 and owner.is_valid():
+                    if val info = self.symbols.get_symbol_raw(owner.id):
+                        val is_record = info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class
+                        if is_record and info.generic_param_count == 0 and self.owner_type_param_names_raw(owner.id).len() == 0:
+                            return HirType(kind: HirTypeKind.Named(owner, []), span: span)
             case _: ()
         val is_bool = match value.kind:
             case HirExprKind.Unary(HirUnaryOp.Not, _): true
@@ -1189,6 +1246,16 @@ impl HirLowering:
         # 4 in an arm of an `f64?` is 4.0.
         hir_float_slot_literal_v1(HirExpr(kind: kind, has_type_: true, type_: joined, span: span), joined)
 
+    # The written name of a scalar, text, record or enum type, "" otherwise.
+    fn join_arm_type_name_v1(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class or info.kind == SymbolKind.Enum:
+                        return info.name
+                ""
+            case _: join_scalar_type_name_v1(type_)
+
     # `val m = if c: x.? else: 0.5` with `x: i64?`: the arms have no common
     # type. Compiled, the option was converted as if it were the number.
     # A number literal fits an arm of any number type, but 0.5 no integer.
@@ -1212,7 +1279,7 @@ impl HirLowering:
                     mark = "?"
                     optional_arms = optional_arms + 1
                 case _: ()
-            val name = join_scalar_type_name_v1(arm_type)
+            val name = self.join_arm_type_name_v1(arm_type)
             if name == "": continue
             if hir_value_is_number_literal_v1(block.value):
                 if literal != "f64": literal = name
@@ -1223,7 +1290,7 @@ impl HirLowering:
             elif first != name and clash == "":
                 clash = "`{name}{mark}`"
         if clash == "" and literal != "" and first != "":
-            val number_fits = first.starts_with("f") or (literal != "f64" and first != "text" and first != "bool" and first != "char")
+            val number_fits = ["f32", "f64"].contains(first) or (literal != "f64" and ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"].contains(first))
             if not number_fits: clash = "`{literal}`"
         if optional_arms == 0 or clash == "": return
         self.error(join_clash_text_v1(first_shown, clash), span)
@@ -3804,6 +3871,13 @@ impl HirLowering:
                                                 for_iter = HirExpr(kind: hir_iter.kind, has_type_: true, type_: iterable_type, span: hir_iter.span)
                                         case _: ()
                                 case _: ()
+                    match hir_iter.kind:
+                        case HirExprKind.Range(range_start, range_end, _, _):
+                            if val first = range_start:
+                                if val last = range_end:
+                                    if element_type.is_none() and self.binding_is_i64_v1(first) and self.binding_is_i64_v1(last):
+                                        element_type = Some(HirType(kind: HirTypeKind.Int(64, true), span: s.span))
+                        case _: ()
                     val symbol = self.symbols.define(var_, SymbolKind.Variable, element_type, s.span, Visibility.Private, false, nil)
                     val hir_body = self.discarded_block_v1(self.lower_hir_block(body))
                     HirExprKind.For(symbol, for_iter, hir_body, None)
