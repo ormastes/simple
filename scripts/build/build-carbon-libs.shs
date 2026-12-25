@@ -519,6 +519,7 @@ _hash_file_list_layers() {
                 in_ord_fn = 0; ord_indent = -1
                 in_spec_blk = 0; spec_indent = -1
                 in_layout_blk = 0; layout_indent = -1
+                in_sig_cont = 0; sig_indent = -1; sig_is_gi = 0; sig_keep_iface = 0; sig_keep_spec = 0
                 pending_spec = 0; pending_effect = 0
                 iface_cnt = 0; spec_cnt = 0
                 iface_buf = "simple/prebuilt-iface/v1"
@@ -531,6 +532,19 @@ _hash_file_list_layers() {
                     if (t == "") continue
                     ind = lindent(clean)
 
+                    if (in_sig_cont) {
+                        if (ind > sig_indent || t ~ /^\)/) {
+                            if (sig_keep_iface) add_iface("fn-sig-cont:" t)
+                            if (sig_keep_spec) add_spec("spec-fn-sig-cont:" t)
+                            if (t ~ /:$/) {
+                                in_sig_cont = 0
+                                if (sig_is_gi) { in_spec_blk = 1; spec_indent = sig_indent }
+                                else { in_ord_fn = 1; ord_indent = sig_indent }
+                            }
+                            continue
+                        }
+                        in_sig_cont = 0
+                    }
                     if (in_spec_blk) {
                         if (ind > spec_indent) {
                             add_spec("spec-body:" t)
@@ -553,8 +567,11 @@ _hash_file_list_layers() {
                                 if (is_gi) {
                                     add_spec("spec-member-fn:" t)
                                     if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                                    else { in_sig_cont = 1; sig_indent = ind; sig_is_gi = 1; sig_keep_iface = 1; sig_keep_spec = 1 }
                                 } else if (t ~ /:$/) {
                                     in_ord_fn = 1; ord_indent = ind
+                                } else {
+                                    in_sig_cont = 1; sig_indent = ind; sig_is_gi = 0; sig_keep_iface = 1; sig_keep_spec = 0
                                 }
                             } else {
                                 add_iface("layout:" t)
@@ -594,6 +611,9 @@ _hash_file_list_layers() {
                         if (t ~ /:$/) {
                             if (is_spec) { in_spec_blk = 1; spec_indent = ind }
                             else { in_ord_fn = 1; ord_indent = ind }
+                        } else {
+                            in_sig_cont = 1; sig_indent = ind; sig_is_gi = is_spec
+                            sig_keep_iface = keep_iface; sig_keep_spec = (is_spec || pending_effect)
                         }
                         pending_spec = 0; pending_effect = 0
                         continue
@@ -1920,7 +1940,69 @@ EOF
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-v1.dll' || fail_verdict "selftest(10c) missing Windows DLL name: $_swin"
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-1.0.0-x86_64-pc-windows-msvc-generic.lib' || fail_verdict "selftest(10c) missing Windows .lib import_lib: $_swin"
 
-    pass_verdict "all $_st_cases carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
+    # 11. Multi-line method signature body edit must NOT trigger VERSION_BUMP_REQUIRED,
+    #     while a parameter change in a multi-line signature MUST still trigger VERSION_BUMP_REQUIRED.
+    _st_cases=$((_st_cases + 1))
+    _ml="$_t/multiline-repo"
+    mkdir -p "$_ml/config/build" "$_ml/src/lib/common"
+    git -C "$_ml" init -q
+    git -C "$_ml" config user.name "selftest"
+    git -C "$_ml" config user.email "selftest@invalid"
+    cat > "$_ml/config/build/carbon_lib_packs.sdn" <<'EOF'
+schema: "simple.carbon-lib-packs/v1"
+
+lib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|
+    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none
+EOF
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64
+    ) -> i64:
+        val sum = a + b
+        sum
+EOF
+    git -C "$_ml" add -A
+    git -C "$_ml" commit -q -m "add multiline method"
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64
+    ) -> i64:
+        val sum = a + b + 1
+        sum * 2
+EOF
+    _ml_body=$(sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1)
+    _ml_body_rc=$?
+    [ "$_ml_body_rc" -eq 0 ] || fail_verdict "selftest(11a) multiline method body edit wrongly asked for version bump: $_ml_body"
+    printf '%s\n' "$_ml_body" | grep -q 'body-changed-relink-consumers' || fail_verdict "selftest(11a) expected body-changed-relink-consumers: $_ml_body"
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64,
+        c: i64
+    ) -> i64:
+        val sum = a + b + c
+        sum
+EOF
+    if _ml_sig=$(sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1); then
+        fail_verdict "selftest(11b) multiline method signature edit failed to trigger VERSION_BUMP_REQUIRED: $_ml_sig"
+    fi
+    printf '%s\n' "$_ml_sig" | grep -q 'VERSION_BUMP_REQUIRED' || fail_verdict "selftest(11b) expected VERSION_BUMP_REQUIRED: $_ml_sig"
+
+    pass_verdict "all $_st_cases carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal, 3-OS naming & multiline method signatures)"
 }
 
 while [ $# -gt 0 ]; do
