@@ -2030,7 +2030,25 @@ impl MirLowering:
                             if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
                                 return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: right.span))
                         case _: ()
+            elif self.hir_type_is_collection_v1(left_inner):
+                # A list or dictionary: `Some([9])` has no recorded type, so its form decides.
+                # Bug: native_coalesce_some_list_default_reads_empty_2026-12-26
+                if self.enum_payload_is_builtin_none(right) or hir_is_some_call_v1(right):
+                    return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: right.span))
+                if val right_type = self.null_coalesce_expr_optional_type_v1(right):
+                    match right_type.kind:
+                        case HirTypeKind.Optional(right_inner):
+                            if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
+                                return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: right.span))
+                        case _: ()
         None
+
+    # reason: a yes-or-no question about a type
+    @allow(primitive_api)
+    fn hir_type_is_collection_v1(type_: HirType) -> bool:
+        match type_.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): true
+            case _: false
 
     me null_coalesce_default_owner_type(right: HirExpr) -> HirType?:
         """Resolved class/struct/enum type of the `??` default operand, used as
@@ -12702,6 +12720,7 @@ impl MirLowering:
                 # the outer `?? 9` returned `9` instead of `3`.
                 # bug=native_coalesce_chain_reads_payload_three_as_nil_2026-12-23
                 var coalesce_keep_optional_handle = false
+                var coalesce_of_collection = false
                 if val opt_merge = coalesce_optional_fallback:
                     match opt_merge.kind:
                         case HirTypeKind.Optional(merge_inner):
@@ -12710,6 +12729,13 @@ impl MirLowering:
                                     coalesce_keep_optional_handle = true
                                     result_type = MirType.i64()
                                     coalesce_missing_type = true
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                                    coalesce_keep_optional_handle = true
+                                    coalesce_of_collection = true
+                                    result_type = MirType.i64()
+                                    coalesce_missing_type = true
+                                    coalesce_array_type = None
+                                    coalesce_dict_type = None
                                 case _: ()
                         case _: ()
                 var nc_inner_opt = self.option_inner_hir_type_for_local(left, left_local)
@@ -12941,6 +12967,8 @@ impl MirLowering:
                             left_value = self.tag_enum_construct_result(s_res ?? LocalId(id: 0))
                         elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                             left_value = self.normalize_flat_rv_optional_handle(left_local, opt_merge)
+                        elif coalesce_of_collection and not self.option_value_locals.contains(left_local.id):
+                            left_value = self.normalize_option_handle(left_local, opt_merge)
                         else:
                             left_value = left_local
                 elif nc_presence_bit < 0:
@@ -13072,6 +13100,8 @@ impl MirLowering:
                                 right_value = r_boxed
                             elif self.is_runtime_value_local(right_local.id) and not self.option_value_locals.contains(right_local.id):
                                 right_value = self.normalize_flat_rv_optional_handle(right_local, opt_merge)
+                            elif coalesce_of_collection and not self.option_value_locals.contains(right_local.id):
+                                right_value = self.normalize_option_handle(right_local, opt_merge)
                             else:
                                 right_value = right_local
                     else:
@@ -13107,9 +13137,9 @@ impl MirLowering:
                 val left_is_decoded_presence = nc_presence_bit >= 0 and not self.option_value_locals.contains(left_value.id) and not self.runtime_array_locals.contains(left_value.id) and not self.runtime_dict_locals.contains(left_value.id) and not self.local_is_erased_type_param_option_v1(left_local) and coalesce_optional_fallback == None
                 if (not left_is_decoded_presence and self.is_runtime_value_local(left_value.id)) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
                     self.mark_runtime_value_local(result_local.id)
-                if self.runtime_array_locals.contains(left_value.id) or (not right_terminated and self.runtime_array_locals.contains(right_value.id)):
+                if not coalesce_of_collection and (self.runtime_array_locals.contains(left_value.id) or (not right_terminated and self.runtime_array_locals.contains(right_value.id))):
                     self.runtime_array_locals[result_local.id] = true
-                if self.runtime_dict_locals.contains(left_value.id) or (not right_terminated and self.runtime_dict_locals.contains(right_value.id)):
+                if not coalesce_of_collection and (self.runtime_dict_locals.contains(left_value.id) or (not right_terminated and self.runtime_dict_locals.contains(right_value.id))):
                     self.runtime_dict_locals[result_local.id] = true
                 if val array_type = coalesce_array_type:
                     self.runtime_array_locals[result_local.id] = true
@@ -13525,6 +13555,12 @@ impl MirLowering:
                             self.exists_collection_locals[result_local.id] = true
                             val optional_tuple = HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
                             self.remember_local_hir_type(result_local.id, optional_tuple, 0, 0)
+                        case HirTypeKind.Dict(_, _):
+                            # `val t = opt ?? Some({..})` has no expression type: without
+                            # this `v.get(k)` on the `if val v = t` binder is unresolved.
+                            if expr.implicit_option_binding and not expr_value.has_type_:
+                                self.runtime_dict_locals[result_local.id] = true
+                                self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                         case HirTypeKind.Optional(_):
                             self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.option_value_locals[result_local.id] = true
