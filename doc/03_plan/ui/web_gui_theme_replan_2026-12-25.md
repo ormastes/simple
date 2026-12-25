@@ -6,7 +6,8 @@ new Linux x86_64 host. Every point was checked against `release/1.0.0` first. Th
 ## The unlanded work is not on GitHub
 
 None of the 28 branches named in the web handover is on a remote of simple, simple-browser or simple-os. 71 commits named in the two
-handovers are not in a clone after a fetch of all branches, and GitHub does not know the 22 of them it was asked for. They exist only on the old Windows host.
+handovers are not in a clone after a fetch of all branches, and GitHub does not know the 22 of them it was asked for. By the handovers they are on the old Windows
+host.
 Until someone with that host does the following, these lanes cannot go on:
 
 1. Push the `work/*` branches of the `C:/dev/wt-*` worktrees, for all three repositories.
@@ -23,7 +24,7 @@ Do not write these lanes again from the descriptions; most are large and partly 
 | `css_liquid_theme_e2e_spec` red (4 issues in the aqua shape file) | Fixed in #20670 |
 | `web_wm_modern_shell` red, no fault record | Recorded in #20670. 699 single checks fail, not 61. The four new themes have no rules for the launcher, dock, HUD and quality surfaces. |
 | Stack overflow through `_SIMPLE_STACK_SET` | Confirmed by reading, recorded in #20670. The fix needs a Windows host. |
-| `check-text-len-unit-mix.shs`, three points | Two were real and are fixed on `work/rel100-text-len-gate-imports-20261225`: imports with an empty path segment, and CRLF. The empty file after a failed `git show` causes no wrong result and saves repeated git calls; it stays. |
+| `check-text-len-unit-mix.shs`, three points | Two were real and are fixed in #20675: imports with an empty path segment, and CRLF. The empty file after a failed `git show` causes no wrong result and saves repeated git calls; it stays. |
 | simple-browser `subresource-pump-end` | Does not occur on main `00b7629`: `browser_shell_page_interaction` 4 of 4, `browser_navigation_bookmark` 11 of 11, `browser_subresource_pump` 8 of 8. The likely cause was an older compiler that let `break` inside a `match` value return nil. Check the old branch against this before landing it. |
 
 A pull request number says where the change is, not that it is merged; see the pull request.
@@ -38,14 +39,18 @@ A pull request number says where the change is, not that it is merged; see the p
 ## Order once the branches arrive
 
 1. Web: session isolation, window restore, painter, UI single owner, UI changelog, observers, CPU text, then the rest.
-2. Theme: solve the two animation engines conflict first, then renderer, caret, glass, layout, host window manager.
-3. The painter and the theme renderer change the same files (`browser_engine/`, `draw_ir_adv.spl`). Land one, then rebase the other.
+2. Theme: solve the two animation engines conflict first, then caret, renderer, glass, layout, host window
+   manager. Caret must be in before the renderer lands.
+3. By the files the handovers name, the theme renderer meets the painter in `browser_engine/` and the CPU text lane in
+   `draw_ir_adv.spl`. Land one, then rebase the other.
 4. `e321d344f8e` also makes the entry function public. Expect a one-line conflict with #20672; keep the `@allow` line.
 
 ## Target branches
 
 simple: `release/1.0.0`. simple-browser and simple-os: `main`, as the ownership policy and the handover say. simple-os has no
-`release/1.0.0`. The one in simple-browser is a snapshot of 2026-12-20, 63 commits behind `main`.
+`release/1.0.0`. The one in simple-browser is from 2026-12-20: 63 commits behind `main` and one ahead. One
+exception: the theme work may change `src/os`, `examples/09_embedded/simple_os` and `src/app/browser` in simple, with the
+`Allow-Frozen-Legacy-Update` trailer and a forward port.
 
 ## Decisions for the owner
 
