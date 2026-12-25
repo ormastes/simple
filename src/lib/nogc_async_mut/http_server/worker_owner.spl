@@ -62,7 +62,7 @@ use std.http_server.response.{
 }
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.error.{HttpServerError}
-use std.common.net.http_core.{path_is_safe}
+use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
@@ -427,9 +427,11 @@ pub class Worker:
             PhaseResult.Respond(status, reason, headers, body):
                 val resp = build_phase_response(status, reason, headers, body)
                 self.send_response(fd, resp, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Error(status, msg):
                 self.send_error(fd, status, msg, now)
+                self.pipeline.run_log_phase(request, self.config)
                 return
             PhaseResult.Continue:
                 val phase_allowed = true
@@ -478,7 +480,7 @@ pub class Worker:
         val path = request.path
         # AC-3 defence in depth: never build a filesystem path from an unsafe
         # request path, even if a caller bypassed the router guard.
-        if not path_is_safe(path):
+        if request_path_refusal(path) != "":
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad

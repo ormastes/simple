@@ -1204,6 +1204,10 @@ impl<'a> Parser<'a> {
 
     /// Parse a trailing block lambda: \params: body
     pub(crate) fn parse_trailing_lambda(&mut self) -> Result<Expr, ParseError> {
+        self.in_name_scope(Self::parse_trailing_lambda_inner)
+    }
+
+    fn parse_trailing_lambda_inner(&mut self) -> Result<Expr, ParseError> {
         self.expect(&TokenKind::Backslash)?;
         let (params, capture_all) = self.parse_lambda_params()?;
         self.expect(&TokenKind::Colon)?;
@@ -1288,6 +1292,7 @@ impl<'a> Parser<'a> {
             params.push(LambdaParam { name, ty: None });
             self.parse_remaining_lambda_params(&mut params, false)?;
         }
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
         Ok((params, capture_all))
     }
 
@@ -1323,6 +1328,7 @@ impl<'a> Parser<'a> {
             params.push(LambdaParam { name, ty });
             self.parse_remaining_lambda_params(&mut params, true)?;
         }
+        self.skip_is_name |= params.iter().any(|p| p.name == "skip");
         Ok(params)
     }
 

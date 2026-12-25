@@ -25,9 +25,12 @@
 #        conflict-markers     check-no-conflict-markers-push.shs <live>..<m>
 #                             (every file the merge changes against the live
 #                             tip, a superset of the files both sides changed)
-#        sdn-seals            check-sdn-crc32-sealed.shs --rev <m> (all seals)
+#        sdn-seals            check-sdn-crc32-sealed.shs --range <live>..<m>
+#                             (drift already on the live tip is a NOTE)
 #        todo-db-ids          check-todo-db-ids.shs on <m>'s todo_db.sdn
 #        todo-seal-count      check-todo-seal-sidecar-count.shs --rev <m>
+#                             (only when the merge changes todo_db.sdn or a
+#                             seal beside it, the same scope as the seal step)
 #        bug-records          check-bug-records-not-truncated.shs <live> <m>
 #                             (only when the merge modifies or deletes a bug
 #                             record, the same scope as the seal step)
@@ -541,14 +544,17 @@ validate_round() {
     # a merge that modifies or deletes no bug record.
     vr_bugs=$(git diff --no-renames --diff-filter=MDT --name-only "$RV_LIVE" "$RV_MERGE" -- ':(top,glob)doc/08_tracking/bug/**/*.md') ||
         refuse "could not list the bug records the merge changes"
+    # A second seal that is already on the live tip is not this PR's fault.
+    vr_todo=$(git diff --no-renames --name-only "$RV_LIVE" "$RV_MERGE" -- ':(top)doc/08_tracking/todo/todo_db.sdn' ':(top,glob)doc/08_tracking/todo/**/*.csm') ||
+        refuse "could not list the todo seals the merge changes"
     say "  merge $RV_MERGE (tree $RV_TREE) built; elapsed:$vr_laps"
     vr_range="$RV_LIVE..$RV_MERGE"
     : > "$WORK/gate.pids"
     start_gate conflict-tree sh "$vr_c/check-no-conflict-tree-push.shs" "$vr_range"
     start_gate conflict-markers sh "$vr_c/check-no-conflict-markers-push.shs" "$vr_range"
-    start_gate sdn-seals sh "$vr_c/check-sdn-crc32-sealed.shs" --root "$vr_g" --rev "$RV_MERGE"
+    start_gate sdn-seals sh "$vr_c/check-sdn-crc32-sealed.shs" --root "$vr_g" --range "$vr_range"
     start_gate todo-db-ids sh "$vr_c/check-todo-db-ids.shs" "$WORK/todo_db.sdn"
-    start_gate todo-seal-count sh "$vr_c/check-todo-seal-sidecar-count.shs" --rev "$RV_MERGE"
+    [ -z "$vr_todo" ] || start_gate todo-seal-count sh "$vr_c/check-todo-seal-sidecar-count.shs" --rev "$RV_MERGE"
     vr_bug_gate=0
     if [ -n "$vr_bugs" ]; then
         vr_bug_gate=1
@@ -561,6 +567,7 @@ validate_round() {
     start_gate tier-rows tier_rows "$vr_g" "$WORK/tier.manifest" "$WORK/tier.results"
     wait_gates
     [ "$vr_bug_gate" -eq 1 ] || say "  gate bug-records: not applicable, the merge modifies or deletes no bug record"
+    [ -n "$vr_todo" ] || say "  gate todo-seal-count: not applicable, the merge changes neither todo_db.sdn nor a seal beside it"
     drop_worktree
     rm -f "$WORK/gates.index"
 }
@@ -632,10 +639,21 @@ ST_TIER="tier-range-row.shs tier-ref-row.shs"
 st_git() { git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"; }
 
 # st_fixture <dir>: origin.git with release/fixture, a peer clone to move it,
-# and a work clone holding base + PR head + the candidate merge.
+# and a work clone holding base + PR head + the candidate merge. Built once, then
+# copied: about 45 cases start from it, always at the same path (the remote URL).
 st_fixture() {
+    rm -rf "$1"
+    if [ -d "$st_root/template" ]; then
+        cp -pR "$st_root/template" "$1" || return 1
+        ST_BASE=$ST_T_BASE ST_HEAD=$ST_T_HEAD ST_CAND=$ST_T_CAND
+        return 0
+    fi
+    st_build "$1" && cp -pR "$1" "$st_root/template" || return 1
+    ST_T_BASE=$ST_BASE ST_T_HEAD=$ST_HEAD ST_T_CAND=$ST_CAND
+}
+
+st_build() {
     st_d=$1
-    rm -rf "$st_d"
     mkdir -p "$st_d" || return 1
     git init -q --bare "$st_d/origin.git" || return 1
     git -C "$st_d/origin.git" config uploadpack.allowFilter true
@@ -738,7 +756,7 @@ ROWS
                 echo "    $st_n, local, false, tree, \"$st_c\", fast-gates, -, \"fixture\""
             done
         } > config/check/must_check_gates.sdn
-        printf 'todos |id, status|\n    1, open\n' > doc/08_tracking/todo/todo_db.sdn
+        printf 'todos |id, status|\n    1, open\n    2, open\n    3, open\n' > doc/08_tracking/todo/todo_db.sdn
         printf 'record\nline two\n' > doc/08_tracking/bug/rec.md
         printf 'one\ntwo\nthree\n' > src/a.txt
         printf 'base\n' > src/b.txt
@@ -746,6 +764,7 @@ ROWS
             git push -q origin release/fixture &&
             git checkout -q -b pr && printf 'one\ntwo\nthree\nfour\n' > src/a.txt &&
             printf 'record\nline two\nline three\n' > doc/08_tracking/bug/rec.md &&
+            printf 'todos |id, status|\n    1, done\n    2, open\n    3, open\n' > doc/08_tracking/todo/todo_db.sdn &&
             st_git commit -qam 'pr change' && git push -q origin pr && git checkout -q release/fixture
     ) || return 1
     st_candidate "$st_d" && git clone -q --branch cand "file://$st_d/origin.git" "$st_d/work" 2>/dev/null
@@ -935,6 +954,13 @@ selftest() {
         fi
     done
 
+    # 8b. a todo seal fault already on the live tip does not stop a PR that
+    #     leaves the todo database and its seals alone.
+    st_fixture "$d" && st_pr_add "$d" 'git checkout -q release/fixture -- doc/08_tracking/todo' &&
+        st_move "$d" trip 'mkdir -p trip && echo x > trip/check-todo-seal-sidecar-count.shs' || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "todo seal count is not run for a PR that leaves the todo files alone" "$d" "$rc" 0 "gate todo-seal-count: not applicable" "passed 10 gate(s) in round 1"
+
     # 9. a gate program missing from the live base.
     st_fixture "$d" && st_move "$d" drop 'git rm -q scripts/check/check-tree-size-push.shs' || return 1
     st_run "$d" "$d/work"; rc=$?
@@ -995,7 +1021,7 @@ selftest() {
         # Control: an unrelated move passes through the real seal checker.
         st_move "$d" unrelated 'echo other > src/c.txt' || return 1
         st_run "$d" "$d/work"; rc=$?
-        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" "passed 11 gate(s) in round 1"
+        st_expect "real seal checker, $st_kind seals, unrelated move" "$d" "$rc" 0 "PASS — 1 sealed .sdn file(s) checked at" ", 1 in range), 0 stale" "passed 10 gate(s) in round 1"
         # The release line reseals the same record.
         (
             cd "$d/peer" || exit 1
