@@ -3228,8 +3228,9 @@ impl MirLowering:
                 b_op.emit(MirInst(kind: MirInstKind.StoreGlobal(global_symbol, mir_operand_copy(result)), span: Some(span)))
                 self.builder = b_op
             else:
+                val stored = self.module_slot_value_v1(value_local, self.module_value_type_v1(symbol_id, span))
                 var b_store = self.builder
-                b_store.emit(MirInst(kind: MirInstKind.StoreGlobal(global_symbol, mir_operand_copy(value_local)), span: Some(span)))
+                b_store.emit(MirInst(kind: MirInstKind.StoreGlobal(global_symbol, mir_operand_copy(stored)), span: Some(span)))
                 self.builder = b_store
         else:
             val local = self.find_local(symbol_id)
@@ -4627,9 +4628,21 @@ impl MirLowering:
         self.outside_function_body = true
         val typed: HirExpr = if self.slot_holds_function_v1(declared): self.int_slot_value_v1(value, declared) else: value
         # `val G = if c: K else: nil` is a `T?` whose arms make the option.
-        val lowered = if hir_type_is_scalar_option_v1(declared): self.lower_expr_for_slot(typed, declared) else: self.lower_expr(typed)
+        val plain = if hir_type_is_scalar_option_v1(declared): self.lower_expr_for_slot(typed, declared) else: self.lower_expr(typed)
+        val lowered = self.module_slot_value_v1(plain, declared)
         self.outside_function_body = caller
         lowered
+
+    me module_slot_value_v1(value: LocalId, declared: HirType) -> LocalId:
+        """`value` as a module binding of type `declared` stores it: a plain 3
+        in an `i64?` becomes the option, the tagged word of a generic result in
+        an `f64` becomes the number.
+        Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25"""
+        if hir_type_is_scalar_option_v1(declared): return self.ensure_option_handle(value, declared)
+        if hir_type_is_plain_scalar(declared):
+            if val known = self.find_local_hir_type(value.id):
+                if self.local_needs_erased_decode(value.id, known): return self.decode_runtime_value(value, self.lower_type(declared))
+        value
 
     fn module_value_type_v1(symbol_id: i64, span: Span) -> HirType:
         """The type of a module value, for the lambdas in its initializer; Error
