@@ -6,6 +6,8 @@
 # path that tears a socket down only after its pending async job is revoked.
 use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.nogc_async_mut.io.tcp_backend.{tcp_backend_close}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch}
+use std.http_server.response.{build_error}
 use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig}
 export use std.nogc_async_mut.http_server.worker_owner.{Worker, WorkerResourceSnapshot}
 export use std.http_server.worker_wire.{build_gcm_explicit_nonce_hex, build_aead_aad_hex}
@@ -94,6 +96,37 @@ impl Worker:
             return
         self.submit_async_handler(fd, job_id, inbox_id)
 
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd and stream_id matching H1 sibling methods
+    pub(package) me submit_h2_async_location(fd: i64, stream_id: i64,
+                                             location: LocationConfig,
+                                             request: HttpRequestData) -> bool:
+        """Hand a matched HTTP/2 async location to the typed job registry.
+
+        Binds (fd, stream_id) in h2_async_dispatch so multiplexed streams
+        deliver their answers independently. Rejects duplicate stream
+        submissions or submitter refusal cleanly.
+        """
+        self.async_job_seq = self.async_job_seq + 1
+        val job_id = self.async_job_seq
+        if not self.h2_async_dispatch.register(job_id, fd, stream_id, request):
+            return false
+        val inbox_id = self.async_inbox.id()
+        val accepted = self.handler_registry.submit_async(
+            location.handler_type, job_id, inbox_id, request, location)
+        if not accepted:
+            self.h2_async_dispatch.remove(job_id)
+            self.async_response_by_job.remove(job_id)
+            return false
+        true
+
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd matching cancel_async_handler
+    pub(package) me cancel_h2_async_handlers(fd: i64) -> i64:
+        """Revoke all pending HTTP/2 async handler jobs for a closing fd."""
+        val removed = self.h2_async_dispatch.remove_connection(fd)
+        for entry in removed:
+            self.async_response_by_job.remove(entry.job_id)
+        removed.len()
+
     pub(package) me deliver_async_completion(job_id: i64, now: i64):
         """Deliver a completion signal announced on the worker inbox.
 
@@ -101,6 +134,17 @@ impl Worker:
         and their stale signals are dropped. A completed job without a
         parked response fails closed on the still-open connection.
         """
+        if self.h2_async_dispatch.contains(job_id):
+            val entry_opt = self.h2_async_dispatch.remove(job_id)
+            val response = if self.async_response_by_job.contains_key(job_id):
+                val parked = self.async_response_by_job[job_id]
+                self.async_response_by_job.remove(job_id)
+                parked
+            else:
+                build_error(503, "Async handler service unavailable")
+            if val entry = entry_opt:
+                self.deliver_h2_async_response(entry.connection_id, entry.stream_id, entry.request, response, now)
+            return
         if not self.async_fd_by_job.contains_key(job_id):
             return
         val fd = self.async_fd_by_job[job_id]
@@ -166,4 +210,5 @@ impl Worker:
         self.async_channel_by_fd = {}
         self.async_fd_by_job = {}
         self.async_response_by_job = {}
+        self.h2_async_dispatch = H2AsyncDispatch.create()
         self.active_count = 0

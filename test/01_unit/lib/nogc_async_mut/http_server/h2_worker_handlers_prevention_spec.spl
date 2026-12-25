@@ -1,0 +1,182 @@
+"""Prevention spec for http2_runs_no_handlers_2026-12-23.
+
+Verifies HTTP/2 dynamic handler dispatch parity with HTTP/1.1:
+- multiplexed static, sync dynamic, and async dynamic streams on one connection
+- unregistered dynamic handler returns 501 (not 404)
+- rejected async submission fails closed with 503 while sibling streams succeed
+- log phase runs once per decoded stream across sync, async, and error paths
+- connection close cancels pending H2 async jobs so stale completions drop cleanly
+"""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{
+    HttpRequestData, HttpResponseData, LocationConfig, Phase, PhaseResult,
+    default_response_data, default_server_config
+}
+use std.http_server.worker.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ROOT = "build/test-artifacts/h2_worker_handlers_prevention"
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+
+class H2PrevState:
+    jobs: [i64]
+    logged: [text]
+
+var _h2_prev_state = H2PrevState(jobs: [], logged: [])
+
+fn h2_prev_request(stream_id: i64, path: text) -> [i64]:
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    [0, 0, block.len() + 3, 1, 5, 0, 0, 0, stream_id] + block + [1, 1, 97]
+
+fn h2_prev_bytes(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values:
+        out.push(value as u8)
+    out
+
+fn h2_prev_turn(worker: Worker):
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn h2_prev_read_data(worker: Worker, client: TcpStream) -> [text]:
+    var wire: [u8] = []
+    for pass_index in 0..30:
+        h2_prev_turn(worker)
+        match client.read(65536):
+            Ok(chunk): wire = wire + chunk
+            Err(_): pass_do_nothing("nothing to read yet")
+    var out: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        val sid = wire[at + 8].to_i64()
+        if kind == 0:
+            out.push("{sid}:{text.from_bytes(wire.slice(at + 9, at + 9 + length))}")
+        at = at + 9 + length
+    out
+
+fn h2_prev_sync_app(req: HttpRequestData, loc: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "sync:{req.path}")
+
+fn h2_prev_async_accept(job_id: i64, channel_id: i64, req: HttpRequestData, loc: LocationConfig) -> bool:
+    if req.path == "/async/reject":
+        return false
+    _h2_prev_state.jobs.push(job_id)
+    true
+
+fn h2_prev_log(req: HttpRequestData, cfg: Any) -> PhaseResult:
+    _h2_prev_state.logged.push(req.path)
+    PhaseResult.Continue
+
+describe "HTTP/2 dynamic handler dispatch prevention":
+    it "multiplexes static, sync dynamic, and async dynamic streams on one connection":
+        _h2_prev_state = H2PrevState(jobs: [], logged: [])
+        dir_create_all(ROOT)
+        file_write_bytes(ROOT + "/file.txt", "static-body".bytes())
+
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var config = default_server_config()
+        config.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        config.http2 = true
+
+        val router = AsyncRouter.new([
+            LocationConfig(pattern: "/api", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: []),
+            LocationConfig(pattern: "/async", match_type: "prefix", handler_type: "async-app", root: "", proxy_pass: "", middlewares: []),
+            LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: ROOT, proxy_pass: "", middlewares: [])
+        ])
+        var registry = HandlerRegistry.new()
+        registry.register("app", h2_prev_sync_app)
+        registry.register_async("async-app", h2_prev_async_accept)
+
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Log, 50, "log", h2_prev_log)
+
+        var worker = Worker.create(0, config, router, pipeline, registry, channel_new(), None).unwrap()
+        worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+        val client = TcpStream.connect(config.listen_addr).unwrap()
+        client.set_read_timeout(20)
+
+        val batch = SETTINGS + h2_prev_request(1, "/file.txt") + h2_prev_request(3, "/api/info") + h2_prev_request(5, "/async/work") + h2_prev_request(7, "/async/reject")
+        client.write_all(PREFACE.bytes() + h2_prev_bytes(batch))
+        val first_wave = h2_prev_read_data(worker, client)
+        expect(first_wave.contains("1:static-body")).to_equal(true)
+        expect(first_wave.contains("3:sync:/api/info")).to_equal(true)
+        # Rejected async submission fails closed with 503 on stream 7.
+        var rejected_503 = false
+        for item in first_wave:
+            if item.starts_with("7:") and item.contains("503"):
+                rejected_503 = true
+        expect(rejected_503).to_equal(true)
+        val jobs = _h2_prev_state.jobs
+        expect(jobs.len()).to_equal(1)
+
+        val job_id = jobs[0]
+        worker.park_async_response(job_id, default_response_data(200, "OK", "async-done:/async/work"))
+        worker.deliver_async_completion(job_id, current_time_ms())
+        val second_wave = h2_prev_read_data(worker, client)
+        client.close()
+        worker.abort_start()
+
+        expect(second_wave.contains("5:async-done:/async/work")).to_equal(true)
+        expect(_h2_prev_state.logged).to_equal(["/file.txt", "/api/info", "/async/work", "/async/reject"])
+
+    it "returns 501 for an unregistered dynamic handler type and drops stale completions after close":
+        _h2_prev_state = H2PrevState(jobs: [], logged: [])
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var config = default_server_config()
+        config.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        config.http2 = true
+
+        val router = AsyncRouter.new([
+            LocationConfig(pattern: "/missing", match_type: "prefix", handler_type: "unregistered", root: "", proxy_pass: "", middlewares: []),
+            LocationConfig(pattern: "/async", match_type: "prefix", handler_type: "async-app", root: "", proxy_pass: "", middlewares: [])
+        ])
+        var registry = HandlerRegistry.new()
+        registry.register_async("async-app", h2_prev_async_accept)
+
+        var worker = Worker.create(0, config, router, MiddlewarePipeline.new(), registry, channel_new(), None).unwrap()
+        worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+        val client = TcpStream.connect(config.listen_addr).unwrap()
+        client.set_read_timeout(20)
+
+        val batch = SETTINGS + h2_prev_request(1, "/missing/item") + h2_prev_request(3, "/async/orphan")
+        client.write_all(PREFACE.bytes() + h2_prev_bytes(batch))
+        val wave = h2_prev_read_data(worker, client)
+        var got_501 = false
+        for item in wave:
+            if item.starts_with("1:") and item.contains("501"):
+                got_501 = true
+        expect(got_501).to_equal(true)
+        val jobs = _h2_prev_state.jobs
+        expect(jobs.len()).to_equal(1)
+
+        # Close connection while async job is pending, then deliver stale completion.
+        client.close()
+        for pass_index in 0..10:
+            h2_prev_turn(worker)
+        val orphan_job = jobs[0]
+        worker.park_async_response(orphan_job, default_response_data(200, "OK", "late"))
+        worker.deliver_async_completion(orphan_job, current_time_ms())
+        expect(worker.h2_connections.len()).to_equal(0)
+        worker.abort_start()
