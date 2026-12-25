@@ -99,10 +99,11 @@ The practical runtime path today is source execution:
 src/compiler_rust/target/bootstrap/simple examples/06_io/ui/web_wm.spl
 ```
 
-Then open:
+Then open the URL that the start prints. It logs one browser in and works once;
+after each login the server prints the next one:
 
 ```text
-http://localhost:3333/
+http://127.0.0.1:3333/#login=<secret>
 ```
 
 ### Current compile-path caveat
@@ -130,7 +131,7 @@ This is still a compiler/import-resolution issue, not a missing function in
 Use this when checking the live browser runtime:
 
 1. Start the server from a clean process.
-2. Open `http://localhost:3333/`.
+2. Open the URL that the start prints (`http://127.0.0.1:3333/#login=...`).
 3. Confirm the title is `SimpleOS Web WM`.
 4. Confirm the desktop shows 4 windows.
 5. Confirm the taskbar shows 4 entries.
