@@ -14217,8 +14217,14 @@ impl MirLowering:
             var boundary_transfer_mode = MirTransferMode.Copy
             var boundary_transfer_payload = MirTransferPayload.InlineCopy
             var boundary_runtime_classify = true
+            var sffi_field: HirType? = None
+            if is_direct and current_arg_index < call_param_types.len():
+                val unit_param = mir_hir_type_at_v1(call_param_types, current_arg_index)
+                sffi_field = self.sffi_unit_field_v1(direct_symbol, Some(unit_param))
+                if sffi_field.is_some():
+                    arg_local = self.unit_word_v1(arg_local, self.unit_layout_of_type_v1(unit_param))
             if current_arg_index < call_param_types.len():
-                val declared_param_type = mir_hir_type_at_v1(call_param_types, current_arg_index)
+                val declared_param_type = sffi_field ?? mir_hir_type_at_v1(call_param_types, current_arg_index)
                 self.refuse_struct_key_generic_call_v1(direct_name, direct_symbol, call_param_types, current_arg_index, arg_value, arg_local)
                 arg_local = self.coerce_native_trait_object(arg_local, arg_value, declared_param_type)
                 # A scalar Optional passed where the plain scalar is declared
@@ -14496,6 +14502,10 @@ impl MirLowering:
                                     ()
                     case _:
                         ()
+            val declared_return = self.resolved_call_hir_return_type(direct_symbol)
+            val sffi_return = self.sffi_unit_field_v1(direct_symbol, declared_return)
+            if val returned_field = sffi_return:
+                return_type = self.lower_type(returned_field)
             var direct_signature = MirSignature(params: [], return_type: return_type, is_variadic: false)
             if independent_call_params_known or call_param_types.len() > 0:
                 # The callee's DECLARED parameter types (symbol or cross-module
@@ -14503,7 +14513,7 @@ impl MirLowering:
                 # import themselves (Cranelift). Never the caller's operands.
                 var declared_param_mir: [MirType] = []
                 for declared_param_hir in call_param_types:
-                    declared_param_mir = declared_param_mir.push(self.lower_type(declared_param_hir))
+                    declared_param_mir = declared_param_mir.push(self.lower_type(self.sffi_unit_field_v1(direct_symbol, Some(declared_param_hir)) ?? declared_param_hir))
                 var coerced_param_marks: [bool] = []
                 var coerced_mark_i = 0
                 while coerced_mark_i < declared_param_mir.len():
@@ -14543,6 +14553,10 @@ impl MirLowering:
             val adapted_receipt = self.adapted_file_write_bytes_receipt_for_call_v1(direct_symbol, resolved_name)
             var result = self.emit_resolved_direct_call(func_operand, arg_operands, return_type, direct_symbol, adapted_receipt)
             self.emit_mut_ref_primitive_writebacks_v1(mut_ref_writebacks)
+            if val returned_field = sffi_return:
+                if val returned_unit = declared_return:
+                    self.remember_local_hir_type(result.id, returned_field, 0, 0)
+                    return self.unit_of_word_v1(result, returned_unit)
             if direct_runtime_value_abi != 0 and return_type.kind == MirTypeKind.I8:
                 var abi_builder = self.builder
                 val wide_result = abi_builder.emit_cast(mir_operand_copy(result), MirType.i64())
