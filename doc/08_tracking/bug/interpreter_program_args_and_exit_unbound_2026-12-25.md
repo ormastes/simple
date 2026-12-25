@@ -22,7 +22,9 @@ pass-through.
   `interpret_pipeline` turns it into the program's status, the low byte of the code.
 - `defer` bodies are not run, as with the native exit.
 - An exit in a module initializer ends the program at once. Other initializer errors are still tried again.
-- A program that exits early gets no `SPEC FILE VERDICT:` line, so a spec that calls `exit(0)` is not read as passed.
+- A program that exits early gets no `SPEC FILE VERDICT:` line. That alone was not enough: the runner does not ask for
+  the line when the evidence file is clean, so a spec with a passed example and then `exit(0)` was counted as passed,
+  as a single file and in a directory. The run command now ends such a spec with status 1.
   The admitted trace epoch reports it as a runtime error.
 - `simple -c` and `ffi-gen` return the status. Before, any completed run counted as 0.
 - An extern without a binding still raises (owner decision 2026-12-04).
@@ -33,10 +35,12 @@ Rust seed runs the specs; the programs run in the Simple interpreter.
 
 | Spec | Before | After |
 |---|---|---|
-| `test/01_unit/compiler/backend/interpreter_program_args_and_exit_spec.spl` | 2 of 8 | 9 of 9 |
+| `test/01_unit/compiler/backend/interpreter_program_args_and_exit_spec.spl` | 2 of 8 | 10 of 10 |
 | `test/02_integration/app/cli/interpreted_program_exit_status_spec.spl` | 0 of 2 | 2 of 2 |
+| `test/01_unit/app/io/cli_run_spec_verdict_line_spec.spl` | 6 of 8 | 8 of 8 |
 
-One case, the bare `exit(code)`, was added after the first run.
+Two cases of the first spec were added later: the bare `exit(code)`, and an exit in the run that reports a stuck module
+initializer (it was relabelled, so the program ended with status 1).
 
 ## To close
 
