@@ -121,3 +121,11 @@ Twelve more functions of the same shape have a parameter without a type (`gen_bo
 `compare_benchmarks(result1, result2)`, ...); such a function is dynamic as a whole and this
 inference never sees it. Not typed either: an early `return` of a local binding, and a tuple
 with a parameter that an inner scope binds again.
+A `return` inside a match arm whose pattern is more than a wildcard, a literal, a range or a
+plain name (`case Some(d):`, a tuple or struct pattern) counts every parameter as bound again.
+Those functions keep the error "untyped function returns a value", as before the repair.
+
+Measured 2026-12-26 on release 14d217f529e (compiler source on the seed, x86_64): of the 69
+untyped functions in the 13 library files above, exactly the 15 json and yaml constructors
+with known elements change from `Any` to a tuple type; the other 54 infer as before, with the
+same two errors.
