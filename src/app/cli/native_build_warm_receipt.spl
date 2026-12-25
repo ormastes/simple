@@ -1440,7 +1440,11 @@ fn _warm_runtime_source_identity_with_counters(
                     _warm_runtime_identity_memo_val_v1 = rt_id
                 return (rt_id, next_counters)
     val walk_memo_key = norm_root + "|" + _warm_scv_binding()
-    val walk_hit = _warm_rt_walk_memo_try_v1(walk_memo_key)
+    # The walk memo knows size and whole-second mtime only, so a file replaced
+    # with both unchanged stays unseen. A compiled program off Windows lists the
+    # files and takes the memo below, which also holds inode and ctime.
+    val exact_stat = host_os() != "windows" and process_runtime_is_aot_native_v1()
+    val walk_hit = if exact_stat: "" else: _warm_rt_walk_memo_try_v1(walk_memo_key)
     if walk_hit != "":
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
         return (walk_hit, next_counters)
@@ -1450,7 +1454,7 @@ fn _warm_runtime_source_identity_with_counters(
     val shared_walk_dir = if mcache != "": "{mcache}/warm-rt-walk-v3" else: ""
     val shared_walk_path = if _warm_valid_digest(norm_root_hash) and shared_walk_dir != "": "{shared_walk_dir}/rt-walk-{norm_root_hash}.v3" else: ""
     val local_walk_path = if _warm_valid_digest(norm_root_hash) and warm_root != "": "{warm_root}/rt-walk-{norm_root_hash}.v3" else: ""
-    if (env_get("SIMPLE_WARM_RT_WALK_DISK_MEMO") ?? "") != "0":
+    if not exact_stat and (env_get("SIMPLE_WARM_RT_WALK_DISK_MEMO") ?? "") != "0":
         val disk_shared_hit = _warm_rt_walk_disk_try_one_v3(shared_walk_path, norm_root, walk_memo_key)
         if disk_shared_hit != "":
             scv_admission_telemetry_record_generation_reuse_hit_v1(1)
@@ -1505,7 +1509,7 @@ fn _warm_runtime_source_identity_with_counters(
                 shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
                 root, walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
             return (hit_dig, next_counters)
-    elif process_runtime_is_aot_native_v1():
+    elif exact_stat:
         val stat_buf = unsafe(capabilities: [ffi, raw_ptr]):
             rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
         if stat_buf != 0:
@@ -1513,10 +1517,6 @@ fn _warm_runtime_source_identity_with_counters(
             unsafe(capabilities: [ffi, raw_ptr]): rt_free(stat_buf)
             cur_stat_rows = srows
             if _warm_valid_digest(hit_dig):
-                _warm_rt_walk_memo_store_from_walk_v1(walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
-                _warm_rt_walk_disk_store_v3(
-                    shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
-                    root, walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
                 return (hit_dig, next_counters)
     var rows: [text] = []
     for path in sorted_paths:
@@ -1563,6 +1563,8 @@ fn _warm_runtime_source_identity_with_counters(
             if shared_stat_path != "" and shared_stat_dir != "" and dir_create_all(shared_stat_dir):
                 val _sw1 = file_atomic_write(shared_stat_path, disk_body)
                 val _sw2 = file_atomic_write(shared_stat_path + ".sha256", disk_seal)
+    if exact_stat:
+        return (tree_digest, next_counters)
     _warm_rt_walk_memo_store_from_walk_v1(walk_memo_key, tree_digest, pending, sorted_paths, ref_s)
     _warm_rt_walk_disk_store_v3(
         shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
