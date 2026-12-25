@@ -998,6 +998,24 @@ be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
 `expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
 Optional through.
 
+**A match arm is different.** An operator compares two values of one type; a
+pattern asks "is it present and this". So a literal, a range or a variant of `T`
+is a valid arm on a `T?`: it takes the present, equal value and never nil.
+`case nil` and `case None` take the empty value and `_` the rest. When `T` has
+its own `None` variant, a bare `case None` takes the empty value and also a
+present `Own.None`; `case Own.None` takes only the variant; `case Some(x)` never
+takes a present `Own.None`.
+`match xs.last().?`, `xs.first().?` and `d.get(k).?` take the type of the list or
+the dictionary. Over a list of `T?` the subject stays `T?`, as in
+`val v = xs.last().?`: an absent element and an empty list are the same there.
+
+```text
+match color:                  # color: Color?
+    case Red: "red"
+    case nil: "no color"
+    case _: "another color"
+```
+
 ### Existence Check (`.?`) — Returns `T?`
 
 The language contract for `.?` returns the value if present and `None`
