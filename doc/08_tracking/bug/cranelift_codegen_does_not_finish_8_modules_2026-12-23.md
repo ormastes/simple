@@ -1,6 +1,6 @@
 # Cranelift codegen of small programs hits a 6 GB cap or a 1200 s limit: probable duplicate (2026-12-23)
 
-**Status:** VERIFICATION PENDING (P2): probable duplicate of `stage2_cranelift_codegen_copies_function_per_call_2026-12-22`, whose fix is in the source and needs the next shared Stage 2
+**Status:** CLOSED (fixed, 2026-12-25): same fault as `stage2_cranelift_codegen_copies_function_per_call_2026-12-22`, repaired by `1c0564916ab`; proof in `doc/08_tracking/evidence/vpclean_r2c6_2026-12-25.md`
 **Host:** linux aarch64. **Compiler:** Stage 2 `12300caf1aed`, source `eefba6a212f`.
 
 ```

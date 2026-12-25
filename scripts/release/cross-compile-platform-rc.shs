@@ -766,7 +766,29 @@ EOF
     echo "SELFTEST FAIL: cross dynlib missing --runtime-bundle core-c-bootstrap" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle verified)"
+  # A windows-x86_64 binary gets its toolchain's libunwind.dll; without one only
+  # this platform's receipt fails.
+  mkdir -p "$_st_tmp/mingw/bin" "$_st_tmp/mingw/x86_64-w64-mingw32/bin"
+  cp "$_st_tmp/llvm/clang" "$_st_tmp/mingw/bin/clang"
+  printf 'MZ\000libunwind.dll\000' > "$_st_tmp/gnu.exe"
+  for _st_want in failed_libunwind ok; do
+    [ "$_st_want" != ok ] || printf 'dll\n' > "$_st_tmp/mingw/x86_64-w64-mingw32/bin/libunwind.dll"
+    sh "$0" --platform windows-x86_64 --compiler "$_st_tmp/mock-compiler" \
+      --llvm-bin "$_st_tmp/llvm" --llvm-mingw "$_st_tmp/mingw" \
+      --out "$_st_tmp/out-unwind-$_st_want" --variant both --skip-dynlibs \
+      --reuse-bin "$_st_tmp/gnu.exe" --reuse-debug-bin "$_st_tmp/gnu.exe" >/dev/null 2>&1 || :
+    for _st_field in bin_status debug_bin_status; do
+      grep -Fxq "$_st_field: $_st_want" "$_st_tmp/out-unwind-$_st_want/receipt.sdn" || {
+        echo "SELFTEST FAIL: windows-x86_64 $_st_field is not $_st_want" >&2
+        exit 1
+      }
+    done
+  done
+  cmp -s "$_st_tmp/mingw/x86_64-w64-mingw32/bin/libunwind.dll" "$_st_tmp/out-unwind-ok/bin/libunwind.dll" || {
+    echo "SELFTEST FAIL: libunwind.dll was not handed over next to simple.exe" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle, windows-x86_64 libunwind.dll handover verified)"
   exit 0
 }
 
@@ -1261,6 +1283,18 @@ run_clean_native_build() {
   fi
 }
 
+# <binary>: llvm-mingw binaries import libunwind.dll, which Windows does not
+# have; package-phase1-spk.shs ships the copy next to the binary. Missing here
+# fails this platform's receipt instead of the packaging of every platform.
+hand_over_libunwind() {
+  [ "$T_PLATFORM" = windows-x86_64 ] && grep -qa 'libunwind\.dll' "$1" || return 0
+  _hol_dll=$(discover_llvm_mingw)/x86_64-w64-mingw32/bin/libunwind.dll
+  cp "$_hol_dll" "$OUT_DIR/bin/libunwind.dll" || {
+    echo "ERROR: [cross-rc:$T_PLATFORM] ${1##*/} needs libunwind.dll, and $_hol_dll cannot be copied" >&2
+    return 1
+  }
+}
+
 if [ "$WANT_RELEASE" -eq 1 ]; then
   if [ -n "$REUSE_BIN" ]; then
     echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple release binary ($REUSE_BIN) ==="
@@ -1269,6 +1303,8 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
       chmod +x "$BIN_PATH" 2>/dev/null || true
       if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
         BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$BIN_PATH"; then
+        BIN_STATUS="failed_libunwind"
       else
         BIN_STATUS="ok"
         BIN_SHA=$(sha256_of "$BIN_PATH")
@@ -1303,6 +1339,8 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
         BIN_STATUS="failed_closure_budget"
       elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
         BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$BIN_PATH"; then
+        BIN_STATUS="failed_libunwind"
       else
         BIN_STATUS="ok"
         BIN_SHA=$(sha256_of "$BIN_PATH")
@@ -1325,6 +1363,8 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
       chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
       if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
         DEBUG_BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$DEBUG_BIN_PATH"; then
+        DEBUG_BIN_STATUS="failed_libunwind"
       else
         DEBUG_BIN_STATUS="ok"
         DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
@@ -1384,6 +1424,8 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         DEBUG_BIN_STATUS="failed_closure_budget"
       elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
         DEBUG_BIN_STATUS="failed_verify"
+      elif ! hand_over_libunwind "$DEBUG_BIN_PATH"; then
+        DEBUG_BIN_STATUS="failed_libunwind"
       else
         DEBUG_BIN_STATUS="ok"
         DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")

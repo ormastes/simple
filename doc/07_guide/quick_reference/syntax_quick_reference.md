@@ -579,7 +579,13 @@ annotation comment of the SFFI scanner is a deprecated alias of `in lo..=hi`.
 val nums = [1, 2, 3, 4, 5]
 val empty: [i64] = []
 val mixed = [1, "two", 3.0]         # Interpreter mode
+val more = nums + [6]               # a new list, nums stays as it is
 ```
+
+`xs = xs + [v]` and `xs += [v]` make a new list, so anyone else who holds the
+old list does not see the change. A loop that also passes `xs` on, or that adds
+to a list of the module, copies the whole list every round; if nobody else uses
+the old list, `xs.push(v)` avoids that.
 
 ### Dictionaries
 

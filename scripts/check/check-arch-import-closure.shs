@@ -24,10 +24,11 @@
 #   sh scripts/check/check-arch-import-closure.shs --selftest
 
 set -u
+. "$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)/scripts/lib/host.shs"
 
 # scan_one ROOT ENTRY ARCH -> stdout: "COUNT n" plus "OFF ..." lines
 scan_one() {
-    _lst="${TMPDIR:-/tmp}/aic.list.$$"; find "$1/src/os" -name "*.spl" > "$_lst" 2>/dev/null
+    _lst="${TMPDIR:-/tmp}/aic.list.$$"; find -L "$1/src/os" -name "*.spl" > "$_lst" 2>/dev/null
     awk -v root="$1" -v entry="$2" -v arch="$3" -v lst="$_lst" '
     function fam(a) {
         if (a ~ /^(arm|aarch|cortex)/) return "arm"
@@ -76,13 +77,24 @@ scan_one() {
             d = archdir(f)
             own = (d != "" && fam(d) == tf)
             foreign = (d != "" && !own && d !~ /^(common|hal)/)
-            body = ""
+            body = ""; skip = 0; out = 0
             while ((getline line < f) > 0) {
                 sub(/\r$/, "", line)
                 sub(/#.*/, "", line)
+                if (line ~ /^[^ \t)]/) out = 0      # `) -> i64:` ends a signature
+                if (out) line = ""      # body of a function compiled out here
+                # `@cfg(<foreign arch>)` compiles the next item out here.
+                if (match(line, /^@cfg\([a-z0-9_]+\)[ \t]*$/)) {
+                    cf = line; sub(/^@cfg\(/, "", cf); sub(/\).*/, "", cf); cf = fam(cf)
+                    skip = (cf != tf && (cf in pfx))
+                } else if (skip && line ~ /[^ \t]/) {
+                    skip = 0
+                    if (line ~ /^extern fn /) line = ""
+                    else if (line ~ /^(pub(\([a-z]+\))? )?fn /) { out = 1; line = "" }
+                }
                 body = body line "\n"
-                if (match(line, /^[ \t]*use[ \t]+(os|std)\.[A-Za-z0-9_.]+/)) {
-                    s = substr(line, RSTART, RLENGTH); sub(/^[ \t]*use[ \t]+/, "", s)
+                if (match(line, /^[ \t]*(export[ \t]+)?use[ \t]+(os|std)\.[A-Za-z0-9_.]+/)) {
+                    s = substr(line, RSTART, RLENGTH); sub(/^[ \t]*(export[ \t]+)?use[ \t]+/, "", s)
                     kind = substr(s, 1, index(s, ".") - 1); mod = substr(s, index(s, ".") + 1)
                     r = resolve(kind, mod)
                     if (r != "" && !(r in seen)) { seen[r] = 1; parent[r] = f; q[++qt] = r }
@@ -151,6 +163,47 @@ selftest() {
     mk "$a/riscv64/boot.spl" "use os.kernel.neutral.ext.{h}"
     v=$(verdict_for "$t" $e riscv64); rc=$?
     case "$v" in "FAIL — "*"foreign extern"*) ;; *) echo "selftest: rule (b) not FAIL: $v"; return 1 ;; esac
+    mk "$a/riscv64/boot.spl" "export use os.kernel.neutral.ext.{h}"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: export use not followed: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(x86_64)
+extern fn rt_x86_64_hlt()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 0 ] || { echo "selftest: extern compiled out by @cfg reported: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(x86_64)
+extern fn rt_x86_64_hlt()
+extern fn rt_x86_64_cli()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: extern after a @cfg item not FAIL: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(riscv64)
+extern fn rt_x86_64_hlt()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: extern under the own @cfg not FAIL: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(arm64)
+fn a(
+    x: i64
+) -> i64:
+    use os.kernel.arch.arm64.cpu.{isb}
+
+    isb()
+fn b(): 1"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 0 ] || { echo "selftest: import in a function compiled out by @cfg reported: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(arm64)
+fn a():
+    1
+fn b():
+    use os.kernel.arch.arm64.cpu.{isb}"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: import in the function after it not FAIL: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(x86_64) fn a(): 1
+fn b():
+    use os.kernel.arch.arm64.cpu.{isb}"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: import after a one-line @cfg item not FAIL: $v"; return 1; }
+    mkdir -p "$t/linked/src"; host_symlink "$t/src/os" "$t/linked/src/os"
+    v=$(verdict_for "$t/linked" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: symlinked src/os not scanned: $v"; return 1; }
     v=$(verdict_for "$t" src/os/kernel/arch/nope.spl riscv64); rc=$?
     [ $rc = 2 ] || { echo "selftest: missing entry rc $rc"; return 1; }
     rm -rf "$t"; unset AIC_BASELINE
@@ -171,7 +224,7 @@ while [ $# -gt 0 ]; do
 done
 
 selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
-if [ $ST = 1 ]; then echo "PASS — selftest, 4 fixture(s) checked"; exit 0; fi
+if [ $ST = 1 ]; then echo "PASS — selftest, 12 fixture(s) checked"; exit 0; fi
 
 if [ $ALL = 1 ]; then
     worst=0; tot=0; fails=""
