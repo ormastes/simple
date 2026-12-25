@@ -26181,9 +26181,11 @@ int rt_str_is_ascii_cached(RtCoreString* s) {
  * the thread driving that loop: no shared state, so no lock.
  * Token contract (shared with the Rust runtime and the interpreter): an event
  * for an fd with no registered token reports the fd itself as the token.
- * An error/hangup-only event (no EPOLLIN/EPOLLOUT) reports ready == 0 (Read).
- * The poll_results/poll_ready/poll_tokens getters below are process-wide
- * (the getter ABI has no loop argument): one in-flight poll at a time. */
+ * An error/hangup-only event: this epoll loop and the interpreter report
+ * ready == 0 (Read). The WSAPoll loop below and the Rust runtime report what the
+ * fd was registered for; kqueue does so by itself, it ends each filter with EV_EOF.
+ * The poll_results/poll_ready/poll_tokens getters below give the last poll of
+ * the calling thread (the getter ABI has no loop argument). */
 typedef struct { int64_t token; int64_t set; } RtEvReg;
 typedef struct { int epfd; RtEvReg* regs; int64_t cap; } RtEvLoop;
 
@@ -26320,17 +26322,18 @@ bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     return ok;
 }
 
-SPL_BSS_SECTION("spl_poll") static int64_t poll_results[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_ready[256];
-SPL_BSS_SECTION("spl_poll") static int64_t poll_tokens[256];
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
 
 int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms) {
     struct kevent events[256];
+    if (max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     struct timespec ts;
     ts.tv_sec = timeout_ms / 1000;
     ts.tv_nsec = (timeout_ms % 1000) * 1000000;
-    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, &ts);
+    int n = kevent((int)kqfd, NULL, 0, events, (int)max_events, timeout_ms < 0 ? NULL : &ts);
     if (n < 0) return 0;
     /* A mode-2 registration installs separate READ and WRITE filters; merge
      * both hits on one (fd, token) into a single ready == 2 entry, in
@@ -26444,10 +26447,9 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     if (!lp || max_events <= 0) return 0;
     if (max_events > 256) max_events = 256;
     if (lp->len == 0) {
-        if (timeout_ms > 0) {
-            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
-            Sleep(wait_ms);
-        }
+        /* No limit: return now and then, a handle may have been registered. */
+        DWORD wait_ms = timeout_ms < 0 ? 100 : timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+        if (wait_ms > 0) Sleep(wait_ms);
         return 0;
     }
     WSAPOLLFD stack_pfds[256];
@@ -26476,8 +26478,12 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     for (int64_t i = 0; i < lp->len && out < max_events; i++) {
         short rev = pfds[i].revents;
         if (rev == 0) continue;
-        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
-        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        /* A failure is ready for whatever the socket waits for: WSAPoll does
+         * not set POLLRDNORM or POLLWRNORM with it. */
+        int64_t mode = lp->entries[i].mode;
+        int failed = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int readable = (rev & (POLLRDNORM | POLLIN)) != 0 || (failed && mode != 1);
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0 || (failed && (mode == 1 || mode == 2));
         poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
         poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
         poll_tokens[out] = lp->entries[i].token;
