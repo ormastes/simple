@@ -1,174 +1,222 @@
 # FAT32 ownership-preserving write helpers.
 use std.fs_driver.fat32_core.{
-    Fat32Core, OpenFile, _fat32_handle_index, _fat32_saved_open_files
+    Fat32Core, OpenFile, fat32_own_open_file, _fat32_handle_index, _fat32_packed_buffer
 }
 use std.fs_driver.fat32_consts.{FAT32_FREE, FAT32_EOC}
 use std.fs_driver.types.{FileHandle}
-use std.fs_driver.fat32_dir_ops.{fat32_sync_entry_size}
+use std.fs_driver.fat32_dir_ops.{fat32_store_entry}
+
+val _FAT32_MAX_FILE_BYTES: i64 = 4294967295
 
 fn fat32_close(mut core: Fat32Core, handle: FileHandle) -> Result<(), text>:
+    """Every write has stored its size already, so a close writes nothing to the
+    file: this handle could remember an old size."""
     val idx = _fat32_handle_index(core.open_files, handle)
     if idx < 0 or idx >= core.open_files.len():
         return Err("invalid file handle")
     var of = core.open_files[idx]
     if not of.is_open:
         return Err("file handle not open")
-    # Persist the length before draining the dirty list, so the directory
-    # cluster this patches is itself covered by the flush below.
-    if not of.is_dir and of.start_cluster >= 2:
-        fat32_sync_entry_size(core, of.start_cluster, of.size)?
-    var flush_i = 0
-    while flush_i < core._dirty_clusters.len():
-        val cluster = core._dirty_clusters[flush_i]
-        val cached = core._cluster_cache_lookup(cluster)
-        if cached.len() > 0:
-            val rc = core.write_cluster_raw(cluster, cached)
-            if rc.is_err():
-                return match rc:
-                    Ok(_): Err("failed to flush dirty cluster")
-                    Err(err): Err(err)
-        flush_i = flush_i + 1
-    core._dirty_clusters = []
-    if of.start_cluster >= 2 and core._file_unlink_is_deferred(of.start_cluster):
-        var other_open = false
-        var oi: i32 = 0
-        while oi < core.open_files.len():
-            if oi != idx and core.open_files[oi].is_open and
-               core.open_files[oi].start_cluster == of.start_cluster:
-                other_open = true
-            oi = oi + 1
-        if not other_open:
-            val chain = core.follow_chain(of.start_cluster)?
-            var ci: i32 = 0
-            while ci < chain.len():
-                core.write_fat_entry(chain[ci], FAT32_FREE)?
-                ci = ci + 1
-            core._set_pending_unlink(of.file_generation_slot, false)?
     of.is_open = false
-    core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
+    core._save_open_file(idx, of)
+    core.flush_dirty_clusters()?
+    if of.start_cluster >= 2 and core._file_unlink_is_deferred(of.start_cluster):
+        for other in core.open_files:
+            if other.is_open and other.start_cluster == of.start_cluster:
+                return Ok(())
+        core._set_pending_unlink(of.file_generation_slot, false)?
+        core.free_chain(of.start_cluster)?
     core._save_free_count()
     Ok(())
 
+fn fat32_check_size(core: Fat32Core, chain: [u32], size: i64) -> Result<(), text>:
+    """Refuse a file whose clusters end before its size: a read would give a part
+    for the whole, and clusters that a write adds would show the bytes of their
+    last user."""
+    if chain.len() * (core.bytes_per_sector * core.sectors_per_cluster).to_i64() < size:
+        return Err("FAT32 cluster chain is damaged: it ends before the size of the file")
+    Ok(())
+
+fn fat32_prepare_overwrite(mut core: Fat32Core, idx: i32, chain: [u32], offset: i64) -> Result<(), text>:
+    """Before clusters are written in place. The file can have clusters behind
+    its size; what is in them must not show up as content."""
+    val size = core.open_files[idx].size
+    fat32_check_size(core, chain, size)?
+    if offset > size:
+        fat32_set_size(core, idx, offset)?
+    Ok(())
+
+fn fat32_set_size(mut core: Fat32Core, idx: i32, size: i64) -> Result<(), text>:
+    """Truncate, or grow with zeros. A cut or an error leaves the old or the new
+    size, and never a cluster in this file that is free."""
+    var of = fat32_own_open_file(core.open_files[idx])
+    if size > of.size:
+        val position = of.position
+        of.position = of.size
+        _fat32_write_from(core, idx, of, [], size - of.size)?
+        var grown = core.open_files[idx]
+        grown.position = position
+        core._save_open_file(idx, grown)
+        return Ok(())
+    core._allow_changes()?
+    val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
+    var chain: [u32] = []
+    if of.start_cluster >= 2:
+        chain = core.follow_chain(of.start_cluster)?
+    # A new size that the clusters have makes a file with a wrong size good again.
+    fat32_check_size(core, chain, size)?
+    if of.start_cluster >= 2:
+        core._prepare_file_content_mutation_slot(of.file_generation_slot)?
+    of.size = size
+    if of.position > size:
+        of.position = size
+    fat32_store_entry(core, of)?
+    core._share_open_file(idx, of)
+    # An empty file keeps its first cluster, which identifies it.
+    var keep = (size + cluster_bytes - 1) / cluster_bytes
+    if keep == 0:
+        keep = 1
+    if chain.len() <= keep:
+        return Ok(())
+    core._order_writes()?
+    core.write_fat_entry(chain[keep - 1], FAT32_EOC)?
+    core._order_writes()?
+    for cluster in chain[keep:chain.len()]:
+        core.write_fat_entry(cluster, FAT32_FREE)?
+    Ok(())
+
 fn fat32_write(mut core: Fat32Core, handle: FileHandle, buf: [u8], len: i64) -> Result<i64, text>:
+    """Write at the position of the handle. Bytes that `buf` does not have are 0."""
     if not core.mounted:
         return Err("filesystem not mounted")
     val idx = _fat32_handle_index(core.open_files, handle)
     if idx < 0 or idx >= core.open_files.len():
         return Err("invalid file handle")
-    var of = core.open_files[idx]
+    val of = core.open_files[idx]
     if not of.is_open:
         return Err("file handle not open")
+    if of.is_dir:
+        return Err("is a directory")
+    if len <= 0:
+        return Ok(0)
+    if of.position + len > _FAT32_MAX_FILE_BYTES:
+        return Err("file size out of FAT32 range")
+    if of.position > of.size:
+        fat32_set_size(core, idx, of.position)?
+    _fat32_write_from(core, idx, core.open_files[idx], buf, len)
+
+fn _fat32_write_from(mut core: Fat32Core, idx: i32, open_file: OpenFile, buf: [u8], len: i64) -> Result<i64, text>:
+    """Order: the new clusters with their data, then the link from the old end,
+    then the size, with a flush between them. At every cut the file has its old
+    content and size, or the new one; bytes that are overwritten in place can be
+    old or new."""
+    var of = fat32_own_open_file(open_file)
+    if of.position + len > _FAT32_MAX_FILE_BYTES:
+        return Err("file size out of FAT32 range")
+    core._allow_changes()?
     val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
-    var cluster_limit: i32 = 0
-    var cluster_limit_sector: u32 = 0
-    while cluster_limit_sector < core.sectors_per_cluster:
-        if core.bytes_per_sector == 512u32:
-            cluster_limit = cluster_limit + 512
-        else:
-            cluster_limit = cluster_limit + core.bytes_per_sector.to_i32()
-        cluster_limit_sector = cluster_limit_sector + 1
-    var start = of.start_cluster
-    if start < 2:
-        val alloc_rc = core.alloc_cluster()
-        if alloc_rc.is_err():
-            return match alloc_rc:
-                Ok(_): Err("failed to allocate FAT32 cluster")
-                Err(err): Err(err)
-        start = match alloc_rc:
-            Ok(value): value
-            Err(err): return Err(err)
-        of.start_cluster = start
-        of.current_cluster = start
-        of.file_generation_slot = core._file_generation_slot(start)?
-    val chain_rc = core.follow_chain(start)
-    if chain_rc.is_err():
-        return match chain_rc:
-            Ok(_): Err("failed to follow FAT chain")
-            Err(err): Err(err)
-    var chain = match chain_rc:
-        Ok(value): value
-        Err(err): return Err(err)
-    if len > 0:
+    val end = of.position + len
+    val was_empty = of.start_cluster < 2u32
+    var chain: [u32] = []
+    if not was_empty:
+        chain = core.follow_chain(of.start_cluster)?
+    fat32_check_size(core, chain, of.size)?
+    if not was_empty:
         core._prepare_file_content_mutation_slot(of.file_generation_slot)?
-    var bytes_written: i64 = 0
-    var pos = of.position
-    val original_pos = of.position
-    while bytes_written < len:
-        val cluster_index = (pos / cluster_bytes).to_i32()
-        val offset_in_cluster = (pos % cluster_bytes).to_i32()
-        while cluster_index >= chain.len():
-            val new_rc = core.alloc_cluster()
-            if new_rc.is_err():
-                of.position = pos
-                if of.size < pos:
-                    of.size = pos
-                core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-                return match new_rc:
-                    Ok(_): Err("failed to allocate FAT32 cluster")
-                    Err(err): Err(err)
-            val new_cluster = match new_rc:
-                Ok(value): value
-                Err(err): return Err(err)
-            val last = chain[chain.len() - 1]
-            val link_rc = core.write_fat_entry(last, new_cluster)
-            if link_rc.is_err():
-                of.position = pos
-                core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-                return match link_rc:
-                    Ok(_): Err("failed to link FAT32 cluster")
-                    Err(err): Err(err)
-            chain.push(new_cluster)
-        if offset_in_cluster == 0 and (len - bytes_written) >= cluster_bytes and buf.len().to_i64() >= bytes_written + cluster_bytes:
-            val wrc = core.write_cluster_from(chain[cluster_index], buf, bytes_written)
-            if wrc.is_err():
-                of.position = pos
-                core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-                return match wrc:
-                    Ok(_): Err("failed to write cluster")
-                    Err(err): Err(err)
-            bytes_written = bytes_written + cluster_bytes
-            pos = pos + cluster_bytes
-            continue
-        val cdata_rc = core.read_cluster(chain[cluster_index])
-        if cdata_rc.is_err():
-            of.position = pos
-            core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-            return match cdata_rc:
-                Ok(_): Err("failed to read cluster data")
-                Err(err): Err(err)
-        var cdata = match cdata_rc:
-            Ok(value): value
-            Err(err): return Err(err)
-        var bi = offset_in_cluster
-        while bi < cluster_limit and bytes_written < len:
-            if bytes_written.to_i32() < buf.len():
-                cdata[bi] = buf[bytes_written.to_i32()]
-            else:
-                cdata[bi] = 0
-            bytes_written = bytes_written + 1
-            pos = pos + 1
-            bi = bi + 1
-        val wrc = core.write_cluster(chain[cluster_index], cdata)
-        if wrc.is_err():
-            of.position = pos
-            core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-            return match wrc:
-                Ok(_): Err("failed to write cluster")
-                Err(err): Err(err)
-    of.position = pos
-    var size_grew = false
-    if pos > of.size:
-        of.size = pos
-        size_grew = true
-    core._chain_start = start
+    val old_count = chain.len()
+    while chain.len() * cluster_bytes < end:
+        val added = core.alloc_cluster()
+        var failed = added.is_err()
+        if not failed:
+            chain.push(added.unwrap())
+            if chain.len() - old_count > 1:
+                failed = core.write_fat_entry(chain[chain.len() - 2], added.unwrap()).is_err()
+        if failed:
+            _fat32_give_back(core, chain, old_count)
+            return Err(if added.is_err(): added.unwrap_err() else: "failed to link FAT32 cluster")
+    val stored = _fat32_write_data(core, chain, old_count, of.position, buf, len)
+    if stored.is_err():
+        _fat32_give_back(core, chain, old_count)
+        return Err(stored.unwrap_err())
+    if chain.len() > old_count:
+        val ordered = core._order_writes()
+        if ordered.is_err():
+            _fat32_give_back(core, chain, old_count)
+            return Err(ordered.unwrap_err())
+        if not was_empty:
+            val linked = core.write_fat_entry(chain[old_count - 1], chain[old_count])
+            if linked.is_err():
+                # The link can be on the disk after all, so ask the disk.
+                val end_mark = core.read_fat_entry(chain[old_count - 1])
+                if end_mark.is_ok() and end_mark.unwrap() >= FAT32_EOC:
+                    _fat32_give_back(core, chain, old_count)
+                return Err(linked.unwrap_err())
+            core._order_writes()?
+    if was_empty:
+        of.start_cluster = chain[0]
+        of.current_cluster = chain[0]
+        of.file_generation_slot = core._file_generation_slot(chain[0])?
+        core._prepare_file_content_mutation_slot(of.file_generation_slot)?
+        if of.entry_dir < 2u32:
+            # The file has no name: its last close frees the clusters.
+            core._set_pending_unlink(of.file_generation_slot, true)?
+    of.position = end
+    if end > of.size or was_empty:
+        if chain.len() == old_count:
+            core._order_writes()?
+        of.size = end
+        fat32_store_entry(core, of)?
+    core._share_open_file(idx, of)
+    # The next write in a row need not read the chain again.
+    core._chain_start = of.start_cluster
     core._chain_values = chain
     core._chain_valid = true
-    core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-    # The on-disk entry keeps create_file's 0 unless the new length is written
-    # back; a directory scan is only worth paying for when the file actually grew.
-    if size_grew and not of.is_dir and of.start_cluster >= 2:
-        fat32_sync_entry_size(core, of.start_cluster, of.size)?
-    Ok(bytes_written)
+    Ok(len)
+
+fn _fat32_give_back(mut core: Fat32Core, chain: [u32], old_count: i64):
+    """Free clusters that no file has yet. After an error they stay in use, which
+    does no harm."""
+    for cluster in chain[old_count:chain.len()]:
+        if core.write_fat_entry(cluster, FAT32_FREE).is_err():
+            return
+
+fn _fat32_write_data(mut core: Fat32Core, chain: [u32], old_count: i64, position: i64, buf: [u8], len: i64) -> Result<(), text>:
+    val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
+    var done: i64 = 0
+    while done < len:
+        val at = position + done
+        val cluster_index = at / cluster_bytes
+        val start = at % cluster_bytes
+        if start == 0 and len - done >= cluster_bytes and buf.len() >= done + cluster_bytes:
+            core.write_cluster_from(chain[cluster_index], buf, done)?
+            done = done + cluster_bytes
+            continue
+        var data: [u8] = []
+        if cluster_index < old_count:
+            data = core.read_cluster(chain[cluster_index])?
+        else:
+            # A new cluster still holds the bytes of its last user.
+            data = _fat32_packed_buffer(cluster_bytes)
+            while data.len() < cluster_bytes:
+                data.push(0u8)
+        var i = start
+        while i < cluster_bytes and done < len:
+            data[i] = if done < buf.len(): buf[done] else: 0u8
+            i = i + 1
+            done = done + 1
+        core.write_cluster(chain[cluster_index], data)?
+    Ok(())
+
+fn fat32_wrote_to(mut core: Fat32Core, idx: i32, end: i64) -> Result<(), text>:
+    """After an overwrite in place, which can end behind the old size."""
+    var of = fat32_own_open_file(core.open_files[idx])
+    of.position = end
+    if end > of.size:
+        core._order_writes()?
+        of.size = end
+        fat32_store_entry(core, of)?
+    core._share_open_file(idx, of)
+    Ok(())
 
 fn fat32_write_4k_overwrite(mut core: Fat32Core, handle: FileHandle, buf: [u8]) -> Result<i64, text>:
     if not core.mounted:
@@ -178,7 +226,7 @@ fn fat32_write_4k_overwrite(mut core: Fat32Core, handle: FileHandle, buf: [u8]) 
     val idx = _fat32_handle_index(core.open_files, handle)
     if idx < 0 or idx >= core.open_files.len():
         return Err("invalid file handle")
-    var of = core.open_files[idx]
+    val of = core.open_files[idx]
     if not of.is_open:
         return Err("file handle not open")
     if (of.position % 4096) != 0:
@@ -199,20 +247,16 @@ fn fat32_write_4k_overwrite(mut core: Fat32Core, handle: FileHandle, buf: [u8]) 
         Err(err): return Err(err)
     if cluster_index < 0 or cluster_index >= chain.len():
         return Err("overwrite beyond allocated file")
+    # Clearing the gap uses the position of the handle, so take it before.
+    val end = of.position + 4096
+    fat32_prepare_overwrite(core, idx, chain, end - 4096)?
     core._prepare_file_content_mutation_slot(of.file_generation_slot)?
     val wrc = core.write_cluster_from(chain[cluster_index], buf, 0)
     if wrc.is_err():
         return match wrc:
             Ok(_): Err("failed to write cluster")
             Err(err): Err(err)
-    of.position = of.position + 4096
-    var size_grew = false
-    if of.position > of.size:
-        of.size = of.position
-        size_grew = true
-    core.open_files = _fat32_saved_open_files(core.open_files, idx, of)
-    if size_grew and of.start_cluster >= 2:
-        fat32_sync_entry_size(core, of.start_cluster, of.size)?
+    fat32_wrote_to(core, idx, end)?
     Ok(4096)
 
-export fat32_close, fat32_write, fat32_write_4k_overwrite
+export fat32_close, fat32_write, fat32_write_4k_overwrite, fat32_set_size, fat32_wrote_to, fat32_check_size, fat32_prepare_overwrite
