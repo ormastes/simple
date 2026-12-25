@@ -104,8 +104,8 @@ Rules, each one found the hard way:
   time must take its slot from `slot_of`, or the deadline comes late.
 - Data of a kept object that is REPLACED stays allocated for ever (21.9 KB per
   event for 20 arrays of 1 KB; `test/03_system/net_service/replace_cost_main.spl`).
-  Change in place, or use the owning slot and table of
-  `std.nogc_async_mut.net_service.kept_slot`.
+  Change in place, or use the table of fixed bytes
+  `std.nogc_async_mut.net_service.kept_table` (proof: `net_service/kept_table.shs`).
 - Measure with `test/03_system/net_service/net_service_cost.shs` (server CPU
   per echo: fresh, beside N idle connections, after they left; limit 1.5).
 

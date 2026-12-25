@@ -15,6 +15,7 @@
 # Verdict is ALWAYS the last line of stdout:
 #   PASS — <file> resealed, <algo>_<hex>         exit 0
 #   PASS — <file> already sealed, <algo>_<hex>   exit 0
+#   FAIL — <file> not sealed: no blank line before table '<t>' ...   exit 1
 #   ERROR — nothing was checked                  exit 2
 #
 # Usage:
@@ -59,6 +60,13 @@ selftest() {
     csm_seal_file "$_t/f4.sdn" crc32 >/dev/null
     [ "$(csm_fs_tags "$_t/f4.sdn" | tr '\n' ' ')" = "crc32_$(csm_hash_hex crc32 "$_t/f4.sdn") " ] \
         || { echo "selftest FAIL: cross-algorithm merged seals not collapsed to one"; _fails=$((_fails+1)); }
+
+    # A glued table header is refused before the seal is touched.
+    printf 'todos |id|\n    1\nclaims |id|\n    1\n' > "$_t/glued.sdn"
+    _o=$(sh "$HERE/reseal-sdn-crc32.shs" --no-selftest "$_t/glued.sdn"); _rc=$?
+    case "$_rc:$_o" in "1:FAIL — "*"no blank line before table 'claims' at line 3"*) ;;
+        *) echo "selftest FAIL: glued table header resealed (rc=$_rc: $_o)"; _fails=$((_fails+1)) ;; esac
+    [ -z "$(csm_fs_tags "$_t/glued.sdn")" ] || { echo "selftest FAIL: refused reseal wrote a seal"; _fails=$((_fails+1)); }
 
     # Concurrent reseal (bug tracking_seal_drift_after_release_merge_2026-12-11):
     # two branches reseal the same shard with the real writer, then merge or
@@ -264,6 +272,11 @@ if [ "$SELFTEST_ONLY" -eq 1 ]; then
 fi
 case "$FILE" in *.sdn) ;; *) echo "ERROR — nothing was checked"; exit 2 ;; esac
 [ -f "$FILE" ] || { echo "ERROR — nothing was checked"; exit 2; }
+GLUED=$(printf '%s\n' "$FILE" | csm_glued_tables "") || { echo "ERROR — nothing was checked"; exit 2; }
+if [ -n "$GLUED" ]; then
+    printf '%s\n' "$GLUED" | awk -F'\t' '{ print "FAIL — " $1 " not sealed: no blank line before table \047" $2 "\047 at line " $3 " (the file does not load, or silently loses a table; add the line)" }'
+    exit 1
+fi
 ALGO=$(csm_policy_algo "$POLICY" "$FILE")
 RES=$(csm_seal_file "$FILE" "$ALGO") || { echo "ERROR — nothing was checked"; exit 2; }
 case "$RES" in

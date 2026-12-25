@@ -2875,6 +2875,13 @@ fn f64_into_words_trap() -> ! {
     std::process::exit(70);
 }
 
+/// An element that is no integer, extended into a packed list of integers.
+fn int_list_extend_trap() -> ! {
+    eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// Entry for compiled code that detects a non-float store into a packed
 /// `[f64]` array itself.
 #[no_mangle]
@@ -3351,32 +3358,42 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         if n > src_len {
             return false;
         }
-        let dst_f64 = (*dst_arr).is_f64_packed();
-        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
-            // Exactly one side holds raw doubles: copy element by element
-            // through the generic accessors. A packed destination checks every
-            // source element first, so a non-float leaves it unchanged.
-            // A packed f64 source into a `[u64]` destination is a type error:
-            // no float is converted into an integer word.
-            if !dst_f64 && (*dst_arr).is_u64_packed() {
+        let layout =
+            |arr: *const RuntimeArray| ((*arr).is_byte_packed(), (*arr).is_u64_packed(), (*arr).is_f64_packed());
+        if layout(dst_arr) != layout(src_arr) {
+            // `[1u8]` holds raw bytes, a typed `[u64]` raw words, `text.bytes()`
+            // or a mapped list tagged values: re-encode element by element, as
+            // the C runtime does. A packed destination checks every element
+            // first, so a refusal leaves it unchanged; it stops the program,
+            // because no caller looks at a `false`.
+            let src_f64 = (*src_arr).is_f64_packed();
+            if src_f64 && (*dst_arr).is_int_word_packed() {
                 f64_into_words_trap();
             }
-            if dst_f64 {
-                for i in 0..n as usize {
+            for i in 0..n as usize {
+                if (*dst_arr).is_f64_packed() {
                     f64_store_bits((*src_arr).element_at(i));
+                } else if ((*dst_arr).is_byte_packed() || (*dst_arr).is_u64_packed())
+                    && !slot_is_int_like((*src_arr).element_at(i))
+                {
+                    int_list_extend_trap();
                 }
             }
             for i in 0..n as usize {
-                if !rt_array_push_grow(dst, (*src_arr).element_at(i)) {
+                let item = (*src_arr).element_at(i);
+                // The word of a boxed u64: its slot holds an address.
+                let stored = if (*dst_arr).is_byte_packed() {
+                    rt_typed_bytes_u8_push(dst, slot_word(item))
+                } else {
+                    rt_array_push_grow(dst, item)
+                };
+                if !stored {
                     return false;
                 }
             }
             return true;
         }
-        if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
-            if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
-                return false;
-            }
+        if (*dst_arr).is_byte_packed() {
             let needed = (*dst_arr).len + n;
             if needed > (*dst_arr).capacity {
                 let old_cap = (*dst_arr).capacity;

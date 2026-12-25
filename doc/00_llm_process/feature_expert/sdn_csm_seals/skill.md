@@ -31,3 +31,9 @@ checkouts verify. Replaces the in-file `#sdn-crc32:` header (still accepted as L
   `pr-fix-land.shs`. Traps: `jj rebase` merges by path (no rename detection; not measured
   here); never shell-glob a seal pathspec (an index-only stage-1 seal is not on disk) -
   pass the glob to git quoted.
+- Blank line between tables (2026-12-25): `SdnDatabase.load` splits a file at empty lines only, so a
+  table header glued to the row above it is read as a row: the file does not load (fewer fields than
+  the table above has columns), or silently loses a table, under a correct seal
+  (`todo_db.sdn`, 2026-12-24). The gate reports it as `UNLOADABLE`, `reseal-sdn-crc32.shs` refuses to
+  seal it, and both row mergers (`sdn-rows-merge.shs`, `pr-fix-land.shs`) put the line back. One rule,
+  `csm_glued_tables` in `sdn-seal-lib.shs`; a line with only spaces does not separate tables.
