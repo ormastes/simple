@@ -1,0 +1,115 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-COMPILER
+"""Prevention spec for `unknown_named_argument_reported_as_missing_argument_2026-12-24`.
+
+Verifies unknown and duplicate named argument diagnostics across defaulted
+parameters, zero-arg functions, excess-argument calls, and cross-module imported
+functions/methods, while keeping missing-argument, excess-positional, and valid
+named calls intact.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+fn arity_errors(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "unknown_named_prev.spl", "unknown_named_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unknown_named_prev.spl")
+    val _hir = lowering.lower_module(ast)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+fn cross_module_errors(provider_src: text, consumer_src: text) -> [text]:
+    val log = Logger(level: 0)
+    val mod_p = parse_full_frontend(provider_src, "lib.prov", "lib.prov", log)
+    val mod_c = parse_full_frontend(consumer_src, "app.cons", "app.cons", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.prov"] = mod_p
+    modules["app.cons"] = mod_c
+    val files = [
+        SourceFile(path: "lib.prov", content: provider_src, module_name: "lib.prov"),
+        SourceFile(path: "app.cons", content: consumer_src, module_name: "app.cons")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var lowering = hirlowering_for_module("app.cons", surfaces)
+    val _hir = lowering.lower_module(mod_c)
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+val DECLS: text =
+    "fn f(a: i64, b: i64) -> i64:\n" +
+    "    a + b\n" +
+    "fn with_def(a: i64, b: i64 = 10) -> i64:\n" +
+    "    a + b\n" +
+    "fn zero() -> i64:\n" +
+    "    0\n"
+
+describe "unknown and duplicate named argument diagnostics (prevention)":
+    it "catches unknown and duplicate named arguments even when remaining parameters have defaults":
+        val e_unk = arity_errors(DECLS + "fn main() -> i64:\n    with_def(a: 1, z: 2)\n")
+        expect(e_unk.len()).to_equal(1)
+        expect(e_unk[0]).to_contain("unknown named argument: z")
+
+        val e_dup = arity_errors(DECLS + "fn main() -> i64:\n    with_def(a: 1, a: 2)\n")
+        expect(e_dup.len()).to_equal(1)
+        expect(e_dup[0]).to_contain("duplicate named argument: a")
+
+    it "catches unknown and duplicate named arguments on zero-arg and excess-argument calls":
+        val e_zero_named = arity_errors(DECLS + "fn main() -> i64:\n    zero(z: 1)\n")
+        expect(e_zero_named.len()).to_equal(1)
+        expect(e_zero_named[0]).to_contain("unknown named argument: z")
+
+        val e_zero_pos = arity_errors(DECLS + "fn main() -> i64:\n    zero(1)\n")
+        expect(e_zero_pos.len()).to_equal(1)
+        expect(e_zero_pos[0]).to_contain("accepts at most 0 argument(s)")
+
+        val e_excess_unk = arity_errors(DECLS + "fn main() -> i64:\n    f(a: 1, b: 2, z: 3)\n")
+        expect(e_excess_unk.len()).to_equal(1)
+        expect(e_excess_unk[0]).to_contain("unknown named argument: z")
+
+        val e_excess_dup = arity_errors(DECLS + "fn main() -> i64:\n    f(a: 1, b: 2, a: 3)\n")
+        expect(e_excess_dup.len()).to_equal(1)
+        expect(e_excess_dup[0]).to_contain("duplicate named argument: a")
+
+    it "reports unknown and duplicate named arguments on cross-module imported functions and methods":
+        val prov =
+            "pub fn pair(a: i64, b: i64 = 5) -> i64:\n" +
+            "    a + b\n" +
+            "pub class Box:\n" +
+            "    v: i64\n" +
+            "    fn add(x: i64, y: i64) -> i64:\n" +
+            "        self.v + x + y\n"
+        val cons =
+            "use lib.prov.\{pair, Box\}\n" +
+            "fn c1() -> i64:\n" +
+            "    pair(a: 1, bogus: 2)\n" +
+            "fn c2() -> i64:\n" +
+            "    pair(a: 1, a: 2)\n" +
+            "fn c3() -> i64:\n" +
+            "    val b = Box(v: 1)\n" +
+            "    b.add(x: 1, nope: 2)\n" +
+            "fn c4() -> i64:\n" +
+            "    val b = Box(v: 1)\n" +
+            "    b.add(x: 1, x: 2)\n"
+        val errs = cross_module_errors(prov, cons)
+        expect(errs.len()).to_equal(4)
+        expect(errs[0]).to_contain("unknown named argument: bogus")
+        expect(errs[1]).to_contain("duplicate named argument: a")
+        expect(errs[2]).to_contain("unknown named argument: nope")
+        expect(errs[3]).to_contain("duplicate named argument: x")
+
+    it "keeps genuine missing-argument diagnostics and valid named calls intact":
+        val e_miss = arity_errors(DECLS + "fn main() -> i64:\n    f(a: 1)\n")
+        expect(e_miss.len()).to_equal(1)
+        expect(e_miss[0]).to_contain("requires argument(s) b")
+
+        expect(arity_errors(DECLS + "fn main() -> i64:\n    f(b: 2, a: 1) + with_def(a: 1) + with_def(b: 3, a: 2) + zero()\n")).to_equal([])
