@@ -127,6 +127,7 @@ typedef struct {
 } RuntimeString;
 
 #define HEAP_STRING 1
+#include "../../common/boot/baremetal_text_letters.h"
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
@@ -405,6 +406,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
        len_val is the raw byte count, data is a raw pointer. */
     int32_t len = len_val;
     if (len < 0 || len > 0x100000) return NIL_VALUE;
+    if (len_val == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
