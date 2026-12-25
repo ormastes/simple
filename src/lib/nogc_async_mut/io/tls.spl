@@ -87,6 +87,9 @@ val MAX_EMPTY_RECORDS: i64 = 32
 
 class AsyncTlsStream:
     fd: i64
+    # Of this stream alone, and closed with it: a read or write takes the next
+    # completion of the driver without asking whose it is. So `close` is due on
+    # every path, or its event queue stays open like the socket.
     driver: IoDriver
     peer_addr: text
     is_closed: bool
@@ -264,10 +267,13 @@ class AsyncTlsStream:
 
     me _abort():
         """Closes the descriptor without a word to the peer."""
+        if self.is_closed:
+            return
         self.is_closed = true
         self.driver.submit_close(self.fd)
         self.driver.flush()
         self.driver.poll(1, 5000)
+        self.driver.close()
 
 fn stream_after_handshake(driver: IoDriver, fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
     """The stream of a finished handshake. It goes on with the sequence numbers
@@ -285,6 +291,7 @@ fn stream_after_handshake(driver: IoDriver, fd: i64, state: TlsHandshakeState) -
                 server_seq: state.server_seq
             ))
         None:
+            driver.close()
             tls_tcp_close(fd)
             Err(IoError(kind: IoErrorKind.Other, message: "handshake produced no session keys"))
 
@@ -353,10 +360,14 @@ class AsyncTlsListener:
 
         val hs_result = server_handshake(client_fd, self.tls_config, self.handshake_timeout_ms)
         match hs_result:
-            Ok(state): stream_after_handshake(self.driver, client_fd, state)
+            Ok(state): self._stream_of(client_fd, state)
             Err(e):
                 tls_tcp_close(client_fd)
                 Err(e)
+
+    fn _stream_of(client_fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
+        # Not self.driver: others may have operations under way on that one.
+        stream_after_handshake(IoDriver.new(), client_fd, state)
 
     me close():
         """Close the TLS listener."""
