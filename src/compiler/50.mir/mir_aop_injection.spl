@@ -172,9 +172,28 @@ fn _advice_new_err_call(renewed: LocalId, text_word: LocalId) -> MirInst:
 fn _advice_temp(id: i64, type_: MirType) -> MirLocal:
     MirLocal(id: LocalId(id: id), name: None, type_: type_, kind: LocalKind.Temp, is_ghost: false)
 
+fn _advice_defer_cleanup_blocks(func: MirFunction) -> (i64, i64):
+    var begin_id = -1
+    var end_id = -1
+    for block in func.blocks:
+        val lbl = block.label ?? ""
+        if lbl == "__simple_defer_cleanup":
+            begin_id = block.id.id
+        elif lbl == "__simple_defer_cleanup_end" or lbl.starts_with("aop_denied_defer_ret_"):
+            end_id = block.id.id
+    (begin_id, end_id)
+
+fn _advice_defer_err_local(func: MirFunction) -> LocalId:
+    for slot in func.locals:
+        if val name = slot.name:
+            if name == "__simple$defer_err":
+                return slot.id
+    LocalId(id: -1)
+
 # Call `advice_fn_name` before instruction `index` of block `block_id`. When it
-# returns Err the rest of the function does not run: the function returns that
-# Err, or the program stops when it has no such error to return.
+# returns Err the rest of the function does not run: pending defers run first
+# when the function has a defer cleanup region, then the function returns that
+# Err (or stops when it has no such error to return).
 fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial) -> MirFunction:
     var next_block = 0
     for block in func.blocks:
@@ -188,13 +207,31 @@ fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn
     val denied = LocalId(id: next_local + 3)
     val deny_id = BlockId(id: next_block)
     val rest_id = BlockId(id: next_block + 1)
+    val text_word = LocalId(id: next_local + 4)
+    val renewed = LocalId(id: next_local + 5)
+    val renews = on_error == AdviceDenial.ReturnNewErr
+    val returns_err = renews or on_error == AdviceDenial.ReturnErr
+    val cleanup_blocks = _advice_defer_cleanup_blocks(func)
+    val cleanup_begin = cleanup_blocks.0
+    val cleanup_end = cleanup_blocks.1
+    val run_cleanup = returns_err and cleanup_begin >= 0 and cleanup_end >= 0 and not (block_id == func.entry_block.id and index == 0)
+    val existing_err_slot = if run_cleanup: _advice_defer_err_local(func) else: LocalId(id: -1)
+    val err_slot = if existing_err_slot.id >= 0: existing_err_slot else: LocalId(id: next_local + (if renews: 6 else: 4))
     val advice = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(advice_fn_name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))),
         call_origin: MirCallOrigin.Source)
     var new_blocks: [MirBlock] = []
     for block in func.blocks:
         if block.id.id != block_id:
-            new_blocks.push(block)
+            if run_cleanup and block.id.id == cleanup_end:
+                new_blocks.push(MirBlock(
+                    id: block.id,
+                    label: Some("aop_denied_defer_ret_{cleanup_end}"),
+                    instructions: block.instructions,
+                    terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(err_slot))))
+                ))
+            else:
+                new_blocks.push(block)
         else:
             var head: [MirInst] = []
             var rest: [MirInst] = []
@@ -212,15 +249,16 @@ fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn
             new_blocks.push(MirBlock(id: rest_id, label: Some("aop_allowed_{rest_id.id}"), instructions: rest, terminator: block.terminator))
     # A caller frees the box of a Result it drops, so it must not get one that
     # the advice keeps.
-    val text_word = LocalId(id: next_local + 4)
-    val renewed = LocalId(id: next_local + 5)
-    val renews = on_error == AdviceDenial.ReturnNewErr
-    val renewal = if renews: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
-    val denial = if renews or on_error == AdviceDenial.ReturnErr:
-        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(if renews: renewed else: result))))
+    val err_value = if renews: renewed else: result
+    var deny_insts: [MirInst] = if renews: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
+    val denial = if run_cleanup:
+        deny_insts.push(MirInst(kind: MirInstKind.Copy(err_slot, err_value), span: None))
+        MirTerminator.Goto(BlockId(id: cleanup_begin))
+    elif returns_err:
+        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(err_value))))
     else:
         MirTerminator.Abort("advice {advice_fn_name} denied {func.name}")
-    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: renewal, terminator: denial))
+    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: deny_insts, terminator: denial))
     var slots: [MirLocal] = []
     for slot in func.locals: slots.push(slot)
     slots.push(_advice_temp(result.id, MirType.i64()))
@@ -230,6 +268,8 @@ fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn
     if renews:
         slots.push(_advice_temp(text_word.id, MirType.i64()))
         slots.push(_advice_temp(renewed.id, MirType.i64()))
+    if run_cleanup and existing_err_slot.id < 0:
+        slots.push(MirLocal(id: err_slot, name: Some("__simple$defer_err"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
     MirFunction(..func, blocks: new_blocks, locals: slots)
 
 # ============================================================================
