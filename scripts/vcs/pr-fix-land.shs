@@ -248,7 +248,9 @@ simulate_live_merge() { # repo head-sha live-base-sha -> rc 0 clean, 4 conflict/
     if [ "$_sm_rc" -ne 0 ] || [ -z "$_sm_tree" ]; then
         _sm_diag=$(head -n 3 "$_sm_err" | tr '\n' ' ')
         rm -f "$_sm_err"
-        MSG="synthetic merge of $_sm_head into live base $_sm_base conflicted${_sm_diag:+: $_sm_diag}"
+        # A conflict is exit 1 with a tree; an unreadable commit is exit 1 without one.
+        { [ "$_sm_rc" -eq 1 ] && [ -n "$_sm_tree" ]; } || { MSG="git merge-tree of $_sm_head and live base $_sm_base failed (rc=$_sm_rc)${_sm_diag:+: $_sm_diag}"; return 2; }
+        MSG="synthetic merge of $_sm_head into live base $_sm_base conflicted; merge the base into the PR first (sh scripts/vcs/gh-pr-sdn-sync.shs ${PR:-<pr>}): GitHub can land two crossing reseals of one file without reporting the conflict"
         return 4
     fi
     rm -f "$_sm_err"
@@ -694,6 +696,30 @@ selftest() {
     [ "$_rc" -eq 4 ] || fail "duplicate seal not rejected by simulate_live_merge (rc=$_rc $MSG)"
     simulate_live_merge "$_g" "$_P3" "$_M"; _rc=$?
     [ "$_rc" -eq 4 ] || fail "conflict not rejected by simulate_live_merge (rc=$_rc $MSG)"
+
+    # Two reseals of one file whose rows merge without a text conflict: only the
+    # renamed seals collide. GitHub landed such a merge (#20649, #20655).
+    _n=$((_n+1))
+    _cross() { # branch row-to-change
+        git checkout -q -B "$1" "$_O"
+        printf 'cross |id, status|\n    1, open\n    2, open\n    3, open\n    4, open\n    5, open\n' > doc/cross.sdn
+        [ -z "$2" ] || { sed "s/$2, open/$2, done/" doc/cross.sdn > doc/cross.new && mv doc/cross.new doc/cross.sdn; }
+        sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/cross.sdn >/dev/null
+        git add -A && git commit -qm "$1"
+    }
+    _cross x_base ""; _keep=$_O; _O=$(git rev-parse HEAD)
+    _cross x_a 1; _XA=$(git rev-parse HEAD); _cross x_b 5; _XB=$(git rev-parse HEAD); _O=$_keep
+    simulate_live_merge "$_g" "$_XB" "$_XA"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *gh-pr-sdn-sync.shs*) true ;; *) false ;; esac; } \
+        || fail "crossing reseals not refused with the sync hint (rc=$_rc $MSG)"
+    git merge-tree --write-tree "$_XA" "$_XB" 2>&1 | grep -q 'CONFLICT (content)' && fail "crossing fixture has a text conflict"
+    do_merge "$_g" "$_XB" "$_XA" && simulate_live_merge "$_g" "$MERGE_SHA" "$_XA" || fail "synced crossing reseals refused: $MSG"
+
+    # A git error is not a conflict: ERROR (2), no sync hint.
+    _n=$((_n+1))
+    simulate_live_merge "$_g" "$_P" 0123456789012345678901234567890123456789; _rc=$?
+    { [ "$_rc" -eq 2 ] && case "$MSG" in *gh-pr-sdn-sync.shs*) false ;; *"merge-tree"*failed*) true ;; *) false ;; esac; } \
+        || fail "git error reported as a conflict (rc=$_rc $MSG)"
 
     # 14 duplicate TODO ID in doc/08_tracking/todo/todo_db.sdn rejected by do_merge & simulate_live_merge
     _n=$((_n+1))
