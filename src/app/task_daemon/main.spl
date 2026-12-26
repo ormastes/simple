@@ -19,6 +19,7 @@
 #   exit_code=-1
 #   start_time=1234567890
 
+use std.common.text_advanced.{escape_json}
 use std.fs.{file_read_text, file_write_text, file_exists, mkdir_p, list_dir}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
@@ -45,12 +46,36 @@ fn next_task_id() -> text:
     file_write_text(COUNTER_FILE, str(next_id + 1))
     "t" + str(next_id)
 
+fn task_id_valid(id: text) -> bool:
+    val n = id.byte_len()
+    if n == 0 or n > 64:
+        return false
+    var i = 0
+    while i < n:
+        val b = id.byte_at(i).to_i64()
+        val is_digit = b >= 48 and b <= 57
+        val is_upper = b >= 65 and b <= 90
+        val is_lower = b >= 97 and b <= 122
+        val is_punct = b == 45 or b == 95
+        if not (is_digit or is_upper or is_lower or is_punct):
+            return false
+        i = i + 1
+    true
+
+fn task_json_escape(value: text) -> text:
+    escape_json(value)
+
+fn task_sanitize_field_value(value: text) -> text:
+    value.replace("\r", " ").replace("\n", " ")
+
 fn write_task(id: text, command: text, pid: i64, status: text, exit_code: i64):
     val now = time_now_unix_micros()
+    val safe_cmd = task_sanitize_field_value(command)
+    val safe_status = task_sanitize_field_value(status)
     var content = "id=" + id + "\n"
-    content = content + "command=" + command + "\n"
+    content = content + "command=" + safe_cmd + "\n"
     content = content + "pid=" + str(pid) + "\n"
-    content = content + "status=" + status + "\n"
+    content = content + "status=" + safe_status + "\n"
     content = content + "exit_code=" + str(exit_code) + "\n"
     content = content + "start_time=" + str(now) + "\n"
     file_write_text(TASK_DIR + "/" + id + ".task", content)
@@ -76,14 +101,15 @@ fn update_task_field(id: text, field: text, value: text):
     val prefix = field + "="
     var new_lines: [text] = []
     var found = false
+    val safe_value = task_sanitize_field_value(value)
     for line in lines:
         if line.starts_with(prefix):
-            new_lines.push(prefix + value)
+            new_lines.push(prefix + safe_value)
             found = true
         else:
             new_lines.push(line)
     if not found:
-        new_lines.push(prefix + value)
+        new_lines.push(prefix + safe_value)
     file_write_text(path, new_lines.join("\n"))
 
 fn refresh_task(id: text):
@@ -118,11 +144,11 @@ fn cmd_submit(args: [text]):
 
     if pid < 0:
         write_task(tid, command, -1, "failed", -1)
-        print "{\"taskId\":\"" + tid + "\",\"status\":\"failed\",\"error\":\"spawn failed\"}"
+        print "{\"taskId\":\"" + task_json_escape(tid) + "\",\"status\":\"failed\",\"error\":\"spawn failed\"}"
         return
 
     write_task(tid, command, pid, "working", -1)
-    print "{\"taskId\":\"" + tid + "\",\"status\":\"working\",\"pid\":" + str(pid) + "}"
+    print "{\"taskId\":\"" + task_json_escape(tid) + "\",\"status\":\"working\",\"pid\":" + str(pid) + "}"
 
 fn cmd_status(args: [text]):
     if args.len() == 0:
@@ -130,9 +156,12 @@ fn cmd_status(args: [text]):
         return
 
     val tid = args[0]
+    if not task_id_valid(tid):
+        print "{\"error\":\"Invalid task id\"}"
+        return
     val task_path = TASK_DIR + "/" + tid + ".task"
     if not file_exists(task_path):
-        print "{\"error\":\"Task not found: " + tid + "\"}"
+        print "{\"error\":\"Task not found: " + task_json_escape(tid) + "\"}"
         return
 
     refresh_task(tid)
@@ -152,7 +181,7 @@ fn cmd_status(args: [text]):
         print "-- " + command + " (exit: " + exit_code + ") --"
         print output
     else:
-        print "{\"taskId\":\"" + tid + "\",\"status\":\"" + status + "\",\"command\":\"" + command + "\"}"
+        print "{\"taskId\":\"" + task_json_escape(tid) + "\",\"status\":\"" + task_json_escape(status) + "\",\"command\":\"" + task_json_escape(command) + "\"}"
         if output != "":
             print "Partial output:"
             print output
@@ -163,14 +192,17 @@ fn cmd_cancel(args: [text]):
         return
 
     val tid = args[0]
+    if not task_id_valid(tid):
+        print "{\"error\":\"Invalid task id\"}"
+        return
     val task_path = TASK_DIR + "/" + tid + ".task"
     if not file_exists(task_path):
-        print "{\"error\":\"Task not found: " + tid + "\"}"
+        print "{\"error\":\"Task not found: " + task_json_escape(tid) + "\"}"
         return
 
     val status = read_task_field(tid, "status")
     if status != "working":
-        print "{\"error\":\"Task not running: " + tid + " (status: " + status + ")\"}"
+        print "{\"error\":\"Task not running: " + task_json_escape(tid) + " (status: " + task_json_escape(status) + ")\"}"
         return
 
     val pid_str = read_task_field(tid, "pid")
@@ -179,7 +211,7 @@ fn cmd_cancel(args: [text]):
         process_kill(pid)
     update_task_field(tid, "status", "cancelled")
     update_task_field(tid, "exit_code", "-1")
-    print "{\"taskId\":\"" + tid + "\",\"status\":\"cancelled\"}"
+    print "{\"taskId\":\"" + task_json_escape(tid) + "\",\"status\":\"cancelled\"}"
 
 fn cmd_list():
     ensure_dirs()
@@ -197,7 +229,7 @@ fn cmd_list():
         val status = read_task_field(tid, "status")
         val command = read_task_field(tid, "command")
         val exit_code = read_task_field(tid, "exit_code")
-        var entry = "{\"id\":\"" + tid + "\",\"status\":\"" + status + "\",\"command\":\"" + command + "\""
+        var entry = "{\"id\":\"" + task_json_escape(tid) + "\",\"status\":\"" + task_json_escape(status) + "\",\"command\":\"" + task_json_escape(command) + "\""
         if status == "completed" or status == "failed":
             entry = entry + ",\"exit_code\":" + exit_code
         entry = entry + "}"
