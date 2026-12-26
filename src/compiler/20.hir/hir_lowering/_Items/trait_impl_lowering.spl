@@ -292,6 +292,8 @@ impl HirLowering:
             # trait-level ones are folded in here.
             if type_params.len() > 0:
                 hir_fn.is_generic_template = true
+            if type_params.len() == 0 and hir_fn.type_params.len() == 0:
+                self.record_method_params_v1(hir_fn)
             # Check if method has a body (default implementation)
             # ParserFunction.body is a Block, check if it has statements
             if m.body.stmts.is_empty():
@@ -621,15 +623,24 @@ impl HirLowering:
                                     self.symbols, type_, trait_, has_trait, self.module_filename, default_fn.name)
                                 if primitive_default_name != "":
                                     concrete_symbol_name = primitive_default_name
-                                val concrete_symbol = self.symbols.define(
-                                    concrete_symbol_name,
-                                    if default_fn.is_static: SymbolKind.Function else: SymbolKind.Method,
-                                    concrete_symbol_type,
-                                    default_fn.span,
-                                    default_fn.visibility,
-                                    false,
-                                    self.module_filename
-                                )
+                                val existing_default_symbol = self.symbols.lookup_or_invalid(concrete_symbol_name)
+                                val concrete_symbol = if existing_default_symbol.is_valid():
+                                    if val updated_default_sym = self.symbols.get_symbol_raw(existing_default_symbol.id):
+                                        if updated_default_sym.type_.is_none() and concrete_symbol_type.is_some():
+                                            var refreshed_default = updated_default_sym
+                                            refreshed_default.type_ = concrete_symbol_type
+                                            self.symbols.symbols[existing_default_symbol.id] = refreshed_default
+                                    existing_default_symbol
+                                else:
+                                    self.symbols.define(
+                                        concrete_symbol_name,
+                                        if default_fn.is_static: SymbolKind.Function else: SymbolKind.Method,
+                                        concrete_symbol_type,
+                                        default_fn.span,
+                                        default_fn.visibility,
+                                        false,
+                                        self.module_filename
+                                    )
                                 self.copy_call_arity_row(default_fn.symbol.id, concrete_symbol.id)
                                 if default_fn.is_mutable and default_fn.is_method and not default_fn.is_static:
                                     if owner_is_unit:
@@ -648,6 +659,8 @@ impl HirLowering:
                                 # trait's own `defaults` retains the trait receiver type.
                                 val concrete_default = clone_trait_default_for_impl(default_fn, concrete_symbol, type_)
                                 methods[default_fn.name] = concrete_symbol
+                                if type_params.len() == 0 and concrete_default.type_params.len() == 0:
+                                    self.record_method_params_v1(concrete_default)
                                 self.lowered_impl_functions[concrete_symbol.id] = concrete_default
                                 var default_ret_struct_name = ""
                                 var default_ret_is_array = false
