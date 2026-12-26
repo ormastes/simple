@@ -1,0 +1,86 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_log_helpers.spl
+"""
+Focused unit spec for `log_module_surface_stage_enabled_v1`,
+`log_module_surface_stage_line_v1`, and `log_module_surface_stage`.
+
+Verifies that:
+- Per-file phase-2 sub-stage trace lines (`parse-start`, `parse-done`,
+  `surface-done`, `promote-done`, `commit-done`) are silent by default when
+  `SIMPLE_COMPILER_PHASE_PROFILE`, `SIMPLE_COMPILER_TRACE`, and
+  `SIMPLE_COMPILER_PHASE_PROFILE_FILE` are unset or `"0"`.
+- They emit the exact expected stderr line when `SIMPLE_COMPILER_PHASE_PROFILE=1`,
+  `SIMPLE_COMPILER_TRACE=1`, or `SIMPLE_COMPILER_PHASE_PROFILE_FILE` is set.
+- `log_module_surface_released` remains unconditional so memory-slope contract
+  gates continue to observe every released source, and
+  `log_module_surface_stage` delegates to `log_module_surface_stage_line_v1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use compiler.driver.driver_log_helpers.{
+    log_module_surface_stage_enabled_v1,
+    log_module_surface_stage_line_v1,
+    log_module_surface_stage
+}
+
+fn _restore_env_opt(name: text, saved: text?):
+    match saved:
+        case Some(value):
+            env_set(name, value)
+        case None:
+            env_unset(name)
+
+describe "log_module_surface_stage_enabled_v1":
+    it "disables verbose per-file phase2 sub-stage logs by default":
+        expect(log_module_surface_stage_enabled_v1(false, "")).to_equal(false)
+
+    it "enables sub-stage logs when phase trace or profile file is active":
+        expect(log_module_surface_stage_enabled_v1(true, "")).to_equal(true)
+        expect(log_module_surface_stage_enabled_v1(false, "/tmp/profile.log")).to_equal(true)
+        expect(log_module_surface_stage_enabled_v1(true, "/tmp/profile.log")).to_equal(true)
+
+    it "gates all five sub-stages through the production env-wired helper":
+        val saved_prof = env_get_opt("SIMPLE_COMPILER_PHASE_PROFILE")
+        val saved_trace = env_get_opt("SIMPLE_COMPILER_TRACE")
+        val saved_file = env_get_opt("SIMPLE_COMPILER_PHASE_PROFILE_FILE")
+        env_unset("SIMPLE_COMPILER_PHASE_PROFILE")
+        env_unset("SIMPLE_COMPILER_TRACE")
+        env_unset("SIMPLE_COMPILER_PHASE_PROFILE_FILE")
+
+        for stage in ["parse-start", "parse-done", "surface-done", "promote-done", "commit-done"]:
+            expect(log_module_surface_stage_line_v1("src/a.spl", stage)).to_equal("")
+        log_module_surface_stage("src/a.spl", "parse-start")
+
+        env_set("SIMPLE_COMPILER_PHASE_PROFILE", "0")
+        expect(log_module_surface_stage_line_v1("src/a.spl", "parse-start")).to_equal("")
+        env_unset("SIMPLE_COMPILER_PHASE_PROFILE")
+
+        env_set("SIMPLE_COMPILER_TRACE", "0")
+        expect(log_module_surface_stage_line_v1("src/a.spl", "parse-start")).to_equal("")
+        env_unset("SIMPLE_COMPILER_TRACE")
+
+        env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1")
+        expect(log_module_surface_stage_line_v1("src/a.spl", "parse-start")).to_equal(
+            "phase2:surface:file:parse-start path=src/a.spl\n")
+        env_unset("SIMPLE_COMPILER_PHASE_PROFILE")
+
+        env_set("SIMPLE_COMPILER_TRACE", "1")
+        expect(log_module_surface_stage_line_v1("src/a.spl", "parse-start")).to_equal(
+            "phase2:surface:file:parse-start path=src/a.spl\n")
+        env_unset("SIMPLE_COMPILER_TRACE")
+
+        env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "/tmp/phase.profile")
+        expect(log_module_surface_stage_line_v1("src/a.spl", "parse-start")).to_equal(
+            "phase2:surface:file:parse-start path=src/a.spl\n")
+
+        _restore_env_opt("SIMPLE_COMPILER_PHASE_PROFILE", saved_prof)
+        _restore_env_opt("SIMPLE_COMPILER_TRACE", saved_trace)
+        _restore_env_opt("SIMPLE_COMPILER_PHASE_PROFILE_FILE", saved_file)
+
+    it "keeps log_module_surface_released unconditional and delegates log_module_surface_stage":
+        val src = file_read("src/compiler/80.driver/driver_log_helpers.spl")
+        expect(src).to_contain("pub fn log_module_surface_released(path: text, seq: i64):\n    eprint(\"phase2:surface:file:released path=\{path\} seq=\{seq\}\\n\")")
+        expect(src).to_contain("pub fn log_module_surface_stage(path: text, stage: text):\n    val line = log_module_surface_stage_line_v1(path, stage)\n    if line != \"\":\n        eprint(line)")
