@@ -29,6 +29,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
 use compiler.backend.aot_target_normalization.{backend_aot_simpleos_target_triple}
+use compiler.backend.baremetal_native_link.{baremetal_explicit_linker_script_v1}
 fn is_simpleos_riscv64_link(user_objects: [text], output: text) -> bool:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     if is_simpleos_riscv64_target(target):
@@ -106,6 +107,75 @@ fn is_simpleos_riscv32_link_for_target(target: text, user_objects: [text], outpu
 
 fn is_simpleos_riscv32_target(target: text) -> bool:
     target == "riscv32imac-simpleos" or target == "riscv32imac-unknown-simpleos" or target == "riscv32imac-unknown-simpleos-elf" or target == "riscv32imac-unknown-none" or target == "riscv32imac-unknown-none-elf" or target == "riscv32-unknown-none" or target == "riscv32-unknown-none-elf"
+
+fn is_simpleos_x86_32_target(target: text) -> bool:
+    target == "i686-unknown-none" or target == "i686-unknown-none-elf" or target == "i386-unknown-none" or target == "i386-unknown-none-elf" or target == "x86_32-unknown-none" or target == "x86_32-unknown-none-elf"
+
+fn simpleos_x86_32_effective_linker_script_v1(linker_flags: [text] = []) -> text:
+    val from_flags = baremetal_explicit_linker_script_v1(linker_flags)
+    if from_flags != "":
+        return from_flags
+    val from_native = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+    if from_native != "":
+        return from_native
+    val from_simple = env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+    if from_simple != "":
+        return from_simple
+    env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
+
+fn _simpleos_x86_32_boot_dir_complete_v1(boot_dir: text) -> bool:
+    boot_dir != "" and
+        file_exists("{boot_dir}/crt0.s") and
+        file_exists("{boot_dir}/enter_user_first.s") and
+        file_exists("{boot_dir}/baremetal_stubs.c")
+
+fn simpleos_x86_32_boot_dir_v1(linker_script: text) -> text:
+    """Resolve the SimpleOS x86_32 boot directory (`crt0.s`, `enter_user_first.s`,
+    `baremetal_stubs.c`) adjacent to `linker_script`, or the in-tree default
+    when `linker_script` names an `arch/x86_32/linker.ld` layout."""
+    if linker_script != "":
+        val norm = linker_script.replace("\\", "/")
+        val slash = norm.last_index_of("/")
+        val parent = if slash > 0: norm.substring(0, slash) elif slash == 0: "/" else: "."
+        val sibling_boot = if parent == "/": "/boot" else: "{parent}/boot"
+        if _simpleos_x86_32_boot_dir_complete_v1(sibling_boot):
+            return sibling_boot
+        if norm.ends_with("arch/x86_32/linker.ld"):
+            val fallback_boot = "examples/09_embedded/simple_os/arch/x86_32/boot"
+            if _simpleos_x86_32_boot_dir_complete_v1(fallback_boot):
+                return fallback_boot
+        return ""
+    val default_boot = "examples/09_embedded/simple_os/arch/x86_32/boot"
+    if _simpleos_x86_32_boot_dir_complete_v1(default_boot):
+        return default_boot
+    ""
+
+fn is_simpleos_x86_32_link(user_objects: [text], output: text, linker_flags: [text] = []) -> bool:
+    """True when a bare i686/x86_32 link targets a SimpleOS x86_32 kernel
+    (either by SimpleOS x86_32 output name or by a `--linker-script` whose
+    directory provides the x86_32 SimpleOS boot files)."""
+    if output.contains("simpleos_x86_32") or output.contains("simpleos_i686"):
+        return true
+    val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    if not is_simpleos_x86_32_target(target):
+        return false
+    val script = simpleos_x86_32_effective_linker_script_v1(linker_flags)
+    if script == "":
+        return false
+    simpleos_x86_32_boot_dir_v1(script) != ""
+
+fn simpleos_x86_32_clang_flags(opt_level: i64, boot_dir: text) -> [text]:
+    var opt = "-O2"
+    if opt_level <= 0:
+        opt = "-O0"
+    elif opt_level == 1:
+        opt = "-Os"
+    [
+        "--target=i686-unknown-none-elf", "-march=i686", "-mno-sse", "-mno-mmx",
+        "-DSIMPLEOS_ARCH_X86_32=1", "-Qunused-arguments",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-pic",
+        "-ffunction-sections", opt, "-I", boot_dir, "-c"
+    ]
 
 # Canonical `*-simpleos` triple -> user-process arch. `*-none*` and
 # filename-selected builds return "" and keep their kernel link lanes.

@@ -2654,7 +2654,41 @@ impl MirLowering:
             case _: ()
         func
 
-    me pad_trailing_default_args(func: MirOperand, args_in: [MirOperand]) -> [MirOperand]:
+    fn direct_call_is_variadic_v1(func: MirOperand) -> bool:
+        match func.kind:
+            case MirOperandKind.Const(_, ty):
+                match ty.kind:
+                    case MirTypeKind.FuncPtr(sig): sig.is_variadic
+                    case _: false
+            case _: false
+
+    fn resolve_owned_param_defaults_v1(callee_name: text, resolved_symbol: SymbolId?) -> ([HirParam]?, text):
+        if val sym_id = resolved_symbol:
+            if sym_id != None and sym_id.id >= 0:
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(sym_id.id)
+                if val present_sym = optional_sym:
+                    val sym: HirSymbol = present_sym
+                    val is_callable = match sym.kind:
+                        case SymbolKind.Function | SymbolKind.Method: true
+                        case _: false
+                    if is_callable:
+                        val owner = mir_layout_canonical_module_name(self.canonical_module_owner_v1(sym.defining_module ?? ""))
+                        if owner != "":
+                            val candidates: [text] = [
+                                callee_name,
+                                callee_name.replace("-", "_"),
+                                sym.name,
+                                sym.name.replace("::", ".")
+                            ]
+                            for cand in candidates:
+                                if cand != "":
+                                    val hit = bootstrap_fn_param_defaults_lookup_owned(owner, cand)
+                                    if hit.?:
+                                        return (hit, "{owner}#{cand}")
+        (None, "")
+
+    me pad_trailing_default_args(func: MirOperand, args_in: [MirOperand],
+            resolved_symbol: SymbolId? = None) -> [MirOperand]:
         """Append the declared default for every omitted TRAILING parameter.
 
         Without this the short call was emitted as-is and the callee read an
@@ -2672,9 +2706,9 @@ impl MirLowering:
         Defaults are lowered as EXPRESSIONS via `lower_expr`, so a default that
         is a call, a const reference or any other expression works, not just a
         literal. The pad is all-or-nothing: if any omitted slot lacks a
-        declared default the arg list is returned untouched, so a genuinely
-        under-supplied call still fails the way it did before rather than being
-        silently completed with a wrong value."""
+        declared default, an owner-proven Source call reports a lowering error
+        instead of silently emitting a short call, while an unproven/ambient
+        lookup leaves the argument list untouched."""
         # The verified source path cannot consult process-global name rows,
         # including method routes that reach this helper before final emit.
         if self.verification_capture_enabled:
@@ -2684,8 +2718,11 @@ impl MirLowering:
         if callee_name == "":
             return args_in
         if self.declaration_repository != None:
-            return self.pad_declaration_default_call_args_v1(callee_name, args_in)
-        val maybe_params = bootstrap_fn_param_defaults_lookup(callee_name)
+            return self.pad_declaration_default_call_args_v1(callee_name, args_in, resolved_symbol, func.call_origin)
+        val (owned_params, owned_key) = self.resolve_owned_param_defaults_v1(callee_name, resolved_symbol)
+        val owner_proven = owned_params.?
+        val lookup_key = if owner_proven: owned_key else: callee_name
+        val maybe_params = if owner_proven: owned_params else: bootstrap_fn_param_defaults_lookup(callee_name)
         if not maybe_params.?:
             if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                 eprint("[mir-default-pad-miss] case=lookup_none callee={callee_name} given={args_in.len()}\n")
@@ -2698,12 +2735,14 @@ impl MirLowering:
             if not params[probe].has_default:
                 if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                     eprint("[mir-default-pad-miss] case=no_default callee={callee_name} given={args_in.len()} arity={params.len()} missing_slot={probe}\n")
+                if owner_proven and func.call_origin == MirCallOrigin.Source and not self.direct_call_is_variadic_v1(func):
+                    self.error_fatal("MIR lowering error: call to '{callee_name}' omits required parameter '{params[probe].name}' at slot {probe} (given {args_in.len()}, expected {params.len()})", None)
                 return args_in
             probe = probe + 1
         var result = args_in
         var i = args_in.len()
         while i < params.len():
-            val default_expr = self.bind_resident_default_global_v1(callee_name, params[i].default)
+            val default_expr = self.bind_resident_default_global_v1(lookup_key, params[i].default)
             var default_local = self.lower_outside_body_v1(default_expr, params[i].type_)
             match params[i].type_.kind:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
@@ -2886,7 +2925,7 @@ impl MirLowering:
         val args_in = if self.verification_capture_enabled:
             self.verification_pad_default_args_v1(resolved_symbol, args_in_raw)
         else:
-            self.pad_trailing_default_args(func, args_in_raw)
+            self.pad_trailing_default_args(func, args_in_raw, resolved_symbol)
         val abi_func = self.direct_file_write_bytes_array_alias(func, args_in.len(), adapted_file_write_receipt)
         val (boxed_args, freed_text_copies) = self.box_text_abi_args(abi_func, args_in)
         val expanded_args = self.expand_text_abi_args(abi_func, boxed_args)

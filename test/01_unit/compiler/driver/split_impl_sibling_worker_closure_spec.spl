@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/80.driver/driver_worker_surface_closure_v1.spl
+# @cover src/compiler/80.driver/driver_source_parse_streaming.spl
+# bug: native_split_impl_sibling_method_unresolved_2026-12-24
+"""
+## Purpose and audience
+
+Regression and prevention spec for split-impl sibling resolution in per-file
+native builds:
+1. A file declaring `class SplitBox` calls `self.base_value()` whose `impl
+   SplitBox:` lives in a sibling file `ext_a.spl` (which imports `core_a.spl`).
+2. `worker_split_impl_sibling_paths_v1` discovers `ext_a.spl` from the closure
+   without requiring a circular import from `core_a.spl` to `ext_a.spl`, and
+   also discovers sibling `impl` files for `browser_session_runtime.spl`-style
+   peer `impl` units, while excluding unrelated files that declare their own
+   same-named type.
+3. End-to-end HIR -> MIR lowering confirms `core_a.spl` lowers cleanly with
+   zero errors once its split-impl sibling is in the provider set.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.driver.driver_worker_surface_closure_v1.{
+    worker_declared_nominal_names_v1,
+    worker_impl_target_names_v1,
+    worker_split_impl_sibling_paths_v1
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+describe "split-impl sibling discovery in per-file worker closure":
+    it "extracts top-level nominal declarations and impl targets while skipping docstrings":
+        val src = "\"\"\"\nclass FakeDoc:\nimpl FakeImpl:\n\"\"\"\n# class FakeComment:\npub class SplitBox<T>:\n    n: i64\n\nstruct Helper:\n    x: i64\n\nenum Kind:\n    A\n\nimpl<T> SplitBox<T>:\n    fn a() -> i64: 1\n\nimpl Display for os.core_a.Helper:\n    fn show() -> text: \"\"\n"
+        expect(worker_declared_nominal_names_v1(src)).to_equal(["SplitBox", "Helper", "Kind"])
+        expect(worker_impl_target_names_v1(src)).to_equal(["SplitBox", "Helper"])
+
+    it "discovers split-impl siblings for both declaring and peer-impl targets without pulling unrelated same-named owners":
+        val src_core = "class SplitBox:\n    n: i64\n\nimpl SplitBox:\n    fn twice() -> i64:\n        self.base_value() * 2\n"
+        val src_ext1 = "use os.core_a.{" + "SplitBox}\n\nimpl SplitBox:\n    fn base_value() -> i64:\n        self.n + 1\n"
+        val src_ext2 = "use os.core_a.{" + "SplitBox}\n\nimpl SplitBox:\n    fn triple() -> i64:\n        self.base_value() * 3\n"
+        val src_unrelated = "class SplitBox:\n    other: text\n\nimpl SplitBox:\n    fn unrelated() -> text:\n        self.other\n"
+        val src_entry = "use os.core_a.{" + "SplitBox}\nuse os.ext_a.*\nfn main():\n    val b = SplitBox(n: 20)\n"
+
+        val paths = ["src/os/core_a.spl", "src/os/ext_a.spl", "src/os/ext_b.spl", "src/other/unrelated.spl", "src/os/entry.spl"]
+        val contents = [src_core, src_ext1, src_ext2, src_unrelated, src_entry]
+
+        step("Declaring target core_a.spl pulls both ext_a and ext_b, but not unrelated SplitBox owner")
+        val for_core = worker_split_impl_sibling_paths_v1(paths, contents, ["src/os/core_a.spl"])
+        expect(for_core).to_equal(["src/os/ext_a.spl", "src/os/ext_b.spl"])
+
+        step("Peer impl target ext_b.spl pulls sibling ext_a.spl")
+        val for_ext2 = worker_split_impl_sibling_paths_v1(paths, contents, ["src/os/ext_b.spl"])
+        expect(for_ext2).to_equal(["src/os/ext_a.spl"])
+
+        step("Pure-function entry target pulls no split-impl siblings")
+        val for_entry = worker_split_impl_sibling_paths_v1(paths, contents, ["src/os/entry.spl"])
+        expect(for_entry).to_equal([])
+
+    it "wires split-impl sibling seeding into driver_source_parse_streaming":
+        val src = file_read("src/compiler/80.driver/driver_source_parse_streaming.spl")
+        expect(src).to_contain("worker_split_impl_sibling_paths_v1")
+        expect(src).to_contain("mir_split_impl_paths")
+
+    it "lowers SplitBox declaring module with zero errors once split-impl sibling is provided":
+        val src_a = "class SplitBox:\n    n: i64\n\nimpl SplitBox:\n    fn twice() -> i64:\n        self.base_value() * 2\n"
+        val src_b = "use os.core_a.{" + "SplitBox}\n\nimpl SplitBox:\n    fn base_value() -> i64:\n        self.n + 1\n"
+        val siblings = worker_split_impl_sibling_paths_v1(
+            ["os/core_a.spl", "os/ext_a.spl"], [src_a, src_b], ["os/core_a.spl"])
+        expect(siblings).to_equal(["os/ext_a.spl"])
+
+        val ast_a = parse_full_frontend(src_a, "os/core_a.spl", "os.core_a", Logger(level: 0))
+        val ast_b = parse_full_frontend(src_b, "os/ext_a.spl", "os.ext_a", Logger(level: 0))
+        var mods: Dict<text, ParserModule> = {}
+        mods["os.core_a"] = ast_a
+        mods["os.ext_a"] = ast_b
+        val sources = [
+            SourceFile(path: "os/core_a.spl", content: src_a, module_name: "os.core_a"),
+            SourceFile(path: "os/ext_a.spl", content: src_b, module_name: "os.ext_a")
+        ]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        var hl_a = hirlowering_for_module("os.core_a", surfaces)
+        val hir_a = hl_a.lower_module(ast_a)
+        var hl_b = hirlowering_for_module("os.ext_a", surfaces)
+        val hir_b = hl_b.lower_module(ast_b)
+        var providers_map: Dict<text, HirModule> = {}
+        providers_map["os.core_a"] = hir_a
+        providers_map["os.ext_a"] = hir_b
+
+        step("Without sibling provider, MIR lowering reproduces unresolved method call")
+        var ml_missing = MirLowering.new(hir_a.symbols)
+        ml_missing.prescan_module_struct_names(providers_map, "os.core_a")
+        val _mir_missing = ml_missing.lower_module(hir_a, [hir_a], false)
+        expect(ml_missing.errors.len()).to_be_greater_than(0)
+        expect(ml_missing.errors[0].message).to_contain("unresolved method call: base_value")
+
+        step("With discovered split-impl sibling provider, MIR lowering succeeds with 0 errors")
+        var ml_ok = MirLowering.new(hir_a.symbols)
+        ml_ok.prescan_module_struct_names(providers_map, "os.core_a")
+        ml_ok.prescan_module_struct_names(providers_map, "os.ext_a")
+        val _mir_ok = ml_ok.lower_module(hir_a, [hir_a, hir_b], false)
+        expect(ml_ok.errors.len()).to_equal(0)

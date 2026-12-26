@@ -265,8 +265,17 @@ impl MirLowering:
         if not writer.ok: return ""
         sha256_text(writer.finish())
 
+    me _register_declaration_defaults_one_v1(key: text, owner: text, function: MirHirFunctionDeclarationV1, identity: text):
+        if key == "" or self.declaration_parameter_defaults_ambiguous.has(key): return
+        if self.declaration_parameter_defaults.has(key):
+            val prior: MirHirCallableDefaultsV1 = self.declaration_parameter_defaults[key]
+            if self.declaration_defaults_identity_v1(prior.module_name, prior.function) != identity:
+                self.declaration_parameter_defaults_ambiguous[key] = true
+            return
+        self.declaration_parameter_defaults[key] = MirHirCallableDefaultsV1(module_name: owner, function: function)
+
     me register_declaration_defaults_v1(name: text, owner: text, function: MirHirFunctionDeclarationV1):
-        if name == "" or self.declaration_parameter_defaults_ambiguous.has(name): return
+        if name == "": return
         # Keep legacy lookup ambiguity visible; never lend the last same-name
         # default to a caller. Exact physical aliases have the same owner,
         # source path, declaration symbol, type/default identity.
@@ -274,12 +283,10 @@ impl MirLowering:
         if identity == "":
             self.error_fatal("declaration defaults have no admitted owner: {name}", Some(function.span))
             return
-        if self.declaration_parameter_defaults.has(name):
-            val prior: MirHirCallableDefaultsV1 = self.declaration_parameter_defaults[name]
-            if self.declaration_defaults_identity_v1(prior.module_name, prior.function) != identity:
-                self.declaration_parameter_defaults_ambiguous[name] = true
-            return
-        self.declaration_parameter_defaults[name] = MirHirCallableDefaultsV1(module_name: owner, function: function)
+        self._register_declaration_defaults_one_v1(name, owner, function, identity)
+        val canonical_owner = mir_layout_canonical_module_name(owner)
+        if canonical_owner != "" and not name.contains("#"):
+            self._register_declaration_defaults_one_v1("{canonical_owner}#{name}", owner, function, identity)
 
     me load_declaration_raw_expression_v1(owner: text, artifact: MirHirExpressionArtifactV1) -> HirExpr?:
         if self.declaration_repository == None:
@@ -346,23 +353,53 @@ impl MirLowering:
             if index >= 0 and index < expressions.len(): return Some(expressions[index])
         None
 
-    me pad_declaration_default_call_args_v1(callee_name: text, args: [MirOperand]) -> [MirOperand]:
-        if not self.declaration_parameter_defaults.has(callee_name):
+    fn resolve_declaration_defaults_key_v1(callee_name: text, resolved_symbol: SymbolId?) -> (text, bool):
+        if val sym_id = resolved_symbol:
+            if sym_id != None and sym_id.id >= 0:
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(sym_id.id)
+                if val present_sym = optional_sym:
+                    val sym: HirSymbol = present_sym
+                    val is_callable = match sym.kind:
+                        case SymbolKind.Function | SymbolKind.Method: true
+                        case _: false
+                    if is_callable:
+                        val owner = mir_layout_canonical_module_name(self.canonical_module_owner_v1(sym.defining_module ?? ""))
+                        if owner != "":
+                            val candidates: [text] = [
+                                callee_name,
+                                callee_name.replace("-", "_"),
+                                sym.name,
+                                sym.name.replace("::", ".")
+                            ]
+                            for cand in candidates:
+                                if cand != "":
+                                    val owned_key = "{owner}#{cand}"
+                                    if self.declaration_parameter_defaults.has(owned_key) and not self.declaration_parameter_defaults_ambiguous.has(owned_key):
+                                        return (owned_key, true)
+        (callee_name, false)
+
+    me pad_declaration_default_call_args_v1(callee_name: text, args: [MirOperand],
+            resolved_symbol: SymbolId? = None, call_origin: MirCallOrigin = MirCallOrigin.Unknown) -> [MirOperand]:
+        val (lookup_key, owner_proven) = self.resolve_declaration_defaults_key_v1(callee_name, resolved_symbol)
+        if not self.declaration_parameter_defaults.has(lookup_key):
             if (mir_lower_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                 eprint("[mir-default-pad-miss] case=decl_none callee={callee_name} given={args.len()}\n")
             return args
-        val decl_arity = self.declaration_parameter_defaults[callee_name].function.params.len()
+        val decl_arity = self.declaration_parameter_defaults[lookup_key].function.params.len()
         if args.len() >= decl_arity: return args
         var slots: [i64] = []
         var index = 0
         while index < args.len():
             slots.push(index)
             index = index + 1
-        match self.complete_declaration_call_args_v1(callee_name, args, slots):
+        match self.complete_declaration_call_args_v1(lookup_key, args, slots):
             case Ok(completed): completed
             case Err(reason):
                 if (mir_lower_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                     eprint("[mir-default-pad-miss] case=decl_err callee={callee_name} given={args.len()} arity={decl_arity} reason={reason}\n")
+                val proven_err = (owner_proven or (call_origin == MirCallOrigin.Source and not self.declaration_parameter_defaults_ambiguous.has(lookup_key)))
+                if proven_err and reason != "ambiguous call default declaration" and reason != "missing call default declaration":
+                    self.error_fatal("MIR lowering error: call to '{callee_name}' failed default-argument completion: {reason} (given {args.len()}, declared {decl_arity})", None)
                 args
 
     me complete_declaration_call_args_v1(callee_name: text, args: [MirOperand], slots: [i64]) -> Result<[MirOperand], text>:

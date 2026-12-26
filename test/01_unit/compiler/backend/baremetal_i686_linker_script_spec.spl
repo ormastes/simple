@@ -1,0 +1,213 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/app/io/_CliCompile/compile_targets.spl
+# @cover src/compiler/70.backend/backend/baremetal_native_link.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_symbols.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_linkers.spl
+# @cover src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl
+# bug: native_build_i686_ignores_linker_script_2026-12-24
+"""
+## Purpose and audience
+
+Regression and prevention spec for `--linker-script` handling on baremetal
+`i686-unknown-none` and SimpleOS x86_32 kernel links:
+1. `cli_native_build_parse_options_v1` parses both `--linker-script <path>` and
+   `--linker-script=<path>` instead of discarding the option.
+2. `baremetal_native_link` honors explicit `-T` / `--script` flags as well as
+   `SIMPLE_BAREMETAL_LINKER_SCRIPT`, `SIMPLE_NATIVE_BUILD_LINKER_SCRIPT`, and
+   `SIMPLE_LINKER_SCRIPT`, skips generating an unused `.baremetal.ld`, and fails
+   closed when an explicit linker script does not exist.
+3. Real `clang` + `ld.lld` link of a custom-load-address i686 baremetal ELF
+   respects the caller script (`0x200000`).
+4. SimpleOS x86_32 kernel links (`is_simpleos_x86_32_link` /
+   `link_simpleos_x86_32`) resolve sibling `boot/{crt0.s,enter_user_first.s,
+   baremetal_stubs.c}` and link a real 32-bit `Intel 80386` Multiboot ELF with
+   zero undefined symbols, without hijacking generic baremetal i686 targets.
+"""
+use std.spec.{describe, it, expect, step, fail}
+use std.nogc_sync_mut.io_runtime.{
+    dir_create_all, dir_remove_all, env_get, env_set, file_exists, file_read,
+    file_write, getpid, process_run
+}
+use app.io._CliCompile.compile_targets.{cli_native_build_parse_options_v1}
+use compiler.backend.llvm_capability.{find_nm_portable, find_tool_portable}
+use compiler.backend.baremetal_native_link.{
+    baremetal_explicit_linker_script_v1,
+    baremetal_resolve_linker_script_v1,
+    baremetal_effective_linker_flags_v1,
+    link_baremetal_native_v1
+}
+use compiler.backend.simpleos_native_symbols.{
+    is_simpleos_x86_32_link,
+    simpleos_x86_32_boot_dir_v1
+}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_32}
+
+fn _i686_tmp_dir(tag: text) -> text:
+    val base = env_get("TMPDIR") ?? ""
+    val root = if base != "": base else: "/tmp"
+    val d = "{root}/simple_i686_ld_spec_{tag}_{getpid()}"
+    val _ok = dir_create_all(d)
+    d
+
+fn _i686_clang() -> text:
+    val configured = env_get("CLANG") ?? ""
+    if configured != "": return configured
+    find_tool_portable([
+        "clang-22", "clang-21", "clang-20", "clang-19",
+        "clang-18", "clang-17", "clang-16", "clang"
+    ])
+
+fn _i686_lld() -> text:
+    val configured = env_get("SIMPLE_BAREMETAL_LD") ?? ""
+    if configured != "": return configured
+    find_tool_portable(["ld.lld-22", "ld.lld-21", "ld.lld-20", "ld.lld-19", "ld.lld"])
+
+describe "i686 baremetal and SimpleOS x86_32 --linker-script support":
+    it "preserves --linker-script in both split and inline CLI forms":
+        val split = cli_native_build_parse_options_v1([
+            "native-build", "--target", "i686-unknown-none",
+            "--linker-script", "custom/board.ld", "main.spl"
+        ])
+        expect(split.ok).to_equal(true)
+        expect(split.native_target).to_equal("i686-unknown-none")
+        expect(split.linker_script).to_equal("custom/board.ld")
+
+        val inline = cli_native_build_parse_options_v1([
+            "native-build", "--target=i686-unknown-none",
+            "--linker-script=custom/inline.ld", "main.spl"
+        ])
+        expect(inline.ok).to_equal(true)
+        expect(inline.linker_script).to_equal("custom/inline.ld")
+
+    it "resolves explicit flags and env linker script precedence in baremetal_native_link":
+        expect(baremetal_explicit_linker_script_v1(["-T", "a.ld"])).to_equal("a.ld")
+        expect(baremetal_explicit_linker_script_v1(["-Ta.ld"])).to_equal("a.ld")
+        expect(baremetal_explicit_linker_script_v1(["--script=b.ld"])).to_equal("b.ld")
+        expect(baremetal_explicit_linker_script_v1(["-Wl,-T,c.ld"])).to_equal("c.ld")
+        expect(baremetal_explicit_linker_script_v1(["-z", "max-page-size=4096"])).to_equal("")
+
+        val old_bm = env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
+        val old_nb = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+        val old_sl = env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+        env_set("SIMPLE_BAREMETAL_LINKER_SCRIPT", "")
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", "from_native.ld")
+        env_set("SIMPLE_LINKER_SCRIPT", "from_simple.ld")
+        expect(baremetal_resolve_linker_script_v1([])).to_equal("from_native.ld")
+        expect(baremetal_effective_linker_flags_v1([])).to_equal(["-T", "from_native.ld"])
+        expect(baremetal_effective_linker_flags_v1(["-T", "explicit.ld"])).to_equal(["-T", "explicit.ld"])
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", "")
+        expect(baremetal_resolve_linker_script_v1([])).to_equal("from_simple.ld")
+        env_set("SIMPLE_BAREMETAL_LINKER_SCRIPT", old_bm)
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_nb)
+        env_set("SIMPLE_LINKER_SCRIPT", old_sl)
+
+    it "honors a custom i686 linker script and fails closed when the script is missing":
+        val clang = _i686_clang()
+        val lld = _i686_lld()
+        val readelf = find_tool_portable(["llvm-readelf-22", "llvm-readelf-21", "llvm-readelf-20", "llvm-readelf-19", "llvm-readelf-18", "llvm-readelf"])
+        if clang == "" or lld == "" or readelf == "":
+            fail("clang, ld.lld, and llvm-readelf are required")
+            return
+        val d = _i686_tmp_dir("custom")
+        val src_c = "{d}/start.c"
+        val obj_o = "{d}/start.o"
+        val custom_ld = "{d}/custom_i686.ld"
+        val out_elf = "{d}/custom.elf"
+        expect(file_write(src_c, "void _start(void) { while (1) {} }\n")).to_equal(true)
+        expect(file_write(custom_ld,
+            "OUTPUT_FORMAT(\"elf32-i386\")\n" +
+            "ENTRY(_start)\n" +
+            "SECTIONS {\n" +
+            "  . = 0x200000;\n" +
+            "  .text : { *(.text*) }\n" +
+            "  .rodata : { *(.rodata*) }\n" +
+            "  .data : { *(.data*) }\n" +
+            "  .bss : { *(.bss*) *(COMMON) }\n" +
+            "}\n")).to_equal(true)
+        val (_co, _ce, ccode) = process_run(clang, [
+            "--target=i686-unknown-elf", "-ffreestanding", "-fno-pic", "-c", src_c, "-o", obj_o
+        ])
+        expect(ccode).to_equal(0)
+
+        step("Missing explicit linker script fails closed naming the path")
+        val missing_res = link_baremetal_native_v1([obj_o], out_elf, "x86", ["-T", "{d}/does_not_exist.ld"])
+        match missing_res:
+            case Ok(_):
+                val _rm = dir_remove_all(d)
+                fail("expected missing linker script to fail")
+            case Err(msg):
+                expect(msg).to_contain("does_not_exist.ld")
+
+        step("Existing custom linker script places _start at 0x200000 without writing .baremetal.ld")
+        match link_baremetal_native_v1([obj_o], out_elf, "x86", ["-T", custom_ld]):
+            case Err(e):
+                val _rm = dir_remove_all(d)
+                fail("link_baremetal_native_v1 failed: {e}")
+            case Ok(path):
+                expect(file_exists(path)).to_equal(true)
+                expect(file_exists(out_elf + ".baremetal.ld")).to_equal(false)
+                val (hdr, _he, hcode) = process_run(readelf, ["-h", path])
+                expect(hcode).to_equal(0)
+                expect(hdr).to_contain("Intel 80386")
+                expect(hdr).to_contain("0x200000")
+        val _rm = dir_remove_all(d)
+
+    it "routes SimpleOS x86_32 linker scripts to link_simpleos_x86_32 and links a real kernel ELF":
+        val old_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+        val old_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "i686-unknown-none")
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", "")
+
+        step("Generic baremetal i686 without SimpleOS boot dir is NOT hijacked")
+        expect(is_simpleos_x86_32_link(["user.o"], "/tmp/plain.elf", ["-T", "/tmp/plain.ld"])).to_equal(false)
+
+        val x86_32_ld = "examples/09_embedded/simple_os/arch/x86_32/linker.ld"
+        step("SimpleOS x86_32 linker script with sibling boot dir IS detected")
+        expect(simpleos_x86_32_boot_dir_v1(x86_32_ld)).to_equal("examples/09_embedded/simple_os/arch/x86_32/boot")
+        expect(is_simpleos_x86_32_link(["user.o"], "/tmp/probe.elf", ["-T", x86_32_ld])).to_equal(true)
+
+        val clang = _i686_clang()
+        val lld = _i686_lld()
+        val nm = find_nm_portable()
+        val readelf = find_tool_portable(["llvm-readelf-22", "llvm-readelf-21", "llvm-readelf-20", "llvm-readelf-19", "llvm-readelf-18", "llvm-readelf"])
+        if clang == "" or lld == "" or nm == "" or readelf == "":
+            env_set("SIMPLE_NATIVE_BUILD_TARGET", old_target)
+            env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_script)
+            fail("clang, ld.lld, llvm-nm, and llvm-readelf are required")
+            return
+        val d = _i686_tmp_dir("simpleos_x86_32")
+        val entry_c = "{d}/entry.c"
+        val entry_o = "{d}/entry.o"
+        val out_elf = "{d}/simpleos_x86_32_probe.elf"
+        expect(file_write(entry_c,
+            "extern void rt_port_outb(unsigned int port, unsigned int val);\n" +
+            "void probe_mod_spl_start(void) __asm__(\"probe_mod.spl_start\");\n" +
+            "void probe_mod_spl_start(void) { rt_port_outb(0x3f8, 65); while (1) {} }\n")).to_equal(true)
+        val (_co, _ce, ccode) = process_run(clang, [
+            "--target=i686-unknown-none-elf", "-march=i686", "-mno-sse", "-mno-mmx",
+            "-ffreestanding", "-fno-pic", "-c", entry_c, "-o", entry_o
+        ])
+        expect(ccode).to_equal(0)
+
+        match link_simpleos_x86_32([entry_o], out_elf, false, 2, ["-T", x86_32_ld]):
+            case Err(e):
+                val _rm = dir_remove_all(d)
+                env_set("SIMPLE_NATIVE_BUILD_TARGET", old_target)
+                env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_script)
+                fail("link_simpleos_x86_32 failed: {e}")
+            case Ok(path):
+                expect(file_exists(path)).to_equal(true)
+                val (hdr, _he, hcode) = process_run(readelf, ["-h", path])
+                expect(hcode).to_equal(0)
+                expect(hdr).to_contain("Intel 80386")
+                val (undef_out, _ue, ucode) = process_run(nm, ["-u", path])
+                expect(ucode).to_equal(0)
+                expect(undef_out.trim()).to_equal("")
+                val (def_out, _de, dcode) = process_run(nm, ["--defined-only", path])
+                expect(dcode).to_equal(0)
+                expect(def_out).to_contain("_start")
+                expect(def_out).to_contain("spl_start")
+                expect(def_out).to_contain("rt_port_outb")
+        val _rm = dir_remove_all(d)
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", old_target)
+        env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_script)

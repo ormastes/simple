@@ -21,6 +21,7 @@ use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
 # Helpers from cli_ops.spl
 use app.io.env_ops (env_get, env_set)
 use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_bundle_v1, hosted_simple_core_archive_v1, hosted_simple_core_digest_v1, hosted_simple_core_family_owner_v1}
+use compiler.backend.baremetal_native_link.{baremetal_link_arch_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_aot_optional_packaging_v1.{
     aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1,
@@ -859,6 +860,7 @@ pub struct CliNativeBuildParsedOptionsV1:
     hir_shard: text = ""
     mir_shard: text = ""
     runtime_path: text = ""
+    linker_script: text = ""
     backend_plugin_path: text = ""
     optimization_requested: bool = false
     no_borrow_check: bool = false
@@ -941,6 +943,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
     var hir_shard: text = ""
     var mir_shard: text = ""
     var runtime_path = ""
+    var linker_script = ""
     var backend_plugin_path = ""
     var optimization_requested = false
     var no_borrow_check = false
@@ -1276,10 +1279,14 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
                 env_set("SIMPLE_RUNTIME_OWNER", args[j])
         elif a.starts_with("--runtime-owner="):
             env_set("SIMPLE_RUNTIME_OWNER", a.substring(16))
-        elif a == "--timeout" or a == "--runtime-bundle" or a == "--linker-script":
+        elif a == "--timeout" or a == "--runtime-bundle":
             # The public wrapper consumes these values; consume them here
             # too so compatibility options cannot reinterpret one as entry.
             j = j + 1
+        elif a == "--linker-script":
+            if j + 1 < args.len():
+                j = j + 1
+                linker_script = args[j]
         elif cli_native_build_policy_value_flag(a):
             # The parent-to-worker handoff already validated and retained
             # these values. E3 consumes the typed handoff; this legacy argv
@@ -1290,8 +1297,10 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
             if j + 1 < args.len():
                 j = j + 1
                 runtime_path = args[j]
-        elif a.starts_with("--timeout=") or a.starts_with("--runtime-bundle=") or a.starts_with("--linker-script=") or a == "--no-incremental":
+        elif a.starts_with("--timeout=") or a.starts_with("--runtime-bundle=") or a == "--no-incremental":
             pass
+        elif a.starts_with("--linker-script="):
+            linker_script = a.substring(16)
         elif a.starts_with("--runtime-path="):
             runtime_path = a.substring(15)
         elif cli_native_build_inline_policy_flag(a):
@@ -1401,6 +1410,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         hir_shard: hir_shard,
         mir_shard: mir_shard,
         runtime_path: runtime_path,
+        linker_script: linker_script,
         backend_plugin_path: backend_plugin_path,
         optimization_requested: optimization_requested,
         no_borrow_check: no_borrow_check,
@@ -1544,6 +1554,8 @@ struct CliNativeBuildSavedEnvV1:
     parse_closure_request: text?
     parse_closure_request_digest: text?
     simple_linker: text?
+    native_linker_script: text?
+    simple_linker_script: text?
     native_lto: text?
     native_debug_storage: text?
     native_debug_info: text?
@@ -1583,6 +1595,8 @@ fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
         parse_closure_request: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST"),
         parse_closure_request_digest: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST"),
         simple_linker: native_build_env_saved_v1("SIMPLE_LINKER"),
+        native_linker_script: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT"),
+        simple_linker_script: native_build_env_saved_v1("SIMPLE_LINKER_SCRIPT"),
         native_lto: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO"),
         native_debug_storage: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE"),
         native_debug_info: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
@@ -1622,6 +1636,8 @@ fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST", saved.parse_closure_request)
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved.parse_closure_request_digest)
     native_build_env_restore_v1("SIMPLE_LINKER", saved.simple_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", saved.native_linker_script)
+    native_build_env_restore_v1("SIMPLE_LINKER_SCRIPT", saved.simple_linker_script)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", saved.native_lto)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", saved.native_debug_storage)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", saved.native_debug_info)
@@ -1834,6 +1850,7 @@ fn _cli_native_build_inner(
         var hir_shard: text = parsed.hir_shard
         var mir_shard: text = parsed.mir_shard
         var runtime_path: text = parsed.runtime_path
+        var linker_script: text = parsed.linker_script
         val effective_backend_plugin_path: text = if parsed.backend_plugin_path != "":
             parsed.backend_plugin_path
         else:
@@ -1939,6 +1956,7 @@ fn _cli_native_build_inner(
         val old_native_runtime_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
         val old_runtime_path = env_get("SIMPLE_RUNTIME_PATH") ?? ""
         val old_core_runtime_path = env_get("SIMPLE_CORE_RUNTIME_PATH") ?? ""
+        val old_linker_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
         val old_native_noop_final_output = env_get("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT") ?? ""
         val old_keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? ""
         val old_print_intermediates = env_get("SIMPLE_PRINT_BUILD_INTERMEDIATES") ?? ""
@@ -1998,6 +2016,9 @@ fn _cli_native_build_inner(
         if runtime_path != "":
             env_set("SIMPLE_RUNTIME_PATH", runtime_path)
             env_set("SIMPLE_CORE_RUNTIME_PATH", runtime_path)
+        if linker_script != "":
+            env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", linker_script)
+            env_set("SIMPLE_LINKER_SCRIPT", linker_script)
         val hosted_core_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
         val llvm_executable = (backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib") and
             not emit_object and not emit_entry_object and not emit_archive and not emit_shared
@@ -2178,6 +2199,8 @@ fn _cli_native_build_inner(
             options.backend = backend
             options.backend_plugin_path = effective_backend_plugin_path
             options.native_target = native_target
+            if linker_script != "" and baremetal_link_arch_v1(native_target, host_arch()) != "":
+                options.native_linker_flags = options.native_linker_flags + ["-T", linker_script]
             options.release = release
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
@@ -2244,6 +2267,8 @@ fn _cli_native_build_inner(
             options.backend = backend
             options.backend_plugin_path = effective_backend_plugin_path
             options.native_target = native_target
+            if linker_script != "" and baremetal_link_arch_v1(native_target, host_arch()) != "":
+                options.native_linker_flags = options.native_linker_flags + ["-T", linker_script]
             options.release = release
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
@@ -2278,6 +2303,8 @@ fn _cli_native_build_inner(
                 _cli_eprint("[native-build] Driver finished")
             driver_result
         env_set("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT", old_native_noop_final_output)
+        if linker_script != "":
+            env_set("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT", old_linker_script)
         env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", old_keep_intermediates)
         env_set("SIMPLE_PRINT_BUILD_INTERMEDIATES", old_print_intermediates)
         env_set("SIMPLE_NATIVE_BUILD_MODE", old_native_build_mode)
