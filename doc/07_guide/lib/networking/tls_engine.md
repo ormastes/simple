@@ -13,7 +13,8 @@ What an owner must do:
 - **Take data as complete only after `CleanEnd`.** Any failure drops the
   decrypted bytes that were not read yet.
 - **Do not write after the peer has closed.** Its close is answered at once; what
-  it sent before can still be read.
+  it sent before can still be read. So a request that arrives together with the
+  client's close_notify gets no answer, under TLS 1.3 as under 1.2.
 
 ## The private key file
 
