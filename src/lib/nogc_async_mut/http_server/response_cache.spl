@@ -23,6 +23,14 @@ class ResponseCache:
     total_misses: i64
     max_bytes: i64 = DEFAULT_RESPONSE_CACHE_MAX_BYTES
     current_bytes: i64 = 0
+    key_to_slot: Dict<text, i64> = {}
+    lru_keys: [text] = []
+    lru_prev: [i64] = []
+    lru_next: [i64] = []
+    lru_bytes: [i64] = []
+    free_slots: [i64] = []
+    lru_head: i64 = -1
+    lru_tail: i64 = -1
 
     static fn create(max_entries: i64) -> ResponseCache:
         return ResponseCache(
@@ -31,7 +39,15 @@ class ResponseCache:
             total_hits: 0,
             total_misses: 0,
             max_bytes: DEFAULT_RESPONSE_CACHE_MAX_BYTES,
-            current_bytes: 0
+            current_bytes: 0,
+            key_to_slot: {},
+            lru_keys: [],
+            lru_prev: [],
+            lru_next: [],
+            lru_bytes: [],
+            free_slots: [],
+            lru_head: -1,
+            lru_tail: -1
         )
 
     static fn create_bounded(max_entries: i64, max_bytes: i64) -> ResponseCache:
@@ -43,8 +59,70 @@ class ResponseCache:
             total_hits: 0,
             total_misses: 0,
             max_bytes: bounded_bytes,
-            current_bytes: 0
+            current_bytes: 0,
+            key_to_slot: {},
+            lru_keys: [],
+            lru_prev: [],
+            lru_next: [],
+            lru_bytes: [],
+            free_slots: [],
+            lru_head: -1,
+            lru_tail: -1
         )
+
+    me _lru_detach(slot: i64):
+        val prev = self.lru_prev[slot]
+        val next = self.lru_next[slot]
+        if prev >= 0:
+            self.lru_next[prev] = next
+        else:
+            self.lru_head = next
+        if next >= 0:
+            self.lru_prev[next] = prev
+        else:
+            self.lru_tail = prev
+        self.lru_prev[slot] = -1
+        self.lru_next[slot] = -1
+
+    me _lru_push_head(slot: i64):
+        self.lru_prev[slot] = -1
+        self.lru_next[slot] = self.lru_head
+        if self.lru_head >= 0:
+            self.lru_prev[self.lru_head] = slot
+        else:
+            self.lru_tail = slot
+        self.lru_head = slot
+
+    me _lru_touch(slot: i64):
+        if slot == self.lru_head or slot < 0:
+            return
+        self._lru_detach(slot)
+        self._lru_push_head(slot)
+
+    me _lru_insert(path: text, size: i64):
+        var slot = -1
+        if self.free_slots.len() > 0:
+            slot = self.free_slots[self.free_slots.len() - 1]
+            self.free_slots.pop()
+            self.lru_keys[slot] = path
+            self.lru_bytes[slot] = size
+            self.lru_prev[slot] = -1
+            self.lru_next[slot] = -1
+        else:
+            slot = self.lru_keys.len()
+            self.lru_keys.push(path)
+            self.lru_prev.push(-1)
+            self.lru_next.push(-1)
+            self.lru_bytes.push(size)
+        self.key_to_slot[path] = slot
+        self._lru_push_head(slot)
+
+    me _lru_remove_slot(slot: i64, path: text):
+        self._lru_detach(slot)
+        self.lru_keys[slot] = ""
+        self.lru_bytes[slot] = 0
+        self.free_slots.push(slot)
+        self.key_to_slot.remove(path)
 
     me get(path: text) -> text?:
         # NOTE: Dict.get() returns a corrupt Option for struct/class values under
@@ -53,6 +131,8 @@ class ResponseCache:
             var e = self.entries[path]
             e.hit_count = e.hit_count + 1
             self.entries[path] = e
+            if self.key_to_slot.contains_key(path):
+                self._lru_touch(self.key_to_slot[path])
             self.total_hits = self.total_hits + 1
             return e.response_bytes
         self.total_misses = self.total_misses + 1
@@ -83,6 +163,12 @@ class ResponseCache:
                 timestamp: now,
                 hit_count: 0
             )
+            if self.key_to_slot.contains_key(path):
+                val slot = self.key_to_slot[path]
+                self.lru_bytes[slot] = entry_bytes
+                self._lru_touch(slot)
+            else:
+                self._lru_insert(path, entry_bytes)
             self.current_bytes = next_bytes + entry_bytes
             return
         while self.entries.len() >= self.max_entries or self.current_bytes + entry_bytes > self.max_bytes:
@@ -95,6 +181,7 @@ class ResponseCache:
             timestamp: now,
             hit_count: 0
         )
+        self._lru_insert(path, entry_bytes)
         self.current_bytes = self.current_bytes + entry_bytes
 
     me invalidate(path: text):
@@ -104,40 +191,44 @@ class ResponseCache:
             if self.current_bytes < 0:
                 self.current_bytes = 0
             self.entries.remove(path)
+        if self.key_to_slot.contains_key(path):
+            self._lru_remove_slot(self.key_to_slot[path], path)
 
     me clear():
         self.entries = {}
         self.current_bytes = 0
+        self.key_to_slot = {}
+        self.lru_keys = []
+        self.lru_prev = []
+        self.lru_next = []
+        self.lru_bytes = []
+        self.free_slots = []
+        self.lru_head = -1
+        self.lru_tail = -1
 
     me _evict_oldest_except(keep_path: text) -> i64:
-        var oldest_path = ""
-        var oldest_ts: i64 = 0
-        var oldest_hits: i64 = 0
-        var oldest_bytes: i64 = 0
-        var found = false
-        for entry in self.entries:
-            if entry.0 == keep_path:
-                continue
-            val e = entry.1
-            if not found or e.hit_count < oldest_hits or (e.hit_count == oldest_hits and e.timestamp < oldest_ts):
-                oldest_path = entry.0
-                oldest_ts = e.timestamp
-                oldest_hits = e.hit_count
-                oldest_bytes = e.content_length
-                found = true
-        if found:
-            self.entries.remove(oldest_path)
-            return oldest_bytes
-        0
+        var slot = self.lru_tail
+        if slot >= 0 and self.lru_keys[slot] == keep_path:
+            slot = self.lru_prev[slot]
+        if slot < 0:
+            return 0
+        val oldest_path = self.lru_keys[slot]
+        val oldest_bytes = self.lru_bytes[slot]
+        self._lru_remove_slot(slot, oldest_path)
+        self.entries.remove(oldest_path)
+        oldest_bytes
 
     me evict_oldest():
-        val evicted = self._evict_oldest_except("")
-        if evicted > 0:
-            self.current_bytes = self.current_bytes - evicted
-            if self.current_bytes < 0:
-                self.current_bytes = 0
-        elif self.entries.contains_key(""):
-            self.invalidate("")
+        val slot = self.lru_tail
+        if slot < 0:
+            return
+        val oldest_path = self.lru_keys[slot]
+        val oldest_bytes = self.lru_bytes[slot]
+        self._lru_remove_slot(slot, oldest_path)
+        self.entries.remove(oldest_path)
+        self.current_bytes = self.current_bytes - oldest_bytes
+        if self.current_bytes < 0:
+            self.current_bytes = 0
 
     me hit_rate() -> f64:
         val total = self.total_hits + self.total_misses
