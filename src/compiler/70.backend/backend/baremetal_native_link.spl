@@ -524,16 +524,76 @@ fn _baremetal_find_lld() -> text:
         return found
     "ld.lld"
 
+fn _baremetal_strip_wl_script_v1(flag: text) -> text:
+    if not flag.starts_with("-Wl,"):
+        return ""
+    val pieces = flag.substring(4).split(",")
+    var i = 0
+    var found = ""
+    while i < pieces.len():
+        val piece = pieces[i]
+        if (piece == "-T" or piece == "--script") and i + 1 < pieces.len():
+            found = pieces[i + 1]
+            i = i + 2
+            continue
+        if piece.starts_with("-T") and piece.byte_len() > 2:
+            found = piece.substring(2)
+        elif piece.starts_with("--script="):
+            found = piece.substring(9)
+        i = i + 1
+    found
+
+pub fn baremetal_explicit_linker_script_v1(linker_flags: [text]) -> text:
+    """Extract the last caller-supplied linker script path from `linker_flags`, or ""."""
+    var found = ""
+    var i = 0
+    while i < linker_flags.len():
+        val flag = linker_flags[i]
+        if (flag == "-T" or flag == "--script") and i + 1 < linker_flags.len():
+            found = linker_flags[i + 1]
+            i = i + 2
+            continue
+        if flag.starts_with("-T") and flag.byte_len() > 2:
+            found = flag.substring(2)
+        elif flag.starts_with("--script="):
+            found = flag.substring(9)
+        elif flag.starts_with("-Wl,"):
+            val wl_script = _baremetal_strip_wl_script_v1(flag)
+            if wl_script != "":
+                found = wl_script
+        i = i + 1
+    found
+
+pub fn baremetal_resolve_linker_script_v1(linker_flags: [text]) -> text:
+    """Resolve an environment-supplied linker script when `linker_flags` has none."""
+    if baremetal_explicit_linker_script_v1(linker_flags) != "":
+        return ""
+    val board_script = env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
+    if board_script != "":
+        return board_script
+    val native_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
+    if native_script != "":
+        return native_script
+    env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+
+pub fn baremetal_effective_linker_flags_v1(linker_flags: [text]) -> [text]:
+    """Append `-T <script>` from the environment when `linker_flags` does not supply one."""
+    val env_script = baremetal_resolve_linker_script_v1(linker_flags)
+    if env_script != "":
+        return linker_flags + ["-T", env_script]
+    linker_flags
+
 pub fn link_baremetal_native_v1(objects: [text], output: text, arch: text,
         linker_flags: [text]) -> Result<text, text>:
-    val script = output + ".baremetal.ld"
-    if not file_write(script, baremetal_default_linker_script_v1(arch)):
-        return Err("baremetal link: cannot write linker script {script}")
+    val flags = baremetal_effective_linker_flags_v1(linker_flags)
+    val explicit_script = baremetal_explicit_linker_script_v1(flags)
+    if explicit_script != "" and not file_exists(explicit_script):
+        return Err("baremetal link ({arch}): linker script not found: {explicit_script}")
+    val script = if explicit_script != "": "" else: output + ".baremetal.ld"
+    if script != "":
+        if not file_write(script, baremetal_default_linker_script_v1(arch)):
+            return Err("baremetal link: cannot write linker script {script}")
     val lld = _baremetal_find_lld()
-    # The CLI does not fill native_linker_flags; SIMPLE_BAREMETAL_LINKER_SCRIPT
-    # is the CLI-reachable way to supply a board script.
-    val board_script = env_get("SIMPLE_BAREMETAL_LINKER_SCRIPT") ?? ""
-    val flags = if board_script != "": linker_flags + ["-T", board_script] else: linker_flags
     val runtime_inputs = baremetal_resolve_runtime_inputs_v1(arch, objects, flags)?
     val argv = baremetal_link_with_runtime_inputs_argv_v1(
         runtime_inputs, objects, output, script, flags)
@@ -547,6 +607,7 @@ pub fn link_baremetal_native_v1(objects: [text], output: text, arch: text,
 
 export BaremetalFreestandingPlan, BaremetalRuntimeNeeds, BaremetalRuntimeInputs
 export baremetal_link_arch_v1, baremetal_default_linker_script_v1
+export baremetal_explicit_linker_script_v1, baremetal_resolve_linker_script_v1, baremetal_effective_linker_flags_v1
 export baremetal_link_argv_v1, baremetal_link_with_runtime_inputs_argv_v1
 export baremetal_runtime_symbol_names_v1, baremetal_freestanding_plan_v1
 export baremetal_redefine_sym_args_v1, baremetal_defined_symbol_set_v1

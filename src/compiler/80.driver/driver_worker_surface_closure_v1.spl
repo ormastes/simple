@@ -1018,6 +1018,216 @@ pub fn worker_unit_pick_seal_v1(queue: text, owner: text) -> i64:
             dropped = dropped + drop_rc
     dropped
 
+fn _worker_ident_char_v1(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+
+fn _worker_leading_ident_v1(raw: text) -> text:
+    val s = raw.trim()
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if not _worker_ident_char_v1(ch):
+            break
+        i = i + 1
+    if i == 0: "" else: s.substring(0, i)
+
+fn _worker_strip_leading_angle_v1(raw: text) -> text:
+    val s = raw.trim()
+    if not s.starts_with("<"):
+        return s
+    var depth = 0
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if ch == "<":
+            depth = depth + 1
+        elif ch == ">":
+            depth = depth - 1
+            if depth == 0:
+                return s.substring(i + 1).trim()
+        i = i + 1
+    ""
+
+fn _worker_type_leaf_ident_v1(raw: text) -> text:
+    var s = raw.trim()
+    val colon = s.index_of(":")
+    if colon >= 0: s = s.substring(0, colon).trim()
+    val comment = s.index_of("#")
+    if comment >= 0: s = s.substring(0, comment).trim()
+    val where_idx = s.index_of(" where ")
+    if where_idx >= 0: s = s.substring(0, where_idx).trim()
+    val angle = s.index_of("<")
+    if angle >= 0: s = s.substring(0, angle).trim()
+    val paren = s.index_of("(")
+    if paren >= 0: s = s.substring(0, paren).trim()
+    val sp = s.index_of(" ")
+    if sp >= 0: s = s.substring(0, sp).trim()
+    val dot = s.last_index_of(".")
+    if dot >= 0: s = s.substring(dot + 1)
+    _worker_leading_ident_v1(s)
+
+fn _worker_strip_decl_modifiers_v1(line: text) -> text:
+    var s = line
+    var changed = true
+    while changed:
+        changed = false
+        if s.starts_with("pub "):
+            s = s.substring(4).trim()
+            changed = true
+        elif s.starts_with("pub("):
+            val close = s.index_of(")")
+            if close > 0:
+                s = s.substring(close + 1).trim()
+                changed = true
+        elif s.starts_with("export "):
+            s = s.substring(7).trim()
+            changed = true
+        elif s.starts_with("extern "):
+            s = s.substring(7).trim()
+            changed = true
+    s
+
+fn _worker_toggle_triple_quote_v1(line: text, delim: text, active: bool) -> bool:
+    var state = active
+    var pos = 0
+    val n = line.byte_len()
+    val dlen = delim.byte_len()
+    while pos + dlen <= n:
+        if line.substring(pos, pos + dlen) == delim:
+            state = not state
+            pos = pos + dlen
+        else:
+            pos = pos + 1
+    state
+
+pub fn worker_declared_nominal_names_v1(source: text) -> [text]:
+    """Top-level nominal type names (`class`, `struct`, `enum`) declared in `source`."""
+    var names: [text] = []
+    var seen: Dict<text, bool> = {}
+    var in_dq3 = false
+    var in_sq3 = false
+    for raw_line in source.split("\n"):
+        val line = if raw_line.ends_with("\r"): raw_line.substring(0, raw_line.byte_len() - 1) else: raw_line
+        if in_dq3:
+            in_dq3 = _worker_toggle_triple_quote_v1(line, "\"\"\"", in_dq3)
+            continue
+        if in_sq3:
+            in_sq3 = _worker_toggle_triple_quote_v1(line, "'''", in_sq3)
+            continue
+        val trimmed = line.trim()
+        if trimmed.starts_with("\"\"\""):
+            in_dq3 = _worker_toggle_triple_quote_v1(trimmed, "\"\"\"", false)
+            continue
+        if trimmed.starts_with("'''"):
+            in_sq3 = _worker_toggle_triple_quote_v1(trimmed, "'''", false)
+            continue
+        if line == "" or line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#"):
+            continue
+        val head = _worker_strip_decl_modifiers_v1(line)
+        var rest = ""
+        if head.starts_with("class "):
+            rest = head.substring(6)
+        elif head.starts_with("struct "):
+            rest = head.substring(7)
+        elif head.starts_with("enum "):
+            rest = head.substring(5)
+        if rest != "":
+            val name = _worker_leading_ident_v1(rest)
+            if name != "" and not seen.contains_key(name):
+                seen[name] = true
+                names.push(name)
+    names
+
+pub fn worker_impl_target_names_v1(source: text) -> [text]:
+    """Top-level `impl` target nominal type leaf names in `source`."""
+    var names: [text] = []
+    var seen: Dict<text, bool> = {}
+    var in_dq3 = false
+    var in_sq3 = false
+    for raw_line in source.split("\n"):
+        val line = if raw_line.ends_with("\r"): raw_line.substring(0, raw_line.byte_len() - 1) else: raw_line
+        if in_dq3:
+            in_dq3 = _worker_toggle_triple_quote_v1(line, "\"\"\"", in_dq3)
+            continue
+        if in_sq3:
+            in_sq3 = _worker_toggle_triple_quote_v1(line, "'''", in_sq3)
+            continue
+        val trimmed = line.trim()
+        if trimmed.starts_with("\"\"\""):
+            in_dq3 = _worker_toggle_triple_quote_v1(trimmed, "\"\"\"", false)
+            continue
+        if trimmed.starts_with("'''"):
+            in_sq3 = _worker_toggle_triple_quote_v1(trimmed, "'''", false)
+            continue
+        if not (line.starts_with("impl ") or line.starts_with("impl<")):
+            continue
+        var rest = line.substring(4).trim()
+        if rest.starts_with("<"):
+            rest = _worker_strip_leading_angle_v1(rest)
+        val for_idx = rest.index_of(" for ")
+        if for_idx >= 0:
+            rest = rest.substring(for_idx + 5).trim()
+        val name = _worker_type_leaf_ident_v1(rest)
+        if name != "" and not seen.contains_key(name):
+            seen[name] = true
+            names.push(name)
+    names
+
+pub fn worker_split_impl_sibling_paths_v1(source_paths: [text], source_contents: [text],
+        target_paths: [text]) -> [text]:
+    """Non-target closure modules that declare an external `impl` block for a
+    nominal type declared or implemented by any module in `target_paths`.
+
+    A split-impl sibling imports the declaring file, so the declaring file
+    cannot import the sibling without creating an import cycle. In per-file
+    unit compilation, including these siblings as provider modules lets MIR
+    lowering resolve `self.sibling_method()` without requiring a circular
+    import (bug native_split_impl_sibling_method_unresolved_2026-12-24)."""
+    if target_paths.len() == 0:
+        return []
+    var target_set: Dict<text, bool> = {}
+    for tp in target_paths:
+        if tp != "":
+            target_set[tp] = true
+    var target_types: Dict<text, bool> = {}
+    var i = 0
+    while i < source_paths.len() and i < source_contents.len():
+        if target_set.contains_key(source_paths[i]):
+            for decl in worker_declared_nominal_names_v1(source_contents[i]):
+                target_types[decl] = true
+            for impl_name in worker_impl_target_names_v1(source_contents[i]):
+                target_types[impl_name] = true
+        i = i + 1
+    if target_types.len() == 0:
+        return []
+    var siblings: [text] = []
+    var sibling_set: Dict<text, bool> = {}
+    i = 0
+    while i < source_paths.len() and i < source_contents.len():
+        val cand_path = source_paths[i]
+        if cand_path != "" and not target_set.contains_key(cand_path) and not sibling_set.contains_key(cand_path):
+            val cand_impls = worker_impl_target_names_v1(source_contents[i])
+            if cand_impls.len() > 0:
+                var has_candidate_match = false
+                for ci_name in cand_impls:
+                    if target_types.contains_key(ci_name):
+                        has_candidate_match = true
+                        break
+                if has_candidate_match:
+                    var cand_decl_set: Dict<text, bool> = {}
+                    for cd in worker_declared_nominal_names_v1(source_contents[i]):
+                        cand_decl_set[cd] = true
+                    var is_external_impl = false
+                    for ci_name in cand_impls:
+                        if target_types.contains_key(ci_name) and not cand_decl_set.contains_key(ci_name):
+                            is_external_impl = true
+                            break
+                    if is_external_impl:
+                        sibling_set[cand_path] = true
+                        siblings.push(cand_path)
+        i = i + 1
+    siblings
+
 pub fn worker_surface_counters_v1() -> text:
     "surfaces_built={_ws_surfaces_built} surfaces_loaded={_ws_surfaces_loaded} skeleton_parses={_ws_skeleton_parses}"
 
@@ -1027,6 +1237,7 @@ export worker_surface_restrict_claims_v1, worker_surface_claim_allowed_v1
 export worker_surface_text_v1, worker_surface_counters_v1
 export worker_mir_scoped_targets_v1, worker_surface_import_closure_v1
 export worker_source_may_declare_advice_v1, worker_source_barrier_scan_v1
+export worker_declared_nominal_names_v1, worker_impl_target_names_v1, worker_split_impl_sibling_paths_v1
 export WorkerClosureBarrierFactsV1, worker_closure_barrier_facts_v1
 export source_path_by_canonical_map_v1
 export worker_hir_restrict_loads_v1, worker_hir_load_allowed_v1, worker_hir_counters_v1
