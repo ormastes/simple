@@ -36,7 +36,8 @@ fn main() -> i64:
     if unknown != "":
         val message = "Unknown llm-diag-hook option: {unknown}"
         if log_opts.log_mode == "json":
-            print "{\"command\":\"llm-diag-hook\",\"status\":\"error\",\"message\":\"{message}\"}"
+            val safe_message = _hook_escape_json(message)
+            print "{\"command\":\"llm-diag-hook\",\"status\":\"error\",\"message\":\"{safe_message}\"}"
         else:
             error("llm-diag-hook", message)
         return 1
@@ -62,7 +63,9 @@ fn main() -> i64:
     val _ok = rt_file_append_text(log_path, line + "\n")
 
     if log_opts.log_mode == "json":
-        print "{\"command\":\"llm-diag-hook\",\"status\":\"logged\",\"event\":\"{event_name}\",\"session_id\":\"{session_id}\"}"
+        val safe_event = _hook_escape_json(event_name)
+        val safe_sid = _hook_escape_json(session_id)
+        print "{\"command\":\"llm-diag-hook\",\"status\":\"logged\",\"event\":\"{safe_event}\",\"session_id\":\"{safe_sid}\"}"
     0
 
 fn print_help():
@@ -102,14 +105,40 @@ fn get_log_path() -> text:
         return home + "/.claude/diagnostics/session.jsonl"
     ""
 
+fn _hook_escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        var repl = ""
+        if b == 34: repl = "\\\""
+        elif b == 92: repl = "\\\\"
+        elif b == 10: repl = "\\n"
+        elif b == 13: repl = "\\r"
+        elif b == 9: repl = "\\t"
+        elif b < 32 or b == 127: repl = " "
+        if repl != "":
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push(repl)
+            span_start = i + 1
+        i = i + 1
+    if span_start == 0:
+        return s
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 fn build_log_line(timestamp: i64, event_name: text, session_id: text, raw_json: text) -> text:
     var parts: [text] = []
     parts.push("{\"ts\":")
     parts.push(timestamp.to_text())
     parts.push(",\"event\":\"")
-    parts.push(event_name)
+    parts.push(_hook_escape_json(event_name))
     parts.push("\",\"sid\":\"")
-    parts.push(session_id)
+    parts.push(_hook_escape_json(session_id))
     parts.push("\",\"data\":")
     parts.push(raw_json)
     parts.push("}")

@@ -29,6 +29,8 @@ val SERVER_VERSION = "0.1.0-mvp"
 val NL = "\n"
 val LSP_QUERY_PATH = "src/app/lsp/lsp_query.spl"
 val CODE_ENTRY_PATH = "src/app/cli/code_entry.spl"
+val LSP_MCP_MAX_CONTENT_LENGTH: i64 = 67108864
+val LSP_MCP_MAX_HEADER_LINES: i64 = 64
 
 # --- Protocol state ---
 
@@ -187,17 +189,37 @@ fn read_chars_raw(count: i64) -> text:
 # implementation read one line then blindly called input() twice, which dropped
 # any message carrying a Content-Type header and corrupted any body containing
 # a newline. See doc/08_tracking/bug/jsonrpc_framing_divergence_2026-08-11.md
+fn _parse_content_length_bounded(raw: text) -> i64:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0 or n > 12:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        if acc > LSP_MCP_MAX_CONTENT_LENGTH:
+            return -1
+        i = i + 1
+    acc
+
 fn read_stdin_message() -> text:
-    var content_length = 0
+    var content_length: i64 = 0
+    var header_lines: i64 = 0
     while true:
         var line = read_line_raw()
         if line == "":
-            if content_length > 0:
-                break
+            if content_length > 0 or header_lines > 0:
+                return ""
             return ""
         if line == "\r\n" or line == "\r" or line == "\n":
             if content_length > 0:
                 break
+            if header_lines > 0:
+                return ""
             continue
         if line.ends_with("\n"):
             line = mcp_substr(line, 0, line.len() - 1)
@@ -206,11 +228,16 @@ fn read_stdin_message() -> text:
         if line.starts_with(LB()):
             USE_JSON_LINES = true
             return line
+        header_lines = header_lines + 1
+        if header_lines > LSP_MCP_MAX_HEADER_LINES:
+            return ""
         if line.starts_with("Content-Length:"):
             var len_str = line.replace("Content-Length:", "")
-            len_str = len_str.trim()
-            content_length = int(len_str)
-    if content_length <= 0:
+            val parsed = _parse_content_length_bounded(len_str)
+            if parsed <= 0 or parsed > LSP_MCP_MAX_CONTENT_LENGTH:
+                return ""
+            content_length = parsed
+    if content_length <= 0 or content_length > LSP_MCP_MAX_CONTENT_LENGTH:
         return ""
     read_chars_raw(content_length)
 
