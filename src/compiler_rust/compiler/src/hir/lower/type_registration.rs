@@ -670,12 +670,17 @@ impl Lowerer {
                 }
                 self.active_fn_generic_params = active;
 
-                // Resolve parameter types (skip self)
+                // Resolve parameter types (skip self). Unwrap `&mut T` to `T`
+                // to match the lowered impl method ABI; otherwise virtual
+                // dispatch boxes a scalar `&mut` argument as a tagged pointer.
                 let param_types: Vec<TypeId> = method
                     .params
                     .iter()
                     .filter(|p| p.name != "self")
-                    .map(|p| self.resolve_type_opt(&p.ty))
+                    .map(|p| {
+                        self.resolve_type_opt(&p.ty)
+                            .map(|ty| self.borrowed_mut_inner(ty).unwrap_or(ty))
+                    })
                     .collect::<LowerResult<Vec<_>>>()?;
 
                 // Resolve return type

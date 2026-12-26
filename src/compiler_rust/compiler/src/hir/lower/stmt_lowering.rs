@@ -4131,12 +4131,30 @@ impl Lowerer {
                 let temp_idx = ctx.locals.len();
                 ctx.add_local("$with_resource".to_string(), resource_ty, Mutability::Immutable);
 
-                // Call __enter__
-                let enter_ret_ty = self.method_return_type_marking_guess(resource_ty, "__enter__");
-                let enter_ty = if enter_ret_ty != TypeId::VOID {
-                    enter_ret_ty
-                } else {
-                    resource_ty
+                // Call __enter__. Peel nested Pointer layers and fall back to
+                // resource_ty when unknown or VOID.
+                let mut enter_owner = resource_ty;
+                while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(enter_owner) {
+                    enter_owner = *inner;
+                }
+                let enter_ty = match self.module.types.get(enter_owner) {
+                    Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => {
+                        let bare = name.rsplit('.').next().unwrap_or(name);
+                        self.method_return_types
+                            .get(&format!("{name}.__enter__"))
+                            .or_else(|| self.method_return_types.get(&format!("{bare}.__enter__")))
+                            .copied()
+                            .filter(|&ty| ty != TypeId::VOID)
+                            .unwrap_or(resource_ty)
+                    }
+                    _ => {
+                        let looked_up = self.method_return_type_marking_guess(enter_owner, "__enter__");
+                        if looked_up == TypeId::ANY || looked_up == TypeId::VOID {
+                            resource_ty
+                        } else {
+                            looked_up
+                        }
+                    }
                 };
                 let enter_call = HirExpr {
                     kind: HirExprKind::MethodCall {

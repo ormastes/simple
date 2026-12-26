@@ -771,6 +771,10 @@ impl Lowerer {
                         .map(|p| self.signature_param_type(p.ty.as_ref()))
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
+                    let borrowed = Self::borrowed_param_row(&f.params, &f.generic_params);
+                    if borrowed.iter().any(Option::is_some) {
+                        self.fn_type_borrowed_params.insert(fn_ty, borrowed);
+                    }
                     if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
                         self.overloaded_function_names.insert(f.name.clone());
                     }
@@ -2015,34 +2019,42 @@ impl Lowerer {
         }
     }
 
+    /// Borrowed classification for a single declared parameter type (`&mut T`).
+    pub(crate) fn borrowed_param_of_type(
+        ty: &simple_parser::ast::Type,
+        generics: &[String],
+    ) -> Option<crate::hir::lower::BorrowedParam> {
+        use crate::hir::lower::BorrowedParam;
+        use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
+        match ty {
+            Type::Pointer {
+                kind: PointerKind::BorrowMut,
+                inner,
+            }
+            | Type::Capability {
+                capability: ReferenceCapability::Exclusive,
+                inner,
+            } => Some(match inner.as_ref() {
+                Type::Simple(name) if generics.contains(name) => BorrowedParam::Generic,
+                Type::Simple(name) | Type::Generic { name, .. } => BorrowedParam::Named(name.clone()),
+                Type::Array { .. } => BorrowedParam::List,
+                _ => BorrowedParam::Other,
+            }),
+            _ => None,
+        }
+    }
+
     /// One entry per parameter: `Some` for `&mut T` and `mut T` types.
     pub(crate) fn borrowed_param_row(
         params: &[simple_parser::ast::Parameter],
         generics: &[String],
     ) -> Vec<Option<crate::hir::lower::BorrowedParam>> {
-        use crate::hir::lower::BorrowedParam;
-        use simple_parser::ast::{PointerKind, ReferenceCapability, Type};
         if params.iter().any(|p| p.variadic) {
             return Vec::new();
         }
         params
             .iter()
-            .map(|p| match p.ty.as_ref()? {
-                Type::Pointer {
-                    kind: PointerKind::BorrowMut,
-                    inner,
-                }
-                | Type::Capability {
-                    capability: ReferenceCapability::Exclusive,
-                    inner,
-                } => Some(match inner.as_ref() {
-                    Type::Simple(name) if generics.contains(name) => BorrowedParam::Generic,
-                    Type::Simple(name) | Type::Generic { name, .. } => BorrowedParam::Named(name.clone()),
-                    Type::Array { .. } => BorrowedParam::List,
-                    _ => BorrowedParam::Other,
-                }),
-                _ => None,
-            })
+            .map(|p| p.ty.as_ref().and_then(|ty| Self::borrowed_param_of_type(ty, generics)))
             .collect()
     }
 

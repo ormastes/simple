@@ -520,6 +520,21 @@ pub(crate) fn call_method_on_value_with_args(
                 rev.reverse();
                 return Ok(Value::array(rev));
             }
+            "concat" => {
+                if let Some(other) = _args.first() {
+                    if let Some(other_arr) =
+                        crate::interpreter::interpreter_method::collections::generic_array_values(other)
+                    {
+                        let mut new_arr = arr.to_vec();
+                        new_arr.extend(other_arr);
+                        return Ok(Value::array(new_arr));
+                    }
+                }
+                return Err(CompileError::semantic_with_context(
+                    "concat expects an array argument",
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
+            }
             "map" => {
                 match _args.first() {
                     Some(Value::Function { def, captured_env, .. }) => {

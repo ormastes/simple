@@ -269,6 +269,16 @@ impl Lowerer {
             ret: function.return_type,
         };
         let ty = self.module.types.register(fn_ty);
+        if let Some(row) = self.fn_param_borrowed.get(symbol).cloned().or_else(|| {
+            self.project_borrowed_params
+                .as_ref()
+                .and_then(|project| project.functions.get(symbol))
+                .cloned()
+        }) {
+            if row.iter().any(Option::is_some) {
+                self.fn_type_borrowed_params.insert(ty, row);
+            }
+        }
         self.global_fn_value_type_memo.insert(symbol.to_string(), ty);
         if self.unannotated_fn_results.contains_key(symbol) {
             self.unannotated_fn_value_owner.insert(ty, symbol.to_string());
@@ -859,8 +869,16 @@ impl Lowerer {
         else {
             return None;
         };
+        let slot_borrowed = self.fn_type_borrowed_params.get(&slot).cloned();
+        let value_borrowed = self.fn_type_borrowed_params.get(&value).cloned();
         let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
         let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
+        if let Some(row) = slot_borrowed {
+            self.fn_type_borrowed_params.insert(slot, row);
+        }
+        if let Some(row) = value_borrowed {
+            self.fn_type_borrowed_params.insert(value, row);
+        }
         Some((slot, value))
     }
 
@@ -2042,12 +2060,30 @@ impl Lowerer {
     /// of `p` in the runtime's out slots, and the caller stores it into `place`
     /// after the call. A list or a value struct needs none of this: the callee
     /// writes the caller's own block.
+    /// `HirType::Function` type of a callable struct field (`holder.cb`), if
+    /// `call`'s receiver is a struct whose field named `method` holds a function.
+    fn callable_struct_field_fn_type(&self, receiver: &HirExpr, method: &str) -> Option<TypeId> {
+        let mut owner = receiver.ty;
+        while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
+            owner = *inner;
+        }
+        let Some(HirType::Struct { fields, .. }) = self.module.types.get(owner) else {
+            return None;
+        };
+        let (_, field_ty) = fields.iter().find(|(field_name, _)| field_name == method)?;
+        matches!(self.module.types.get(*field_ty), Some(HirType::Function { .. })).then_some(*field_ty)
+    }
+
     pub(super) fn write_back_borrowed_args(&mut self, mut call: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
-        let row = self.borrowed_params_of_call(&call);
+        let row = self.borrowed_params_of_call(&call, ctx);
         // The position of the first argument among the callee's parameters.
+        // Callable struct fields (`holder.cb(n)`) carry no `self` argument.
         let (first, args) = match &mut call.kind {
             HirExprKind::Call { args, .. } => (0, args),
-            HirExprKind::MethodCall { args, .. } => (1, args),
+            HirExprKind::MethodCall { receiver, method, args, .. } => {
+                let is_field = self.callable_struct_field_fn_type(receiver, method).is_some();
+                (if is_field { 0 } else { 1 }, args)
+            }
             _ => return call,
         };
         let mut stores = Vec::new();
@@ -2112,11 +2148,15 @@ impl Lowerer {
 
     /// The `&mut` parameters of the callee, one entry per argument (see
     /// `fn_param_borrowed`). Empty for an extern function or an unknown callee.
-    fn borrowed_params_of_call(&self, call: &HirExpr) -> Vec<Option<BorrowedParam>> {
+    fn borrowed_params_of_call(&self, call: &HirExpr, ctx: &FunctionContext) -> Vec<Option<BorrowedParam>> {
         match &call.kind {
             HirExprKind::Call { func, args } => {
                 let HirExprKind::Global(symbol) = &func.kind else {
-                    return Vec::new();
+                    return self
+                        .fn_type_borrowed_params
+                        .get(&func.ty)
+                        .cloned()
+                        .unwrap_or_default();
                 };
                 if self.extern_fn_names.contains(symbol) {
                     return Vec::new();
@@ -2139,11 +2179,26 @@ impl Lowerer {
                     .unwrap_or_default()
             }
             HirExprKind::MethodCall { receiver, method, .. } => {
+                if let Some(field_fn_ty) = self.callable_struct_field_fn_type(receiver, method) {
+                    return self
+                        .fn_type_borrowed_params
+                        .get(&field_fn_ty)
+                        .cloned()
+                        .unwrap_or_default();
+                }
                 let mut owner = receiver.ty;
                 while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
                     owner = *inner;
                 }
                 let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(owner) else {
+                    if let Some((trait_name, _, _)) = self.trait_method_param_rows(receiver, method, ctx) {
+                        let bare = trait_name.rsplit('.').next().unwrap_or(&trait_name);
+                        return self
+                            .method_param_borrowed
+                            .get(&format!("{bare}.{method}"))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
                     return Vec::new();
                 };
                 let bare = name.rsplit('.').next().unwrap_or(name);

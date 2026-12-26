@@ -2069,6 +2069,7 @@ impl Lowerer {
         let local_idx = ctx.add_local(tmp_name.clone(), value.ty, simple_parser::ast::Mutability::Immutable);
         ctx.locals[local_idx].trait_dispatch_owner = Some(dispatch);
         let body = self.lower_method_call(&Expr::Identifier(tmp_name), method, args, ctx)?;
+        let body = self.write_back_borrowed_args(body, ctx);
         let ty = body.ty;
         Ok(Some(HirExpr {
             kind: HirExprKind::LetIn { local_idx, value: Box::new(value), body: Box::new(body) },
