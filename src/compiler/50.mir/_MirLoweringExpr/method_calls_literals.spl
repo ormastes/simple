@@ -50,7 +50,7 @@ use compiler.semantics.perf_facts.u32_range_field_identity.{describe_bound_u32_r
 use compiler.common.diagnostics.span.{Span}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
-use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_scalar_trait_owner_key_v1, mir_trait_dispatch_identity}
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_scalar_trait_owner_key_v1, mir_trait_dispatch_identity, mir_scalar_trait_type_display_v1, mir_visible_scalar_traits_v1, mir_imported_module_owners_v1, mir_collect_unimported_scalar_traits_from_impls_v1, mir_format_unimported_scalar_trait_error_v1, MirUnimportedScalarTraitCandidateV1}
 use compiler.mir.mir_lowering_stmts.{mir_expr_kind_is_place, mir_mut_ref_primitive_inner_v1}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_instruction_support.{GpuBarrierScope, GpuMemoryScope}
@@ -4100,6 +4100,63 @@ impl MirLowering:
             self.error_fatal("ambiguous trait method: {method} on {owner}", Some(span))
             return true
         false
+
+    me unimported_scalar_trait_error_v1(method: text, scalar_type_opt: HirType?) -> text:
+        """Cold error-path helper: inspect traits of modules this consumer
+        imports from to suggest the missing trait import (never used for
+        method resolution)."""
+        if val scalar_type = scalar_type_opt:
+            val scalar_owner = mir_scalar_trait_owner_key_v1(scalar_type.kind)
+            val scalar_type_name = mir_scalar_trait_type_display_v1(scalar_type.kind)
+            if scalar_owner == "" or scalar_type_name == "":
+                return ""
+            val visible_scalar_traits = mir_visible_scalar_traits_v1(self.symbols, self.current_module_id)
+            val imported_owners = mir_imported_module_owners_v1(self.symbols, self.current_module_id)
+            if imported_owners.len() == 0:
+                return ""
+            var candidates: [MirUnimportedScalarTraitCandidateV1] = []
+            var seen: Dict<text, bool> = {}
+            if val repository = self.declaration_repository:
+                for name in repository.ordered_modules:
+                    val provider = repository.modules[name]
+                    if provider.impls.len() > 0:
+                        val next = mir_collect_unimported_scalar_traits_from_impls_v1(
+                            provider.name, provider.symbols, provider.impls,
+                            self.current_module_id, visible_scalar_traits, imported_owners,
+                            scalar_owner, method, seen, candidates)
+                        candidates = next.0
+                        seen = next.1
+            val providers = if self.provider_method_modules.len() > 0:
+                self.provider_method_modules
+            else:
+                self.trait_impl_provider_modules
+            var pi = 0
+            while pi < providers.len():
+                val provider = providers[pi]
+                pi = pi + 1
+                if provider.impls.len() > 0:
+                    val next = mir_collect_unimported_scalar_traits_from_impls_v1(
+                        provider.name, provider.symbols, provider.impls,
+                        self.current_module_id, visible_scalar_traits, imported_owners,
+                        scalar_owner, method, seen, candidates)
+                    candidates = next.0
+                    seen = next.1
+            return mir_format_unimported_scalar_trait_error_v1(method, scalar_type_name, candidates)
+        ""
+
+    me reject_unimported_scalar_trait_method_v1(receiver: HirExpr, method: text, diagnostic: text) -> LocalId:
+        self.error_fatal(diagnostic, Some(receiver.span))
+        var b = self.builder
+        val temp = b.new_temp(MirType.i64())
+        val panic_msg = b.emit_const_str("unresolved method call: {method}")
+        val panic_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_panic"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.emit_call(panic_op, [mir_operand_copy(panic_msg)], MirType.unit())
+        b.emit_const(temp, MirConstValue.Int(0), MirType.i64())
+        self.builder = b
+        temp
 
     me reject_unresolved_method_call_v1(receiver: HirExpr, method: text, route: text, lookup_detail: text) -> LocalId:
         # SIMPLE_ENUM_REG_TRACE=1 (cycle-51/52 discriminator): an unresolved
@@ -8253,6 +8310,9 @@ impl MirLowering:
                         receiver, unresolved_receiver_local, method, args,
                         scalar_receiver_type_fallback, wb_kind, wb_base, wb_index, wb_field_idx):
                     return scalar_ufcs_res
+                val unimported_trait_diag = self.unimported_scalar_trait_error_v1(method, scalar_receiver_type_fallback)
+                if unimported_trait_diag != "":
+                    return self.reject_unimported_scalar_trait_method_v1(receiver, method, unimported_trait_diag)
                 self.reject_unresolved_method_call_v1(receiver, method, "runtime-fallback", self.unresolved_method_lookup_detail_v1(method, unresolved_struct_name ?? "", declared_record_owner))
 
     me try_lower_scalar_trait_method_v1(receiver: HirExpr, method: text, args: [HirCallArg],

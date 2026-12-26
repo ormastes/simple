@@ -1415,6 +1415,182 @@ fn mir_scalar_trait_owner_key_v1(kind: HirTypeKind) -> text:
         case Unit: "scalar:unit"
         case _: ""
 
+pub fn mir_scalar_trait_type_display_v1(kind: HirTypeKind) -> text:
+    match kind:
+        case Int(bits, signed):
+            if signed: "i{bits}" else: "u{bits}"
+        case Float(bits): "f{bits}"
+        case Bool: "bool"
+        case Char: "char"
+        case Str: "text"
+        case Unit: "()"
+        case _: ""
+
+pub struct MirUnimportedScalarTraitCandidateV1:
+    module_name: text
+    trait_name: text
+    visibility_label: text
+
+pub fn mir_imported_module_owners_v1(symbols: SymbolTable, module_name: text) -> Dict<text, bool>:
+    var imported: Dict<text, bool> = {}
+    val consumer_owner = _hir_symbol_owner_module(module_name)
+    var scope_id = symbols.current_scope
+    var remaining = symbols.next_scope_id
+    while remaining > 0 and scope_id.id >= 0 and scope_id.id < symbols.next_scope_id and symbols.scopes.has(scope_id.id):
+        remaining = remaining - 1
+        val scope = symbols.scopes[scope_id.id]
+        for local_name in scope.symbols.keys():
+            val raw: i64 = scope.symbols[local_name]
+            if symbols.lookup_or_invalid(local_name).id == raw:
+                if val symbol = symbols.get_symbol_raw(raw):
+                    val owner = _hir_symbol_owner_module(symbol.defining_module ?? "")
+                    if owner != "" and owner != consumer_owner:
+                        imported[owner] = true
+        if val parent = scope.parent:
+            scope_id = parent
+        else:
+            break
+    imported
+
+pub fn mir_collect_unimported_scalar_traits_from_impls_v1(
+    provider_name: text,
+    provider_symbols: SymbolTable,
+    provider_impls: [HirImpl],
+    consumer_module_name: text,
+    visible_scalar_traits: Dict<text, SymbolId>,
+    imported_owners: Dict<text, bool>,
+    scalar_owner: text,
+    method: text,
+    seen_traits: Dict<text, bool>,
+    out_candidates: [MirUnimportedScalarTraitCandidateV1]
+) -> ([MirUnimportedScalarTraitCandidateV1], Dict<text, bool>):
+    var candidates = out_candidates
+    var seen = seen_traits
+    val provider_owner = _hir_symbol_owner_module(provider_name)
+    val consumer_owner = _hir_symbol_owner_module(consumer_module_name)
+    if provider_owner == consumer_owner:
+        return (candidates, seen)
+    var ii = 0
+    while ii < provider_impls.len():
+        val impl_def: HirImpl = provider_impls[ii]
+        ii = ii + 1
+        if impl_def.trait_ == None:
+            continue
+        if mir_scalar_trait_owner_key_v1(impl_def.type_.kind) != scalar_owner:
+            continue
+        if not impl_def.methods.has(method):
+            continue
+        val impl_trait: HirType = impl_def.trait_
+        match impl_trait.kind:
+            case Named(trait_sym, _):
+                if provider_symbols.symbols.has(trait_sym.id):
+                    val opt_trait: HirSymbol? = provider_symbols.get_symbol_raw(trait_sym.id)
+                    if val trait_symbol = opt_trait:
+                        if trait_symbol.kind == SymbolKind.Trait:
+                            val trait_owner = _hir_symbol_owner_module(trait_symbol.defining_module ?? provider_name)
+                            val from_imported = imported_owners.has(provider_owner) or (trait_owner != "" and imported_owners.has(trait_owner))
+                            if not from_imported:
+                                continue
+                            val trait_key = mir_trait_dispatch_identity(trait_symbol, provider_name)
+                            if visible_scalar_traits.has(trait_key) or seen.has(trait_key):
+                                continue
+                            seen[trait_key] = true
+                            val is_private = (trait_symbol.visibility == Visibility.Private) or
+                                (trait_symbol.visibility == Visibility.Package and trait_owner != "" and trait_owner != consumer_owner)
+                            val raw_trait_mod = trait_symbol.defining_module ?? provider_name
+                            val display_mod = if raw_trait_mod.starts_with("std."):
+                                raw_trait_mod
+                            elif provider_name.starts_with("std.") and trait_owner == provider_owner:
+                                provider_name
+                            elif trait_owner != "":
+                                trait_owner
+                            else:
+                                provider_owner
+                            val vis_label = if is_private: "private" else: "public"
+                            candidates = candidates.push(MirUnimportedScalarTraitCandidateV1(
+                                module_name: display_mod,
+                                trait_name: trait_symbol.name,
+                                visibility_label: vis_label))
+            case _: ()
+    (candidates, seen)
+
+fn _mir_sort_unimported_scalar_trait_candidates_v1(
+    candidates: [MirUnimportedScalarTraitCandidateV1]
+) -> [MirUnimportedScalarTraitCandidateV1]:
+    var sorted = candidates
+    var i = 1
+    while i < sorted.len():
+        val cur = sorted[i]
+        var j = i - 1
+        while j >= 0:
+            val prev = sorted[j]
+            val prev_after = prev.module_name > cur.module_name or
+                (prev.module_name == cur.module_name and prev.trait_name > cur.trait_name)
+            if not prev_after:
+                break
+            sorted[j + 1] = prev
+            j = j - 1
+        sorted[j + 1] = cur
+        i = i + 1
+    sorted
+
+pub fn mir_format_unimported_scalar_trait_error_v1(
+    method: text,
+    scalar_type_name: text,
+    candidates: [MirUnimportedScalarTraitCandidateV1]
+) -> text:
+    """Format diagnostic for an unresolved scalar trait method when one or more
+    traits in modules imported by this consumer provide it (Decision A,
+    native_named_spec_import_misses_matcher_trait_2026-12-24)."""
+    if candidates.len() == 0 or scalar_type_name == "":
+        return ""
+    val ordered = _mir_sort_unimported_scalar_trait_candidates_v1(candidates)
+    var lines: [text] = ["no method `{method}` on `{scalar_type_name}` in this module"]
+    var importable: [MirUnimportedScalarTraitCandidateV1] = []
+    for candidate in ordered:
+        if candidate.visibility_label == "private":
+            lines.push("  note: trait `{candidate.trait_name}` of module `{candidate.module_name}` is private to its package")
+        else:
+            lines.push("  note: trait `{candidate.trait_name}` of module `{candidate.module_name}` gives `{scalar_type_name}` a method `{method}`, but `{candidate.trait_name}` is not imported here")
+            importable.push(candidate)
+    if importable.len() == 1:
+        val sole = importable[0]
+        lines.push("  help: add `use " + sole.module_name + "." + r"{" + sole.trait_name + r"}` (or `use " + sole.module_name + ".*`)")
+    elif importable.len() > 1:
+        lines.push("  help: import the one you mean")
+    lines.join("\n")
+
+pub fn mir_unimported_scalar_trait_error_from_providers_v1(
+    consumer_symbols: SymbolTable,
+    consumer_module_name: text,
+    providers: [HirModule],
+    scalar_type: HirType,
+    method: text
+) -> text:
+    """Pure diagnostic lookup over explicit provider modules (also used by unit specs)."""
+    val scalar_owner = mir_scalar_trait_owner_key_v1(scalar_type.kind)
+    val scalar_type_name = mir_scalar_trait_type_display_v1(scalar_type.kind)
+    if scalar_owner == "" or scalar_type_name == "":
+        return ""
+    val visible_scalar_traits = mir_visible_scalar_traits_v1(consumer_symbols, consumer_module_name)
+    val imported_owners = mir_imported_module_owners_v1(consumer_symbols, consumer_module_name)
+    if imported_owners.len() == 0:
+        return ""
+    var candidates: [MirUnimportedScalarTraitCandidateV1] = []
+    var seen: Dict<text, bool> = {}
+    var pi = 0
+    while pi < providers.len():
+        val provider = providers[pi]
+        pi = pi + 1
+        if provider.impls.len() > 0:
+            val next = mir_collect_unimported_scalar_traits_from_impls_v1(
+                provider.name, provider.symbols, provider.impls,
+                consumer_module_name, visible_scalar_traits, imported_owners,
+                scalar_owner, method, seen, candidates)
+            candidates = next.0
+            seen = next.1
+    mir_format_unimported_scalar_trait_error_v1(method, scalar_type_name, candidates)
+
 fn mir_visible_scalar_traits_v1(symbols: SymbolTable, module_name: text) -> Dict<text, SymbolId>:
     # Walk lexical bindings, not every transported symbol. Aliases retain
     # their canonical declaration name in HirSymbol and local spelling here.
