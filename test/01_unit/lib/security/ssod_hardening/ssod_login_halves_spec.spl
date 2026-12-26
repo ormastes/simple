@@ -1,0 +1,97 @@
+# Purpose and audience: a password that is checked elsewhere: what the server asks before it, and what it does with each answer.
+# @req REQ-SSOD-HARDENING-LOGIN
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (sections 4.7 and D3)
+
+use std.spec.{describe, it, expect}
+use std.common.account.{AccountRecord, AccountStore}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
+use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginSessionsV1, ssod_login_throttle_v1}
+
+val _PEER = "10.0.0.7:5000"
+
+fn _account(name: text, verifier: text, disabled: bool) -> AccountRecord:
+    AccountRecord(name: name, password_verifier: verifier, authorized_keys: [], home: "/", roles: [], disabled: disabled)
+
+fn _accounts() -> AccountStore:
+    AccountStore(records: [_account("alice", "her verifier", false), _account("bob", "his verifier", true), _account("carol", "", false)])
+
+# One login of `name` that is answered with `answer`, by the accounts of that time.
+fn _login(mut logins: SsodLoginSessionsV1, mut throttle: AuthThrottle, name: text, answer: PasswordAnswer, after: AccountStore, now_ms: i64) -> text:
+    match logins.ask_password_v1(_accounts(), throttle, name, _PEER, "", now_ms):
+        case Err(reason): reason
+        case Ok(asked):
+            match logins.told_password_v1(after, throttle, asked, answer, now_ms):
+                case Ok(cookie): "in as " + logins.principal_for_cookie(cookie, now_ms).unwrap().value
+                case Err(reason): reason
+
+# How long this address, and any other one, waits for the next check of alice.
+fn _waits(logins: SsodLoginSessionsV1, throttle: AuthThrottle, now_ms: i64) -> [i64]:
+    [logins._wait_ms(throttle, logins._counted_as("alice", _PEER, ""), now_ms),
+        logins._wait_ms(throttle, logins._counted_as("alice", "10.0.0.8:5000", ""), now_ms)]
+
+describe "a password that is checked elsewhere":
+    it "is asked with the verifier of the account, and with none for everybody who cannot log in":
+        for name in ["alice", "bob", "carol", "nobody", "alice".repeat(100)]:
+            var logins = SsodLoginSessionsV1.new()
+            val asked = logins.ask_password_v1(_accounts(), ssod_login_throttle_v1(), name, _PEER, "", 1000).unwrap()
+            expect(asked.verifier).to_equal(if name == "alice": "her verifier" else: "")
+
+    it "logs in on a match, and never one who was asked for without a verifier":
+        for name in ["alice", "bob", "carol", "nobody"]:
+            var logins = SsodLoginSessionsV1.new()
+            expect(_login(logins, ssod_login_throttle_v1(), name, PasswordAnswer.Match, _accounts(), 1000)).to_equal(
+                if name == "alice": "in as alice" else: "SSOD_LOGIN_FAILED")
+
+    it "does not log in when the account was changed while the check was out":
+        for after in [[_account("alice", "her verifier", true)], [_account("alice", "another verifier", false)], [_account("alice", "", false)],
+                [_account("bob", "her verifier", false)]]:
+            var logins = SsodLoginSessionsV1.new()
+            var throttle = ssod_login_throttle_v1()
+            expect(_login(logins, throttle, "alice", PasswordAnswer.Match, AccountStore(records: after), 1000)).to_equal("SSOD_LOGIN_FAILED")
+            expect(logins.sessions.len()).to_equal(0)
+            expect(_waits(logins, throttle, 1000)).to_equal([1000, 1000])
+
+    it "counts a wrong password and a damaged verifier alike":
+        for answer in [PasswordAnswer.NoMatch, PasswordAnswer.Damaged]:
+            var logins = SsodLoginSessionsV1.new()
+            var throttle = ssod_login_throttle_v1()
+            expect(_login(logins, throttle, "alice", answer, _accounts(), 1000)).to_equal("SSOD_LOGIN_FAILED")
+            expect(_waits(logins, throttle, 1000)).to_equal([1000, 1000])
+            expect(_login(logins, throttle, "alice", answer, _accounts(), 1500)).to_equal("SSOD_LOGIN_THROTTLED")
+            expect(_login(logins, throttle, "alice", answer, _accounts(), 2000)).to_equal("SSOD_LOGIN_FAILED")
+            expect(_waits(logins, throttle, 2000)).to_equal([2000, 2000])
+
+    it "gives the place back when no check was started":
+        for answer in [PasswordAnswer.Busy, PasswordAnswer.Unavailable]:
+            var logins = SsodLoginSessionsV1.new()
+            var throttle = ssod_login_throttle_v1()
+            # Only a failure makes a check take a place.
+            expect(_login(logins, throttle, "alice", PasswordAnswer.NoMatch, _accounts(), 1000)).to_equal("SSOD_LOGIN_FAILED")
+            for _again in 0..30:
+                expect(_login(logins, throttle, "alice", answer, _accounts(), 2000)).to_equal("SSOD_LOGIN_BUSY")
+            expect(_waits(logins, throttle, 2000)).to_equal([0, 0])
+            expect(_login(logins, throttle, "alice", PasswordAnswer.Match, _accounts(), 2000)).to_equal("in as alice")
+
+    it "counts a check that was cut off against the address, and one without a result against nobody":
+        for answer in [PasswordAnswer.WorkerEnded, PasswordAnswer.NoResult]:
+            var logins = SsodLoginSessionsV1.new()
+            var throttle = ssod_login_throttle_v1()
+            for turn in 0..3:
+                expect(_login(logins, throttle, "alice", answer, _accounts(), 1000 + turn * 10000)).to_equal("SSOD_LOGIN_BUSY")
+            # A place that was taken is free again a second later, and has not doubled.
+            val waits = _waits(logins, throttle, 22000)
+            expect(waits[1]).to_equal(0)
+            expect(waits[0] > 0).to_equal(match answer:
+                case PasswordAnswer.WorkerEnded: true
+                case _: false)
+            expect(logins.failures.count("alice", 22000, 3600000)).to_equal(1)
+
+    it "asks once at a time for an account that has a failure":
+        var logins = SsodLoginSessionsV1.new()
+        var throttle = ssod_login_throttle_v1()
+        expect(_login(logins, throttle, "alice", PasswordAnswer.NoMatch, _accounts(), 1000)).to_equal("SSOD_LOGIN_FAILED")
+        val first = logins.ask_password_v1(_accounts(), throttle, "alice", _PEER, "", 2000).unwrap()
+        for peer in [_PEER, "10.0.0.8:5000"]:
+            expect(logins.ask_password_v1(_accounts(), throttle, "alice", peer, "", 2001).unwrap_err()).to_equal("SSOD_LOGIN_THROTTLED")
+        expect(logins.told_password_v1(_accounts(), throttle, first, PasswordAnswer.Match, 2500).is_ok()).to_equal(true)
