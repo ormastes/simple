@@ -17,6 +17,14 @@ extern int64_t rt_jit_compile_ir(int64_t, int64_t, int64_t, int64_t);
 extern int64_t rt_jit_ir_function_count(int64_t, int64_t);
 extern int64_t rt_jit_call_desc(int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t rt_jit_entry_count(int64_t, int64_t, int64_t);
+extern int64_t rt_jit_create(void);
+extern int64_t rt_jit_create_for_target(int64_t);
+extern int64_t rt_jit_backend_name(int64_t);
+extern int64_t rt_jit_compile_source(int64_t, int64_t);
+extern int64_t rt_jit_call_i64(int64_t, int64_t, int64_t);
+extern int64_t rt_jit_call_void(int64_t, int64_t);
+extern bool rt_jit_has_function(int64_t, int64_t);
+extern int64_t rt_jit_cleanup(int64_t);
 
 static int failed = 0;
 static void check(int ok, const char *what) {
@@ -38,7 +46,15 @@ int main(void) {
     check(rt_jit_ir_function_count(1, 1) == -1, "ir_function_count");
     check(rt_array_len((SplArray *)(uintptr_t)rt_jit_call_desc(1, 1, 0, 0, 0)) == 0, "call_desc");
     check(rt_jit_entry_count(1, 1, 0) == -1, "entry_count");
+    check(rt_jit_create() == -1, "jit_create");
+    check(rt_jit_create_for_target(0) == -1, "jit_create_for_target");
+    check(rt_string_len(rt_jit_backend_name(1)) > 0, "jit_backend_name");
+    check(rt_string_len(rt_jit_compile_source(1, 0)) > 0, "jit_compile_source");
+    check(rt_jit_call_i64(1, 0, 42) == -1, "jit_call_i64");
+    check(rt_jit_call_void(1, 0) == -1, "jit_call_void");
+    check(!rt_jit_has_function(1, 0), "jit_has_function");
+    check(rt_jit_cleanup(1) == -1, "jit_cleanup");
     if (failed) return 1;
-    puts("PASS: 14 JIT sandbox entries refuse");
+    puts("PASS: 22 JIT entries refuse");
     return 0;
 }
