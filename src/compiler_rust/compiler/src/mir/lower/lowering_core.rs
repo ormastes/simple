@@ -612,6 +612,8 @@ pub struct MirLowerer<'a> {
     pub(super) function_param_types: HashMap<String, Vec<TypeId>>,
     /// Imported function names visible in the current module (from `use` declarations).
     pub(super) imported_function_names: HashSet<String>,
+    /// Per-imported-function read-only/non-retaining parameter summary.
+    pub(super) imported_readonly_params: HashMap<String, Vec<bool>>,
     /// Cross-module private-helper collisions: bare `_name` defined by several
     /// co-compiled files with differing signatures (import flattening merges
     /// them; codegen name maps are last-write-wins → wrong-variant dispatch /
@@ -881,6 +883,7 @@ impl<'a> MirLowerer<'a> {
             available_functions: HashSet::new(),
             function_param_types: HashMap::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
             global_types: HashMap::new(),
@@ -1021,6 +1024,7 @@ impl<'a> MirLowerer<'a> {
             available_functions: HashSet::new(),
             function_param_types: HashMap::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
             global_types: HashMap::new(),
@@ -5239,6 +5243,7 @@ impl<'a> MirLowerer<'a> {
         self.available_functions.clear();
         self.function_param_types.clear();
         self.imported_function_names = hir.imported_function_names.iter().cloned().collect();
+        self.imported_readonly_params = hir.imported_readonly_params.clone();
         self.hir_functions_by_name.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();

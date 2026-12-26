@@ -1695,6 +1695,7 @@ fn main() -> i64:
         let duplicate_enum_names = Arc::new(result.duplicate_enum_names);
         let fn_return_types = Arc::new(result.fn_return_types);
         let borrowed_params = Arc::new(result.borrowed_params);
+        let readonly_params = Arc::new(result.readonly_params);
         let method_param_defaults = Arc::new(result.method_param_defaults);
 
         let mut field_indices: HashMap<String, HashSet<usize>> = HashMap::new();
@@ -1726,6 +1727,7 @@ fn main() -> i64:
             lowerer.set_ambiguous_field_names(Arc::clone(&ambiguous));
             lowerer.set_global_fn_return_types(Arc::clone(&fn_return_types));
             lowerer.set_project_borrowed_params(Arc::clone(&borrowed_params));
+            lowerer.set_project_readonly_params(Arc::clone(&readonly_params));
             lowerer.set_global_method_param_defaults(Arc::clone(&method_param_defaults));
             lowerer.set_qualified_import_functions(Arc::new(use_map));
             lowerer.set_global_enum_defs(Arc::clone(&enum_defs));

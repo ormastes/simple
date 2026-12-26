@@ -1428,6 +1428,18 @@ impl Lowerer {
                         self.merge_fn_param_signature_rows(target, &type_row, &opt_row, &trait_row);
                     }
                 }
+                if is_callable && !self.own_declared_function_names.contains(&alias_name) {
+                    if let Some(target) = self
+                        .qualified_import_functions
+                        .as_ref()
+                        .and_then(|m| m.get(&alias_name))
+                        .cloned()
+                    {
+                        self.record_imported_readonly_params(&alias_name, &target);
+                    } else {
+                        self.poison_imported_readonly_params(&alias_name);
+                    }
+                }
                 self.record_generic_identity_param_alias(&original_name, &alias_name);
                 if self.extern_fn_names.contains(&original_name) {
                     self.extern_fn_names.insert(alias_name.clone());
@@ -1825,8 +1837,11 @@ impl Lowerer {
                                     .and_then(|functions| functions.get(&func_def.name))
                                     .cloned()
                                 {
+                                    self.record_imported_readonly_params(&func_def.name, &mangled);
                                     self.fn_param_borrowed.insert(mangled.clone(), imported_borrowed);
                                     self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                                } else {
+                                    self.poison_imported_readonly_params(&func_def.name);
                                 }
                             }
                         }

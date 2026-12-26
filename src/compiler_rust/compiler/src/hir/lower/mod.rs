@@ -12,6 +12,7 @@ pub mod memory_warning;
 pub(crate) mod module_lowering;
 pub(crate) mod option_pattern_shape_diag;
 pub mod parallel;
+pub(crate) mod readonly_params;
 mod stmt_lowering;
 mod type_registration;
 mod type_resolver;
@@ -24,6 +25,7 @@ pub use error::{
 };
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
 pub(crate) use lowerer::{BorrowedParam, BorrowedParams};
+pub(crate) use readonly_params::FileReadonlyIndex;
 pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, PrivateRefViolation};
 pub use module_lowering::module_with_hoisted_defs;
 pub(crate) use module_lowering::dynamic_module_initializer_name;
