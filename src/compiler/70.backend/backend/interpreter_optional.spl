@@ -279,6 +279,33 @@ fn interp_open_present_element(v: Value, ctx: EvalContext) -> Value:
             interp_present_inner(v)
         case _: v
 
+fn interp_open_match_temp(init: HirExpr, v: Value, ctx: EvalContext) -> Value:
+    """The temp of a match lowered to an if-chain: the element of a present
+    `[T]` accessor result, so literal and range arms test it. The option is
+    kept beside it for a name arm that is tested; a temp that is not opened
+    hides the option of an outer match."""
+    var opened = v
+    if interp_is_accessor_call(init): opened = interp_open_present_element(v, ctx)
+    if interp_is_option(v) and not interp_is_option(opened):
+        ctx.env.define("__mp_scrutinee?", v)
+    elif ctx.env.has_binding("__mp_scrutinee?"):
+        ctx.env.define("__mp_scrutinee?", Value.Nil)
+    opened
+
+fn interp_match_name_value(symbol_id: i64, init: HirExpr, v: Value, ctx: EvalContext) -> Value:
+    """`case n:` of a match lowered to an if-chain is `val n = <temp>`. A name
+    that the arm tests or hands to a `T?` place keeps the option of the
+    accessor (decision 21); any other name and any other let keep `v`."""
+    match init.kind:
+        case HirExprKind.Var(source):
+            if resolve_sym_name(source, ctx) != "__mp_scrutinee": return v
+            match ctx.env.resolve_binding_peek("__mp_scrutinee?").value:
+                case Some(whole):
+                    if interp_is_option(whole) and interp_goes_to_optional_place(symbol_id, ctx): return whole
+                case None: ()
+            v
+        case _: v
+
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
         case HirTypeKind.Named(sym, _): resolve_sym_name(sym, ctx)
