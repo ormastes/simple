@@ -81,6 +81,7 @@ val BOOT_SHN_ABS: i64 = 0xfff1
 val BOOT_SHN_COMMON: i64 = 0xfff2
 val BOOT_SHN_LORESERVE: i64 = 0xff00
 val BOOT_SHT_SYMTAB: i64 = 2
+val BOOT_SHT_ARM_EXIDX: i64 = 0x70000001
 val BOOT_ET_EXEC: i64 = 2
 val BOOT_EHDR: i64 = 64
 val BOOT_PHDR: i64 = 56
@@ -596,6 +597,7 @@ fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
             # Members, and the output section's alignment / type / flags.
             var align: i64 = 1
             var any_prog = false
+            var any_arm_exidx = false
             var any_member = false
             var flags: i64 = SHF_ALLOC
             var common_align: i64 = 1
@@ -636,6 +638,8 @@ fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
                             align = al
                         if sh.sh_type != SHT_NOBITS:
                             any_prog = true
+                        if sh.sh_type == BOOT_SHT_ARM_EXIDX and obj.header.e_machine == EM_ARM:
+                            any_arm_exidx = true
                         flags = flags | (sh.sh_flags & (SHF_WRITE | SHF_EXECINSTR | SHF_TLS))
                     si = si + 1
                 oi = oi + 1
@@ -759,6 +763,9 @@ fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
             var sh_type = SHT_PROGBITS_E
             if sec.noload or (any_member and not any_prog):
                 sh_type = SHT_NOBITS_E
+            if any_arm_exidx and not sec.noload and cur > 0:
+                sh_type = BOOT_SHT_ARM_EXIDX
+                cur = cur + 8
             if sec.noload and not any_member:
                 flags = flags | SHF_WRITE
             if sec.segment != "":
@@ -1652,6 +1659,30 @@ fn _elf_boot_link_named(objects: [[i64]], names: [text], plan: BootLayoutPlan,
             got = write_u64_le(got, v)
             gi = gi + 1
         contents[got_out] = got
+
+    # --- ARM .ARM.exidx end-of-text sentinel ---
+    if machine == EM_ARM:
+        var exec_end: i64 = 0
+        for o in outs:
+            if (o.sh_flags & SHF_EXECINSTR) != 0 and o.size > 0:
+                val oend = o.vma + o.size
+                if oend > exec_end:
+                    exec_end = oend
+        if exec_end > 0:
+            var ok: i64 = 0
+            while ok < outs.len():
+                if outs[ok].sh_type == BOOT_SHT_ARM_EXIDX and outs[ok].size >= 8:
+                    val at = outs[ok].size - 8
+                    val w0 = (exec_end - (outs[ok].vma + at)) & 0x7fffffff
+                    val w1: i64 = 1
+                    var buf = contents[ok]
+                    var b: i64 = 0
+                    while b < 4:
+                        buf[at + b] = (w0 >> (b * 8)) & 0xff
+                        buf[at + 4 + b] = (w1 >> (b * 8)) & 0xff
+                        b = b + 1
+                    contents[ok] = buf
+                ok = ok + 1
 
     # --- entry ---
     var entry: i64 = 0
