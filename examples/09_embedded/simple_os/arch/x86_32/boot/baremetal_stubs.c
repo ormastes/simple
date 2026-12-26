@@ -568,6 +568,93 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
     return ENCODE_INT(1);
 }
 
+static size_t _x86_32_cstr_len_bounded(const char *p, size_t max_len)
+{
+    size_t n = 0;
+    while (n < max_len && p[n] != '\0') n++;
+    return n;
+}
+
+static int _x86_32_is_heap_string(RuntimeValue v, RuntimeString **out_s)
+{
+    if (!IS_HEAP(v)) return 0;
+    uintptr_t addr = (uintptr_t)DECODE_PTR(v);
+    uintptr_t base = (uintptr_t)_heap;
+    if (addr < base || addr > base + _heap_off) return 0;
+    if (base + _heap_off - addr < sizeof(RuntimeString)) return 0;
+    RuntimeString *s = (RuntimeString *)addr;
+    if (s->hdr.type != HEAP_STRING) return 0;
+    if ((size_t)s->len > (size_t)(base + _heap_off - (uintptr_t)s->data)) return 0;
+    *out_s = s;
+    return 1;
+}
+
+static int _x86_32_text_view(RuntimeValue v, const char **out_ptr, size_t *out_len)
+{
+    if (IS_NIL(v)) { *out_ptr = ""; *out_len = 0; return 1; }
+    RuntimeString *s = (RuntimeString *)0;
+    if (_x86_32_is_heap_string(v, &s)) {
+        *out_ptr = s->data;
+        *out_len = (size_t)s->len;
+        return 1;
+    }
+    if ((uint64_t)v < 0x10000ULL) { *out_ptr = ""; *out_len = 0; return 0; }
+    const char *p = (const char *)(uintptr_t)v;
+    *out_ptr = p;
+    *out_len = _x86_32_cstr_len_bounded(p, 0x100000U);
+    return 1;
+}
+
+RuntimeValue rt_strcat_tagged(RuntimeValue a, RuntimeValue b)
+{
+    const char *pa = "", *pb = "";
+    size_t la = 0, lb = 0;
+    _x86_32_text_view(a, &pa, &la);
+    _x86_32_text_view(b, &pb, &lb);
+    if (la > 0x100000U || lb > 0x100000U - la) return NIL_VALUE;
+    uint32_t total = (uint32_t)(la + lb);
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    if (!r) return NIL_VALUE;
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = total;
+    if (la > 0) __builtin_memcpy(r->data, pa, la);
+    if (lb > 0) __builtin_memcpy(r->data + la, pb, lb);
+    r->data[total] = '\0';
+    return ENCODE_PTR(r);
+}
+
+int64_t rt_string_char_count(RuntimeValue value)
+{
+    const char *p = "";
+    size_t len = 0;
+    if (!_x86_32_text_view(value, &p, &len)) return 0;
+    int64_t count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((uint8_t)p[i] & 0xC0u) != 0x80u) count++;
+    }
+    return count;
+}
+
+RuntimeValue rt_text_eq_any(RuntimeValue left, RuntimeValue right)
+{
+    if (left == right) return 1;
+    if (IS_NIL(left) || IS_NIL(right)) return 0;
+    const char *pl = "", *pr = "";
+    size_t ll = 0, lr = 0;
+    int ok_l = _x86_32_text_view(left, &pl, &ll);
+    int ok_r = _x86_32_text_view(right, &pr, &lr);
+    if (!ok_l || !ok_r) return rt_native_eq(left, right);
+    if (ll != lr) return 0;
+    for (size_t i = 0; i < ll; i++) {
+        if (pl[i] != pr[i]) return 0;
+    }
+    return 1;
+}
+
+void rt_string_free(RuntimeValue value) { (void)value; }
+void rt_array_free(RuntimeValue value) { (void)value; }
+
 /* Bug (2026-08-11): freestanding `text == ""` / `!= ""` against a RAW literal.
  *
  * rt_native_eq below content-compares two texts only when BOTH operands are
@@ -1908,16 +1995,30 @@ void _start(uint32_t multiboot_magic, uint32_t multiboot_info)
 
 /* Both compilers call this and rt_enum_new_none as (i32, i32, i64). With 64-bit
  * ids a 32-bit callee reads the payload as the tag. */
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+
 RuntimeValue rt_enum_new(int32_t enum_id_rv, int32_t disc_rv, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)enum_id_rv;
+    uint32_t disc = (uint32_t)disc_rv;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)enum_id_rv;
-    e->discriminant = (uint32_t)disc_rv;
+    e->enum_id = eid;
+    e->discriminant = disc;
     e->payload = payload;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_discriminant(RuntimeValue value)
@@ -1987,17 +2088,30 @@ typedef struct {
     uint64_t    named_none;
 } NamedNoneEnum;
 
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_none_enums, _shared_none_enums_full);
+
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t disc, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)enum_id;
+    uint32_t d = (uint32_t)disc;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_none_enums, eid, d, payload, RuntimeValue, probe, at);
     NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
     if (!e) return NIL_VALUE;
     e->base.hdr.type = HEAP_ENUM;
     e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
-    e->base.enum_id = (uint32_t)enum_id;
-    e->base.discriminant = (uint32_t)disc;
+    e->base.enum_id = eid;
+    e->base.discriminant = d;
     e->base.payload = payload;
     e->named_none = 1;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_none_enums, _shared_none_enums_full, eid, d, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 /* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */

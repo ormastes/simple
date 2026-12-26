@@ -25,14 +25,21 @@ static int fault(uint64_t vector, uint64_t cs, uint64_t rbp) {
     return how;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    uint64_t outer[2] = {0, 0x2222}, inner[2] = {(uint64_t)(uintptr_t)outer, 0x1111};
+    /* Vector 18 (machine check) is always a kernel fault, even from ring 3 CS. */
+    if (argc > 1 && strcmp(argv[1], "mcheck") == 0) {
+        CHECK(fault(18, 0x2b, (uint64_t)(uintptr_t)inner) == 1 && exited == -1);
+        CHECK(strstr(serial, "[PANIC] kernel fault vector=18 rip=0x401000") && strstr(serial, "0x1111"));
+        CHECK(fault(18, 0x2b, 0) == 1 && serial[0] == 0);
+        return fails != 0;
+    }
     static const uint64_t vectors[] = {0, 6, 13, 14};
     for (int i = 0; i < 4; i++) {
         CHECK(fault(vectors[i], 0x2b, 0) == 2 && exited == 139);
         CHECK(strstr(serial, "user program vector=") && strstr(serial, "status=139") && !strstr(serial, "PANIC"));
     }
     /* A fault of the kernel prints its callers and stops, a second one only stops. */
-    uint64_t outer[2] = {0, 0x2222}, inner[2] = {(uint64_t)(uintptr_t)outer, 0x1111};
     CHECK(fault(14, 0x08, (uint64_t)(uintptr_t)inner) == 1 && exited == -1);
     CHECK(strstr(serial, "[PANIC] kernel fault vector=14 rip=0x401000") && strstr(serial, "0x1111"));
     CHECK(fault(14, 0x08, 0) == 1 && serial[0] == 0);

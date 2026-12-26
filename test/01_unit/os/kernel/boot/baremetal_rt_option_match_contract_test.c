@@ -106,7 +106,7 @@ int main(void)
     CHECK(pinned == table);
 #endif
 
-#ifdef NUMBER_OPTIONS
+#ifdef SHARED_ENUMS_TEST
     /* A variant without payload (nil, 0, true, false, raw 1) is one object, however
      * often it is built: a loop that compares a state must not eat the heap. */
     static const RuntimeValue plain[] = {NIL_VALUE, 0, TRUE_VALUE, FALSE_VALUE, 1};
@@ -143,7 +143,9 @@ int main(void)
     CHECK(log_lines == 1);
     before = used;
     CHECK(rt_enum_new(77, 8, NIL_VALUE) == one[0] && used == before);
+#endif
 
+#ifdef NUMBER_OPTIONS
     /* `text.parse_f64()` and `text.parse_i64()`: nil 0, Some 1, flat float 2,
      * None 4; present when (tag & 3) != 0. */
     double number = 0.886;

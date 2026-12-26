@@ -1,0 +1,40 @@
+"""
+# SimpleOS x86_64 and arm64 boot dispatchers route libc syscalls
+
+Reproducer & contract test for simpleos_dispatchers_miss_calls_the_libc_makes_2026-12-24.
+Compiles x86_64/boot/baremetal_stubs.c and arm64/boot/baremetal_stubs.c and verifies
+that x86_64 dispatches 65/66/67/78 (dlopen/dlsym/dlclose/fsync) and arm64 dispatches
+36 (file_readdir) to their spl_handle_* hooks rather than returning -38 directly.
+"""
+# @tag:unix
+# @cover examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
+# @cover examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "SimpleOS boot syscall dispatchers":
+    it "wires x86_64 cases 65..67 and 78 and arm64 case 36 to handlers":
+        val (out, err, code) = process_run("sh", ["-c", """
+set -eu
+export PATH="/home/yoon/.local/simpleos-tools/bin:$PATH"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+x64=examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
+a64=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
+for pat in 'case 65: return spl_handle_dlopen' 'case 66: return spl_handle_dlsym' 'case 67: return spl_handle_dlclose' 'case 78: return spl_handle_file_sync'; do
+    grep -qF "$pat" "$x64" || { echo "MISSING x86_64: $pat"; exit 1; }
+done
+grep -qF 'case 36: return arm64_dispatch_optional_shim(spl_handle_file_readdir' "$a64" || { echo "MISSING arm64: case 36"; exit 1; }
+clang --target=x86_64-unknown-none-elf -ffreestanding -w -Isrc/runtime -c "$x64" -o "$work/x64.o"
+clang --target=aarch64-unknown-none-elf -ffreestanding -w -Isrc/runtime -c "$a64" -o "$work/a64.o"
+syms_x64=$(llvm-nm --defined-only "$work/x64.o")
+for fn in spl_handle_dlopen spl_handle_dlsym spl_handle_dlclose spl_handle_file_sync; do
+    echo "$syms_x64" | grep -q " $fn$" || { echo "MISSING symbol x86_64: $fn"; exit 1; }
+done
+llvm-nm "$work/a64.o" | grep -q " spl_handle_file_readdir$" || { echo "MISSING ref arm64: spl_handle_file_readdir"; exit 1; }
+echo "PASS boot syscall dispatchers"
+"""])
+        val report = "exit={code} " + out + err
+        expect(report).to_start_with("exit=0 ")
+        expect(report).to_contain("PASS boot syscall dispatchers")

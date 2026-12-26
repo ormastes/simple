@@ -753,16 +753,30 @@ void _start(void)
 
 /* Both compilers call this and rt_enum_new_none as (i32, i32, i64). With 64-bit
  * ids a 32-bit callee reads the payload as the tag. */
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+
 RuntimeValue rt_enum_new(int32_t enum_id_rv, int32_t disc_rv, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)enum_id_rv;
+    uint32_t disc = (uint32_t)disc_rv;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)enum_id_rv;
-    e->discriminant = (uint32_t)disc_rv;
+    e->enum_id = eid;
+    e->discriminant = disc;
     e->payload = payload;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_discriminant(RuntimeValue value)
@@ -824,17 +838,30 @@ typedef struct {
     uint64_t    named_none;
 } NamedNoneEnum;
 
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_none_enums, _shared_none_enums_full);
+
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t disc, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)enum_id;
+    uint32_t d = (uint32_t)disc;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_none_enums, eid, d, payload, RuntimeValue, probe, at);
     NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
     if (!e) return NIL_VALUE;
     e->base.hdr.type = HEAP_ENUM;
     e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
-    e->base.enum_id = (uint32_t)enum_id;
-    e->base.discriminant = (uint32_t)disc;
+    e->base.enum_id = eid;
+    e->base.discriminant = d;
     e->base.payload = payload;
     e->named_none = 1;
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_none_enums, _shared_none_enums_full, eid, d, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 /* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */
