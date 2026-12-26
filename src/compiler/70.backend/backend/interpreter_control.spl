@@ -1654,17 +1654,27 @@ impl InterpreterBackendImpl:
                         return Ok(backend_value_bool_v1(len_elems.len() == 0))
                     case _: ()
         val raw_recv = self.eval_expr(receiver, ctx)?
+        val opt_ufcs_takes_option = not hir_option_method_name_v1(method_name) and self.has_optional_ufcs_free_fn_v1(method_name, args.len(), ctx)
         var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
             # `xs.min().floor()`: a method of the element (decision 21).
+            # A free function `abs(o: i64?)` called as `x.abs()` gets the option itself.
             case Value.Option(_):
-                if hir_option_method_name_v1(method_name):
+                if hir_option_method_name_v1(method_name) or opt_ufcs_takes_option:
                     if ctx.env.array_accessor != "":
                         ctx.env.take_array_accessor()
                     raw_recv
                 else:
                     interp_open_scalar(interp_open_accessor(receiver, raw_recv, ctx)?)
-            case _: raw_recv
+            case _:
+                if opt_ufcs_takes_option and interp_receiver_statically_optional(receiver, ctx):
+                    match raw_recv:
+                        case Value.Nil:
+                            val absent_opt: Value? = None
+                            backend_value_option_v1(absent_opt)
+                        case _: backend_value_option_v1(Some(raw_recv))
+                else:
+                    raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
         val n_args = args.len()
         if n_args == 0:
@@ -2519,6 +2529,8 @@ impl InterpreterBackendImpl:
             return Ok(backend_value_bool_v1(match recv:
                 case Value.Result(ok, _): not ok.?
                 case _: interp_absent(recv)))
+        if val ufcs_res = self.try_eval_unresolved_ufcs_free_fn_v1(receiver, recv, method_name, um_args, a, um_pin, um_kept, ctx, span):
+            return ufcs_res
         var near = ""
         var near_n = 0
         if ctx.has_fn_owner:
@@ -2530,6 +2542,130 @@ impl InterpreterBackendImpl:
                         near = near + " " + nm.name + ":" + nf.name
                         near_n = near_n + 1
         Err(BackendError.runtime_error("unresolved method call: {method_name} (receiver kind {recv.type_name()}) at {span.file}:{span.line}:{span.col}; candidates:{near}", Some(span)))
+
+    fn lookup_ufcs_free_fn_v1(method_name: text, ctx: EvalContext) -> (HirFunction, EvalContext)?:
+        """Look up a free function named `method_name` visible in `ctx.module`."""
+        val func_sym_opt = ctx.module.symbols.lookup_function(method_name)
+        if not func_sym_opt.?:
+            return None
+        val func_sym = func_sym_opt.unwrap()
+        if ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(func_sym.id)
+            if hit_opt.is_some():
+                val fn_hit = hit_opt.unwrap()
+                if not fn_hit.name.contains("::"):
+                    return Some((fn_hit, ctx))
+        val mod_hit: HirFunction? = ctx.module.functions.get(func_sym)
+        if mod_hit.is_some():
+            val fn_mod = mod_hit.unwrap()
+            if not fn_mod.name.contains("::"):
+                return Some((fn_mod, ctx))
+        val name_hit: HirFunction? = ctx.fn_by_name.get(method_name)
+        if name_hit.is_some():
+            val fn_named = name_hit.unwrap()
+            if not fn_named.name.contains("::"):
+                return Some((fn_named, ctx))
+        if val sym_info = ctx.module.symbols.get_symbol_raw(func_sym.id):
+            val def_mod = hir_symbol_owner_module(sym_info.defining_module ?? "")
+            if def_mod != "":
+                if val prov_mod = ctx.env.modules_by_name.get(def_mod):
+                    for pf_ in prov_mod.functions.values():
+                        val pf: HirFunction = pf_
+                        if pf.name == method_name:
+                            return Some((pf, self.module_context(prov_mod, ctx)))
+        if ctx.has_fn_owner:
+            val owner_opt: HirModule? = ctx.fn_owner.get(method_name)
+            if owner_opt.is_some():
+                val owner_mod = owner_opt.unwrap()
+                for pf_ in owner_mod.functions.values():
+                    val pf: HirFunction = pf_
+                    if pf.name == method_name:
+                        return Some((pf, self.module_context(owner_mod, ctx)))
+        None
+
+    fn has_optional_ufcs_free_fn_v1(method_name: text, explicit_arg_count: i64, ctx: EvalContext) -> bool:
+        if val pair = self.lookup_ufcs_free_fn_v1(method_name, ctx):
+            val (ufcs_fn, _) = pair
+            if ufcs_fn.params.len() >= explicit_arg_count + 1:
+                match ufcs_fn.params[0].type_.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+        false
+
+    fn interp_ufcs_scalar_value_matches_type_v1(v: Value, param_type: HirType) -> bool:
+        match param_type.kind:
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _): return true
+            case HirTypeKind.Int(_, _):
+                match v:
+                    case Value.Int(_): return true
+                    case _: return false
+            case HirTypeKind.Float(_):
+                match v:
+                    case Value.Float(_): return true
+                    case _: return false
+            case HirTypeKind.Bool:
+                match v:
+                    case Value.Bool(_): return true
+                    case _: return false
+            case HirTypeKind.Str:
+                match v:
+                    case Value.String(_): return true
+                    case _: return false
+            case HirTypeKind.Char:
+                match v:
+                    case Value.String(_) | Value.Int(_): return true
+                    case _: return false
+            case HirTypeKind.Optional(inner_ty):
+                match v:
+                    case Value.Option(opt_inner):
+                        if val present_v = opt_inner:
+                            return self.interp_ufcs_scalar_value_matches_type_v1(present_v, inner_ty)
+                        return true
+                    case _: return false
+            case _: false
+
+    fn try_eval_unresolved_ufcs_free_fn_v1(receiver: HirExpr, recv: Value, method_name: text, um_args: [HirCallArg], a: [Value], um_pin: HirExpr?, um_kept: [text], ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        """UFCS fallback on scalar, text, and Optional receivers AFTER all
+        builtin methods have had first chance (free_function_as_method_of_scalar_unresolved_2026-12-25)."""
+        val found_opt = self.lookup_ufcs_free_fn_v1(method_name, ctx)
+        if not found_opt.?:
+            return None
+        val (ufcs_fn, target_ctx) = found_opt.unwrap()
+        if ufcs_fn.params.len() < a.len() + 1:
+            return None
+        val param0_type = ufcs_fn.params[0].type_
+        var recv_arg = recv
+        var matches = false
+        match recv:
+            case Value.Int(_) | Value.Float(_) | Value.Bool(_) | Value.String(_) | Value.Option(_):
+                matches = self.interp_ufcs_scalar_value_matches_type_v1(recv, param0_type)
+            case Value.Nil:
+                if interp_receiver_statically_optional(receiver, ctx):
+                    match param0_type.kind:
+                        case HirTypeKind.Optional(_) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _):
+                            val absent_opt: Value? = None
+                            recv_arg = backend_value_option_v1(absent_opt)
+                            matches = true
+                        case _: ()
+            case _: ()
+        if not matches:
+            return None
+        var ufcs_full_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: receiver, span: receiver.span)]
+        for uarg in um_args:
+            ufcs_full_args.push(uarg)
+        var ufcs_vals: [Value] = [recv_arg]
+        for av in a:
+            ufcs_vals.push(av)
+        val validated = self.validate_call_args_contextual_integers(ufcs_fn, ufcs_full_args, 0, ctx)
+        match validated:
+            case Err(ve): return Some(Err(ve))
+            case Ok(needs_narrow):
+                if needs_narrow:
+                    ufcs_vals = self.narrow_array_literal_args(ufcs_fn.params, ufcs_full_args, 0, ufcs_vals)
+        val depth = self.copyout_begin(ctx)
+        interp_call_publish(depth, um_kept, true, receiver, um_args)
+        val result = self.dispatch_hir_call_by_names(ufcs_fn, ufcs_full_args, 0, ufcs_vals, ctx, target_ctx)
+        Some(self.copyout_finish(result, true, um_pin ?? receiver, um_args, depth, ctx, span))
 
     fn imported_static_method(receiver: HirExpr, method_name: text, ctx: EvalContext) -> (HirFunction, HirModule)?:
         # Unresolved calls on imported types may evaluate the type name as a

@@ -22,6 +22,8 @@ use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.types.{hir_float_slot_literal_v1}
+use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 
 # Row spec per parameter: `?` prefix = has a default; `!` suffix = declared
 # with a non-Option, non-erased type (safe code may not pass `None` there).
@@ -502,7 +504,7 @@ impl HirLowering:
     # Both checks give the arguments back: an integer literal in an array
     # argument for a parameter or field declared as an array of floats is the
     # float value in them (hir_float_slot_literal_v1).
-    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span) -> [HirCallArg]:
+    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span, type_args: [HirType] = []) -> [HirCallArg]:
         val callee_kind: HirExprKind = callee.kind
         var symbol_id = -1
         match callee_kind:
@@ -514,7 +516,7 @@ impl HirLowering:
                         val _ = self.refuse_placeholder_callback(arg.value, "the argument of `{callee_name}`")
             case HirExprKind.Var(sym): symbol_id = sym.id
             case _: return args
-        self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
+        self.check_call_arity_by_symbol_id(symbol_id, args, span, false, type_args)
 
     fn named_param_slot_v1(symbol_id: i64, name: text) -> i64:
         """The position of parameter `name` of a declared function, or -1."""
@@ -534,7 +536,7 @@ impl HirLowering:
             scan = scan + 1
         -1
 
-    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false) -> [HirCallArg]:
+    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false, type_args: [HirType] = []) -> [HirCallArg]:
         if symbol_id < 0:
             return args
         var row_index = -1
@@ -547,7 +549,7 @@ impl HirLowering:
         if row_index < 0:
             if not has_bound_receiver:
                 self.check_constructor_arity_by_symbol_id(symbol_id, args, span)
-                return self.float_slot_constructor_args_v1(symbol_id, args, span)
+                return self.float_slot_constructor_args_v1(symbol_id, args, span, type_args)
             return args
         val row: text = self.call_arity_rows[row_index]
         val bar = row.index_of("|")
@@ -657,7 +659,20 @@ impl HirLowering:
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
                     return args
                 if bound >= 0 and has_exact_slots and misbind == "":
-                    val slot_type: HirType = signature_params[bound + param_offset]
+                    val raw_slot_type: HirType = signature_params[bound + param_offset]
+                    var slot_type: HirType = raw_slot_type
+                    var slot_was_generic = false
+                    if type_args.len() > 0:
+                        val fn_tp_key = "#fn_tp#" + symbol_id.to_text()
+                        if self.struct_type_param_names_by_name.has(fn_tp_key):
+                            val fn_tp_names = self.struct_type_param_names_by_name[fn_tp_key]
+                            if fn_tp_names.len() == type_args.len():
+                                val fn_sub = substitute_declared_pattern_type(raw_slot_type, fn_tp_names, type_args)
+                                match fn_sub.kind:
+                                    case HirTypeKind.Error: ()
+                                    case _:
+                                        slot_type = fn_sub
+                                        slot_was_generic = not hir_types_equal(raw_slot_type, fn_sub)
                     if self.refuse_placeholder_callback_slot(arg.value, slot_type, "parameter `{call_arity_spec_name(param_specs[bound])}` of `{fn_name}`"):
                         return args
                     val takes_bool = match slot_type.kind:
@@ -671,10 +686,13 @@ impl HirLowering:
                     if variable_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
                         return args
-                    match slot_type.kind:
+                    match raw_slot_type.kind:
                         case HirTypeKind.TypeParam(name, _): generic_args.push((name, arg.value))
                         case _: ()
-                    slot_arg = HirCallArg(has_name: arg.has_name, name: arg.name, value: hir_float_slot_literal_v1(arg.value, slot_type, self), span: arg.span)
+                    var slotted_val: HirExpr = arg.value
+                    if slot_was_generic:
+                        slotted_val = self.f32_substituted_slot_literal_v1(slotted_val, slot_type)
+                    slot_arg = HirCallArg(has_name: arg.has_name, name: arg.name, value: hir_float_slot_literal_v1(slotted_val, slot_type, self), span: arg.span)
                     self.validate_contextual_integer_slot(slot_arg.value, slot_type)
                 slotted.push(slot_arg)
                 arg_pos = arg_pos + 1
@@ -700,10 +718,71 @@ impl HirLowering:
             self.error(misbind, span)
         if slotted.len() == args.len(): slotted else: args
 
-    me float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span) -> [HirCallArg]:
+    me f32_substituted_slot_literal_v1(expr: HirExpr, slot_type: HirType) -> HirExpr:
+        """Decision 13: a plain literal entering a generic T slot instantiated
+        to f32 (e.g. `Bx<f32>(v: 0.1)`, `idt<f32>(0.1)`) is rounded to f32 here
+        via an explicit Cast so both interpreter and native MIR read f32 bits
+        instead of keeping the uninstantiated T slot's f64 literal bits."""
+        match slot_type.kind:
+            case HirTypeKind.Float(bits):
+                if bits != 32 or expr.has_type_:
+                    return expr
+                val lit_class = self.plain_number_literal_class_v1(expr.kind)
+                if lit_class == 1 or lit_class == 2:
+                    return HirExpr(kind: HirExprKind.Cast(expr, slot_type), has_type_: true, type_: slot_type, span: expr.span)
+                if lit_class == 3:
+                    self.error("E-HIR-F32-LITERAL: this integer literal has no exact f32 value (f32 holds 24 significant bits); write the f32 value, or widen the other side (`x as f64`)", expr.span)
+                return expr
+            case HirTypeKind.Optional(inner):
+                match expr.kind:
+                    case HirExprKind.Call(callee, call_args, call_targs):
+                        val is_some = match callee.kind:
+                            case HirExprKind.NamedVar(_, cname): cname == "Some"
+                            case _: false
+                        if is_some and call_args.len() == 1:
+                            val payload: HirCallArg = call_args[0]
+                            val narrowed = HirCallArg(has_name: payload.has_name, name: payload.name, value: self.f32_substituted_slot_literal_v1(payload.value, inner), span: payload.span)
+                            return HirExpr(kind: HirExprKind.Call(callee, [narrowed], call_targs), has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+                    case _: ()
+                return self.f32_substituted_slot_literal_v1(expr, inner)
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                match expr.kind:
+                    case HirExprKind.ArrayLit(items, lit_ty):
+                        var narrowed_items: [HirExpr] = []
+                        for item in items:
+                            narrowed_items.push(self.f32_substituted_slot_literal_v1(item, elem))
+                        return HirExpr(kind: HirExprKind.ArrayLit(narrowed_items, lit_ty), has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+                    case HirExprKind.ArrayRepeat(fill, count, fill_ty):
+                        return HirExpr(kind: HirExprKind.ArrayRepeat(self.f32_substituted_slot_literal_v1(fill, elem), count, fill_ty), has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+                    case _: ()
+            case HirTypeKind.Tuple(parts):
+                match expr.kind:
+                    case HirExprKind.TupleLit(items):
+                        if items.len() == parts.len():
+                            var narrowed_parts: [HirExpr] = []
+                            var idx = 0
+                            while idx < items.len():
+                                narrowed_parts.push(self.f32_substituted_slot_literal_v1(items[idx], parts[idx]))
+                                idx = idx + 1
+                            return HirExpr(kind: HirExprKind.TupleLit(narrowed_parts), has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+                    case _: ()
+            case HirTypeKind.Dict(_, val_ty):
+                match expr.kind:
+                    case HirExprKind.DictLit(entries, key_ty, value_ty):
+                        var narrowed_entries: [(HirExpr, HirExpr)] = []
+                        for entry in entries:
+                            narrowed_entries.push((entry.0, self.f32_substituted_slot_literal_v1(entry.1, val_ty)))
+                        return HirExpr(kind: HirExprKind.DictLit(narrowed_entries, key_ty, value_ty), has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+                    case _: ()
+            case _: ()
+        expr
+
+    me float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span, type_args: [HirType] = []) -> [HirCallArg]:
         var slotted: [HirCallArg] = []
         val order_key = self.constructor_field_order_key_v1(symbol_id)
         val field_order: [text] = if order_key != "": self.struct_field_order_by_name[order_key] else: []
+        val tp_names: [text] = if type_args.len() > 0: self.owner_type_param_names_raw(symbol_id) else: []
+        val has_tp_subst = type_args.len() > 0 and tp_names.len() == type_args.len()
         var named_fields: [text] = []
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
@@ -713,17 +792,41 @@ impl HirLowering:
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
             if arg.has_name:
-                val named_type = self.binding_declared_field_type(symbol_id, arg.name, span)
+                val raw_named_type = self.binding_declared_field_type(symbol_id, arg.name, span)
+                var named_type = raw_named_type
+                var named_was_generic = false
+                if has_tp_subst:
+                    val named_sub = substitute_declared_pattern_type(raw_named_type, tp_names, type_args)
+                    match named_sub.kind:
+                        case HirTypeKind.Error: ()
+                        case _:
+                            named_type = named_sub
+                            named_was_generic = not hir_types_equal(raw_named_type, named_sub)
                 val _ = self.refuse_placeholder_callback_slot(arg.value, named_type, "field `{arg.name}`")
-                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, named_type, self), span: arg.span))
+                var named_val: HirExpr = arg.value
+                if named_was_generic:
+                    named_val = self.f32_substituted_slot_literal_v1(named_val, named_type)
+                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(named_val, named_type, self), span: arg.span))
             elif not hir_arg_is_spread_expr(arg.value):
                 while positional < field_order.len() and named_fields.contains(field_order[positional]):
                     positional = positional + 1
                 if positional < field_order.len():
                     # `P(3, 1)` / `P(..base, v)`: a positional argument binds the next free declared field.
-                    val field_type = self.binding_declared_field_type(symbol_id, field_order[positional], span)
+                    val raw_field_type = self.binding_declared_field_type(symbol_id, field_order[positional], span)
+                    var field_type = raw_field_type
+                    var field_was_generic = false
+                    if has_tp_subst:
+                        val field_sub = substitute_declared_pattern_type(raw_field_type, tp_names, type_args)
+                        match field_sub.kind:
+                            case HirTypeKind.Error: ()
+                            case _:
+                                field_type = field_sub
+                                field_was_generic = not hir_types_equal(raw_field_type, field_sub)
                     val _ = self.refuse_placeholder_callback_slot(arg.value, field_type, "field `{field_order[positional]}`")
-                    slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, field_type, self), span: arg.span))
+                    var pos_val: HirExpr = arg.value
+                    if field_was_generic:
+                        pos_val = self.f32_substituted_slot_literal_v1(pos_val, field_type)
+                    slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(pos_val, field_type, self), span: arg.span))
                     positional = positional + 1
                 else:
                     slotted.push(arg)
