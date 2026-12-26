@@ -2352,8 +2352,17 @@ where the type of a local is known only after the statements (`late_slot`). A wr
 of a generic keep both levels. Interim until `[W-SOME-OF-OPTIONAL]` is an error.
 Row: `native_some_of_optional_into_optional_slot_is_address_2026-12-25`.
 
-## A `char` slot holds a cut text handle (2026-12-26)
+## A `char` slot uses unboxed `i32` / boxed `RT_CHAR` (2026-12-26)
 
-`'b'` is a text until the lexer switch, but a `char` parameter or field is an `i32`: the handle is cut, not converted. Equal
-one-byte literals compare equal only because they share a handle. A wrong `char` answer is this row before it is a new one: test
-it with a plain parameter against a literal first. Row: `native_char_value_is_text_handle_2026-12-23`.
+With `SIMPLE_CHAR_LITERAL_LEXER` kept **OFF**, a one-scalar literal `'x'` still parses as `StringLit`, so MIR lowering converts
+it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_for_char_slot_v1` / `coerce_local_to_char_v1`
+(`_MirLoweringExpr/expr_dispatch.spl`). Untyped and text-typed literals stay `text`.
+- **Unboxed:** `MirTypeKind.Char` (`i32` in LLVM and Cranelift). Unannotated `Let` (`mir_lowering_stmts.spl`) must preserve
+  `local_is_char_v1(init_local)` or it widens `Char` to `i64` (printing decimal code points).
+- **Boxed:** `RT_CHAR(cp) = (((1<<40) | (cp & 0x1FFFFF)) << 3) | 3` (`TAG_SPECIAL`, never `TAG_INT`). `decode_runtime_value`
+  checks `SPECIAL_CHAR_BASE` (bit 43) first, cold-path heap text (`tag == 1 && raw > 0x1FFFFF`) second, and raw unboxed scalars
+  (`0..=0x10FFFF`, from `Option<char>` constructors) last — checking only `tag == 3` mis-decodes `'c'` (99) and `'a'` (97).
+- **HOFs:** `hof_elem_needs_type_v1` includes `MirTypeKind.Char` so `filter`/`any`/`all` inline callbacks with the `Char` type.
+- **Overlap:** `work/rel100-native-list-print-20261225` rewrites `HirTypeKind.Char` to `Str` in
+  `render_enum_payload_array_elements_v1`; after this fix `[char?]` stores `RT_CHAR` and must keep `Char`.
+- Row: `native_char_value_is_text_handle_2026-12-23` (kept open pending Stage 2/3 rebuild and Cranelift native run).
