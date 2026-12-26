@@ -1,0 +1,287 @@
+# Which certificate chain a peer may present (RFC 5280 6.1, RFC 6125, RFC 8446 4.4.2).
+#
+# Pure: the caller gives the time and the signature check. The signature check is an
+# argument, not a step the caller must remember: no chain is accepted without it.
+#
+# In the net unit, not beside the parser: it needs the host names and addresses of
+# this unit, which itself stands on the crypto unit.
+#
+# Not here: revocation. A certificate with name constraints is refused, because
+# nothing here applies them.
+
+use std.common.cert.dns_name.{certificate_names_host}
+use std.cert.x509_typed.{X509Cert, X509DerField, X509ParseResult, x509_parse_der, x509_cert_dns_names, x509_der_fields}
+use std.common.net.host_name.{HostIdentity, host_identity_parse}
+use std.common.net.addr.{ip_addr_to_bytes}
+
+# What the peer proves to be.
+pub enum CertRole:
+    Server(host: text)   # DNS name or numeric address that was asked for
+    Client
+
+# More certificates than any real chain has: each costs a signature check.
+val CERT_CHAIN_LIMIT = 8
+
+struct _Rights:
+    path_length: i64     # basicConstraints: _NO_AUTHORITY for no CA, -1 for no limit
+    usage: i64           # first byte of keyUsage, -1: not listed
+    purposes: [[u8]]     # extKeyUsage, OID contents
+    purposes_listed: bool
+    addresses: [[u8]]    # iPAddress entries of subjectAltName
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    for i in 0..a.len():
+        if a[i] != b[i]:
+            return false
+    true
+
+val _NO_AUTHORITY = -2
+
+# The fields inside the one SEQUENCE that <value> must be.
+fn _sequence(value: [u8], what: text) -> Result<[X509DerField], text>:
+    val outer = x509_der_fields(value)?
+    if outer.len() != 1 or outer[0].tag != 0x30u8:
+        return Err("malformed {what}")
+    x509_der_fields(outer[0].value)
+
+fn _path_length(value: [u8]) -> Result<i64, text>:
+    val fields = _sequence(value, "basicConstraints")?
+    if fields.len() == 0:
+        return Ok(_NO_AUTHORITY)
+    val flag = fields[0]
+    if flag.tag != 0x01u8 or flag.value.len() != 1 or flag.value[0] != 0xFFu8 or fields.len() > 2:
+        return Err("malformed basicConstraints")
+    if fields.len() == 1:
+        return Ok(-1)
+    val length = fields[1]
+    # One byte is enough: 0 to 127.
+    if length.tag != 0x02u8 or length.value.len() != 1 or length.value[0].to_i64() > 127:
+        return Err("malformed path length")
+    Ok(length.value[0].to_i64())
+
+fn _key_usage(value: [u8]) -> Result<i64, text>:
+    val fields = x509_der_fields(value)?
+    if fields.len() != 1 or fields[0].tag != 0x03u8 or fields[0].value.len() < 2:
+        return Err("malformed keyUsage")
+    val bits = fields[0].value
+    # The first byte counts the unused bits of the last, which are zero.
+    # Zero bits at the end are not written, so the last byte is not zero.
+    val unused = bits[0].to_i64()
+    val last = bits[bits.len() - 1].to_i64()
+    if unused > 7 or last == 0 or (last & ((1 << unused) - 1)) != 0:
+        return Err("malformed keyUsage")
+    Ok(bits[1].to_i64())
+
+fn _purposes(value: [u8]) -> Result<[[u8]], text>:
+    var out: [[u8]] = []
+    val fields = _sequence(value, "extKeyUsage")?
+    for field in fields:
+        if field.tag != 0x06u8:
+            return Err("malformed extKeyUsage")
+        out.push(field.value)
+    Ok(out)
+
+fn _addresses(value: [u8]) -> Result<[[u8]], text>:
+    var out: [[u8]] = []
+    val fields = _sequence(value, "subjectAltName")?
+    for field in fields:
+        if field.tag == 0x87u8:
+            out.push(field.value)
+    Ok(out)
+
+fn _rights(cert: X509Cert) -> Result<_Rights, text>:
+    var path_length = _NO_AUTHORITY
+    var usage = -1
+    var purposes: [[u8]] = []
+    var purposes_listed = false
+    var addresses: [[u8]] = []
+    for extension in cert.extensions:
+        val oid = extension.oid
+        var id = -1
+        if oid.len() == 4 and oid[0] == 2 and oid[1] == 5 and oid[2] == 29:
+            id = oid[3]
+        if id == 19:
+            path_length = _path_length(extension.value)?
+        elif id == 15:
+            usage = _key_usage(extension.value)?
+        elif id == 37:
+            purposes = _purposes(extension.value)?
+            purposes_listed = true
+        elif id == 17:
+            addresses = _addresses(extension.value)?
+        elif id == 30:
+            return Err("name constraints are not supported")
+        elif extension.critical:
+            return Err("unknown critical extension")
+    Ok(_Rights(path_length: path_length, usage: usage, purposes: purposes, purposes_listed: purposes_listed, addresses: addresses))
+
+# id-kp-serverAuth or id-kp-clientAuth
+fn _purpose_of(role: CertRole) -> [u8]:
+    match role:
+        case CertRole.Server(_): [0x2Bu8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8]
+        case CertRole.Client: [0x2Bu8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 2u8]
+
+fn _lists_purpose(rights: _Rights, purpose: [u8]) -> bool:
+    for listed in rights.purposes:
+        if _same_bytes(listed, purpose):
+            return true
+    false
+
+fn _check_time(cert: X509Cert, now_unix: i64) -> Result<bool, text>:
+    if now_unix < cert.not_before_unix:
+        return Err("not yet valid")
+    if now_unix > cert.not_after_unix:
+        return Err("expired")
+    Ok(true)
+
+# May <cert> sign a certificate with <below> CA certificates between it and the peer's?
+fn _check_issuer(cert: X509Cert, below: i64, role: CertRole, now_unix: i64) -> Result<bool, text>:
+    _check_time(cert, now_unix)?
+    val rights = _rights(cert)?
+    if rights.path_length == _NO_AUTHORITY:
+        return Err("issuer is not a CA")
+    # keyCertSign is bit 5
+    if rights.usage >= 0 and (rights.usage & 0x04) == 0:
+        return Err("issuer's key usage does not allow signing certificates")
+    if rights.path_length >= 0 and below > rights.path_length:
+        return Err("issuer's path length is exceeded")
+    val any_purpose: [u8] = [0x55u8, 0x1Du8, 0x25u8, 0u8]
+    if rights.purposes_listed and not _lists_purpose(rights, any_purpose) and not _lists_purpose(rights, _purpose_of(role)):
+        return Err("issuer's extended key usage does not cover the peer's role")
+    Ok(true)
+
+fn _check_host(cert: X509Cert, rights: _Rights, asked: text) -> Result<bool, text>:
+    var host = asked.lower()
+    if host.ends_with(".") and host.len() > 1:
+        host = host[0:host.len() - 1]
+    val identity = host_identity_parse(host)?
+    # Before any match: a list that is not whole refuses the certificate.
+    val names = x509_cert_dns_names(cert)?
+    match identity:
+        case HostIdentity.Ip(address):
+            val wanted = ip_addr_to_bytes(address)
+            for listed in rights.addresses:
+                if _same_bytes(listed, wanted):
+                    return Ok(true)
+        case HostIdentity.Name(_):
+            for name in names:
+                if certificate_names_host(name, host):
+                    return Ok(true)
+    Err("certificate is not for this host")
+
+fn _check_peer(cert: X509Cert, role: CertRole, now_unix: i64) -> Result<bool, text>:
+    # Only version 3, written as 2, can say what a certificate is for.
+    if cert.version != 2:
+        return Err("not a version 3 certificate")
+    _check_time(cert, now_unix)?
+    val rights = _rights(cert)?
+    # TLS 1.3 signs the handshake: digitalSignature, bit 0.
+    if rights.usage >= 0 and (rights.usage & 0x80) == 0:
+        return Err("key usage does not allow signing a handshake")
+    if rights.purposes_listed and not _lists_purpose(rights, _purpose_of(role)):
+        return Err("extended key usage does not cover the peer's role")
+    match role:
+        case CertRole.Server(host): _check_host(cert, rights, host)
+        case CertRole.Client: Ok(true)
+
+fn _dotted(oid: [i64]) -> text:
+    var out = ""
+    for arc in oid:
+        out = "{out}.{arc}"
+    out
+
+# Is <key> the kind of key that makes signatures of <algorithm>? Unknown and SHA-1 algorithms: no.
+fn _key_makes(key: text, algorithm: text) -> bool:
+    if algorithm == ".1.3.101.112" or algorithm == ".1.3.101.113":
+        return key == algorithm
+    if algorithm.starts_with(".1.2.840.10045.4.3."):
+        return key == ".1.2.840.10045.2.1"
+    # RSASSA-PSS, whose keys may have an algorithm of their own, and RSA with SHA-256, 384, 512.
+    if algorithm == ".1.2.840.113549.1.1.10" and key == algorithm:
+        return true
+    for last in [10, 11, 12, 13]:
+        if algorithm == ".1.2.840.113549.1.1.{last}":
+            return key == ".1.2.840.113549.1.1.1"
+    false
+
+fn _check_link(child: X509Cert, issuer: X509Cert, verify_link: fn(X509Cert, X509Cert) -> Result<bool, text>) -> Result<bool, text>:
+    if not _same_bytes(child.issuer, issuer.subject):
+        return Err("chain is not in order")
+    # Also here, not only in <verify_link>: equal key bytes of another kind are another key.
+    if not _key_makes(_dotted(issuer.spki_alg_oid), _dotted(child.sig_alg_oid)):
+        return Err("issuer's key is not of the signature's kind")
+    val signed = verify_link(child, issuer)?
+    if not signed:
+        return Err("signature is wrong")
+    Ok(true)
+
+# Ok(true) when a root signed <cert>; Ok(false) when none has its issuer's name.
+fn _anchored(cert: X509Cert, below: i64, roots: [X509Cert], role: CertRole, now_unix: i64, verify_link: fn(X509Cert, X509Cert) -> Result<bool, text>) -> Result<bool, text>:
+    var reason = ""
+    for root in roots:
+        if _same_bytes(cert.issuer, root.subject):
+            var refused = ""
+            match _check_issuer(root, below, role, now_unix):
+                case Err(message): refused = message
+                case Ok(_):
+                    match _check_link(cert, root, verify_link):
+                        case Err(message): refused = message
+                        case Ok(_): return Ok(true)
+            reason = "trust anchor: {refused}"
+    if reason != "":
+        return Err(reason)
+    Ok(false)
+
+@allow(primitive_api)  # reason: X.509 chain validator takes raw DER byte arrays and Unix seconds clock
+pub fn cert_chain_check(chain: [[u8]], roots: [[u8]], role: CertRole, now_unix: i64, verify_link: fn(X509Cert, X509Cert) -> Result<bool, text>) -> Result<X509Cert, text>:
+    """The peer's certificate, when the chain leads to a root and every rule holds.
+
+    <chain> as the peer sent it, its own certificate first; all DER. <now_unix> is the
+    time in Unix seconds, below 0 when there is no clock. <verify_link>(child, issuer)
+    checks the signature of <child> with the key of <issuer>, for every link up to the
+    root's. The key to check the handshake with is the one in the answer.
+    """
+    if chain.len() == 0:
+        return Err("the peer sent no certificate")
+    if chain.len() > CERT_CHAIN_LIMIT:
+        return Err("certificate chain is too long")
+    if roots.len() == 0:
+        return Err("no trust anchors")
+    if now_unix < 0:
+        return Err("no clock to check certificates with")
+    var anchors: [X509Cert] = []
+    for der in roots:
+        # A root that cannot be read trusts nobody.
+        match x509_parse_der(der):
+            case X509ParseResult.Ok(root): anchors.push(root)
+            case X509ParseResult.Err(_): pass
+
+    var certs: [X509Cert] = []
+    for der in chain:
+        match x509_parse_der(der):
+            case X509ParseResult.Ok(cert): certs.push(cert)
+            case X509ParseResult.Err(message): return Err("certificate {certs.len()}: {message}")
+
+    match _check_peer(certs[0], role, now_unix):
+        case Err(message): return Err("certificate 0: {message}")
+        case Ok(_): pass
+    var last_reason = "no trust anchor signed the chain"
+    for i in 0..certs.len():
+        # What the peer sent beyond the first certificate of a root does not matter.
+        match _anchored(certs[i], i, anchors, role, now_unix, verify_link):
+            case Ok(anchored):
+                if anchored:
+                    return Ok(certs[0])
+            case Err(message): last_reason = message
+        if i + 1 < certs.len():
+            match _check_issuer(certs[i + 1], i, role, now_unix):
+                case Err(message): return Err("certificate {i + 1}: {message}")
+                case Ok(_): pass
+            match _check_link(certs[i], certs[i + 1], verify_link):
+                case Err(message): return Err("certificate {i}: {message}")
+                case Ok(_): pass
+    Err(last_reason)
+
+export CertRole, cert_chain_check
