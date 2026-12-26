@@ -15,7 +15,7 @@
 use std.spec
 use std.io_runtime.{read_file}
 use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_mark_delivered, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
-use app.ui.web.ui_routes.{_handle_host_wm_pointer}
+use app.ui.web.ui_routes.{_handle_host_wm_pointer, _parse_wm_input_event}
 use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
 use common.ui.builder.{column, label, build_tree_with_title}
@@ -456,3 +456,105 @@ describe "host WM held-button reports":
         # A release that began off-page is therefore not a content click.
         _handle_host_wm_pointer(_frame("up", 210, 250, "0"), session, "s", ch, lane)
         expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(0)
+
+describe "host WM non-left content pointer routing":
+    it "routes right-click down, move, and up in window content without chrome misclassification":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":250,\"width\":800,\"height\":600,\"button\":\"right\",\"kind\":\"down\",\"buttons\":2,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("content")
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":210,\"y\":250,\"width\":800,\"height\":600,\"button\":\"right\",\"kind\":\"move\",\"buttons\":2,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("content")
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":210,\"y\":250,\"width\":800,\"height\":600,\"button\":\"right\",\"kind\":\"up\",\"buttons\":0,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("")
+        val downs = _content_events(session, "surf2", "mouse_down")
+        val moves = _content_events(session, "surf2", "mouse_move")
+        val ups = _content_events(session, "surf2", "mouse_up")
+        expect(downs.len()).to_equal(1)
+        expect(downs[0].payload).to_end_with(":right")
+        expect(moves.len()).to_equal(1)
+        expect(ups.len()).to_equal(1)
+        expect(ups[0].payload).to_end_with(":right")
+
+    it "routes middle-click down, move, and up in window content without chrome misclassification":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":250,\"width\":800,\"height\":600,\"button\":\"middle\",\"kind\":\"down\",\"buttons\":4,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("content")
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":215,\"y\":255,\"width\":800,\"height\":600,\"button\":\"middle\",\"kind\":\"move\",\"buttons\":4,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("content")
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":215,\"y\":255,\"width\":800,\"height\":600,\"button\":\"middle\",\"kind\":\"up\",\"buttons\":0,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+        expect(lane.press_origin).to_equal("")
+        val downs = _content_events(session, "surf2", "mouse_down")
+        val moves = _content_events(session, "surf2", "mouse_move")
+        val ups = _content_events(session, "surf2", "mouse_up")
+        expect(downs.len()).to_equal(1)
+        expect(downs[0].payload).to_end_with(":middle")
+        expect(moves.len()).to_equal(1)
+        expect(ups.len()).to_equal(1)
+        expect(ups[0].payload).to_end_with(":middle")
+
+    it "keeps right and middle clicks on titlebar or desktop classified as chrome":
+        for btn in ["right", "middle"]:
+            val session = _fresh_bridge().session
+            var ch: BoundedChannel<text> = BoundedChannel.new(256)
+            var lane = HostWmPointerLane.new()
+            # (200,130) is win2's titlebar; must stay chrome and not reach content.
+            _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":130,\"width\":800,\"height\":600,\"button\":\"{btn}\",\"kind\":\"down\",\"buttons\":2,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+            expect(lane.press_origin).to_equal("chrome")
+            _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":250,\"width\":800,\"height\":600,\"button\":\"{btn}\",\"kind\":\"move\",\"buttons\":2,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+            _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":250,\"width\":800,\"height\":600,\"button\":\"{btn}\",\"kind\":\"up\",\"buttons\":0,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+            expect(lane.press_origin).to_equal("")
+            expect(_content_events(session, "surf2", "mouse_down").len()).to_equal(0)
+            expect(_content_events(session, "surf2", "mouse_move").len()).to_equal(0)
+            expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(0)
+            # (700,500) is bare desktop; must also stay chrome and not reach content.
+            _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":700,\"y\":500,\"width\":800,\"height\":600,\"button\":\"{btn}\",\"kind\":\"down\",\"buttons\":2,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+            expect(lane.press_origin).to_equal("chrome")
+            _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":200,\"y\":250,\"width\":800,\"height\":600,\"button\":\"{btn}\",\"kind\":\"up\",\"buttons\":0,\"delta_x\":0,\"delta_y\":0}}", session, "s", ch, lane)
+            expect(lane.press_origin).to_equal("")
+            expect(_content_events(session, "surf2", "mouse_down").len()).to_equal(0)
+            expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(0)
+
+describe "ui_routes malformed numeric JSON fallbacks":
+    it "falls back cleanly to 0, 1280, and 720 for malformed _handle_host_wm_pointer fields":
+        val session = _fresh_bridge().session
+        # Place surf2 at (900, 580) 300x80: inside default 1280x720 content area (y < 672),
+        # so width/height falling back to 1280x720 routes (1000, 640) into surf2 content.
+        val _x2 = session.set_surface_widget_prop("surf2", "two_root", "x", "900")
+        val _y2 = session.set_surface_widget_prop("surf2", "two_root", "y", "580")
+        val _w2 = session.set_surface_widget_prop("surf2", "two_root", "width", "300")
+        val _h2 = session.set_surface_widget_prop("surf2", "two_root", "height", "80")
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        # Non-numeric width/height/delta_x/delta_y: width->1280, height->720, deltas->0.
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":1000,\"y\":640,\"width\":null,\"height\":\"12.5\",\"button\":\"\",\"kind\":\"wheel\",\"buttons\":0,\"delta_x\":\"bad\",\"delta_y\":null}}", session, "s", ch, lane)
+        val scrolls = _content_events(session, "surf2", "scroll")
+        expect(scrolls.len()).to_equal(1)
+        expect(scrolls[0].payload == "100.0,32.0:0.0,0.0" or scrolls[0].payload == "100,32:0,0").to_equal(true)
+        # Non-numeric x/y: fall back cleanly to 0,0 without error.
+        _handle_host_wm_pointer("{\"t\":\"host_wm_pointer\",\"payload\":{\"x\":null,\"y\":\"abc\",\"width\":\"bad\",\"height\":\"NaN\",\"button\":\"left\",\"kind\":\"down\",\"buttons\":1,\"delta_x\":\"1.5\",\"delta_y\":\"xyz\"}}", session, "s", ch, lane)
+        val frames = _drain(ch)
+        expect(frames[frames.len() - 1]).to_contain("local=0,0")
+
+    it "falls back cleanly to 0 for malformed numeric fields in _parse_wm_input_event":
+        for bad in ["null", "\"abc\"", "12.5", "true"]:
+            val ev = _parse_wm_input_event("{\"kind\":\"pointer_down\",\"key_code\":{bad},\"x\":{bad},\"y\":{bad},\"modifiers\":{bad},\"text\":\"hi\"}")
+            expect(ev.key_code.code as i32).to_equal(0)
+            expect(ev.point.x).to_equal(0)
+            expect(ev.point.y).to_equal(0)
+            expect(ev.modifiers.shift).to_equal(false)
+            expect(ev.modifiers.ctrl).to_equal(false)
+            expect(ev.modifiers.alt).to_equal(false)
+            expect(ev.modifiers.meta).to_equal(false)
+            expect(ev.committed_text).to_equal("hi")
+        val valid = _parse_wm_input_event("{\"kind\":\"key_down\",\"key_code\":65,\"x\":12,\"y\":34,\"modifiers\":5,\"text\":\"A\"}")
+        expect(valid.key_code.code as i32).to_equal(65)
+        expect(valid.point.x).to_equal(12)
+        expect(valid.point.y).to_equal(34)
+        expect(valid.modifiers.shift).to_equal(true)
+        expect(valid.modifiers.ctrl).to_equal(false)
+        expect(valid.modifiers.alt).to_equal(true)
+        expect(valid.modifiers.meta).to_equal(false)
