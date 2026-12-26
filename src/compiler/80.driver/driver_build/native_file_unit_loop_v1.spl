@@ -8,6 +8,10 @@ use compiler.driver.driver_hir_recovery.{hir_shard_recovery_seal, hir_shard_reco
     HIR_SHARD_FORK_OWNER_MARK_V1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1, worker_unit_pick_seal_v1}
 use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_from_env_v1, unit_resume_record_publish_v1}
+use compiler.driver.driver_build.build_outcome.{build_outcome_abnormal_exit_label_v1}
+use compiler.driver.driver_build.native_mir_shard.{
+    native_mir_shard_attribute_abort_v1,
+    native_mir_shard_in_flight_modules_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, NativeFileWorkerReceiptV1,
     native_file_worker_seal_state_v1, native_build_exit_is_crash_v1, NATIVE_FILE_WORKER_TIMEOUT_CODE_V1,
     native_file_worker_hir_done_read_v1, native_file_worker_mir_done_read_v1,
@@ -64,15 +68,26 @@ pub fn native_file_unit_order_by_class_and_bytes_v1(items: [UnitPoolOrderItemV1]
 # " hir_unpassed=a,b,c(+n)" naming the unit's HIR claims that never reached
 # PASS (a crashed unit dies inside one of them), "" when all passed.
 pub fn native_file_unit_unpassed_field_v1(unpassed: [text]) -> text:
-    if unpassed.len() == 0:
+    _native_file_unit_named_field_v1("hir_unpassed", unpassed)
+
+fn _native_file_unit_named_field_v1(key: text, items: [text]) -> text:
+    if items.len() == 0:
         return ""
     var names = ""
     var i = 0
-    while i < unpassed.len() and i < 3:
-        names = if names == "": unpassed[i] else: "{names},{unpassed[i]}"
+    while i < items.len() and i < 3:
+        names = if names == "": items[i] else: "{names},{items[i]}"
         i = i + 1
-    val more = if unpassed.len() > 3: "(+{unpassed.len() - 3})" else: ""
-    " hir_unpassed={names}{more}"
+    val more = if items.len() > 3: "(+{items.len() - 3})" else: ""
+    " {key}={names}{more}"
+
+fn _native_file_unit_extract_diag_path_v1(line: text) -> text:
+    val marker = line.index_of(" diag=")
+    if marker < 0:
+        return ""
+    val after = line.substring(marker + 6)
+    val detail_pos = after.index_of(" detail=")
+    if detail_pos < 0: after else: after.substring(0, detail_pos)
 
 # P4/P-G3 worker loop (default in the per-file lane): one compile unit per
 # round (parse -> HIR -> MIR -> object for <= batch modules, one process), no
@@ -99,6 +114,14 @@ fn _native_file_unit_round_finish_body_v1(
     pid: i64,
     rank_requested: bool
 ) -> i64:
+    var mir_in_flight: [text] = []
+    var mir_diag_path = ""
+    if code != 0:
+        # Capture non-terminal MIR/codegen claims before sealing turns them terminal.
+        mir_in_flight = native_mir_shard_in_flight_modules_v1(mir_queue, mir_owner)
+        val mir_abort_attr = native_mir_shard_attribute_abort_v1(mir_queue, mir_owner, code, "", "")
+        mir_diag_path = _native_file_unit_extract_diag_path_v1(mir_abort_attr)
+        eprint mir_abort_attr
     val seal_state = native_file_worker_seal_state_v1(code)
     val hir_sealed = hir_shard_recovery_seal(hir_queue, hir_owner, seal_state)
     val mir_sealed = hir_shard_recovery_seal(mir_queue, mir_owner, seal_state)
@@ -126,8 +149,11 @@ fn _native_file_unit_round_finish_body_v1(
             worker_pid: pid))
     val one = hir_claimed.len() == 1
     val mir_claimed = native_file_worker_owner_claims_v1(mir_queue, mir_owner)
+    var mir_unpassed: [text] = []
     for name in mir_claimed:
         val passed = native_file_worker_terminal_state_v1(mir_queue, name) == "PASS"
+        if not passed:
+            mir_unpassed = mir_unpassed.push(name)
         val object_path = native_file_worker_object_path_v1(mir_queue, name)
         # One bounded sidecar read in the opt-in profile lane only. The
         # ordinary receipt and overlap timestamps remain unchanged.
@@ -150,7 +176,11 @@ fn _native_file_unit_round_finish_body_v1(
             val _resume_filed = unit_resume_record_publish_v1(resume_dir, hir_queue, mir_queue, name)
     if code != 0 or closure_incomplete or hir_sealed < 0 or mir_sealed < 0 or orphan_picks != 0:
         val exit_tag = if native_build_exit_is_crash_v1(code): " crash=true" elif code == NATIVE_FILE_WORKER_TIMEOUT_CODE_V1: " timeout=true" else: ""
-        val reason = "unit exit={code}{exit_tag} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}{native_file_unit_unpassed_field_v1(hir_unpassed)}"
+        val abort_field = if code != 0: " abort=" + build_outcome_abnormal_exit_label_v1(code, code == NATIVE_FILE_WORKER_TIMEOUT_CODE_V1) else: ""
+        val mir_in_flight_field = _native_file_unit_named_field_v1("mir_in_flight", mir_in_flight)
+        val mir_unpassed_field = _native_file_unit_named_field_v1("mir_unpassed", mir_unpassed)
+        val diag_field = if mir_diag_path != "": " diag={mir_diag_path}" else: ""
+        val reason = "unit exit={code}{exit_tag}{abort_field} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}{native_file_unit_unpassed_field_v1(hir_unpassed)}{mir_in_flight_field}{mir_unpassed_field}{diag_field}"
         eprint "[file-worker] owner={owner} {reason}"
         val _recorded = native_file_worker_error_reason_publish_v1(mir_queue, owner, reason)
         return -1

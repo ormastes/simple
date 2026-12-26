@@ -1,0 +1,39 @@
+"""
+## Purpose and audience
+Prevention spec for `rss_static_ceiling_52gib_request_2026-11-14`.
+Verifies that `scripts/bootstrap/lib/tree-rss-policy.shs --selftest` passes,
+that explicit caps above the 56 GiB static ceiling (58720257 KiB) still fail
+closed, and that `tree-rss-policy.shs` and
+`scripts/resource/process-tree-rss-watchdog.pl` keep the static ceiling in sync.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "RSS static ceiling 52 GiB request prevention":
+    it "passes tree-rss-policy selftest, fails closed above 56 GiB, and stays synced with watchdog":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+        step("Run tree-rss-policy.shs --selftest")
+        val (out_st, _err_st, code_st) = run_sh("sh scripts/bootstrap/lib/tree-rss-policy.shs --selftest")
+        expect(code_st).to_equal(0)
+        expect(out_st).to_contain("PASS —")
+        expect(out_st).to_contain("tree RSS policy scales with workers and fails closed")
+
+        step("Verify explicit cap 1 KiB above static ceiling (58720257 KiB) is refused")
+        val (_out_over, err_over, code_over) = run_sh("unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB; SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=58720257 sh scripts/bootstrap/lib/tree-rss-policy.shs --resolve 0")
+        expect(code_over).to_equal(1)
+        expect(err_over).to_contain("exceeds the hard ceiling 58720256 KiB")
+
+        step("Verify tree-rss-policy.shs and process-tree-rss-watchdog.pl declare matching static ceiling")
+        val policy = file_read("scripts/bootstrap/lib/tree-rss-policy.shs") ?? ""
+        val watchdog = file_read("scripts/resource/process-tree-rss-watchdog.pl") ?? ""
+        expect(policy).to_contain("BOOTSTRAP_TREE_RSS_STATIC_CEILING_KIB=58720256")
+        expect(watchdog).to_contain("my $compiler_ceiling_kib = 58720256;")

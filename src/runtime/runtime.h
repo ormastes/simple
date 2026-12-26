@@ -930,6 +930,7 @@ int64_t  rt_engine2d_rocm_download_pixels(int64_t src, int64_t pixels, int64_t b
 int64_t  rt_engine2d_rocm_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size);
 
 int64_t  rt_bytes_u8_at(SplArray* array, int64_t idx);
+int64_t  rt_array_u8_index_checked(SplArray* array, int64_t idx);
 int64_t  rt_bytes_u32_le_at(SplArray* array, int64_t idx);
 int64_t  rt_bytes_u64_le_at(SplArray* array, int64_t idx);
 int8_t   rt_bytes_u8_set(SplArray* array, int64_t idx, int64_t value);
@@ -1315,6 +1316,9 @@ int64_t  rt_string_trim(int64_t value);
 int64_t  rt_string_trim_start(int64_t value);
 int64_t  rt_string_trim_end(int64_t value);
 int64_t  rt_cli_run_file(int64_t path, int64_t args, uint8_t gc_log, uint8_t gc_off);
+int64_t  rt_cli_run_tests(int64_t args, int64_t gc_log, int64_t gc_off);
+int64_t  rt_compile_to_native(int64_t source_path, int64_t output_path);
+int64_t  rt_compile_to_native_with_opt(int64_t source_path, int64_t output_path, int64_t opt_level);
 int64_t  rt_string_to_int(int64_t value);
 int64_t  rt_string_to_int_lenient(int64_t value);
 int64_t  rt_to_int_dynamic(int64_t value);

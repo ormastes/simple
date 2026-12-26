@@ -89,6 +89,8 @@ extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i6
 extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
 @unsafe(reason: "stop without running cleanup if registry lock ownership is lost", capabilities: [ffi])
 extern fn _exit(code: i32)
+@unsafe(reason: "delegate out-of-bounds diagnostic and exit to core_array_bounds", capabilities: [ffi])
+extern fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64
 @end
 @end
 
@@ -870,6 +872,28 @@ fn core_array_u8_at_value(array: i64, index: i64) -> i64:
         return _sffi_core_array_load_u8(array_items(array), slot)
     (_sffi_core_array_load_i64(array_items(array), slot * 8) >> 3) & 255
 
+fn core_array_u8_index_checked_value(array: i64, index: i64) -> i64:
+    val valid = array_is_valid(array) >= 1
+    val len = if valid: array_len_value(array) else: 0
+    val slot = if index < 0: len + index else: index
+    if not valid or len <= 0 or slot < 0 or slot >= len:
+        unsafe(capabilities: [ffi]):
+            __simple_intrinsic_bounds_check(index, len)
+            _exit(1)
+        return 0
+    val items = array_items(array)
+    if items == 0:
+        unsafe(capabilities: [ffi]):
+            __simple_intrinsic_bounds_check(index, len)
+            _exit(1)
+        return 0
+    val flags = array_flags(array)
+    if (flags & 8) != 0:
+        return _sffi_core_array_load_u8(items, slot)
+    if (flags & 16) != 0:
+        return _sffi_core_array_load_i64(items, slot * 8) & 255
+    (_sffi_core_array_load_i64(items, slot * 8) >> 3) & 255
+
 fn core_array_u8_set_value(array: i64, index: i64, value: i64) -> i8:
     if array_is_valid(array) < 1:
         return 0
@@ -894,6 +918,10 @@ pub fn rt_bytes_u8_at(array: *mut u8, index: i64) -> i64:
     core_array_u8_at_value(array as i64, index)
 # reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
 @allow(primitive_api)
+pub fn rt_array_u8_index_checked(array: *mut u8, index: i64) -> i64:
+    core_array_u8_index_checked_value(array as i64, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
 pub fn rt_typed_bytes_u8_unchecked(array: *mut u8, index: i64) -> i64:
     core_array_u8_at_value(array as i64, index)
 # reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
@@ -905,6 +933,10 @@ pub fn rt_bytes_u8_set(array: *mut u8, index: i64, value: i64) -> i8:
 @allow(primitive_api)
 pub fn rt_bytes_u8_at(array: i64, index: i64) -> i64:
     core_array_u8_at_value(array, index)
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_array_u8_index_checked(array: i64, index: i64) -> i64:
+    core_array_u8_index_checked_value(array, index)
 # reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
 @allow(primitive_api)
 pub fn rt_typed_bytes_u8_unchecked(array: i64, index: i64) -> i64:

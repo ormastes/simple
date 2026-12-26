@@ -1,0 +1,112 @@
+# Reproducer for stage2_native_build_codegen_worker_sigabrt_no_diagnostic_2026-11-12
+# Verifies that SIGABRT/non-zero exits report the crashing module name and capture
+# stderr diagnostics on both the per-file unit route and the codegen pool route.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, dir_list_optional, file_exists, file_read, file_write, getpid}
+use std.nogc_sync_mut.io_runtime.{host_os, time_now_unix_micros}
+use std.nogc_sync_mut.env.{env_snapshot, env_restore}
+use app.io.env_ops.{env_set}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, native_file_worker_error_reason_read_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+use compiler.driver.driver_build.native_codegen_pool_v1.{
+    NATIVE_CODEGEN_JOB_FAILED_V1,
+    native_codegen_pool_run_v1,
+    native_codegen_receipt_path_v1
+}
+
+struct FakeSigabrtUnitInvoker:
+    hir_queue: text
+    mir_queue: text
+
+impl CompileInvoker for FakeSigabrtUnitInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val _hc1 = hir_shard_recovery_claim(self.hir_queue, hir_owner, "src/mod_pass.spl", "k1")
+        val _ht1 = hir_shard_recovery_terminal(self.hir_queue, hir_owner, "src/mod_pass.spl", "PASS", true)
+        val _hc2 = hir_shard_recovery_claim(self.hir_queue, hir_owner, "src/mod_crash.spl", "k2")
+        val _ht2 = hir_shard_recovery_terminal(self.hir_queue, hir_owner, "src/mod_crash.spl", "PASS", true)
+        val _mc1 = hir_shard_recovery_claim(self.mir_queue, mir_owner, "mod_pass", "k1")
+        val _mt1 = hir_shard_recovery_terminal(self.mir_queue, mir_owner, "mod_pass", "PASS", true)
+        val _mc2 = hir_shard_recovery_claim(self.mir_queue, mir_owner, "mod_crash", "k2")
+        # Leave mod_crash non-terminal to simulate SIGABRT during codegen.
+        134
+
+fn make_tmp_root(tag: text) -> text:
+    val dir = "build/test_tmp/codegen_sigabrt_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    val _mk = dir_create_all(dir)
+    dir
+
+describe "stage2_native_build_codegen_worker_sigabrt_no_diagnostic repro":
+    it "attributes the in-flight codegen module and writes diagnostics on file-unit SIGABRT":
+        val root = make_tmp_root("unit")
+        val hir = "{root}/hir"
+        val mir = "{root}/mir"
+        val diag_dir = "{root}/diagnostics"
+        val _mk1 = dir_create_all(hir)
+        val _mk2 = dir_create_all(mir)
+        val saved = env_snapshot()
+        env_set("SIMPLE_NATIVE_BUILD_DIAG_DIR", diag_dir)
+        val rc = native_file_unit_worker_loop_v1(
+            FakeSigabrtUnitInvoker(hir_queue: hir, mir_queue: mir), "0/2", mir, hir)
+        env_restore(saved)
+
+        expect(rc).to_equal(1)
+        val reason = native_file_worker_error_reason_read_v1(mir, "0/2")
+        expect(reason).to_contain("unit exit=134")
+        expect(reason).to_contain("crash=true")
+        expect(reason).to_contain("SIGABRT")
+        expect(reason).to_contain("mir_in_flight=mod_crash")
+        expect(reason).to_contain("mir_unpassed=mod_crash")
+        expect(reason).to_contain("diag=")
+        expect(reason.contains("mir_in_flight=mod_pass")).to_equal(false)
+
+        val diag_files = dir_list_optional(diag_dir) ?? []
+        expect(diag_files.len()).to_equal(1)
+        val body = file_read("{diag_dir}/{diag_files[0]}")
+        expect(body).to_contain("mod_crash")
+        expect(body).to_contain("SIGABRT (signal 6, exit=134)")
+        val _rm = dir_remove_all(root)
+
+    it "captures crashing Cranelift worker stderr and module name outside stage_root":
+        val root = make_tmp_root("pool")
+        val stage = "{root}/stage"
+        val ledger = "{root}/ledger"
+        val diag_dir = "{root}/diagnostics"
+        val _mk1 = dir_create_all(stage)
+        val _mk2 = dir_create_all(ledger)
+        val is_win = host_os() == "windows"
+        val script_path = if is_win: "{root}/cranelift_abort.cmd" else: "{root}/cranelift_abort.sh"
+        val script_body = if is_win:
+            "@echo off\r\necho spl_cranelift_new_aot_module_config_v2 trap in mod_cranelift_boom 1>&2\r\nexit /b 134\r\n"
+        else:
+            "echo spl_cranelift_new_aot_module_config_v2 trap in mod_cranelift_boom >&2\nexit 134\n"
+        val _ws = file_write(script_path, script_body)
+        val saved = env_snapshot()
+        env_set("SIMPLE_NATIVE_BUILD_DIAG_DIR", diag_dir)
+        val tool = if is_win: "cmd.exe" else: "/bin/sh"
+        val result = native_codegen_pool_run_v1(
+            tool,
+            ["mod_cranelift_boom"],
+            1,
+            stage,
+            ledger,
+            \idx, _ir, _obj:
+                if is_win: ["/c", script_path.replace("/", "\\")] else: [script_path]
+        )
+        env_restore(saved)
+        val _rm_stage = dir_remove_all(stage)
+
+        expect(result.failed).to_equal(1)
+        expect(result.states[0]).to_equal(NATIVE_CODEGEN_JOB_FAILED_V1)
+        val receipt = file_read(native_codegen_receipt_path_v1(ledger, "mod_cranelift_boom"))
+        expect(receipt).to_contain("abort_label: \"SIGABRT (signal 6, exit=134)\"")
+        expect(receipt).to_contain("spl_cranelift_new_aot_module_config_v2 trap in mod_cranelift_boom")
+
+        val diag_files = dir_list_optional(diag_dir) ?? []
+        expect(diag_files.len()).to_equal(1)
+        val body = file_read("{diag_dir}/{diag_files[0]}")
+        expect(body).to_contain("module: mod_cranelift_boom")
+        expect(body).to_contain("SIGABRT (signal 6, exit=134)")
+        expect(body).to_contain("spl_cranelift_new_aot_module_config_v2 trap in mod_cranelift_boom")
+        val _rm = dir_remove_all(root)

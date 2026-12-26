@@ -1,0 +1,61 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `duplicate_top_level_function_lane_divergence_2026-12-22`:
+ensures the duplicate diagnostic handles signature variants, triple definitions,
+platform-conditional guards, forward declarations before/after definitions,
+extern fn pairs, nested functions, and methods sharing a function name.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, platform_name}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+fn dup_errors(source: text) -> text:
+    val _before = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "error")
+    val _module = parse_full_frontend(source, "src/dup_prev.spl", "dup_prev", Logger(level: 0))
+    val _after = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "")
+    if parser_has_errors(): parser_get_errors().join("; ") else: ""
+
+describe "duplicate_top_level_function_lane_divergence_2026-12-22 prevention":
+    it "reports duplicates even when parameter names or return types differ":
+        val errors = dup_errors("fn f(x: i64) -> i64:\n    x\n\nfn f(y: i64) -> text:\n    \"y\"\n")
+        expect(errors).to_contain("function `f` is defined twice")
+        expect(errors).to_contain("src/dup_prev.spl:1 and src/dup_prev.spl:4")
+
+    it "reports duplicates with generic container parameter types":
+        val errors = dup_errors("fn g(m: Dict<text, [i64]>) -> i64:\n    1\n\nfn g(n: Dict<text, [i64]>) -> i64:\n    2\n")
+        expect(errors).to_contain("function `g` is defined twice")
+        expect(errors).to_contain("src/dup_prev.spl:1 and src/dup_prev.spl:4")
+
+    it "reports each additional definition beyond the first":
+        val errors = dup_errors("fn h() -> i64:\n    1\n\nfn h() -> i64:\n    2\n\nfn h() -> i64:\n    3\n")
+        expect(errors.split("is defined twice").len()).to_equal(3)
+
+    it "keeps @when and @cfg variants allowed":
+        expect(dup_errors("@when(os=\"linux\"):\nfn w() -> i64:\n    1\n@else:\nfn w() -> i64:\n    2\n@end\n")).to_equal("")
+        expect(dup_errors("@cfg(os = \"linux\")\nfn w() -> i64:\n    1\n\n@cfg(not(os = \"linux\"))\nfn w() -> i64:\n    2\n")).to_equal("")
+
+    it "does not compare against inactive @cfg branches":
+        for guard in ["@cfg(os = \"linux\")", "@cfg(not(os = \"linux\"))"]:
+            val errors = dup_errors(guard + "\nfn p(a: i64) -> i64:\n    1\n\nfn p(a: i64) -> i64:\n    2\n")
+            val active = (guard == "@cfg(os = \"linux\")") == (platform_name() == "linux")
+            expect(errors.contains("is defined twice")).to_equal(active)
+
+    it "keeps forward declarations before or after a definition allowed and preserves the body":
+        val _before = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "error")
+        val before_mod = parse_full_frontend("fn f(a: i64) -> i64\n\nfn f(a: i64) -> i64:\n    1\n", "src/dup_prev.spl", "dup_prev", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        expect(before_mod.functions["f"].body.stmts.len()).to_be_greater_than(0)
+
+        val after_mod = parse_full_frontend("fn f(a: i64) -> i64:\n    1\n\npub fn f(a: i64) -> i64\n", "src/dup_prev.spl", "dup_prev", Logger(level: 0))
+        val _after = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "")
+        expect(parser_has_errors()).to_equal(false)
+        expect(after_mod.functions["f"].body.stmts.len()).to_be_greater_than(0)
+
+    it "keeps extern fn pairs, nested functions, and methods sharing a function name allowed":
+        expect(dup_errors("extern fn e(a: i64) -> i64\n\nfn e(a: i64) -> i64:\n    1\n")).to_equal("")
+        expect(dup_errors("fn a() -> i64:\n    fn n() -> i64:\n        1\n    n()\n\nfn b() -> i64:\n    fn n() -> i64:\n        2\n    n()\n")).to_equal("")
+        expect(dup_errors("class C:\n    v: i64\n    fn get() -> i64:\n        1\n\nfn get() -> i64:\n    2\n")).to_equal("")
