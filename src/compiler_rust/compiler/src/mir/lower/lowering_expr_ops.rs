@@ -852,24 +852,24 @@ impl<'a> MirLowerer<'a> {
             && target != TypeId::CHAR
         {
             if matches!(target, TypeId::F32 | TypeId::F64) {
-                let one = self.lower_float_expr(1.0)?;
+                let bits = if target == TypeId::F32 { 32 } else { 64 };
                 let decoded = self.with_func(|func, current_block| {
-                    let boxed_one = func.new_vreg();
-                    let product = func.new_vreg();
+                    let bits_reg = func.new_vreg();
+                    let boxed = func.new_vreg();
                     let decoded = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxFloat {
-                        dest: boxed_one,
-                        value: one,
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: bits_reg,
+                        value: bits,
                     });
                     block.instructions.push(MirInst::Call {
-                        dest: Some(product),
-                        target: crate::mir::CallTarget::from_name("rt_any_mul"),
-                        args: vec![source_reg, boxed_one],
+                        dest: Some(boxed),
+                        target: crate::mir::CallTarget::from_name("rt_any_cast_float_checked"),
+                        args: vec![source_reg, bits_reg],
                     });
                     block.instructions.push(MirInst::UnboxFloat {
                         dest: decoded,
-                        value: product,
+                        value: boxed,
                     });
                     decoded
                 })?;
@@ -901,6 +901,16 @@ impl<'a> MirLowerer<'a> {
             (source_reg, from_ty)
         };
 
+        let (source_reg, from_ty) = if Self::int_cast_target_code(target).is_some() {
+            if let Some(mapped) = self.try_lower_enum_to_int_cast(source_reg, from_ty)? {
+                (mapped, TypeId::I64)
+            } else {
+                (source_reg, from_ty)
+            }
+        } else {
+            (source_reg, from_ty)
+        };
+
         self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
@@ -912,6 +922,169 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })
+    }
+
+    /// Lower `enum_val as <int>` by reading `rt_enum_discriminant` and mapping
+    /// each variant's runtime discriminant to its declared integer value
+    /// (defaulting to declaration order `0, 1, 2, ...`).
+    /// Bug: doc/08_tracking/bug/db/seed_enum_as_int_wrong_in_both_lanes_2026-12-25.sdn
+    fn try_lower_enum_to_int_cast(&mut self, source_reg: VReg, from_ty: TypeId) -> MirLowerResult<Option<VReg>> {
+        let Some(tr) = self.type_registry else {
+            return Ok(None);
+        };
+        let Some(HirType::Enum { name, variants, .. }) = tr.get(from_ty) else {
+            return Ok(None);
+        };
+        if name == "Option" {
+            return Ok(None);
+        }
+        let mapping: Vec<(i64, i64)> = variants
+            .iter()
+            .enumerate()
+            .map(|(idx, (vname, _))| {
+                let runtime_disc = tr
+                    .owned_or_unique_variant_discriminant(from_ty, Some(name), vname)
+                    .unwrap_or_else(|| simple_runtime::value::hash_variant_discriminant(vname) as i64);
+                let int_val = tr.enum_variant_int_value(from_ty, vname).unwrap_or(idx as i64);
+                (runtime_disc, int_val)
+            })
+            .collect();
+
+        let disc_reg = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::CallTarget::from_name("rt_enum_discriminant"),
+                args: vec![source_reg],
+            });
+            dest
+        })?;
+
+        if mapping.is_empty() {
+            return Ok(Some(disc_reg));
+        }
+
+        let temp_local_index = self.with_func(|func, _| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("__enum_int_cast_{}", index),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            index
+        })?;
+        let disc_local_index = self.with_func(|func, _| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("__enum_disc_{}", index),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            index
+        })?;
+        let merge_block = self.with_func(|func, current_block| {
+            let merge_block = func.new_block();
+            let a1 = func.new_vreg();
+            let a2 = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: a1,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: a1,
+                value: disc_reg,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: a2,
+                local_index: disc_local_index,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: a2,
+                value: disc_reg,
+                ty: TypeId::I64,
+            });
+            merge_block
+        })?;
+
+        for (runtime_disc, int_val) in mapping {
+            let (hit_block, next_block) = self.with_func(|func, current_block| {
+                let da = func.new_vreg();
+                let dv = func.new_vreg();
+                let expected = func.new_vreg();
+                let is_eq = func.new_vreg();
+                let hit_block = func.new_block();
+                let next_block = func.new_block();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: da,
+                    local_index: disc_local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: dv,
+                    addr: da,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: expected,
+                    value: runtime_disc,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: is_eq,
+                    op: BinOp::Eq,
+                    left: dv,
+                    right: expected,
+                });
+                block.terminator = Terminator::Branch {
+                    cond: is_eq,
+                    then_block: hit_block,
+                    else_block: next_block,
+                };
+                (hit_block, next_block)
+            })?;
+            self.set_current_block(hit_block)?;
+            self.with_func(|func, current_block| {
+                let val_reg = func.new_vreg();
+                let store_addr = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: val_reg,
+                    value: int_val,
+                });
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: store_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr: store_addr,
+                    value: val_reg,
+                    ty: TypeId::I64,
+                });
+            })?;
+            self.finalize_block_jump(merge_block)?;
+            self.set_current_block(next_block)?;
+        }
+        self.finalize_block_jump(merge_block)?;
+        self.set_current_block(merge_block)?;
+        let result = self.with_func(|func, current_block| {
+            let load_addr = func.new_vreg();
+            let result = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: load_addr,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: result,
+                addr: load_addr,
+                ty: TypeId::I64,
+            });
+            result
+        })?;
+        Ok(Some(result))
     }
 
     /// Payload type of an optional source in either HIR spelling: the

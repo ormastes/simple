@@ -2163,7 +2163,7 @@ pub(super) fn eval_op_expr(
             target_type,
         } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
-            Ok(Some(cast_value(val, target_type)?))
+            Ok(Some(cast_value(val, target_type, enums)?))
         }
         _ => Ok(None),
     }

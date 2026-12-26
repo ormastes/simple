@@ -111,6 +111,8 @@ pub struct TypeRegistry {
     /// Const generic integer arguments bound on instantiated generic struct TypeIds
     /// (e.g., `FixedVec<i64, 4>` -> `{"N": 4}`).
     const_generic_bindings: HashMap<TypeId, HashMap<String, i64>>,
+    /// Declared integer values for enum variants (`A = 5, B, C = 9` -> `5, 6, 9`).
+    enum_variant_int_values: HashMap<TypeId, HashMap<String, i64>>,
 }
 
 impl TypeRegistry {
@@ -123,6 +125,7 @@ impl TypeRegistry {
             scope_aliases: HashMap::new(),
             merged_enum_ids: std::collections::HashSet::new(),
             const_generic_bindings: HashMap::new(),
+            enum_variant_int_values: HashMap::new(),
         };
 
         // Register built-in types
@@ -590,6 +593,16 @@ impl TypeRegistry {
     /// Return const-generic integer bindings associated with `ty`, if any.
     pub(crate) fn const_generic_bindings(&self, ty: TypeId) -> Option<&HashMap<String, i64>> {
         self.const_generic_bindings.get(&ty)
+    }
+
+    pub fn set_enum_variant_int_values(&mut self, type_id: TypeId, values: HashMap<String, i64>) {
+        if !values.is_empty() {
+            self.enum_variant_int_values.insert(type_id, values);
+        }
+    }
+
+    pub fn enum_variant_int_value(&self, type_id: TypeId, variant: &str) -> Option<i64> {
+        self.enum_variant_int_values.get(&type_id).and_then(|m| m.get(variant).copied())
     }
 
     /// Register a type alias - maps a name to an existing type ID

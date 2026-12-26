@@ -833,7 +833,7 @@ impl Lowerer {
                 });
 
                 // Use update_named to update the placeholder created in Pass 0
-                self.module.types.update_named(
+                let updated_enum_id = self.module.types.update_named(
                     e.name.clone(),
                     HirType::Enum {
                         name: e.name.clone(),
@@ -843,6 +843,8 @@ impl Lowerer {
                         type_bindings: std::collections::HashMap::new(), // Will be filled during specialization
                     },
                 );
+                let int_values = crate::hir::compute_enum_variant_int_values(&e.variants);
+                self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
 
                 // Register enum name in globals so that Backend.Native can be resolved
                 // The enum name acts as a namespace for variant constructors
