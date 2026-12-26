@@ -1,0 +1,59 @@
+"""
+## Purpose and audience
+Purpose: Prevention guard for `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24` —
+verifies that `runtime.h`, `runtime_native.c`, `client_channel.spl`, and `client.spl`
+declare and wire all five non-blocking TCP connect and DNS lookup primitives with
+explicit cleanup on close/cancel/timeout, while preserving the Rust seed fallback path
+until the Rust runtime twins land.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/runtime/runtime.h
+# @cover src/runtime/runtime_native.c
+# @cover src/lib/nogc_async_mut/ftp/client_channel.spl
+# @cover src/lib/nogc_async_mut/ftp/client.spl
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{FtpDial}
+
+describe "FTP non-blocking connect and DNS wiring guards":
+    it "declares all five non-blocking primitives in runtime.h and runtime_native.c":
+        val rt_h = file_read_text("src/runtime/runtime.h")
+        expect(rt_h).to_contain("rt_io_tcp_connect_start(int64_t addr)")
+        expect(rt_h).to_contain("rt_io_tcp_connect_poll(int64_t fd)")
+        expect(rt_h).to_contain("rt_dns_lookup_start(int64_t hostname_value)")
+        expect(rt_h).to_contain("rt_dns_lookup_poll(int64_t handle)")
+        expect(rt_h).to_contain("rt_dns_lookup_cancel(int64_t handle)")
+
+        val rt_c = file_read_text("src/runtime/runtime_native.c")
+        expect(rt_c).to_contain("int64_t rt_io_tcp_connect_start(")
+        expect(rt_c).to_contain("int64_t rt_io_tcp_connect_poll(")
+        expect(rt_c).to_contain("int64_t rt_dns_lookup_start(")
+        expect(rt_c).to_contain("int64_t rt_dns_lookup_poll(")
+        expect(rt_c).to_contain("bool rt_dns_lookup_cancel(")
+
+    it "wires non-blocking connect and DNS with cleanup in client_channel.spl and client.spl":
+        val chan = file_read_text("src/lib/nogc_async_mut/ftp/client_channel.spl")
+        expect(chan).to_contain("rt_io_tcp_connect_start(")
+        expect(chan).to_contain("rt_io_tcp_connect_poll(")
+        expect(chan).to_contain("self.close()")
+        expect(chan).to_contain("_pending_fd: -1")
+
+        val client = file_read_text("src/lib/nogc_async_mut/ftp/client.spl")
+        expect(client).to_contain("rt_dns_lookup_start(")
+        expect(client).to_contain("rt_dns_lookup_poll(")
+        expect(client).to_contain("rt_dns_lookup_cancel(")
+        expect(client).to_contain("self._cancel_pending_dial()")
+        expect(client).to_contain("_dns_handle: -1")
+
+    it "initializes FtpDial and FtpClient with no pending fd or DNS handle":
+        val dial = FtpDial.new()
+        expect(dial._pending_fd).to_equal(-1)
+        dial.close()
+        expect(dial._pending_fd).to_equal(-1)
+
+        val client = FtpClient.unconnected("127.0.0.1:21", 1000)
+        expect(client._dns_handle).to_equal(-1)
+        client.close()
+        expect(client._dns_handle).to_equal(-1)

@@ -1,0 +1,61 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Prevention guard for sort_of_units_leaves_the_order_unchanged_2026-12-25:
+# ensures plain structs with a `value` field are NOT mistaken for units,
+# empty unit arrays stay empty / None, and non-mutating sorted() leaves the
+# original unit array untouched.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_unit_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "unit_sort_prev.spl", "unit_sort_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_sort_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: unit sorting prevention guards":
+    it "leaves plain struct with a `value` field unaffected by unit unwrapping":
+        val src = """
+struct Box:
+    value: i64
+
+fn main() -> i64:
+    val xs = [Box(value: 9), Box(value: 4), Box(value: 5)]
+    val ys = xs.sorted()
+    ys[0].value * 100 + ys[1].value * 10 + ys[2].value
+"""
+        expect(run_unit_prev(src)).to_equal("int:945")
+
+    it "keeps original unit array unchanged on sorted() and handles empty arrays":
+        val src = """
+unit Dist: i64
+
+fn main() -> i64:
+    val orig = [Dist(value: 9), Dist(value: 4), Dist(value: 5)]
+    val copy = orig.sorted()
+    val empty: [Dist] = []
+    val no_min = if empty.min().?: 1 else: 0
+    val no_max = if empty.max().?: 1 else: 0
+    (orig[0] as i64) * 1000 + (copy[0] as i64) * 100 + no_min * 10 + no_max
+"""
+        expect(run_unit_prev(src)).to_equal("int:9400")
+
+    it "orders u64 units using unsigned comparison":
+        val src = """
+unit Big: u64
+
+fn main() -> i64:
+    var xs = [Big(value: 18446744073709551615), Big(value: 2), Big(value: 1)]
+    xs.sort()
+    val lo = xs[0] as i64
+    val mid = xs[1] as i64
+    if lo == 1 and mid == 2 and (xs.min()! as i64) == 1: 1 else: 0
+"""
+        expect(run_unit_prev(src)).to_equal("int:1")

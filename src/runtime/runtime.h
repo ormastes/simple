@@ -1007,6 +1007,8 @@ int64_t  rt_io_tcp_accept(int64_t fd);
 int64_t  rt_io_tcp_accept_timeout(int64_t fd, int64_t timeout_ms);
 int64_t  rt_io_tcp_connect(int64_t addr);
 int64_t  rt_io_tcp_connect_timeout(int64_t addr, int64_t timeout_ms);
+int64_t  rt_io_tcp_connect_start(int64_t addr);
+int64_t  rt_io_tcp_connect_poll(int64_t fd);
 int64_t  rt_io_tcp_read(int64_t fd, int64_t size);
 int64_t  rt_io_tcp_read_line(int64_t fd);
 int64_t  rt_io_tcp_drain_line(int64_t fd);
@@ -3077,6 +3079,9 @@ int64_t  rt_log_is_enabled(int64_t level, const uint8_t* scope_ptr, uint64_t sco
 /* ===== Collections / Network / Coverage / Host GPU (runtime_native.c, runtime_coverage_core.c) ===== */
 int64_t  rt_range(int64_t start, int64_t end);
 int64_t  rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms);
+int64_t  rt_dns_lookup_start(int64_t hostname_value);
+int64_t  rt_dns_lookup_poll(int64_t handle);
+bool     rt_dns_lookup_cancel(int64_t handle);
 int64_t  rt_host_gpu_queue_emit_payload(int64_t lane_code, int64_t kind_code, int64_t payload_size,
                                         int64_t backend_handle, int64_t payload_hash);
 char*    rt_coverage_dump_sdn_cstr(void);
