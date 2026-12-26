@@ -1,0 +1,54 @@
+# Fast source-contract prevention spec for Lane W7-A.
+# Complements test_entry_helper_import_closure_spec.spl (which executes the
+# full 465-file driver_entry_closure_core import graph).
+# Verifies that:
+# 1. `_driver_collect_requested_entry_source` sets `_g_requested_entry_is_test_tree`
+#    from the normalized entry path (`test/` or `tests/`) and resets it on non-.spl.
+# 2. `_driver_collect_entry_import_source_untimed` admits `test/helpers/` (and
+#    `tests/helpers/`) ONLY when `_g_requested_entry_is_test_tree` is true.
+# 3. Non-helper `test/`, `tests/`, `testdata/`, `verification/`, and repo `doc/`
+#    remain excluded, while `src/app/doc/**` stays admitted via `is_source_tree`.
+# 4. `driver_entry_scan_cache_release` resets `_g_requested_entry_is_test_tree`.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+describe "test-entry helper import closure source contract":
+    it "tracks test-tree requested entries and resets on cache release":
+        val src = file_read("src/compiler/80.driver/driver_entry_closure_core.spl")
+        expect(src).to_contain("var _g_requested_entry_is_test_tree: bool = false")
+        expect(src).to_contain("fn _driver_is_test_tree_path_v1(normalized: text) -> bool:")
+        expect(src).to_contain("fn _driver_is_test_helper_path_v1(normalized: text) -> bool:")
+
+        val req_start = src.find("pub fn _driver_collect_requested_entry_source(p: text)") ?? -1
+        expect(req_start).to_be_greater_than(0)
+        val req_body = src.substring(req_start, req_start + 1200)
+        expect(req_body).to_contain("_g_requested_entry_is_test_tree = false")
+        expect(req_body).to_contain("_g_requested_entry_is_test_tree = _driver_is_test_tree_path_v1(p.replace(\"\\\\\", \"/\"))")
+
+        val rel_start = src.find("pub fn driver_entry_scan_cache_release():") ?? -1
+        expect(rel_start).to_be_greater_than(0)
+        val rel_body = src.substring(rel_start, rel_start + 800)
+        expect(rel_body).to_contain("_g_requested_entry_is_test_tree = false")
+
+    it "allows test/helpers only under a test-tree entry while keeping other exclusions":
+        val src = file_read("src/compiler/80.driver/driver_entry_closure_core.spl")
+        val fn_start = src.find("fn _driver_collect_entry_import_source_untimed(") ?? -1
+        expect(fn_start).to_be_greater_than(0)
+        val fn_body = src.substring(fn_start, fn_start + 1400)
+
+        expect(fn_body).to_contain("val is_test_tree = _driver_is_test_tree_path_v1(normalized)")
+        expect(fn_body).to_contain("val allow_test_helper = _g_requested_entry_is_test_tree and _driver_is_test_helper_path_v1(normalized)")
+        expect(fn_body).to_contain("val is_testdata = normalized.starts_with(\"testdata/\") or normalized.contains(\"/testdata/\")")
+        expect(fn_body).to_contain("val is_verification = normalized.starts_with(\"verification/\") or normalized.contains(\"/verification/\")")
+        expect(fn_body).to_contain("val is_repository_doc = not is_source_tree and (")
+        expect(fn_body).to_contain("if (is_test_tree and not allow_test_helper) or is_testdata or is_repository_doc or is_verification:")
+
+        # Helper matcher must scope strictly to test/helpers/ and tests/helpers/,
+        # preserving test/fixtures exclusion for production and prevention specs.
+        val helper_start = src.find("fn _driver_is_test_helper_path_v1(normalized: text) -> bool:") ?? -1
+        expect(helper_start).to_be_greater_than(0)
+        val helper_body = src.substring(helper_start, helper_start + 300)
+        expect(helper_body).to_contain("test/helpers/")
+        expect(helper_body).to_contain("tests/helpers/")
+        expect(helper_body.contains("test/fixtures/")).to_equal(false)

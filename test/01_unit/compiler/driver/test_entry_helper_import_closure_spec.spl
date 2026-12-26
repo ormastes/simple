@@ -1,0 +1,79 @@
+# Prevention spec for Lane W7-A:
+# When the requested entry file lives under `test/` or `tests/`, imported
+# helper modules under `test/helpers/` (or `tests/helpers/`) must be admitted
+# into the entry closure instead of returning `[]`.
+# Production entries (`src/`, `examples/`, etc.) and cache-reset default state
+# must continue to exclude `test/`, `tests/`, `testdata/`, `verification/`,
+# and repository-level `doc/`, while still admitting `src/app/doc/**`.
+
+use std.spec.*
+use std.io_runtime.{cwd}
+use compiler.driver.driver_entry_closure_core.{
+    _driver_collect_entry_import_source,
+    _driver_collect_requested_entry_source,
+    driver_entry_scan_cache_release
+}
+
+describe "test-entry helper import closure policy":
+    it "admits test/helpers imports only for test-tree requested entries":
+        driver_entry_scan_cache_release()
+        val root = cwd().replace("\\", "/")
+        val test_entry_rel = "test/01_unit/os/kernel/abi/syscall_shim_fd_owner_spec.spl"
+        val test_entry_dot = "./test/01_unit/os/kernel/abi/syscall_shim_fd_owner_spec.spl"
+        val test_entry_abs = root + "/test/01_unit/os/kernel/abi/syscall_shim_fd_owner_spec.spl"
+        val helper_rel = "test/helpers/syscall_fixture.spl"
+        val helper_abs = root + "/test/helpers/syscall_fixture.spl"
+        val fixture_abs = root + "/test/fixtures/repro/verify_sweep2/b03_method_text.spl"
+        val repo_doc = "doc/09_report/rendering_divergence_normalization.spl"
+        val repo_doc_abs = root + "/doc/09_report/rendering_divergence_normalization.spl"
+        val src_doc_mod = "src/app/doc/public_check/statistics.spl"
+        val prod_entry = "src/app/cli/main.spl"
+
+        # Default state (no test entry requested): helpers stay excluded.
+        expect(_driver_collect_entry_import_source(helper_rel).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(helper_abs).len()).to_equal(0)
+
+        # Relative test entry admits relative and absolute test/helpers/* imports.
+        expect(_driver_collect_requested_entry_source(test_entry_rel).len()).to_be_greater_than(0)
+        val rel_loaded = _driver_collect_entry_import_source(helper_rel)
+        expect(rel_loaded.len()).to_be_greater_than(0)
+        expect(rel_loaded[0].path).to_contain("syscall_fixture.spl")
+        val abs_loaded = _driver_collect_entry_import_source(helper_abs)
+        expect(abs_loaded.len()).to_be_greater_than(0)
+        expect(abs_loaded[0].path).to_contain("syscall_fixture.spl")
+
+        # Non-helper test/fixtures, testdata, verification, and repo doc stay excluded.
+        expect(_driver_collect_entry_import_source(fixture_abs).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source("testdata/sample.spl").len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(root + "/testdata/sample.spl").len()).to_equal(0)
+        expect(_driver_collect_entry_import_source("verification/sample.spl").len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(root + "/verification/sample.spl").len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(repo_doc).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(repo_doc_abs).len()).to_equal(0)
+
+        # src/app/doc/** stays admitted.
+        val src_doc_loaded = _driver_collect_entry_import_source(src_doc_mod)
+        expect(src_doc_loaded.len()).to_be_greater_than(0)
+
+        # Dot-relative and absolute test entries also admit test/helpers/*.
+        driver_entry_scan_cache_release()
+        expect(_driver_collect_entry_import_source(helper_rel).len()).to_equal(0)
+        expect(_driver_collect_requested_entry_source(test_entry_dot).len()).to_be_greater_than(0)
+        expect(_driver_collect_entry_import_source(helper_abs).len()).to_be_greater_than(0)
+
+        driver_entry_scan_cache_release()
+        expect(_driver_collect_entry_import_source(helper_abs).len()).to_equal(0)
+        expect(_driver_collect_requested_entry_source(test_entry_abs).len()).to_be_greater_than(0)
+        expect(_driver_collect_entry_import_source(helper_rel).len()).to_be_greater_than(0)
+
+        # Switching to a production entry immediately re-excludes test/helpers/*.
+        expect(_driver_collect_requested_entry_source(prod_entry).len()).to_be_greater_than(0)
+        expect(_driver_collect_entry_import_source(helper_rel).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(helper_abs).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(fixture_abs).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source(repo_doc_abs).len()).to_equal(0)
+        expect(_driver_collect_entry_import_source("testdata/sample.spl").len()).to_equal(0)
+        expect(_driver_collect_entry_import_source("verification/sample.spl").len()).to_equal(0)
+
+        # Clean up global flag state for subsequent tests in the same process.
+        driver_entry_scan_cache_release()

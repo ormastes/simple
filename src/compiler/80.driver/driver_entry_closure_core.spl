@@ -203,6 +203,10 @@ var _g_worker_owner_legacy: i64 = 0
 
 pub fn driver_owner_scope_counters_v1() -> (i64, i64, i64, i64):
     (_g_worker_owner_epoch_checks, _g_worker_owner_scopes, _g_worker_owner_nested, _g_worker_owner_legacy)
+# True only while the active requested entry file lives under `test/` or
+# `tests/`, allowing test-only imports from `test/helpers/` (or `tests/helpers/`)
+# without admitting test paths into production entry closures.
+var _g_requested_entry_is_test_tree: bool = false
 # Physical key of the in-process `run` entry that gets the SSpec prelude.
 var _g_spec_prelude_entry_key: text = ""
 
@@ -419,6 +423,7 @@ pub fn driver_entry_scan_cache_release():
     _g_last_resolver_cwd = ""
     _g_installed_library_prefix = ""
     _g_installed_library_prefix_released = true
+    _g_requested_entry_is_test_tree = false
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -3258,6 +3263,14 @@ fn _driver_collect_entry_import_source_with_policy(
         print driver_closure_timing_report()
     out
 
+fn _driver_is_test_tree_path_v1(normalized: text) -> bool:
+    normalized.starts_with("test/") or normalized.contains("/test/") or
+        normalized.starts_with("tests/") or normalized.contains("/tests/")
+
+fn _driver_is_test_helper_path_v1(normalized: text) -> bool:
+    normalized.starts_with("test/helpers/") or normalized.contains("/test/helpers/") or
+        normalized.starts_with("tests/helpers/") or normalized.contains("/tests/helpers/")
+
 fn _driver_collect_entry_import_source_untimed(
     p: text,
     entry_closure: bool
@@ -3275,7 +3288,11 @@ fn _driver_collect_entry_import_source_untimed(
     # documentation merely because one of its module segments is named doc.
     val is_repository_doc = not is_source_tree and (
         normalized.starts_with("doc/") or normalized.contains("/doc/"))
-    if normalized.contains("/test/") or normalized.contains("/tests/") or normalized.contains("/testdata/") or is_repository_doc or normalized.contains("/verification/"):
+    val is_test_tree = _driver_is_test_tree_path_v1(normalized)
+    val allow_test_helper = _g_requested_entry_is_test_tree and _driver_is_test_helper_path_v1(normalized)
+    val is_testdata = normalized.starts_with("testdata/") or normalized.contains("/testdata/")
+    val is_verification = normalized.starts_with("verification/") or normalized.contains("/verification/")
+    if (is_test_tree and not allow_test_helper) or is_testdata or is_repository_doc or is_verification:
         return result
     _driver_load_entry_aliases_v1(p, entry_closure)
 
@@ -3296,7 +3313,9 @@ pub fn _driver_collect_requested_entry_source(p: text) -> [SourceFile]:
     `/test/`) and the build collects zero sources.
     Bug: doc/08_tracking/bug/native_build_absolute_entry_zero_sources_2026-11-12.md"""
     if not p.ends_with(".spl"):
+        _g_requested_entry_is_test_tree = false
         return []
+    _g_requested_entry_is_test_tree = _driver_is_test_tree_path_v1(p.replace("\\", "/"))
     # Always collect with entry-closure alias rules for the same reason as
     # `_driver_collect_entry_import_source`: the closure walk runs before
     # `driver_source_pipeline_loading.spl` flips SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1,
