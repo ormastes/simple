@@ -1,0 +1,308 @@
+# Interaction state of a live page for the web renderer: which element the
+# pointer is over, which is pressed, which has focus and whether the focus
+# ring shows. It is owned by the session, never written into the document, so
+# neither page script nor page CSS can read or fake it.
+#
+# Elements are named by layout target key ("path:0/2" below <body>, "path:"
+# for <body> itself, "html:" for <html>), the same keys hit testing returns.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode, HtmlChildIndex, _simple_web_layout_element, attr_value,
+    find_from, split_class_words_trimmed
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    STATE_HOVER, STATE_ACTIVE, STATE_FOCUS, STATE_FOCUS_VISIBLE,
+    STATE_FOCUS_WITHIN, _compound_base_tokens, attr_name_present,
+    class_words_has
+}
+
+# How the focused element got its focus. It decides :focus-visible for elements
+# that do not always show it, such as buttons and links.
+pub enum SimpleWebFocusOrigin:
+    Pointer
+    Keyboard
+
+# What happened to the focus, as a host sees it.
+pub enum SimpleWebFocusEvent:
+    PointerFocus
+    KeyPress
+    ScriptFocus
+
+# The origin after one event. A page starts with Keyboard. Measured in
+# Electron 42.5.0 (Chromium 148) with real input, and equal in Chromium 156:
+# a focus set by script shows :focus-visible,
+# unless the user's last focus was made by pointer and no key was pressed
+# since; so script keeps the origin. Any key press (a letter, Shift) makes it
+# Keyboard, also for an element that already has focus. A press that focuses
+# nothing is no PointerFocus, and blur() changes nothing.
+pub fn simple_web_focus_origin_after(
+    before: SimpleWebFocusOrigin, event: SimpleWebFocusEvent
+) -> SimpleWebFocusOrigin:
+    match event:
+        SimpleWebFocusEvent.PointerFocus: SimpleWebFocusOrigin.Pointer
+        SimpleWebFocusEvent.KeyPress: SimpleWebFocusOrigin.Keyboard
+        SimpleWebFocusEvent.ScriptFocus: before
+
+# "" in a key means no element.
+pub struct SimpleWebInteractionState:
+    hovered_key: text
+    pressed_key: text
+    focused_key: text
+    focus_origin: SimpleWebFocusOrigin
+
+pub fn simple_web_interaction_none() -> SimpleWebInteractionState:
+    SimpleWebInteractionState(
+        hovered_key: "", pressed_key: "", focused_key: "",
+        focus_origin: SimpleWebFocusOrigin.Keyboard
+    )
+
+fn _interaction_is_none(state: SimpleWebInteractionState) -> bool:
+    state.hovered_key == "" and state.pressed_key == "" and state.focused_key == ""
+
+# The state of the document the next style pass renders. The session's render
+# entry arms it and clears it afterwards; the first pass takes it, so the
+# documents of nested iframes never see their parent's state.
+var _armed: SimpleWebInteractionState = simple_web_interaction_none()
+
+pub fn simple_web_interaction_arm(state: SimpleWebInteractionState):
+    _armed = state
+
+pub fn simple_web_interaction_disarm():
+    _armed = simple_web_interaction_none()
+
+# reason: true means a state with at least one element waits for the next style pass
+# @allow(primitive_api)
+pub fn simple_web_interaction_armed() -> bool:
+    not _interaction_is_none(_armed)
+
+# State bits for the document being styled; empty when nothing is armed.
+# reason: internal bit mask, one i32 per node on the style path; wrapper cost not measured
+# @allow(primitive_api)
+pub fn simple_web_interaction_take(nodes: [HNode], child_index: HtmlChildIndex) -> [i32]:
+    val state = _armed
+    simple_web_interaction_disarm()
+    simple_web_interaction_bits(nodes, child_index, state)
+
+# Arena index of a target key, -1 when the document has no such element.
+fn _node_for_key(nodes: [HNode], child_index: HtmlChildIndex, key: text) -> i32:
+    if key == "":
+        return -1
+    val wanted: text = if key == "html:": "html" else: "body"
+    var current: i32 = 0
+    val count = nodes.len() as i32
+    while current < count and nodes[current].tag != wanted:  # cpu-lane-loop-ok: finds <body> or <html>, the first nodes of the arena
+        current = current + 1
+    if current >= count:
+        return -1
+    if key == "html:" or key == "path:":
+        return current
+    if not key.starts_with("path:"):
+        return -1
+    for part in key.substring(5, key.byte_len()).split("/"):  # cpu-lane-loop-ok: one path ordinal per tree level of ONE element
+        val wanted_ordinal = part.parse_i64() ?? -1
+        if wanted_ordinal < 0:
+            return -1
+        var ordinal: i64 = -1
+        var child = child_index.first_child[current]
+        while child >= 0:  # cpu-lane-loop-ok: the siblings of ONE element
+            if _simple_web_layout_element(nodes[child]):
+                ordinal = ordinal + 1
+                if ordinal == wanted_ordinal:
+                    break
+            child = child_index.next_sibling[child]
+        if child < 0:
+            return -1
+        current = child
+    current
+
+fn _is_labelable(node: HNode) -> bool:
+    if node.tag == "input":
+        return attr_value(node.attrs_raw, "type").trim().lower() != "hidden"
+    (
+        node.tag == "button" or node.tag == "select" or node.tag == "textarea" or
+        node.tag == "meter" or node.tag == "output" or node.tag == "progress"
+    )
+
+# The control of a <label>: the element its `for` names, else its first
+# labelable descendant; -1 when there is none.
+fn _label_control(nodes: [HNode], label: i32) -> i32:
+    val wanted = attr_value(nodes[label].attrs_raw, "for")
+    val count = nodes.len() as i32
+    var i: i32 = 0
+    if wanted != "":
+        while i < count:  # cpu-lane-loop-ok: one id lookup for ONE hovered label
+            if nodes[i].id_attr == wanted:
+                return if _is_labelable(nodes[i]): i else: -1
+            i = i + 1
+        return -1
+    i = label + 1
+    while i < count:  # cpu-lane-loop-ok: walks ONE label's subtree in document order and stops at its end
+        if nodes[i].tag != "#text":
+            var up = nodes[i].parent as i32
+            while up > label:  # cpu-lane-loop-ok: ancestor walk inside ONE label
+                up = nodes[up].parent as i32
+            if up != label:
+                return -1
+            if _is_labelable(nodes[i]):
+                return i
+        i = i + 1
+    -1
+
+# Sets `bit` on the element, its ancestors and, below a <label>, on the
+# label's control (the control alone, not its ancestors), as browsers do.
+fn _mark_chain(nodes: [HNode], mut bits: [i32], target: i32, bit: i32):
+    var current = target
+    while current >= 0:  # cpu-lane-loop-ok: ancestor walk of ONE element
+        val own = bits[current] | bit
+        bits[current] = own
+        if nodes[current].tag == "label" and bit != STATE_FOCUS_WITHIN:
+            val control = _label_control(nodes, current)
+            if control >= 0:
+                val marked = bits[control] | bit
+                bits[control] = marked
+        current = nodes[current].parent as i32
+
+# Elements whose focus always shows: those that take typed text, and selects.
+fn _focus_always_visible(node: HNode) -> bool:
+    if node.tag == "textarea" or node.tag == "select":
+        return true
+    if attr_name_present(node.attrs_raw, "contenteditable"):
+        return attr_value(node.attrs_raw, "contenteditable").trim().lower() != "false"
+    if node.tag != "input":
+        return false
+    val kind = attr_value(node.attrs_raw, "type").trim().lower()
+    not (
+        kind == "button" or kind == "checkbox" or kind == "color" or
+        kind == "file" or kind == "hidden" or kind == "image" or
+        kind == "radio" or kind == "range" or kind == "reset" or
+        kind == "submit"
+    )
+
+# One set of STATE_* bits per node; empty when no named element exists.
+# reason: internal bit mask, one i32 per node on the style path; wrapper cost not measured
+# @allow(primitive_api)
+pub fn simple_web_interaction_bits(
+    nodes: [HNode], child_index: HtmlChildIndex, state: SimpleWebInteractionState
+) -> [i32]:
+    if _interaction_is_none(state):
+        return []
+    val hovered = _node_for_key(nodes, child_index, state.hovered_key)
+    val pressed = _node_for_key(nodes, child_index, state.pressed_key)
+    val focused = _node_for_key(nodes, child_index, state.focused_key)
+    if hovered < 0 and pressed < 0 and focused < 0:
+        return []
+    var bits: [i32] = [0; nodes.len()]
+    _mark_chain(nodes, bits, hovered, STATE_HOVER)
+    _mark_chain(nodes, bits, pressed, STATE_ACTIVE)
+    _mark_chain(nodes, bits, focused, STATE_FOCUS_WITHIN)
+    if focused >= 0:
+        val ring: i32 = if state.focus_origin == SimpleWebFocusOrigin.Keyboard or _focus_always_visible(nodes[focused]): STATE_FOCUS_VISIBLE else: 0
+        val own = bits[focused] | STATE_FOCUS | ring
+        bits[focused] = own
+    bits
+
+# ---------------------------------------------------------------------------
+# Which elements the state can restyle
+#
+# A state change needs a style pass only if a selector tests that state on an
+# element whose state changed. The compounds that carry a state pseudo-class
+# are collected once per stylesheet text; a page without any does no work.
+
+# One compound that tests `bit`. `any` = the compound could not be reduced to
+# a tag, id and classes, so it may test any element.
+pub class SimpleWebStateRule:
+    # reason: internal bit mask (one STATE_* bit), compared once per rule; no type was tried
+    # @allow(primitive_api)
+    bit: i32
+    # reason: true means the compound may test any element, so tag, id and classes are not used
+    # @allow(primitive_api)
+    any: bool
+    tag: text
+    id: text
+    classes: [text]
+
+fn _is_compound_end(byte: i64) -> bool:
+    # space tab lf ff cr , > + ~ { } ; /
+    (
+        byte == 32 or byte == 9 or byte == 10 or byte == 12 or byte == 13 or
+        byte == 44 or byte == 62 or byte == 43 or byte == 126 or
+        byte == 123 or byte == 125 or byte == 59 or byte == 47
+    )
+
+fn _state_rule_at(css: text, colon: i32, bit: i32) -> SimpleWebStateRule:
+    var start = colon
+    var any = false
+    while start > 0 and not any:  # cpu-lane-loop-ok: walks back over ONE compound selector
+        val byte = css.byte_at(start - 1)
+        if _is_compound_end(byte):
+            break
+        # & ( ) [ ] \ " ' | : nesting, an argument, an attribute test, an escape.
+        any = (
+            byte == 38 or byte == 124 or byte == 40 or byte == 41 or byte == 91 or byte == 93 or
+            byte == 92 or byte == 34 or byte == 39
+        )
+        start = start - 1
+    var base = css.substring(start, colon)
+    val first_colon = find_from(base, ":", 0)
+    if first_colon >= 0:
+        base = base.substring(0, first_colon)
+    if any or base == "" or base == "*":
+        return SimpleWebStateRule(bit: bit, any: true, tag: "", id: "", classes: [])
+    val tokens = _compound_base_tokens(base)
+    var classes: [text] = []
+    var i = 3
+    while i < tokens.len():  # cpu-lane-loop-ok: the classes of ONE compound
+        classes.push(tokens[i])
+        i = i + 1
+    SimpleWebStateRule(bit: bit, any: false, tag: tokens[0].lower(), id: tokens[2], classes: classes)
+
+fn _collect_state_rules(css: text, name: text, bit: i32, mut out: [SimpleWebStateRule]):
+    val needle = ":" + name
+    var at = find_from(css, needle, 0)
+    while at >= 0:  # cpu-lane-loop-ok: one step per occurrence of one pseudo-class in the stylesheet text, once per stylesheet
+        val end = at + needle.byte_len() as i32
+        # `:focus` is also the start of `:focus-visible` and `:focus-within`,
+        # and `(hover:hover)` is a media feature.
+        val media_feature = (
+            css.substring(if at > 6: at - 6 else: 0, at) == "(hover" or
+            css.substring(if at > 10: at - 10 else: 0, at) == "(any-hover"
+        )
+        if not media_feature and (end >= css.byte_len() or css.byte_at(end) != 45):
+            out.push(_state_rule_at(css, at, bit))
+        at = find_from(css, needle, end)
+
+# Every state-testing compound in the text of a page's stylesheets. Text
+# outside a stylesheet can only add rules that match nothing or too much, so
+# passing the whole document is safe.
+pub fn simple_web_state_rules(css: text) -> [SimpleWebStateRule]:
+    var out: [SimpleWebStateRule] = []
+    _collect_state_rules(css, "hover", STATE_HOVER, out)
+    _collect_state_rules(css, "active", STATE_ACTIVE, out)
+    _collect_state_rules(css, "focus", STATE_FOCUS, out)
+    _collect_state_rules(css, "focus-visible", STATE_FOCUS_VISIBLE, out)
+    _collect_state_rules(css, "focus-within", STATE_FOCUS_WITHIN, out)
+    out
+
+# Can a rule that tests one of `bits` apply to this element?
+# reason: internal bit mask of STATE_* bits; true means a rule may match, so a restyle is needed
+# @allow(primitive_api)
+pub fn simple_web_state_rules_touch(
+    rules: [SimpleWebStateRule], bits: i32, tag: text, id: text, class_attr: text
+) -> bool:
+    val words = split_class_words_trimmed(class_attr)
+    for rule in rules:  # cpu-lane-loop-ok: the state-testing compounds of the page against ONE changed element
+        if (rule.bit & bits) == 0:
+            continue
+        if rule.any:
+            return true
+        if rule.tag != "" and rule.tag != tag:
+            continue
+        if rule.id != "" and rule.id != id:
+            continue
+        var all = true
+        for wanted in rule.classes:  # cpu-lane-loop-ok: the classes of ONE compound
+            if not class_words_has(words, wanted):
+                all = false
+        if all:
+            return true
+    false
