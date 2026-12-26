@@ -5054,6 +5054,7 @@ static RuntimeValue arm_virtio_blk_request(uint32_t type, uint64_t lba,
     }
     g_arm_virtio_blk_dma_failed = 1;
     mmio[0x070U / 4U] |= 128U; /* FAILED */
+    __asm__ volatile("dsb sy" ::: "memory");
     return (RuntimeValue)0xffffffffULL;
 }
 
@@ -7050,13 +7051,20 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
     if (!g_svc_fds[fd].bounce) {
         if (g_svc_fds[fd].size == 0 || g_svc_fds[fd].size > SVC_FAT_BOUNCE_MAX)
             return -27; /* EFBIG — not a file this lane reads */
-        g_svc_fds[fd].bounce = (uint8_t *)malloc(g_svc_fds[fd].size);
+        /* free takes back only blocks of at least LARGE_ALLOC_MIN. */
+        uint32_t alloc_size = g_svc_fds[fd].size < LARGE_ALLOC_MIN
+            ? LARGE_ALLOC_MIN : g_svc_fds[fd].size;
+        g_svc_fds[fd].bounce = (uint8_t *)malloc(alloc_size);
         if (!g_svc_fds[fd].bounce) return -12;
         uint32_t got = _simpleos_read_chain(g_svc_fds[fd].cluster,
                                             g_svc_fds[fd].size,
                                             g_svc_fds[fd].bounce,
                                             g_svc_fds[fd].size);
-        if (got != g_svc_fds[fd].size) return -5;
+        if (got != g_svc_fds[fd].size) {
+            free(g_svc_fds[fd].bounce); /* the next read tries again */
+            g_svc_fds[fd].bounce = 0;
+            return -5;
+        }
     }
     uint64_t w = svc_user_memcpy_to(buf_va, g_svc_fds[fd].bounce + g_svc_fds[fd].offset, n);
     g_svc_fds[fd].offset += (uint32_t)w;
@@ -7069,12 +7077,12 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
     if (fd_v >= SVC_MAX_FDS) return -9; /* validate before narrowing */
     int fd = (int)fd_v;
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    int ri = g_svc_fds[fd].ram_index;
+    if (ri >= 0 && !g_svc_fds[fd].writable) return -9; /* opened read-only */
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
     if (g_svc_fds[fd].grant_root) return svc_fat32_grant_write(fd, buf_va, count);
-    int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (!g_svc_fds[fd].writable) return -9;
     uint32_t offset = g_svc_fds[fd].append ? g_svc_ram_files[ri].size : g_svc_fds[fd].offset;
     if (offset > SVC_RAM_FILE_MAX || count > SVC_RAM_FILE_MAX - offset) return -27;
     uint32_t old_size = g_svc_ram_files[ri].size;
@@ -7136,8 +7144,8 @@ static int64_t arm64_svc_file_ftruncate(uint64_t fd_v, uint64_t size_v)
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
     if (!g_svc_fds[fd].writable) return -9;
+    if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
     uint32_t old = g_svc_ram_files[ri].size;
     if (size_v > old)
         __builtin_memset(g_svc_ram_files[ri].ram + old, 0, size_v - old);
@@ -7220,9 +7228,9 @@ static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
 {
     if (fd_v >= SVC_MAX_FDS) return -9; /* validate before narrowing */
     int fd = (int)fd_v;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd_v > INT32_MAX) return -22;
     int cmd = (int)cmd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd == 3) return g_svc_fds[fd].writable |
         (g_svc_fds[fd].append ? SVC_O_APPEND : 0); /* F_GETFL */
     /* This boot table stores FD_CLOEXEC for callers. The standalone payload
@@ -9315,12 +9323,7 @@ int64_t rt_unwrap_or_self(int64_t value)
 
 int64_t rt_is_interpreter_runtime(void) { return 0; }
 
-int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
-{
-    if (index < 0) return 0;
-    if (len > 0 && index >= len) return len - 1;
-    return index;
-}
+#include "../../common/boot/baremetal_index_stop.h"
 
 int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
 {

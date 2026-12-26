@@ -2350,6 +2350,11 @@ impl HirLowering:
         if not binding_type_is_unknown(known):
             return known
         match hir_binding_transparent_kind(source.kind):
+            case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: source.span)
+            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): return HirType(kind: HirTypeKind.Float(64), span: source.span)
+            case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: source.span)
+            case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: source.span)
+            case HirExprKind.CharLit(_): return HirType(kind: HirTypeKind.Char, span: source.span)
             case HirExprKind.ArrayLit(elements, _):
                 val element: HirType = if elements.len() > 0: self.written_value_type(elements[0]) else: unknown
                 return HirType(kind: HirTypeKind.Array(element, None), span: source.span)
@@ -2585,6 +2590,8 @@ impl HirLowering:
             self.validate_contextual_integer_slot(value, narrow_target)
             return
         if op.?:
+            val compound_target = if binding_type_is_unknown(narrow_target): self.written_value_type(target) else: narrow_target
+            val _ = self.refuse_placeholder_callback_slot(value, compound_target, "the assignment target")
             return
         match target.kind:
             case HirExprKind.Index(base, index):
@@ -2592,6 +2599,15 @@ impl HirLowering:
                 match index.kind:
                     case HirExprKind.Range(_, _, _, _): is_range_index = true
                     case _: ()
+                var element = self.binding_receiver_element_type(base.kind, target.span)
+                if binding_type_is_unknown(element):
+                    match self.written_value_type(base).kind:
+                        case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el): element = el
+                        case _: ()
+                val slot_type = if is_range_index:
+                    HirType(kind: HirTypeKind.Slice(element), span: target.span)
+                else:
+                    element
                 val local = _hir_expr_symbol_or_invalid(base.kind)
                 var has_explicit_base = false
                 if local.is_valid():
@@ -2601,19 +2617,20 @@ impl HirLowering:
                         case HirExprKind.Field(_, _, _): has_explicit_base = true
                         case _: ()
                 if has_explicit_base:
-                    val element = self.binding_receiver_element_type(base.kind, target.span)
-                    val slot_type = if is_range_index:
-                        HirType(kind: HirTypeKind.Slice(element), span: target.span)
-                    else:
-                        element
                     self.validate_contextual_integer_slot(value, slot_type)
+                else:
+                    val _ = self.refuse_placeholder_callback_slot(value, slot_type, "the element")
             case HirExprKind.Field(base, name, _):
                 val field_type = self.binding_field_type(base.kind, name, target.span)
                 self.validate_contextual_integer_slot(value, field_type)
             case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
-                if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
-                    if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
+                if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
+                    if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
                         self.validate_contextual_integer_slot(value, declared_type)
+                    else:
+                        val _ = self.refuse_placeholder_callback_slot(value, declared_type, "the assignment target")
+                elif self.written_value_types.contains_key(sym.id):
+                    val _ = self.refuse_placeholder_callback_slot(value, self.written_value_types[sym.id], "the assignment target")
             case _: ()
 
     me lower_hir_assignment_kind(target: Expr, op: AssignOp?, value: Expr, span: Span) -> HirStmtKind:
@@ -3723,6 +3740,7 @@ impl HirLowering:
                 self.record_ctor_field_handles(hir_init)
                 self.note_placeholder_callback(symbol, hir_init)
                 self.mark_optional_call_init(symbol.id, init, has_annotation, s.bind_optional_payload, sym_type)
+                self.note_written_value_type(symbol, has_annotation, hir_init)
                 val binding_type: HirType = if has_annotation:
                     annotated_hir_type
                 else:
@@ -3788,6 +3806,7 @@ impl HirLowering:
                 self.note_placeholder_callback(symbol, hir_init)
                 if val init_present = init:
                     self.mark_optional_call_init(symbol.id, init_present, has_annotation, s.bind_optional_payload, sym_type)
+                    self.note_written_value_type(symbol, has_annotation, hir_init)
                 val binding_type: HirType = if has_annotation:
                     annotated_hir_type
                 else:
