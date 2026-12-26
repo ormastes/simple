@@ -11,9 +11,12 @@ equal to `true`/`false`.
 """
 
 use std.spec.{describe, it, expect, skip}
-use std.io_runtime.{process_run, dir_create_all, env_get, env_set}
+use std.io_runtime.{process_run, env_get}
 
-fn simple_binary() -> text:
+fn compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
     val configured = env_get("SIMPLE_BINARY")
     if configured != "":
         return configured
@@ -23,10 +26,8 @@ fn simple_binary() -> text:
     "bin/simple"
 
 fn run_with_backend(dir: text, src_path: text, backend: text) -> text:
-    env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
     val exe = "{dir}/{backend}.bin"
-    val built = process_run(simple_binary(), ["native-build", "--backend", backend, "--entry-closure", src_path, "--clean", "--cache-dir", "{dir}/cache-{backend}", "-o", exe])
+    val built = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", "SIMPLE_RUST_SEED_WARNING=0", compiler_binary(), "native-build", "--backend", backend, "--entry-closure", src_path, "--clean", "--cache-dir", "{dir}/cache-{backend}", "-o", exe])
     if built[2] != 0:
         return "build failed: {built[0]}{built[1]}"
     val ran = process_run(exe, [])
@@ -36,16 +37,17 @@ fn run_with_backend(dir: text, src_path: text, backend: text) -> text:
 
 describe "seed LLVM membership operator prevention":
     it "matches Cranelift for in and not in across dict, text, and array":
-        val base = env_get("TMPDIR")
-        val root = if base == "": "/tmp" else: base
-        val dir = "{root}/simple-spec-llvm-in-prev"
-        dir_create_all(dir)
+        val mk = process_run("mktemp", ["-d"])
+        expect(mk[2]).to_equal(0)
+        val dir = mk[0].trim()
         val src_path = "test/fixtures/repro/bugclose_c1/llvm_in_parity.spl"
         val llvm_out = run_with_backend(dir, src_path, "llvm")
         if llvm_out.contains("without the 'llvm' cargo feature"):
+            process_run("rm", ["-rf", dir])
             skip("seed llvm membership prevention", "seed built without the 'llvm' cargo feature")
             return
         val cr_out = run_with_backend(dir, src_path, "cranelift")
+        process_run("rm", ["-rf", dir])
         val expected = "d_miss false true\nd_hit true false\nd_not_miss true false\nd_not_hit false true\ns_miss false true\ns_hit true false\na_miss false true\na_hit true false\na_not_miss true false\na_not_hit false true\n"
         expect(cr_out).to_equal(expected)
         expect(llvm_out).to_equal(expected)

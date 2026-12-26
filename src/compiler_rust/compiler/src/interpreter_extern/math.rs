@@ -669,6 +669,16 @@ mod tests {
             max(&[u8_max, u16_ten]).unwrap(),
             Value::UInt { value: 255, width: 16 }
         );
+
+        // Float path (`as_f64`) must also accept `Value::UInt`.
+        assert_eq!(
+            min(&[Value::UInt { value: 10, width: 64 }, Value::Float(5.5)]).unwrap(),
+            Value::Float(5.5)
+        );
+        assert_eq!(
+            max(&[Value::UInt { value: 10, width: 64 }, Value::Float(5.5)]).unwrap(),
+            Value::Float(10.0)
+        );
     }
 
     #[test]

@@ -6,19 +6,58 @@
 """
 Reproducer for min_max_function_loses_unsigned_type_2026-12-25.
 
-With two u64 values where the larger exceeds i64::MAX, `min(a, b)` and
-`max(a, b)` previously treated the operands/result as signed i64.
+Runs test/fixtures/compiler/min_max_unsigned/repro.spl through a subprocess
+compiler (`SIMPLE_SPEC_COMPILER`, else `SIMPLE_BINARY`, else `bin/simple`)
+across interpreter, Cranelift native-build, and LLVM native-build (skipping
+LLVM only if the seed was built without `--features llvm`).
 """
 
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{process_run, env_get}
+
+val FIXTURE = "test/fixtures/compiler/min_max_unsigned/repro.spl"
+val EXPECTED = "10 18446744073709551615 true true 10 18446744073709551615\n"
+
+fn compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    val alt = env_get("SIMPLE_BIN")
+    if alt != "":
+        return alt
+    "bin/simple"
+
+fn run_native(backend: text) -> text:
+    val mk = process_run("mktemp", ["-d"])
+    if mk[2] != 0:
+        return "mktemp failed: {mk[0]}{mk[1]}"
+    val dir = mk[0].trim()
+    val exe = "{dir}/main.bin"
+    val built = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", "SIMPLE_RUST_SEED_WARNING=0", compiler_binary(), "native-build", "--backend", backend, "--entry", FIXTURE, "--entry-closure", "--clean", "--cache-dir", "{dir}/cache", "-o", exe])
+    if built[2] != 0:
+        val msg = "build failed: {built[0]}{built[1]}"
+        process_run("rm", ["-rf", dir])
+        return msg
+    val ran = process_run(exe, [])
+    val out = if ran[2] != 0: "exit {ran[2]}: {ran[0]}{ran[1]}" else: ran[0]
+    process_run("rm", ["-rf", dir])
+    out
 
 describe "min and max on u64 values above i64::MAX (reproducer)":
-    it "returns the unsigned magnitude and keeps unsigned comparison":
-        val a: u64 = 18446744073709551615u64
-        val b: u64 = 10u64
-        expect("{min(a, b)}").to_equal("10")
-        expect("{max(a, b)}").to_equal("18446744073709551615")
-        expect(max(a, b) > b).to_equal(true)
-        expect(min(a, b) < a).to_equal(true)
-        expect("{a.min(b)}").to_equal("10")
-        expect("{a.max(b)}").to_equal("18446744073709551615")
+    it "returns unsigned magnitude in the interpreter":
+        val ran = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", compiler_binary(), "run", FIXTURE])
+        expect(ran[2]).to_equal(0)
+        expect(ran[0]).to_equal(EXPECTED)
+
+    it "returns unsigned magnitude with Cranelift native-build":
+        expect(run_native("cranelift")).to_equal(EXPECTED)
+
+    it "returns unsigned magnitude with LLVM native-build":
+        val out = run_native("llvm")
+        if out.contains("without the 'llvm' cargo feature"):
+            skip("min_max unsigned reproducer llvm", "seed built without the 'llvm' cargo feature")
+            return
+        expect(out).to_equal(EXPECTED)
