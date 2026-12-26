@@ -1,6 +1,5 @@
 /* Selfcheck for C runtime cast/conversion twins:
  *   rt_any_cast_float_checked
- *   rt_any_unbox_float_checked
  *   rt_char_to_string
  *   rt_any_cast_int_checked (nil, Option, char, enum, large float->u64)
  */

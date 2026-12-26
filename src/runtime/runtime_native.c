@@ -10538,8 +10538,6 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
                 target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
         exit(1);
     }
-<<<<<<< HEAD
-=======
     if (rt_core_is_special(value)) {
         uint64_t sp = rt_core_special_payload(value);
         if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
@@ -10559,7 +10557,6 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
         double f = rt_value_as_float(value);
         return f >= 0.0 ? (int64_t)(uint64_t)f : (int64_t)f;
     }
->>>>>>> 623522c9ddaa (fix(runtime): add C twins for rt_any_cast_float_checked, rt_any_unbox_float_checked, and rt_char_to_string)
     RtCoreString* s = rt_core_as_string(value);
     if (!s) return rt_any_to_int(value);
     if (spl_utf8_well_formed((const uint8_t*)s->data, (size_t)s->len) &&
