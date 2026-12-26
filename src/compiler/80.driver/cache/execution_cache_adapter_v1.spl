@@ -17,7 +17,7 @@ use std.io_runtime.{
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use compiler.common.cache_contract.file_ast_v1.{FileAstV1}
 use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{
-    SourceOriginMapV1, file_ast_rebind_origin_v1
+    SourceOriginMapV1, file_ast_rebind_origin_v1, file_ast_rebind_origin_verified_v1
 }
 use compiler.driver.cache.cas_store.{
     ResultManifest, cas_put, cas_get_bounded_v1, cas_blob_path,
@@ -247,12 +247,6 @@ fn _blob_present_but_corrupt_v1(root: text, digest: text) -> bool:
         case Some(_): false
         case None: true
 
-fn _find_pinned_file_bytes_v1(handle: PinnedSnapshotHandleV1, path: text) -> [u8]?:
-    for file in handle.snapshot.files:
-        if file.path == path:
-            return Some(file.bytes)
-    None
-
 fn _replay_status_reason_v1(status: CandidateReplayStatusV1) -> text:
     match status:
         case CandidateReplayStatusV1.Matched: "matched"
@@ -352,6 +346,9 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
 
     var source_authority = "caller_digest"
     var source_bytes_hashed: i64 = 0
+    var pinned_verified_hex = ""
+    var pinned_byte_len: i64 = -1
+    var unpinned_source_hashed = false
     val key_source_hex = match _normalize_sha256_hex_v1(request.key.source_digest):
         case Some(hex): hex
         case None:
@@ -401,12 +398,15 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
                         )
                     source_authority = "pinned_scv"
                     source_bytes_hashed = lookup.stats.source_bytes_hashed
+                    pinned_verified_hex = ref_hex
+                    pinned_byte_len = sref.byte_len
         case None:
             match request.source_bytes:
                 case Some(bytes):
                     val actual_hex = sha256_u8_hex(bytes)
                     source_bytes_hashed = bytes.len()
                     source_authority = "disk_bytes"
+                    unpinned_source_hashed = true
                     if actual_hex != key_source_hex:
                         return _miss_receipt_v1(
                             "none", source_authority, source_bytes_hashed, false, false,
@@ -511,7 +511,7 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
                         else:
                             "payload-blob-missing"
                         val fail_r = _miss_receipt_v1(
-                            "none", source_authority, source_bytes_hashed, true, true,
+                            "none", source_authority, source_bytes_hashed, false, false,
                             default_display_path, request.no_compile_guard, reason
                         )
                         if not have_best_miss:
@@ -528,34 +528,33 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
                             case None:
                                 return _miss_receipt_v1(
                                     hit_tier, source_authority, source_bytes_hashed,
-                                    true, true, default_display_path,
+                                    false, false, default_display_path,
                                     request.no_compile_guard, "origin-map-missing"
                                 )
-                        val ast_bytes = match request.source_bytes:
-                            case Some(b): b
-                            case None:
-                                match request.pinned_snapshot:
-                                    case Some(handle):
-                                        match _find_pinned_file_bytes_v1(handle, request.pinned_source_path):
-                                            case Some(pb): pb
-                                            case None:
-                                                return _miss_receipt_v1(
-                                                    hit_tier, source_authority, source_bytes_hashed,
-                                                    true, true, default_display_path,
-                                                    request.no_compile_guard, "origin-rebind-source-bytes-missing"
-                                                )
-                                    case None:
-                                        return _miss_receipt_v1(
-                                            hit_tier, source_authority, source_bytes_hashed,
-                                            true, true, default_display_path,
-                                            request.no_compile_guard, "origin-rebind-source-bytes-missing"
-                                        )
-                        match file_ast_rebind_origin_v1(ast, origin, ast_bytes):
+                        val rebind_res = if pinned_verified_hex != "" and pinned_byte_len >= 0:
+                            # Reuse the already-verified pinned SCV digest & byte_len without re-hashing.
+                            file_ast_rebind_origin_verified_v1(ast, origin, pinned_verified_hex, pinned_byte_len)
+                        else:
+                            match request.source_bytes:
+                                case Some(b):
+                                    if unpinned_source_hashed:
+                                        # Bytes were already hashed against key_source_hex above; avoid double-hash/double-count.
+                                        file_ast_rebind_origin_verified_v1(ast, origin, key_source_hex, b.len())
+                                    else:
+                                        source_bytes_hashed = source_bytes_hashed + b.len()
+                                        file_ast_rebind_origin_v1(ast, origin, b)
+                                case None:
+                                    Err("origin-rebind-source-bytes-missing")
+                        match rebind_res:
                             case Err(err):
+                                val err_reason = if err == "origin-rebind-source-bytes-missing":
+                                    err
+                                else:
+                                    "origin-rebind-failed:{err}"
                                 return _miss_receipt_v1(
                                     hit_tier, source_authority, source_bytes_hashed,
-                                    true, true, default_display_path,
-                                    request.no_compile_guard, "origin-rebind-failed:{err}"
+                                    false, false, default_display_path,
+                                    request.no_compile_guard, err_reason
                                 )
                             case Ok(view):
                                 rebound_path = view.origin.current_display_path
@@ -595,21 +594,22 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
                     payload_bytes: verified_payload.byte_len()
                 )
             case other_status:
-                val reason = match payload_opt:
+                val (reason, reuse_parse, reuse_sem) = match payload_opt:
                     case None:
                         match other_status:
                             case CandidateReplayStatusV1.PayloadTampered(_):
-                                if _blob_present_but_corrupt_v1(request.router.l2_root, variant.payload_sha256):
+                                val p_reason = if _blob_present_but_corrupt_v1(request.router.l2_root, variant.payload_sha256):
                                     "payload-blob-corrupt"
                                 else:
                                     "payload-blob-missing"
+                                (p_reason, false, false)
                             case _:
-                                _replay_status_reason_v1(other_status)
+                                (_replay_status_reason_v1(other_status), replay.reusable_parse, replay.reusable_semantic)
                     case Some(_):
-                        _replay_status_reason_v1(other_status)
+                        (_replay_status_reason_v1(other_status), replay.reusable_parse, replay.reusable_semantic)
                 val fail_r = _miss_receipt_v1(
                     "none", source_authority, source_bytes_hashed,
-                    replay.reusable_parse, replay.reusable_semantic,
+                    reuse_parse, reuse_sem,
                     default_display_path, request.no_compile_guard, reason
                 )
                 if not have_best_miss:

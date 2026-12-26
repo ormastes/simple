@@ -277,14 +277,87 @@ describe "execution_cache_adapter_v1":
             pinned_snapshot: Some(handle),
             pinned_source_path: "report.spl",
             source_bytes: None,
-            file_ast: None,
-            origin_map: None
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/b/report.spl",
+                current_working_dir: "/tmp/b"
+            ))
         ))
         expect(hit.hit).to_equal(true)
         expect(hit.tier).to_equal("l2")
         expect(hit.source_authority).to_equal("pinned_scv")
         expect(hit.source_bytes_hashed).to_equal(0)
+        expect(hit.rebound_display_path).to_equal("/tmp/b/report.spl")
         expect(hit.wrote_cache).to_equal(false)
+
+        # Failed AST rebind on pinned SCV hit reports reusable_parse/semantic == false.
+        val bad_ast = FileAstV1(
+            source_blob_digest: sha256_u8_hex(text_to_utf8_bytes("fn other(): 0\n")),
+            grammar_digest: "grammar-k4-v1",
+            compiler_owner_digest: "compiler-k4-v1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "pub-k4-v1",
+            semantic_read_set_digest: "sem-k4-v1"
+        )
+        val bad_rebind = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(bad_ast),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/b/report.spl",
+                current_working_dir: "/tmp/b"
+            ))
+        ))
+        expect(bad_rebind.hit).to_equal(false)
+        expect(bad_rebind.reusable_parse).to_equal(false)
+        expect(bad_rebind.reusable_semantic).to_equal(false)
+        expect(bad_rebind.reusable_executable).to_equal(false)
+        expect(bad_rebind.source_bytes_hashed).to_equal(0)
+        expect(bad_rebind.miss_reason).to_contain("origin-rebind-failed:")
+
+        # Missing origin_map on supplied file_ast also reports reusable_parse/semantic == false.
+        val missing_origin = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: None
+        ))
+        expect(missing_origin.hit).to_equal(false)
+        expect(missing_origin.reusable_parse).to_equal(false)
+        expect(missing_origin.reusable_semantic).to_equal(false)
+        expect(missing_origin.reusable_executable).to_equal(false)
+        expect(missing_origin.miss_reason).to_contain("origin-map-missing")
 
         val released = scv_release_pin_v1(handle)
         val fail_closed = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
@@ -453,6 +526,8 @@ describe "execution_cache_adapter_v1":
             origin_map: None
         ))
         expect(probe.hit).to_equal(false)
+        expect(probe.reusable_parse).to_equal(false)
+        expect(probe.reusable_semantic).to_equal(false)
         expect(probe.reusable_executable).to_equal(false)
         expect(probe.miss_reason).to_contain("payload-blob-corrupt")
         expect(probe.wrote_cache).to_equal(false)

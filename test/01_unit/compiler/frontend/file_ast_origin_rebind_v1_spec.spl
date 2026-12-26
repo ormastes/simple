@@ -18,7 +18,7 @@ use std.common.text_bytes.{text_to_utf8_bytes}
 use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
 use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{
     SourceOriginMapV1, ReboundDiagnosticSpanV1, ReboundFileAstViewV1,
-    file_ast_rebind_origin_v1, file_ast_resolve_node_span_v1
+    file_ast_rebind_origin_v1, file_ast_rebind_origin_verified_v1, file_ast_resolve_node_span_v1
 }
 
 fn _make_sample_ast(digest: text, source_len: i64) -> FileAstV1:
@@ -257,3 +257,32 @@ describe "file_ast_origin_rebind_v1":
         expect(match file_ast_resolve_node_span_v1(view, 1, bytes): case Err(e): e; case Ok(_): "ok").to_equal("node-index-out-of-bounds")
         expect(match file_ast_resolve_node_span_v1(view, 0, text_to_utf8_bytes("fn y(): 1\n")): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-mismatch")
         expect(match file_ast_resolve_node_span_v1(view, 0, text_to_utf8_bytes("short")): case Err(e): e; case Ok(_): "ok").to_equal("source-byte-length-mismatch")
+
+    it "rebinds using pre-verified digest without re-hashing and rejects invalid inputs":
+        val src = "fn p():\n  42\n"
+        val bytes = text_to_utf8_bytes(src)
+        val hex = sha256_u8_hex(bytes)
+        val ast = FileAstV1(
+            source_blob_digest: "sha256_" + hex,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: ["p"],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 10, source_end: 12, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        val origin = _origin_for("/tmp/verified/p.spl", "/tmp/verified")
+        val view = match file_ast_rebind_origin_verified_v1(ast, origin, hex, bytes.len()):
+            case Ok(v): v
+            case Err(e):
+                expect(e).to_equal("unexpected-verified-rebind-error")
+                return
+        expect(view.origin.current_display_path).to_equal("/tmp/verified/p.spl")
+        expect(view.source_byte_len).to_equal(bytes.len())
+
+        expect(match file_ast_rebind_origin_verified_v1(ast, origin, hex.upper(), bytes.len()): case Err(e): e; case Ok(_): "ok").to_equal("verified-source-digest-invalid")
+        expect(match file_ast_rebind_origin_verified_v1(ast, origin, sha256_u8_hex(text_to_utf8_bytes("other")), bytes.len()): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-mismatch")
+        expect(match file_ast_rebind_origin_verified_v1(ast, origin, hex, -1): case Err(e): e; case Ok(_): "ok").to_equal("source-byte-length-invalid")
+        expect(match file_ast_rebind_origin_verified_v1(ast, origin, hex, 11): case Err(e): e; case Ok(_): "ok").to_equal("ast-node-span-out-of-bounds")

@@ -71,6 +71,38 @@ fn _copy_origin_v1(origin: SourceOriginMapV1) -> SourceOriginMapV1:
         current_working_dir: origin.current_working_dir
     )
 
+pub fn file_ast_rebind_origin_verified_v1(
+    ast: FileAstV1,
+    origin: SourceOriginMapV1,
+    verified_source_digest: text,
+    source_byte_len: i64
+) -> Result<ReboundFileAstViewV1, text>:
+    if _origin_text_invalid_v1(origin.virtual_origin):
+        return Err("virtual-origin-empty-or-invalid")
+    if _origin_text_invalid_v1(origin.current_display_path):
+        return Err("current-display-path-empty-or-invalid")
+    if source_byte_len < 0:
+        return Err("source-byte-length-invalid")
+    val verified_hex = match _normalize_sha256_digest_strict_v1(verified_source_digest):
+        case Some(hex): hex
+        case None: return Err("verified-source-digest-invalid")
+    val ast_hex = match _normalize_sha256_digest_strict_v1(ast.source_blob_digest):
+        case Some(hex): hex
+        case None: return Err("source-blob-digest-invalid")
+    if ast_hex != verified_hex:
+        return Err("source-blob-digest-mismatch")
+    val node_count: i64 = ast.nodes.len()
+    if node_count == 0 or ast.root_node < 0 or ast.root_node >= node_count:
+        return Err("ast-root-out-of-range")
+    for node in ast.nodes:
+        if node.source_start < 0 or node.source_end < node.source_start or node.source_end > source_byte_len:
+            return Err("ast-node-span-out-of-bounds")
+    Ok(ReboundFileAstViewV1(
+        ast: ast,
+        origin: _copy_origin_v1(origin),
+        source_byte_len: source_byte_len
+    ))
+
 pub fn file_ast_rebind_origin_v1(
     ast: FileAstV1,
     origin: SourceOriginMapV1,
@@ -83,19 +115,9 @@ pub fn file_ast_rebind_origin_v1(
     val digest_check = _validate_source_digest_match_v1(ast.source_blob_digest, source_bytes)
     match digest_check:
         case Err(reason): return Err(reason)
-        case Ok(_): pass_do_nothing
-    val source_len: i64 = source_bytes.len()
-    val node_count: i64 = ast.nodes.len()
-    if node_count == 0 or ast.root_node < 0 or ast.root_node >= node_count:
-        return Err("ast-root-out-of-range")
-    for node in ast.nodes:
-        if node.source_start < 0 or node.source_end < node.source_start or node.source_end > source_len:
-            return Err("ast-node-span-out-of-bounds")
-    Ok(ReboundFileAstViewV1(
-        ast: ast,
-        origin: _copy_origin_v1(origin),
-        source_byte_len: source_len
-    ))
+        case Ok(actual_hex):
+            val source_len: i64 = source_bytes.len()
+            file_ast_rebind_origin_verified_v1(ast, origin, actual_hex, source_len)
 
 pub fn file_ast_resolve_node_span_v1(
     view: ReboundFileAstViewV1,
@@ -139,4 +161,4 @@ pub fn file_ast_resolve_node_span_v1(
     ))
 
 export SourceOriginMapV1, ReboundDiagnosticSpanV1, ReboundFileAstViewV1
-export file_ast_rebind_origin_v1, file_ast_resolve_node_span_v1
+export file_ast_rebind_origin_v1, file_ast_rebind_origin_verified_v1, file_ast_resolve_node_span_v1
