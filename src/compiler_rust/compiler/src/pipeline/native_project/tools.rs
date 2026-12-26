@@ -31,27 +31,19 @@ pub(crate) struct StaleRuntimeArchive {
     pub(crate) newest_source_modified: std::time::SystemTime,
 }
 
-/// Compare `archive`'s mtime against the newest mtime among every
-/// `src/runtime/*.c` and `*.h` file. Returns `Some` (naming the offending
-/// source) when the archive predates a runtime source file it should have
-/// been rebuilt from -- i.e. the archive is stale. Returns `None` when the
-/// archive is at least as new as every source file, or when either mtime is
-/// unreadable (fail-open only on I/O errors, not on staleness itself).
-fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
+/// Compare `archive`'s mtime against the newest mtime among every `.c` and `.h`
+/// file under `runtime_root` (recursively) plus `CORE_C_OUTSIDE_HEADERS`.
+/// Returns `Some` (naming the offending source) when the archive predates a
+/// runtime source file it should have been rebuilt from -- i.e. the archive is
+/// stale. Returns `None` when the archive is at least as new as every readable
+/// source file, or when the archive mtime or runtime directory is unreadable
+/// (fail-open only on I/O errors, not on staleness itself).
+fn stale_runtime_source_in_root(archive: &Path, runtime_root: &Path) -> Option<StaleRuntimeArchive> {
     let archive_modified = archive.metadata().and_then(|meta| meta.modified()).ok()?;
-    let runtime_root = find_core_c_runtime_source_root()?;
-    let entries = std::fs::read_dir(&runtime_root).ok()?;
+    let files = collect_core_c_runtime_tree_files(runtime_root)?;
 
     let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_source = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == "c" || ext == "h");
-        if !is_source {
-            continue;
-        }
+    for (_name, path) in files {
         let Ok(modified) = path.metadata().and_then(|meta| meta.modified()) else {
             continue;
         };
@@ -70,6 +62,39 @@ fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
     } else {
         None
     }
+}
+
+fn stale_runtime_source(archive: &Path) -> Option<StaleRuntimeArchive> {
+    let runtime_root = find_core_c_runtime_source_root()?;
+    stale_runtime_source_in_root(archive, &runtime_root)
+}
+
+fn runtime_archive_fingerprint_path(archive: &Path) -> PathBuf {
+    let mut path = archive.as_os_str().to_os_string();
+    path.push(".inputs.fingerprint");
+    PathBuf::from(path)
+}
+
+/// Compare the tree digest recorded in `<archive>.inputs.fingerprint` against
+/// the live `runtime_tree_fingerprint(runtime_root)`. Returns
+/// `Some((recorded_tree, current_tree))` when they differ; returns `None` when
+/// the sidecar is unreadable/absent (defer to mtime check), malformed, or
+/// matches the current tree.
+fn stale_runtime_fingerprint_in_root(archive: &Path, runtime_root: &Path) -> Option<(String, String)> {
+    let content = std::fs::read_to_string(runtime_archive_fingerprint_path(archive)).ok()?;
+    let first_field = content.trim().split(';').next()?;
+    let (_, stored_tree) = first_field.split_once('-')?;
+    let current_tree = runtime_tree_fingerprint(runtime_root)?;
+    if stored_tree != current_tree {
+        Some((stored_tree.to_string(), current_tree))
+    } else {
+        None
+    }
+}
+
+fn stale_runtime_fingerprint(archive: &Path) -> Option<(String, String)> {
+    let runtime_root = find_core_c_runtime_source_root()?;
+    stale_runtime_fingerprint_in_root(archive, &runtime_root)
 }
 
 pub(crate) fn runtime_inputs_fingerprint(runtime_root: &Path, inputs: &[&str]) -> Option<String> {
@@ -108,12 +133,9 @@ const CORE_C_OUTSIDE_HEADERS: [&str; 2] = [
     "../compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h",
 ];
 
-/// Digest of every `.c` and `.h` file below `runtime_root`, plus the headers
-/// outside it. The listed inputs name what is compiled; what those sources
-/// include is not listed, so this is part of `runtime_inputs_fingerprint`.
-/// A file that cannot be read (an editor's dangling lock link, a file removed
-/// during the walk) is hashed as missing: listed inputs fail in the caller.
-fn runtime_tree_fingerprint(runtime_root: &Path) -> Option<String> {
+/// Collect every `.c` and `.h` file recursively below `runtime_root` plus
+/// `CORE_C_OUTSIDE_HEADERS`, sorted deterministically by relative name.
+fn collect_core_c_runtime_tree_files(runtime_root: &Path) -> Option<Vec<(String, PathBuf)>> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut pending = vec![(String::new(), runtime_root.to_path_buf())];
     while let Some((prefix, dir)) = pending.pop() {
@@ -130,8 +152,22 @@ fn runtime_tree_fingerprint(runtime_root: &Path) -> Option<String> {
             }
         }
     }
-    files.extend(CORE_C_OUTSIDE_HEADERS.iter().map(|header| (header.to_string(), runtime_root.join(header))));
+    files.extend(
+        CORE_C_OUTSIDE_HEADERS
+            .iter()
+            .map(|header| (header.to_string(), runtime_root.join(header))),
+    );
     files.sort();
+    Some(files)
+}
+
+/// Digest of every `.c` and `.h` file below `runtime_root`, plus the headers
+/// outside it. The listed inputs name what is compiled; what those sources
+/// include is not listed, so this is part of `runtime_inputs_fingerprint`.
+/// A file that cannot be read (an editor's dangling lock link, a file removed
+/// during the walk) is hashed as missing: listed inputs fail in the caller.
+fn runtime_tree_fingerprint(runtime_root: &Path) -> Option<String> {
+    let files = collect_core_c_runtime_tree_files(runtime_root)?;
 
     // FNV-1a over eight bytes at a time (the tree is 14 MB, hashed on each
     // build). A multiplication carries a difference only to higher bits, so
@@ -1509,11 +1545,148 @@ pub(crate) fn find_simple_core_runtime_library() -> Option<PathBuf> {
                 );
                 continue;
             }
+            if let Some((recorded, current)) = stale_runtime_fingerprint(&path) {
+                eprintln!(
+                    "error: runtime archive fingerprint is STALE: {} recorded tree {recorded}, current tree {current}. \
+                     Rebuild the simple-core runtime archive before linking -- refusing to link a stale archive.",
+                    path.display(),
+                );
+                continue;
+            }
             return Some(path);
         }
     }
 
     None
+}
+
+#[cfg(test)]
+mod stale_runtime_tests {
+    use super::{
+        runtime_archive_fingerprint_path, runtime_tree_fingerprint, stale_runtime_fingerprint_in_root,
+        stale_runtime_source_in_root,
+    };
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn write_with_mtime(path: &Path, contents: &[u8], mtime: SystemTime) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_top_level_header_and_c_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        let header = runtime_root.join("top.h");
+        write_with_mtime(&header, b"int h;\n", new);
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer top-level .h must be stale");
+        assert_eq!(stale.newest_source, header);
+
+        write_with_mtime(&header, b"int h;\n", old);
+        let source = runtime_root.join("top.c");
+        write_with_mtime(&source, b"int c;\n", new);
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer top-level .c must be stale");
+        assert_eq!(stale.newest_source, source);
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_nested_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        let nested = runtime_root.join("platform/sub.h");
+        write_with_mtime(&nested, b"int sub;\n", new);
+
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer nested header must be stale");
+        assert_eq!(stale.newest_source, nested);
+    }
+
+    #[test]
+    fn stale_runtime_source_detects_newer_outside_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&archive, b"archive", old);
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        let outside = temp
+            .path()
+            .join("src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h");
+        write_with_mtime(&outside, b"struct abi_v1;\n", new);
+
+        let stale = stale_runtime_source_in_root(&archive, &runtime_root).expect("newer outside header must be stale");
+        assert_eq!(stale.newest_source.file_name(), outside.file_name());
+        assert_eq!(
+            std::fs::canonicalize(&stale.newest_source).unwrap(),
+            std::fs::canonicalize(&outside).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_runtime_fingerprint_matches_older_sources_returns_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        write_with_mtime(&archive, b"archive", new);
+        let tree = runtime_tree_fingerprint(&runtime_root).unwrap();
+        std::fs::write(
+            runtime_archive_fingerprint_path(&archive),
+            format!("0123456789abcdef-{tree};no_rust_array_packing=true;vector_pin=none"),
+        )
+        .unwrap();
+
+        assert!(stale_runtime_source_in_root(&archive, &runtime_root).is_none());
+        assert!(stale_runtime_fingerprint_in_root(&archive, &runtime_root).is_none());
+    }
+
+    #[test]
+    fn stale_runtime_fingerprint_mismatches_older_sources_returns_some() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src/runtime");
+        let archive = temp.path().join("libsimple_runtime.a");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let new = SystemTime::now() - Duration::from_secs(10);
+
+        write_with_mtime(&runtime_root.join("top.c"), b"int c;\n", old);
+        write_with_mtime(&archive, b"archive", new);
+        let current = runtime_tree_fingerprint(&runtime_root).unwrap();
+        std::fs::write(
+            runtime_archive_fingerprint_path(&archive),
+            "0123456789abcdef-deadbeefdeadbeef;no_rust_array_packing=true;vector_pin=none",
+        )
+        .unwrap();
+
+        assert!(stale_runtime_source_in_root(&archive, &runtime_root).is_none());
+        assert_eq!(
+            stale_runtime_fingerprint_in_root(&archive, &runtime_root),
+            Some(("deadbeefdeadbeef".to_string(), current))
+        );
+    }
 }
 
 /// Spell a path for an external tool's argv. The native-build cache root is
