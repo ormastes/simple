@@ -24,10 +24,10 @@
 
 | Tracker | Baseline | Final (`release/1.0.0`) | Delta |
 |---|---|---|---|
-| **In-scope Bugs (`131`)** | `53 open`, `78 verification_pending`, `0 blocked`, `0 closed` | **`0 open`**, **`75 closed`**, **`36 verification_pending`**, **`20 blocked`** | `-53 open`, `+75 closed`, `-42 VP`, `+20 blocked` |
+| **In-scope Bugs (`131`)** | `53 open`, `78 verification_pending`, `0 blocked`, `0 closed` | **`0 open`**, **`75 closed` + `1 fixed`**, **`35 verification_pending`**, **`20 blocked`** | `-53 open`, `+75 closed`, `+1 fixed`, `-43 VP`, `+20 blocked` |
 | **In-scope TODOs (`34`)** | `28 open`, `3 verification_pending`, `3 blocked`, `0 closed` | **`0 open`**, **`1 closed`**, **`5 verification_pending`**, **`28 blocked`** | `-28 open`, `+1 closed`, `+2 VP`, `+25 blocked` |
 
-> Note: `closed` bugs include `17` already fixed upstream in `ormastes/simple-os` and verified/closed locally with CU-015 + Tracking v2 §9 evidence; `1` TODO (`1402`) closed after O6 PR `#21167` closed its linked bug and verified `test_fw.spl` 1336/1336 PASS.
+> Note: `closed` bugs include `17` already fixed upstream in `ormastes/simple-os` and verified/closed locally with CU-015 + Tracking v2 §9 evidence; `1` bug (`simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23`, P1) transitioned `verification_pending` -> `fixed` in Wave 6 PR `#21297` after live pure-Simple Stage-4 `rc.85` `native-build --backend llvm` + QEMU x86_64 OVMF/Limine boot (`QEMU_EXIT=7`, `PROBE PASS option match`); `1` TODO (`1402`) closed after O6 PR `#21167`.
 
 ## Execution Waves & Parallel Lanes (Final Ledger)
 
@@ -49,7 +49,11 @@
 | 3 | VP-Close | `V5-compiler-linker-ci` | `#21208` | Compiler/backend/linker/CLI/CI/lib/HW VP bugs (22/22: 3 closed, 2 blocked HW, 17 VP) | done |
 | 3 | VP-Close | `V6-qemu-todo-verify` | final W5 PR | Live QEMU & host verification of 27 TODOs on `thor` (`/tmp/sq-receipts/V6-qemu-todo-verify.json`) | done |
 | 4 | Residual | `W4-quickwins` | `#21201` | Added 8 remaining weak `rt_jit_*` stubs (`todo:585`, 22/22 PASS); verified `todo:1190` live (245s PASS), `todo:1444`, `todo:1260`, `syscall_shim_fd_owner_spec` 7/7 PASS | done |
-| 5 | Closeout | `W5-final-sync` | `work/rel100-sq-final-todo-plan-20261226` | Closed `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25`, annotated `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24`, consolidated all 34 TODOs (`0 open`), updated this ledger | done |
+| 5 | Closeout | `W5-final-sync` | `#21210` | Closed `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25`, annotated `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24`, consolidated all 34 TODOs (`0 open`), updated this ledger | done |
+| 6 | Stage-4 Sweep | `W6-A-stage4` | `#21301` | Provisioned pure-Simple Stage-4 `rc.85` + `tools-rc.84.2` in `/tmp/sq2-rc-bin`; re-verified 10 VP bugs + 6 TODO probes (`starfive_check` `OK` 44.8s, multi-file `simple check` `OK` 40.4s, `todo:1246` 6/6 PASS, `todo:1397` OK) | done |
+| 6 | Kernel Fixes | `W6-B-kernel` | `#21297` | **Fixed P1 `simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23`** (ownership-safe `rt_string_free` + `rt_value_to_string` copy, ASan+UBSan PASS, Stage-4 `rc.85` `native-build --backend llvm` EXIT=0, QEMU x86_64 OVMF/Limine `QEMU_EXIT=7` `PROBE PASS option match`); added `syscall_records_probe_entry.spl` (PR `#341` already at `fcf254b4512`); annotated open-flag honesty Stage-4 results | done |
+| 6 | TODOs & Specs | `W6-C-todos` | `#21296` | Wired all 11 missing `REQ/NFR-EVS` IDs for `todo:1471` (`0 missing / 31 declared`); verified `todo:1244` regression spec 4/4 PASS on Stage-4 `rc.85` and recorded owner-decision/CI blockers; probed `host_compositor_entry_spec` and `blk_property_runner_syntax` | done |
+| 6 | Sync | `W6-Sync` | `work/rel100-sq6-sync-20261226` | Appended Wave 6 receipts & updated blockers in `todo_db.sdn`; updated live bug/TODO totals and Wave 6 PR ledger | done |
 
 ## Remaining External Blockers (Summary)
 
