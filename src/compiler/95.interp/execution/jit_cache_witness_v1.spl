@@ -219,3 +219,260 @@ export jit_engine_name_v1, jit_ir_proof_name_v1, jit_admission_status_name_v1
 export jit_witness_matches_v1, jit_admit_promotion_v1
 export jit_ledger_advance_v1, jit_ledger_retire_v1
 export jit_receipt_validate_v1, jit_receipt_render_sdn_v1
+
+pub struct EntryDescriptorV1:
+    entry_role: text
+    symbol_name: text
+    section_name: text
+    section_offset: i64
+    bounded_extent: i64
+    section_size: i64
+    signature_digest: text
+    calling_convention: text
+    invocation_abi: text
+    init_symbols: [text]
+    offset_zero_proven: bool
+
+pub struct JitPersistentArtifactWitnessV2:
+    action_digest: text
+    mir_identity: text
+    function_id: text
+    specialization_key: text
+    dependency_digest: text
+    provider_build: text
+    target_triple: text
+    abi_hash: text
+    cpu_features: [text]
+    guard_schema: text
+    payload_sha256: text
+    opt_tier: JitEngineKindV1
+    proof_kind: JitIrProofKindV1
+    entry: EntryDescriptorV1
+
+pub enum ExecutionFailurePhaseV1:
+    None
+    PreEntry
+    PostEntry
+
+pub struct ExecutionCacheReceiptV1:
+    requested: text
+    actual: text
+    artifact: text
+    tier: text
+    source_authority: text
+    source_bytes_hashed: i64
+    dependency_replay: text
+    payload_verified: bool
+    parser_calls: i64
+    lowering_calls: i64
+    codegen_calls: i64
+    entry_calls: i64
+    entry_returned: bool
+    fallback: bool
+    failure_phase: ExecutionFailurePhaseV1
+
+pub fn jit_entry_descriptor_validate_v1(
+    desc: EntryDescriptorV1
+) -> Result<EntryDescriptorV1, text>:
+    if desc.entry_role.trim() == "":
+        return Err("entry descriptor requires non-empty entry_role")
+    if desc.symbol_name.trim() == "":
+        return Err("entry descriptor requires non-empty symbol_name")
+    if desc.section_name.trim() == "":
+        return Err("entry descriptor requires non-empty section_name")
+    if desc.signature_digest.trim() == "":
+        return Err("entry descriptor requires non-empty signature_digest")
+    if desc.calling_convention.trim() == "":
+        return Err("entry descriptor requires non-empty calling_convention")
+    if desc.invocation_abi.trim() == "":
+        return Err("entry descriptor requires non-empty invocation_abi")
+    if desc.section_offset < 0:
+        return Err("entry descriptor section_offset must be non-negative")
+    if desc.bounded_extent <= 0:
+        return Err("entry descriptor bounded_extent must be positive")
+    if desc.section_size <= 0:
+        return Err("entry descriptor section_size must be positive")
+    if desc.section_offset > desc.section_size or desc.bounded_extent > desc.section_size - desc.section_offset:
+        return Err("entry descriptor range exceeds section bounds")
+    if desc.section_offset == 0 and not desc.offset_zero_proven:
+        return Err("entry descriptor offset 0 requires offset_zero_proven")
+    Ok(desc)
+
+fn _text_lists_equal_v1(left: [text], right: [text]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+fn _entry_descriptors_equal_v1(
+    left: EntryDescriptorV1,
+    right: EntryDescriptorV1
+) -> bool:
+    if left.entry_role != right.entry_role:
+        return false
+    if left.symbol_name != right.symbol_name:
+        return false
+    if left.section_name != right.section_name:
+        return false
+    if left.section_offset != right.section_offset:
+        return false
+    if left.bounded_extent != right.bounded_extent:
+        return false
+    if left.section_size != right.section_size:
+        return false
+    if left.signature_digest != right.signature_digest:
+        return false
+    if left.calling_convention != right.calling_convention:
+        return false
+    if left.invocation_abi != right.invocation_abi:
+        return false
+    if left.offset_zero_proven != right.offset_zero_proven:
+        return false
+    _text_lists_equal_v1(left.init_symbols, right.init_symbols)
+
+fn _persistent_witness_fields_populated_v2(
+    w: JitPersistentArtifactWitnessV2
+) -> bool:
+    if w.action_digest.trim() == "":
+        return false
+    if w.mir_identity.trim() == "":
+        return false
+    if w.function_id.trim() == "":
+        return false
+    if w.specialization_key.trim() == "":
+        return false
+    if w.dependency_digest.trim() == "":
+        return false
+    if w.provider_build.trim() == "":
+        return false
+    if w.target_triple.trim() == "":
+        return false
+    if w.abi_hash.trim() == "":
+        return false
+    if w.guard_schema.trim() == "":
+        return false
+    true
+
+fn _cpu_features_subset_v1(required: [text], host_features: [text]) -> bool:
+    for req in required:
+        if req.trim() == "":
+            return false
+        var found = false
+        for avail in host_features:
+            if avail == req:
+                found = true
+                break
+        if not found:
+            return false
+    true
+
+pub fn jit_persistent_witness_admit_v2(
+    expected: JitPersistentArtifactWitnessV2,
+    cached: JitPersistentArtifactWitnessV2,
+    host_cpu_features: [text],
+    actual_payload_sha256: text
+) -> Result<JitAdmissionStatusV1, text>:
+    if expected.proof_kind != JitIrProofKindV1.TypedMirVerified or cached.proof_kind != JitIrProofKindV1.TypedMirVerified:
+        return Err("rejected_invalid_proof")
+    jit_entry_descriptor_validate_v1(cached.entry)?
+    if not _persistent_witness_fields_populated_v2(expected):
+        return Err("rejected_witness_mismatch: expected witness has empty identity field")
+    if not _persistent_witness_fields_populated_v2(cached):
+        return Err("rejected_witness_mismatch: cached witness has empty identity field")
+    if expected.action_digest != cached.action_digest:
+        return Err("rejected_witness_mismatch: action_digest mismatch")
+    if expected.mir_identity != cached.mir_identity:
+        return Err("rejected_witness_mismatch: mir_identity mismatch")
+    if expected.function_id != cached.function_id:
+        return Err("rejected_witness_mismatch: function_id mismatch")
+    if expected.specialization_key != cached.specialization_key:
+        return Err("rejected_witness_mismatch: specialization_key mismatch")
+    if expected.dependency_digest != cached.dependency_digest:
+        return Err("rejected_witness_mismatch: dependency_digest mismatch")
+    if expected.provider_build != cached.provider_build:
+        return Err("rejected_witness_mismatch: provider_build mismatch")
+    if expected.target_triple != cached.target_triple:
+        return Err("rejected_witness_mismatch: target_triple mismatch")
+    if expected.abi_hash != cached.abi_hash:
+        return Err("rejected_witness_mismatch: abi_hash mismatch")
+    if expected.guard_schema != cached.guard_schema:
+        return Err("rejected_witness_mismatch: guard_schema mismatch")
+    if expected.opt_tier != cached.opt_tier:
+        return Err("rejected_witness_mismatch: opt_tier mismatch")
+    if not _entry_descriptors_equal_v1(expected.entry, cached.entry):
+        return Err("rejected_witness_mismatch: entry descriptor mismatch")
+    if not _cpu_features_subset_v1(cached.cpu_features, host_cpu_features):
+        return Err("rejected_witness_mismatch: missing required host cpu feature")
+    if cached.payload_sha256.trim() == "" or actual_payload_sha256.trim() == "":
+        return Err("rejected_witness_mismatch: empty payload_sha256")
+    if expected.payload_sha256.trim() != "" and expected.payload_sha256 != cached.payload_sha256:
+        return Err("rejected_witness_mismatch: expected payload_sha256 mismatch")
+    if cached.payload_sha256 != actual_payload_sha256:
+        return Err("rejected_witness_mismatch: payload_sha256 mismatch")
+    Ok(JitAdmissionStatusV1.Admitted)
+
+pub fn execution_failure_phase_name_v1(phase: ExecutionFailurePhaseV1) -> text:
+    match phase:
+        case ExecutionFailurePhaseV1.None: "none"
+        case ExecutionFailurePhaseV1.PreEntry: "pre_entry"
+        case ExecutionFailurePhaseV1.PostEntry: "post_entry"
+
+pub fn execution_cache_receipt_validate_v1(
+    receipt: ExecutionCacheReceiptV1,
+    no_compile_guard: bool
+) -> Result<ExecutionCacheReceiptV1, text>:
+    if receipt.source_bytes_hashed < 0:
+        return Err("execution cache receipt source_bytes_hashed must be non-negative")
+    if receipt.parser_calls < 0:
+        return Err("execution cache receipt parser_calls must be non-negative")
+    if receipt.lowering_calls < 0:
+        return Err("execution cache receipt lowering_calls must be non-negative")
+    if receipt.codegen_calls < 0:
+        return Err("execution cache receipt codegen_calls must be non-negative")
+    if receipt.entry_calls < 0:
+        return Err("execution cache receipt entry_calls must be non-negative")
+    if receipt.fallback:
+        if receipt.failure_phase == ExecutionFailurePhaseV1.PostEntry:
+            return Err("execution cache receipt cannot fall back after PostEntry failure")
+        if receipt.entry_calls > 0:
+            return Err("execution cache receipt cannot fall back after entry_calls > 0")
+    if (receipt.actual == "jit" or receipt.actual == "native") and not receipt.fallback:
+        if receipt.codegen_calls > 0:
+            return Err("execution cache receipt cannot claim jit/native cache hit with codegen_calls > 0")
+        if not receipt.payload_verified:
+            return Err("execution cache receipt cannot claim jit/native cache hit without payload_verified")
+        if receipt.entry_calls == 0:
+            return Err("execution cache receipt cannot claim jit/native cache hit with entry_calls == 0")
+    if no_compile_guard:
+        if receipt.parser_calls > 0 or receipt.lowering_calls > 0 or receipt.codegen_calls > 0:
+            return Err("execution cache receipt violated no_compile_guard")
+    Ok(receipt)
+
+pub fn execution_cache_receipt_render_sdn_v1(receipt: ExecutionCacheReceiptV1) -> text:
+    var out = "execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, entry_calls, entry_returned, fallback, failure_phase|\n"
+    out = out + "    " + _jit_sdn_quote(receipt.requested) + ", "
+    out = out + _jit_sdn_quote(receipt.actual) + ", "
+    out = out + _jit_sdn_quote(receipt.artifact) + ", "
+    out = out + _jit_sdn_quote(receipt.tier) + ", "
+    out = out + _jit_sdn_quote(receipt.source_authority) + ", "
+    out = out + "{receipt.source_bytes_hashed}, "
+    out = out + _jit_sdn_quote(receipt.dependency_replay) + ", "
+    out = out + "{receipt.payload_verified}, "
+    out = out + "{receipt.parser_calls}, "
+    out = out + "{receipt.lowering_calls}, "
+    out = out + "{receipt.codegen_calls}, "
+    out = out + "{receipt.entry_calls}, "
+    out = out + "{receipt.entry_returned}, "
+    out = out + "{receipt.fallback}, "
+    out = out + _jit_sdn_quote(execution_failure_phase_name_v1(receipt.failure_phase)) + "\n"
+    out
+
+export EntryDescriptorV1, jit_entry_descriptor_validate_v1
+export JitPersistentArtifactWitnessV2, jit_persistent_witness_admit_v2
+export ExecutionFailurePhaseV1, ExecutionCacheReceiptV1
+export execution_failure_phase_name_v1
+export execution_cache_receipt_validate_v1, execution_cache_receipt_render_sdn_v1
