@@ -57,7 +57,7 @@ EOF
 }
 
 sdn_field() {
-  sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1 | tr -d '\r'
+  sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
 }
 
 derive_version() {
@@ -569,51 +569,79 @@ write_manifest() {
       _spk_sha=$(verify_spk_pair "$_spk" || true)
       _inv=$(find_sdk_inventory "$_spk" "${_sdk_dir:-}" "$_p" "$_tmp" || true)
       if [ -n "$_inv" ] && [ -f "$_inv" ]; then
-        _inv_phase=$(sdn_field "$_inv" phase)
-        _inv_rt=$(sdn_field "$_inv" runtime_abi)
-        _inv_std=$(sdn_field "$_inv" stdlib_id)
-        _inv_prod=$(sdn_field "$_inv" producer_digest)
-        _cap_compiler=$(sdn_field "$_inv" cap_compiler)
-        _cap_interp=$(sdn_field "$_inv" cap_interpreter)
-        _cap_loader=$(sdn_field "$_inv" cap_loader)
-        _cap_rt_stdlib=$(sdn_field "$_inv" cap_runtime_stdlib)
-        _cap_build_runner=$(sdn_field "$_inv" cap_build_runner)
-        _cap_test_runner=$(sdn_field "$_inv" cap_test_runner)
-        _cap_spm=$(sdn_field "$_inv" cap_spm)
-        _cap_scv_local=$(sdn_field "$_inv" cap_scv_local)
-        _cap_cfld=$(sdn_field "$_inv" cap_check_fmt_lint_doc)
-        _cap_doctor=$(sdn_field "$_inv" cap_doctor)
-        [ -n "$_inv_phase" ] && _phase="$_inv_phase"
-        [ -n "$_inv_rt" ] && _rt_abi="$_inv_rt"
-        [ -n "$_inv_std" ] && _stdlib_id="$_inv_std"
-        [ -n "$_inv_prod" ] && _prod_dig="$_inv_prod"
+        _inv_version=$(sdn_field "$_inv" version)
+        _inv_profile=$(sdn_field "$_inv" profile)
+        _inv_platform=$(sdn_field "$_inv" platform)
+        _inv_abi=$(sdn_field "$_inv" abi)
+        _inv_variant=$(sdn_field "$_inv" variant)
+        _inv_meta_ok=1
+        if [ -z "$_inv_version" ] || [ "$_inv_version" != "$_version" ]; then
+          echo "write-downloads-manifest: refusing to qualify $_p: inventory version '${_inv_version:-empty}' != manifest version '$_version' ($_inv)" >&2
+          _inv_meta_ok=0
+        fi
+        if [ -n "$_inv_profile" ] && [ "$_inv_profile" != "sdk" ]; then
+          echo "write-downloads-manifest: refusing to qualify $_p: inventory profile '$_inv_profile' != 'sdk' ($_inv)" >&2
+          _inv_meta_ok=0
+        fi
+        if [ -n "$_inv_platform" ] && [ "$_inv_platform" != "$_p" ]; then
+          echo "write-downloads-manifest: refusing to qualify $_p: inventory platform '$_inv_platform' != '$_p' ($_inv)" >&2
+          _inv_meta_ok=0
+        fi
+        if [ -n "$_inv_abi" ] && [ "$_inv_abi" != "$_abi" ]; then
+          echo "write-downloads-manifest: refusing to qualify $_p: inventory abi '$_inv_abi' != '$_abi' ($_inv)" >&2
+          _inv_meta_ok=0
+        fi
+        if [ -n "$_inv_variant" ] && [ "$_inv_variant" != "$_variant" ]; then
+          echo "write-downloads-manifest: refusing to qualify $_p: inventory variant '$_inv_variant' != '$_variant' ($_inv)" >&2
+          _inv_meta_ok=0
+        fi
 
-        _caps_ok=1
-        case "$(printf '%s' "$_phase" | tr 'A-Z' 'a-z')" in
-          ''|none|0|*seed*) _caps_ok=0 ;;
-        esac
-        for _cv in "$_cap_compiler" "$_cap_interp" "$_cap_loader" "$_cap_rt_stdlib" \
-                   "$_cap_build_runner" "$_cap_test_runner" "$_cap_spm" \
-                   "$_cap_scv_local" "$_cap_cfld" "$_cap_doctor"; do
-          if [ -z "$_cv" ] || [ "$_cv" = "none" ] || [ "$_cv" = "missing" ]; then
-            _caps_ok=0
-          fi
-        done
+        if [ "$_inv_meta_ok" -eq 1 ]; then
+          _inv_phase=$(sdn_field "$_inv" phase)
+          _inv_rt=$(sdn_field "$_inv" runtime_abi)
+          _inv_std=$(sdn_field "$_inv" stdlib_id)
+          _inv_prod=$(sdn_field "$_inv" producer_digest)
+          _cap_compiler=$(sdn_field "$_inv" cap_compiler)
+          _cap_interp=$(sdn_field "$_inv" cap_interpreter)
+          _cap_loader=$(sdn_field "$_inv" cap_loader)
+          _cap_rt_stdlib=$(sdn_field "$_inv" cap_runtime_stdlib)
+          _cap_build_runner=$(sdn_field "$_inv" cap_build_runner)
+          _cap_test_runner=$(sdn_field "$_inv" cap_test_runner)
+          _cap_spm=$(sdn_field "$_inv" cap_spm)
+          _cap_scv_local=$(sdn_field "$_inv" cap_scv_local)
+          _cap_cfld=$(sdn_field "$_inv" cap_check_fmt_lint_doc)
+          _cap_doctor=$(sdn_field "$_inv" cap_doctor)
+          [ -n "$_inv_phase" ] && _phase="$_inv_phase"
+          [ -n "$_inv_rt" ] && _rt_abi="$_inv_rt"
+          [ -n "$_inv_std" ] && _stdlib_id="$_inv_std"
+          [ -n "$_inv_prod" ] && _prod_dig="$_inv_prod"
 
-        if [ -n "$_spk_sha" ] && [ "$_caps_ok" -eq 1 ] && [ -n "$_rcp_files" ]; then
-          _matched_rcp="$_tmp/matched_${_p}.sdn"
-          # shellcheck disable=SC2086
-          if extract_matching_receipts "$_spk_sha" "$_p" "$_abi" "$_source_revision" "$_matched_rcp" $_rcp_files; then
-            _row_state="qualified"
-            _asset_name=$(basename -- "$_spk")
-            _asset_url="https://github.com/ormastes/simple/releases/download/${_release_tag}/${_asset_name}"
-            _byte_len=$(host_stat_size "$_spk")
-            _sha256="$_spk_sha"
-            _qual_ref="https://github.com/ormastes/simple/releases/tag/${_release_tag}"
-            cat "$_matched_rcp" >> "$_sdk_receipts"
-            _sdk_qualified=$((_sdk_qualified + 1))
-            [ "$_tier" = "stable" ] && _sdk_stable_qualified=$((_sdk_stable_qualified + 1))
-            cat >> "$_index_entries" <<EOF
+          _caps_ok=1
+          case "$(printf '%s' "$_phase" | tr 'A-Z' 'a-z')" in
+            ''|none|0|*seed*) _caps_ok=0 ;;
+          esac
+          for _cv in "$_cap_compiler" "$_cap_interp" "$_cap_loader" "$_cap_rt_stdlib" \
+                     "$_cap_build_runner" "$_cap_test_runner" "$_cap_spm" \
+                     "$_cap_scv_local" "$_cap_cfld" "$_cap_doctor"; do
+            if [ -z "$_cv" ] || [ "$_cv" = "none" ] || [ "$_cv" = "missing" ]; then
+              _caps_ok=0
+            fi
+          done
+
+          if [ -n "$_spk_sha" ] && [ "$_caps_ok" -eq 1 ] && [ -n "$_rcp_files" ]; then
+            _matched_rcp="$_tmp/matched_${_p}.sdn"
+            # shellcheck disable=SC2086
+            if extract_matching_receipts "$_spk_sha" "$_p" "$_abi" "$_source_revision" "$_matched_rcp" $_rcp_files; then
+              _row_state="qualified"
+              _asset_name=$(basename -- "$_spk")
+              _asset_url="https://github.com/ormastes/simple/releases/download/${_release_tag}/${_asset_name}"
+              _byte_len=$(host_stat_size "$_spk")
+              _sha256="$_spk_sha"
+              _qual_ref="https://github.com/ormastes/simple/releases/tag/${_release_tag}"
+              cat "$_matched_rcp" >> "$_sdk_receipts"
+              _sdk_qualified=$((_sdk_qualified + 1))
+              [ "$_tier" = "stable" ] && _sdk_stable_qualified=$((_sdk_stable_qualified + 1))
+              cat >> "$_index_entries" <<EOF
   - platform: $_p
     abi: $_abi
     profile: sdk
@@ -623,6 +651,7 @@ write_manifest() {
     asset_name: $_asset_name
     asset_url: $_asset_url
 EOF
+            fi
           fi
         fi
       fi
@@ -1019,7 +1048,43 @@ EOF
     echo "SELFTEST FAIL: platform-wide-rc debug bootstrap row mismatch" >&2; exit 1;
   }
 
-  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI, platform-wide-rc bootstrap schema all validated)"
+  # 5. Mismatched inventory version must not mark the SDK row qualified
+  mkdir -p "$_st_tmp/mm_sdk" "$_st_tmp/mm_rcp/linux-x86_64"
+  _mm_sha=$(_make_synthetic_sdk_spk "$_st_tmp/mm_sdk" "1.0.0-rc.80" "linux-x86_64" "$_sha" "$_prod" "x86_64-unknown-linux-gnu" "gnu")
+  sed 's/^version: 1\.0\.0-rc\.80$/version: 1.0.0-rc.79/' \
+    "$_st_tmp/mm_sdk/simple-sdk-1.0.0-rc.80-linux-x86_64.inventory.sdn" \
+    > "$_st_tmp/mm_sdk/simple-sdk-1.0.0-rc.80-linux-x86_64.inventory.sdn.tmp"
+  mv "$_st_tmp/mm_sdk/simple-sdk-1.0.0-rc.80-linux-x86_64.inventory.sdn.tmp" \
+     "$_st_tmp/mm_sdk/simple-sdk-1.0.0-rc.80-linux-x86_64.inventory.sdn"
+  printf 'receipts:\n' > "$_st_tmp/mm_rcp/linux-x86_64/receipts.sdn"
+  _make_passing_receipts "$_st_tmp/mm_rcp/linux-x86_64/receipts.sdn" "$_mm_sha" "linux-x86_64" "gnu" "$_sha" "$_prod" "sdk-1.0.0-rc.80"
+  _mm_diag=$(sh "$0" \
+    --release-tag "sdk-1.0.0-rc.80" \
+    --version "1.0.0-rc.80" \
+    --source-revision "$_sha" \
+    --platforms "linux-x86_64" \
+    --sdk-dir "$_st_tmp/mm_sdk" \
+    --sdk-receipts-dir "$_st_tmp/mm_rcp" \
+    --out "$_st_tmp/mm.sdn" 2>&1)
+  grep -Fq 'state: unqualified' "$_st_tmp/mm.sdn" && \
+  ! grep -Fq 'state: qualified' "$_st_tmp/mm.sdn" && \
+  grep -Fq 'release_status: unqualified' "$_st_tmp/mm.sdn" && \
+  printf '%s\n' "$_mm_diag" | grep -Fq '1.0.0-rc.79' || {
+    echo "SELFTEST FAIL: mismatched inventory version was not rejected to unqualified" >&2; exit 1;
+  }
+  if sh "$0" \
+    --release-tag "sdk-1.0.0-rc.80" \
+    --version "1.0.0-rc.80" \
+    --source-revision "$_sha" \
+    --platforms "linux-x86_64" \
+    --sdk-dir "$_st_tmp/mm_sdk" \
+    --sdk-receipts-dir "$_st_tmp/mm_rcp" \
+    --require-sdk \
+    --out "$_st_tmp/mm_req.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: --require-sdk unexpectedly succeeded on mismatched inventory version" >&2; exit 1;
+  fi
+
+  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI, platform-wide-rc bootstrap schema, mismatched inventory version all validated)"
 }
 
 RELEASE_TAG=""

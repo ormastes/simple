@@ -1,0 +1,186 @@
+# @cover scripts/release/assemble-sdk-spk.shs
+# @req REQ-SSPEC-UNIT
+"""
+# assemble-sdk-spk cap_loader and compiler_source provenance prevention matrix
+
+Prevention for `sdk_assemble_spk_hardcodes_cap_loader_and_lacks_compiler_source_2026-12-25`:
+Verifies waived version `cap_loader: waived:without-smf-run`, payload precedence when
+`simple_smf_run` is shipped on a waived version, explicit `--compiler-source` and
+`<compiler-dir>/COMPILER_SOURCE` resolution, seed/invalid `compiler_source` rejection,
+contradictory `--cap-loader` rejection, and `assemble-sdk-spk.shs --selftest`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val WORK_DIR = "build/test/assemble_sdk_spk_prevention"
+
+fn _run_shell(script: text) -> (text, i64):
+    val (stdout, stderr, code) = process_run("sh", ["-eu", "-c", script])
+    (stdout + stderr, code)
+
+describe "assemble-sdk-spk inventory provenance prevention matrix":
+    it "derives waived cap_loader for approved rc.2 without smf-run and honors packaged smf-run":
+        step("Assemble 1.0.0-rc.2 without simple_smf_run and then with simple_smf_run")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+TMP="$ROOT/build/test/assemble_sdk_spk_prevention/waiver_matrix"
+rm -rf "$TMP"
+mkdir -p "$TMP/repo/src/lib/core" "$TMP/repo/src/runtime" "$TMP/repo/tools/counterpart/sdk/c" "$TMP/repo/scripts/check" "$TMP/lib/core" "$TMP/bin" "$TMP/tools_no_smf" "$TMP/tools_with_smf" "$TMP/out_waived" "$TMP/out_present"
+cp "$ROOT/LICENSE" "$TMP/repo/LICENSE"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$TMP/repo/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/scripts/check_release_payload.shs" "$TMP/repo/scripts/check_release_payload.shs"
+printf 'int rt;\n' > "$TMP/repo/src/runtime/runtime.c"
+printf 'int cp;\n' > "$TMP/repo/src/runtime/counterpart_abi_runtime.c"
+printf 'int cp;\n' > "$TMP/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf 'src/lib/core/hello.spl|quiet\n' > "$TMP/repo/scripts/check/private_import_baseline.txt"
+printf 'pub fn hello() -> text:\n    "ok"\n' > "$TMP/repo/src/lib/core/hello.spl"
+printf 'rt-v1\n' > "$TMP/lib/core/libsimple_rt.a"
+printf '#!/bin/sh\necho "Simple Language v1.0.0-rc.2"\n' > "$TMP/bin/simple"
+printf '#!/bin/sh\necho "buildrunner --scv-session FILE"\n' > "$TMP/bin/simple_build_runner"
+printf '#!/bin/sh\necho "Simple Test Runner v1.0.0"\n' > "$TMP/bin/simple_test_runner"
+printf '#!/bin/sh\necho "spm 1.0.0"\n' > "$TMP/bin/spm"
+cp "$TMP/bin/simple" "$TMP/tools_no_smf/simple_lint"
+cp "$TMP/bin/simple" "$TMP/tools_no_smf/simple_doc_coverage"
+cp "$TMP/bin/simple" "$TMP/tools_with_smf/simple_lint"
+cp "$TMP/bin/simple" "$TMP/tools_with_smf/simple_doc_coverage"
+cp "$TMP/bin/simple" "$TMP/tools_with_smf/simple_smf_run"
+chmod +x "$TMP/bin/"* "$TMP/tools_no_smf/"* "$TMP/tools_with_smf/"*
+
+sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.2" \
+  --platform "linux-x86_64" \
+  --phase "4" \
+  --compiler-source "stage2" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler "$TMP/bin/simple" \
+  --build-runner "$TMP/bin/simple_build_runner" \
+  --test-runner "$TMP/bin/simple_test_runner" \
+  --spm "$TMP/bin/spm" \
+  --tools-dir "$TMP/tools_no_smf" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out_waived"
+
+sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.2" \
+  --platform "linux-x86_64" \
+  --phase "4" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler "$TMP/bin/simple" \
+  --build-runner "$TMP/bin/simple_build_runner" \
+  --test-runner "$TMP/bin/simple_test_runner" \
+  --spm "$TMP/bin/spm" \
+  --tools-dir "$TMP/tools_with_smf" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out_present"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+
+        val waived_inv = file_read(WORK_DIR + "/waiver_matrix/out_waived/simple-sdk-1.0.0-rc.2-linux-x86_64.inventory.sdn") ?? ""
+        val present_inv = file_read(WORK_DIR + "/waiver_matrix/out_present/simple-sdk-1.0.0-rc.2-linux-x86_64.inventory.sdn") ?? ""
+        _run_shell("rm -rf build/test/assemble_sdk_spk_prevention/waiver_matrix")
+
+        expect(waived_inv).to_contain("cap_loader: waived:without-smf-run\n")
+        expect(waived_inv).to_contain("compiler_source: stage2\n")
+        expect(present_inv).to_contain("cap_loader: bin/simple_smf_run\n")
+        expect(present_inv).to_contain("compiler_source: self-compiled\n")
+
+    it "reads COMPILER_SOURCE from --compiler-dir and refuses seed compiler_source and invalid --cap-loader":
+        step("Verify COMPILER_SOURCE file discovery and fail-closed rejections")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+TMP="$ROOT/build/test/assemble_sdk_spk_prevention/guards"
+rm -rf "$TMP"
+mkdir -p "$TMP/repo/src/lib/core" "$TMP/repo/src/runtime" "$TMP/repo/tools/counterpart/sdk/c" "$TMP/repo/scripts/check" "$TMP/lib/core" "$TMP/cdir/bin" "$TMP/tools" "$TMP/out"
+cp "$ROOT/LICENSE" "$TMP/repo/LICENSE"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$TMP/repo/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/scripts/check_release_payload.shs" "$TMP/repo/scripts/check_release_payload.shs"
+printf 'int rt;\n' > "$TMP/repo/src/runtime/runtime.c"
+printf 'int cp;\n' > "$TMP/repo/src/runtime/counterpart_abi_runtime.c"
+printf 'int cp;\n' > "$TMP/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf 'src/lib/core/hello.spl|quiet\n' > "$TMP/repo/scripts/check/private_import_baseline.txt"
+printf 'pub fn hello() -> text:\n    "ok"\n' > "$TMP/repo/src/lib/core/hello.spl"
+printf 'rt-v1\n' > "$TMP/lib/core/libsimple_rt.a"
+printf '#!/bin/sh\necho "Simple Language v1.0.0-rc.77"\n' > "$TMP/cdir/bin/simple-runtime"
+printf '4\n' > "$TMP/cdir/PHASE"
+printf 'stage2\n' > "$TMP/cdir/COMPILER_SOURCE"
+printf '#!/bin/sh\necho "buildrunner --scv-session FILE"\n' > "$TMP/tools/simple_build_runner"
+printf '#!/bin/sh\necho "Simple Test Runner v1.0.0"\n' > "$TMP/tools/simple_test_runner"
+printf '#!/bin/sh\necho "spm 1.0.0"\n' > "$TMP/tools/spm"
+cp "$TMP/cdir/bin/simple-runtime" "$TMP/tools/simple_lint"
+cp "$TMP/cdir/bin/simple-runtime" "$TMP/tools/simple_doc_coverage"
+cp "$TMP/cdir/bin/simple-runtime" "$TMP/tools/simple_smf_run"
+chmod +x "$TMP/cdir/bin/"* "$TMP/tools/"*
+
+# 1. Reads COMPILER_SOURCE from --compiler-dir
+sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.77" \
+  --platform "linux-x86_64" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler-dir "$TMP/cdir" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out" >/dev/null
+grep -Fxq "compiler_source: stage2" "$TMP/out/simple-sdk-1.0.0-rc.77-linux-x86_64.inventory.sdn"
+
+# 2. Refuses --compiler-source rust-seed
+if sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.77" \
+  --platform "linux-x86_64" \
+  --compiler-source "rust-seed" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler-dir "$TMP/cdir" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out" >/dev/null 2>&1; then
+  echo "UNEXPECTED_PASS_SEED_COMPILER_SOURCE" >&2; exit 1
+fi
+
+# 3. Refuses --cap-loader pointing at absent path
+if sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.77" \
+  --platform "linux-x86_64" \
+  --cap-loader "bin/nonexistent_loader" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler-dir "$TMP/cdir" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out" >/dev/null 2>&1; then
+  echo "UNEXPECTED_PASS_MISSING_CAP_LOADER" >&2; exit 1
+fi
+
+# 4. Refuses --cap-loader waived:without-smf-run when simple_smf_run is packaged
+if sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.2" \
+  --platform "linux-x86_64" \
+  --cap-loader "waived:without-smf-run" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler-dir "$TMP/cdir" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out" >/dev/null 2>&1; then
+  echo "UNEXPECTED_PASS_CONTRADICTORY_WAIVER" >&2; exit 1
+fi
+
+rm -rf "$TMP"
+echo "ALL_GUARDS_OK"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+        expect(out).to_contain("ALL_GUARDS_OK")
+
+    it "passes scripts/release/assemble-sdk-spk.shs --selftest":
+        step("Run assemble-sdk-spk.shs built-in selftest")
+        val (stdout, stderr, code) = process_run("sh", ["scripts/release/assemble-sdk-spk.shs", "--selftest"])
+        expect(code).to_equal(0)
+        expect(stdout + stderr).to_contain("PASS")

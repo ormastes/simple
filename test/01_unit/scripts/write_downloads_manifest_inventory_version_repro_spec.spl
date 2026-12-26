@@ -1,0 +1,107 @@
+# @cover scripts/release/write-downloads-manifest.shs
+# @req REQ-SSPEC-UNIT
+"""
+# write-downloads-manifest rejects SDK inventory.sdn with mismatched version
+
+Reproducer for `sdk_write_downloads_manifest_missing_inventory_version_check_2026-12-25`:
+`scripts/release/write-downloads-manifest.shs` must verify that the loaded
+`SDK_INVENTORY.sdn` `version` field equals the requested manifest `--version`
+before marking an SDK row `qualified`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val WORK_DIR = "build/test/write_downloads_manifest_repro"
+
+fn _run_shell(script: text) -> (text, i64):
+    val (stdout, stderr, code) = process_run("sh", ["-eu", "-c", script])
+    (stdout + stderr, code)
+
+describe "write-downloads-manifest inventory version mismatch reproducer":
+    it "refuses to qualify an SDK row when its sidecar inventory.sdn version differs from --version":
+        step("Create a valid 1.0.0-rc.77 SPK and matching 6-gate receipts paired with a stale 1.0.0-rc.76 inventory")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+. "$ROOT/scripts/lib/host.shs"
+TMP="$ROOT/build/test/write_downloads_manifest_repro/mismatch"
+rm -rf "$TMP"
+mkdir -p "$TMP/sdk/simple-sdk-1.0.0-rc.77-linux-x86_64/bin" "$TMP/rcp/linux-x86_64" "$TMP/out"
+SHA="0123456789abcdef0123456789abcdef01234567"
+PROD="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+PKG="simple-sdk-1.0.0-rc.77-linux-x86_64"
+cat > "$TMP/sdk/$PKG/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: 1.0.0-rc.76
+platform: linux-x86_64
+triple: x86_64-unknown-linux-gnu
+abi: gnu
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-v1
+stdlib_id: core-1.0.0-rc.76
+source_revision: $SHA
+producer_digest: $PROD
+cap_compiler: bin/simple
+cap_interpreter: embedded:simple-interp
+cap_loader: bin/simple_smf_run
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner
+cap_test_runner: bin/simple_test_runner
+cap_spm: bin/spm
+cap_scv_local: embedded:buildrunner-scv
+cap_check_fmt_lint_doc: bin/simple_lint
+cap_doctor: embedded:doctor
+EOF
+tar -czf "$TMP/sdk/${PKG}.spk" -C "$TMP/sdk" "$PKG"
+SPK_SHA=$(host_sha256_file "$TMP/sdk/${PKG}.spk" | tr 'A-F' 'a-f')
+printf '%s  %s\n' "$SPK_SHA" "${PKG}.spk" > "$TMP/sdk/${PKG}.spk.sha256"
+cp "$TMP/sdk/$PKG/SDK_INVENTORY.sdn" "$TMP/sdk/${PKG}.inventory.sdn"
+
+printf 'receipts:\n' > "$TMP/rcp/linux-x86_64/receipts.sdn"
+for crit in identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat; do
+  cat >> "$TMP/rcp/linux-x86_64/receipts.sdn" <<EOF
+  - archive_sha256: $SPK_SHA
+    platform: linux-x86_64
+    abi: gnu
+    criterion: $crit
+    environment: linux-x86_64-clean-prefix
+    source_revision: $SHA
+    producer_digest: $PROD
+    route: self-hosted-${crit}
+    executed_count: 3
+    result: pass
+    evidence_ref: https://github.com/ormastes/simple/releases/tag/sdk-1.0.0-rc.77#${crit}
+EOF
+done
+
+sh "$ROOT/scripts/release/write-downloads-manifest.shs" \
+  --release-tag "sdk-1.0.0-rc.77" \
+  --version "1.0.0-rc.77" \
+  --source-revision "$SHA" \
+  --platforms "linux-x86_64" \
+  --sdk-dir "$TMP/sdk" \
+  --sdk-receipts-dir "$TMP/rcp" \
+  --out "$TMP/out/manifest.sdn"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+
+        val manifest = file_read(WORK_DIR + "/mismatch/out/manifest.sdn") ?? ""
+        _run_shell("rm -rf build/test/write_downloads_manifest_repro/mismatch")
+        expect(manifest).to_contain("state: unqualified\n")
+        expect(manifest.contains("state: qualified")).to_equal(false)
+        expect(manifest).to_contain("release_status: unqualified\n")
+        expect(out).to_contain("1.0.0-rc.76")
+        expect(out).to_contain("1.0.0-rc.77")
+
+    it "passes scripts/release/write-downloads-manifest.shs --selftest":
+        step("Run write-downloads-manifest.shs built-in selftest including mismatched inventory version case")
+        val (stdout, stderr, code) = process_run("sh", ["scripts/release/write-downloads-manifest.shs", "--selftest"])
+        expect(code).to_equal(0)
+        expect(stdout + stderr).to_contain("PASS")
