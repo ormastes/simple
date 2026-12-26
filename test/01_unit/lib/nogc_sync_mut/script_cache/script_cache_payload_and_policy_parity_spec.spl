@@ -19,6 +19,7 @@ use std.spec.{describe, it, expect}
 use std.io_runtime.{file_exists, file_delete, file_write, read_file_text, getpid, host_os}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.crypto.sha256.{sha256_text}
 use std.common.script_host.script_compile_config.{
     ScriptArtifactFormat,
     ScriptCompileTargetKind,
@@ -29,18 +30,24 @@ use std.nogc_sync_mut.script_cache.bg_cache_builder.{
     ScriptCachePolicy,
     ScriptCacheArtifactSpec,
     script_cache_resolve_format_v1,
+    script_cache_record_run_v1,
     script_cache_sha256_bytes_v1,
     script_cache_render_meta_sdn_v1,
     script_cache_publish_artifact_v1,
     script_cache_promote_staged_v1,
+    script_cache_enqueue_bg_v1,
     script_cache_lookup_v1,
     script_cache_artifact_path,
     script_cache_meta_path
 }
 use std.nogc_sync_mut.script_cache.packed_lib_builder.{
     PackedLibModuleInput,
+    PackedLibModCacheEntry,
     packed_lib_default_policy,
+    script_lib_compute_digest_v1,
     script_lib_pack_lsm_v1,
+    script_lib_pack_dynlib_v1,
+    script_lib_pack_v1,
     script_lib_mod_meta_path
 }
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
@@ -48,9 +55,11 @@ use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
 
 var _p_compile_calls: i64 = 0
+var _p_link_calls: i64 = 0
 
 fn _p_reset():
     _p_compile_calls = 0
+    _p_link_calls = 0
 
 fn _p_root(tag: text) -> text:
     "{TMP_ROOT}/simple_sc_parity_spec_" + getpid().to_text() + "_" + tag
@@ -99,6 +108,13 @@ fn _p_mock_compile(mod_in: PackedLibModuleInput, out_smf_path: text) -> i64:
     val tag = (mod_in.module_name.byte_at(0) & 255).to_u8()
     val payload: [u8] = _p_smf_bytes(1u8, _p_compile_calls.to_u8(), tag, 9u8)
     if file_write_bytes(out_smf_path, payload):
+        return 0
+    1
+
+fn _p_mock_link_dynlib(lib_id: text, entries: [PackedLibModCacheEntry], out_dynlib_path: text) -> i64:
+    _p_link_calls = _p_link_calls + 1
+    val elf: [u8] = [127u8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8]
+    if file_write_bytes(out_dynlib_path, elf):
         return 0
     1
 
@@ -319,5 +335,232 @@ describe "packed library strict member reuse":
         expect(r_mod_name.rebuilt_modules).to_equal(1)
         expect(r_mod_name.reused_modules).to_equal(0)
         expect(_p_compile_calls).to_equal(1)
+
+        dir_remove_all(root)
+
+describe "script cache hardening regressions":
+    it "escapes CR, LF, and TAB in SDN metadata to prevent newline key injection":
+        val root = _p_root("sdn_inject")
+        dir_remove_all(root)
+        val policy = _p_policy(root, "smf", true)
+        val injected = "dep_v1\n  payload_sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\r\tforged: \"1\""
+        var spec = _p_spec("inject_key", "leaf_script")
+        spec.dep_digest = injected
+        val orig_bytes = _p_smf_bytes(5u8, 6u8, 7u8, 8u8)
+        val real_sha = script_cache_sha256_bytes_v1(orig_bytes)
+
+        val pub_res = script_cache_publish_artifact_v1(policy, spec, orig_bytes, "prod_v1")
+        expect(pub_res.status).to_equal("published")
+        val meta_text = read_file_text(pub_res.meta_path)
+        expect(meta_text).to_contain("\\n")
+        expect(meta_text).to_contain("\\r")
+        expect(meta_text).to_contain("\\t")
+        expect(meta_text).to_contain("payload_sha256: \"" + real_sha + "\"")
+        expect(meta_text.contains("\n  payload_sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"")).to_equal(false)
+
+        # Round-trip lookup succeeds on intact artifact and rejects tampered bytes
+        val hit = script_cache_lookup_v1(policy, spec)
+        expect(hit.hit).to_equal(true)
+        expect(hit.reason).to_equal("ok")
+        file_write_bytes(pub_res.artifact_path, _p_smf_bytes(5u8, 6u8, 7u8, 99u8))
+        val tampered = script_cache_lookup_v1(policy, spec)
+        expect(tampered.hit).to_equal(false)
+        expect(tampered.reason).to_equal("payload_digest_mismatch")
+
+        # Packed library member .meta.sdn also escapes CR/LF/TAB and round-trips cleanly
+        _p_reset()
+        var pl_policy = packed_lib_default_policy(root + "/pl")
+        pl_policy.artifact_format = "smf"
+        val mods = [
+            PackedLibModuleInput(module_name: "pkg/esc", source_path: "esc.spl", module_sha256: "sha_esc_v1", obj_path: "")
+        ]
+        val bad_dep = "dep_esc\n  module_name: \"pkg/forged\"\r\t"
+        val pr1 = script_lib_pack_lsm_v1(
+            pl_policy, "esc_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, bad_dep, "prod_esc")
+        expect(pr1.ok).to_equal(true)
+        expect(_p_compile_calls).to_equal(1)
+        val mod_meta_text = read_file_text(script_lib_mod_meta_path(pr1.module_entries[0].cached_smf_path))
+        expect(mod_meta_text).to_contain("\\n")
+        expect(mod_meta_text).to_contain("\\r")
+        expect(mod_meta_text).to_contain("\\t")
+        expect(mod_meta_text.contains("\n  module_name: \"pkg/forged\"")).to_equal(false)
+
+        _p_reset()
+        val pr2 = script_lib_pack_lsm_v1(
+            pl_policy, "esc_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, bad_dep, "prod_esc")
+        expect(pr2.ok).to_equal(true)
+        expect(pr2.reused_modules).to_equal(1)
+        expect(_p_compile_calls).to_equal(0)
+
+        dir_remove_all(root)
+
+    it "rejects legacy magic-only meta without payload_sha256 when strict_payload_hash is true":
+        val root = _p_root("strict_legacy")
+        dir_remove_all(root)
+        val policy = _p_policy(root, "smf", true)
+        val spec = _p_spec("legacy_mod", "leaf_script")
+        val orig_bytes = _p_smf_bytes(2u8, 4u8, 6u8, 8u8)
+        val real_sha = script_cache_sha256_bytes_v1(orig_bytes)
+
+        val pub_res = script_cache_publish_artifact_v1(policy, spec, orig_bytes, "prod_v1")
+        expect(pub_res.status).to_equal("published")
+
+        # Strict mode passes when payload_sha256 is present and matches
+        val strict_hit = script_cache_lookup_v1(policy, spec, real_sha, "prod_v1", true)
+        expect(strict_hit.hit).to_equal(true)
+        expect(strict_hit.reason).to_equal("ok")
+
+        # Replace with legacy .meta.sdn lacking payload_sha256
+        val legacy_meta = script_cache_render_meta_sdn_v1(spec, "smf")
+        expect(file_write(pub_res.meta_path, legacy_meta)).to_equal(true)
+
+        # Default (non-strict) lookup remains backward-compatible
+        expect(script_cache_lookup_v1(policy, spec).hit).to_equal(true)
+
+        # Strict lookup rejects missing payload_sha256 fail-closed
+        val strict_miss = script_cache_lookup_v1(policy, spec, "", "", true)
+        expect(strict_miss.hit).to_equal(false)
+        expect(strict_miss.reason).to_equal("missing_payload_digest")
+
+        val strict_miss_with_expected = script_cache_lookup_v1(policy, spec, real_sha, "", true)
+        expect(strict_miss_with_expected.hit).to_equal(false)
+        expect(strict_miss_with_expected.reason).to_equal("missing_payload_digest")
+
+        dir_remove_all(root)
+
+    it "trims whitespace for lsm, jir_smf, and dynlib including hostile_web_page refusal":
+        val root = _p_root("ws_trim")
+        dir_remove_all(root)
+        val auto_pol = _p_policy(root, "auto", true)
+        expect(script_cache_resolve_format_v1(auto_pol, "trusted_library", " lsm ")).to_equal("lsm")
+        expect(script_cache_resolve_format_v1(auto_pol, "trusted_library", "\tjir_smf\t")).to_equal("jir_smf")
+        expect(script_cache_resolve_format_v1(auto_pol, "leaf_script", " dynlib ")).to_equal("dynlib")
+        expect(script_cache_resolve_format_v1(auto_pol, "hostile_web_page", " dynlib ")).to_equal("jir_smf")
+
+        var padded_spec = _p_spec("hostile_ws", "hostile_web_page")
+        padded_spec.format = " dynlib "
+        val look = script_cache_lookup_v1(auto_pol, padded_spec)
+        expect(look.hit).to_equal(false)
+        expect(look.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        val pub_res = script_cache_publish_artifact_v1(auto_pol, padded_spec, [127u8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8])
+        expect(pub_res.status).to_equal("refused")
+        expect(pub_res.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        val enq = script_cache_enqueue_bg_v1(auto_pol, padded_spec, "true")
+        expect(enq.status).to_equal("refused")
+        expect(enq.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        # Packed library builder also refuses whitespace-padded " dynlib " on hostile_web_page
+        _p_reset()
+        var pl_dyn = packed_lib_default_policy(root + "/pl")
+        pl_dyn.artifact_format = " dynlib "
+        val mods = [
+            PackedLibModuleInput(module_name: "pkg/one", source_path: "one.spl", module_sha256: "sha_one_v1", obj_path: "")
+        ]
+        val pl_refused = script_lib_pack_v1(
+            pl_dyn, "hostile_ws_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, _p_mock_link_dynlib, " hostile_web_page ")
+        expect(pl_refused.ok).to_equal(false)
+        expect(pl_refused.status).to_equal("refused")
+        expect(pl_refused.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+        expect(_p_link_calls).to_equal(0)
+
+        dir_remove_all(root)
+
+    it "fails closed on unrecognized non-empty format strings instead of mapping to Auto":
+        val root = _p_root("unknown_fmt")
+        dir_remove_all(root)
+        val auto_pol = _p_policy(root, "auto", true)
+        expect(script_cache_resolve_format_v1(auto_pol, "leaf_script", "wasm")).to_equal("unsupported_format:wasm")
+        expect(script_cache_resolve_format_v1(auto_pol, "trusted_library", "  bogus  ")).to_equal("unsupported_format:bogus")
+
+        val bad_pol = _p_policy(root, "unknown_fmt", true)
+        expect(script_cache_resolve_format_v1(bad_pol, "leaf_script")).to_equal("unsupported_format:unknown_fmt")
+        val spec = _p_spec("bad_fmt_key", "leaf_script")
+        val look = script_cache_lookup_v1(bad_pol, spec)
+        expect(look.hit).to_equal(false)
+        expect(look.reason).to_equal("unsupported_format:unknown_fmt")
+
+        val pub_res = script_cache_publish_artifact_v1(bad_pol, spec, _p_smf_bytes(1u8, 2u8, 3u8, 4u8))
+        expect(pub_res.status).to_equal("refused")
+        expect(pub_res.reason).to_equal("unsupported_format:unknown_fmt")
+
+        val run_dec = script_cache_record_run_v1(bad_pol, "bad_fmt_key", "leaf_script", 100)
+        expect(run_dec.eligible).to_equal(false)
+        expect(run_dec.reason).to_equal("unsupported_format:unknown_fmt")
+
+        dir_remove_all(root)
+
+    it "incorporates dep_digest and producer_digest into script_lib_compute_digest_v1 while keeping empty-default compat":
+        val root = _p_root("digest_axes")
+        dir_remove_all(root)
+        val mods = [
+            PackedLibModuleInput(module_name: "pkg/one", source_path: "one.spl", module_sha256: "sha_one_v1", obj_path: "")
+        ]
+        val legacy_expected = sha256_text("abi=abi_1;triple=x86_64-unknown-linux-gnu;pkg/one=sha_one_v1")
+        val d_default = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu")
+        val d_empty = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu", "", "")
+        expect(d_default).to_equal(legacy_expected)
+        expect(d_empty).to_equal(d_default)
+
+        val d_dep = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu", "dep_1", "")
+        val d_prod = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu", "", "prod_1")
+        val d_swap = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu", "prod_1", "")
+        val d_both = script_lib_compute_digest_v1(mods, "abi_1", "x86_64-unknown-linux-gnu", "dep_1", "prod_1")
+        expect(d_dep == d_default).to_equal(false)
+        expect(d_prod == d_default).to_equal(false)
+        expect(d_dep == d_prod).to_equal(false)
+        expect(d_prod == d_swap).to_equal(false)
+        expect(d_both == d_default).to_equal(false)
+        expect(d_both == d_dep).to_equal(false)
+        expect(d_both == d_prod).to_equal(false)
+
+        # Forwarded into script_lib_pack_lsm_v1 and script_lib_pack_dynlib_v1
+        _p_reset()
+        var pl_lsm = packed_lib_default_policy(root + "/lsm")
+        pl_lsm.artifact_format = "smf"
+        val r_lsm_1 = script_lib_pack_lsm_v1(
+            pl_lsm, "dlib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_1")
+        expect(r_lsm_1.ok).to_equal(true)
+        expect(r_lsm_1.digest).to_equal(d_both)
+
+        val r_lsm_2 = script_lib_pack_lsm_v1(
+            pl_lsm, "dlib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_2")
+        expect(r_lsm_2.ok).to_equal(true)
+        expect(r_lsm_2.digest == r_lsm_1.digest).to_equal(false)
+
+        var pl_dyn = packed_lib_default_policy(root + "/dyn")
+        pl_dyn.artifact_format = "dynlib"
+        val r_dyn = script_lib_pack_dynlib_v1(
+            pl_dyn, "dlib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, _p_mock_link_dynlib, "trusted_library", "dep_1", "prod_1")
+        expect(r_dyn.ok).to_equal(true)
+        expect(r_dyn.digest).to_equal(d_both)
+
+        # script_lib_pack_v1 auto mode on hostile_web_page packs safely without dynlib linking
+        _p_reset()
+        var pl_auto = packed_lib_default_policy(root + "/hostile_auto")
+        pl_auto.artifact_format = "auto"
+        pl_auto.pack_libraries = false
+        val r_hostile = script_lib_pack_v1(
+            pl_auto, "hostile_auto_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, _p_mock_link_dynlib, "hostile_web_page", "dep_1", "prod_1")
+        expect(r_hostile.ok).to_equal(true)
+        expect(r_hostile.format).to_equal("smf")
+        expect(r_hostile.artifact_path.ends_with(".lsm")).to_equal(true)
+        expect(r_hostile.digest).to_equal(d_both)
+        expect(_p_link_calls).to_equal(0)
 
         dir_remove_all(root)
