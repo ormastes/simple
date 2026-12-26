@@ -36,6 +36,7 @@ use compiler.core.interpreter.eval_tables.{
     func_register_return_type, func_table_lookup, func_table_register,
     func_table_register_owned, func_import_binding_register, func_star_import_register,
     func_import_binding_names, func_resolve_for_caller,
+    func_owner_count, func_flat_is_collided,
     func_module_namespace_register, func_module_namespace_lookup,
     struct_table_lookup, struct_table_register, struct_table_register_owned,
     decl_owner_file_set, func_register_ordered_query_method_v1
@@ -242,12 +243,13 @@ fn force_deferred_module(name: text, caller_file: text) -> i64:
     load_result
 
 fn _deferred_symbol_materialized(symbol_name: text, caller_file: text) -> bool:
-    val fn_decl = func_table_lookup(symbol_name)
     val bound_decl = func_resolve_for_caller(caller_file, symbol_name)
+    val fn_decl = func_table_lookup(symbol_name)
+    val fn_unique = fn_decl >= 0 and func_owner_count(symbol_name) < 2 and not func_flat_is_collided(symbol_name)
     val namespace_owner = func_module_namespace_lookup(caller_file, symbol_name)
     val struct_decl = struct_table_lookup(symbol_name)
     val global_vid = env_lookup(symbol_name)
-    fn_decl >= 0 or bound_decl >= 0 or namespace_owner != "" or struct_decl >= 0 or global_vid >= 0
+    bound_decl >= 0 or fn_unique or namespace_owner != "" or struct_decl >= 0 or global_vid >= 0
 
 pub fn try_force_any_deferred_for(symbol_name: text, caller_file: text) -> i64:
     # Probe O(1) reverse indices: exact (caller, symbol) first, then caller wildcards.
@@ -563,6 +565,10 @@ fn register_module_functions(decls: [i64], mod_path: text):
         if tag == DECL_FN:
             val name = decl_get_name(did)
             val ret_type = decl_get_ret_type(did)
+            # coverage owner-attribution (pure-Simple counterpart of seed
+            # RC1/RC2): record owner BEFORE func_table_register so collision
+            # diagnostics and same-owner re-registration checks see mod_path.
+            decl_owner_file_set(did, mod_path)
             func_table_register(name, did)
             func_table_register_owned(mod_path, name, did)
             func_register_return_type(name, ret_type)
@@ -570,11 +576,6 @@ fn register_module_functions(decls: [i64], mod_path: text):
             # later bare-name collision from another module doesn't let this
             # module's unload delete the OTHER module's live registration.
             irt_track_func_owned(mod_path, name, did)
-            # coverage owner-attribution (pure-Simple counterpart of seed
-            # RC1/RC2): so decision/line probes fired while executing this
-            # function get filed under the module that DEFINED it, not the
-            # module that happens to be parsing right now.
-            decl_owner_file_set(did, mod_path)
 
         if tag == DECL_EXTERN_FN:
             val name = decl_get_name(did)
@@ -587,6 +588,9 @@ fn register_module_functions(decls: [i64], mod_path: text):
             val unit_mark = unit_mark_method_v1()
             for method_id in decl_get_body(did):
                 val method_name = decl_get_name(method_id)
+                # coverage owner-attribution — impl-block methods (RC1 equivalent);
+                # set before func_table_register so collision checks see mod_path.
+                decl_owner_file_set(method_id, mod_path)
                 func_table_register(method_name, method_id)
                 func_table_register_owned(mod_path, method_name, method_id)
                 func_register_ordered_query_method_v1(target, method_name, method_id)
@@ -599,8 +603,6 @@ fn register_module_functions(decls: [i64], mod_path: text):
                         if sfx != "":
                             val_unit_suffix_register(sfx, target)
                 irt_track_func_owned(mod_path, method_name, method_id)
-                # coverage owner-attribution — impl-block methods (RC1 equivalent).
-                decl_owner_file_set(method_id, mod_path)
 
         if tag == DECL_ENUM:
             val name = decl_get_name(did)

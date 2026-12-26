@@ -1,0 +1,68 @@
+# @cover src/compiler/10.frontend/core/interpreter/eval_tables.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Flat-table cross-module collision ambiguity guard
+
+Prevention spec for `duplicate_public_symbols_differing_return_types_jit_misdispatch_2026-08-09`:
+when two distinct declarations collide in the flat `func_table_register` table
+(even if owned registration was bypassed), `func_flat_lookup_for_caller` must
+return `FUNC_LOOKUP_AMBIGUOUS` instead of silently returning the last-written
+body. Same-owner re-registration must not trigger a false collision.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{ast_reset, decl_fn}
+use compiler.core.interpreter.eval_tables.{
+    FUNC_LOOKUP_AMBIGUOUS,
+    decl_owner_file_set,
+    func_flat_is_collided,
+    func_flat_lookup_for_caller,
+    func_import_binding_reset,
+    func_table_lookup,
+    func_table_register,
+    func_table_reset
+}
+
+val OWNER_A: text = "src/fixture/flat_a.spl"
+val OWNER_B: text = "src/fixture/flat_b.spl"
+val CALLER: text = "src/fixture/flat_caller.spl"
+
+describe "flat-table collision ambiguity guard":
+    it "refuses flat lookup when distinct declarations collide without owned registration":
+        ast_reset()
+        func_table_reset()
+        func_import_binding_reset()
+        val did_a = decl_fn("mixin_helper", [], [], 0, [], 0, [], 0)
+        val did_b = decl_fn("mixin_helper", [], [], 0, [], 0, [], 0)
+        decl_owner_file_set(did_a, OWNER_A)
+        decl_owner_file_set(did_b, OWNER_B)
+        func_table_register("mixin_helper", did_a)
+        expect(func_flat_is_collided("mixin_helper")).to_equal(false)
+        func_table_register("mixin_helper", did_b)
+        expect(func_flat_is_collided("mixin_helper")).to_equal(true)
+        expect(func_table_lookup("mixin_helper")).to_equal(did_b)
+        expect(func_flat_lookup_for_caller(CALLER, "mixin_helper")).to_equal(FUNC_LOOKUP_AMBIGUOUS)
+
+    it "does not flag same-owner re-registration as a cross-module collision":
+        ast_reset()
+        func_table_reset()
+        func_import_binding_reset()
+        val did_v1 = decl_fn("reloaded_fn", [], [], 0, [], 0, [], 0)
+        val did_v2 = decl_fn("reloaded_fn", [], [], 0, [], 0, [], 0)
+        decl_owner_file_set(did_v1, OWNER_A)
+        decl_owner_file_set(did_v2, OWNER_A)
+        func_table_register("reloaded_fn", did_v1)
+        func_table_register("reloaded_fn", did_v2)
+        expect(func_flat_is_collided("reloaded_fn")).to_equal(false)
+        expect(func_flat_lookup_for_caller(CALLER, "reloaded_fn")).to_equal(did_v2)
+
+    it "flags collision when both declarations lack owner metadata":
+        ast_reset()
+        func_table_reset()
+        func_import_binding_reset()
+        val did_1 = decl_fn("unowned_dup", [], [], 0, [], 0, [], 0)
+        val did_2 = decl_fn("unowned_dup", [], [], 0, [], 0, [], 0)
+        func_table_register("unowned_dup", did_1)
+        func_table_register("unowned_dup", did_2)
+        expect(func_flat_is_collided("unowned_dup")).to_equal(true)
+        expect(func_flat_lookup_for_caller(CALLER, "unowned_dup")).to_equal(FUNC_LOOKUP_AMBIGUOUS)

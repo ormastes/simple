@@ -28,6 +28,7 @@ use compiler.core.interpreter.hashmap.{HM_SIZE, hm_hash_text, hm_make_global_buc
 # Maps function name -> decl_id for call resolution
 pub var ft_keys: [text] = []
 var ft_vals: [i64] = []
+var ft_collided: [bool] = []
 var ft_buckets: [i64] = []
 var ft_nexts: [i64] = []
 
@@ -239,6 +240,7 @@ fn when_check_condition(condition: text) -> bool:
 pub fn func_table_reset():
     ft_keys = []
     ft_vals = []
+    ft_collided = []
     ft_buckets = hm_make_global_buckets()
     ft_nexts = []
     fto_owners = []
@@ -370,16 +372,38 @@ fn _ftr_is_shared_class_method(name: text) -> bool:
     val sdecl = struct_table_lookup(name[0:sep])
     sdecl >= 0 and struct_decl_is_shared_name(sdecl)
 
+fn _ftr_is_cross_module_collision(name: text, existing_did: i64, new_did: i64) -> bool:
+    if existing_did == new_did:
+        return false
+    if _ftr_is_shared_class_method(name):
+        # `Type__method` of a class name several modules declare: dispatch is
+        # owner-keyed (struct_member_decl), so each module keeps its own body.
+        return false
+    val existing_owner = decl_owner_file_get(existing_did)
+    val new_owner = decl_owner_file_get(new_did)
+    if existing_owner != "" and existing_owner == new_owner:
+        # Same-file re-registration (e.g. reload) is not a cross-module collision.
+        return false
+    true
+
+fn _ftr_owner_note(existing_did: i64, new_did: i64) -> text:
+    val existing_owner = decl_owner_file_get(existing_did)
+    val new_owner = decl_owner_file_get(new_did)
+    if existing_owner != "" and new_owner != "":
+        return " (owners: {existing_owner}, {new_owner})"
+    if existing_owner != "":
+        return " (existing owner: {existing_owner})"
+    if new_owner != "":
+        return " (new owner: {new_owner})"
+    ""
+
 fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
     # Private helpers, public free functions and `Type__method` registrations all
     # share this one flat table, so all three are checked. See the note above the
     # `_ftr_collision_warned` declaration before narrowing this again.
-    if existing_did == new_did:
+    if not _ftr_is_cross_module_collision(name, existing_did, new_did):
         return
-    if _ftr_is_shared_class_method(name):
-        # `Type__method` of a class name several modules declare: dispatch is
-        # owner-keyed (struct_member_decl), so each module keeps its own body.
-        return
+    val owner_note = _ftr_owner_note(existing_did, new_did)
     if not _ftr_sig_differs(existing_did, new_did):
         # SAME-SIGNATURE COLLISION. This used to be an unconditional `return`.
         # See `_ftr_samesig_diag` above for why that was backwards.
@@ -388,7 +412,7 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
             # names; per-symbol listing stays opt-in) so the shape is never silent.
             if not _ftr_samesig_notice_printed:
                 _ftr_samesig_notice_printed = true
-                print "[WARN] same-signature co-compiled definitions detected (first: '{name}'); one silently wins and the rest are discarded, so a call may run a different module's body than the one it imported. Set SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1 to list every symbol. [compiler_cross_module_private_symbol_collision]"
+                print "[WARN] same-signature co-compiled definitions detected (first: '{name}'{owner_note}); one silently wins and the rest are discarded, so a call may run a different module's body than the one it imported. Set SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1 to list every symbol. [compiler_cross_module_private_symbol_collision]"
             return
         var k = 0
         while k < _ftr_collision_warned.len():
@@ -397,7 +421,7 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
             k = k + 1
         _ftr_collision_warned.push("samesig:{name}")
         val same_kind = _ftr_collision_kind(name)
-        print "[WARN] {same_kind} '{name}' has co-compiled definitions with the SAME signature; one silently wins and the rest are discarded. No type/arity error can fire, so a call resolves to a different module's body than the one it imported — a silent wrong answer, and the shape that makes an importing spec vacuous. Rename one of the definitions. [compiler_cross_module_private_symbol_collision]"
+        print "[WARN] {same_kind} '{name}'{owner_note} has co-compiled definitions with the SAME signature; one silently wins and the rest are discarded. No type/arity error can fire, so a call resolves to a different module's body than the one it imported — a silent wrong answer, and the shape that makes an importing spec vacuous. Rename one of the definitions. [compiler_cross_module_private_symbol_collision]"
         return
     var j = 0
     while j < _ftr_collision_warned.len():
@@ -406,14 +430,16 @@ fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
         j = j + 1
     _ftr_collision_warned.push(name)
     val kind = _ftr_collision_kind(name)
-    print "[WARN] {kind} '{name}' has co-compiled definitions with differing signatures; calls resolve by bare name (last-write-wins) and may dispatch to the wrong one — silent wrong-result or crash. Rename the conflicting helper(s). [compiler_cross_module_private_symbol_collision]"
+    print "[WARN] {kind} '{name}'{owner_note} has co-compiled definitions with differing signatures; calls resolve by bare name (last-write-wins) and may dispatch to the wrong one — silent wrong-result or crash. Rename the conflicting helper(s). [compiler_cross_module_private_symbol_collision]"
 
 pub fn func_table_register(name: text, decl_id: i64):
     val bucket = hm_hash_text(name) % HM_SIZE
     var idx = ft_buckets[bucket]
     while idx != -1:
         if ft_keys[idx] == name:
-            _ftr_warn_collision(name, ft_vals[idx], decl_id)
+            if _ftr_is_cross_module_collision(name, ft_vals[idx], decl_id):
+                ft_collided[idx] = true
+                _ftr_warn_collision(name, ft_vals[idx], decl_id)
             ft_vals[idx] = decl_id
             return
         idx = ft_nexts[idx]
@@ -421,8 +447,22 @@ pub fn func_table_register(name: text, decl_id: i64):
     val new_idx = ft_keys.len()
     ft_keys.push(name)
     ft_vals.push(decl_id)
+    ft_collided.push(false)
     ft_nexts.push(ft_buckets[bucket])
     ft_buckets[bucket] = new_idx
+
+# reason: core-interpreter flat-table collision flag query returns raw bool for bare symbol name
+@allow(primitive_api) # reason: core-interpreter flat-table collision flag query returns raw bool for bare symbol name
+pub fn func_flat_is_collided(name: text) -> bool:
+    if ft_buckets.len() == 0:
+        return false
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = ft_buckets[bucket]
+    while idx != -1:
+        if ft_keys[idx] == name:
+            return ft_collided[idx]
+        idx = ft_nexts[idx]
+    false
 
 pub fn func_table_lookup(name: text) -> i64:
     val bucket = hm_hash_text(name) % HM_SIZE
@@ -627,8 +667,9 @@ pub fn func_flat_lookup_for_caller(caller: text, name: text) -> i64:
     # The caller reached this legacy flat lookup because
     # `func_resolve_for_caller` found no owned definition and no import route.
     # With a single owner the flat pick IS that owner's definition; with
-    # several it is whichever registered last -- ambiguous, so refuse.
-    if func_owner_count(name) >= 2:
+    # several (or a flat-table cross-module collision that bypassed owned
+    # registration) it is whichever registered last -- ambiguous, so refuse.
+    if func_owner_count(name) >= 2 or func_flat_is_collided(name):
         return FUNC_LOOKUP_AMBIGUOUS
     candidate
 
@@ -831,6 +872,7 @@ fn func_table_remove(name: text) -> bool:
                 ft_nexts[prev] = ft_nexts[idx]
             ft_keys[idx] = ""
             ft_vals[idx] = -1
+            ft_collided[idx] = false
             return true
         prev = idx
         idx = ft_nexts[idx]
