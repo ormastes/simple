@@ -587,6 +587,7 @@ assemble_sdk() {
       _copied_lib=1
     fi
   done
+  _backends_source_revision="none"
   if [ -n "$_backends_dir" ]; then
     # Release archives keep the plugins flat or under lib/backends/.
     mkdir -p "$_pkg/lib/backends"
@@ -594,6 +595,33 @@ assemble_sdk() {
       -exec cp {} "$_pkg/lib/backends"/ \;
     [ -n "$(find "$_pkg/lib/backends" -type f -name 'libbackend_*' | head -n 1)" ] || \
       fail_refuse "missing capability cap_runtime_stdlib: no libbackend_* library under --backends-dir '$_backends_dir'"
+    _backends_source_revision="unknown"
+    _backends_rev_seen=""
+    _backends_status_files=$(find "$_backends_dir" -type f -name STATUS | LC_ALL=C sort)
+    if [ -n "$_backends_status_files" ]; then
+      _old_ifs=$IFS
+      IFS='
+'
+      for _bsf in $_backends_status_files; do
+        _b_revs=$(sed -n 's/^source_revision=[[:space:]]*//p' "$_bsf" | tr -d ' \t\r' | tr 'A-F' 'a-f' | sed '/^$/d' | sort -u)
+        for _b_rev in $_b_revs; do
+          if [ "$_b_rev" != "unknown" ]; then
+            if [ -n "$_backends_rev_seen" ] && [ "$_backends_rev_seen" != "$_b_rev" ]; then
+              IFS=$_old_ifs
+              fail_refuse "conflicting backend source_revision values in STATUS files under --backends-dir '$_backends_dir' ('$_backends_rev_seen' vs '$_b_rev')"
+            fi
+            _backends_rev_seen="$_b_rev"
+          fi
+        done
+      done
+      IFS=$_old_ifs
+    fi
+    if [ -n "$_backends_rev_seen" ]; then
+      _backends_source_revision="$_backends_rev_seen"
+      if [ "$_backends_source_revision" != "$_source_revision" ]; then
+        fail_refuse "backend library source_revision mismatch: STATUS declares '$_backends_source_revision' but SDK source_revision is '$_source_revision'"
+      fi
+    fi
     find "$_backends_dir" -type f -name STATUS -exec cp {} "$_pkg/lib/backends"/ \;
     _copied_lib=1
   fi
@@ -692,6 +720,7 @@ compiler_source: $_compiler_source
 runtime_abi: $_runtime_abi
 stdlib_id: $_stdlib_id
 source_revision: $_source_revision
+backends_source_revision: $_backends_source_revision
 producer_digest: $_producer_digest
 host_prerequisites: $_prereqs
 optional_tools_pin: $_optional_tools_pin
@@ -838,6 +867,9 @@ EOF
   grep -Fxq 'compiler_source: self-compiled' "$_top/SDK_INVENTORY.sdn" || {
     echo "SELFTEST FAIL: expected compiler_source: self-compiled for phase 4" >&2; exit 1;
   }
+  grep -Fxq 'backends_source_revision: none' "$_top/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: expected backends_source_revision: none when --backends-dir is omitted" >&2; exit 1;
+  }
   _hello="$_top/src/lib/core/hello.spl"
   _want_row="src/lib/core/hello.spl|sha256_$(host_sha256_file "$_hello")|$(wc -c < "$_hello" | tr -d ' ')"
   printf 'simple-stdlib-inventory/1\n%s\n' "$_want_row" | cmp -s - "$_top/STDLIB_INVENTORY" || {
@@ -960,7 +992,25 @@ EOF
       [ -f "$_st_tmp/inspect_be/simple-sdk-1.0.0-rc.77-linux-x86_64/lib/backends/$_req" ] || {
         echo "SELFTEST FAIL: $_be: lib/backends/$_req not packaged" >&2; exit 1; }
     done
+    grep -Fxq 'backends_source_revision: unknown' "$_st_tmp/inspect_be/simple-sdk-1.0.0-rc.77-linux-x86_64/SDK_INVENTORY.sdn" || {
+      echo "SELFTEST FAIL: $_be: legacy STATUS without source_revision must record backends_source_revision: unknown" >&2; exit 1; }
   done
+  # 7b. Backend library provenance: matching source_revision passes & records rev; mismatch and conflict fail closed.
+  _other_sha="fedcba9876543210fedcba9876543210fedcba98"
+  for _be in be_match be_mismatch be_conflict; do
+    mkdir -p "$_st_tmp/$_be/simple-backends-1-linux-x86_64"
+    printf 'so\n' > "$_st_tmp/$_be/simple-backends-1-linux-x86_64/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+  done
+  printf 'source_revision=%s\nbackend_c=ok\n' "$_sha" > "$_st_tmp/be_match/simple-backends-1-linux-x86_64/STATUS"
+  printf 'source_revision=%s\nbackend_c=ok\n' "$_other_sha" > "$_st_tmp/be_mismatch/simple-backends-1-linux-x86_64/STATUS"
+  printf 'source_revision=%s\nsource_revision=%s\nbackend_c=ok\n' "$_sha" "$_other_sha" > "$_st_tmp/be_conflict/simple-backends-1-linux-x86_64/STATUS"
+  rm -rf "$_st_tmp/out_st" "$_st_tmp/inspect_be"; mkdir -p "$_st_tmp/inspect_be"
+  st_assemble "" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_match"
+  tar -xzf "$_st_tmp/out_st/simple-sdk-1.0.0-rc.77-linux-x86_64.spk" -C "$_st_tmp/inspect_be"
+  grep -Fxq "backends_source_revision: $_sha" "$_st_tmp/inspect_be/simple-sdk-1.0.0-rc.77-linux-x86_64/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: be_match: expected backends_source_revision: $_sha" >&2; exit 1; }
+  st_assemble "backend library source_revision mismatch" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_mismatch"
+  st_assemble "conflicting backend source_revision" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_conflict"
   st_assemble "no libbackend_* library under" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_none"
   # A STATUS file alone is not a runtime library.
   mkdir -p "$_st_tmp/lib_status/backends"; printf 'backend_c=failed\n' > "$_st_tmp/lib_status/backends/STATUS"
