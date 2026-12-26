@@ -1,0 +1,76 @@
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# Bug: hir_interpreter_absent_option_in_untyped_place_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `hir_interpreter_absent_option_in_untyped_place_2026-12-25`:
+Verifies symmetric nil/None equality (`x == nil`, `nil == x`, `x != nil`,
+`x == None`, `None == x`) through untyped parameters AND verifies every
+dictionary operation (`get`, `has`/`contains`/`contains_key`, `remove`, `d[k]`,
+`d[k] = v`, `k in d`, `{k: v}`) stops cleanly with `dictionary key is absent`
+for both `None` and `nil` keys (Decision 32).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_absent_prev(name: text, src: text) -> text:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter absent option equality and dict key operations":
+    it "handles symmetric == and != with nil and None through untyped parameters":
+        step("Check x == nil, nil == x, x != nil, x == None, None == x for None, nil, and Some(3)")
+        val src =
+            "fn checks(x) -> text:\n" +
+            "    \"\{x == nil\} \{nil == x\} \{x != nil\} \{x == None\} \{None == x\}\"\n" +
+            "fn main() -> text:\n" +
+            "    val a: i64? = None\n" +
+            "    val b = if false: 3 else: nil\n" +
+            "    val c: i64? = Some(3)\n" +
+            "    checks(a) + \" | \" + checks(b) + \" | \" + checks(c)\n"
+        expect(run_absent_prev("sym_eq", src)).to_equal("str:true true false true true | true true false true true | false false true false false")
+
+    it "stops with dictionary key is absent across all dict operations for None and nil keys":
+        step("Check get, has, remove, index read, index write, in, and dict literal with absent key")
+        val ops: [(text, text)] = [
+            ("get", "d.get(x) ?? \"-\""),
+            ("has", "\"\{d.has(x)\}\""),
+            ("remove", "d.remove(x) ?? \"-\""),
+            ("index_read", "d[x]"),
+            ("index_write", "var m = \{3: \"three\"\}\n    m[x] = \"bad\"\n    \"ok\""),
+            ("in", "\"\{x in d\}\""),
+            ("literal", "val m = \{x: \"bad\"\}\n    \"\{m.len()\}\"")
+        ]
+        for (label, body) in ops:
+            val src_none =
+                "fn probe(x) -> text:\n" +
+                "    var d = \{3: \"three\"\}\n" +
+                "    " + body + "\n" +
+                "fn main() -> text:\n" +
+                "    val k: i64? = None\n" +
+                "    probe(k)\n"
+            val src_nil =
+                "fn probe(x) -> text:\n" +
+                "    var d = \{3: \"three\"\}\n" +
+                "    " + body + "\n" +
+                "fn main() -> text:\n" +
+                "    val k = if false: 3 else: nil\n" +
+                "    probe(k)\n"
+            expect(run_absent_prev("op_none_" + label, src_none)).to_equal("err:dictionary key is absent")
+            expect(run_absent_prev("op_nil_" + label, src_nil)).to_equal("err:dictionary key is absent")

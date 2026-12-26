@@ -1,0 +1,77 @@
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# Bug: hir_interpreter_absent_option_in_untyped_place_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `hir_interpreter_absent_option_in_untyped_place_2026-12-25`:
+1. `fn is_nil(x): x == nil` called with a declared `i64?` of `None` must return
+   `true` (and `false` for `Some(3)`), matching `x ?? -1` and `same<T>(x)`.
+2. `d.get(x)` with such an absent `x` must NOT fail with
+   `unresolved method call: get (receiver kind dict)` — per Decision 32 it stops
+   cleanly with `dictionary key is absent`, while present `Some(3)` / joined `3`
+   finds `"three"`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_absent_repro(name: text, src: text) -> text:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: HIR interpreter absent option in untyped parameter and dict key":
+    it "treats declared i64? None as nil in untyped parameter is_nil(x) and preserves Some":
+        step("Call untyped is_nil(x), or_else(x), and generic same<T>(x) with Some(3), Some(0), and None")
+        val src =
+            "fn or_else(x) -> i64:\n" +
+            "    x ?? -1\n" +
+            "fn is_nil(x) -> text:\n" +
+            "    if x == nil: \"nil\" else: \"value\"\n" +
+            "fn same<T>(x: T) -> T:\n" +
+            "    x\n" +
+            "fn declared(x: i64?) -> text:\n" +
+            "    val t = same(x) ?? -1\n" +
+            "    val u: i64? = same(x)\n" +
+            "    val w = u ?? -1\n" +
+            "    \"\{or_else(x)\} \{is_nil(x)\} \{t\} \{w\}\"\n" +
+            "fn main() -> text:\n" +
+            "    declared(Some(3)) + \" | \" + declared(Some(0)) + \" | \" + declared(None)\n"
+        expect(run_absent_repro("untyped_is_nil", src)).to_equal("str:3 value 3 3 | 0 value 0 0 | -1 nil -1 -1")
+
+    it "stops cleanly with dictionary key is absent (not unresolved method call) for d.get(None)":
+        step("Pass declared i64? None through untyped parameter to d.get(x)")
+        val src =
+            "fn lookup(x) -> text:\n" +
+            "    val d = \{3: \"three\"\}\n" +
+            "    d.get(x) ?? \"-\"\n" +
+            "fn main() -> text:\n" +
+            "    val a: i64? = None\n" +
+            "    lookup(a)\n"
+        expect(run_absent_repro("dget_none", src)).to_equal("err:dictionary key is absent")
+
+    it "finds the entry for present i64? Some(3) and joined present key in d.get(x)":
+        step("Pass present i64? Some(3) and nil-arm join 3 to d.get(x)")
+        val src =
+            "fn lookup(x) -> text:\n" +
+            "    val d = \{3: \"three\", 0: \"zero\"\}\n" +
+            "    d.get(x) ?? \"-\"\n" +
+            "fn main() -> text:\n" +
+            "    val a: i64? = Some(3)\n" +
+            "    val b = if true: 0 else: nil\n" +
+            "    lookup(a) + \" \" + lookup(b)\n"
+        expect(run_absent_repro("dget_present", src)).to_equal("str:three zero")

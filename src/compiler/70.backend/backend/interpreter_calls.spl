@@ -1563,6 +1563,18 @@ pub fn interp_check_scalar_place_v1(value: Value, slot: HirType, what: text, spa
             if interp_scalar_result_mismatch_v1(value, slot):
                 val wanted = interp_scalar_type_name_v1(slot)
                 return Err(BackendError.type_error("{what} is declared as {wanted}, but got a value of type {value.type_name()}", Some(span)))
+        case HirTypeKind.Tuple(parts):
+            match value:
+                case Value.Tuple(items):
+                    if items.len() == parts.len():
+                        var checked: [Value] = []
+                        var ti = 0
+                        while ti < parts.len():
+                            val checked_item = interp_check_scalar_place_v1(items[ti], parts[ti], "{what}.{ti}", span)?
+                            checked.push(checked_item)
+                            ti = ti + 1
+                        return Ok(Value.Tuple(checked))
+                case _: ()
         case _: ()
     Ok(value)
 
@@ -2448,6 +2460,16 @@ impl InterpreterBackendImpl:
                             decrement_recursion_depth()
                             return stopped_b
                         bound = stopped_b.unwrap()
+                case HirTypeKind.Tuple(_):
+                    if param_has_decl and rt_heap_ref_wellformed(param.type_):
+                        val stopped_t = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
+                        if stopped_t.is_err():
+                            interp_vs_frame_pop(frame_depth)
+                            ctx.env.spy_active_fn = prev_spy_fn
+                            ctx.env.leave_frame(frame_depth, caller_base)
+                            decrement_recursion_depth()
+                            return stopped_t
+                        bound = stopped_t.unwrap()
                 case HirTypeKind.Float(bits):
                     val is_float = match bound:
                         case Value.Float(_): true
@@ -2856,6 +2878,16 @@ impl InterpreterBackendImpl:
 
         if has_return_type:
             match fn_.return_type.kind:
+                case HirTypeKind.Tuple(_):
+                    val checked_ret = interp_check_scalar_place_v1(result, fn_.return_type, "return value of '{fn_.name}'", fn_.span)
+                    if checked_ret.is_err():
+                        if vs_slots.len() > 0:
+                            interp_vs_frame_pop(frame_depth)
+                        ctx.env.spy_active_fn = prev_spy_fn
+                        ctx.env.leave_frame(frame_depth, caller_base)
+                        decrement_recursion_depth()
+                        return checked_ret
+                    result = checked_ret.unwrap()
                 case HirTypeKind.Optional(_):
                     match result:
                         case Value.Option(_) | Value.Nil: ()

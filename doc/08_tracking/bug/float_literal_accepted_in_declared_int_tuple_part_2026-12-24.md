@@ -1,6 +1,6 @@
 # A float literal is accepted in an integer part of a declared tuple
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, 2026-12-26, rel100-lane-c23)
 **Found:** 2026-12-24, review 95 of `work/rel100-f32-literal-c21f`
 
 ## What is wrong
