@@ -1,0 +1,103 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Tuples holding trait objects, native
+
+Regression for `native_array_of_trait_objects_stores_bare_records_2026-12-23`:
+`(Area, i64)`, `(i64, Area)`, and `for (k, v)` over `Dict<text, Area>` failed
+to build natively at `native_trait_conversion.spl:151` with
+`missing native trait implementation: ..::Area for `.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val TRAIT_HEADER = """trait Area:
+    fn area() -> i64
+    fn name() -> text
+
+struct Sq:
+    s: i64
+
+class Re:
+    a: i64
+    b: i64
+
+impl Area for Sq:
+    fn area() -> i64: self.s * self.s
+    fn name() -> text: "sq"
+
+impl Area for Re:
+    fn area() -> i64: self.a * self.b
+    fn name() -> text: "re"
+"""
+
+describe "Tuples holding trait objects, native":
+    if host_os() != "linux":
+        skip("coerces and dispatches trait objects inside tuples", "the link line uses Linux linker flags")
+    else:
+        it "builds and reads (Trait, i64) with dynamic dispatch":
+            step("Compile and run (Area, i64) with Sq and Re, destructured and indexed")
+            val src = TRAIT_HEADER + """
+fn main() -> i64:
+    val p1: (Area, i64) = (Sq(s: 3), 11)
+    val p2: (Area, i64) = (Re(a: 2, b: 5), 22)
+    val (a1, n1) = p1
+    val (a2, n2) = p2
+    val existing: Area = Sq(s: 4)
+    val p3: (Area, i64) = (existing, 33)
+    print "{a1.name()} {a1.area()} {n1} {p1.0.area()} {a2.name()} {a2.area()} {n2} {p3.0.name()} {p3.0.area()} {p3.1}"
+    0
+"""
+            expect(native_program_output(src, "tuple_trait_left")).to_equal("sq 9 11 9 re 10 22 sq 16 33\n")
+
+        it "builds and reads (i64, Trait) with dynamic dispatch":
+            step("Compile and run (i64, Area) with Sq and Re, destructured and indexed")
+            val src = TRAIT_HEADER + """
+fn main() -> i64:
+    val p1: (i64, Area) = (11, Sq(s: 3))
+    val p2: (i64, Area) = (22, Re(a: 2, b: 5))
+    val (n1, a1) = p1
+    val (n2, a2) = p2
+    print "{n1} {a1.name()} {a1.area()} {p1.1.area()} {n2} {a2.name()} {a2.area()}"
+    0
+"""
+            expect(native_program_output(src, "tuple_trait_right")).to_equal("11 sq 9 9 22 re 10\n")
+
+        it "passes and returns tuples holding multiple concrete impls":
+            step("Compile and run helper functions accepting and returning (Area, i64) and (i64, Area)")
+            val src = TRAIT_HEADER + """
+fn make_left(flag: bool) -> (Area, i64):
+    if flag: (Sq(s: 5), 1) else: (Re(a: 3, b: 4), 2)
+
+fn make_right(flag: bool) -> (i64, Area):
+    if flag: (3, Re(a: 2, b: 7)) else: (4, Sq(s: 6))
+
+fn show_left(p: (Area, i64)) -> text:
+    val (a, n) = p
+    "{a.name()}:{a.area()}:{n}"
+
+fn main() -> i64:
+    val l1 = make_left(true)
+    val l2 = make_left(false)
+    val r1 = make_right(true)
+    val r2 = make_right(false)
+    print "{show_left(l1)} {show_left(l2)} {show_left((Sq(s: 2), 9))} {r1.0}:{r1.1.name()}:{r1.1.area()} {r2.0}:{r2.1.name()}:{r2.1.area()}"
+    0
+"""
+            expect(native_program_output(src, "tuple_trait_fn")).to_equal("sq:25:1 re:12:2 sq:4:9 3:re:14 4:sq:36\n")
+
+        it "iterates for (k, v) over Dict<text, Trait> with dynamic dispatch":
+            step("Compile and run for (k, v) over Dict<text, Area> holding Sq and Re")
+            val src = TRAIT_HEADER + """
+fn main() -> i64:
+    val d: Dict<text, Area> = {"sq": Sq(s: 3), "re": Re(a: 2, b: 5)}
+    var out = ""
+    for (k, v) in d:
+        out = out + "{k}:{v.name()}:{v.area()};"
+    print out
+    0
+"""
+            expect(native_program_output(src, "tuple_trait_dict_for")).to_equal("sq:sq:9;re:re:10;\n")
