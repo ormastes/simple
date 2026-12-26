@@ -493,6 +493,185 @@ fn _tldr_block_end_v1(lines: [text], start: i64) -> i64:
         end = end + 1
     end
 
+# Comment- and quote-aware check for an unclosed generic type-parameter list,
+# parameter list, or generic/bracketed return type after `->` in a `fn`/`me`
+# header (stopping at the header's closing `:` so inline bodies like `x < 0`
+# or untyped `fn foo(x: i64): # -> [` never match).
+# reason: single raw declaration header string has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_fn_header_unbalanced_v1(header_scan: text) -> bool:
+    val fn_decl = module_tldr_fn_decl_v1(header_scan)
+    if not fn_decl.starts_with("fn ") and not fn_decl.starts_with("me "):
+        return false
+    val n = fn_decl.byte_len()
+    var i = 3
+    var q = 0
+    var esc = false
+    var in_comment = false
+    var angle = 0
+    var prev_b = -1
+    var open = -1
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+                prev_b = -1
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            if angle > 0:
+                angle = angle - 1
+        elif b == 40 and angle == 0:
+            open = i
+            break
+        elif b == 58 and angle == 0:
+            return false
+        prev_b = b
+        i = i + 1
+    if open < 0:
+        return angle > 0
+    var paren = 0
+    var close = -1
+    i = open
+    q = 0
+    esc = false
+    in_comment = false
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            i = i + 1
+            continue
+        if b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren == 0:
+                close = i
+                break
+        i = i + 1
+    if close < 0:
+        return true
+    var saw_arrow = false
+    angle = 0
+    paren = 0
+    var bracket = 0
+    var brace = 0
+    prev_b = -1
+    q = 0
+    esc = false
+    in_comment = false
+    i = close + 1
+    while i < n:
+        val b = fn_decl.byte_at(i)
+        if in_comment:
+            if b == 10:
+                in_comment = false
+                esc = false
+                prev_b = -1
+            i = i + 1
+            continue
+        if q != 0:
+            if b == 10:
+                esc = false
+            elif esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            q = b
+            prev_b = b
+            i = i + 1
+            continue
+        if not saw_arrow:
+            if b == 58:
+                return false
+            if prev_b == 45 and b == 62:
+                saw_arrow = true
+        else:
+            if b == 58 and angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+                return false
+            elif b == 60:
+                angle = angle + 1
+            elif b == 62 and prev_b != 45:
+                if angle > 0:
+                    angle = angle - 1
+            elif b == 40:
+                paren = paren + 1
+            elif b == 41:
+                if paren > 0:
+                    paren = paren - 1
+            elif b == 91:
+                bracket = bracket + 1
+            elif b == 93:
+                if bracket > 0:
+                    bracket = bracket - 1
+            elif b == 123:
+                brace = brace + 1
+            elif b == 125:
+                if brace > 0:
+                    brace = brace - 1
+        prev_b = b
+        i = i + 1
+    saw_arrow and (angle > 0 or paren > 0 or bracket > 0 or brace > 0)
+
 # The section block owned by the top-level declaration at 0-based line `index`
 # (leading `@attribute` lines are skipped to reach the declaration). "" when
 # that line is not a top-level declaration.
@@ -509,16 +688,25 @@ pub fn module_tldr_block_at_v1(lines: [text], index: i64, kind: text) -> text:
     if kind != "impl":
         var block: [text] = [head]
         var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
+        val is_generic = kind == "generic"
+        var header_scan = head.trim()
+        var header_open = is_generic and not in_triple and module_tldr_fn_header_unbalanced_v1(header_scan)
         var j = start + 1
         while j < n:
             val line = lines[j]
-            if not in_triple and line != "":
+            if not in_triple and not header_open and line != "":
                 val b0 = line.byte_at(0)
                 if b0 != 32 and b0 != 9:
                     break
             if in_triple or line.contains("\"\"\""):
                 in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
             block.push(line)
+            if header_open:
+                if in_triple:
+                    header_open = false
+                else:
+                    header_scan = header_scan + "\n" + line.trim()
+                    header_open = module_tldr_fn_header_unbalanced_v1(header_scan)
             j = j + 1
         while block.len() > 1 and block[block.len() - 1].trim() == "":
             val _ = block.pop()
@@ -671,15 +859,34 @@ fn _tldr_first_line(block: text) -> text:
     val nl = block.index_of("\n")
     if nl < 0: block else: block.substring(0, nl)
 
+fn _tldr_generic_header_matches_v1(content: text, sig: text) -> bool:
+    if _tldr_first_line(content) == sig:
+        return true
+    val sig_len = sig.byte_len()
+    val lines = content.split("\n")
+    var acc = ""
+    var i = 0
+    val line_count = lines.len()
+    while i < line_count and acc.byte_len() < sig_len:
+        val cleaned = module_tldr_strip_line_comment_v1(lines[i]).trim()
+        if cleaned != "":
+            acc = if acc == "": cleaned else: acc + " " + cleaned
+        if acc == sig:
+            return true
+        i = i + 1
+    false
+
 fn _tldr_find_section_block_v1(rows: [text], section: text, sig: text) -> text:
     if section == "":
         return ""
     val prefix_len = section.byte_len()
+    val is_generic = section == "generic|"
     var block = ""
     for candidate in rows:
         if candidate.starts_with(section):
             val content = candidate.substring(prefix_len)
-            if _tldr_first_line(content) == sig:
+            val matched = if is_generic: _tldr_generic_header_matches_v1(content, sig) else: _tldr_first_line(content) == sig
+            if matched:
                 block = content
     block
 
@@ -824,9 +1031,10 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
         # summary does not carry. A bodyless extern has no body: without `->`
         # it returns Unit, so its header is the whole contract.
         val sig_decl = module_tldr_strip_pub_v1(sig)
-        if kind == "fn" and not sig.contains("->") and not sig_decl.starts_with("extern fn "):
+        val sig_code = module_tldr_strip_line_comment_v1(sig)
+        if kind == "fn" and not sig_code.contains("->") and not sig_decl.starts_with("extern fn "):
             return ("", "untyped-fn")
-        if kind == "fn" and sig.trim().ends_with("->"):
+        if kind == "fn" and sig_code.trim().ends_with("->"):
             return ("", "split-return-header")
         if cfg != "":
             # Attributes are joined with ";", which can also occur inside an
@@ -854,6 +1062,8 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
             block = _tldr_find_section_block_v1(rows, alt_section, sig)
         if block != "":
             parts.push(block)
+        elif kind == "fn" and _tldr_is_generic_fn_v1(module_tldr_fn_decl_v1(sig)) and not sig_decl.starts_with("extern "):
+            return ("", "missing-generic-body")
         elif kind == "fn" and sig.ends_with(":"):
             parts.push(sig + "\n    pass")
         else:
@@ -887,6 +1097,6 @@ pub fn module_tldr_stub_source_with_reason_v1(rows: [text]) -> (text, text):
 export module_tldr_is_impl_decl_v1, module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_sections_of_lines_v1, module_tldr_sections_of_lines_fast_v1, module_tldr_split_lines_v1, module_tldr_block_at_v1
 export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1, module_tldr_strip_pub_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1
-export module_tldr_fn_decl_v1, module_tldr_strip_line_comment_v1
+export module_tldr_fn_decl_v1, module_tldr_fn_header_unbalanced_v1, module_tldr_strip_line_comment_v1
 export module_tldr_line_uses_bare_param_v1
 export module_tldr_stub_source_with_reason_v1
