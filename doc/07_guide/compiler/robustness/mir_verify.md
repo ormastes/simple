@@ -116,6 +116,20 @@ beside a value, an integer beside a float, integers of two widths, and two
 different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
 too. The same cap and level switch apply.
 
+`W-JOIN-NON-TEXT` counts `xs.join(sep)` on a list whose declared element type is
+a number, a bool, a char or an option. `join` takes text elements only (decision
+39): the program stops there with "join needs text elements", and a later
+release refuses it at compile time.
+
+```simple
+val a: [i64] = [10, 11]
+a.join(" ")                        # warning: this list holds integer elements
+a.map(\x: "{x}").join(" ")         # fine
+```
+
+Silent for a `[text]`, and where the element type is not known (`list`, a type
+parameter): there the element is tested when the program runs.
+
 ### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
 
 Printed after HIR, not by the MIR verifier, but under the same limit. One line per

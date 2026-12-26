@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# W-JOIN-NON-TEXT: join on a list whose elements are known not to be text
+
+`join` takes text elements only (decision 39). Native code stops at the first
+other element (step a). Step b: lowering counts the joins whose declared element
+type is a number, a bool, a char or an option, so they can be repaired before the
+error of step c. It must stay silent for text and where the type is unknown, and
+it must never be an error.
+Row: native_join_on_non_text_elements_prints_only_separators_2026-12-24.
+"""
+
+# @tag: unit, compiler, mir, verify
+
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids}
+
+val HEAD = "W-JOIN-NON-TEXT: join takes text elements only and this list holds "
+
+fn joins_of(source: text) -> text:
+    """The element kind each warning of `source` names, plus the fatal errors if any."""
+    val ast = parse_full_frontend(source, "j.spl", "j", Logger(level: 0))
+    var hl = HirLowering.with_filename("j.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    for error in ml.errors:
+        if error.fatal:
+            return "error " + error.message
+    var out: [text] = []
+    for advisory in ml.mir_advisories:
+        if advisory.message.starts_with(HEAD):
+            out.push(advisory.message.replace(HEAD, "").split(" ")[0])
+    out.join(", ")
+
+fn join_of(declaration: text) -> text:
+    joins_of("fn main() -> i64:\n    " + declaration + "\n    print x.join(\",\")\n    0\n")
+
+describe "W-JOIN-NON-TEXT":
+    it "is a registered lowering advisory":
+        expect(mir_lowering_advisory_ids().contains("W-JOIN-NON-TEXT")).to_equal(true)
+
+    it "names the element kind, once for a join":
+        expect(join_of("val x: [i64] = [10, 11, 12]")).to_equal("integer")
+        expect(join_of("val x: [u8] = [1, 2]")).to_equal("integer")
+        expect(join_of("val x: [f64] = [1.5, 2.5]")).to_equal("float")
+        expect(join_of("val x: [bool] = [true, false]")).to_equal("bool")
+        expect(join_of("val x: [text?] = [Some(\"a\"), None]")).to_equal("optional")
+
+    it "sees the element type of a parameter and of a field":
+        expect(joins_of("fn f(x: [i64]) -> text: x.join(\",\")\nfn main() -> i64:\n    print f([1, 2])\n    0\n")).to_equal("integer")
+        expect(joins_of("class H:\n    d: [f64]\nfn main() -> i64:\n    val h = H(d: [1.5])\n    print h.d.join(\",\")\n    0\n")).to_equal("float")
+
+    it "is silent for text elements":
+        expect(join_of("val x: [text] = [\"a\", \"b\"]")).to_equal("")
+        expect(join_of("val x = [\"a\", \"b\"]")).to_equal("")
+        expect(join_of("val x = \"a b\".split(\" \")")).to_equal("")
+        expect(join_of("var x: [text] = []\n    x.push(\"a\")")).to_equal("")
+        expect(joins_of(file_read("test/fixtures/compiler/join_text_elements/text.spl"))).to_equal("")
+
+    it "is silent for the form the message recommends":
+        expect(joins_of("fn main() -> i64:\n    val y: [i64] = [1, 2]\n    print y.map(\\v: \"\{v\}\").join(\",\")\n    0\n")).to_equal("")
+        expect(join_of("val y: [i64] = [1, 2]\n    val x = y.map(\\v: \"\{v\}\")")).to_equal("")
+
+    it "is silent where the element type is not known":
+        expect(join_of("val x: list = [\"a\", 70000]")).to_equal("")
+        expect(joins_of("fn g<T>(x: [T]) -> text: x.join(\",\")\nfn main() -> i64:\n    print g([\"a\"])\n    0\n")).to_equal("")

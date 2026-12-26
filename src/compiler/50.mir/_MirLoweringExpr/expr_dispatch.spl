@@ -5407,12 +5407,23 @@ impl MirLowering:
                                         inner_kind = 5
                                 case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): inner_kind = 6
                                 case HirTypeKind.Any: inner_kind = 7
+                                case HirTypeKind.Char: inner_kind = 8
                                 case _: ()
                         case _: ()
             case None: ()
         if inner_kind == 0:
             return None
         val bare = not debug
+        if inner_kind == 8:
+            # A `char?` Option handle holds RT_CHAR, a raw code point, or (with
+            # the lexer gate OFF) a 1-char text handle. Unwrap and decode inside
+            # the Some arm (payload_kind 7) so a None enum handle never hits
+            # decode_runtime_value's non-string heap panic.
+            val char_absent = self.scalar_optional_is_none_v1(local)
+            var b_char_opt = self.builder
+            val char_present = b_char_opt.emit_unary(MirUnaryOp.Not, mir_operand_copy(char_absent), MirType.bool())
+            self.builder = b_char_opt
+            return Some(mir_operand_copy(self.render_option_by_presence(char_present, local, 7, bare, "")))
         if inner_kind == 6 or inner_kind == 7:
             # A container renders like a plain one, from the unwrapped handle;
             # the payload of an option of `Any` is a tagged word.
@@ -5852,14 +5863,68 @@ impl MirLowering:
             b_nil_end.emit_copy(nil_slot, nil_text)
             b_nil_end.terminate_goto(join_block)
             b_nil_end.switch_to_block(some_block)
+            # The slot holds an option (`Some(3)` in a literal) or the bare
+            # value (`3` in a `[i64?]` literal, or after `xs.push(3)`). The
+            # option keeps its Option form; the bare value is the boxed value
+            # of the inner type and prints as that. Read as an option, a bare
+            # 3 printed `Option::Some(24)` and a bare 1.5 a wrong float.
+            # Bug: native_optional_list_print_eightfold_2026-12-24
+            val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val form_id = b_nil_end.emit_call(enum_id_fn, [mir_operand_copy(item)], MirType.i64()) ?? item
+            val option_id = b_nil_end.emit_const_int(1)
+            val is_option = b_nil_end.emit_binop(MirBinOp.Eq, mir_operand_copy(form_id), mir_operand_copy(option_id), MirType.bool())
+            val option_block = b_nil_end.new_block(Some("enum_array_opt_option"))
+            val bare_block = b_nil_end.new_block(Some("enum_array_opt_bare"))
+            # Keep Char as Char: since boot-char (#21022) native [char?] stores
+            # boxed RT_CHAR (never a text handle), decoded via decode_runtime_value.
+            var bare_type = element
+            match element.kind:
+                case HirTypeKind.Optional(inner):
+                    bare_type = inner
+                case _: ()
+            b_nil_end.terminate_if(mir_operand_copy(is_option), option_block, bare_block)
+            b_nil_end.switch_to_block(option_block)
             self.builder = b_nil_end
             val opt_text = self.render_enum_payload_slot_text(item, element, true)
             self.fresh_text_temps[opt_text.id] = false
             var b_some_end = self.builder
             b_some_end.emit_copy(nil_slot, opt_text)
             b_some_end.terminate_goto(join_block)
-            b_some_end.switch_to_block(join_block)
+            b_some_end.switch_to_block(bare_block)
             self.builder = b_some_end
+            # What slot_text knows no text for, but the option form did, prints
+            # through the runtime. rt_to_string of a text is that same text, so
+            # an `Any` is copied: the loop frees what it appended.
+            var by_runtime = false
+            var is_any = false
+            var is_option_again = false
+            match bare_type.kind:
+                case HirTypeKind.Any: is_any = true
+                case HirTypeKind.Dict(_, _): by_runtime = true
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): by_runtime = not self.enum_payload_element_renderable_v1(bare_type)
+                case HirTypeKind.Optional(_): is_option_again = true
+                case _: ()
+            var bare_text = LocalId(id: -1)
+            if by_runtime or is_any:
+                bare_text = self.emit_interp_raw_render(item, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                if is_any:
+                    self.fresh_text_temps[bare_text.id] = false
+                    val empty = self.emit_interpolation_segment("")
+                    bare_text = self.emit_interpolation_concat(empty, mir_operand_copy(bare_text))
+                    self.emit_text_temp_free(empty.id)
+            elif is_option_again:
+                bare_text = self.emit_interpolation_segment("<?>")
+            else:
+                bare_text = self.render_enum_payload_slot_text(item, bare_type, true)
+            self.fresh_text_temps[bare_text.id] = false
+            var b_bare_end = self.builder
+            b_bare_end.emit_copy(nil_slot, bare_text)
+            b_bare_end.terminate_goto(join_block)
+            b_bare_end.switch_to_block(join_block)
+            self.builder = b_bare_end
             self.mark_tagged_text_local(nil_slot.id)
             self.fresh_text_temps[nil_slot.id] = true
             item_text = nil_slot
@@ -6393,7 +6458,9 @@ impl MirLowering:
         `f32?` payload held as an F64 local, rendered by the shortest-f32
         rt_raw_f32_to_string (TODO 889), 6 = a user-enum Optional (symbol
         `enum_owner`): the rt_unwrap_or_self payload rendered as its variant
-        (render_enum_interp_text). All are rendered in the Some arm.
+        (render_enum_interp_text), 7 = a `char?` Optional: rt_unwrap_or_self
+        decoded as MirTypeKind.Char and rendered via rt_char_from_code. All are
+        rendered in the Some arm.
         `bare` (plain `{x}`, owner decision 2026-12-05): the payload alone
         when present, `nil` when absent; `{x:?}` passes bare=false. The payload is still copied
         into a fresh string, so freeing the result never frees the stored
@@ -6423,6 +6490,18 @@ impl MirLowering:
             val enum_text = self.render_enum_interp_text(enum_word, enum_owner, enum_instance)
             payload_text = mir_operand_copy(enum_text)
             payload_text_id = enum_text.id
+        elif payload_kind == 7:
+            val char_word = self.option_payload_or_self(payload)
+            val char_val = self.decode_runtime_value(char_word, MirType(kind: MirTypeKind.Char))
+            payload_text = self.coerce_concat_operand(char_val)
+            match payload_text.kind:
+                case MirOperandKind.Copy(l):
+                    if l.id != char_val.id:
+                        payload_text_id = l.id
+                case MirOperandKind.Move(l):
+                    if l.id != char_val.id:
+                        payload_text_id = l.id
+                case _: ()
         elif payload_kind == 3:
             payload_text = self.coerce_concat_operand(payload)
             match payload_text.kind:
