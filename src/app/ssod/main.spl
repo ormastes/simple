@@ -17,7 +17,7 @@ use std.nogc_async_mut.net_service.program.{
 use std.nogc_async_mut.service.event_reclaim.{event_begin}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{
-    file_exists, file_is_regular_no_follow, file_lock, file_mode_bits_opt,
+    file_exists, file_is_regular_no_follow, file_lock, file_mode_bits_opt, file_modified_time,
     file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes, package_chmod
 }
 use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1, retained_file_open}
@@ -119,8 +119,10 @@ fn _passphrase_from(path: text, from_stdin: bool) -> Result<[u8], text>:
             case Ok(bytes): bytes
             case Err(_): return Err("cannot read the passphrase file")
         if secret.len() as i64 > 0 and secret[secret.len() - 1] == 10u8:
-            secret = secret[0:secret.len() - 1]
+            secret[secret.len() - 1] = 0u8
+            val _popped = secret.pop()
     if secret.len() as i64 == 0 or secret.len() as i64 > _MAX_PASSPHRASE_BYTES:
+        val _wiped = secure_zero_u8_slots(secret)
         return Err("the passphrase must have 1 to 1024 bytes")
     Ok(secret)
 
@@ -252,9 +254,9 @@ fn _keys(dir: text, options: Dict<text, text>, fallback_file: text) -> Result<Ss
         return Err("no keystore in {dir}; run `ssod init` first")
     _own_state(dir)?
     var secret = _passphrase(options, fallback_file)?
-    val keys = SsodKeystoreV1.open(_keystore_path(dir), secret)?
+    val keys_res = SsodKeystoreV1.open(_keystore_path(dir), secret)
     val _wiped = secure_zero_u8_slots(secret)
-    Ok(keys)
+    keys_res
 
 fn _accounts_text(path: text) -> Result<text, text>:
     if path == "":
@@ -274,10 +276,16 @@ fn _init(options: Dict<text, text>) -> Result<SsodServerV1, text>:
     _host_ready()?
     var secret = _passphrase(options, "")?
     if not dir_create_all(dir) or package_chmod(dir, 0o700) != 0:
+        val _wiped = secure_zero_u8_slots(secret)
         return Err("cannot create the state directory with mode 0700")
-    _lock(dir)?
-    val keys = SsodKeystoreV1.create(_keystore_path(dir), secret)?
+    match _lock(dir):
+        case Ok(_): pass_do_nothing
+        case Err(why):
+            val _wiped = secure_zero_u8_slots(secret)
+            return Err(why)
+    val keys_res = SsodKeystoreV1.create(_keystore_path(dir), secret)
     val _wiped = secure_zero_u8_slots(secret)
+    val keys = keys_res?
     val limits = SsodLimitsV1(sessions: _rows(options, "--max-sessions")?, families: _rows(options, "--max-families")?, codes: 2048)
     var server = _server(_option(options, "--realm", "local.lan"), _option(options, "--issuer", "https://sso.local.lan"), limits, keys)?
     server.attach_db_v1(SsodAuthorityDbV1.create(_db_path(dir))?)?
@@ -333,13 +341,17 @@ fn _reset_clock(options: Dict<text, text>) -> i64:
     0
 
 fn _verifier(options: Dict<text, text>) -> i64:
-    val secret = match _passphrase(options, ""):
+    var secret = match _passphrase(options, ""):
         case Ok(bytes): bytes
         case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
     val salt = match ssod_random_bytes_v1(16):
         case Ok(bytes): bytes
-        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
-    match account_new_password_verifier(_option(options, "--name", ""), secret, salt):
+        case Err(why):
+            val _wiped = secure_zero_u8_slots(secret)
+            return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    val made_res = account_new_password_verifier(_option(options, "--name", ""), secret, salt)
+    val _wiped = secure_zero_u8_slots(secret)
+    match made_res:
         case Ok(made):
             print made
             0
@@ -454,6 +466,8 @@ fn _serve(options: Dict<text, text>) -> i64:
     if started_kb <= 0:
         return svc_failed("ssod", "this host does not tell how much memory is used", SVC_EXIT_FAILED)
     var accounts_read_ms: i64 = 0
+    var accounts_mtime: i64 = file_modified_time(cfg.svc.account_store_path)
+    var accounts_size: i64 = file_size(cfg.svc.account_store_path)
     var failure = ""
     var hit_memory_limit = false
     while failure == "" and not service.server.store_failed_v1() and not service.audit_failed and pump.memory_healthy() and not _stopping(stop_file):
@@ -476,14 +490,19 @@ fn _serve(options: Dict<text, text>) -> i64:
         val now = current_time_ms()
         if now - accounts_read_ms >= _ACCOUNTS_EVERY_MS or now < accounts_read_ms:
             accounts_read_ms = now
-            val src = _accounts_text(cfg.svc.account_store_path)
-            if not service.accounts_current_v1(src):
-                val before = service.accounts_ok
-                pump.batch_began = event_begin(pump.reclaim)
-                val good = service.refresh_accounts_v1(src).is_ok()
-                front._end_scope(pump, service)
-                if good != before:
-                    print if good: "ssod: the accounts file is usable again" else: "ssod: the accounts file cannot be used; every POST is refused until it can"
+            val cur_mtime = file_modified_time(cfg.svc.account_store_path)
+            val cur_size = file_size(cfg.svc.account_store_path)
+            if cur_mtime == 0 or cur_mtime != accounts_mtime or cur_size != accounts_size or not service.accounts_ok:
+                accounts_mtime = cur_mtime
+                accounts_size = cur_size
+                val src = _accounts_text(cfg.svc.account_store_path)
+                if not service.accounts_current_v1(src):
+                    val before = service.accounts_ok
+                    pump.batch_began = event_begin(pump.reclaim)
+                    val good = service.refresh_accounts_v1(src).is_ok()
+                    front._end_scope(pump, service)
+                    if good != before:
+                        print if good: "ssod: the accounts file is usable again" else: "ssod: the accounts file cannot be used; every POST is refused until it can"
         match pump.run_once(64, _IDLE_STEP_MS):
             case Ok(_): pass_do_nothing
             case Err(why): failure = why

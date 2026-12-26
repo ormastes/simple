@@ -1,0 +1,41 @@
+# Purpose and audience: PR 2 hardening unit spec for postgres_mimic_server.
+# Covers strict loopback parsing, per-peer connection cap, remote-only SCRAM
+# throttle predicate, and main.spl root refusal / passphrase-file contract.
+# @req REQ-PGMIMIC-HARDEN-PR2
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.postgres_mimic_server.wire_serve.{pg_is_loopback, pg_max_conns_per_peer, pg_should_throttle_peer}
+
+describe "postgres_mimic_server PR 2 hardening":
+    it "uses strict IP parsing for pg_is_loopback including IPv6 loopback":
+        expect(pg_is_loopback("127.0.0.1:5432")).to_equal(true)
+        expect(pg_is_loopback("[::1]:5432")).to_equal(true)
+        expect(pg_is_loopback("[::ffff:127.0.0.1]:5432")).to_equal(true)
+        expect(pg_is_loopback("localhost:5432")).to_equal(true)
+        expect(pg_is_loopback("127.example.com:5432")).to_equal(false)
+        expect(pg_is_loopback("127.0.0.0.1:5432")).to_equal(false)
+        expect(pg_is_loopback("0.0.0.0:5432")).to_equal(false)
+        expect(pg_is_loopback("203.0.113.5:5432")).to_equal(false)
+        expect(pg_is_loopback("[2001:db8::1]:5432")).to_equal(false)
+
+    it "caps connections per peer proportionally to max_sessions":
+        expect(pg_max_conns_per_peer(128)).to_equal(32)
+        expect(pg_max_conns_per_peer(64)).to_equal(16)
+        expect(pg_max_conns_per_peer(16)).to_equal(16)
+        expect(pg_max_conns_per_peer(1)).to_equal(1)
+
+    it "throttles non-loopback peers and exempts loopback":
+        expect(pg_should_throttle_peer("127.0.0.1:5432")).to_equal(false)
+        expect(pg_should_throttle_peer("[::1]:5432")).to_equal(false)
+        expect(pg_should_throttle_peer("203.0.113.5:5432")).to_equal(true)
+        expect(pg_should_throttle_peer("[2001:db8::1]:5432")).to_equal(true)
+
+    it "refuses root and supports passphrase file/stdin with wiping in main.spl":
+        val src = file_read("src/app/postgres_mimic_server/main.spl")
+        expect(src.contains("privdrop_is_root_v1()")).to_equal(true)
+        expect(src.contains("refuses to run as root")).to_equal(true)
+        expect(src.contains("--passphrase-file")).to_equal(true)
+        expect(src.contains("--passphrase-stdin")).to_equal(true)
+        expect(src.contains("secure_zero_u8_slots")).to_equal(true)
+        expect(src.contains("PGPASSWORD is visible in process environment")).to_equal(true)

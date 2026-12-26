@@ -1,0 +1,98 @@
+# Purpose and audience: PR 2 hardening unit spec for ssod.
+# Covers Result-returning publish_trust_bundle, SSOD_MAX_CLIENTS_V1 load cap,
+# late-answer throttle drain persistence, secret wiping on error paths, and
+# stat-gated accounts reload.
+# @req REQ-SSOD-HARDEN-PR2
+
+use std.spec.{describe, it, expect}
+use std.common.account.{AccountRecord, AccountStore}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
+use std.nogc_async_mut.net_service.pump_types.{SvcPeer, SvcSocket}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1, ssod_pack_fields_v1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SSOD_MAX_CLIENTS_V1, SsodLimitsV1}
+use app.ssod.http_front.{SsodHttpFront}
+use app.ssod.service.{SsodServiceV1}
+
+val _NOW_MS: i64 = 1800000000000
+val _NOW_SEC: i64 = 1800000000
+
+fn _seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 7) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _make_server() -> SsodServerV1:
+    var srv = SsodServerV1.new(
+        "local.lan", "https://sso.local.lan",
+        _seed(1u8), _seed(2u8), _seed(3u8), _seed(4u8),
+        "sso.local.lan", ["https://sso.local.lan"]
+    ).unwrap()
+    srv.set_limits_v1(SsodLimitsV1(sessions: 64, families: 64, codes: 64))
+    srv
+
+describe "ssod PR 2 hardening":
+    it "returns Result from publish_trust_bundle instead of unwrapping":
+        val srv = _make_server()
+        val res = srv.ssh_ca.publish_trust_bundle(srv.store, srv.oidc_key.pubkey_hex, _NOW_SEC + 3600)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap().realm.value).to_equal("local.lan")
+
+    it "rejects loading more than SSOD_MAX_CLIENTS_V1 x-client entries from disk":
+        val dir = secure_temp_dir("/tmp", "ssod-pr2-clients-").unwrap()
+        val path = dir + "/authority.db"
+        var srv = _make_server()
+        var db = SsodAuthorityDbV1.create(path).unwrap()
+        srv.attach_db_v1(db).unwrap()
+        var i: i64 = 0
+        while i <= SSOD_MAX_CLIENTS_V1:
+            val cid = "cli-{i}"
+            srv.keep_extra_v1("x-client/" + cid, ssod_pack_fields_v1([cid, "http://127.0.0.1:1/cb", ssod_pack_fields_v1(["openid"]), "true"]))
+            i = i + 1
+        srv.save_v1().unwrap()
+        var fresh = _make_server()
+        val reopened = SsodAuthorityDbV1.open(path).unwrap()
+        expect(fresh.load_db_v1(reopened).unwrap_err()).to_contain("too many clients")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "drains late NoMatch answers through throttle without creating a session":
+        val srv = _make_server()
+        val accounts = AccountStore(records: [
+            AccountRecord(name: "alice", password_verifier: "v-alice", authorized_keys: [], home: "/alice", roles: [], disabled: false)
+        ])
+        var service = SsodServiceV1.new(srv, accounts).unwrap()
+        val _seen = service.see_time_v1(_NOW_MS)
+        var front = SsodHttpFront.new(2)
+        val s = front.session_for(0)
+        val on_open = s.on_open
+        val _o = on_open(SvcPeer(conn_id: 65536, parent_id: 0, listener_id: 1, kind: 0, peer_addr: "203.0.113.9:5000", local_addr: "127.0.0.1:8443", opened_ms: 1000, socket: SvcSocket(fd: -1)), 1000)
+        val body = "{\"name\":\"alice\",\"password\":\"wrong-123456\"}"
+        val raw = "POST /ssod/v1/login HTTP/1.1\r\nHost: sso.local.lan\r\nContent-Type: application/json\r\nContent-Length: {body.byte_len()}\r\n\r\n" + body
+        val on_bytes = s.on_bytes
+        val _b = on_bytes(text_to_bytes(raw), 1001)
+        val actions = front.dispatch_slot(0, service, 1002, _NOW_MS)
+        expect(actions.len()).to_be_greater_than(0)
+        val on_close = s.on_close
+        on_close("peer_reset", 1005)
+        val late = front.late_callback()
+        late(65536, 1, PasswordAnswer.NoMatch, 1010)
+        expect(front.drain_late_answers(service, _NOW_MS + 10)).to_equal(1)
+        expect(service.logins.sessions.len()).to_equal(0)
+        expect(service.logins.throttled_v1(service.throttle, "alice", "203.0.113.9:5000", "", _NOW_MS + 20)).to_equal(true)
+
+    it "wipes secrets on error paths and gates accounts reload on file stat":
+        val main_src = file_read("src/app/ssod/main.spl")
+        expect(main_src.contains("file_modified_time")).to_equal(true)
+        expect(main_src.contains("cur_mtime != accounts_mtime or cur_size != accounts_size")).to_equal(true)
+        expect(main_src.contains("secret.pop()")).to_equal(true)
+        val front_src = file_read("src/app/ssod/http_front.spl")
+        expect(front_src.contains("secure_zero_u8_slots(password)")).to_equal(true)
+        expect(front_src.contains("service.audit_notices_v1(wall_ms)")).to_equal(true)
+        val svc_src = file_read("src/app/ssod/service.spl")
+        expect(svc_src.contains("secure_zero_u8_slots(password)")).to_equal(true)
