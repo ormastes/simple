@@ -229,6 +229,7 @@ fn execute_callable_with_arg(
             // Use base_env if provided (spawn_isolated), otherwise use captured_env (pool.submit)
             let mut local_env = base_env.cloned().unwrap_or_else(|| Env::clone(captured_env));
             if let Some(first_param) = def.params.first() {
+                local_env.mark_local(first_param.name.clone());
                 local_env.insert(first_param.name.clone(), arg);
             }
             match exec_block(
@@ -251,11 +252,8 @@ fn execute_callable_with_arg(
         } => {
             // For lambdas, always use the captured env (they are closures)
             let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(env);
-            let mut local_env = Env::clone(env);
-            if let Some(first_param) = params.first() {
-                local_env.insert(first_param.clone(), arg);
-            }
-            evaluate_expr(
+            let mut local_env = super::lambda_body::bind_lambda_params(env, params, &[arg]);
+            super::lambda_body::eval_lambda_body(
                 body,
                 &mut local_env,
                 &mut ctx.functions,

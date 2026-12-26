@@ -79,6 +79,7 @@ fn exec_lambda_impl(
         local_env.mark_local(param.clone());
     }
 
+    let mut bound_params: Vec<String> = Vec::with_capacity(args.len());
     for (arg_idx, arg) in args.iter().enumerate() {
         let val = match values.and_then(|v| v.get(arg_idx)) {
             Some(pre) => pre.clone(),
@@ -90,7 +91,9 @@ fn exec_lambda_impl(
         // Automatically await Promise arguments
         let val = await_value(val)?;
         if let Some(name) = &arg.name {
+            local_env.mark_local(name.clone());
             local_env.insert(name.clone(), val);
+            bound_params.push(name.clone());
         } else {
             if positional_idx >= params.len() {
                 let ctx = ErrorContext::new()
@@ -101,13 +104,15 @@ fn exec_lambda_impl(
                     ctx,
                 ));
             }
-            local_env.insert(params[positional_idx].clone(), val);
+            let param_name = &params[positional_idx];
+            local_env.insert(param_name.clone(), val);
+            bound_params.push(param_name.clone());
             positional_idx += 1;
         }
     }
 
     for param in params {
-        if !local_env.contains_key(param) {
+        if !bound_params.iter().any(|b| b == param) {
             local_env.insert(param.clone(), Value::Nil);
         }
     }

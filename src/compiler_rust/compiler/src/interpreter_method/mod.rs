@@ -40,22 +40,21 @@ pub(crate) fn call_callable_field(
             body,
             env: captured_env,
         } => {
-            // Call the lambda stored in the field
-            let mut arg_vals = Vec::new();
-            for arg in args {
-                arg_vals.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
-            }
-            // Create local env from captured env and bind params
-            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-            let mut local_env = Env::clone(captured_env);
-            for (i, param) in params.iter().enumerate() {
-                if let Some(val) = arg_vals.get(i) {
-                    local_env.insert(param.clone(), val.clone());
-                }
-            }
-            // Evaluate the body expression
-            let result = evaluate_expr(body.as_ref(), &mut local_env, functions, classes, enums, impl_methods)?;
-            Ok(Some(result))
+            // Route through `exec_lambda` so field-stored lambda calls share the
+            // exact parameter local-marking, DoBlock execution, and write-back
+            // semantics of direct lambda calls (`val f = obj.cb; f(...)`).
+            crate::interpreter::interpreter_call::exec_lambda(
+                params,
+                body,
+                args,
+                env,
+                &mut Env::clone(captured_env),
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )
+            .map(Some)
         }
         Value::Function { def, captured_env, .. } => {
             // Call the function stored in the field
@@ -2029,9 +2028,15 @@ pub(crate) fn evaluate_method_call(
                     } = func
                     {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                        let mut local_env = Env::clone(&captured);
-                        // No args to bind for or_else
-                        return evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods);
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                        return crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
                     }
                     return Ok(Value::Nil);
                 }
@@ -2058,8 +2063,15 @@ pub(crate) fn evaluate_method_call(
                     } = func
                     {
                         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                        let mut local_env = Env::clone(&captured);
-                        return evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods);
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                        return crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
                     }
                     return Ok(Value::Nil);
                 }
@@ -2515,18 +2527,17 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     body,
                     env: captured_env,
                 } => {
-                    let mut arg_vals = Vec::new();
-                    for arg in args {
-                        arg_vals.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
-                    }
-                    let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured_env);
-                    let mut local_env = Env::clone(captured_env);
-                    for (i, param) in params.iter().enumerate() {
-                        if let Some(val) = arg_vals.get(i) {
-                            local_env.insert(param.clone(), val.clone());
-                        }
-                    }
-                    let result = evaluate_expr(body.as_ref(), &mut local_env, functions, classes, enums, impl_methods)?;
+                    let result = crate::interpreter::interpreter_call::exec_lambda(
+                        params,
+                        body,
+                        args,
+                        env,
+                        &mut Env::clone(captured_env),
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     return Ok((result, None));
                 }
                 Value::Function { def, captured_env, .. } => {

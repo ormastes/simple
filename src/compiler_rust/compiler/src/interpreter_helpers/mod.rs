@@ -24,7 +24,7 @@ pub(crate) use method_dispatch::{
 pub(crate) use collections::range_object_values;
 pub(crate) use objects::{create_range_object, create_range_object_opt, create_range_object_step, spawn_actor_with_expr};
 
-pub(crate) use lambda_body::eval_lambda_body;
+pub(crate) use lambda_body::{bind_lambda_params, eval_lambda_body};
 
 pub(crate) use args::{counted_from_end, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index};
 

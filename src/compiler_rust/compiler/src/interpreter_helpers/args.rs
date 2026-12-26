@@ -117,10 +117,11 @@ pub(crate) fn apply_lambda_to_vec(
             let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
             let mut results = Vec::new();
             for item in arr {
-                let mut local_env = Env::clone(captured);
-                if let Some(param) = params.first() {
-                    local_env.insert(param.clone(), item.clone());
-                }
+                let mut local_env = super::lambda_body::bind_lambda_params(
+                    captured,
+                    params,
+                    std::slice::from_ref(item),
+                );
                 let result = super::lambda_body::eval_lambda_body(
                     body,
                     &mut local_env,

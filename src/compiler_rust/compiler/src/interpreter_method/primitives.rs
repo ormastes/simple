@@ -90,11 +90,19 @@ pub(crate) fn int_times(
     {
         let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
         for i in 0..n.max(0) {
-            let mut local_env = Env::clone(&captured);
-            if let Some(param) = params.first() {
-                local_env.insert(param.clone(), Value::Int(i));
-            }
-            let result = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+            let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                &captured,
+                &params,
+                &[Value::Int(i)],
+            );
+            let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                &body,
+                &mut local_env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?;
             results.push(result);
         }
     }
@@ -618,14 +626,21 @@ pub fn handle_bool_methods(
             if b {
                 let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
                 if let Value::Lambda {
-                    params: _,
+                    params,
                     body,
                     env: captured,
                 } = func
                 {
                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                    let mut local_env = Env::clone(&captured);
-                    let result = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                    let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     return Ok(Some(Value::some(result)));
                 }
                 return Ok(Some(Value::some(Value::Nil)));
@@ -637,14 +652,14 @@ pub fn handle_bool_methods(
             let else_func = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let func = if b { then_func } else { else_func };
             if let Value::Lambda {
-                params: _,
+                params,
                 body,
                 env: captured,
             } = func
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut local_env = Env::clone(&captured);
-                return Ok(Some(evaluate_expr(
+                let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
+                return Ok(Some(crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,
                     &mut local_env,
                     functions,

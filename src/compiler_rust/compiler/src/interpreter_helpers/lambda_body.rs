@@ -24,6 +24,23 @@ use simple_parser::ast::{Block, ClassDef, Expr, FunctionDef};
 
 use super::super::{evaluate_expr, Control, Enums, ImplMethods};
 
+/// Build a fresh lambda execution environment from `captured`, marking every
+/// parameter in `params` as local (so lambda parameters ALWAYS shadow imported
+/// or module-level functions and globals of the same name) and binding each
+/// parameter to the corresponding argument in `args` (or `Value::Nil` when
+/// omitted).
+///
+/// Bug: `lambda_parameter_loses_against_function_imported_by_caller_2026-12-24`.
+pub(crate) fn bind_lambda_params(captured: &Env, params: &[String], args: &[Value]) -> Env {
+    let mut local_env = captured.clone();
+    for (i, param) in params.iter().enumerate() {
+        local_env.mark_local(param.clone());
+        let val = args.get(i).cloned().unwrap_or(Value::Nil);
+        local_env.insert(param.clone(), val);
+    }
+    local_env
+}
+
 /// Evaluate a lambda body in `env`, forcing a multi-line (`DoBlock` /
 /// `UnsafeBlock`) body instead of reifying it into a `Value::BlockClosure`.
 pub(crate) fn eval_lambda_body(

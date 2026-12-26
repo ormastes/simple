@@ -501,13 +501,8 @@ pub(crate) fn call_value_with_args(
         } => {
             let _closure_origin = ClosureOriginGuard::enter_closure(&captured);
             // Execute lambda with given args
-            let mut local_env = Env::clone(captured);
-            for (i, param) in params.iter().enumerate() {
-                if let Some(arg) = args.get(i) {
-                    local_env.insert(param.clone(), arg.clone());
-                }
-            }
-            evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods)
+            let mut local_env = super::interpreter_helpers::bind_lambda_params(captured, params, &args);
+            super::interpreter_helpers::eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)
         }
         Value::Function { def, captured_env, .. } => {
             // An owned fn is written in its owner module; an owner-less one

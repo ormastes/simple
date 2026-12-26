@@ -597,13 +597,22 @@ pub(super) fn eval_builtin(
             })?;
             let val = evaluate_expr(&inner_expr.value, env, functions, classes, enums, impl_methods)?;
             if let Value::Lambda {
-                body, env: captured, ..
+                params,
+                body,
+                env: captured,
             } = val
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut captured_clone = Env::clone(&captured);
+                let mut captured_clone = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, &[]);
                 GENERATOR_YIELDS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
-                let _ = evaluate_expr(&body, &mut captured_clone, functions, classes, enums, impl_methods);
+                let _ = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                    &body,
+                    &mut captured_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                );
                 let yields = GENERATOR_YIELDS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
                 let gen = GeneratorValue::new_with_values(yields);
                 return Ok(Some(Value::Generator(gen)));
