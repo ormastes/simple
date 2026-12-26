@@ -2,10 +2,11 @@
 
 Goal: the Simple SDK for Windows can be downloaded through `spm` and the Simply page.
 
-**State at 10:00 KST on 2026-12-26:** not reached. No Windows SDK is published. The SDK
+**State at 13:44 KST on 2026-12-26:** not reached. No Windows SDK is published. The SDK
 script fixes and the two ladder fixes (#20910) have landed. Phase 1 passed on Linux and
-Windows in ladder run 51855880082, and its publish job waits for a runner. A tools release,
-the SDK release and the download test come after it.
+Windows in ladder run 51855880082 and was published as `rc-1.0.0-rc.86`; the Windows
+phase-1 compiler built and ran a `std` program (TODO 1597). The tools release, SDK release
+and download test remain separate work.
 
 **Time left (estimate):** about 15 to 30 hours if nothing fails, most of it GitHub queue and
 build time. Basis: the last two completed tools runs took 14 and 19 hours from dispatch to
@@ -18,7 +19,7 @@ gate adds a fix, a review and at least one more run.
 | # | Item | State | Next action |
 |---|---|---|---|
 | 1 | SDK package and qualification fixes | **Landed**: #20774, #20824 | None |
-| 2 | Linux and Windows compilers from one commit | Built in run 51855880082, phase 1, both platforms; publish job queued | Check the published RC, then native-build a `std` program on Windows (TODO 1597) |
+| 2 | Linux and Windows compilers from one commit | **Complete**: `rc-1.0.0-rc.86` published from 4c7b648b53d1; Windows `std` native-build/run passed (TODO 1597) | Use the same commit and RC in items 3 and 4; this does not mark the SDK released |
 | 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` as in item 3, when no other run waits (TODO 1596) |
 | 4 | SDK release | Blocked by 2 and 3 | Dispatch `sdk-release.yml` |
 | 5 | Download test on Windows | Blocked by 4 | See item 5 below |
@@ -66,10 +67,13 @@ commits back only if a later step shows that they are needed.
 - The Windows runner entry has not run as a built program from this catalog. A local build of
   it with the rc.84 compiler ran out of memory at a cap of 16 GiB.
 - The new runtime lookup has not run in a built compiler.
-- A program that uses `std` fails in `native-build` with the rc.84 Windows compiler
-  (`visibility-manifest-source-binding-invalid`). The fixes #20539 and #20560 are newer than
-  rc.84 and are untested on Windows. **Check this first** on the new compiler. Record:
-  `released_compiler_unusable_in_user_git_project_2026-12-23`.
+- A program that uses `std` failed in `native-build` with the rc.84 Windows compiler
+  (`visibility-manifest-source-binding-invalid`). The rc.86 Windows phase-1 compiler now
+  builds and runs it: receipt `rcpt_win_s1_1597_rc86_20261226` records PASS 9/9,
+  `main_std.exe` printing `std ok`, exit 0, 3.24 seconds and 57 MiB RSS. TODO 1597 is
+  closed on that exact build/run criterion without a native rerun. The linked bug
+  `released_compiler_unusable_in_user_git_project_2026-12-23` remains open pending SDK
+  publication; this compiler-package check is not an SDK release or installation test.
 - `simple doc`: `simple_doc` is still not in the tools catalog. Gate 1 also accepts
   `doc-coverage --help`, and `simple_doc_coverage` is a required SDK tool, so this should not stop
   the release. Not tested with the real tools.
@@ -103,6 +107,11 @@ commits back only if a later step shows that they are needed.
   51472869919. A Windows run of four rungs took about 21 hours. Higher rungs add risk and
   time, not a package that the SDK needs.
 - `rc-1.0.0-rc.85` has no Windows package, so it is not a pair.
+- **Published pair and Windows check:** `rc-1.0.0-rc.86` contains the Linux and Windows
+  phase-1 SPKs from 4c7b648b53d18a2c19e631a76b28204191ebf08c. Existing receipt
+  `rcpt_win_s1_1597_rc86_20261226` closes TODO 1597 with PASS 9/9 on Windows x86_64:
+  `main_std.exe` printed `std ok`, exited 0 in 3.24 seconds and used 57 MiB RSS. This is
+  compiler-package evidence only; no SDK publication is claimed.
 
 ## Item 3: tools release
 
