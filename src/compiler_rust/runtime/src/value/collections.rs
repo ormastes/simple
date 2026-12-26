@@ -8070,6 +8070,41 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
     std::process::exit(1);
 }
 
+/// `v as f64` / `v as f32` where `v` is `any`: accepts float, signed/unsigned
+/// int (including heap-boxed wide u64), and bool (`1.0`/`0.0`). Text and nil
+/// stop with the interpreter's type error.
+/// Bug: doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> RuntimeValue {
+    if value.is_float() {
+        return RuntimeValue::from_float(value.as_float());
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return RuntimeValue::from_float(u as f64);
+    }
+    if value.is_int() {
+        return RuntimeValue::from_float(value.as_int() as f64);
+    }
+    if value.is_bool() {
+        return RuntimeValue::from_float(if value.as_bool() { 1.0 } else { 0.0 });
+    }
+    let kind = if value.is_nil() {
+        "nil"
+    } else if value.heap_type() == Some(HeapObjectType::String) {
+        "str"
+    } else {
+        "any"
+    };
+    crate::sandbox_exit::before_fatal();
+    eprintln!(
+        "error: semantic: type mismatch: cannot cast {} to f{}",
+        kind,
+        bits.unsigned_abs()
+    );
+    std::process::exit(1);
+}
+
 thread_local! {
     /// Final values of `&mut` parameters, by parameter position.
     static MUT_PARAM_VALUES: std::cell::RefCell<Vec<Option<RuntimeValue>>> = const { std::cell::RefCell::new(Vec::new()) };

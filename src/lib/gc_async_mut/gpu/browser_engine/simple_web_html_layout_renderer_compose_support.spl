@@ -5,6 +5,7 @@
 # name defined here.
 
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{simple_web_interaction_take}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{compute_styles, extract_css_vw, SIMPLE_WEB_STICKY_TOP_AUTO, Style, split_top_level_commas, shadow_length_prefix, web_canvas_background_authored, build_ancestor_clip_cache, paint_clip_at, input_accepts_text_overlay, input_text_paint_plan, input_text_paint_plan_with_overlay, paint, paint_tiled, layout, web_html_layout_tree, LayoutResult, TextWrapCache, zero_i32_list, neg_one_i32_list, shifted_i32_list, empty_i32_lists, browser_layout_framebuffer_filled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{_SimpleWebAnimationFrameIndex, _SimpleWebAnimationSchedule, _simple_web_hit_target_node}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
@@ -17,7 +18,8 @@ use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.color.types.{from_rgba}
 use std.common.animation.timing.{parse_timing_function}
-use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeRegistry}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{WebAnimationItem, web_style_animation_items}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeEntry, KeyframeRegistry}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{BrowserCssAnimationInstance, CSSValue, browser_css_animation_capacity_available}
 
 pub struct SimpleWebInputTextHitMap:
@@ -655,16 +657,23 @@ fn _animation_direction_is_forwards(direction: text, iteration: i64) -> bool:
         return iteration % 2 != 0
     true
 
-fn _css_animation_signature(st: Style) -> text:
+fn _css_animation_signature(item: WebAnimationItem) -> text:
     (
-        st.animation_name + "\u001f" +
-        st.animation_duration_ms.to_text() + "\u001f" +
-        st.animation_delay_ms.to_text() + "\u001f" +
-        st.animation_timing_function + "\u001f" +
-        st.animation_iteration_count + "\u001f" +
-        st.animation_direction + "\u001f" +
-        st.animation_fill_mode
+        item.name + "\u001f" +
+        item.duration_ms.to_text() + "\u001f" +
+        item.delay_ms.to_text() + "\u001f" +
+        item.timing + "\u001f" +
+        item.iteration + "\u001f" +
+        item.direction + "\u001f" +
+        item.fill_mode
     )
+
+# Key of an animation instance: its target, plus its position for the second
+# and later entries of an `animation-name` list.
+fn _css_animation_instance_key(target_key: text, list_index: i64) -> text:
+    if list_index == 0:
+        return target_key
+    target_key + "#" + list_index.to_text()
 
 val CSS_ANIMATION_MAX_TIME_MS: i64 = 9223372036854775807
 val CSS_ANIMATION_MIN_TIME_MS: i64 = -9223372036854775808
@@ -724,48 +733,95 @@ fn _css_animation_next_frame_ms(current_time_ms: i64) -> i64:
         return -1
     next_ms
 
-fn _simple_web_animation_frame_index(
-    styles: [Style], nodes: [HNode], child_index: HtmlChildIndex,
-    registry: KeyframeRegistry,
-    instances: [BrowserCssAnimationInstance], include_signatures: bool
-) -> _SimpleWebAnimationFrameIndex:
-    val target_keys = _simple_web_animation_target_keys(nodes, child_index)
-    var signatures: [text] = if include_signatures:
-        [""; styles.len()]
-    else:
-        []
-    var style_index = 0
-    while style_index < styles.len():  # cpu-lane-loop-ok: optional animation-signature pass over styles; bound is the style count and only the reconcile caller requests signatures
-        if (include_signatures and
-            styles[style_index].animation_name != "none" and
-            styles[style_index].animation_duration_ms > 0
-        ):
-            signatures[style_index] = _css_animation_signature(
-                styles[style_index]
-            )
-        style_index = style_index + 1
+# Whether an @keyframes rule animates a property that may move boxes. Every
+# property counts except the three that are known only to change paint.
+fn _simple_web_keyframes_need_layout(entry: KeyframeEntry) -> bool:
+    for frame in entry.frames:  # cpu-lane-loop-ok: the frames of one @keyframes entry; bound is the declared frame count
+        for declaration in frame.properties:  # cpu-lane-loop-ok: the declarations of one keyframe
+            val property = declaration.property.trim().lower()
+            if property != "background-color" and property != "color" and property != "opacity":
+                return true
+    false
 
+# Whether a listed CSS transition moves boxes: only these six of the
+# transitioned properties take part in layout.
+# reason: per-frame yes/no between the renderer and its retained session, like simple_web_layout_animation_needs_layout; no domain type exists
+# @allow(primitive_api)
+pub fn simple_web_layout_transitions_need_layout(
+    instances: [BrowserCssAnimationInstance]
+) -> bool:
+    for instance in instances:  # cpu-lane-loop-ok: the live instance list
+        if instance.transition.len() > 0:
+            val property = instance.transition[0].property
+            if (
+                property == "width" or property == "height" or
+                property == "left" or property == "top" or
+                property == "right" or property == "bottom"
+            ):
+                return true
+    false
+
+# Whether every transition in `current` was already in `drawn`, the list of
+# the last drawn frame. Both lists keep the order in which transitions start;
+# another order only costs one extra frame.
+# reason: per-frame yes/no between the renderer and its retained session; no domain type exists
+# @allow(primitive_api)
+pub fn simple_web_layout_transitions_all_drawn(
+    drawn: [BrowserCssAnimationInstance], current: [BrowserCssAnimationInstance]
+) -> bool:
+    var at: i64 = 0
+    for instance in current:  # cpu-lane-loop-ok: one merge walk over the two live instance lists
+        if instance.transition.len() > 0:
+            var found = false
+            while at < drawn.len() and not found:  # cpu-lane-loop-ok: `at` only advances, so the walk is linear in both lists
+                val old = drawn[at]
+                if old.transition.len() > 0:
+                    found = (
+                        old.target_key == instance.target_key and
+                        old.transition[0].property == instance.transition[0].property and
+                        old.start_time_ms == instance.start_time_ms and
+                        old.delay_ms == instance.delay_ms and
+                        old.duration_ms == instance.duration_ms
+                    )
+                at = at + 1
+            if not found:
+                return false
+    true
+
+fn _simple_web_animation_frame_index(
+    nodes: [HNode], child_index: HtmlChildIndex,
+    registry: KeyframeRegistry,
+    instances: [BrowserCssAnimationInstance]
+) -> _SimpleWebAnimationFrameIndex:
     var keyframes_by_name: Dict<text, i32> = {}
+    var layout_keyframes: [bool] = []
+    var waapi_layout_required = false
     var keyframe_index = 0
     while keyframe_index < registry.entries.len():  # cpu-lane-loop-ok: builds the keyframe-name to index dict; bound is the declared @keyframes count
-        keyframes_by_name[registry.entries[keyframe_index].name] = (
-            keyframe_index
-        )
+        val entry = registry.entries[keyframe_index]
+        keyframes_by_name[entry.name] = keyframe_index
+        val needs_layout = _simple_web_keyframes_need_layout(entry)
+        layout_keyframes.push(needs_layout)
+        if needs_layout and entry.name.starts_with("__simple_waapi_"):
+            waapi_layout_required = true
         keyframe_index = keyframe_index + 1
 
     var instances_by_target: Dict<text, i32> = {}
     var instance_index = 0
     while instance_index < instances.len():  # cpu-lane-loop-ok: builds the target-key to instance index dict; bound is the live animation instance count (capacity-capped)
-        if not instances[instance_index].script:
-            instances_by_target[instances[instance_index].target_key] = (
-                instance_index
-            )
+        val instance = instances[instance_index]
+        if not instance.script and instance.transition.len() == 0:
+            instances_by_target[_css_animation_instance_key(
+                instance.target_key, instance.list_index
+            )] = instance_index
         instance_index = instance_index + 1
     _SimpleWebAnimationFrameIndex(
-        target_keys: target_keys,
-        signatures: signatures,
+        target_keys: _simple_web_animation_target_keys(nodes, child_index),
         keyframes_by_name: keyframes_by_name,
-        instances_by_target: instances_by_target
+        layout_keyframes: layout_keyframes,
+        waapi_layout_required: waapi_layout_required,
+        instances_by_target: instances_by_target,
+        nodes: nodes
     )
 
 # reason: viewport width/height in px mirror the cascade evaluator extract_css_vw(text, i32, bool, i32)
@@ -779,101 +835,89 @@ pub fn simple_web_layout_reconcile_animation_instances(
     val nodes = parse_html(html)
     val rules = extract_css_vw(html, width, false, viewport_h)
     val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index, false, true)
+    # -1 -1: the viewport defaults this call has always used.
+    val styles = compute_styles(
+        nodes, rules, child_index, false, true, -1, -1,
+        simple_web_interaction_take(nodes, child_index)
+    )
     val registry = _simple_web_extract_keyframes(html)
     if registry.entries.len() == 0:
         return []
     val frame_index = _simple_web_animation_frame_index(
-        styles, nodes, child_index, registry, previous, true
+        nodes, child_index, registry, previous
     )
     var reconciled: [BrowserCssAnimationInstance] = []
     var style_index = 0
     while style_index < styles.len():  # cpu-lane-loop-ok: one pass over styles reconciling declared animations against the previous instance list; bound is the style count, runs on animation reconcile, not on paint
-        val st = styles[style_index]
-        val keyframe_index = (
-            frame_index.keyframes_by_name.get(st.animation_name) ?? -1
-        )
-        if (
-            st.animation_name != "none" and
-            st.animation_duration_ms > 0 and
-            keyframe_index >= 0
-        ):
-            val target_key = frame_index.target_keys[style_index]
-            if (
-                target_key != "" and
-                browser_css_animation_capacity_available(reconciled.len())
-            ):
-                val signature = frame_index.signatures[style_index]
-                val paused = st.animation_play_state == "paused"
-                val duration_ms = st.animation_duration_ms.to_i64()
-                val delay_ms = st.animation_delay_ms.to_i64()
-                val iteration_count = _css_animation_iteration_count(
-                    st.animation_iteration_count
-                )
-                val old_index = (
-                    frame_index.instances_by_target.get(target_key) ?? -1
-                )
+        val target_key: text = if styles[style_index].animation_name == "none":
+            ""
+        else:
+            frame_index.key_at(style_index as i32)
+        # Keyframes start when the box appears and end when it goes.
+        if target_key != "" and frame_index.rendered(style_index as i32, styles):
+            for item in web_style_animation_items(styles[style_index]):  # cpu-lane-loop-ok: one element's animation-name list
                 if (
-                    (not reset_descendants or target_key == "path:") and
-                    old_index >= 0 and
-                    previous[old_index].signature == signature
+                    (frame_index.keyframes_by_name.get(item.name) ?? -1) >= 0 and
+                    browser_css_animation_capacity_available(reconciled.len())
                 ):
-                    val old = previous[old_index]
-                    if paused and not old.paused:
-                        val elapsed = _css_animation_sub_ms_no_wrap(
-                            current_time_ms, old.start_time_ms
-                        )
-                        val paused_elapsed = if elapsed > 0:
-                            elapsed
-                        else:
-                            0
-                        reconciled.push(BrowserCssAnimationInstance(
-                            target_key: target_key,
-                            signature: signature,
-                            start_time_ms: old.start_time_ms,
-                            paused: true,
-                            paused_elapsed_ms: paused_elapsed,
-                            duration_ms: duration_ms,
-                            delay_ms: delay_ms,
-                            timing: old.timing,
-                            iteration_count: iteration_count,
-                            name: st.animation_name
-                        ))
-                    elif not paused and old.paused:
-                        reconciled.push(BrowserCssAnimationInstance(
-                            target_key: target_key,
-                            signature: signature,
-                            start_time_ms: _css_animation_sub_ms_no_wrap(
-                                current_time_ms, old.paused_elapsed_ms
-                            ),
-                            paused: false,
-                            paused_elapsed_ms: old.paused_elapsed_ms,
-                            duration_ms: duration_ms,
-                            delay_ms: delay_ms,
-                            timing: old.timing,
-                            iteration_count: iteration_count,
-                            name: st.animation_name
-                        ))
-                    else:
-                        reconciled.push(old)
-                else:
-                    if val timing = parse_timing_function(
-                        st.animation_timing_function
+                    val old_index = frame_index.instances_by_target.get(
+                        _css_animation_instance_key(target_key, item.index)
+                    ) ?? -1
+                    val signature = _css_animation_signature(item)
+                    if (
+                        (not reset_descendants or target_key == "path:") and
+                        old_index >= 0 and
+                        previous[old_index].signature == signature
                     ):
+                        reconciled.push(_css_animation_set_paused(
+                            previous[old_index], item.play_state == "paused",
+                            current_time_ms
+                        ))
+                    elif val timing = parse_timing_function(item.timing):
                         reconciled.push(BrowserCssAnimationInstance(
                             target_key: target_key,
                             signature: signature,
                             start_time_ms: new_epoch_ms,
-                            paused: paused,
+                            paused: item.play_state == "paused",
                             paused_elapsed_ms: 0,
-                            duration_ms: duration_ms,
-                            delay_ms: delay_ms,
+                            duration_ms: item.duration_ms,
+                            delay_ms: item.delay_ms,
                             timing: timing,
-                            iteration_count: iteration_count,
-                            name: st.animation_name
+                            iteration_count: _css_animation_iteration_count(
+                                item.iteration
+                            ),
+                            name: item.name,
+                            list_index: item.index
                         ))
         style_index = style_index + 1
     reconciled
+
+# The same animation after `animation-play-state` changed at `now_ms`.
+fn _css_animation_set_paused(
+    old: BrowserCssAnimationInstance, paused: bool, now_ms: i64
+) -> BrowserCssAnimationInstance:
+    if paused == old.paused:
+        return old
+    var start_time_ms = old.start_time_ms
+    var paused_elapsed_ms = old.paused_elapsed_ms
+    if paused:
+        val elapsed = _css_animation_sub_ms_no_wrap(now_ms, old.start_time_ms)
+        paused_elapsed_ms = if elapsed > 0: elapsed else: 0
+    else:
+        start_time_ms = _css_animation_sub_ms_no_wrap(now_ms, old.paused_elapsed_ms)
+    BrowserCssAnimationInstance(
+        target_key: old.target_key,
+        signature: old.signature,
+        start_time_ms: start_time_ms,
+        paused: paused,
+        paused_elapsed_ms: paused_elapsed_ms,
+        duration_ms: old.duration_ms,
+        delay_ms: old.delay_ms,
+        timing: old.timing,
+        iteration_count: old.iteration_count,
+        name: old.name,
+        list_index: old.list_index
+    )
 
 fn _animation_computed_length(value: i32) -> CSSValue:
     CSSValue.Length(v: value.to_f64(), unit: "px")
@@ -941,38 +985,38 @@ fn _simple_web_layout_animation_schedule(
 ) -> _SimpleWebAnimationSchedule:
     var latest_end: i64 = -1
     var next_change: i64 = -1
+    var layout_required = (
+        frame_index.waapi_layout_required or
+        simple_web_layout_transitions_need_layout(animation_instances)
+    )
     var style_index = 0
     while style_index < styles.len():  # cpu-lane-loop-ok: one pass over styles computing the frame's animation end/next timestamps; bound is the style count, once per animation-schedule build
         val st = styles[style_index]
-        val keyframe_index = (
-            frame_index.keyframes_by_name.get(st.animation_name) ?? -1
-        )
-        if (
-            st.animation_name != "none" and
-            st.animation_duration_ms > 0 and
-            keyframe_index >= 0
-        ):
-            val target_key = frame_index.target_keys[style_index]
-            val matched_index = (
-                frame_index.instances_by_target.get(target_key) ?? -1
-            )
+        val items: [WebAnimationItem] = if st.animation_name == "none": [] else: web_style_animation_items(st)
+        for item in items:  # cpu-lane-loop-ok: one element's animation-name list
+            val keyframes = frame_index.keyframes_by_name.get(item.name) ?? -1
+            if keyframes < 0:
+                continue
+            if frame_index.layout_keyframes[keyframes]:
+                layout_required = true
+            val matched_index = frame_index.instances_by_target.get(
+                _css_animation_instance_key(
+                    frame_index.key_at(style_index as i32), item.index
+                )
+            ) ?? -1
             val matched = matched_index >= 0
             val paused = if matched:
                 animation_instances[matched_index].paused
             else:
-                st.animation_play_state == "paused"
+                item.play_state == "paused"
             val start_time_ms = if matched:
                 animation_instances[matched_index].start_time_ms
             else:
                 0
-            val animation_start = (
-                _css_animation_add_ms_no_wrap(
-                    start_time_ms, st.animation_delay_ms.to_i64()
-                )
+            val animation_start = _css_animation_add_ms_no_wrap(
+                start_time_ms, item.delay_ms
             )
-            val iteration_count = _css_animation_iteration_count(
-                st.animation_iteration_count
-            )
+            val iteration_count = _css_animation_iteration_count(item.iteration)
             val infinite = iteration_count < 0.0
             var animation_end: i64 = -1
             if infinite:
@@ -982,7 +1026,7 @@ fn _simple_web_layout_animation_schedule(
                 animation_end = _css_animation_add_ms_no_wrap(
                     animation_start,
                     _css_animation_active_duration_ms(
-                        st.animation_duration_ms.to_i64(), iteration_count
+                        item.duration_ms, iteration_count
                     )
                 )
                 if animation_end < 0:
@@ -1013,19 +1057,36 @@ fn _simple_web_layout_animation_schedule(
                 ):
                     next_change = candidate
         style_index = style_index + 1
-    for instance in animation_instances:  # cpu-lane-loop-ok: folds the script animations into the schedule; bound is the live animation instance count
-        if instance.script and not instance.paused:
-            if instance.due_ms < 0:
-                latest_end = -2
-            elif latest_end != -2 and instance.due_ms > latest_end:
-                latest_end = instance.due_ms
+    for instance in animation_instances:  # cpu-lane-loop-ok: folds script animations and running CSS transitions into the schedule; bound is the live animation instance count
+        if instance.script:
+            val ki = frame_index.keyframes_by_name.get(instance.name) ?? -1
+            if ki >= 0 and frame_index.layout_keyframes[ki]:
+                layout_required = true
+            if not instance.paused:
+                if instance.due_ms < 0:
+                    latest_end = -2
+                elif latest_end != -2 and instance.due_ms > latest_end:
+                    latest_end = instance.due_ms
+                if current_time_ms >= 0:
+                    val script_next = _simple_web_css_animation_instance_next_ms(instance, current_time_ms)
+                    if script_next >= 0 and (next_change < 0 or script_next < next_change):
+                        next_change = script_next
+        elif instance.transition.len() > 0:
+            val transition_end = _css_animation_add_ms_no_wrap(
+                instance.start_time_ms, instance.delay_ms + instance.duration_ms
+            )
+            if latest_end != -2 and transition_end > latest_end:
+                latest_end = transition_end
             if current_time_ms >= 0:
-                val script_next = _simple_web_css_animation_instance_next_ms(instance, current_time_ms)
-                if script_next >= 0 and (next_change < 0 or script_next < next_change):
-                    next_change = script_next
+                val candidate = _simple_web_css_animation_instance_next_ms(
+                    instance, current_time_ms
+                )
+                if candidate >= 0 and (next_change < 0 or candidate < next_change):
+                    next_change = candidate
     _SimpleWebAnimationSchedule(
         animation_end_ms: latest_end,
-        animation_next_ms: next_change
+        animation_next_ms: next_change,
+        layout_required: layout_required
     )
 
 # reason: viewport width/height in px mirror the cascade evaluator extract_css_vw(text, i32, bool, i32)
@@ -1042,7 +1103,7 @@ pub fn simple_web_layout_animation_end_ms(
     if registry.entries.len() == 0:
         return -1
     val frame_index = _simple_web_animation_frame_index(
-        styles, nodes, child_index, registry, [], false
+        nodes, child_index, registry, []
     )
     _simple_web_layout_animation_schedule(
         styles, -1, [], frame_index

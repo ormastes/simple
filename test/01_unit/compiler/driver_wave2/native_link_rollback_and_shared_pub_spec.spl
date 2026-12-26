@@ -1,0 +1,163 @@
+# @cover src/compiler/80.driver/driver_build/native_link_receipt_v1.spl
+# @req REQ-TODO-1257
+"""
+Regression and prevention tests for TODO #1257:
+- Keyed executable relink cleans up `.link-backup-*` on both success and rollback
+- Keyed executable relink restores previous executable and preserves `.link-receipt`
+  on runner failure and on input drift
+- Staged shared publication preserves the previous shared library when inputs drift
+  or when a keyed runner returns Ok without writing the staged output
+- Temporary `.simple-native-build-*.tmp` failure cleans up the temp artifact while
+  leaving the existing executable untouched
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, file_write}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.backend.llvm_native_link.{NativeLinkOptions, llvm_native_prefers_size_linker_v1}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.common.cache_contract.native_initializer_result_v2.{NativeLinkedArtifactV2}
+use compiler.driver.driver_build.native_link_receipt_v1.{
+    native_executable_link_with_runner_v1,
+    native_shared_link_with_runner_v1,
+    native_link_input_digest_v1,
+    native_link_options_text_v1,
+    _observed_link_key_v1
+}
+
+fn _count_prefix(dir: text, prefix: text) -> i64:
+    var count: i64 = 0
+    for entry in dir_list(dir):
+        if entry.starts_with(prefix):
+            count = count + 1
+    count
+
+fn _exe_write_ok(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    if not file_write(output, "new-executable-bytes"):
+        return Err("write failed")
+    Ok(NativeLinkedArtifactV2(output_path: output, startup: None))
+
+fn _exe_fail_after_write(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    val _w = file_write(output, "partial-executable-bytes")
+    Err("simulated link failure")
+
+fn _exe_drift_object(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    if not file_write(output, "drifted-executable-bytes"):
+        return Err("write failed")
+    if not file_write(objects[0], "mutated-object"):
+        return Err("mutate failed")
+    Ok(NativeLinkedArtifactV2(output_path: output, startup: None))
+
+fn _shared_drift_input(objects: [text], staged: text, config: NativeLinkConfig) -> Result<text, text>:
+    if not file_write(staged, "new-shared-bytes"):
+        return Err("stage write failed")
+    if not file_write(objects[0], "mutated-archive"):
+        return Err("mutate failed")
+    Ok(staged)
+
+fn _shared_silent_no_output(objects: [text], staged: text, config: NativeLinkConfig) -> Result<text, text>:
+    Ok(staged)
+
+describe "keyed executable rollback and staged shared publication (todo:1257)":
+    it "removes backup directory on keyed relink success and writes receipt":
+        val root = secure_temp_dir(get_temp_dir(), "exe-backup-ok-").unwrap()
+        val obj = root + "/input.o"
+        val out = root + "/app"
+        expect(file_write(obj, "stable-object")).to_equal(true)
+        expect(file_write(out, "old-executable")).to_equal(true)
+        val opts = NativeLinkOptions.default()
+        val digest = native_link_input_digest_v1(obj)
+        val prefer_size = llvm_native_prefers_size_linker_v1(opts, 1)
+        val key = _observed_link_key_v1([digest], out, native_link_options_text_v1(opts),
+            opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
+        expect(key.len()).to_equal(64)
+        val res = native_executable_link_with_runner_v1(
+            [obj], out, opts, [digest], key, "", _exe_write_ok)
+        val leftover_backups = _count_prefix(root, ".link-backup-")
+        val after = file_read(out)
+        val receipt = file_read(out + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+
+        expect(res.is_ok()).to_equal(true)
+        expect(leftover_backups).to_equal(0)
+        expect(after).to_equal("new-executable-bytes")
+        expect(receipt).to_contain("key: " + key)
+
+    it "restores previous executable, preserves receipt, and removes backup on failure and drift":
+        val root = secure_temp_dir(get_temp_dir(), "exe-backup-rb-").unwrap()
+        val obj = root + "/input.o"
+        val out = root + "/app"
+        val receipt_path = out + ".link-receipt"
+        expect(file_write(obj, "original-object")).to_equal(true)
+        expect(file_write(out, "previous-executable")).to_equal(true)
+        expect(file_write(receipt_path, "previous-receipt")).to_equal(true)
+        val digest = native_link_input_digest_v1(obj)
+
+        val failed = native_executable_link_with_runner_v1(
+            [obj], out, NativeLinkOptions.default(), [digest], "k-fail", "", _exe_fail_after_write)
+        expect(failed.is_err()).to_equal(true)
+        expect(_count_prefix(root, ".link-backup-")).to_equal(0)
+        expect(file_read(out)).to_equal("previous-executable")
+        expect(file_read(receipt_path)).to_equal("previous-receipt")
+
+        val drifted = native_executable_link_with_runner_v1(
+            [obj], out, NativeLinkOptions.default(), [digest], "k-drift", "", _exe_drift_object)
+        val leftover = _count_prefix(root, ".link-backup-")
+        val after = file_read(out)
+        val receipt_after = file_read(receipt_path)
+        val _cleanup = dir_remove_all(root)
+
+        expect(drifted.unwrap_err()).to_contain("object inputs changed")
+        expect(leftover).to_equal(0)
+        expect(after).to_equal("previous-executable")
+        expect(receipt_after).to_equal("previous-receipt")
+
+    it "cleans up failed temporary build output without touching the published executable":
+        val root = secure_temp_dir(get_temp_dir(), "exe-tmp-rb-").unwrap()
+        val obj = root + "/input.o"
+        val out = root + "/app"
+        val tmp_out = out + ".simple-native-build-42-99.tmp"
+        expect(file_write(obj, "original-object")).to_equal(true)
+        expect(file_write(out, "live-executable")).to_equal(true)
+        val digest = native_link_input_digest_v1(obj)
+
+        val res = native_executable_link_with_runner_v1(
+            [obj], tmp_out, NativeLinkOptions.default(), [digest], "k-tmp", "", _exe_drift_object)
+        val tmp_exists = file_exists(tmp_out)
+        val live = file_read(out)
+        val _cleanup = dir_remove_all(root)
+
+        expect(res.unwrap_err()).to_contain("object inputs changed")
+        expect(tmp_exists).to_equal(false)
+        expect(live).to_equal("live-executable")
+
+    it "rejects keyed shared publication when staged output is missing or inputs drift without touching live library":
+        val root = secure_temp_dir(get_temp_dir(), "shared-stage-").unwrap()
+        val archive = root + "/input.a"
+        val out = root + "/libdemo.so"
+        val receipt_path = out + ".link-receipt"
+        expect(file_write(archive, "!<arch>\n")).to_equal(true)
+        expect(file_write(out, "live-shared")).to_equal(true)
+        expect(file_write(receipt_path, "live-receipt")).to_equal(true)
+
+        val missing_staged = native_shared_link_with_runner_v1(
+            [archive], out, NativeLinkConfig.default(), "1", _shared_silent_no_output)
+        expect(missing_staged.is_err()).to_equal(true)
+        expect(missing_staged.unwrap_err()).to_contain("cannot verify staged dynlib")
+        expect(_count_prefix(root, ".link-tmp-")).to_equal(0)
+        expect(file_read(out)).to_equal("live-shared")
+        expect(file_read(receipt_path)).to_equal("live-receipt")
+
+        val drifted = native_shared_link_with_runner_v1(
+            [archive], out, NativeLinkConfig.default(), "1", _shared_drift_input)
+        val tmp_leftover = _count_prefix(root, ".link-tmp-")
+        val after = file_read(out)
+        val receipt_after = file_read(receipt_path)
+        val _cleanup = dir_remove_all(root)
+
+        expect(drifted.unwrap_err()).to_contain("changed during")
+        expect(tmp_leftover).to_equal(0)
+        expect(after).to_equal("live-shared")
+        expect(receipt_after).to_equal("live-receipt")

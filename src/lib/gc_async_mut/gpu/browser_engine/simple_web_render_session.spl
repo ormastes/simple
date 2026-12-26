@@ -15,6 +15,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_empty_retained,
     simple_web_layout_prepare_retained,
     simple_web_layout_rerender_retained,
+    simple_web_layout_transitions_all_drawn,
+    simple_web_layout_transitions_need_layout,
     simple_web_sparse_cache_empty
 }
 use std.gc_async_mut.web.browser_session.{BrowserRenderRevisions, BrowserRenderSnapshot}
@@ -47,6 +49,10 @@ use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.cpu_execution_port.{
 }
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.cuda_execution_port.{
     web_cuda_layout_execution_port
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebInteractionState, simple_web_interaction_none,
+    simple_web_interaction_arm, simple_web_interaction_disarm
 }
 use std.gc_async_mut.web.browser_session.{BrowserRenderSnapshot}
 use std.gc_async_mut.web.browser_session_runtime.*
@@ -124,6 +130,7 @@ fn _simple_web_layout_pre_frontier(
             val previous = prior.nodes[prior_idx]
             if (
                 previous.style.geometry_hash == node.style.geometry_hash and
+                previous.style.layout_subtree_hash == node.style.layout_subtree_hash and
                 not viewport_changed and
                 not (resource_changed and node.text_measure_required)
             ):
@@ -242,6 +249,11 @@ pub class SimpleWebRenderSession:
     checksum_revision: i64
     checksum_cache: text
     sparse_cache: SimpleWebSparseCache
+    # The interaction state of the last rendered snapshot; sparse updates
+    # carry no snapshot and keep it.
+    interaction: SimpleWebInteractionState
+    # The animations and transitions of the last drawn frame.
+    animation_instances: [BrowserCssAnimationInstance]
 
     static fn create() -> SimpleWebRenderSession:
         SimpleWebRenderSession(
@@ -268,7 +280,9 @@ pub class SimpleWebRenderSession:
             last_damage_rects: [],
             checksum_revision: -1,
             checksum_cache: "",
-            sparse_cache: simple_web_sparse_cache_empty()
+            sparse_cache: simple_web_sparse_cache_empty(),
+            interaction: simple_web_interaction_none(),
+            animation_instances: []
         )
 
     me render(
@@ -313,6 +327,12 @@ pub class SimpleWebRenderSession:
             self.current_result.unwrap().animation_next_ms < 0
         ):
             animation_unchanged = true
+        # A transition can be found after its style revision was drawn. The
+        # last frame then knows nothing of it, and its time may be the same.
+        if animation_unchanged and not simple_web_layout_transitions_all_drawn(
+            self.animation_instances, animation_instances
+        ):
+            animation_unchanged = false
         val cur_media = simple_web_current_media_preferences()
         val media_changed = cur_media != self.media_pref_tag
         val reusable = (
@@ -330,6 +350,7 @@ pub class SimpleWebRenderSession:
                 self.counters.reuse_count
             )
             self.animation_time_ms = animation_time_ms
+            self.animation_instances = animation_instances
             self.last_damage_stage = "none"
             self.last_damage_rects = []
             return self.current_result.unwrap()
@@ -347,8 +368,13 @@ pub class SimpleWebRenderSession:
         elif viewport_changed:
             "css"
         elif not animation_unchanged:
-            if simple_web_layout_animation_needs_layout(
-                self.current_result.unwrap()
+            # The last frame decides too: after a transition has left the list,
+            # its end state still has to be laid out.
+            if (
+                simple_web_layout_animation_needs_layout(
+                    self.current_result.unwrap()
+                ) or
+                simple_web_layout_transitions_need_layout(animation_instances)
             ):
                 "style"
             else:
@@ -359,6 +385,8 @@ pub class SimpleWebRenderSession:
             dirty_stage == "full" or dirty_stage == "css" or
             dirty_stage == "style"
         )
+        val interaction = snapshot.interaction ?? simple_web_interaction_none()
+        simple_web_interaction_arm(interaction)
         val result = if layout_changed:
             val prepared = simple_web_layout_prepare_retained(
                 self.document_html, width, height, true,
@@ -436,6 +464,9 @@ pub class SimpleWebRenderSession:
                 animation_time_ms, scroll_y, overlay, animation_instances,
                 images
             )
+        simple_web_interaction_disarm()
+        self.interaction = interaction
+        self.animation_instances = animation_instances
         self.document_revision = revisions.document_revision
         self.style_revision = revisions.style_revision
         self.resource_revision = revisions.resource_revision
@@ -546,16 +577,20 @@ pub class SimpleWebRenderSession:
             self.last_damage_rects = []
             return self.current_result.unwrap()
         val overlay = browser_text_input_overlay_empty()
+        simple_web_interaction_arm(self.interaction)
         val outcome = simple_web_layout_apply_sparse_updates(
             self.current_result.unwrap(),
             self.sparse_cache,
             updates,
             overlay,
-            [],
+            # Without them the frame loses a running transition, and the fast
+            # path would keep its half-way values as base styles.
+            self.animation_instances,
             images,
             self.animation_time_ms,
             self.scroll_y
         )
+        simple_web_interaction_disarm()
         self.sparse_cache = outcome.cache
         self.document_revision = revisions.document_revision
         self.style_revision = revisions.style_revision
@@ -623,6 +658,7 @@ pub class SimpleWebRenderSession:
         self.last_damage_stage = "full"
         self.last_damage_rects = []
         self.sparse_cache = simple_web_sparse_cache_empty()
+        self.animation_instances = []
         self.counters.retained_node_count = 0
         self.counters.retained_style_count = 0
         self.counters.retained_box_count = 0

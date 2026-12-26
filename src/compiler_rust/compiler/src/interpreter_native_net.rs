@@ -743,6 +743,47 @@ pub fn rt_io_tcp_connect_timeout_interp(args: &[Value]) -> Result<Value, Compile
     }
 }
 
+pub fn rt_io_tcp_connect_start_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let addr = match extract_socket_addr(args, 0) {
+        Ok(a) => a,
+        Err(_) => return Ok(Value::Int(-1)),
+    };
+    match simple_runtime::value::net::tcp_connect_start_addr(addr) {
+        Ok(stream) => Ok(Value::Int(allocate_socket(SocketHandle::TcpStream(stream)))),
+        Err(_) => Ok(Value::Int(-1)),
+    }
+}
+
+pub fn rt_io_tcp_connect_poll_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = extract_handle(args, 0)?;
+    let state = with_tcp_stream(handle, |stream| {
+        Ok(simple_runtime::value::net::tcp_connect_poll_stream(stream))
+    })
+    .unwrap_or(-1);
+    Ok(Value::Int(state))
+}
+
+pub fn rt_dns_lookup_start_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let host = match args.first() {
+        Some(Value::Str(s)) => s.as_str(),
+        _ => return Ok(Value::Int(-1)),
+    };
+    Ok(Value::Int(simple_runtime::value::net::dns_lookup_start_host(host)))
+}
+
+pub fn rt_dns_lookup_poll_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = extract_handle(args, 0)?;
+    match simple_runtime::value::net::dns_lookup_poll_handle(handle) {
+        None => Ok(Value::Nil),
+        Some(joined) => Ok(Value::text(joined)),
+    }
+}
+
+pub fn rt_dns_lookup_cancel_interp(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = extract_handle(args, 0)?;
+    Ok(Value::Bool(simple_runtime::value::net::dns_lookup_cancel_handle(handle)))
+}
+
 pub fn rt_dns_lookup_interp(args: &[Value]) -> Result<Value, CompileError> {
     let host = match args.first() {
         Some(Value::Str(s)) => s.as_str(),

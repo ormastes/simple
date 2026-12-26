@@ -267,10 +267,11 @@ val RCS_FOREIGN_FRESH_FNS_V3: [text] = ["rt_stdin_read_timeout_v1"]
 # Array calls whose first argument is only read or mutated in place (the
 # array keeps its holders); other text / array arguments are stored.
 # rt_typed_bytes_u8_push appends an integer byte (no reference is stored).
-# rt_bytes_u8_at (`b[i]` on a `[u8]`) returns the byte as a plain integer
-# (runtime_native.c and the Rust twin only read; neither keeps the array), so
-# its result is NOT an element holder and it is not in RCS_ARRAY_ELEMENT_OUT_FNS.
-val RCS_ARRAY_RECEIVER_FNS: [text] = ["rt_array_get", "rt_array_len", "rt_array_push", "rt_array_set", "rt_array_pop", "rt_array_insert", "rt_array_clear", "rt_array_remove", "rt_typed_bytes_u8_push", "rt_bytes_u8_at"]
+# rt_bytes_u8_at and rt_array_u8_index_checked (`b[i]` on a `[u8]`) return
+# the byte as a plain integer (runtime_native.c and the Rust twin only read;
+# neither keeps the array), so their result is NOT an element holder and they
+# are not in RCS_ARRAY_ELEMENT_OUT_FNS.
+val RCS_ARRAY_RECEIVER_FNS: [text] = ["rt_array_get", "rt_array_len", "rt_array_push", "rt_array_set", "rt_array_pop", "rt_array_insert", "rt_array_clear", "rt_array_remove", "rt_typed_bytes_u8_push", "rt_bytes_u8_at", "rt_array_u8_index_checked"]
 # Stage 3: calls whose result is an element taken out of their array; the
 # result is a holder whatever its (possibly erased) type.
 val RCS_ARRAY_ELEMENT_OUT_FNS: [text] = ["rt_array_get", "rt_array_pop", "rt_array_remove"]
@@ -617,6 +618,31 @@ struct RcsBirth:
     fresh: bool
     user: bool
 
+fn rcs_is_byte_packed_array_local(func: MirFunction, id: i64) -> bool:
+    """True when `id` holds a `[u8]` (byte-packed or raw byte slice: 0 child refs)."""
+    for l in func.locals:
+        if l.id.id == id:
+            return match l.type_.kind:
+                case Array(elem, _): elem.kind == MirTypeKind.U8
+                case Slice(elem): elem.kind == MirTypeKind.U8
+                case _: false
+    false
+
+fn rcs_birth_of_in_func(func: MirFunction, inst: MirInst, level: i64) -> RcsBirth:
+    """Like rcs_birth_of, plus byte-packed `[u8]` results of rt_array_concat and
+    rt_slice at stage 3 (C, Rust, and Simple core all allocate a fresh byte
+    array with zero child references; tagged/text arrays stay conservative)."""
+    val base = rcs_birth_of(inst, level)
+    if base.fresh or level < 3 or base.start < 0:
+        return base
+    match inst.kind:
+        case Call(_, func_op, _):
+            val name = rcr_callee_name(func_op)
+            if (name == "rt_array_concat" or name == "rt_slice") and rcs_is_byte_packed_array_local(func, base.start):
+                return RcsBirth(start: base.start, fresh: true, user: base.user)
+            base
+        case _: base
+
 fn rcs_birth_of(inst: MirInst, level: i64) -> RcsBirth:
     """A fresh runtime result (fresh: rc root at birth) or a user-call result
     (user: carries the callee's Ret count). Stage 3 adds array literals,
@@ -683,7 +709,7 @@ fn rcs_clean_arrays(func: MirFunction, cand: Dict<i64, bool>, deep_freed: Dict<i
         for inst in block.instructions:
             val d = rcs_inst_shape(inst).def_id
             if d >= 0 and cand.contains(d):
-                val birth = rcs_birth_of(inst, 3)
+                val birth = rcs_birth_of_in_func(func, inst, 3)
                 val a = rcr_alias_of(inst)
                 # On an array-typed dest a fresh birth is rt_array_new or a literal.
                 if birth.start == d and birth.fresh:
@@ -1777,7 +1803,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     for block in func.blocks:
         var ii = 0
         for inst in block.instructions:
-            val birth = rcs_birth_of(inst, level)
+            val birth = rcs_birth_of_in_func(func, inst, level)
             val start = birth.start
             val fresh = birth.fresh
             val user = birth.user

@@ -1,0 +1,154 @@
+# @cover src/compiler/80.driver/driver_hir_recovery.spl
+# @cover src/compiler/80.driver/driver_worker_surface_closure_v1.spl
+# @req REQ-TODO-1143
+"""
+Regression and prevention tests for TODO #1143:
+- Full-closure (~200 module) inventory accounting and transient-scope drain checks
+- `orphan_picks=67` crash-before-claim recovery: seal drops orphan picks without
+  touching claimed rows or sibling owners, and a replacement owner replays them
+- Partial-claim + `+fork` child tree sealing preserves already-PASS terminals
+- `hir_shard_recovery_release_memkill_v1` releases once and seals CRASH on repeat
+- `hir_shard_recovery_reap_blocks_ledger_v1` distinguishes pre-claim crash vs sealed rows
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.driver_hir_recovery.{
+    HIR_SHARD_FORK_OWNER_MARK_V1,
+    hir_shard_recovery_inventory,
+    hir_shard_recovery_excluded,
+    hir_shard_recovery_claim,
+    hir_shard_recovery_terminal,
+    hir_shard_recovery_seal,
+    hir_shard_recovery_owner_tree_progress_v1,
+    hir_shard_recovery_unclaimed_count,
+    hir_shard_recovery_is_drained_v1,
+    hir_shard_recovery_close_inventory,
+    hir_shard_recovery_release_memkill_v1,
+    hir_shard_recovery_reap_blocks_ledger_v1,
+    hir_shard_recovery_failure_count,
+    hir_shard_recovery_failed_rows_v1
+}
+use compiler.driver.driver_worker_surface_closure_v1.{
+    worker_unit_pick_v1,
+    worker_unit_pick_seal_v1
+}
+
+fn _make_module_paths(count: i64) -> [text]:
+    var paths: [text] = []
+    var i: i64 = 0
+    while i < count:
+        paths.push("src/pkg/mod_{i}.spl")
+        i = i + 1
+    paths
+
+fn _make_order(count: i64) -> [i64]:
+    var order: [i64] = []
+    var i: i64 = 0
+    while i < count:
+        order.push(i)
+        i = i + 1
+    order
+
+describe "driver_hir_recovery orphan claim replay (todo:1143)":
+    it "drops 67 orphan picks on pre-claim crash and replays them to completion across a 200-module inventory":
+        val queue = secure_temp_dir(get_temp_dir(), "hir-orphan67-").unwrap()
+        val paths = _make_module_paths(200)
+        val order = _make_order(200)
+        val identity = "closure-id-200"
+        expect(hir_shard_recovery_inventory(queue, identity, paths)).to_equal(true)
+        expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(200)
+        expect(hir_shard_recovery_is_drained_v1(queue)).to_equal(false)
+
+        val dead_owner = "2/3@0~h0"
+        val picked_dead = worker_unit_pick_v1(queue, dead_owner, paths, order, 67)
+        expect(picked_dead.is_ok()).to_equal(true)
+        expect(picked_dead.unwrap().len()).to_equal(67)
+
+        # Simulate exit=139 crash before any claim is published.
+        expect(hir_shard_recovery_seal(queue, dead_owner, "CRASH")).to_equal(0)
+        expect(worker_unit_pick_seal_v1(queue, dead_owner)).to_equal(67)
+        expect(hir_shard_recovery_reap_blocks_ledger_v1(-1, 0, 0, false)).to_equal(false)
+        expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(200)
+
+        # Replacement owner replays and drains all 200 rows.
+        val repl_owner = "0/3@1~h0"
+        val replayed = worker_unit_pick_v1(queue, repl_owner, paths, order, 200)
+        expect(replayed.is_ok()).to_equal(true)
+        val replay_paths = replayed.unwrap()
+        expect(replay_paths.len()).to_equal(200)
+        for p in replay_paths:
+            expect(hir_shard_recovery_claim(queue, repl_owner, p, identity)).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, repl_owner, p, "PASS", true)).to_equal(true)
+        expect(worker_unit_pick_seal_v1(queue, repl_owner)).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(0)
+        expect(hir_shard_recovery_is_drained_v1(queue)).to_equal(true)
+        expect(hir_shard_recovery_failure_count(queue)).to_equal(0)
+        val _cleanup = dir_remove_all(queue)
+
+    it "seals dead root and fork-tree claims without disturbing PASS rows or sibling picks":
+        val queue = secure_temp_dir(get_temp_dir(), "hir-mixed-").unwrap()
+        val paths = _make_module_paths(8)
+        val order = _make_order(8)
+        val identity = "closure-id-mixed"
+        expect(hir_shard_recovery_inventory(queue, identity, paths)).to_equal(true)
+
+        val root_owner = "1/2@0"
+        val fork_owner = "{root_owner}{HIR_SHARD_FORK_OWNER_MARK_V1}0/1"
+        val sibling_owner = "0/2@0"
+
+        # Sibling picks rows 0..2 and stays alive.
+        val sib_pick = worker_unit_pick_v1(queue, sibling_owner, paths, [0, 1, 2], 3)
+        expect(sib_pick.is_ok()).to_equal(true)
+        expect(sib_pick.unwrap().len()).to_equal(3)
+
+        # Dead worker picks rows 3..6, claims 3 (PASS), fork child claims 4 (unsealed), leaves 5..6 orphaned.
+        val dead_pick = worker_unit_pick_v1(queue, root_owner, paths, [3, 4, 5, 6], 4)
+        expect(dead_pick.is_ok()).to_equal(true)
+        expect(hir_shard_recovery_claim(queue, root_owner, paths[3], identity)).to_equal(1)
+        expect(hir_shard_recovery_terminal(queue, root_owner, paths[3], "PASS", false)).to_equal(true)
+        expect(hir_shard_recovery_claim(queue, fork_owner, paths[4], identity)).to_equal(1)
+
+        expect(hir_shard_recovery_owner_tree_progress_v1(queue, root_owner)).to_equal(2)
+        expect(hir_shard_recovery_seal(queue, root_owner, "CRASH")).to_equal(1)
+        expect(hir_shard_recovery_reap_blocks_ledger_v1(1, 2, 1, false)).to_equal(true)
+        expect(worker_unit_pick_seal_v1(queue, root_owner)).to_equal(2)
+
+        val failed_rows = hir_shard_recovery_failed_rows_v1(queue)
+        expect(failed_rows.len()).to_equal(1)
+        expect(failed_rows[0]).to_equal("CRASH " + paths[4])
+
+        # Orphan picks 5..6 and untouched row 7 can still be claimed by sibling; row 3 stays PASS.
+        expect(hir_shard_recovery_claim(queue, sibling_owner, paths[3], identity)).to_equal(0)
+        expect(hir_shard_recovery_claim(queue, sibling_owner, paths[5], identity)).to_equal(1)
+        expect(hir_shard_recovery_terminal(queue, sibling_owner, paths[5], "PASS", false)).to_equal(true)
+        val _cleanup = dir_remove_all(queue)
+
+    it "releases a memkilled row once, seals CRASH on repeat, and excludes skipped inventory rows":
+        val queue = secure_temp_dir(get_temp_dir(), "hir-memkill-").unwrap()
+        val paths = _make_module_paths(4)
+        val identity = "closure-id-memkill"
+        expect(hir_shard_recovery_inventory(queue, identity, paths)).to_equal(true)
+        expect(hir_shard_recovery_excluded(queue, identity, [paths[3]])).to_equal(true)
+        expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(3)
+
+        val owner = "0/1@0"
+        expect(hir_shard_recovery_claim(queue, owner, paths[0], identity)).to_equal(1)
+        val released_first = hir_shard_recovery_release_memkill_v1(queue, owner, [])
+        expect(released_first.is_some()).to_equal(true)
+        expect(released_first.unwrap()).to_equal([paths[0]])
+        expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(3)
+
+        expect(hir_shard_recovery_claim(queue, owner, paths[0], identity)).to_equal(1)
+        val released_second = hir_shard_recovery_release_memkill_v1(queue, owner, [paths[0]])
+        expect(released_second.is_some()).to_equal(true)
+        expect(released_second.unwrap().len()).to_equal(0)
+        expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+        val closed = hir_shard_recovery_close_inventory(queue, false)
+        expect(closed).to_equal(3)
+        expect(file_exists(queue + "/inventory")).to_equal(true)
+        expect(file_read(queue + "/inventory")).to_contain(paths[0])
+        val _cleanup = dir_remove_all(queue)

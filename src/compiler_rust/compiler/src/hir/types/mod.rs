@@ -35,6 +35,57 @@ pub use statements::*;
 pub use type_system::*;
 pub use verification::*;
 
+/// Evaluate a constant integer enum discriminant expression (`A = 5`, `B = -2`,
+/// `C = 1 << 3`, etc.). Returns `None` for non-constant expressions.
+pub fn eval_enum_discriminant_expr(expr: &simple_parser::ast::Expr) -> Option<i64> {
+    use simple_parser::ast::{BinOp, Expr, UnaryOp};
+    match expr {
+        Expr::Integer(n) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => eval_enum_discriminant_expr(operand).map(i64::wrapping_neg),
+        Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+        } => eval_enum_discriminant_expr(operand).map(|v| !v),
+        Expr::Binary { op, left, right } => {
+            let l = eval_enum_discriminant_expr(left)?;
+            let r = eval_enum_discriminant_expr(right)?;
+            match op {
+                BinOp::Add => Some(l.wrapping_add(r)),
+                BinOp::Sub => Some(l.wrapping_sub(r)),
+                BinOp::Mul => Some(l.wrapping_mul(r)),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::ShiftLeft => Some(l.wrapping_shl(r as u32)),
+                BinOp::ShiftRight => Some(l.wrapping_shr(r as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute each enum variant's declared integer value, matching C/Rust/Simple
+/// semantics: start at `0`, explicit `= expr` sets the current value, and
+/// subsequent variants increment by `1`.
+pub fn compute_enum_variant_int_values(variants: &[simple_parser::ast::EnumVariant]) -> HashMap<String, i64> {
+    let mut values = HashMap::with_capacity(variants.len());
+    let mut next_val: i64 = 0;
+    for v in variants {
+        let cur = if let Some(expr) = &v.discriminant {
+            eval_enum_discriminant_expr(expr).unwrap_or(next_val)
+        } else {
+            next_val
+        };
+        values.insert(v.name.clone(), cur);
+        next_val = cur.wrapping_add(1);
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

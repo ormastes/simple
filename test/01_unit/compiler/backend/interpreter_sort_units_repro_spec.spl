@@ -1,0 +1,98 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Reproducer for sort_of_units_leaves_the_order_unchanged_2026-12-25:
+# sort(), sorted(), min(), and max() on arrays of unit values must order by
+# the unit's underlying field value across i64, f64, u64, and text units.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_unit_prog(src: text) -> text:
+    val module = parse_full_frontend(src, "unit_sort_repro.spl", "unit_sort_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_sort_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(other): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: sort, sorted, min, max on unit arrays":
+    it "sorts i64 units in ascending order with sort() and sorted()":
+        val src = """
+unit Dist: i64
+
+fn code(ds: [Dist]) -> i64:
+    var n = 0
+    for d in ds:
+        n = n * 10 + (d as i64)
+    n
+
+fn main() -> i64:
+    var a = [Dist(value: 9), Dist(value: 4), Dist(value: 5)]
+    val b = a.sorted()
+    a.sort()
+    code(a) * 1000 + code(b)
+"""
+        expect(run_unit_prog(src)).to_equal("int:459459")
+
+    it "computes min() and max() on i64 units":
+        val src = """
+unit Dist: i64
+
+fn main() -> i64:
+    val a = [Dist(value: 9), Dist(value: 4), Dist(value: 5)]
+    val lo = a.min()!
+    val hi = a.max()!
+    (lo as i64) * 10 + (hi as i64)
+"""
+        expect(run_unit_prog(src)).to_equal("int:49")
+
+    it "sorts f64 units in ascending order":
+        val src = """
+unit Temp: f64
+
+fn main() -> i64:
+    var ts = [Temp(value: 9.5), Temp(value: 4.0), Temp(value: 5.2)]
+    val qs = ts.sorted()
+    ts.sort()
+    val ok_a = ((ts[0] as f64) < (ts[1] as f64)) and ((ts[1] as f64) < (ts[2] as f64))
+    val ok_b = ((qs[0] as f64) < (qs[1] as f64)) and ((qs[1] as f64) < (qs[2] as f64))
+    if ok_a and ok_b: 1 else: 0
+"""
+        expect(run_unit_prog(src)).to_equal("int:1")
+
+    it "sorts text units in lexicographical order":
+        val src = """
+unit Label: text
+
+fn main() -> text:
+    var ls = [Label(value: "c0"), Label(value: "a0"), Label(value: "b0")]
+    ls.sort()
+    (ls[0] as text) + "," + (ls[1] as text) + "," + (ls[2] as text)
+"""
+        expect(run_unit_prog(src)).to_equal("str:a0,b0,c0")
+
+    it "sorts more than 16 unit elements via the merge-sort path":
+        val src = """
+unit Dist: i64
+
+fn main() -> i64:
+    var ds: [Dist] = []
+    var i = 20
+    while i >= 1:
+        ds.push(Dist(value: i))
+        i = i - 1
+    ds.sort()
+    var ok = 1
+    var k = 0
+    while k < ds.len():
+        if (ds[k] as i64) != k + 1:
+            ok = 0
+        k = k + 1
+    ok
+"""
+        expect(run_unit_prog(src)).to_equal("int:1")
