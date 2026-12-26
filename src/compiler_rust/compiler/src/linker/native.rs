@@ -367,9 +367,16 @@ impl NativeLinker {
             #[cfg(target_arch = "x86_64")]
             cmd.arg("-arch").arg("x86_64");
             // Apple ld requires -platform_version: platform min_version sdk_version
-            let min_version = macos_deployment_target_or_default(
-                std::env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
-            );
+            let min_version = match std::env::var("MACOSX_DEPLOYMENT_TARGET") {
+                Ok(value) => resolve_macos_deployment_target(Some(&value))?,
+                Err(std::env::VarError::NotPresent) => resolve_macos_deployment_target(None)?,
+                Err(std::env::VarError::NotUnicode(value)) => {
+                    return Err(LinkerError::InvalidConfig(format!(
+                        "invalid MACOSX_DEPLOYMENT_TARGET: {value:?}"
+                    )));
+                }
+            };
+            let sdk_version = clamp_macos_sdk_version(&sdk_version, &min_version);
             cmd.arg("-platform_version")
                 .arg("macos")
                 .arg(&min_version)
@@ -1375,55 +1382,99 @@ int entry(void) { return 37; }
     }
 
     #[test]
-    fn test_macos_deployment_target_or_default() {
-        assert_eq!(super::macos_deployment_target_or_default(None), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("   \t\n ")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("15.0")), "15.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some(" 15.0 ")), "15.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("15.4.1")), "15.4.1");
-        assert_eq!(super::macos_deployment_target_or_default(Some("26.5")), "26.5");
-        assert_eq!(super::macos_deployment_target_or_default(Some("15")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("15.0.1.2")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("9.0")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("15.256")), "11.0");
-        assert_eq!(super::macos_deployment_target_or_default(Some("-Wl,-foo")), "11.0");
+    fn test_resolve_macos_deployment_target_and_sdk_clamp() {
+        assert_eq!(super::resolve_macos_deployment_target(None).unwrap(), "11.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some("")).unwrap(), "11.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some("   \t\n ")).unwrap(), "11.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some("15")).unwrap(), "15.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some("15.0")).unwrap(), "15.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some(" 15.0 ")).unwrap(), "15.0");
+        assert_eq!(super::resolve_macos_deployment_target(Some("15.4.1")).unwrap(), "15.4.1");
+        assert_eq!(super::resolve_macos_deployment_target(Some("26.5")).unwrap(), "26.5");
+        for bad in ["10.15", "9.0", "100.0", "15.100", "15.0.1.2", "-Wl,-foo", "15.0\n", "15.0\r", "15.0\0"] {
+            let err = super::resolve_macos_deployment_target(Some(bad)).unwrap_err();
+            assert!(
+                matches!(err, LinkerError::InvalidConfig(ref msg) if msg.contains("MACOSX_DEPLOYMENT_TARGET")),
+                "expected InvalidConfig naming MACOSX_DEPLOYMENT_TARGET for {bad:?}, got {err:?}"
+            );
+        }
+        match super::resolve_macos_deployment_target(Some("15.0\n")).unwrap_err() {
+            LinkerError::InvalidConfig(msg) => assert!(msg.contains("\\n"), "expected raw newline escape in {msg:?}"),
+            other => panic!("expected InvalidConfig for newline, got {other:?}"),
+        }
+        assert_eq!(super::clamp_macos_sdk_version("14.5", "15.0"), "15.0");
+        assert_eq!(super::clamp_macos_sdk_version("15.0", "15.0"), "15.0");
+        assert_eq!(super::clamp_macos_sdk_version("15.2", "15.0"), "15.2");
+        assert_eq!(super::clamp_macos_sdk_version("15.2", "15.2.1"), "15.2.1");
+        assert_eq!(super::clamp_macos_sdk_version("15.2.3", "15.2.1"), "15.2.3");
     }
 }
 
 const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "11.0";
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_deployment_target_or_default(raw: Option<&str>) -> String {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string();
+fn resolve_macos_deployment_target(raw: Option<&str>) -> Result<String, LinkerError> {
+    let Some(raw_value) = raw else {
+        return Ok(DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string());
     };
-    if is_valid_macos_deployment_target(trimmed) {
-        trimmed.to_string()
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string());
+    }
+    if raw_value.contains('\n') || raw_value.contains('\r') || raw_value.contains('\0') {
+        return Err(LinkerError::InvalidConfig(format!(
+            "invalid MACOSX_DEPLOYMENT_TARGET: {raw_value:?}"
+        )));
+    }
+    let parts = parse_macos_deployment_target_parts(trimmed).ok_or_else(|| {
+        LinkerError::InvalidConfig(format!("invalid MACOSX_DEPLOYMENT_TARGET: {trimmed}"))
+    })?;
+    if !trimmed.contains('.') {
+        Ok(format!("{}.0", parts.0))
     } else {
-        DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string()
+        Ok(trimmed.to_string())
     }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn is_valid_macos_deployment_target(version: &str) -> bool {
+fn parse_macos_deployment_target_parts(version: &str) -> Option<(u8, u8, u8)> {
     let parts: Vec<&str> = version.split('.').collect();
-    if !matches!(parts.len(), 2 | 3) {
-        return false;
+    if !matches!(parts.len(), 1..=3) {
+        return None;
     }
-    if !parts
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
+    let mut numbers = [0u8; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        numbers[idx] = part.parse::<u8>().ok()?;
     }
-    let Ok(major) = parts[0].parse::<u16>() else {
-        return false;
+    if numbers[0] < 11 {
+        return None;
+    }
+    Some((numbers[0], numbers[1], numbers[2]))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clamp_macos_sdk_version(sdk_version: &str, min_version: &str) -> String {
+    let parse_tuple = |v: &str| -> Option<(u16, u16, u16)> {
+        let parts: Vec<&str> = v.trim().split('.').collect();
+        if !matches!(parts.len(), 1..=3) {
+            return None;
+        }
+        let mut nums = [0u16; 3];
+        for (i, part) in parts.iter().enumerate() {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            nums[i] = part.parse::<u16>().ok()?;
+        }
+        Some((nums[0], nums[1], nums[2]))
     };
-    if major < 10 {
-        return false;
+    match (parse_tuple(sdk_version), parse_tuple(min_version)) {
+        (Some(sdk), Some(min)) if sdk < min => min_version.to_string(),
+        _ => sdk_version.to_string(),
     }
-    parts[1..].iter().all(|part| part.parse::<u8>().is_ok())
 }
 
 /// Import library written beside a GNU-PE DLL: `<dir>/libfoo.dll` -> `<dir>/foo.lib`
