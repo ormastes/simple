@@ -11736,18 +11736,27 @@ impl MirLowering:
                     case _: false
                 val left_is_dict_nil_probe = is_nil_cmp_op and (right.kind == HirExprKind.NilLit or self.enum_payload_is_builtin_none(right)) and self.expr_is_dict_index_v1(left)
                 val right_is_dict_nil_probe = is_nil_cmp_op and (left.kind == HirExprKind.NilLit or self.enum_payload_is_builtin_none(left)) and self.expr_is_dict_index_v1(right)
+                val is_u64_peer_eq = match op:
+                    case Eq | NotEq: true
+                    case _: false
+                val left_u64_peer = if is_u64_peer_eq: self.u64_peer_hir_type_v1(right) else: None
                 var left_local = if left_is_dict_nil_probe:
                     self.advisory("W-DICT-INDEX-PRESENCE", "comparing d[key] directly to nil/None asks whether a dictionary key is present; use d.get(key) or d.contains(key)", Some(left.span))
                     self.lower_optional_probe_operand(left)
                 elif not left_is_char_hint and right_is_char_hint and left_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(left)
+                elif left_u64_peer.?:
+                    self.lower_u64_peer_operand_v1(left, left_u64_peer, true, plain_operands)
                 else:
                     self.lower_concat_operand_v1(left, op == HirBinOp.Add and self.operand_is_u64_array_v1(right), plain_operands)
+                val right_u64_peer = if is_u64_peer_eq: self.u64_peer_hir_type_for_local_v1(left, left_local) else: None
                 var right_local = if right_is_dict_nil_probe:
                     self.advisory("W-DICT-INDEX-PRESENCE", "comparing d[key] directly to nil/None asks whether a dictionary key is present; use d.get(key) or d.contains(key)", Some(right.span))
                     self.lower_optional_probe_operand(right)
                 elif not right_is_char_hint and left_is_char_hint and right_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(right)
+                elif right_u64_peer.?:
+                    self.lower_u64_peer_operand_v1(right, right_u64_peer, true, plain_operands)
                 else:
                     self.lower_concat_operand_v1(right, op == HirBinOp.Add and self.array_receiver_is_u64_v1(left_local), plain_operands)
                 val either_unit_cmp = op_is_char_cmp and (self.unit_operand_symbol_v1(left, left_local).id >= 0 or self.unit_operand_symbol_v1(right, right_local).id >= 0)
@@ -14450,8 +14459,18 @@ impl MirLowering:
                 var b_right = self.builder
                 b_right.switch_to_block(else_block)
                 self.builder = b_right
+                var coalesce_u64_slot: HirType? = None
+                if not coalesce_keep_optional_handle:
+                    if val ca_ty = coalesce_array_type:
+                        if self.slot_holds_u64_array_v1(ca_ty):
+                            coalesce_u64_slot = Some(ca_ty)
+                    elif val cd_ty = coalesce_dict_type:
+                        if self.slot_holds_u64_array_v1(cd_ty):
+                            coalesce_u64_slot = Some(cd_ty)
                 val right_local = if result_type.kind == MirTypeKind.Char and not coalesce_keep_optional_handle:
                     self.lower_expr_for_char_slot_v1(right)
+                elif val u64_slot_ty = coalesce_u64_slot:
+                    self.lower_expr_for_slot(right, u64_slot_ty)
                 else:
                     self.lower_expr(right)
                 var right_value = right_local
@@ -15266,6 +15285,14 @@ impl MirLowering:
                                             self.option_value_locals[result_local_uw.id] = true
                                     case _: ()
 
+                if self.generic_instance_field_types.has(some_val_uw.id):
+                    self.generic_instance_field_types[result_local_uw.id] = self.generic_instance_field_types[some_val_uw.id]
+                elif self.generic_instance_field_types.has(uw_base_local.id):
+                    self.generic_instance_field_types[result_local_uw.id] = self.generic_instance_field_types[uw_base_local.id]
+                if self.generic_instance_field_struct_names.has(some_val_uw.id):
+                    self.generic_instance_field_struct_names[result_local_uw.id] = self.generic_instance_field_struct_names[some_val_uw.id]
+                elif self.generic_instance_field_struct_names.has(uw_base_local.id):
+                    self.generic_instance_field_struct_names[result_local_uw.id] = self.generic_instance_field_struct_names[uw_base_local.id]
                 if self.struct_value_syms.contains(uw_base_local.id):
                     self.struct_value_syms[result_local_uw.id] = self.struct_value_syms[uw_base_local.id]
                 elif uw_inner_type != None:
