@@ -1,0 +1,55 @@
+# @tag: unit, encoding, font
+# @cover src/lib/common/encoding/sfnt_glyf.spl 80%
+#
+# Glyphs that only the GSUB features `subs` and `sups` reach, loaded by glyph
+# index. Every expected value is FreeType 2.13.2's lowest and highest outline
+# point in 1/64 px with FT_LOAD_TARGET_LIGHT; it leaves these glyphs unhinted.
+#
+# This does not tell the hinting styles apart: `latn`, `latb` and `latp` all give
+# these values here. Bungee does tell them apart and still differs, see
+# doc/08_tracking/bug/sfnt_autohint_gsub_sups_style_differs_2026-12-23.md
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.sfnt_glyf.{SFNT_GLYF_CLOSE, SFNT_GLYF_QUAD, SFNT_GLYPH_SELECTOR_INDEX, SfntLcdOutline, sfnt_lcd_glyph_outline}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val NUNITO_MEDIUM: text = "assets/fonts/google-fonts/ofl/nunito/Nunito-Medium.ttf"
+
+fn _px64(units: f64, scale: f64) -> i64:
+    val v: f64 = units * scale * 64.0
+    if v < 0.0:
+        return 0 - ((0.5 - v) as i64)
+    (v + 0.5) as i64
+
+# A move or line keeps its point in (x1, y1); a curve its control there and its
+# end in (x2, y2).
+fn _extent_of(outline: SfntLcdOutline) -> text:
+    var low: i64 = 1000000
+    var high: i64 = -1000000
+    for command in outline.slo_commands:
+        if command.verb != SFNT_GLYF_CLOSE:
+            val first: i64 = _px64(command.y1, outline.slo_scale)
+            val second: i64 = if command.verb == SFNT_GLYF_QUAD: _px64(command.y2, outline.slo_scale) else: first
+            if first < low: low = first
+            if first > high: high = first
+            if second < low: low = second
+            if second > high: high = second
+    "{low} {high}"
+
+fn _extent(blob: [u8], glyph: i64, size_px: i64) -> text:
+    match sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_INDEX, glyph, size_px, 0):
+        Some(outline): _extent_of(outline)
+        None: "no outline"
+
+describe "hinting style of GSUB subscript and superscript glyphs":
+    it "leaves subscript digits unhinted":
+        val blob = file_read_bytes(NUNITO_MEDIUM)
+        expect(_extent(blob, 181, 16)).to_equal("-5 438")
+        expect(_extent(blob, 181, 24)).to_equal("-8 657")
+        expect(_extent(blob, 184, 16)).to_equal("-4 437")
+
+    it "leaves superscript digits unhinted":
+        val blob = file_read_bytes(NUNITO_MEDIUM)
+        expect(_extent(blob, 195, 16)).to_equal("285 726")
+        expect(_extent(blob, 195, 24)).to_equal("427 1089")
+        expect(_extent(blob, 198, 16)).to_equal("285 722")
