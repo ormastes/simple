@@ -1,0 +1,60 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: `text?` as an operand of `+` or `+=` opens when present and stops when absent
+
+Row: `native_concat_with_optional_text_prints_garbage_2026-12-24`.
+Verifies the primary reproducer (`w + "!"`, `opt(true) + "!"`, `"s" + w`, `w + w`,
+`var w; w += "!"`) opens present `text?` operands instead of printing `(false, )!`
+and traps with `called on None` when absent on both native LLVM and HIR interpreter.
+"""
+
+# @tag: unit, compiler, mir, optional
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run, aa_expect_stop}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val PRESENT_BODY = "fn opt(b: bool) -> text?:\n    if b: return \"q\"\n    None\n\nfn run_present() -> text:\n    val w = opt(true)\n    val a = w + \"!\"\n    val b = opt(true) + \"!\"\n    val c = \"s\" + w\n    val d = w + w\n    var m = opt(true)\n    m += \"!\"\n    \"\{a\}|\{b\}|\{c\}|\{d\}|\{m ?? \"none\"\}\"\n"
+
+val ABSENT_CASES = [
+    ("w + !", "fn opt(b: bool) -> text?:\n    if b: return \"q\"\n    None\nfn run_bad() -> text:\n    val w = opt(false)\n    w + \"!\"\n"),
+    ("s + w", "fn opt(b: bool) -> text?:\n    if b: return \"q\"\n    None\nfn run_bad() -> text:\n    val w = opt(false)\n    \"s\" + w\n"),
+    ("w + w", "fn opt(b: bool) -> text?:\n    if b: return \"q\"\n    None\nfn run_bad() -> text:\n    val w = opt(false)\n    w + w\n"),
+    ("w += !", "fn opt(b: bool) -> text?:\n    if b: return \"q\"\n    None\nfn run_bad() -> text:\n    var w = opt(false)\n    w += \"!\"\n    w ?? \"none\"\n")
+]
+
+fn run_interp(src: text) -> text:
+    var hl = HirLowering.with_filename("repro_concat.spl")
+    val hir = hl.lower_module(parse_full_frontend(src, "repro_concat.spl", "repro_concat", Logger(level: 0)))
+    if hl.errors.len() > 0:
+        return "hir: " + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-text"
+        case Err(e): "error: " + e.message
+
+describe "native_concat_with_optional_text_prints_garbage_2026-12-24 reproducer":
+    it "opens present text? operands and stops on absent operands in the HIR interpreter":
+        expect(run_interp(PRESENT_BODY + "fn main() -> text: run_present()\n")).to_equal("q!|q!|sq|qq|q!")
+        for (label, body) in ABSENT_CASES:
+            expect(label + ": " + run_interp(body + "fn main() -> text: run_bad()\n")).to_contain("called on None")
+
+    if host_os() != "linux":
+        skip("opens present text? operands and stops on absent operands in native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "opens present text? operands and stops on absent operands in native LLVM":
+            expect(aa_build_runtime("c41_b3_repro")).to_equal("")
+            expect(aa_run(PRESENT_BODY + "fn main(): print run_present()\n")).to_equal("q!|q!|sq|qq|q!\n")
+            for (_, body) in ABSENT_CASES:
+                aa_expect_stop(body + "fn main(): print run_bad()\n", "called on None")
