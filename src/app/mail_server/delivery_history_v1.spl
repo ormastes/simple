@@ -8,8 +8,10 @@ use std.common.sdn.value.SdnValue
 use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
 use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
 use std.common.sdn.encode.sdn_encode_canonical
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes, file_atomic_write_bytes_durable, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes, file_atomic_write_bytes_durable, file_is_regular_no_follow, file_mode_bits_opt}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 # Existing checked resource-wrapper owner; see the recorded missing facade origin.
 use std.nogc_sync_mut.sffi.io.{file_lock_acquire}
 use std.io_runtime.file_exists
@@ -17,6 +19,36 @@ use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
 
 val MAIL_HISTORY_EVENT_MAX_V1: i64 = 256
 val MAIL_HISTORY_WIRE_MAX_V1: i64 = 1048576
+
+fn _history_root_trusted(root: text) -> bool:
+    if not dir_is_real_no_follow(root):
+        return false
+    val mode = (file_mode_bits_opt(root) ?? 0) & 511
+    if mode != 448:
+        return false
+    @when(os="linux"):
+    val real = match file_canonicalize(root):
+        case Some(found): found
+        case None: return false
+    match retained_directory_open_trusted_v1(real):
+        case Ok(opened):
+            var dir = opened
+            return dir.close()
+        case Err(_): return false
+    @end
+    true
+
+fn _events_equal(a: MailHistoryEventV1, b: MailHistoryEventV1) -> bool:
+    a.event_id == b.event_id and
+        _operation_text(a.operation) == _operation_text(b.operation) and
+        a.worker.value == b.worker.value and
+        a.generation.value == b.generation.value and
+        a.at.value == b.at.value and
+        a.expires.value == b.expires.value and
+        a.retry_at.value == b.retry_at.value and
+        _phase_text(a.phase) == _phase_text(b.phase) and
+        a.code.value == b.code.value and
+        a.observation.value == b.observation.value
 
 pub enum MailHistoryOperationV1:
     Lease
@@ -203,13 +235,13 @@ fn _decode_history(initial: MailDeliveryRecordV1, bytes: [u8]) -> Result<MailDel
         case _: return Err("history events missing")
     if rows.len() > MAIL_HISTORY_EVENT_MAX_V1: return Err("history event bound")
     var events: [MailHistoryEventV1] = []
-    var ids: [text] = []
+    var seen_ids: Dict<text, bool> = {}
     var current = initial
     var prior = initial.next_attempt_at
     for row in rows:
         val event = _event_decode(row)?
-        if ids.contains(event.event_id): return Err("duplicate history identity")
-        ids.push(event.event_id)
+        if seen_ids.contains_key(event.event_id): return Err("duplicate history identity")
+        seen_ids[event.event_id] = true
         if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: events.len()), event.operation):
             return Err("history capacity reservation")
         current = _apply_event(current, event, prior)?
@@ -261,7 +293,7 @@ fn _open_locked(root: text, path: text, initial: MailDeliveryRecordV1) -> Result
     Ok(history)
 
 pub fn mail_delivery_history_open_v1(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1) -> Result<MailDeliveryHistoryV1, text>:
-    if not dir_is_real_no_follow(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
+    if not _history_root_trusted(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
         return Err("invalid history lookup")
     val initial = _initial(root, message, delivery)?
     val path = _history_path(root, message, delivery)
@@ -275,10 +307,9 @@ pub fn mail_delivery_history_open_v1(root: text, message: MailMessageIdV1, deliv
 fn _commit_locked(root: text, path: text, initial: MailDeliveryRecordV1, expected_revision: text, event: MailHistoryEventV1) -> Result<MailHistoryCommitV1, text>:
     if not _event_fields_bounded(event): return Err("history event field bound")
     val current = _open_locked(root, path, initial)?
-    val encoded = sdn_encode_canonical(_event_value(event))
     for previous in current.events:
         if previous.event_id == event.event_id:
-            if sdn_encode_canonical(_event_value(previous)) != encoded: return Err("event identity conflict")
+            if not _events_equal(previous, event): return Err("event identity conflict")
             return Ok(MailHistoryCommitV1(history: current, disposition: MailHistoryDispositionV1.Replayed))
     if expected_revision != current.revision: return Err("stale history revision")
     if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: current.events.len()), event.operation):
@@ -304,7 +335,7 @@ fn _commit_locked(root: text, path: text, initial: MailDeliveryRecordV1, expecte
     Ok(MailHistoryCommitV1(history: MailDeliveryHistoryV1(record: updated, events: events, revision: sha256_text(wire)), disposition: MailHistoryDispositionV1.Applied))
 
 pub fn mail_delivery_history_commit_v1(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1, expected_revision: text, event: MailHistoryEventV1) -> Result<MailHistoryCommitV1, text>:
-    if not dir_is_real_no_follow(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
+    if not _history_root_trusted(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
         return Err("invalid history lookup")
     val initial = _initial(root, message, delivery)?
     val path = _history_path(root, message, delivery)

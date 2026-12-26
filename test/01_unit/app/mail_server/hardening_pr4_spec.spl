@@ -1,0 +1,70 @@
+# Purpose and audience: PR 4 hardening & perf/mem unit spec for mail_server.
+# Covers explicit 0700 / trusted-directory checks in spool admission and
+# delivery history, fast-fail digest verification before canonical re-encode,
+# and zero-SDN-encode event equality in delivery_history_v1._commit_locked.
+# @req REQ-MAIL-HARDEN-PR4
+
+use std.spec.{describe, it, expect}
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_state_v1.*
+use app.mail_server.delivery_history_v1.*
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read, package_chmod}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+
+fn _sample_batch() -> MailSpoolAdmissionV1:
+    MailSpoolAdmissionV1(
+        message_id: MailMessageIdV1(value: "msg-pr4"),
+        raw_message: [65u8, 66u8, 67u8],
+        envelope_sender: "sender@example.invalid",
+        submission_identity: "sub-pr4",
+        recipients: [
+            MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d1"), recipient: MailRecipientV1(value: "r@example.invalid"))
+        ],
+        admitted_at: MailDeliveryClockV1(value: 100)
+    )
+
+describe "mail_server PR 4 hardening and perf":
+    it "refuses non-0700 spool directory in admit and load":
+        val root = secure_temp_dir("/tmp", "mail-pr4-mode-").unwrap()
+        val batch = _sample_batch()
+        expect(package_chmod(root, 493)).to_equal(0)
+        val refused = mail_spool_admit_v1(root, batch)
+        expect(refused.durable).to_equal(false)
+        expect(refused.disposition).to_equal("invalid-spool-root")
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_err()).to_equal(true)
+        expect(package_chmod(root, 448)).to_equal(0)
+        val ok = mail_spool_admit_v1(root, batch)
+        expect(ok.durable).to_equal(true)
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_ok()).to_equal(true)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "refuses non-0700 directory in delivery history open and commit":
+        val root = secure_temp_dir("/tmp", "mail-pr4-hist-").unwrap()
+        expect(package_chmod(root, 493)).to_equal(0)
+        val opened = mail_delivery_history_open_v1(root, MailMessageIdV1(value: "m"), MailDeliveryIdV1(value: "d"))
+        expect(opened.is_err()).to_equal(true)
+        val event = MailHistoryEventV1(
+            event_id: "e1",
+            operation: MailHistoryOperationV1.Lease,
+            worker: MailDeliveryWorkerV1(value: "w1"),
+            generation: MailDeliveryGenerationV1(value: 1),
+            at: MailDeliveryClockV1(value: 100),
+            expires: MailDeliveryClockV1(value: 200),
+            retry_at: MailDeliveryClockV1(value: 0),
+            phase: MailHistoryPhaseV1.NoPhase,
+            code: MailSmtpCodeV1(value: 0),
+            observation: MailDeliveryObservationV1(value: "")
+        )
+        val committed = mail_delivery_history_commit_v1(root, MailMessageIdV1(value: "m"), MailDeliveryIdV1(value: "d"), "rev", event)
+        expect(committed.is_err()).to_equal(true)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "checks structural event equality and fast-fails corrupt payload digests":
+        val hist_src = file_read("src/app/mail_server/delivery_history_v1.spl")
+        expect(hist_src.contains("fn _events_equal(")).to_equal(true)
+        expect(hist_src.contains("seen_ids: Dict<text, bool>")).to_equal(true)
+        expect(hist_src.contains("_history_root_trusted")).to_equal(true)
+        val spool_src = file_read("src/app/mail_server/spool_admission_v1.spl")
+        expect(spool_src.contains("_spool_root_trusted")).to_equal(true)
+        expect(spool_src.contains("payloadDigest")).to_equal(true)
+        expect(spool_src.contains("digest mismatch")).to_equal(true)

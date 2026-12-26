@@ -9,12 +9,32 @@ use std.common.sdn.value.SdnValue
 use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
 use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
 use std.common.sdn.encode.sdn_encode_canonical
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes, file_mode_bits_opt}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 
 val MAIL_SPOOL_PAYLOAD_MAX_V1: i64 = 1048576
 val MAIL_SPOOL_RECIPIENT_MAX_V1: i64 = 64
 val MAIL_SPOOL_WIRE_MAX_V1: i64 = 2097152
+
+fn _spool_root_trusted(root: text) -> bool:
+    if not dir_is_real_no_follow(root):
+        return false
+    val mode = (file_mode_bits_opt(root) ?? 0) & 511
+    if mode != 448:
+        return false
+    @when(os="linux"):
+    val real = match file_canonicalize(root):
+        case Some(found): found
+        case None: return false
+    match retained_directory_open_trusted_v1(real):
+        case Ok(opened):
+            var dir = opened
+            return dir.close()
+        case Err(_): return false
+    @end
+    true
 
 pub struct MailSpoolRecipientV1:
     delivery_id: MailDeliveryIdV1
@@ -107,6 +127,9 @@ fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
     val submission = match root.get("submissionIdentity"):
         case Some(SdnValue.String(value)): value
         case _: return Err("submission identity absent")
+    val digest_text = match root.get("payloadDigest"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("payload digest absent")
     val raw = match root.get("rawBase64"):
         case Some(SdnValue.String(value)): base64_decode_bytes(value)
         case _: return Err("payload absent")
@@ -124,8 +147,11 @@ fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
             case _: return Err("recipient absent")
         recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: did), recipient: MailRecipientV1(value: recipient)))
     val loaded = _verify(MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: id), raw_message: raw, envelope_sender: sender, submission_identity: submission, recipients: recipients, admitted_at: MailDeliveryClockV1(value: clock)))?
-    # Exact canonical replay checks version, digest, strict base64, duplicate
-    # keys and unknown fields together. Never reinterpret corrupt admission.
+    # Fail fast before allocating the canonical re-encoded buffer (up to 2 MiB)
+    # when the stored payloadDigest does not match the decoded payload bytes.
+    if loaded.payload_digest.value != digest_text: return Err("payload digest mismatch")
+    # Exact canonical replay checks version, strict base64, duplicate keys, and
+    # unknown fields together. Never reinterpret corrupt admission.
     if not _wire_equal(wire, _encode(loaded)): return Err("noncanonical or corrupt admission")
     Ok(loaded)
 
@@ -133,7 +159,7 @@ fn _path(root: text, id: MailMessageIdV1) -> text:
     root + "/" + sha256_text(id.value) + ".sdn"
 
 pub fn mail_spool_load_admission_v1(root: text, id: MailMessageIdV1) -> Result<MailSpoolLoadedV1, text>:
-    if not dir_is_real_no_follow(root) or not _identity_valid(id.value, 256): return Err("invalid spool lookup")
+    if not _spool_root_trusted(root) or not _identity_valid(id.value, 256): return Err("invalid spool lookup")
     val wire = file_read_regular_no_follow_bounded_bytes(_path(root, id), MAIL_SPOOL_WIRE_MAX_V1)?
     val loaded = _decode(wire)?
     if loaded.admission.message_id.value != id.value: return Err("message identity mismatch")
@@ -150,7 +176,9 @@ pub fn mail_spool_admit_v1(root: text, admission: MailSpoolAdmissionV1) -> MailS
     # Caller supplies an already installed private, trusted directory. Its
     # ancestors and contents must not be mutable by untrusted users. This is
     # not an authorization check; no untrusted root or relay access is granted.
-    if not dir_is_real_no_follow(root): return MailSpoolPublishV1(durable: false, disposition: "invalid-spool-root")
+    # Verify the spool directory is a real, non-symlink 0700 directory owned by
+    # this user (or root) with no group/world-writable ancestors on Linux.
+    if not _spool_root_trusted(root): return MailSpoolPublishV1(durable: false, disposition: "invalid-spool-root")
     val checked = _verify(admission)
     if checked.is_err(): return MailSpoolPublishV1(durable: false, disposition: checked.unwrap_err())
     val wire = _encode(checked.unwrap())

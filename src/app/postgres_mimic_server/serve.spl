@@ -21,6 +21,7 @@ use app.postgres_mimic_server.wire_serve.{pg_is_loopback}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
 val PG_LINE_MAX_BYTES: i64 = 1048576
+val PG_LINE_MAX_RESPONSE_BYTES: i64 = 8388608
 val PG_LINE_READ_TIMEOUT_MS: i64 = 15000
 
 class PgServeConfig:
@@ -53,6 +54,9 @@ fn _pg_trim_line(line: text) -> text:
     out
 
 fn pg_line_response(server: PostgresMimicServer, session: i64, line: text, cfg: PgServeConfig) -> text:
+    pg_line_response_bounded(server, session, line, cfg, PG_LINE_MAX_RESPONSE_BYTES)
+
+fn pg_line_response_bounded(server: PostgresMimicServer, session: i64, line: text, cfg: PgServeConfig, max_response_bytes: i64) -> text:
     if line == "STATS":
         return "STATS parser={cfg.parser_name} level={cfg.provider_level} {postgres_mimic_bitmap_stats_v1(server)}\nEND\n"
     if not line.starts_with("QUERY "):
@@ -63,8 +67,13 @@ fn pg_line_response(server: PostgresMimicServer, session: i64, line: text, cfg: 
         return "ERROR {response.sqlstate} {response.message}\nEND\n"
     if response.kind == PgResponseKind.RowSet:
         var out = "ROWS {response.rows.len()}\n" + postgres_mimic_join_text(response.columns, "\t") + "\n"
+        var total_bytes = out.byte_len()
         for row in response.rows:
-            out = out + postgres_mimic_row_tsv(row) + "\n"
+            val row_line = postgres_mimic_row_tsv(row) + "\n"
+            total_bytes = total_bytes + row_line.byte_len()
+            if max_response_bytes > 0 and total_bytes + 4 > max_response_bytes:
+                return "ERROR 54000 result exceeds {max_response_bytes} bytes; use LIMIT\nEND\n"
+            out = out + row_line
         return out + "END\n"
     "TAG {response.tag}\nEND\n"
 
@@ -108,4 +117,5 @@ fn pg_line_serve(server: PostgresMimicServer, session: i64, cfg: PgServeConfig) 
     print "POSTGRES_MIMIC_SERVER_STATS parser={cfg.parser_name} level={cfg.provider_level} requests={served} {stats} provider_close={close_status}"
     0
 
-export PgServeConfig, pg_seed_bench_rows, pg_line_response, pg_line_serve
+export PgServeConfig, PG_LINE_MAX_BYTES, PG_LINE_MAX_RESPONSE_BYTES
+export pg_seed_bench_rows, pg_line_response, pg_line_response_bounded, pg_line_serve
