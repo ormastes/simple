@@ -29,12 +29,60 @@ describe "types in a .shb file":
         expect(iface.functions[1].return_type).to_equal("")
         step("Fields")
         expect(iface.structs[0].fields.map(\f: f.type_name)).to_equal(["f64", "[text]"])
-        expect(iface.structs[1].fields[0].type_name).to_equal("Option<Point,>")
+        expect(iface.classes[0].fields[0].type_name).to_equal("Option<Point,>")
+
+    it "extracts public methods for classes, structs, impls and traits with full types":
+        expect(mkdir_p(DIR)).to_equal(true)
+        val source = "pub struct Point:\n    x: f64\n    fn scale(k: f64) -> Point:\n        self\n    fn _hidden() -> i64:\n        0\npub class Box:\n    held: i64\n    pub fn get(idx: i64) -> text:\n        \"\"\n    me reset(v: i64):\n        self.held = v\n    static fn empty() -> Box:\n        Box(held: 0)\n    fn _internal() -> i64:\n        0\nimpl Box:\n    pub fn tag(name: text) -> bool:\n        true\npub trait Show:\n    fn show(fmt: text) -> text\n    fn debug() -> [u8]:\n        []\ntrait SecretTrait:\n    fn nope() -> i64\n"
+        val _hash = stored_hash(source)
+        val iface = ShbReader.open(DIR + "/module.shb").read_all()
+        step("Methods do not leak into top-level functions")
+        expect(iface.functions.len()).to_equal(0)
+        step("Struct methods")
+        expect(iface.structs.len()).to_equal(1)
+        expect(iface.structs[0].methods.map(\m: m.name)).to_equal(["scale"])
+        expect(iface.structs[0].methods[0].params.map(\p: p.type_name)).to_equal(["f64"])
+        expect(iface.structs[0].methods[0].return_type).to_equal("Point")
+        step("Class and impl methods")
+        expect(iface.classes.len()).to_equal(1)
+        expect(iface.classes[0].methods.map(\m: m.name)).to_equal(["get", "reset", "empty", "tag"])
+        expect(iface.classes[0].methods[0].params.map(\p: p.type_name)).to_equal(["i64"])
+        expect(iface.classes[0].methods[0].return_type).to_equal("text")
+        expect(iface.classes[0].methods[2].return_type).to_equal("Box")
+        expect(iface.classes[0].methods[3].params.map(\p: p.type_name)).to_equal(["text"])
+        expect(iface.classes[0].methods[3].return_type).to_equal("bool")
+        step("Trait methods")
+        expect(iface.traits.len()).to_equal(1)
+        expect(iface.traits[0].name).to_equal("Show")
+        expect(iface.traits[0].methods.map(\m: m.name)).to_equal(["show", "debug"])
+        expect(iface.traits[0].methods[0].params.map(\p: p.type_name)).to_equal(["text"])
+        expect(iface.traits[0].methods[0].return_type).to_equal("text")
+        expect(iface.traits[0].methods[1].return_type).to_equal("[u8]")
+
+    it "changes the interface hash when a class or trait method signature changes, not its body":
+        expect(mkdir_p(DIR)).to_equal(true)
+        val base_class = "pub class Counter:\n    v: i64\n    pub fn add(x: i64) -> i64:\n        self.v + x\n"
+        val body_only = "pub class Counter:\n    v: i64\n    pub fn add(x: i64) -> i64:\n        self.v + x + 1\n"
+        val diff_param = "pub class Counter:\n    v: i64\n    pub fn add(x: f64) -> i64:\n        self.v\n"
+        val diff_ret = "pub class Counter:\n    v: i64\n    pub fn add(x: i64) -> text:\n        \"\"\n"
+        val diff_me = "pub class Counter:\n    v: i64\n    me add(x: i64) -> i64:\n        self.v + x\n"
+        val h_base = stored_hash(base_class)
+        expect(stored_hash(body_only)).to_equal(h_base)
+        expect(stored_hash(diff_param) == h_base).to_equal(false)
+        expect(stored_hash(diff_ret) == h_base).to_equal(false)
+        expect(stored_hash(diff_me) == h_base).to_equal(false)
+
+        val base_trait = "pub trait Render:\n    fn render(width: i64) -> text\n"
+        val trait_diff_param = "pub trait Render:\n    fn render(width: f64) -> text\n"
+        val trait_diff_ret = "pub trait Render:\n    fn render(width: i64) -> [u8]\n"
+        val ht_base = stored_hash(base_trait)
+        expect(stored_hash(trait_diff_param) == ht_base).to_equal(false)
+        expect(stored_hash(trait_diff_ret) == ht_base).to_equal(false)
 
     it "change the interface hash when one of them changes":
         expect(mkdir_p(DIR)).to_equal(true)
         val types = ["i64", "u8", "f32", "f64", "bool", "text", "any", "Point", "Other", "i64?", "Point?", "[i64]", "[Point]", "[[i64]]", "(i64, text)", "(i64, f64)", "Dict<text, i64>", "Dict<text, text>", "Result<i64, text>", "Result<text, text>", "fn(i64) -> i64", "fn(i64) -> text", "fn(text) -> i64"]
-        for form in ["pub fn use_it(p: TYPE):\n    ()\n", "pub fn use_it() -> TYPE:\n    make()\n", "pub struct Holder:\n    f: TYPE\n", "pub class Holder:\n    f: TYPE\n"]:
+        for form in ["pub fn use_it(p: TYPE):\n    ()\n", "pub fn use_it() -> TYPE:\n    make()\n", "pub struct Holder:\n    f: TYPE\n", "pub class Holder:\n    f: TYPE\n", "pub class Holder:\n    fn use_it(p: TYPE):\n        ()\n", "pub class Holder:\n    fn use_it() -> TYPE:\n        make()\n", "pub trait Holder:\n    fn use_it(p: TYPE)\n", "pub trait Holder:\n    fn use_it() -> TYPE\n"]:
             step("In " + form.split("\n")[0])
             var seen: {i64: text} = {}
             for t in types:
