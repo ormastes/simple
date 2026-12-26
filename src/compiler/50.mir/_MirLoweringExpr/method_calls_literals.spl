@@ -10075,18 +10075,42 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
 
+    me hof_elem_is_tuple_v1(elem_type: MirType) -> bool:
+        """True for a non-string tuple element. `Str` lowers to
+        `Tuple([Ptr(U8), U64])`, which is a string, not a native tuple pointer."""
+        if self.mir_type_is_str(elem_type):
+            return false
+        match elem_type.kind:
+            case MirTypeKind.Tuple(_): true
+            case _: false
+
+    me hof_remember_inline_tuple_hir_v1(arr: LocalId, element: LocalId, elem_type: MirType):
+        if self.hof_elem_is_tuple_v1(elem_type):
+            if val array_hir = self.find_local_hir_type(arr.id):
+                match array_hir.kind:
+                    case HirTypeKind.Array(item_hir, _) | HirTypeKind.Slice(item_hir):
+                        self.remember_local_hir_type(element.id, item_hir, 0, 0)
+                    case _: ()
+
     me hof_element_value_v1(arr: LocalId, word: LocalId, wanted: MirType, elem_type: MirType) -> LocalId:
-        """An array element as a lambda takes it. A class or struct element is a
-        plain pointer in its slot; decoding it as an integer shifted it."""
+        """An array element as a lambda takes it. A class, struct, or tuple
+        element is a plain pointer in its slot; decoding it as an integer
+        shifts it right by 3 (`tuple_ptr >> 3`)."""
         if val array_type = self.find_local_hir_type(arr.id):
             match array_type.kind:
                 case HirTypeKind.Array(item, _) | HirTypeKind.Slice(item):
                     if self.native_trait_value_type(item):
                         return word
+                    match item.kind:
+                        case HirTypeKind.Tuple(_):
+                            return word
+                        case _: ()
                 case _: ()
         if val element = self.scalar_optional_element_type(arr):
             return self.optional_slot_value_v1(word, element)
         if self.array_hof_element_record_owner(arr) != "":
+            return word
+        if self.hof_elem_is_tuple_v1(elem_type):
             return word
         if elem_type.kind == MirTypeKind.Bool:
             # The tagged word of `false` is no zero after an integer decode.
@@ -10142,6 +10166,7 @@ impl MirLowering:
         # does, or `\f: f.c` reads field 0 (stage2_array_hof_lambda_record_param_field0_2026-11-12).
         if elem_owner != "":
             self.struct_value_syms[element.id] = elem_owner
+        self.hof_remember_inline_tuple_hir_v1(arr, element, elem_type)
         element
 
     me hof_callback_in_place_v1(callback: HirExpr, param_count: i64) -> bool:
@@ -10164,9 +10189,11 @@ impl MirLowering:
             case _: self.builtin_extra_fail_closed("array callback is not a lambda literal", Some(predicate.span))
 
     me hof_elem_needs_type_v1(elem_type: MirType) -> bool:
-        """A bool, char, or float element: the word ABI of a lifted callback decodes it
-        as an integer."""
+        """A bool, char, float, or non-string tuple element: the word ABI of a
+        lifted callback decodes it as an integer (or loses its tuple field types)."""
         if elem_type.kind == MirTypeKind.Char:
+            return true
+        if self.hof_elem_is_tuple_v1(elem_type):
             return true
         val elem_class = self.builtin_mir_value_class(elem_type)
         elem_class == 3 or elem_class == 4
@@ -10542,7 +10569,9 @@ impl MirLowering:
 
         var pred_raw: LocalId = 0
         if val inline_predicate = in_place:
-            pred_raw = self.hof_inline_predicate_v1(inline_predicate, self.decode_runtime_value(elem_word, elem_type))
+            val inline_elem = self.decode_runtime_value(elem_word, elem_type)
+            self.hof_remember_inline_tuple_hir_v1(arr, inline_elem, elem_type)
+            pred_raw = self.hof_inline_predicate_v1(inline_predicate, inline_elem)
         elif has_pred_value:
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
                 MirSignature(params: [predicate_input], return_type: predicate_output, is_variadic: false, params_known: typed_pred), predicate_output)
