@@ -205,6 +205,18 @@ impl Worker:
             return
         send_last_bytes(self.last_driver, fd, alert)
 
+    @allow(primitive_api)  # reason: package-internal Worker socket fd matching close_connection
+    pub(package) me close_tls_handshake(fd: i64):
+        """Abort an in-flight TLS handshake and clean up its driver/socket state."""
+        if not self.tls_handshakes.contains_key(fd):
+            return
+        self.driver.cancel_fd(fd)
+        self.release_fd_operations(fd)
+        self.tls_handshakes.remove(fd)
+        self.close_client(fd)
+        if self.active_count > 0:
+            self.active_count = self.active_count - 1
+
     pub(package) me close_connection(fd: i64):
         """Close an HTTP/1.1 connection and remove it from tracking."""
         if not self.connections.contains_key(fd):
@@ -243,6 +255,9 @@ impl Worker:
             file_close_ops.push(self.driver.submit_close(open_file))
         self.sendfile_open_files = {}
 
+        val tls_hs_fds = self.tls_handshakes.keys()
+        for fd in tls_hs_fds:
+            self.close_tls_handshake(fd)
         val fds = self.connections.keys()
         for fd in fds:
             self.close_connection(fd)
@@ -253,6 +268,7 @@ impl Worker:
         self.drain_file_close_operations(file_close_ops)
         self.connections = {}
         self.h2_connections = {}
+        self.tls_handshakes = {}
         self.op_to_fd = {}
         self.op_type = {}
         self.sendfile_pending = {}

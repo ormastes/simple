@@ -13,10 +13,13 @@ Flow: ClientHello -> ServerHello + Certificate + ServerHelloDone
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.tls.types.{
+    CONTENT_TYPE_ALERT,
     CONTENT_TYPE_CHANGE_CIPHER_SPEC,
     CONTENT_TYPE_HANDSHAKE,
     EXTENSION_TYPE_ALPN,
     TLS_VERSION_1_2,
+    TLS_RECORD_HEADER_SIZE,
+    TLS_MAX_FRAGMENT_LENGTH,
     HANDSHAKE_TYPE_CLIENT_HELLO,
     HANDSHAKE_TYPE_SERVER_HELLO,
     HANDSHAKE_TYPE_CERTIFICATE,
@@ -24,6 +27,7 @@ use std.tls.types.{
     HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE,
     HANDSHAKE_TYPE_FINISHED,
     CIPHER_TLS_RSA_WITH_AES_128_GCM_SHA256,
+    ALERT_LEVEL_FATAL,
     ALERT_DESC_UNEXPECTED_MESSAGE,
     ALERT_DESC_HANDSHAKE_FAILURE,
     ALERT_DESC_BAD_RECORD_MAC,
@@ -76,9 +80,451 @@ val PRE_MASTER_SECRET_LEN: i64 = 48
 val VERIFY_DATA_LEN: i64 = 12
 val EXTENSION_TYPE_RENEGOTIATION_INFO: i64 = 65281          # 0xFF01 (RFC 5746)
 val CIPHER_TLS_EMPTY_RENEGOTIATION_INFO_SCSV: i64 = 255     # 0x00FF (RFC 5746)
+val ALERT_DESC_RECORD_OVERFLOW: i64 = 22
+val MAX_HANDSHAKE_RX_BUFFER: i64 = 65536
+
+val HANDSHAKE_STAGE_CLIENT_HELLO: i64 = 0
+val HANDSHAKE_STAGE_CLIENT_KEY_EXCHANGE: i64 = 1
+val HANDSHAKE_STAGE_CHANGE_CIPHER_SPEC: i64 = 2
+val HANDSHAKE_STAGE_CLIENT_FINISHED: i64 = 3
+val HANDSHAKE_STAGE_COMPLETE: i64 = 4
+val HANDSHAKE_STAGE_FAILED: i64 = 5
 
 # One client may take this long for all its messages together.
 pub val TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10000
+
+pub enum TlsHandshakeStep:
+    """Result of feeding raw socket bytes into a non-blocking TLS 1.2 handshake."""
+    NeedMore(out_bytes: [u8])
+    Completed(state: TlsHandshakeState, out_bytes: [u8], trailing_rx: [u8])
+    Failed(error: IoError, alert_bytes: [u8])
+
+fn _append_bytes(dst: [u8], extra: [u8]) -> [u8]:
+    if extra.len() == 0:
+        return dst
+    var out = dst
+    for b in extra:
+        out.push(b)
+    out
+
+fn _u8s_to_i64s(bytes: [u8]) -> [i64]:
+    var out: [i64] = []
+    for b in bytes:
+        out.push(b.to_i64())
+    out
+
+fn _fatal_alert_bytes(description: i64) -> [u8]:
+    val alert_body = encode_u8(ALERT_LEVEL_FATAL) + encode_u8(description)
+    val alert_record = build_record_wire(CONTENT_TYPE_ALERT, TLS_VERSION_1_2, alert_body)
+    text_to_bytes(alert_record)
+
+pub class TlsServerHandshake:
+    """Incremental TLS 1.2 server handshake state machine.
+
+    Holds per-connection handshake state across partial TCP reads and multiple
+    flights so an event loop (such as the HTTP Worker) can advance many TLS
+    handshakes concurrently without blocking other connections.
+    """
+    config: TlsConfig
+    stage: i64
+    rx_buf: [u8]
+    all_handshake_bytes: [i64]
+    ch_version: i64
+    ch_random: [i64]
+    server_random: [i64]
+    selected_cipher: i64
+    negotiated_alpn: text
+    master_secret: [i64]
+    session_keys: TlsSessionKeys?
+
+    pub static fn new(config: TlsConfig) -> TlsServerHandshake:
+        TlsServerHandshake(
+            config: config,
+            stage: HANDSHAKE_STAGE_CLIENT_HELLO,
+            rx_buf: [],
+            all_handshake_bytes: [],
+            ch_version: 0,
+            ch_random: [],
+            server_random: [],
+            selected_cipher: -1,
+            negotiated_alpn: "",
+            master_secret: [],
+            session_keys: None
+        )
+
+    fn missing_record_message() -> text:
+        if self.stage == HANDSHAKE_STAGE_CLIENT_HELLO:
+            return "no ClientHello received"
+        if self.stage == HANDSHAKE_STAGE_CLIENT_KEY_EXCHANGE:
+            return "no ClientKeyExchange received"
+        if self.stage == HANDSHAKE_STAGE_CHANGE_CIPHER_SPEC:
+            return "no ChangeCipherSpec received"
+        "no client Finished received"
+
+    pub me advance(raw_bytes: [u8]) -> TlsHandshakeStep:
+        """Feed newly arrived wire bytes and advance as many records as are complete."""
+        if self.stage == HANDSHAKE_STAGE_COMPLETE:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "TLS handshake already complete"),
+                []
+            )
+        if self.stage == HANDSHAKE_STAGE_FAILED:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "TLS handshake already failed"),
+                []
+            )
+        if self.rx_buf.len() + raw_bytes.len() > MAX_HANDSHAKE_RX_BUFFER:
+            self.stage = HANDSHAKE_STAGE_FAILED
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "TLS handshake buffer overflow"),
+                _fatal_alert_bytes(ALERT_DESC_RECORD_OVERFLOW)
+            )
+        for byte in raw_bytes:
+            self.rx_buf.push(byte)
+
+        var out_bytes: [u8] = []
+        while self.stage < HANDSHAKE_STAGE_COMPLETE:
+            if self.rx_buf.len() < TLS_RECORD_HEADER_SIZE:
+                return TlsHandshakeStep.NeedMore(out_bytes)
+            val payload_len = self.rx_buf[3].to_i64() * 256 + self.rx_buf[4].to_i64()
+            if payload_len > TLS_MAX_FRAGMENT_LENGTH:
+                self.stage = HANDSHAKE_STAGE_FAILED
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "TLS record too large"),
+                    _append_bytes(out_bytes, _fatal_alert_bytes(ALERT_DESC_RECORD_OVERFLOW))
+                )
+            val total_len = TLS_RECORD_HEADER_SIZE + payload_len
+            if self.rx_buf.len() < total_len:
+                return TlsHandshakeStep.NeedMore(out_bytes)
+
+            val rec_u8 = self.rx_buf.slice(0, total_len)
+            self.rx_buf = self.rx_buf.slice(total_len, self.rx_buf.len())
+
+            val step = if self.stage == HANDSHAKE_STAGE_CLIENT_HELLO:
+                self._on_client_hello(rec_u8)
+            elif self.stage == HANDSHAKE_STAGE_CLIENT_KEY_EXCHANGE:
+                self._on_client_key_exchange(rec_u8)
+            elif self.stage == HANDSHAKE_STAGE_CHANGE_CIPHER_SPEC:
+                self._on_change_cipher_spec(rec_u8)
+            else:
+                self._on_client_finished(rec_u8)
+
+            match step:
+                TlsHandshakeStep.NeedMore(produced):
+                    out_bytes = _append_bytes(out_bytes, produced)
+                TlsHandshakeStep.Failed(err, alert):
+                    self.stage = HANDSHAKE_STAGE_FAILED
+                    return TlsHandshakeStep.Failed(err, _append_bytes(out_bytes, alert))
+                TlsHandshakeStep.Completed(state, produced, _unused):
+                    self.stage = HANDSHAKE_STAGE_COMPLETE
+                    val trailing = self.rx_buf
+                    self.rx_buf = []
+                    return TlsHandshakeStep.Completed(state, _append_bytes(out_bytes, produced), trailing)
+
+        TlsHandshakeStep.NeedMore(out_bytes)
+
+    me _on_client_hello(rec_u8: [u8]) -> TlsHandshakeStep:
+        val ch_record_bytes = _u8s_to_i64s(rec_u8)
+        val parsed_opt = parse_tls_record(ch_record_bytes)
+        val parsed_record = match parsed_opt:
+            Some(parsed): parsed
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid TLS record"),
+                    []
+                )
+
+        val record_type = parsed_record[0]
+        val record_payload = parsed_record[2]
+
+        if record_type != CONTENT_TYPE_HANDSHAKE:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected handshake record"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        val hs_msg_opt = parse_handshake_message(record_payload)
+        val hs_msg = match hs_msg_opt:
+            Some(msg): msg
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid handshake message"),
+                    _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+                )
+
+        val hs_type = hs_msg[0]
+        val hs_payload = hs_msg[2]
+
+        if hs_type != HANDSHAKE_TYPE_CLIENT_HELLO:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected ClientHello"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        val client_hello_opt = parse_client_hello_payload(hs_payload)
+        val client_hello = match client_hello_opt:
+            Some(ch): ch
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "failed to parse ClientHello"),
+                    _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+                )
+
+        val ch_version = client_hello[0]
+        val ch_random = client_hello[1]
+        val ch_cipher_suites = client_hello[3]
+        val ch_extensions = client_hello[4]
+
+        # Track all handshake messages for Finished verification
+        var all_handshake_bytes = record_payload
+
+        # --- ECH detection (RFC 9460) ---
+        val ech_payload = detect_ech_extension(ch_extensions)
+        val ech_decision = ech_server_decide(ech_payload, self.config.ech_config)
+        match ech_decision:
+            case EchDecision.RejectWithRetryConfig:
+                val retry_ext = ech_build_retry_config_extension(self.config.ech_config)
+                if retry_ext.len() > 0:
+                    pass_dn
+            case EchDecision.ProviderUnavailable:
+                pass_dn
+            case EchDecision.AcceptInner:
+                pass_dn
+            case EchDecision.NotPresent:
+                pass_dn
+
+        # --- Secure renegotiation indication (RFC 5746 §3.6) ---
+        val reneg_status = check_renegotiation_info(ch_cipher_suites, ch_extensions)
+        if reneg_status < 0:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "invalid renegotiation_info extension"),
+                _fatal_alert_bytes(ALERT_DESC_HANDSHAKE_FAILURE)
+            )
+
+        # --- ALPN negotiation (RFC 7301) ---
+        val negotiated_alpn = negotiate_alpn(ch_extensions)
+
+        # --- 2. Select cipher suite ---
+        val selected_cipher = negotiate_cipher(ch_cipher_suites)
+        if selected_cipher < 0:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.Other, message: "no common cipher suite"),
+                _fatal_alert_bytes(ALERT_DESC_HANDSHAKE_FAILURE)
+            )
+
+        # --- 3. Generate server random ---
+        val server_random = generate_random(32)
+
+        # --- 4. Build ServerHello ---
+        val sh_body = build_server_hello_bytes_with_reneg(
+            TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn, reneg_status > 0
+        )
+        val sh_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO, sh_body)
+        all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(sh_hs))
+        val sh_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, sh_hs)
+
+        # --- 5. Build Certificate ---
+        val cert_body = build_certificate_body(self.config.cert_chain)
+        val cert_hs = build_handshake_wire(HANDSHAKE_TYPE_CERTIFICATE, cert_body)
+        all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(cert_hs))
+        val cert_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, cert_hs)
+
+        # --- 6. Build ServerHelloDone ---
+        val shd_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO_DONE, "")
+        all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(shd_hs))
+        val shd_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, shd_hs)
+
+        var flight1: [u8] = text_to_bytes(sh_record)
+        flight1 = _append_bytes(flight1, text_to_bytes(cert_record))
+        flight1 = _append_bytes(flight1, text_to_bytes(shd_record))
+
+        self.all_handshake_bytes = all_handshake_bytes
+        self.ch_version = ch_version
+        self.ch_random = ch_random
+        self.server_random = server_random
+        self.selected_cipher = selected_cipher
+        self.negotiated_alpn = negotiated_alpn
+        self.stage = HANDSHAKE_STAGE_CLIENT_KEY_EXCHANGE
+        TlsHandshakeStep.NeedMore(flight1)
+
+    me _on_client_key_exchange(rec_u8: [u8]) -> TlsHandshakeStep:
+        val cke_record_bytes = _u8s_to_i64s(rec_u8)
+        val cke_parsed_opt = parse_tls_record(cke_record_bytes)
+        val cke_parsed = match cke_parsed_opt:
+            Some(parsed): parsed
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid ClientKeyExchange record"),
+                    []
+                )
+
+        if cke_parsed[0] != CONTENT_TYPE_HANDSHAKE:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected ClientKeyExchange record"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        val cke_payload = cke_parsed[2]
+        val cke_hs_opt = parse_handshake_message(cke_payload)
+        val cke_hs = match cke_hs_opt:
+            Some(msg): msg
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid ClientKeyExchange handshake"),
+                    _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+                )
+
+        val cke_type = cke_hs[0]
+        val cke_data = cke_hs[2]
+
+        if cke_type != HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected ClientKeyExchange"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        self.all_handshake_bytes = concat_bytes(self.all_handshake_bytes, cke_payload)
+
+        # RSA key exchange: decrypt the pre-master secret
+        val encrypted_pms_wire = extract_encrypted_pms(cke_data)
+        val substitute_pms = generate_random(PRE_MASTER_SECRET_LEN)
+        val pms_wire = tls_rsa_decrypt(encrypted_pms_wire, self.config.private_key.raw_der)
+        val pre_master_secret = usable_pre_master_secret(wire_to_bytes(pms_wire), substitute_pms, self.ch_version)
+
+        # Compute master secret and derive keys (AES-128-GCM: mac=0, key=16, iv=4)
+        val master_secret = compute_master_secret(pre_master_secret, self.ch_random, self.server_random)
+        val keys_tuple = derive_keys(master_secret, self.ch_random, self.server_random, 0, 16, 4)
+        val session_keys = TlsSessionKeys(
+            client_write_mac_key: bytes_to_wire(keys_tuple[0]),
+            server_write_mac_key: bytes_to_wire(keys_tuple[1]),
+            client_write_key: bytes_to_wire(keys_tuple[2]),
+            server_write_key: bytes_to_wire(keys_tuple[3]),
+            client_write_iv: bytes_to_wire(keys_tuple[4]),
+            server_write_iv: bytes_to_wire(keys_tuple[5])
+        )
+        self.master_secret = master_secret
+        self.session_keys = Some(session_keys)
+        self.stage = HANDSHAKE_STAGE_CHANGE_CIPHER_SPEC
+        TlsHandshakeStep.NeedMore([])
+
+    me _on_change_cipher_spec(rec_u8: [u8]) -> TlsHandshakeStep:
+        val ccs_bytes = _u8s_to_i64s(rec_u8)
+        val ccs_parsed_opt = parse_tls_record(ccs_bytes)
+        val ccs_parsed = match ccs_parsed_opt:
+            Some(parsed): parsed
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid ChangeCipherSpec record"),
+                    []
+                )
+
+        val ccs_type = ccs_parsed[0]
+        if ccs_type != CONTENT_TYPE_CHANGE_CIPHER_SPEC:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected ChangeCipherSpec"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+        # One byte, always 1 (RFC 5246, 7.1).
+        val ccs_body = ccs_parsed[2]
+        if ccs_body.len() != 1 or byte_at(ccs_body, 0) != 1:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "invalid ChangeCipherSpec"),
+                _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+            )
+
+        self.stage = HANDSHAKE_STAGE_CLIENT_FINISHED
+        TlsHandshakeStep.NeedMore([])
+
+    me _on_client_finished(rec_u8: [u8]) -> TlsHandshakeStep:
+        if rec_u8[0].to_i64() != CONTENT_TYPE_HANDSHAKE:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected Finished record"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        val session_keys = match self.session_keys:
+            Some(keys): keys
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.Other, message: "missing TLS session keys"),
+                    _fatal_alert_bytes(ALERT_DESC_INTERNAL_ERROR)
+                )
+
+        # The first record under the new keys, number 0 (RFC 5246, 6.1; RFC 5288, 3).
+        val fin_plaintext = tls12_gcm_open_handshake(rec_u8, session_keys.client_write_key, session_keys.client_write_iv, 0)
+        val fin_plain_u8 = match fin_plaintext:
+            Some(plain): plain
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "failed to decrypt client Finished"),
+                    _fatal_alert_bytes(ALERT_DESC_BAD_RECORD_MAC)
+                )
+
+        val fin_plaintext_bytes = _u8s_to_i64s(fin_plain_u8)
+        val fin_hs_opt = parse_handshake_message(fin_plaintext_bytes)
+        val fin_hs = match fin_hs_opt:
+            Some(msg): msg
+            None:
+                return TlsHandshakeStep.Failed(
+                    IoError(kind: IoErrorKind.InvalidData, message: "invalid Finished handshake"),
+                    _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+                )
+
+        if fin_hs[0] != HANDSHAKE_TYPE_FINISHED:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "expected Finished"),
+                _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
+            )
+
+        val client_verify_data = fin_hs[2]
+        # 4 bytes of header and the verify data, nothing after it (RFC 5246, 7.4.9).
+        if client_verify_data.len() != VERIFY_DATA_LEN or fin_plaintext_bytes.len() != 4 + VERIFY_DATA_LEN:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "wrong length of Finished"),
+                _fatal_alert_bytes(ALERT_DESC_DECODE_ERROR)
+            )
+
+        # Verify client Finished
+        val handshake_hash = sha256(self.all_handshake_bytes)
+        val expected_verify = compute_verify_data(self.master_secret, "client finished", handshake_hash)
+        if not constant_time_compare(client_verify_data, expected_verify):
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.InvalidData, message: "client Finished verification failed"),
+                _fatal_alert_bytes(ALERT_DESC_HANDSHAKE_FAILURE)
+            )
+
+        # Add client Finished to handshake hash for server Finished computation
+        self.all_handshake_bytes = concat_bytes(self.all_handshake_bytes, fin_plaintext_bytes)
+
+        # Build server ChangeCipherSpec + sealed server Finished
+        val server_ccs = text_to_bytes(
+            encode_u8(CONTENT_TYPE_CHANGE_CIPHER_SPEC) + encode_u16_be(TLS_VERSION_1_2) + encode_u16_be(1) + encode_u8(1)
+        )
+        val server_hs_hash = sha256(self.all_handshake_bytes)
+        val server_verify = compute_verify_data(self.master_secret, "server finished", server_hs_hash)
+        val server_fin_hs = build_handshake_wire(HANDSHAKE_TYPE_FINISHED, bytes_to_wire(server_verify))
+        val server_fin_record = tls12_gcm_seal_handshake(
+            text_to_bytes(server_fin_hs), session_keys.server_write_key, session_keys.server_write_iv, 0
+        )
+        if server_fin_record.len() == 0:
+            return TlsHandshakeStep.Failed(
+                IoError(kind: IoErrorKind.Other, message: "server Finished could not be sealed"),
+                _fatal_alert_bytes(ALERT_DESC_INTERNAL_ERROR)
+            )
+
+        val flight2 = _append_bytes(server_ccs, server_fin_record)
+        val state = TlsHandshakeState(
+            client_random: self.ch_random,
+            server_random: self.server_random,
+            cipher_suite: self.selected_cipher,
+            master_secret: self.master_secret,
+            handshake_messages: bytes_to_wire(self.all_handshake_bytes),
+            session_keys: Some(session_keys),
+            client_seq: 1,
+            server_seq: 1,
+            alpn: self.negotiated_alpn
+        )
+        TlsHandshakeStep.Completed(state, flight2, [])
 
 # reason: the deadline is a plain number of milliseconds like every timeout of IoDriver
 # @allow(primitive_api)
@@ -89,8 +535,6 @@ pub fn server_handshake(fd: i64, config: TlsConfig, timeout_ms: i64) -> Result<T
     the completions of other connections and lose them. The timer ends every
     wait on that driver, however often the client sends a byte.
     """
-    # ponytail: the caller waits for one client, at most `timeout_ms`; a
-    # handshake that gives control back between messages would remove that.
     val driver = IoDriver.new()
     val _deadline = driver.submit_timeout(timeout_ms)
     val result = perform_server_handshake(driver, fd, config)
@@ -99,266 +543,26 @@ pub fn server_handshake(fd: i64, config: TlsConfig, timeout_ms: i64) -> Result<T
 
 fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Result<TlsHandshakeState, IoError>:
     """Full TLS 1.2 server-side handshake. Nobody else may use `driver` meanwhile."""
-    # --- 1. Receive ClientHello record ---
-    val ch_record = read_tls_record(driver, fd)
-    if ch_record.is_none():
-        return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "no ClientHello received"))
-
-    val ch_record_bytes = wire_to_bytes(ch_record ?? "")
-    val parsed_record = parse_tls_record(ch_record_bytes)
-    if parsed_record == nil:
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid TLS record"))
-
-    val record_type = parsed_record[0]
-    val record_version = parsed_record[1]
-    val record_payload = parsed_record[2]
-
-    if record_type != CONTENT_TYPE_HANDSHAKE:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected handshake record"))
-
-    val hs_msg = parse_handshake_message(record_payload)
-    if hs_msg == nil:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid handshake message"))
-
-    val hs_type = hs_msg[0]
-    val hs_payload = hs_msg[2]
-
-    if hs_type != HANDSHAKE_TYPE_CLIENT_HELLO:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ClientHello"))
-
-    val client_hello = parse_client_hello_payload(hs_payload)
-    if client_hello.is_none():
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "failed to parse ClientHello"))
-
-    val ch_version = client_hello[0]
-    val ch_random = client_hello[1]
-    val ch_cipher_suites = client_hello[3]
-
-    # Track all handshake messages for Finished verification
-    var all_handshake_bytes = record_payload
-
-    # --- ECH detection (RFC 9460) ---
-    val ch_extensions = client_hello[4]
-    val ech_payload = detect_ech_extension(ch_extensions)
-    val ech_decision = ech_server_decide(ech_payload, config.ech_config)
-    match ech_decision:
-        case EchDecision.RejectWithRetryConfig:
-            val retry_ext = ech_build_retry_config_extension(config.ech_config)
-            if retry_ext.len() > 0:
-                pass_dn
-        case EchDecision.ProviderUnavailable:
-            pass_dn
-        case EchDecision.AcceptInner:
-            pass_dn
-        case EchDecision.NotPresent:
-            pass_dn
-
-    # --- Secure renegotiation indication (RFC 5746 §3.6) ---
-    # This server never renegotiates, so an empty renegotiation_info extension
-    # in ServerHello is required whenever the client signals support via either
-    # TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) or extension 0xFF01 with empty
-    # renegotiated_connection ([0]). A non-empty 0xFF01 on an initial handshake
-    # must abort with handshake_failure.
-    val reneg_status = check_renegotiation_info(ch_cipher_suites, ch_extensions)
-    if reneg_status < 0:
-        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid renegotiation_info extension"))
-
-    # --- ALPN negotiation (RFC 7301) ---
-    # Empty when the client offered no ALPN extension, or offered only
-    # protocols this server cannot serve.
-    val negotiated_alpn = negotiate_alpn(ch_extensions)
-
-    # --- 2. Select cipher suite ---
-    val selected_cipher = negotiate_cipher(ch_cipher_suites)
-    if selected_cipher < 0:
-        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
-        return Err(IoError(kind: IoErrorKind.Other, message: "no common cipher suite"))
-
-    # --- 3. Generate server random ---
-    val server_random = generate_random(32)
-
-    # --- 4. Build and send ServerHello ---
-    val sh_body = build_server_hello_bytes_with_reneg(
-        TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn, reneg_status > 0
-    )
-    val sh_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO, sh_body)
-    all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(sh_hs))
-
-    val sh_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, sh_hs)
-    val sh_sent = send_all(driver, fd, sh_record)
-    if not sh_sent:
-        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send ServerHello"))
-
-    # --- 5. Build and send Certificate ---
-    val cert_body = build_certificate_body(config.cert_chain)
-    val cert_hs = build_handshake_wire(HANDSHAKE_TYPE_CERTIFICATE, cert_body)
-    all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(cert_hs))
-
-    val cert_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, cert_hs)
-    val cert_sent = send_all(driver, fd, cert_record)
-    if not cert_sent:
-        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send Certificate"))
-
-    # --- 6. Build and send ServerHelloDone ---
-    val shd_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO_DONE, "")
-    all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(shd_hs))
-
-    val shd_record = build_record_wire(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, shd_hs)
-    val shd_sent = send_all(driver, fd, shd_record)
-    if not shd_sent:
-        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send ServerHelloDone"))
-
-    # --- 7. Receive ClientKeyExchange ---
-    val cke_record_wire = read_tls_record(driver, fd)
-    if cke_record_wire.is_none():
-        return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "no ClientKeyExchange received"))
-
-    val cke_record_bytes = wire_to_bytes(cke_record_wire ?? "")
-    val cke_parsed = parse_tls_record(cke_record_bytes)
-    if cke_parsed == nil:
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ClientKeyExchange record"))
-
-    if cke_parsed[0] != CONTENT_TYPE_HANDSHAKE:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ClientKeyExchange record"))
-
-    val cke_payload = cke_parsed[2]
-    val cke_hs = parse_handshake_message(cke_payload)
-    if cke_hs == nil:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ClientKeyExchange handshake"))
-
-    val cke_type = cke_hs[0]
-    val cke_data = cke_hs[2]
-
-    if cke_type != HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ClientKeyExchange"))
-
-    all_handshake_bytes = concat_bytes(all_handshake_bytes, cke_payload)
-
-    # RSA key exchange: decrypt the pre-master secret
-    val encrypted_pms_wire = extract_encrypted_pms(cke_data)
-    val substitute_pms = generate_random(PRE_MASTER_SECRET_LEN)
-    val pms_wire = tls_rsa_decrypt(encrypted_pms_wire, config.private_key.raw_der)
-    val pre_master_secret = usable_pre_master_secret(wire_to_bytes(pms_wire), substitute_pms, ch_version)
-
-    # --- 8. Compute master secret and derive keys ---
-    val master_secret = compute_master_secret(pre_master_secret, ch_random, server_random)
-
-    # AES-128-GCM: mac_key_len=0 (AEAD), enc_key_len=16, iv_len=4 (implicit nonce)
-    val keys_tuple = derive_keys(master_secret, ch_random, server_random, 0, 16, 4)
-    val session_keys = TlsSessionKeys(
-        client_write_mac_key: bytes_to_wire(keys_tuple[0]),
-        server_write_mac_key: bytes_to_wire(keys_tuple[1]),
-        client_write_key: bytes_to_wire(keys_tuple[2]),
-        server_write_key: bytes_to_wire(keys_tuple[3]),
-        client_write_iv: bytes_to_wire(keys_tuple[4]),
-        server_write_iv: bytes_to_wire(keys_tuple[5])
-    )
-
-    # --- 9. Receive ChangeCipherSpec ---
-    val ccs_record_wire = read_tls_record(driver, fd)
-    if ccs_record_wire.is_none():
-        return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "no ChangeCipherSpec received"))
-
-    val ccs_bytes = wire_to_bytes(ccs_record_wire ?? "")
-    val ccs_parsed = parse_tls_record(ccs_bytes)
-    if ccs_parsed == nil:
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ChangeCipherSpec record"))
-
-    val ccs_type = ccs_parsed[0]
-    if ccs_type != CONTENT_TYPE_CHANGE_CIPHER_SPEC:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ChangeCipherSpec"))
-    # One byte, always 1 (RFC 5246, 7.1).
-    val ccs_body = ccs_parsed[2]
-    if ccs_body.len() != 1 or byte_at(ccs_body, 0) != 1:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ChangeCipherSpec"))
-
-    # --- 10. Receive client Finished (encrypted) ---
-    val fin_record_wire = read_tls_record(driver, fd)
-    if fin_record_wire.is_none():
-        return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "no client Finished received"))
-
-    val fin_bytes = wire_to_bytes(fin_record_wire ?? "")
-    if fin_bytes[0] != CONTENT_TYPE_HANDSHAKE:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected Finished record"))
-
-    # The first record under the new keys, number 0 (RFC 5246, 6.1; RFC 5288, 3).
-    var fin_record: [u8] = []
-    for value in fin_bytes:
-        fin_record.push(value.to_u8())
-    val fin_plaintext = tls12_gcm_open_handshake(fin_record, session_keys.client_write_key, session_keys.client_write_iv, 0)
-    if fin_plaintext.is_none():
-        send_fatal_alert(driver, fd, ALERT_DESC_BAD_RECORD_MAC)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "failed to decrypt client Finished"))
-
-    var fin_plaintext_bytes: [i64] = []
-    for byte in fin_plaintext ?? []:
-        fin_plaintext_bytes.push(byte.to_i64())
-    val fin_hs = parse_handshake_message(fin_plaintext_bytes)
-    if fin_hs == nil:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid Finished handshake"))
-
-    if fin_hs[0] != HANDSHAKE_TYPE_FINISHED:
-        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected Finished"))
-
-    val client_verify_data = fin_hs[2]
-    # 4 bytes of header and the verify data, nothing after it (RFC 5246, 7.4.9).
-    if client_verify_data.len() != VERIFY_DATA_LEN or fin_plaintext_bytes.len() != 4 + VERIFY_DATA_LEN:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "wrong length of Finished"))
-
-    # Verify client Finished
-    val handshake_hash = sha256(all_handshake_bytes)
-    val expected_verify = compute_verify_data(master_secret, "client finished", handshake_hash)
-    if not constant_time_compare(client_verify_data, expected_verify):
-        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "client Finished verification failed"))
-
-    # Add client Finished to handshake hash for server Finished computation
-    all_handshake_bytes = concat_bytes(all_handshake_bytes, fin_plaintext_bytes)
-
-    # --- 11. Send server ChangeCipherSpec ---
-    val server_ccs = encode_u8(CONTENT_TYPE_CHANGE_CIPHER_SPEC) + encode_u16_be(TLS_VERSION_1_2) + encode_u16_be(1) + encode_u8(1)
-    val ccs_sent = send_all(driver, fd, server_ccs)
-    if not ccs_sent:
-        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send server ChangeCipherSpec"))
-
-    # --- 12. Send server Finished (encrypted) ---
-    val server_hs_hash = sha256(all_handshake_bytes)
-    val server_verify = compute_verify_data(master_secret, "server finished", server_hs_hash)
-    val server_fin_hs = build_handshake_wire(HANDSHAKE_TYPE_FINISHED, bytes_to_wire(server_verify))
-    val server_fin_record = tls12_gcm_seal_handshake(text_to_bytes(server_fin_hs), session_keys.server_write_key, session_keys.server_write_iv, 0)
-    if server_fin_record.len() == 0:
-        send_fatal_alert(driver, fd, ALERT_DESC_INTERNAL_ERROR)
-        return Err(IoError(kind: IoErrorKind.Other, message: "server Finished could not be sealed"))
-    val sfin_sent = send_all_bytes(driver, fd, server_fin_record)
-    if not sfin_sent:
-        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send server Finished"))
-
-    # Handshake complete
-    Ok(TlsHandshakeState(
-        client_random: ch_random,
-        server_random: server_random,
-        cipher_suite: selected_cipher,
-        master_secret: master_secret,
-        handshake_messages: bytes_to_wire(all_handshake_bytes),
-        session_keys: Some(session_keys),
-        client_seq: 1,
-        server_seq: 1,
-        alpn: negotiated_alpn
-    ))
+    var hs = TlsServerHandshake.new(config)
+    while true:
+        val record_wire = read_tls_record(driver, fd)
+        if record_wire.is_none():
+            return Err(IoError(kind: IoErrorKind.ConnectionReset, message: hs.missing_record_message()))
+        val record_bytes = text_to_bytes(record_wire ?? "")
+        match hs.advance(record_bytes):
+            TlsHandshakeStep.NeedMore(out_bytes):
+                if out_bytes.len() > 0:
+                    if not send_all_bytes(driver, fd, out_bytes):
+                        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send TLS handshake flight"))
+            TlsHandshakeStep.Completed(state, out_bytes, _trailing):
+                if out_bytes.len() > 0:
+                    if not send_all_bytes(driver, fd, out_bytes):
+                        return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send server Finished"))
+                return Ok(state)
+            TlsHandshakeStep.Failed(err, alert_bytes):
+                if alert_bytes.len() > 0:
+                    val _sent = send_all_bytes(driver, fd, alert_bytes)
+                return Err(err)
 
 # ============================================================================
 # Handshake Helpers

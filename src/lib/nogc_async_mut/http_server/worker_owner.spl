@@ -67,7 +67,7 @@ use std.common.net.http_core.{request_path_refusal}
 use std.http_server.security_context.{dispatch_with_task_remote_security_context}
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
-use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, TlsServerHandshake}
 use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
@@ -85,6 +85,7 @@ use std.http_server.send_queue.{SendQueue}
 use std.http_server.ws_endpoint.{WsConnection, WsOutbox}
 use std.http_server.worker_reports.{SocketReports}
 use std.http_server.worker_wire.{
+    PendingTlsHandshake,
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
@@ -163,6 +164,7 @@ pub class Worker:
     static_file_sendfile_count: i64
     static_file_fallback_count: i64
     tls_config: TlsConfig?
+    tls_handshakes: Dict<i64, PendingTlsHandshake>
     tls_sessions: Dict<i64, TlsSessionState>
     tls_rx_streams: Dict<i64, TlsApplicationRecordStreamV1>
     # Per-fd async handler job tracking (see worker.spl): fd -> admitted
@@ -247,6 +249,7 @@ pub class Worker:
             static_file_sendfile_count: 0,
             static_file_fallback_count: 0,
             tls_config: None,
+            tls_handshakes: {},
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
@@ -288,7 +291,7 @@ pub class Worker:
                     self.draining = true
                 elif cmd.starts_with("read ") and self.reports.were_read(cmd):
                     self.report("reset")
-                    for fd in self.connections.keys() + self.h2_connections.keys() + self.ws_connections.keys():
+                    for fd in self.connections.keys() + self.h2_connections.keys() + self.ws_connections.keys() + self.tls_handshakes.keys():
                         self.report("open {fd}")
 
             # Typed async handler completions: the submitter signals a scalar
@@ -330,8 +333,12 @@ pub class Worker:
             # A callback of an endpoint may have given something to any client.
             self.send_websockets(now)
 
+            # Enforce TLS handshake deadlines promptly on every poll tick.
+            if self.tls_handshakes.len() > 0:
+                self._reap_expired_tls_handshakes(now)
+
             # Endpoints count here, not their clients: they tick without clients too.
-            val swept = self.connections.len() + self.h2_connections.len() + self.handler_registry.websockets.len()
+            val swept = self.connections.len() + self.h2_connections.len() + self.handler_registry.websockets.len() + self.tls_handshakes.len()
             if swept > 0 and now - self.last_reap_ms.value >= 1000:
                 self.reap_expired(now)
                 self.last_reap_ms = Timestamp(value: now)
@@ -405,8 +412,9 @@ pub class Worker:
 
         self.start_h1_connection(client_fd, now)
 
-    pub(package) me start_h1_connection(client_fd: i64, now: i64):
-        """Track an accepted (and, for TLS, handshaken) HTTP/1 socket."""
+    @allow(primitive_api)  # reason: package-internal Worker socket fd and epoch-ms matching start_h1_connection
+    pub(package) me track_h1_connection(client_fd: i64, now: i64):
+        """Register an accepted HTTP/1 socket without arming its first recv."""
         val peer = tcp_backend_peer_addr(client_fd) ?? "unknown"
         var conn = Connection.new(client_fd, peer, now)
         conn.set_max_body(self.config.client_max_body_size)
@@ -414,53 +422,54 @@ pub class Worker:
         self.connections[client_fd] = conn
         self.active_count = self.active_count + 1
 
+    pub(package) me start_h1_connection(client_fd: i64, now: i64):
+        """Track an accepted (and, for TLS, handshaken) HTTP/1 socket."""
+        self.track_h1_connection(client_fd, now)
+
         val recv_op = self.driver.submit_recv_raw(client_fd, 8192)
         self.op_to_fd[recv_op] = client_fd
         self.op_type[recv_op] = OP_RECV
 
     pub(package) me handle_tls_accept(client_fd: i64, now: i64):
-        """Perform TLS handshake on an accepted fd and dispatch by ALPN.
+        """Start a non-blocking TLS 1.2 handshake on an accepted fd.
 
-        Uses server_handshake from the TLS module to complete the handshake
-        synchronously, within the read timeout and never longer than
-        TLS_HANDSHAKE_TIMEOUT_MS: the worker serves nobody meanwhile. On success, stores session keys for
-        record-layer encrypt/decrypt, then dispatches via dispatch_by_alpn
-        for HTTP/1.1 or HTTP/2. On failure, closes the fd.
-
-        The protocol comes from `state.alpn`, negotiated during the
-        handshake (RFC 7301) and echoed back to the client in ServerHello.
-        It is "" when the client offered no ALPN extension, which routes
-        the connection to HTTP/1.1.
+        Registers an incremental TlsServerHandshake state machine on the
+        worker's shared IoDriver and returns immediately to the event loop so
+        other connections keep being served while this handshake progresses.
+        The whole handshake is bounded by the read timeout and never longer
+        than TLS_HANDSHAKE_TIMEOUT_MS. On completion, installs session keys
+        and dispatches via dispatch_by_alpn (HTTP/1.1 or HTTP/2). On failure
+        or timeout, closes the fd cleanly.
         """
-        var cfg = self.tls_config
-        val limit = self.config.read_timeout_ms
-        val hs_result = server_handshake(
-            client_fd,
-            cfg,
-            if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
-        )
-        match hs_result:
-            Ok(state):
-                val keys = match state.session_keys:
-                    Some(session_keys):
-                        session_keys
-                    nil:
-                        self.close_client(client_fd)
-                        return
-                # Store TLS session keys for this connection so recv/send
-                # paths can decrypt/encrypt TLS application data records.
-                # Use seq values from the handshake state: both Finished messages
-                # consume seq 0, so application data begins at client_seq=1, server_seq=1.
-                self.tls_sessions[client_fd] = TlsSessionState(
-                    keys: keys,
-                    cipher_suite: state.cipher_suite,
-                    client_seq: state.client_seq,
-                    server_seq: state.server_seq
-                )
-                self.tls_rx_streams[client_fd] = tls_application_record_stream_new_v1(state.client_seq)
-                self.dispatch_by_alpn(state.alpn, client_fd, now)
-            Err(e):
+        val cfg_opt = self.tls_config
+        match cfg_opt:
+            None:
                 self.close_client(client_fd)
+                return
+            Some(cfg):
+                val limit = self.config.read_timeout_ms
+                val timeout_ms = if limit > 0 and limit < TLS_HANDSHAKE_TIMEOUT_MS: limit else: TLS_HANDSHAKE_TIMEOUT_MS
+                val pending = PendingTlsHandshake(
+                    handshake: TlsServerHandshake.new(cfg),
+                    deadline: Timestamp(value: now + timeout_ms),
+                    completed_state: None,
+                    trailing_rx: []
+                )
+                self.tls_handshakes[client_fd] = pending
+                self.active_count = self.active_count + 1
+                val recv_op = self.driver.submit_recv_raw(client_fd, 8192)
+                self.op_to_fd[recv_op] = client_fd
+                self.op_type[recv_op] = OP_RECV
+
+    me _reap_expired_tls_handshakes(now: i64):
+        if self.tls_handshakes.len() == 0:
+            return
+        var expired: [i64] = []
+        for fd in self.tls_handshakes.keys():
+            if now >= self.tls_handshakes[fd].deadline.value:
+                expired.push(fd)
+        for fd in expired:
+            self.close_tls_handshake(fd)
 
     # ========================================================================
     # I/O Completions
@@ -771,6 +780,7 @@ pub class Worker:
 
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
+        self._reap_expired_tls_handshakes(now)
         # While a response is sent, the client is judged by what it takes.
         val write_timeout_ms = if self.config.write_timeout_ms > 0: self.config.write_timeout_ms else: self.config.idle_timeout_ms
         if self.send_queues.len() > 0:

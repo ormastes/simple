@@ -1,0 +1,360 @@
+"""Prevention suite for http_worker_waits_for_one_tls_handshake_at_a_time_2026-12-25.
+
+Pins the non-blocking TLS 1.2 handshake state machine and its integration into
+Worker's event loop across:
+1. Interleaved fragmented ClientHello on client A while client B advances to Flight 1.
+2. Handshake deadline reaping (stays open before deadline, closes cleanly at deadline).
+3. Protocol error during handshake sends fatal alert asynchronously and releases all state.
+4. Full end-to-end non-blocking TLS 1.2 handshake -> encrypted HTTP/1.1 request/response
+   on client B while slow client A remains stalled mid-handshake.
+"""
+
+use std.spec
+use std.common.crypto.rsa_pkcs1.{rsa_pkcs1_public_encrypt}
+use std.common.string_core.{bytes_to_text}
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.response.{build_text}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_server_config}
+use std.http_server.worker.{Worker}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.io.tls12_gcm_record.{
+    tls12_gcm_open_handshake,
+    tls12_gcm_open_record,
+    tls12_gcm_seal_handshake,
+    tls12_gcm_seal_record
+}
+use std.nogc_async_mut.io.tls_common.{TlsConfig, bytes_to_wire}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+use std.tls.cipher.{compute_master_secret, derive_keys}
+use std.tls.handshake.{compute_verify_data}
+use std.tls.utilities.{concat_bytes, sha256}
+
+# 512-bit RSA test private key (matches test/fixtures/repro/tls12_server/main.spl).
+val KEY_DER_HEX = "30820139020100024100ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d8030203010001024017a5dc7e0a8b341fac434a1b12af1ca5ecdb226f81723934c55038db886ee32c1db731e0d8a976eac839b873853fe36aeb5a603f558c33827d28bd920fadec81022100c3a5b7d9e1f30517293b4d5f61738597a9bbcdeff1031527394b5d6f718395d1022100e1d2c3b4a5968778695a4b3c2d1e0ff1e2d3c4b5a69788796a5b4c3d2e1f019302202b00d0e16645a957c6eb4efd690920530eaec5fc38686a0cde0e0fb2802be11102203fe16a4130d25b3221c34c2312b43d58748ce949657dda3a566ecb2b475fb807022038c1942d884941c2d94d841e3f21bd6dbc6eaed86a18a1d8bcf131578a8e43af"
+val MODULUS_HEX = "ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d803"
+val EXPONENT_HEX = "010001"
+
+# ClientHello: TLS 1.2, random 1..32, no session, TLS_RSA_WITH_AES_128_GCM_SHA256 (0x009C).
+val CLIENT_HELLO: [i64] = [
+    22, 3, 3, 0, 45,
+    1, 0, 0, 41,
+    3, 3,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    0, 0, 2, 0, 156, 1, 0
+]
+
+fn _from_hex(digits: text) -> [u8]:
+    val alphabet = "0123456789abcdef"
+    var out: [u8] = []
+    var i = 0
+    while i < digits.len() / 2:
+        val hi = alphabet.index_of(digits.substring(2 * i, 2 * i + 1)) ?? 0
+        val lo = alphabet.index_of(digits.substring(2 * i + 1, 2 * i + 2)) ?? 0
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 1
+    out
+
+fn _to_u8s(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for v in values:
+        out.push(v.to_u8())
+    out
+
+fn _to_i64s(values: [u8]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v.to_i64())
+    out
+
+fn _read_record(peer: TcpStream) -> (i64, [u8]):
+    val hdr = peer.read_exact(5).unwrap()
+    val rec_type = hdr[0].to_i64()
+    val body_len = hdr[3].to_i64() * 256 + hdr[4].to_i64()
+    val body = peer.read_exact(body_len).unwrap()
+    (rec_type, hdr + body)
+
+fn _pump(worker: Worker, max_turns: i64, timeout_ms: i64, now: i64):
+    var turn = 0
+    while turn < max_turns:
+        worker.driver.flush()
+        val count = worker.driver.poll_count(16, timeout_ms)
+        if count == 0:
+            break
+        var i = 0
+        while i < count:
+            val op_id = worker.driver.poll_id(i)
+            val result = worker.driver.poll_result(i)
+            worker.handle_completion(op_id, result, i, now)
+            i = i + 1
+        turn = turn + 1
+
+fn _hello_handler(request: HttpRequestData, _location: LocationConfig) -> HttpResponseData:
+    build_text("tls-hello:{request.path}")
+
+fn _make_tls_worker(read_timeout_ms: i64) -> Worker:
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:0"
+    config.read_timeout_ms = read_timeout_ms
+    config.locations = [
+        LocationConfig(pattern: "/", match_type: "prefix", handler_type: "hello", root: "", proxy_pass: "", middlewares: [])
+    ]
+    var registry = HandlerRegistry.new()
+    registry.register("hello", _hello_handler)
+    var worker = Worker.create(
+        0, config, AsyncRouter.new(config.locations), MiddlewarePipeline.new(), registry, channel_new(), None
+    ).unwrap()
+    val key_wire = bytes_to_wire(_to_i64s(_from_hex(KEY_DER_HEX)))
+    worker.tls_config = Some(TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: key_wire, key_type: "rsa")))
+    worker
+
+describe "HTTP worker non-blocking TLS handshake prevention":
+    it "advances a second TLS client to Flight 1 while the first client only sent a partial ClientHello":
+        var worker = _make_tls_worker(2000)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val client_a = TcpStream.connect(addr).unwrap()
+        val server_a = listener.accept().unwrap()
+        val client_b = TcpStream.connect(addr).unwrap()
+        val server_b = listener.accept().unwrap()
+        val _ta = client_a.set_read_timeout(1000)
+        val _tb = client_b.set_read_timeout(1000)
+
+        val hello_u8 = _to_u8s(CLIENT_HELLO)
+        val now = current_time_ms()
+        worker.handle_tls_accept(server_a.fd, now)
+        worker.handle_tls_accept(server_b.fd, now)
+
+        # Client A sends only the first 20 bytes of ClientHello; Client B sends all of it.
+        val _sa1 = client_a.write_all(hello_u8.slice(0, 20))
+        val _sb1 = client_b.write_all(hello_u8)
+        _pump(worker, 8, 100, now)
+
+        # Client B receives ServerHello, Certificate, and ServerHelloDone while A is still partial.
+        val (b_t1, b_r1) = _read_record(client_b)
+        val (b_t2, b_r2) = _read_record(client_b)
+        val (b_t3, b_r3) = _read_record(client_b)
+        expect(b_t1).to_equal(22)
+        expect(b_r1[5].to_i64()).to_equal(2)   # ServerHello
+        expect(b_t2).to_equal(22)
+        expect(b_r2[5].to_i64()).to_equal(11)  # Certificate
+        expect(b_t3).to_equal(22)
+        expect(b_r3[5].to_i64()).to_equal(14)  # ServerHelloDone
+
+        # Now Client A sends the rest of its ClientHello and also receives Flight 1.
+        val _sa2 = client_a.write_all(hello_u8.slice(20, hello_u8.len()))
+        _pump(worker, 8, 100, now)
+
+        val (a_t1, a_r1) = _read_record(client_a)
+        val (a_t2, a_r2) = _read_record(client_a)
+        val (a_t3, a_r3) = _read_record(client_a)
+        expect(a_t1).to_equal(22)
+        expect(a_r1[5].to_i64()).to_equal(2)
+        expect(a_t2).to_equal(22)
+        expect(a_r2[5].to_i64()).to_equal(11)
+        expect(a_t3).to_equal(22)
+        expect(a_r3[5].to_i64()).to_equal(14)
+
+        client_a.close()
+        client_b.close()
+        worker.abort_start()
+        listener.close()
+
+    it "reaps a stalled TLS handshake at its read timeout and releases all worker state":
+        var worker = _make_tls_worker(300)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val peer = TcpStream.connect(addr).unwrap()
+        val accepted = listener.accept().unwrap()
+        val _to = peer.set_read_timeout(1000)
+
+        val t0 = 10000
+        worker.handle_tls_accept(accepted.fd, t0)
+        expect(worker.tls_handshakes.len()).to_equal(1)
+        expect(worker.resource_snapshot().active_count).to_equal(1)
+
+        # Still alive before deadline.
+        worker.reap_expired(t0 + 200)
+        expect(worker.tls_handshakes.len()).to_equal(1)
+        expect(worker.resource_snapshot().active_count).to_equal(1)
+
+        # Reaped at deadline.
+        worker.reap_expired(t0 + 300)
+        expect(worker.tls_handshakes.len()).to_equal(0)
+        expect(worker.resource_snapshot().active_count).to_equal(0)
+        expect(worker.resource_snapshot().pending_operations).to_equal(0)
+        expect(peer.read(1).unwrap().len()).to_equal(0)
+
+        peer.close()
+        worker.abort_start()
+        listener.close()
+
+    it "sends a fatal alert asynchronously on malformed handshake message and cleans up":
+        var worker = _make_tls_worker(2000)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val peer = TcpStream.connect(addr).unwrap()
+        val accepted = listener.accept().unwrap()
+        val _to = peer.set_read_timeout(1000)
+
+        val now = current_time_ms()
+        worker.handle_tls_accept(accepted.fd, now)
+
+        # ClientHello followed by wrong record type (23 instead of 22) for ClientKeyExchange.
+        val bad_cke: [i64] = [23, 3, 3, 0, 8, 16, 0, 0, 4, 0, 2, 7, 7]
+        val _sent = peer.write_all(_to_u8s(CLIENT_HELLO + bad_cke))
+        _pump(worker, 12, 100, now)
+
+        # ServerHello, Certificate, ServerHelloDone, then fatal alert(2, 10).
+        val (t1, _r1) = _read_record(peer)
+        val (t2, _r2) = _read_record(peer)
+        val (t3, _r3) = _read_record(peer)
+        val (t4, r4) = _read_record(peer)
+        expect(t1).to_equal(22)
+        expect(t2).to_equal(22)
+        expect(t3).to_equal(22)
+        expect(t4).to_equal(21)
+        expect(r4[5].to_i64()).to_equal(2)
+        expect(r4[6].to_i64()).to_equal(10)
+
+        expect(worker.tls_handshakes.len()).to_equal(0)
+        expect(worker.tls_sessions.len()).to_equal(0)
+        expect(worker.resource_snapshot().active_count).to_equal(0)
+        expect(worker.resource_snapshot().pending_operations).to_equal(0)
+
+        peer.close()
+        worker.abort_start()
+        listener.close()
+
+    it "completes a full non-blocking TLS 1.2 handshake and encrypted HTTP/1.1 exchange while a slow client stalls":
+        var worker = _make_tls_worker(2000)
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val slow_client = TcpStream.connect(addr).unwrap()
+        val slow_server = listener.accept().unwrap()
+        val peer = TcpStream.connect(addr).unwrap()
+        val accepted = listener.accept().unwrap()
+        val _to = peer.set_read_timeout(2000)
+
+        val now = current_time_ms()
+        # Accept slow silent client first, then real TLS client.
+        worker.handle_tls_accept(slow_server.fd, now)
+        worker.handle_tls_accept(accepted.fd, now)
+
+        # Step 1: Send ClientHello on real client, read Flight 1.
+        val ch_u8 = _to_u8s(CLIENT_HELLO)
+        val _s1 = peer.write_all(ch_u8)
+        _pump(worker, 8, 100, now)
+
+        val (t1, sh_rec) = _read_record(peer)
+        val (t2, cert_rec) = _read_record(peer)
+        val (t3, shd_rec) = _read_record(peer)
+        expect(t1).to_equal(22)
+        expect(t2).to_equal(22)
+        expect(t3).to_equal(22)
+
+        # Extract server_random from ServerHello (record hdr 5 + hs hdr 4 + ver 2 = offset 11..43).
+        val sh_payload = _to_i64s(sh_rec.slice(5, sh_rec.len()))
+        val cert_payload = _to_i64s(cert_rec.slice(5, cert_rec.len()))
+        val shd_payload = _to_i64s(shd_rec.slice(5, shd_rec.len()))
+        val server_random = _to_i64s(sh_rec.slice(11, 43))
+        var client_random: [i64] = []
+        var ri = 1
+        while ri <= 32:
+            client_random.push(ri)
+            ri = ri + 1
+
+        # Step 2: Build 48-byte PMS (TLS 1.2 version 3,3 + 46 bytes), RSA-encrypt, send CKE + CCS + Finished.
+        var pms: [u8] = [3u8, 3u8]
+        var pi = 0
+        while pi < 46:
+            pms.push((10 + pi).to_u8())
+            pi = pi + 1
+        val enc_pms = rsa_pkcs1_public_encrypt(_from_hex(MODULUS_HEX), _from_hex(EXPONENT_HEX), pms)
+        expect(enc_pms.len()).to_equal(64)
+
+        val cke_body_len = 2 + enc_pms.len()
+        var cke_hs: [u8] = [16u8, 0u8, 0u8, cke_body_len.to_u8(), 0u8, enc_pms.len().to_u8()]
+        for b in enc_pms:
+            cke_hs.push(b)
+        val cke_rec_len = cke_hs.len()
+        var cke_rec: [u8] = [22u8, 3u8, 3u8, 0u8, cke_rec_len.to_u8()]
+        for b in cke_hs:
+            cke_rec.push(b)
+
+        val ccs_rec: [u8] = [20u8, 3u8, 3u8, 0u8, 1u8, 1u8]
+
+        # Derive session keys matching RFC 5246 + RFC 5288.
+        val master_secret = compute_master_secret(_to_i64s(pms), client_random, server_random)
+        val keys = derive_keys(master_secret, client_random, server_random, 0, 16, 4)
+        val client_key = bytes_to_wire(keys[2])
+        val server_key = bytes_to_wire(keys[3])
+        val client_iv = bytes_to_wire(keys[4])
+        val server_iv = bytes_to_wire(keys[5])
+
+        var transcript = _to_i64s(ch_u8.slice(5, ch_u8.len()))
+        transcript = concat_bytes(transcript, sh_payload)
+        transcript = concat_bytes(transcript, cert_payload)
+        transcript = concat_bytes(transcript, shd_payload)
+        transcript = concat_bytes(transcript, _to_i64s(cke_hs))
+
+        val client_verify = compute_verify_data(master_secret, "client finished", sha256(transcript))
+        var cfin_plain: [u8] = [20u8, 0u8, 0u8, 12u8]
+        for b in client_verify:
+            cfin_plain.push(b.to_u8())
+        val cfin_rec = tls12_gcm_seal_handshake(cfin_plain, client_key, client_iv, 0)
+        expect(cfin_rec.len()).to_equal(45)
+
+        # Send CKE + CCS + Finished coalesced in one write.
+        val _s2 = peer.write_all(cke_rec + ccs_rec + cfin_rec)
+        _pump(worker, 12, 100, now)
+
+        # Receive Server CCS + sealed Server Finished.
+        val (st1, sccs_rec) = _read_record(peer)
+        val (st2, sfin_rec) = _read_record(peer)
+        expect(st1).to_equal(20)
+        expect(sccs_rec[5].to_i64()).to_equal(1)
+        expect(st2).to_equal(22)
+        val sfin_plain = tls12_gcm_open_handshake(sfin_rec, server_key, server_iv, 0).unwrap()
+        val expected_sverify = compute_verify_data(
+            master_secret, "server finished", sha256(concat_bytes(transcript, _to_i64s(cfin_plain)))
+        )
+        expect(_to_i64s(sfin_plain.slice(4, 16))).to_equal(expected_sverify)
+
+        # Handshake promoted to active TLS HTTP/1.1 session while slow client is still pending.
+        expect(worker.tls_handshakes.contains_key(accepted.fd)).to_equal(false)
+        expect(worker.tls_sessions.contains_key(accepted.fd)).to_equal(true)
+        expect(worker.connections.contains_key(accepted.fd)).to_equal(true)
+        expect(worker.tls_handshakes.contains_key(slow_server.fd)).to_equal(true)
+        expect(worker.resource_snapshot().active_count).to_equal(2)
+
+        # Step 3: Send an encrypted HTTP/1.1 request (client seq 1) and decrypt the response (server seq 1).
+        val req_rec = tls12_gcm_seal_record(
+            "GET /works HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes(),
+            client_key, client_iv, 1
+        )
+        val _s3 = peer.write_all(req_rec)
+        _pump(worker, 12, 100, now)
+
+        val (at1, app_rec) = _read_record(peer)
+        expect(at1).to_equal(23)
+        val resp_plain = tls12_gcm_open_record(app_rec, server_key, server_iv, 1).unwrap()
+        val resp_text = bytes_to_text(resp_plain)
+        expect(resp_text).to_contain("200 OK")
+        expect(resp_text).to_contain("tls-hello:/works")
+
+        slow_client.close()
+        peer.close()
+        worker.abort_start()
+        expect(worker.tls_handshakes.len()).to_equal(0)
+        expect(worker.tls_sessions.len()).to_equal(0)
+        expect(worker.resource_snapshot().active_count).to_equal(0)
+        listener.close()
