@@ -1,0 +1,232 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+`if val f = dict[key]:` on a struct/class/enum/array/tuple/text-valued Dict must
+NEVER decode the present hit with `rt_value_as_int_wide` (shifting the pointer
+right by 3 bits and SIGSEGVing on field access).
+
+Regression for Phase 3b SIGSEGV in `ParamWriteCensusV1.passed_param`:
+`if val f = self.functions[site.callee]:` lowered `self.functions[site.callee]`
+as a runtime-value local with bare nominal provenance (not `Optional(...)`),
+skipping `exists_nominal_payload` and falling into `runtime_option_scalar_payload`
+-> `decode_runtime_value(..., I64)` -> `rt_value_as_int_wide`.
+
+Negative control: `if val n = dict_i64[key]:` MUST still decode tagged integers
+with `rt_value_as_int_wide`.
+"""
+
+use std.spec
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+fn short_fn_name(full: text) -> text:
+    val colon = full.rfind("::")
+    var tail = if colon >= 0: full.substring(colon + 2, full.len()) else: full
+    val dot = tail.rfind(".")
+    if dot >= 0:
+        tail = tail.substring(dot + 1, tail.len())
+    val dunder = tail.rfind("__")
+    if dunder >= 0:
+        tail = tail.substring(dunder + 2, tail.len())
+    tail
+
+fn lower_module_json(src: text) -> Dict<text, text>:
+    val module = parse_full_frontend(src, "if_val_dict_struct.spl", "if_val_dict_struct.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("if_val_dict_struct.spl")
+    env_set("SIMPLE_BOOTSTRAP", "")
+    val hir = hir_lowering.lower_module(module)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    var out: Dict<text, text> = {}
+    for function in mir.functions.values():
+        out[short_fn_name(function.name)] = serialize_mir_function(function)
+    out
+
+fn exists_some_block(mir: text) -> text:
+    """The instructions of the `exists_check_some` arm, or "" when absent."""
+    val start = mir.index_of("\"label\":\"exists_check_some\"")
+    if start < 0:
+        return ""
+    val tail = mir.substring(start, mir.len())
+    val end = tail.index_of("\"label\":\"exists_check_none\"")
+    if end < 0:
+        return tail
+    tail.substring(0, end)
+
+fn non_scalar_decode_problem(fns: Dict<text, text>, name: text) -> text:
+    """Empty when the present arm keeps the handle undecoded (no wide-int unbox)."""
+    val mir = fns[name] ?? ""
+    if mir == "":
+        return "{name}: no MIR"
+    val some_blk = exists_some_block(mir)
+    if some_blk == "":
+        return "{name}: no exists_check_some block"
+    if some_blk.contains("rt_value_as_int_wide"):
+        return "{name}: non-scalar dict hit decoded with rt_value_as_int_wide: {some_blk}"
+    ""
+
+fn int_decode_problem(fns: Dict<text, text>, name: text) -> text:
+    """Empty when the integer dict hit still decodes with rt_value_as_int_wide."""
+    val mir = fns[name] ?? ""
+    if mir == "":
+        return "{name}: no MIR"
+    if not mir.contains("rt_value_as_int_wide"):
+        return "{name}: integer dict hit missing rt_value_as_int_wide decode"
+    ""
+
+fn untyped_struct_sym_exists_probe() -> (i64, text, text):
+    """Direct MIR probe of the exact Phase 3b state: base_local is a runtime
+    value local with NO HIR type and NO option_value_locals mark, only
+    `struct_value_syms[base_local.id] == "PwFunction"`."""
+    val span = Span.empty()
+    val symbols = SymbolTable.new()
+    var lowering = MirLowering.new(symbols)
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 90), "probe_untyped_struct_sym", MirSignature(params: [],
+        return_type: MirType.unit(), is_variadic: false), span)
+    val base = builder.new_temp(MirType.i64())
+    lowering.builder = builder
+    lowering.bind_local(20, base)
+    lowering.mark_runtime_value_local(base.id)
+    lowering.struct_value_syms[base.id] = "PwFunction"
+    val operand = HirExpr(kind: HirExprKind.Var(SymbolId(id: 20)),
+        has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: span), span: span)
+    val expression = HirExpr(kind: HirExprKind.ExistsCheck(operand),
+        has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: span), span: span)
+    val result = lowering.lower_expr(expression)
+    val kept_sym = lowering.struct_value_syms.get(result.id) ?? ""
+    builder = lowering.builder
+    val function = builder.end_function()
+    (lowering.errors.len(), kept_sym, serialize_mir_function(function))
+
+val SOURCE: text = """
+struct PwFn:
+    label: text
+    params: [text]
+
+class NodeBox:
+    tag: i64
+
+enum Kind:
+    Empty
+    Val(v: i64)
+
+class Census:
+    functions: Dict<text, PwFn>
+
+impl Census:
+    fn field_struct(k: text) -> i64:
+        if val f = self.functions[k]:
+            return f.params.len()
+        -1
+
+fn field_read_struct(c: Census, k: text) -> i64:
+    if val f = c.functions[k]:
+        return f.params.len()
+    -1
+
+fn direct_struct(d: Dict<text, PwFn>, k: text) -> i64:
+    if val f = d[k]:
+        return f.params.len()
+    -1
+
+fn local_struct(d: Dict<text, PwFn>, k: text) -> i64:
+    val hit = d[k]
+    if val f = hit:
+        return f.params.len()
+    -1
+
+fn direct_class(d: Dict<text, NodeBox>, k: text) -> i64:
+    if val c = d[k]:
+        return c.tag
+    -1
+
+fn local_class(d: Dict<text, NodeBox>, k: text) -> i64:
+    val hit = d[k]
+    if val c = hit:
+        return c.tag
+    -1
+
+fn direct_enum(d: Dict<text, Kind>, k: text) -> i64:
+    if val e = d[k]:
+        val out = match e:
+            case Kind.Val(v): v
+            case Kind.Empty: 0
+        return out
+    -1
+
+fn local_enum(d: Dict<text, Kind>, k: text) -> i64:
+    val hit = d[k]
+    if val e = hit:
+        val out = match e:
+            case Kind.Val(v): v
+            case Kind.Empty: 0
+        return out
+    -1
+
+fn direct_array(d: Dict<text, [text]>, k: text) -> i64:
+    if val xs = d[k]:
+        return xs.len()
+    -1
+
+fn local_array(d: Dict<text, [text]>, k: text) -> i64:
+    val hit = d[k]
+    if val xs = hit:
+        return xs.len()
+    -1
+
+fn direct_tuple(d: Dict<text, (i64, i64)>, k: text) -> i64:
+    if val pair = d[k]:
+        return pair.0
+    -1
+
+fn direct_text(d: Dict<text, text>, k: text) -> i64:
+    if val s = d[k]:
+        return s.len()
+    -1
+
+fn direct_int(d: Dict<text, i64>, k: text) -> i64:
+    if val n = d[k]:
+        return n
+    -1
+"""
+
+describe "if val x = dict[key] MIR lowering":
+    it "never emits rt_value_as_int_wide for struct/class/enum/array/tuple/text dict hits":
+        val fns = lower_module_json(SOURCE)
+        expect(non_scalar_decode_problem(fns, "field_struct")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "field_read_struct")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_struct")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "local_struct")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_class")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "local_class")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_enum")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "local_enum")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_array")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "local_array")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_tuple")).to_equal("")
+        expect(non_scalar_decode_problem(fns, "direct_text")).to_equal("")
+
+    it "still decodes integer dict hits cleanly with rt_value_as_int_wide (negative control)":
+        val fns = lower_module_json(SOURCE)
+        expect(int_decode_problem(fns, "direct_int")).to_equal("")
+
+    it "never emits rt_value_as_int_wide when only struct_value_syms provenance is present":
+        val probe = untyped_struct_sym_exists_probe()
+        expect(probe.0).to_equal(0)
+        expect(probe.1).to_equal("PwFunction")
+        expect(probe.2).to_contain("rt_unwrap_or_self")
+        expect(probe.2.contains("rt_value_as_int_wide")).to_equal(false)
