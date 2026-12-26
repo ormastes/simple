@@ -56,11 +56,61 @@ fn count_runtime_call(source: text, target: text, helper: text) -> i64:
                         case _: ()
     count
 
+fn count_checked_int_cast_target(source: text, target: text, expected_code: i64) -> i64:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/nilcast.spl", "app.nilcast", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.nilcast"] = ast
+    val sources = [SourceFile(path: "app/nilcast.spl", content: source, module_name: "app.nilcast")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.nilcast", surfaces)
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return -1
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir, [])
+    var real_errors = 0
+    for err in ml.errors:
+        if not err.message.starts_with("E-MIR-TYPE-Any:"):
+            real_errors = real_errors + 1
+    if real_errors > 0:
+        return -2
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            var const_ints: Dict<i64, i64> = {}
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, MirConstValue.Int(v), _):
+                            const_ints[dest.id] = v
+                        case MirInstKind.Call(_, callee, args):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_any_cast_int_checked" and args.len() == 2:
+                                        match args[1].kind:
+                                            case MirOperandKind.Const(MirConstValue.Int(v), _):
+                                                if v == expected_code:
+                                                    count = count + 1
+                                            case MirOperandKind.Copy(lid) | MirOperandKind.Move(lid):
+                                                if val v = const_ints.get(lid.id):
+                                                    if v == expected_code:
+                                                        count = count + 1
+                                            case _: ()
+                                case _: ()
+                        case _: ()
+    count
+
 describe "nil as int guard in pure-Simple MIR":
     it "emits rt_value_is_nil and rt_panic for untyped parameter cast":
         val src = "fn f(x) -> i64: x as i64\n"
         expect(count_runtime_call(src, "f", "rt_value_is_nil")).to_be_greater_than(0)
         expect(count_runtime_call(src, "f", "rt_panic")).to_be_greater_than(0)
+
+    it "emits rt_any_cast_int_checked with exact signed/unsigned width codes":
+        expect(count_checked_int_cast_target("fn ci32(x) -> i32: x as i32\n", "ci32", 32)).to_equal(1)
+        expect(count_checked_int_cast_target("fn cu8(x) -> u8: x as u8\n", "cu8", -8)).to_equal(1)
+        expect(count_checked_int_cast_target("fn cu64(x) -> u64: x as u64\n", "cu64", -64)).to_equal(1)
 
     it "emits no rt_value_is_nil call for typed i64 parameter cast":
         val src = "fn g(x: i64) -> i64: x as i64\n"

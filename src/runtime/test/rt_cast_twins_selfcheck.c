@@ -80,6 +80,10 @@ static void fail_cast_empty_int(void) { (void)rt_any_cast_int(rt_string_new((con
 static void fail_cast_digits_int(void) { (void)rt_any_cast_int(rt_string_new((const uint8_t*)"123", 3)); }
 static void fail_cast_multi_int(void) { (void)rt_any_cast_int(rt_string_new((const uint8_t*)"ab", 2)); }
 static void fail_cast_bad_utf8_int(void) { (void)rt_any_cast_int(rt_string_new((const uint8_t*)"\xc3", 1)); }
+static void fail_cast_empty_i32(void) { (void)rt_any_cast_int_checked(rt_string_new((const uint8_t*)"", 0), 32); }
+static void fail_cast_multi_u8(void) { (void)rt_any_cast_int_checked(rt_string_new((const uint8_t*)"ab", 2), -8); }
+static void fail_cast_nil_i32(void) { (void)rt_any_cast_int_checked(rt_value_nil(), 32); }
+static void fail_cast_nil_u8(void) { (void)rt_any_cast_int_checked(rt_value_nil(), -8); }
 
 int main(void) {
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_int(7), 64)) == 7.0);
@@ -112,6 +116,8 @@ int main(void) {
     assert(rt_any_cast_int(rt_value_float(2.9)) == 2);
 
     assert(rt_any_cast_int_checked(sp_char, 64) == 'Z');
+    assert(rt_any_cast_int_checked(rt_string_new((const uint8_t*)"A", 1), 32) == 65);
+    assert(rt_any_cast_int_checked(rt_string_new((const uint8_t*)"B", 1), -8) == 66);
     assert(rt_any_cast_int_checked(rt_enum_new(999, 5, rt_value_nil()), 64) == 5);
     assert((uint64_t)rt_any_cast_int_checked(rt_value_float(12000000000000000000.0), -64) == 12000000000000000000ULL);
 
@@ -127,6 +133,10 @@ int main(void) {
     assert(expect_exit_1_stderr(fail_cast_digits_int, want_str_i64));
     assert(expect_exit_1_stderr(fail_cast_multi_int, want_str_i64));
     assert(expect_exit_1_stderr(fail_cast_bad_utf8_int, want_str_i64));
+    assert(expect_exit_1_stderr(fail_cast_empty_i32, "error: semantic: type mismatch: cannot cast str to i32\n"));
+    assert(expect_exit_1_stderr(fail_cast_multi_u8, "error: semantic: type mismatch: cannot cast str to u8\n"));
+    assert(expect_exit_1_stderr(fail_cast_nil_i32, "error: semantic: type mismatch: cannot cast nil to i32\n"));
+    assert(expect_exit_1_stderr(fail_cast_nil_u8, "error: semantic: type mismatch: cannot cast nil to u8\n"));
 
     puts("PASS: rt_cast_twins_selfcheck");
     return 0;

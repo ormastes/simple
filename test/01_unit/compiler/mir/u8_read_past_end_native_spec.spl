@@ -1,12 +1,14 @@
-# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl 1%
-"""Decision 36, step 1: compiled code that reads a `[u8]` outside `0..len`
-still gets the old value, and prints one W-U8-READ-PAST-END line for each place."""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl 1%
+"""Decision 36, step 2 (Option A): compiled `[u8]` indexing wraps `-len..-1`
+and stops on `< -len` or `>= len` with zero warning spam, while direct
+`extern fn rt_bytes_u8_at` preserves its legacy 0-on-OOB contract."""
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.platform.{is_linux}
 use test.helpers.native_program_run.{native_program_output}
 use test.helpers.native_modules_run.{native_modules_output}
 
 # A program that ends with 3 returns its standard error too.
+# native_program_run's shim exits 97 on __simple_intrinsic_bounds_check.
 val PLACES = """extern fn rt_bytes_u8_at(bytes: [u8], i: i64) -> i64
 fn at(xs: [u8], i: i64) -> u8:
     xs[i]
@@ -20,8 +22,17 @@ fn main() -> i64:
     val filled: [u8] = [9u8; 3]
     print "in {at(lit, 0)} {at(pushed, 2)} {at(filled, 1)} {bound(filled, 0)}"
     print "direct {rt_bytes_u8_at(lit, 9)}"
-    print "past {at(lit, 3)} {at(pushed, 9)} {at(filled, 3)} {at(lit, 3)}"
-    print "negative {bound(lit, -1)} {bound(filled, -3)} {bound(filled, -9)}"
+    print "negative {bound(lit, -1)} {bound(filled, -3)}"
+    print "past {at(lit, 3)}"
+    3
+"""
+
+val BELOW = """fn bound(xs: [u8], i: i64) -> i64:
+    val b = xs[i]
+    b as i64
+fn main() -> i64:
+    val filled: [u8] = [9u8; 3]
+    print "neg_below {bound(filled, -9)}"
     3
 """
 
@@ -48,17 +59,16 @@ fn many_places(count: i64) -> text:
     lines.join("\n")
 
 describe "a [u8] read past its end in compiled code":
-    it "keeps the value and prints one line for each place":
+    it "stops on past-end and below-len reads while keeping negative wrap and direct rt_bytes_u8_at":
         if is_linux():
-            step("Read three storages in range, past the end and below 0")
+            step("Read three storages in range, direct rt_bytes_u8_at past end, valid negative wrap, then past the end")
             val out = native_program_output(PLACES, "u8_past_end_places")
-            expect(out).to_contain("in 1 7 9 9\ndirect 0\npast 0 0 0 0\nnegative 3 9 0\n")
-            expect(count_of(out, "[W-U8-READ-PAST-END]")).to_equal(2)
-            expect(out).to_contain("at at u8_past_end_places.spl:3:5: a [u8] read outside the array gives 0")
-            step("A place that counts from the end first still reports a later read past it")
-            expect(count_of(out, "[N-U8-NEGATIVE-INDEX]")).to_equal(1)
-            expect(out).to_contain("[N-U8-NEGATIVE-INDEX] u8_past_end_places.bound at u8_past_end_places.spl:5:13: a negative index of a [u8] counts from the end")
-            expect(out).to_contain("[W-U8-READ-PAST-END] u8_past_end_places.bound at u8_past_end_places.spl:5:13: a [u8] read outside the array gives 0")
+            expect(out).to_equal("exit 97 after: in 1 7 9 9\ndirect 0\nnegative 3 9\n")
+            expect(count_of(out, "[W-U8-READ-PAST-END]")).to_equal(0)
+            expect(count_of(out, "[N-U8-NEGATIVE-INDEX]")).to_equal(0)
+            step("Read below -len stops without warnings")
+            val below_out = native_program_output(BELOW, "u8_past_end_below")
+            expect(below_out).to_equal("exit 97 after: ")
 
     it "prints nothing for reads in range":
         if is_linux():
@@ -66,19 +76,18 @@ describe "a [u8] read past its end in compiled code":
             val out = native_program_output(IN_RANGE, "u8_past_end_in_range")
             expect(out).to_equal("exit 3 after: total 4\n")
 
-    it "shows at most 200 places and says that there are more":
+    it "stops on the first out-of-range read with no warning lines":
         if is_linux():
-            step("Read past the end at 205 places")
+            step("Read past the end at the first of 205 places")
             val out = native_program_output(many_places(205), "u8_past_end_many")
-            expect(out).to_contain("total 0\n")
-            expect(count_of(out, "read outside the array gives 0")).to_equal(200)
-            expect(count_of(out, "200 places shown, more not shown")).to_equal(1)
+            expect(out).to_equal("exit 97 after: ")
+            expect(count_of(out, "read outside the array gives 0")).to_equal(0)
 
-    it "links two modules that both read past the end":
+    it "stops across module boundaries without warnings":
         if is_linux():
-            step("Read past the end in a module and in the program that uses it")
+            step("Read past the end in a module called from main")
             val reader = "pub fn far(xs: [u8]) -> i64:\n    xs[7] as i64\n"
             val program = "use u8far.reader.\{far\}\nfn main() -> i64:\n    val xs: [u8] = [1]\n    print \"far \{far(xs) + (xs[4] as i64)\}\"\n    3\n"
             val out = native_modules_output(["u8far.reader", "u8far.program"], [reader, program], "u8_past_end_modules")
-            expect(out).to_contain("far 0\n")
-            expect(count_of(out, "[W-U8-READ-PAST-END]")).to_equal(2)
+            expect(out).to_equal("exit 97 after: ")
+            expect(count_of(out, "[W-U8-READ-PAST-END]")).to_equal(0)
