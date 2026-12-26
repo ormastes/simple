@@ -647,7 +647,7 @@ pub(crate) fn evaluate_expr(
             default,
         } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
-            match casting::cast_value(val, target_type) {
+            match casting::cast_value(val, target_type, enums) {
                 Ok(cast_val) => Ok(cast_val),
                 Err(_) => evaluate_expr(default, env, functions, classes, enums, impl_methods),
             }
@@ -659,7 +659,7 @@ pub(crate) fn evaluate_expr(
             fallback_fn,
         } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
-            match casting::cast_value(val, target_type) {
+            match casting::cast_value(val, target_type, enums) {
                 Ok(cast_val) => Ok(cast_val),
                 Err(_) => {
                     let closure = evaluate_expr(fallback_fn, env, functions, classes, enums, impl_methods)?;
@@ -673,7 +673,7 @@ pub(crate) fn evaluate_expr(
             target_type,
         } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
-            match casting::cast_value(val, target_type) {
+            match casting::cast_value(val, target_type, enums) {
                 Ok(cast_val) => Ok(cast_val),
                 Err(_) => {
                     // Return None to signal early return

@@ -42,8 +42,10 @@ use std.nogc_sync_mut.io.process_governor.{
 use std.nogc_sync_mut.sffi.host_heap.{heap_alloc_count, heap_array_capacity_bytes}
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
 use std.nogc_sync_mut.sffi.tcp.{
+    io_dns_lookup, io_dns_lookup_start, io_dns_lookup_poll, io_dns_lookup_cancel,
     io_tcp_socket_create, io_tcp_bind, io_tcp_bind_fd, io_tcp_listen,
     io_tcp_accept, io_tcp_accept_timeout, io_tcp_connect, io_tcp_connect_timeout,
+    io_tcp_connect_start, io_tcp_connect_poll,
     io_tcp_read, io_tcp_read_line, io_tcp_drain_line, io_tcp_write,
     io_tcp_write_text, io_tcp_flush, io_tcp_probe_peer, io_tcp_close,
     io_tcp_local_addr, io_tcp_peer_addr, io_tcp_set_nodelay,
@@ -1644,7 +1646,7 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
         if family != 0 and family != 1:
             return Some(Ok(Value.Int(-1)))
         return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_socket_create(family)))))
-    if name == "rt_io_tcp_bind" or name == "rt_io_tcp_connect":
+    if name == "rt_io_tcp_bind" or name == "rt_io_tcp_connect" or name == "rt_io_tcp_connect_start":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
         val addr = match _io_rt_text(name, args, 0):
@@ -1654,7 +1656,19 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
             return Some(Ok(Value.Int(-1)))
         if name == "rt_io_tcp_bind":
             return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_bind(addr + "")))))
+        if name == "rt_io_tcp_connect_start":
+            return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect_start(addr + "")))))
         return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect(addr + "")))))
+    if name == "rt_io_tcp_connect_poll":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_io_tcp_connect_poll takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(io_tcp_connect_poll(os_fd))))
     if name == "rt_io_tcp_connect_timeout":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_connect_timeout takes two arguments", None)))
@@ -3175,6 +3189,24 @@ fn _interp_norm_array_index(index: i64, length: i64) -> i64:
         return -1
     idx
 
+fn _interp_array_u8_index_checked_abi(args: [Value]) -> Result<Value, BackendError>:
+    """Decision 36 checked [u8] element read: wrap -len..-1, trap outside."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error("rt_array_u8_index_checked expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error("rt_array_u8_index_checked index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val start = _interp_norm_array_index(idx, items.len())
+            if start < 0 or start >= items.len():
+                return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {items.len()}", None))
+            match items[start]:
+                case Value.Int(b): Ok(Value.Int(b & 255))
+                case _: Ok(Value.Int(0))
+        case _:
+            Err(BackendError.type_error("rt_array_u8_index_checked expects an array", None))
+
 fn _interp_typed_bytes_le_abi(name: text, args: [Value], width: i64) -> Result<Value, BackendError>:
     """Read a 1-, 4-, or 8-byte little-endian integer from a byte array."""
     if args.len() != 2:
@@ -3557,6 +3589,43 @@ fn _interp_volatile_abi(name: text, args: [Value]) -> Result<Value, BackendError
         return Some(Ok(Value.Unit))
     None
 
+fn interpreter_dns_abi(name: text, args: [Value], optional_return: bool) -> Result<Value, BackendError>?:
+    """Bind `extern fn rt_dns_lookup*` declarations for the pure-Simple HIR interpreter."""
+    if not name.starts_with("rt_dns_lookup"):
+        return None
+    if name == "rt_dns_lookup":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup takes one argument", None)))
+        val host = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.String(io_dns_lookup(host + ""))))
+    if name == "rt_dns_lookup_start":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_start takes one argument", None)))
+        val host = match _io_rt_text(name, args, 0):
+            case Ok(s): s
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_dns_lookup_start(host + ""))))
+    if name == "rt_dns_lookup_poll":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_poll takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val text_opt: text? = io_dns_lookup_poll(handle)
+        if val text_val = text_opt:
+            return Some(_interp_opt_value(Some(Value.String(text_val)), optional_return))
+        return Some(_interp_opt_value(None, optional_return))
+    if name == "rt_dns_lookup_cancel":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dns_lookup_cancel takes one argument", None)))
+        val handle = match _io_rt_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_dns_lookup_cancel(handle))))
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
@@ -3581,6 +3650,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(fs_env_res)
     if val tcp_res = interpreter_tcp_abi(name, args, optional_return):
         return Some(tcp_res)
+    if val dns_res = interpreter_dns_abi(name, args, optional_return):
+        return Some(dns_res)
     if val memtrack_res = interpreter_memtrack_abi(name, args):
         return Some(memtrack_res)
     # A registered extern handles errors too. Dispatch by arity so that
@@ -3966,6 +4037,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.Array(_): return Some(Ok(Value.Unit))
             case _: return Some(Err(BackendError.runtime_error("rt_array_free expects an array, got " + args[0].type_name(), None)))
+    if name == "rt_array_u8_index_checked":
+        return Some(_interp_array_u8_index_checked_abi(args))
     if (name == "rt_bytes_u8_at" or name == "rt_typed_bytes_u8_at" or
             name == "rt_typed_bytes_u8_unchecked"):
         return Some(_interp_typed_bytes_le_abi(name, args, 1))

@@ -1,0 +1,130 @@
+# The per-pixel tail of the glass material (saturate, tint, gradient) over
+# array slots, for an opaque blurred backdrop. The indexed loop in
+# draw_ir_glass_material.spl is the reference; both do the same integer steps.
+#
+# Per row the painted channel depends only on the saturated channel value and
+# the row's gradient tint, so one table maps the value to the painted byte, and
+# a second one holds the saturation product. The tables are ordinary arrays
+# made and released in one call.
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.nogc_sync_mut.ptr.raw.{rt_ptr_read_i64, rt_ptr_write_i64}
+use std.gc_async_mut.gpu.engine2d.framebuffer_hooks.{framebuffer_pixels_address}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_rect_slot_shift}
+
+# Entries per channel of the painted-byte table and where value 0 sits in it.
+# At saturation 0..3000 a saturated channel lies in -510..765 before clamping.
+val _TAIL_SPAN: i64 = 2048
+val _TAIL_ZERO: i64 = 1024
+val _TAIL_LOW: i64 = 510
+val _TAIL_HIGH: i64 = 766
+
+# The runtime aborts on a negative offset, so an entry below a table's zero is
+# addressed by its own slot address and offset 0.
+
+# Painted bytes for one gradient tint, in place in the slots at `table`.
+fn _tail_fill(table: i64, surface: i64, grad: i64, shift: i64):
+    val ga = (grad >> 24) & 0xFF
+    val sa = (surface >> 24) & 0xFF
+    var ch: i64 = 0
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: three channels of one tint table
+        while ch < 3:
+            val at = 16 - ch * 8
+            val sc = (surface >> at) & 0xFF
+            val gc = (grad >> at) & 0xFF
+            val zero = table + (ch * _TAIL_SPAN + _TAIL_ZERO) * 8
+            var v: i64 = 0 - _TAIL_LOW
+            while v < _TAIL_HIGH:
+                val c = if v < 0: 0 else: (if v > 255: 255 else: v)
+                val under = (sc * sa + c * (255 - sa)) / 255
+                val painted = (gc * ga + under * (255 - ga)) / 255
+                rt_ptr_write_i64(zero + v * 8, 0, (painted << at) << shift)
+                v = v + 1
+            ch = ch + 1
+
+# Whether all `count` pixels at slot address `src` have alpha 255.
+fn _tail_opaque(src: i64, count: i64, shift: i64) -> bool:
+    val stop = src + count * 8
+    val least = 0xFF000000 << shift
+    var at = src
+    var opaque = true
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: one alpha test per pixel of the rect; bound w*h
+        while opaque and at < stop:
+            if rt_ptr_read_i64(at, 0) < least:
+                opaque = false
+            at = at + 8
+    opaque
+
+# `count` opaque pixels from `src` to `dst` (slot addresses, may be the same).
+fn _tail_span(src: i64, dst: i64, count: i64, sat: i64, table: i64, shift: i64):
+    val stop = count * 8
+    val solid = 0xFF000000 << shift
+    val middle = sat + 255 * 8
+    val step = 511 * 8
+    var off: i64 = 0
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: one opaque glass pixel per step; bound the row span
+        while off < stop:
+            val slot = rt_ptr_read_i64(src, off)
+            val c = slot >> shift
+            val r = (c >> 16) & 0xFF
+            val g = (c >> 8) & 0xFF
+            val b = c & 0xFF
+            val lum = (r * 54 + g * 183 + b * 19 + 128) >> 8
+            # Each saturation entry already holds its channel's table offset.
+            val ir = lum + (rt_ptr_read_i64(middle + (r - lum) * 8, 0) >> shift)
+            val ig = lum + (rt_ptr_read_i64(middle + step + (g - lum) * 8, 0) >> shift)
+            val ib = lum + (rt_ptr_read_i64(middle + 2 * step + (b - lum) * 8, 0) >> shift)
+            rt_ptr_write_i64(dst, off, solid | rt_ptr_read_i64(table, ir * 8) | rt_ptr_read_i64(table, ig * 8) | rt_ptr_read_i64(table, ib * 8))
+            off = off + 8
+
+# Paints every pixel of the w x h glass outside its corner squares of `radius`.
+# `surface` is the surface tint (alpha 0 for none), `row_tints` one gradient
+# tint per row (alpha 0 for none). `out` may be `blurred` itself: each pixel is
+# read before it is written, and no other pixel depends on it. False, with
+# nothing painted, when the slots cannot be used or a backdrop pixel is
+# translucent.
+# reason: raw ARGB pixel planes shared with the glass painter
+# @allow(primitive_api)
+pub fn engine2d_glass_tail_slots(blurred: [u32], out: [u32], w: i64, h: i64, radius: i64, saturation_milli: i64, surface: u32, row_tints: [u32]) -> bool:
+    if (w <= 0 or h <= 0 or blurred.len() != w * h or out.len() != w * h or
+        row_tints.len() != h or radius < 0 or radius * 2 > w or radius * 2 > h or
+        saturation_milli < 0 or saturation_milli > 3000):
+        return false
+    val shift = engine2d_rect_slot_shift(blurred)
+    if shift < 0 or engine2d_rect_slot_shift(out) != shift:
+        return false
+    # saturation[ch][d + 255] = d * saturation / 1000, truncated toward zero.
+    var saturation: [u32] = [0u32; 1533]
+    var i: i64 = 0
+    # cpu-lane-loop-ok: 3 * 511 saturation entries
+    while i < 1533:
+        val product = (i % 511 - 255) * saturation_milli / 1000
+        saturation[i] = (product + (i / 511) * _TAIL_SPAN + _TAIL_ZERO) as u32
+        i = i + 1
+    var painted: [u32] = [0u32; 3 * _TAIL_SPAN]
+    val src = framebuffer_pixels_address(blurred) as i64
+    val dst = framebuffer_pixels_address(out) as i64
+    val sat = framebuffer_pixels_address(saturation) as i64
+    val table = framebuffer_pixels_address(painted) as i64
+    var ok = (engine2d_rect_slot_shift(saturation) == shift and
+        engine2d_rect_slot_shift(painted) == shift and
+        _tail_opaque(src, w * h, shift))
+    val row_bytes = w * 8
+    var last = 0u32
+    var row: i64 = 0
+    # cpu-lane-loop-ok: one glass row per step; bound h
+    while ok and row < h:
+        val tint = row_tints[row]
+        if row == 0 or tint != last:
+            _tail_fill(table, surface as i64, tint as i64, shift)
+            last = tint
+        val inset = if row < radius or row >= h - radius: radius else: 0
+        val at = row * row_bytes + inset * 8
+        _tail_span(src + at, dst + at, w - 2 * inset, sat, table, shift)
+        row = row + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(saturation)
+        heap_release_sole_u32_array(painted)
+    ok

@@ -437,6 +437,226 @@ pub extern "C" fn rt_io_tcp_connect_timeout(addr: crate::value::RuntimeValue, ms
     if err == NetError::Success as i64 { handle } else { -err }
 }
 
+/// Start a non-blocking TCP connect to `addr`. Returns a connected or
+/// in-progress `TcpStream` (always left in non-blocking mode).
+pub fn tcp_connect_start_addr(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => Ok(socket.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(socket.into()),
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR | libc::EALREADY)) => {
+            Ok(socket.into())
+        }
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(10035 | 10036 | 10037)) => Ok(socket.into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Poll a non-blocking TCP connect stream: 0=pending, 1=connected, -1=failed.
+/// Never blocks and never closes the stream.
+pub fn tcp_connect_poll_stream(stream: &TcpStream) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready == 0 {
+            return 0;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                return 0;
+            }
+            return -1;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return -1;
+        }
+        if (pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0 {
+            return 0;
+        }
+        match stream.take_error() {
+            Ok(None) => {
+                if (pfd.revents & libc::POLLERR) != 0 {
+                    -1
+                } else {
+                    1
+                }
+            }
+            Ok(Some(_)) | Err(_) => -1,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match stream.take_error() {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return -1,
+        }
+        match stream.peer_addr() {
+            Ok(_) => 1,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_io_tcp_connect_start(addr: crate::value::RuntimeValue) -> i64 {
+    let Some((ptr, len)) = runtime_text_ptr_len(addr) else {
+        return -1;
+    };
+    let parsed = unsafe { parse_socket_addr(ptr, len) };
+    let Ok(socket_addr) = parsed else {
+        return -1;
+    };
+    match tcp_connect_start_addr(socket_addr) {
+        Ok(stream) => register_tcp_stream(stream),
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_io_tcp_connect_poll(handle: i64) -> i64 {
+    with_socket!(handle, TcpStream, |_| -1, stream => tcp_connect_poll_stream(stream))
+}
+
+struct DnsPendingJob {
+    handle: i64,
+    receiver: std::sync::mpsc::Receiver<String>,
+}
+
+lazy_static! {
+    static ref DNS_PENDING_SLOTS: Mutex<Vec<DnsPendingJob>> = Mutex::new(Vec::new());
+}
+static DNS_NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+
+fn join_unique_ips(iter: std::vec::IntoIter<SocketAddr>) -> String {
+    let mut addresses: Vec<String> = Vec::new();
+    for addr in iter {
+        let ip = addr.ip().to_string();
+        if !addresses.iter().any(|existing| existing == &ip) {
+            addresses.push(ip);
+        }
+    }
+    addresses.join(",")
+}
+
+/// Start a non-blocking DNS lookup; returns handle > 0 immediately, or -1 on
+/// invalid hostname, pool exhaustion (`NET_DNS_MAX_IN_FLIGHT`), or spawn error.
+pub fn dns_lookup_start_host(host: &str) -> i64 {
+    if host.is_empty() || host.len() >= 1024 {
+        return -1;
+    }
+    if NET_DNS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= NET_DNS_MAX_IN_FLIGHT {
+        NET_DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return -1;
+    }
+    let query = format!("{host}:0");
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1);
+    let spawned = std::thread::Builder::new()
+        .name("simple-dns".to_owned())
+        .spawn(move || {
+            let joined = match query.to_socket_addrs() {
+                Ok(iter) => join_unique_ips(iter.collect::<Vec<_>>().into_iter()),
+                Err(_) => String::new(),
+            };
+            NET_DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            let _ = sender.send(joined);
+        });
+    if spawned.is_err() {
+        NET_DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return -1;
+    }
+    let mut slots = DNS_PENDING_SLOTS.lock().unwrap();
+    if slots.len() >= NET_DNS_MAX_IN_FLIGHT {
+        return -1;
+    }
+    let mut handle = DNS_NEXT_HANDLE.fetch_add(1, Ordering::AcqRel);
+    if handle <= 0 {
+        DNS_NEXT_HANDLE.store(1, Ordering::Release);
+        handle = DNS_NEXT_HANDLE.fetch_add(1, Ordering::AcqRel);
+    }
+    slots.push(DnsPendingJob { handle, receiver });
+    handle
+}
+
+/// Poll a non-blocking DNS handle without waiting. Returns `None` while pending;
+/// `Some(joined)` (empty on failure / invalid / cancelled) once finished,
+/// releasing the handle slot.
+pub fn dns_lookup_poll_handle(handle: i64) -> Option<String> {
+    if handle <= 0 {
+        return Some(String::new());
+    }
+    let mut slots = DNS_PENDING_SLOTS.lock().unwrap();
+    let Some(pos) = slots.iter().position(|job| job.handle == handle) else {
+        return Some(String::new());
+    };
+    match slots[pos].receiver.try_recv() {
+        Ok(joined) => {
+            slots.remove(pos);
+            Some(joined)
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            slots.remove(pos);
+            Some(String::new())
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+/// Cancel a non-blocking DNS handle without blocking on the resolver thread.
+/// Returns `true` if the handle was active and released, `false` otherwise.
+pub fn dns_lookup_cancel_handle(handle: i64) -> bool {
+    if handle <= 0 {
+        return false;
+    }
+    let mut slots = DNS_PENDING_SLOTS.lock().unwrap();
+    let Some(pos) = slots.iter().position(|job| job.handle == handle) else {
+        return false;
+    };
+    slots.remove(pos);
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn rt_dns_lookup_start(hostname: crate::value::RuntimeValue) -> i64 {
+    let Some((ptr, len)) = runtime_text_ptr_len(hostname) else {
+        return -1;
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let Ok(host) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    dns_lookup_start_host(host)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_dns_lookup_poll(handle: i64) -> crate::value::RuntimeValue {
+    match dns_lookup_poll_handle(handle) {
+        None => crate::value::RuntimeValue::NIL,
+        Some(joined) => crate::value::collections::rt_string_new(joined.as_ptr(), joined.len() as u64),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_dns_lookup_cancel(handle: i64) -> bool {
+    dns_lookup_cancel_handle(handle)
+}
+
 #[no_mangle]
 pub extern "C" fn rt_dns_lookup(hostname: crate::value::RuntimeValue) -> crate::value::RuntimeValue {
     rt_dns_lookup_timeout_ms(hostname, NET_DNS_LOOKUP_TIMEOUT.as_millis() as i64)
@@ -761,6 +981,65 @@ mod tcp_read_contract_tests {
             rt_io_tcp_connect_timeout(crate::value::RuntimeValue::NIL, 0),
             -(NetError::InvalidInput as i64)
         );
+    }
+
+    #[test]
+    fn nonblocking_connect_and_dns_primitives_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let stream = tcp_connect_start_addr(addr).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut state = 0;
+        while state == 0 && std::time::Instant::now() < deadline {
+            state = tcp_connect_poll_stream(&stream);
+            if state == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(state, 1);
+        let (_accepted, _) = listener.accept().unwrap();
+        drop(stream);
+        drop(listener);
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        if let Ok(refused) = tcp_connect_start_addr(closed_addr) {
+            let rdeadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut rstate = 0;
+            while rstate == 0 && std::time::Instant::now() < rdeadline {
+                rstate = tcp_connect_poll_stream(&refused);
+                if rstate == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(rstate, -1);
+        }
+
+        assert_eq!(rt_io_tcp_connect_poll(-1), -1);
+        assert_eq!(dns_lookup_start_host(""), -1);
+        assert!(!dns_lookup_cancel_handle(-1));
+        assert_eq!(dns_lookup_poll_handle(-1), Some(String::new()));
+
+        let h = dns_lookup_start_host("127.0.0.1");
+        assert!(h > 0);
+        let ddeadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut res = None;
+        while res.is_none() && std::time::Instant::now() < ddeadline {
+            res = dns_lookup_poll_handle(h);
+            if res.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(res, Some("127.0.0.1".to_string()));
+        assert_eq!(dns_lookup_poll_handle(h), Some(String::new()));
+        assert!(!dns_lookup_cancel_handle(h));
+
+        let ch = dns_lookup_start_host("127.0.0.1");
+        assert!(ch > 0);
+        assert!(dns_lookup_cancel_handle(ch));
+        assert!(!dns_lookup_cancel_handle(ch));
     }
 
     #[test]

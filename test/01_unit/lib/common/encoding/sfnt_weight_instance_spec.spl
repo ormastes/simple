@@ -1,0 +1,363 @@
+# @tag: unit, text, sfnt
+# @cover src/lib/common/encoding/sfnt_instance.spl 80%
+#
+# A variable font at a weight. Every expected point comes from FreeType 2.13.2
+# (FT_Set_Var_Design_Coordinates, then FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) and
+# every expected advance from HarfBuzz 15.0.0 (HVAR) on the same file, never from
+# this module; without HVAR the advances are FreeType's too. The whole-font sums run over every
+# point of all 1103 glyphs, composites laid out, so one wrong unit anywhere
+# fails them.
+
+use std.spec.*
+use std.common.encoding.sfnt.{OtFont, parse_offset_table, validate_default_glyf_font}
+use std.common.encoding.sfnt_instance.{SfntWeightInstance, sfnt_weight_axis_range, sfnt_weight_coordinates, sfnt_weight_instance}
+use std.common.encoding.sfnt_glyf.{SFNT_GLYPH_SELECTOR_CODEPOINT, sfnt_render_glyph_lcd}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val NUNITO: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val BUNGEE: text = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+val HASH_MOD: i64 = 1000000007
+
+fn u16_at(b: [u8], at: i64) -> i64:
+    val hi = b[at] as i64
+    val lo = b[at + 1] as i64
+    hi * 256 + lo
+
+fn i16_at(b: [u8], at: i64) -> i64:
+    val v = u16_at(b, at)
+    if v >= 32768: v - 65536 else: v
+
+fn u32_at(b: [u8], at: i64) -> i64:
+    u16_at(b, at) * 65536 + u16_at(b, at + 2)
+
+fn table_at(b: [u8], tag: i64) -> i64:
+    val n = u16_at(b, 4)
+    var i: i64 = 0
+    while i < n:
+        if u32_at(b, 12 + i * 16) == tag:
+            return u32_at(b, 12 + i * 16 + 8)
+        i = i + 1
+    0 - 1
+
+# Appends x, y, on-curve of every point of `gid`, components laid out in place.
+# The static font stores each coordinate as a full word, so this reader is short
+# and shares nothing with the module under test.
+fn add_points(b: [u8], glyf: i64, loca: i64, gid: i64, dx: i64, dy: i64, mut out: [i64]):
+    val from = u32_at(b, loca + gid * 4)
+    val to = u32_at(b, loca + gid * 4 + 4)
+    if to <= from: return
+    val g = glyf + from
+    val contours = i16_at(b, g)
+    if contours == 0: return
+    if contours > 0:
+        val n = u16_at(b, g + 8 + contours * 2) + 1
+        val flags = g + 12 + contours * 2
+        var x = dx
+        var y = dy
+        var i: i64 = 0
+        while i < n:
+            x = x + i16_at(b, flags + n + i * 2)
+            y = y + i16_at(b, flags + n * 3 + i * 2)
+            out.push(x)
+            out.push(y)
+            out.push((b[flags + i] as i64) % 2)
+            i = i + 1
+        return
+    var pos = g + 10
+    var more = true
+    while more:
+        val flags = u16_at(b, pos)
+        add_points(b, glyf, loca, u16_at(b, pos + 2), dx + i16_at(b, pos + 4), dy + i16_at(b, pos + 6), out)
+        more = (flags / 32) % 2 == 1
+        pos = pos + 8
+
+fn glyph_points(b: [u8], gid: i64) -> [i64]:
+    var out: [i64] = []
+    add_points(b, table_at(b, 1735162214), table_at(b, 1819239265), gid, 0, 0, out)
+    out
+
+fn advance_of(b: [u8], gid: i64) -> i64:
+    u16_at(b, table_at(b, 1752003704) + gid * 4)
+
+fn bearing_of(b: [u8], gid: i64) -> i64:
+    i16_at(b, table_at(b, 1752003704) + gid * 4 + 2)
+
+# [points, sum over points, sum over advances] of the whole font.
+fn font_sums(b: [u8]) -> [i64]:
+    val glyf = table_at(b, 1735162214)
+    val loca = table_at(b, 1819239265)
+    val hmtx = table_at(b, 1752003704)
+    val glyphs = u16_at(b, table_at(b, 1835104368) + 4)
+    var points: i64 = 0
+    var shape: i64 = 7
+    var widths: i64 = 7
+    var g: i64 = 0
+    while g < glyphs:
+        var one: [i64] = []
+        add_points(b, glyf, loca, g, 0, 0, one)
+        var i: i64 = 0
+        while i < one.len():
+            shape = (shape * 31 + one[i] + 40000) % HASH_MOD
+            i = i + 1
+        points = points + one.len() / 3
+        widths = (widths * 31 + u16_at(b, hmtx + g * 4)) % HASH_MOD
+        g = g + 1
+    [points, shape, widths]
+
+fn same(a: [i64], b: [i64]) -> bool:
+    if a.len() != b.len(): return false
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]: return false
+        i = i + 1
+    true
+
+fn check_weight(blob: [u8], weight: i64, shape: i64, widths: i64):
+    val made = sfnt_weight_instance(blob, weight)
+    expect(made.reason).to_equal("instanced")
+    val sums = font_sums(made.bytes)
+    expect(sums[0]).to_equal(53921)
+    expect(sums[1]).to_equal(shape)
+    expect(sums[2]).to_equal(widths)
+
+# `blob` with one table renamed, so that nothing finds it.
+fn without_table(blob: [u8], tag: i64) -> [u8]:
+    var out = blob
+    val n = u16_at(blob, 4)
+    var i: i64 = 0
+    while i < n:
+        if u32_at(blob, 12 + i * 16) == tag:
+            out[12 + i * 16] = 33 as u8
+        i = i + 1
+    out
+
+# The byte at `at` with every checksum left out: the directory's are 0 and the
+# head table's is the variable font's own, as before this module wrote them.
+fn byte_without_checksums(made: [u8], source: [u8], at: i64) -> i64:
+    val directory_end = 12 + u16_at(made, 4) * 16
+    if at >= 12 and at < directory_end and (at - 12) % 16 >= 4 and (at - 12) % 16 < 8:
+        return 0
+    val head = table_at(made, 1751474532) + 8
+    if at >= head and at < head + 4:
+        return source[table_at(source, 1751474532) + 8 + at - head] as i64
+    made[at] as i64
+
+fn word_sum(b: [u8], from: i64, size: i64) -> i64:
+    var sum: i64 = 0
+    var k: i64 = 0
+    while k < size:
+        sum = (sum + u32_at(b, from + k)) % 4294967296
+        k = k + 4
+    sum
+
+# [ink, hash] of the hinted glyphs of a word.
+fn drawn(face: [u8], size: i64) -> [i64]:
+    var ink: i64 = 0
+    var h: i64 = 7
+    for code in [72, 101, 108, 111, 32, 87, 114, 100]:
+        if val Some(g) = sfnt_render_glyph_lcd(face, SFNT_GLYPH_SELECTOR_CODEPOINT, code, size, 0):
+            for v in g.slg_rgb:
+                ink = ink + (v as i64)
+                h = (h * 31 + (v as i64)) % HASH_MOD
+    [ink, h]
+
+describe "variable font at a weight":
+    it "maps the weight through fvar and avar":
+        val blob = file_read_bytes(NUNITO)
+        expect(same(sfnt_weight_axis_range(blob), [200, 200, 1000])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 200), [0])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 400), [15396])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 500), [19344])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 600), [23292])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 700), [32768])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 1000), [65536])).to_equal(true)
+        # Clamped to the axis, as Chromium does.
+        expect(same(sfnt_weight_coordinates(blob, 100), [0])).to_equal(true)
+        expect(same(sfnt_weight_coordinates(blob, 1500), [65536])).to_equal(true)
+
+    it "moves the points of A to where FreeType has them":
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val semi = sfnt_weight_instance(blob, 600).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        val p4 = glyph_points(regular, 1)
+        val p6 = glyph_points(semi, 1)
+        val p7 = glyph_points(bold, 1)
+        expect(p4.len()).to_equal(99)
+        expect(same([p4[0], p4[1], p4[3], p4[4], p4[6], p4[7]], [72, 0 - 7, 56, 0 - 7, 37, 8])).to_equal(true)
+        expect(same([p6[0], p6[1], p6[3], p6[4], p6[6], p6[7]], [78, 0 - 7, 58, 0 - 7, 34, 11])).to_equal(true)
+        expect(same([p7[0], p7[1], p7[3], p7[4], p7[6], p7[7]], [84, 0 - 8, 60, 0 - 8, 31, 14])).to_equal(true)
+        expect(advance_of(regular, 1)).to_equal(729)
+        expect(advance_of(semi, 1)).to_equal(736)
+        expect(advance_of(bold, 1)).to_equal(744)
+        expect(bearing_of(regular, 1)).to_equal(34)
+        expect(bearing_of(bold, 1)).to_equal(25)
+
+    it "moves the accent of a composite glyph":
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        val p4 = glyph_points(regular, 289)
+        val p7 = glyph_points(bold, 289)
+        expect(p4.len()).to_equal(171)
+        expect(same([p4[0], p4[1], p4[168], p4[169]], [295, 0 - 9, 413, 712])).to_equal(true)
+        expect(same([p7[0], p7[1], p7[168], p7[169]], [306, 0 - 10, 428, 700])).to_equal(true)
+        expect(advance_of(regular, 289)).to_equal(532)
+        expect(advance_of(bold, 289)).to_equal(542)
+        expect(bearing_of(regular, 289)).to_equal(46)
+        expect(bearing_of(bold, 289)).to_equal(38)
+
+    # Points as FreeType has them, advances as HarfBuzz has them: Chromium lays
+    # text out with HVAR. Nunito's gvar disagrees with its HVAR for U+0140 (l
+    # with middle dot): ten of them at 24 px are 78.48 px wide in Chromium at
+    # weight 400 and 92.64 px at 700, which is 327 and 386 units, not 296 and 319.
+    it "gives the points and advances Chromium uses for every glyph":
+        val blob = file_read_bytes(NUNITO)
+        check_weight(blob, 250, 981316144, 805477890)
+        check_weight(blob, 400, 189529130, 190092835)
+        check_weight(blob, 500, 577989073, 245849043)
+        check_weight(blob, 600, 535800441, 195449405)
+        check_weight(blob, 700, 10775051, 149759077)
+        check_weight(blob, 850, 741166482, 519343384)
+        check_weight(blob, 1000, 477711349, 430451250)
+        expect(advance_of(sfnt_weight_instance(blob, 400).bytes, 356)).to_equal(327)
+        expect(advance_of(sfnt_weight_instance(blob, 700).bytes, 356)).to_equal(386)
+
+    it "takes the advances from gvar when the font has no HVAR":
+        val blob = without_table(file_read_bytes(NUNITO), 1213612370)
+        check_weight(blob, 400, 189529130, 462510710)
+        check_weight(blob, 700, 10775051, 480468676)
+
+    it "is a static font the rasteriser accepts and draws heavier":
+        val blob = file_read_bytes(NUNITO)
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        expect(validate_default_glyf_font(bold).supported).to_equal(true)
+        expect(table_at(bold, 1719034226)).to_equal(0 - 1)
+        expect(table_at(bold, 1735811442)).to_equal(0 - 1)
+        expect(sfnt_weight_axis_range(bold).len()).to_equal(0)
+        var ink: [i64] = [0, 0]
+        var which: i64 = 0
+        while which < 2:
+            var sum: i64 = 0
+            val face = if which == 0: blob else: bold
+            if val Some(g) = sfnt_render_glyph_lcd(face, SFNT_GLYPH_SELECTOR_CODEPOINT, 103, 24, 1):
+                for v in g.slg_rgb:
+                    sum = sum + (v as i64)
+            if which == 0:
+                ink[0] = sum
+            else:
+                ink[1] = sum
+            which = which + 1
+        expect(ink[0] > 0).to_equal(true)
+        expect(ink[1] > ink[0] * 3 / 2).to_equal(true)
+
+    it "leaves a font alone when there is nothing to do":
+        val blob = file_read_bytes(NUNITO)
+        val same_weight = sfnt_weight_instance(blob, 200)
+        expect(same_weight.reason).to_equal("default-weight")
+        expect(same_weight.bytes.len()).to_equal(blob.len())
+        val fixed = file_read_bytes(BUNGEE)
+        val no_axis = sfnt_weight_instance(fixed, 700)
+        expect(no_axis.reason).to_equal("no-weight-axis")
+        expect(no_axis.bytes.len()).to_equal(fixed.len())
+
+    it "gives the pinned file at every weight":
+        # Pins of the whole made file, so that a change that only saves memory
+        # cannot change one byte. They are this module's own bytes; that the
+        # shapes are right is shown by the FreeType values above. Checksums are
+        # left out here and have their own example.
+        val blob = file_read_bytes(NUNITO)
+        val weights: [i64] = [300, 400, 500, 600, 700, 800, 900, 1000]
+        val pins: [i64] = [826340725, 247510731, 667619466, 263391939, 281625336, 325863767, 137612983, 836702454]
+        var i: i64 = 0
+        while i < weights.len():
+            val made = sfnt_weight_instance(blob, weights[i])
+            var h: i64 = 7
+            var at: i64 = 0
+            while at < made.bytes.len():
+                h = (h * 31 + byte_without_checksums(made.bytes, blob, at)) % HASH_MOD
+                at = at + 1
+            expect(h).to_equal(pins[i])
+            i = i + 1
+
+    it "writes the checksums that tell two weights apart":
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        # Equally long, so only the checksum names the weight.
+        expect(regular.len()).to_equal(bold.len())
+        val regular_name = u32_at(regular, table_at(regular, 1751474532) + 8)
+        val bold_name = u32_at(bold, table_at(bold, 1751474532) + 8)
+        expect(regular_name == bold_name).to_equal(false)
+        # The whole file sums to 0xB1B0AFBA, and each table to its entry.
+        expect(word_sum(regular, 0, regular.len())).to_equal(2981146554)
+        expect(word_sum(bold, 0, bold.len())).to_equal(2981146554)
+        var wrong: i64 = 0
+        var i: i64 = 0
+        while i < u16_at(bold, 4):
+            val record = 12 + i * 16
+            val size = (u32_at(bold, record + 12) + 3) / 4 * 4
+            var sum = word_sum(bold, u32_at(bold, record + 8), size)
+            # head is summed with its own checksum as 0.
+            if u32_at(bold, record) == 1751474532:
+                sum = (sum + 4294967296 - bold_name) % 4294967296
+            if sum != u32_at(bold, record + 4): wrong = wrong + 1
+            i = i + 1
+        expect(wrong).to_equal(0)
+
+    it "draws each weight as itself when two take turns":
+        # The autohinter keeps the points of a glyph per font. While it took the
+        # two weights for one font, a letter first drawn bold stayed bold.
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        for size in [14, 21, 28]:
+            val first = drawn(regular, size)
+            val heavy = drawn(bold, size)
+            val again = drawn(regular, size)
+            val heavy_again = drawn(bold, size)
+            expect(same(first, again)).to_equal(true)
+            expect(same(heavy, heavy_again)).to_equal(true)
+            expect(heavy[0] > first[0] * 5 / 4).to_equal(true)
+
+    it "refuses a cut file and says why":
+        val blob = file_read_bytes(NUNITO)
+        for length in [0, 11, 100, 9912, 60000, 157290, 200000, 276900]:
+            val cut = blob.slice(0, length)
+            val made = sfnt_weight_instance(cut, 700)
+            # Too short to parse means no weight axis is found: the bytes come
+            # back as they were, for the loader to refuse.
+            expect(made.reason).to_equal("no-weight-axis")
+        val no_gvar = sfnt_weight_instance(without_table(blob, 1735811442), 700)
+        expect(no_gvar.reason).to_equal("missing-table")
+        expect(no_gvar.bytes.len()).to_equal(0)
+
+    it "never runs away on damaged variation data":
+        val blob = file_read_bytes(NUNITO)
+        # gvar is 119648 bytes at 157284, HVAR 2690 at 154252, glyf 72482 at 9912,
+        # avar 50 at 157116, loca 2208 at 7704.
+        val starts = [157284, 154252, 9912, 157116, 7704]
+        val sizes = [119648, 2690, 72482, 50, 2208]
+        var refused: i64 = 0
+        var whole: i64 = 0
+        var bad: i64 = 0
+        var t: i64 = 0
+        while t < 5:
+            var k: i64 = 0
+            while k < 12:
+                val at = if k < 6: starts[t] + k * 3 else: starts[t] + ((k * 7919 * 13) % sizes[t])
+                var hurt = blob
+                val old = hurt[at] as i64
+                hurt[at] = (255 - old) as u8
+                val made = sfnt_weight_instance(hurt, 700)
+                if made.bytes.len() == 0:
+                    refused = refused + 1
+                elif made.bytes.len() < 100000:
+                    bad = bad + 1
+                else:
+                    whole = whole + 1
+                k = k + 1
+            t = t + 1
+        expect(refused + whole).to_equal(60)
+        expect(bad).to_equal(0)
+        expect(refused > 0).to_equal(true)

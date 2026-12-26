@@ -1741,6 +1741,10 @@ impl MirLowering:
                 # Element context comes from the declared payload, so `[]`
                 # lowers as the same runtime array handle the Ok word carries.
                 self.lower_declared_enum_payload_expression(payload_type, fallback_expr)
+            elif payload_type.kind == HirTypeKind.Char and not is_nil_projection:
+                # Lower char literals / 1-char text defaults to i32 code points
+                # instead of truncating a text heap pointer to Char.
+                self.lower_expr_for_char_slot_v1(fallback_expr)
             else:
                 self.lower_expr(fallback_expr)
             val fallback_terminated = self.builder.current_block_has_explicit_terminator()
@@ -5469,7 +5473,12 @@ impl MirLowering:
                 # accessor silently returns zero. Consult both type and map,
                 # as indexing and the dict-length path already do.
                 # An erased word (a row of a `list`) says at run time what it is.
-                if len_symbol == "rt_len" and not self.local_is_unbound_type_param_word(receiver_local) and not self.local_is_runtime_array(receiver_local):
+                # Only rewrite to rt_string_char_count when the receiver is
+                # proven to be text. Untyped-return-function results (e.g.
+                # `fn mk(): var c = []; c.push(7); c`) carry no array-id entry
+                # and must stay on rt_len, which dispatches on the runtime tag
+                # for strings (code points), arrays, and dicts alike.
+                if len_symbol == "rt_len" and (self.local_is_str(receiver_local) or self.local_hir_type_is_str(receiver_local)):
                     len_symbol = "rt_string_char_count"
                 val func_operand = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str(len_symbol),

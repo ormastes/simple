@@ -1,6 +1,7 @@
 use simple_parser::ast::Type;
 
 use crate::error::{codes, CompileError, ErrorContext};
+use crate::interpreter::core_types::Enums;
 use crate::interpreter::interpreter_state::BLOCK_SCOPED_ENUMS;
 use crate::semantics::{
     bool_cast, cast_bool_to_numeric, cast_float_to_numeric, cast_int_to_numeric, cast_uint_to_numeric, string_cast,
@@ -12,12 +13,12 @@ use crate::value::Value;
 // Uses unified cast rules from crate::semantics::cast_rules
 
 /// Cast a value to a target type
-pub(super) fn cast_value(val: Value, target_type: &Type) -> Result<Value, CompileError> {
+pub(super) fn cast_value(val: Value, target_type: &Type, enums: &Enums) -> Result<Value, CompileError> {
     let resolved_type = crate::interpreter::resolve_generic_type_in_scope(target_type);
     let target_type = &resolved_type;
     match target_type {
-        Type::Simple(type_name) => cast_to_simple_type(val, type_name),
-        Type::Generic { name, .. } => cast_to_simple_type(val, name),
+        Type::Simple(type_name) => cast_to_simple_type(val, type_name, enums),
+        Type::Generic { name, .. } => cast_to_simple_type(val, name, enums),
         Type::Optional(inner) => {
             // Optional values follow the interpreter's bare-payload convention:
             // `None` is `Value::Nil`, a present optional is its bare payload (see
@@ -28,7 +29,7 @@ pub(super) fn cast_value(val: Value, target_type: &Type) -> Result<Value, Compil
             if matches!(val, Value::Nil) {
                 Ok(Value::Nil)
             } else {
-                cast_value(val, inner)
+                cast_value(val, inner, enums)
             }
         }
         Type::Array { element, size: None } => cast_to_dynamic_array(val, element),
@@ -67,10 +68,10 @@ fn cast_to_dynamic_array(val: Value, element: &Type) -> Result<Value, CompileErr
 }
 
 /// Cast a value to a simple (named) type
-fn cast_to_simple_type(val: Value, type_name: &str) -> Result<Value, CompileError> {
+fn cast_to_simple_type(val: Value, type_name: &str, enums: &Enums) -> Result<Value, CompileError> {
     // Check for numeric types first (handles i8-i64, u8-u64, f32, f64)
     if let Some(numeric_type) = NumericType::from_name(type_name) {
-        return cast_to_numeric(val, numeric_type);
+        return cast_to_numeric(val, numeric_type, enums);
     }
 
     match type_name {
@@ -140,15 +141,15 @@ fn finalize_numeric_cast(result: CastNumericResult, target: NumericType) -> Valu
 }
 
 /// Cast a value to a numeric type using unified cast rules.
-fn cast_to_numeric(val: Value, target: NumericType) -> Result<Value, CompileError> {
+fn cast_to_numeric(val: Value, target: NumericType, enums: &Enums) -> Result<Value, CompileError> {
     match val {
         Value::Int(i) => Ok(finalize_numeric_cast(cast_int_to_numeric(i, target), target)),
         Value::UInt { value, .. } => Ok(finalize_numeric_cast(cast_uint_to_numeric(value, target), target)),
         Value::Float(f) => Ok(finalize_numeric_cast(cast_float_to_numeric(f, target), target)),
         Value::Float32(f) => Ok(finalize_numeric_cast(cast_float_to_numeric(f as f64, target), target)),
         Value::Bool(b) => Ok(finalize_numeric_cast(cast_bool_to_numeric(b, target), target)),
-        // Single-character string to numeric (char code point)
-        Value::Str(ref s) if s.chars().count() == 1 => {
+        // Single-character string to integer code point (never float: Fable 2026-12-25)
+        Value::Str(ref s) if s.chars().count() == 1 && !matches!(target, NumericType::F32 | NumericType::F64) => {
             let code_point = s.chars().next().unwrap() as i64;
             Ok(finalize_numeric_cast(cast_int_to_numeric(code_point, target), target))
         }
@@ -168,23 +169,40 @@ fn cast_to_numeric(val: Value, target: NumericType) -> Result<Value, CompileErro
                 ctx,
             ))
         }
-        // Enum variant to numeric (ordinal position)
+        // Enum variant to numeric (declared discriminant value, defaulting to ordinal position)
         Value::Enum {
             ref enum_name,
             ref variant,
             ..
+        }
+        | Value::EnumVariantConstructor {
+            ref enum_name,
+            variant_name: ref variant,
+            ..
         } => {
-            let ordinal = BLOCK_SCOPED_ENUMS.with(|cell| {
-                if let Some(edef) = cell.borrow().get(enum_name) {
-                    edef.variants
-                        .iter()
-                        .position(|v| v.name == *variant)
-                        .map(|i| i as i64)
-                        .unwrap_or(0)
-                } else {
-                    0
-                }
-            });
+            let short_name = enum_name.rsplit('.').next().unwrap_or(enum_name);
+            let ordinal = BLOCK_SCOPED_ENUMS
+                .with(|cell| {
+                    let map = cell.borrow();
+                    map.get(enum_name)
+                        .or_else(|| map.get(short_name))
+                        .and_then(|edef| {
+                            crate::hir::compute_enum_variant_int_values(&edef.variants)
+                                .get(variant)
+                                .copied()
+                        })
+                })
+                .or_else(|| {
+                    enums
+                        .get(enum_name)
+                        .or_else(|| enums.get(short_name))
+                        .and_then(|edef| {
+                            crate::hir::compute_enum_variant_int_values(&edef.variants)
+                                .get(variant)
+                                .copied()
+                        })
+                })
+                .unwrap_or(0);
             Ok(finalize_numeric_cast(cast_int_to_numeric(ordinal, target), target))
         }
         _ => {
@@ -279,16 +297,17 @@ mod tests {
 
     #[test]
     fn uint_to_float_uses_unsigned_magnitude() {
+        let empty = Enums::new();
         let umax = Value::UInt {
             value: u64::MAX,
             width: 64,
         };
         assert_eq!(
-            cast_value(umax.clone(), &Type::Simple("f64".to_string())).unwrap(),
+            cast_value(umax.clone(), &Type::Simple("f64".to_string()), &empty).unwrap(),
             Value::Float(18446744073709551616.0)
         );
         assert_eq!(
-            cast_value(umax, &Type::Simple("f32".to_string())).unwrap(),
+            cast_value(umax, &Type::Simple("f32".to_string()), &empty).unwrap(),
             Value::Float32(18446744073709551616.0 as f32)
         );
         let high_bit = Value::UInt {
@@ -296,20 +315,59 @@ mod tests {
             width: 64,
         };
         assert_eq!(
-            cast_value(high_bit, &Type::Simple("f64".to_string())).unwrap(),
+            cast_value(high_bit, &Type::Simple("f64".to_string()), &empty).unwrap(),
             Value::Float(9223372036854775808.0)
         );
     }
 
     #[test]
     fn packed_u8_array_type_assertion_is_zero_copy() {
+        let empty = Enums::new();
         let original = Value::byte_array(vec![1, 2, 3]);
         let target = Type::Array {
             element: Box::new(Type::Simple("u8".to_string())),
             size: None,
         };
-        let cast = cast_value(original, &target).expect("packed byte array assertion");
+        let cast = cast_value(original, &target, &empty).expect("packed byte array assertion");
         assert_eq!(cast.byte_array_view(), Some(&[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn text_and_nil_to_float_are_errors_and_module_enum_cast_honors_discriminants() {
+        let empty = Enums::new();
+        assert!(cast_value(Value::Str("q".to_string().into()), &Type::Simple("f64".to_string()), &empty).is_err());
+        assert!(cast_value(Value::Str("q".to_string().into()), &Type::Simple("f32".to_string()), &empty).is_err());
+        assert!(cast_value(Value::Nil, &Type::Simple("f64".to_string()), &empty).is_err());
+        assert!(cast_value(Value::Nil, &Type::Simple("f32".to_string()), &empty).is_err());
+        assert_eq!(
+            cast_value(Value::Bool(true), &Type::Simple("f64".to_string()), &empty).unwrap(),
+            Value::Float(1.0)
+        );
+        assert_eq!(
+            cast_value(Value::Bool(false), &Type::Simple("f64".to_string()), &empty).unwrap(),
+            Value::Float(0.0)
+        );
+
+        let ast = simple_parser::Parser::new("enum E:\n    A = 5\n    B\n    C = 9\n")
+            .parse()
+            .expect("enum parses");
+        let edef = match ast.items.into_iter().next().unwrap() {
+            simple_parser::ast::Node::Enum(e) => std::sync::Arc::new(e),
+            _ => panic!("expected enum"),
+        };
+        let mut enums = Enums::new();
+        enums.insert("E".to_string(), edef);
+        for (variant, expected) in [("A", 5), ("B", 6), ("C", 9)] {
+            let v = Value::Enum {
+                enum_name: "E".to_string(),
+                variant: variant.to_string(),
+                payload: None,
+            };
+            assert_eq!(
+                cast_value(v, &Type::Simple("i64".to_string()), &enums).unwrap(),
+                Value::Int(expected)
+            );
+        }
     }
 }
 
@@ -328,13 +386,14 @@ mod optional_cast_tests {
             variant: "Some".to_string(),
             payload: Some(Box::new(Value::UInt { value: 4275044352, width: 64 })),
         };
+        let empty = Enums::new();
         for target in ["u64", "i64", "u32", "f64"] {
-            let err = cast_value(some.clone(), &Type::Simple(target.to_string()))
+            let err = cast_value(some.clone(), &Type::Simple(target.to_string()), &empty)
                 .expect_err("Option.Some as numeric must fail, never yield the ordinal");
             let msg = format!("{err}");
             assert!(msg.contains("optional"), "{target}: {msg}");
         }
-        assert!(cast_value(Value::Nil, &Type::Simple("u64".to_string())).is_err());
+        assert!(cast_value(Value::Nil, &Type::Simple("u64".to_string()), &empty).is_err());
     }
 }
 
@@ -345,20 +404,21 @@ mod generic_cast_tests {
 
     #[test]
     fn generic_cast_resolves_bound_type_param_and_optional() {
+        let empty = Enums::new();
         let mut updates = HashMap::new();
         updates.insert("T".to_string(), Type::Simple("i32".to_string()));
         {
             let _guard = crate::interpreter::GenericTypeBindingsGuard::enter(updates);
-            let cast_int = cast_value(Value::Float(3.9), &Type::Simple("T".to_string()))
+            let cast_int = cast_value(Value::Float(3.9), &Type::Simple("T".to_string()), &empty)
                 .expect("bound T -> i32 must cast float to i32");
             assert_eq!(cast_int, Value::Int(3));
 
-            let cast_opt = cast_value(Value::Float(7.2), &Type::Optional(Box::new(Type::Simple("T".to_string()))))
+            let cast_opt = cast_value(Value::Float(7.2), &Type::Optional(Box::new(Type::Simple("T".to_string()))), &empty)
                 .expect("bound T? -> i32? must cast float to i32");
             assert_eq!(cast_opt, Value::Int(7));
         }
 
-        let err = cast_value(Value::Float(2.0), &Type::Simple("T".to_string()))
+        let err = cast_value(Value::Float(2.0), &Type::Simple("T".to_string()), &empty)
             .expect_err("unbound T must still fail");
         assert!(format!("{err}").contains("cannot cast f64 to T"), "{err}");
     }
