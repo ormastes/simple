@@ -1,0 +1,50 @@
+"""
+# Regression spec for macOS 27 SDK TextAPI (TBD v4/v5) arm64e.x1 declared targets
+
+Verifies that compiler.backend.linker.macho.tbd_values accepts Apple's
+arm64e.x1 declared target architecture (present in MacOSX27.sdk TBDs such as
+libSystem.B.tbd) while continuing to reject malformed or unknown architectures
+and preserving strict target-selection semantics.
+"""
+# @req REQ-MACHO-TBD-ARM64EX1
+
+use std.spec.*
+use std.spec.step
+use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.linker.macho.tbd_values.{tbd_declared_target}
+use compiler.backend.linker.macho.tbd_types.{MachOTbdTargetV1, macho_tbd_default_limits_v1}
+use compiler.backend.linker.macho.tbd_reader.{macho_read_tbd_v1}
+
+fn _ascii_bytes(text_val: text) -> [u8]:
+    var out: [u8] = []
+    for i in 0..text_val.byte_len():
+        out.push(text_val.byte_at(i))
+    out
+
+describe "Mach-O TextAPI arm64e.x1 declared target support":
+    it "accepts arm64e.x1-macos and arm64e.x1-maccatalyst while rejecting unknown arches":
+        step("Accept valid arm64e.x1 targets from MacOSX27.sdk")
+        expect(tbd_declared_target("arm64e.x1-macos").is_ok()).to_equal(true)
+        expect(tbd_declared_target("arm64e.x1-maccatalyst").is_ok()).to_equal(true)
+        step("Continue rejecting malformed or unknown architecture tokens")
+        for bad in ["arm64e.x99-macos", "arm64e.-macos", "bogus-macos"]:
+            val res = tbd_declared_target(bad)
+            expect(res.is_err()).to_equal(true)
+            if res.is_err():
+                expect(res.unwrap_err()).to_contain("TBD unsupported declared target architecture")
+
+    it "parses a TBD v4 document declaring arm64e.x1 alongside arm64e-macos":
+        val tbd = "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ x86_64-macos, arm64e-macos, arm64e.x1-macos, arm64e.x1-maccatalyst ]\ninstall-name:    '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets:         [ x86_64-macos, arm64e-macos, arm64e.x1-macos ]\n    symbols:         [ _mach_init_routine ]\n...\n"
+        val bytes = _ascii_bytes(tbd)
+        step("Allow arm64-macos with hosted arm64e fallback to read the document")
+        val target_fallback = MachOTbdTargetV1(arch: RelocArch.AArch64, platform: 1, allow_arm64e_fallback: true, ignore_ld_directives: true)
+        val ok_res = macho_read_tbd_v1(bytes, target_fallback, macho_tbd_default_limits_v1())
+        expect(ok_res.is_ok()).to_equal(true)
+        if ok_res.is_ok():
+            val doc = ok_res.unwrap()
+            expect(doc.main.symbols.len()).to_equal(1)
+            expect(doc.main.symbols[0].name).to_equal("_mach_init_routine")
+        step("Do not substitute arm64-macos when allow_arm64e_fallback is false")
+        val target_strict = MachOTbdTargetV1(arch: RelocArch.AArch64, platform: 1, allow_arm64e_fallback: false, ignore_ld_directives: false)
+        val strict_res = macho_read_tbd_v1(bytes, target_strict, macho_tbd_default_limits_v1())
+        expect(strict_res.is_err()).to_equal(true)
