@@ -88,16 +88,48 @@ Every PR (`J0` and `J1`–`J4`) must pass before merge:
 3. All new and touched specs pass under `--mode=interpreter` with non-vacuous assertions (output reported in PR comment).
 4. Independent read-only Carbon review (`research` subagent) of `gh pr diff <n>` confirms **`0 P0, 0 P1`**.
 5. Inspect `gh pr checks <n>` and `gh pr view <n> --comments` (never `--admin` over a genuine failure caused by the PR).
-6. Post `gh pr review <n> --comment -b "<verified summary>"`, merge via `gh pr merge <n> --admin --merge`, delete remote branch, remove worktree, and kill finished subagent handles.
+6. Post `gh pr review <n> --comment -F <file>` (avoid inline shell quote escaping), merge via `gh pr merge <n> --admin --merge`, delete remote branch, remove worktree, and kill finished subagent handles.
 
 ---
 
-## 7. Merge Log (Updated as Lanes Land)
+## 7. Wave 1 Merge Log (`release/1.0.0`)
+
+| Lane | PR | Head SHA | Merge SHA | Merged (UTC) | Carbon Review | Notes |
+|---|---|---|---|---|---|---|
+| J0 | `#21116` | `514b06b7eda` | `eecef9d725a0e78ebdc165bfb3431dd2e9ec0e56` | `2026-12-26T06:19:11Z` | Round 1 fixed EOF wrapper tags; Round 2 `APPROVE (0 P0, 0 P1)` | Design proposal + Carbon parallel plan |
+| J1 | `#21122` | `c08089318be` | `e371793dd04a3a54593ec7590f52ffd2bc28144a` | `2026-12-26T06:19:53Z` | `APPROVE (0 P0, 0 P1, 5 P2, 4 P3)` | Script cache policy unification & member verify (`script_cache_facade_spec.spl:133` updated) |
+| J2 | `#21118` | `e3d6c451cb7` | `1b209edc287ce4315c8560685e35b1259414984c` | `2026-12-26T06:21:21Z` | Round 1 fixed 2 P1s + 3 P2s; Round 2 `APPROVE (0 P0, 0 P1, 0 P2, 4 P3)` | TierRouter L2 backfill fix, `publish_l2`, `candidate_index_v1` |
+| J3 | `#21117` | `301f643dc14` | `fdd34adb53308867771ac9c16b6de5e8058f3d3a` | `2026-12-26T06:15:33Z` | `APPROVE (0 P0, 0 P1, 3 P2/P3 notes)` | SCV `VerifiedSourceRefV1` & pinned zero-rehash lookup |
+| J4 | `#21123` | `b842ae5d0bf` | `f5706936007d1222cb8421285e69e0b5e02ccc39` | `2026-12-26T06:20:50Z` | `APPROVE (0 P0, 0 P1, 4 P2, 5 P3)` | `EntryDescriptorV1`, `ExecutionFailurePhaseV1`, retained facade, `SmfCachedOutcomeV1` |
+
+---
+
+## 8. Wave 2 Disjoint Parallel Lanes (`K0`–`K4`, base `d443ce77ce9`)
+
+Wave 2 closes every non-blocking P2 follow-up from Wave 1 and delivers the W2 relocatable-object pre-entry contract, pinned SCV semantic validation bridge, portable `FileAstV1` origin rebinding, and unified `ExecutionCache` cross-directory adapter — all strictly disjoint with zero cross-lane struct coupling (`K4` does not import `jit_cache_witness_v1.spl`).
+
+| Lane | Branch / Worktree | Owned Files (disjoint) | Scope & P2 Closures | Status |
+|---|---|---|---|---|
+| **K0** | `work/jit-cache-carbon-plan-wave2-20261226` (`C:\dev\wt-jitcache-plan2`) | `doc/03_plan/release/1.0.0/jit_and_cache_carbon_plan_2026-12-26.md` | Record Wave 1 merge SHAs and track Wave 2 (`K1`–`K4`) + P2 closures. | PR pending Carbon review |
+| **K1** | `work/jitcache-k1-script-cache-hardening` (`C:\dev\wt-jitcache-k1`) | `src/lib/nogc_sync_mut/script_cache/bg_cache_builder.spl`<br>`src/lib/nogc_sync_mut/script_cache/packed_lib_builder.spl`<br>`test/01_unit/lib/nogc_sync_mut/script_cache/script_cache_payload_and_policy_parity_spec.spl` | Closes `#21122` P2s #1–#5 + key P3s: `_sdn_quote` `\r`/`\n`/`\t` escaping, `strict_payload_hash` optional param, trim + fail-closed unknown format strings, `enqueue_bg_v1` lower-hex + `$META_PATH` rename-failure cleanup, `dep_digest`/`producer_digest` in `script_lib_compute_digest_v1`, `script_lib_pack_v1` `"jir_smf"`. | Running (`jitcache_worker`) |
+| **K2** | `work/jitcache-k2-scv-semantic-pinned-bridge` (`C:\dev\wt-jitcache-k2`) | `src/compiler/80.driver/scv/source_witness_v1.spl`<br>`src/compiler/80.driver/cache/scv_semantic_validation_v1.spl`<br>`test/01_unit/lib/scv/verified_source_ref_v1_spec.spl`<br>`test/01_unit/compiler/cache/scv_semantic_validation_pinned_v1_spec.spl` (new) | Closes `#21117` notes (remove double-hash in `scv_pin_and_verify_snapshot_v1`, tighten `object_id` and non-empty field checks) and adds `scv_semantic_validation_pinned_v1` zero-rehash bridge (`source_bytes_hashed == 0` on valid pinned hit). | Running (`jitcache_worker`) |
+| **K3** | `work/jitcache-k3-jit-entry-alignment-and-retained-roundtrip` (`C:\dev\wt-jitcache-k3`) | `src/compiler/95.interp/execution/jit_cache_witness_v1.spl`<br>`src/compiler/95.interp/load_facade/interpreter_load_facade_v1.spl`<br>`src/compiler/80.driver/driver_api_interpret.spl`<br>`test/01_unit/compiler/interp/jit_entry_descriptor_and_receipt_v1_spec.spl`<br>`test/01_unit/compiler/80.driver/execution_cache_receipt_and_pre_entry_v1_spec.spl` | Closes `#21123` P2s #1–#4: `EntryDescriptorV1.alignment` + blank `init_symbols` check, `ExecutionCacheReceiptV1.init_calls` (T13), `smf_cached_classify_typed_outcome_v1` (no string parsing on `PostEntry`), duplicate `selected_sections` rejection, happy-path pinned-archive roundtrip test, plus pure W2 `ExecutableObjectContractV1` pre-entry validator. | Running (`jitcache_worker`) |
+| **K4** | `work/jitcache-k4-origin-rebinding-and-exec-cache-adapter` (`C:\dev\wt-jitcache-k4`) | `src/compiler/10.frontend/cache_artifact/file_ast_origin_rebind_v1.spl` (new)<br>`src/compiler/80.driver/cache/execution_cache_adapter_v1.spl` (new)<br>`test/01_unit/compiler/frontend/file_ast_origin_rebind_v1_spec.spl` (new)<br>`test/01_unit/compiler/cache/execution_cache_adapter_v1_spec.spl` (new) | Pure frontend `FileAstV1` origin rebinding + unified `ExecutionCache` cross-directory adapter composing `TierRouter`, `candidate_index_v1`, `source_witness_v1`, and origin rebinding (exercising T03/T04/T06/T10/T12 with `no_compile_guard`, `ReadOnly`/`Off`, and `source_bytes_hashed == 0`). | Running (`jitcache_worker`) |
+
+### Wave 2 Merge Log
 
 | Lane | PR | Merge SHA | Carbon Review | Notes |
 |---|---|---|---|---|
-| J0 | TBD | TBD | Pending | Design proposal + Carbon parallel plan |
-| J1 | TBD | TBD | Pending | Script cache policy unification & member verify |
-| J2 | TBD | TBD | Pending | TierRouter L2 backfill fix, `publish_l2`, `candidate_index_v1` |
-| J3 | TBD | TBD | Pending | SCV `VerifiedSourceRefV1` & pinned zero-rehash lookup |
-| J4 | TBD | TBD | Pending | `EntryDescriptorV1`, `ExecutionFailurePhaseV1`, retained facade, `SmfCachedOutcomeV1` |
+| K0 | TBD | TBD | Pending | Wave 1 merge log + Wave 2 plan |
+| K1 | TBD | TBD | Pending | Script cache P2 hardening |
+| K2 | TBD | TBD | Pending | SCV pinned zero-rehash semantic bridge |
+| K3 | TBD | TBD | Pending | Entry alignment, T13 `init_calls`, W2 object contract, retained roundtrip |
+| K4 | TBD | TBD | Pending | `FileAstV1` origin rebinding + `ExecutionCache` cross-dir adapter |
+
+### Remaining Wave 3 Queue (After Wave 2 Merges)
+- Real Cranelift `ObjectModule` emission & single-integer-fn execution with codegen disabled (T08, T12, T13).
+- CLI `driver_api_interpret.spl` / `standalone_run.spl` / `driver_api_compile_single.spl` opt-in wiring to `execution_cache_adapter_v1` + `simple cache explain/warm/stats`.
+- SPM `simple-libs-bundle/2` atomic generation switching & source-free library qualification (T01, T02).
+- Shipped SMF writer + admitted manifest + callable SMF entry for TODO 1213 (do not close with non-SMF JIT hits).
+- Address pre-existing `src/compiler/95.interp/load_facade/facade.spl` gap (`interpreter_load_facade_spec.spl` / `interpreter_load_facade_contract_test.shs`).
+- Optional Wave 1 P3 items: manifest-digest manifest addressing in `cas_store.spl` (atomic index-last publish), `sha256_lower_hex_valid` on `producer_digest`, `candidate_probe_valid_v1` NUL/`.`/`//` checks, best partial-reuse return in `candidate_index_replay_v1`, and `source_inventory.lock` refresh.
