@@ -3198,7 +3198,7 @@ impl Lowerer {
         self.lookup_method_return_type_with_erased(recv_ty, method, false)
     }
 
-    pub(super) fn lookup_method_return_type_with_erased(
+    fn lookup_method_return_type_with_erased(
         &self,
         recv_ty: TypeId,
         method: &str,
@@ -4848,13 +4848,6 @@ impl Lowerer {
                     _ => Some(TypeId::I64),
                 },
                 "join" => Some(TypeId::STRING),
-                "concat" => match self.module.types.get(receiver.ty) {
-                    Some(HirType::Array { element, .. }) => {
-                        let element = *element;
-                        Some(self.module.types.register(HirType::Array { element, size: None }))
-                    }
-                    _ => Some(receiver.ty),
-                },
                 "slice" | "filter" => Some(receiver.ty),
                 // `concat` returns a new dynamic-length array of the same
                 // element type (strip any fixed size since the length grows).

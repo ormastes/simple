@@ -1545,13 +1545,6 @@ impl<'a> MirLowerer<'a> {
             use crate::mir::effects::LocalKind;
             use crate::mir::function::MirLocal;
 
-            fn needs_int_boxing(t: TypeId) -> bool {
-                matches!(
-                    t,
-                    TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
-                )
-            }
-
             let value_ty = self
                 .type_registry
                 .and_then(|tr| {

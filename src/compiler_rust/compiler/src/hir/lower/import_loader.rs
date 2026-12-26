@@ -693,7 +693,8 @@ impl Lowerer {
                     && self.hir_types_structurally_equal(*va, *vb, visited, depth + 1)
             }
             (HirType::Function { params: pa, ret: ra }, HirType::Function { params: pb, ret: rb }) => {
-                pa.len() == pb.len()
+                self.borrowed_params_agree(a, b)
+                    && pa.len() == pb.len()
                     && pa
                         .iter()
                         .zip(pb.iter())
