@@ -101,6 +101,7 @@ class LinuxFiles:
     stream: i64
     staged: bool
     unsynced: i64
+    statfs_buf: i64                                         # 256-byte scratch buffer reused per slot
 
     @unsafe(reason: "opens the configured home", capabilities: [ffi, raw_ptr])
     me open_home(home: text) -> Result<(), FsError>:
@@ -250,14 +251,14 @@ class LinuxFiles:
         self.unsynced = 0
 
     # struct statfs: block size at 8, blocks free for users at 32.
-    @unsafe(reason: "asks the disk of the open file; the buffer is owned for the call", capabilities: [ffi, raw_ptr])
+    @unsafe(reason: "asks the disk of the open file; the buffer is owned for the slot lifetime", capabilities: [ffi, raw_ptr])
     fn free_bytes() -> i64:
-        val memory = malloc(256u64)
-        if memory == 0:
+        if self.statfs_buf == 0:
             return 0
-        val found = if fstatfs(self.file as i32, memory) == 0: volatile_read_u64(memory + 8) * volatile_read_u64(memory + 32) else: 0
-        free(memory)
-        found
+        if fstatfs(self.file as i32, self.statfs_buf) == 0:
+            volatile_read_u64(self.statfs_buf + 8) * volatile_read_u64(self.statfs_buf + 32)
+        else:
+            0
 
     @unsafe(reason: "releases the home descriptor", capabilities: [ffi])
     me close_home():
@@ -268,7 +269,7 @@ class LinuxFiles:
 @unsafe(reason: "binds the descriptor-based file object of one slot", capabilities: [ffi, raw_ptr])
 fn _linux_files(slot: i64, run_id: i64) -> FtpFiles:
     val files = LinuxFiles(slot: slot, run_id: run_id, serial: 0, root: -1, file: -1, dir: -1, stream: 0,
-        staged: false, unsynced: 0)
+        staged: false, unsynced: 0, statfs_buf: malloc(256u64))
     FtpFiles(
         open_home: \home: files.open_home(home),
         stat: \path: files.stat(path),
