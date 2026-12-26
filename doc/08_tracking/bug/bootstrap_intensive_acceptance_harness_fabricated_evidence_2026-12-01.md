@@ -1,6 +1,6 @@
 # Bootstrap intensive acceptance harness fabricates evidence
 
-**Status:** closed (2026-12-26: all 36 acceptance scenarios replaced with real compiler/bootstrap owner assertions in PR #21180; verified 36/36 PASS + prevention spec 1/1 PASS on `linux_aarch64` Phase-1 seed `2da81aa61e2`. Evidence: `doc/08_tracking/evidence/full_bootstrap_phase1_2026-12-26.md`.)
+**Status:** CLOSED (2026-12-26: all 36 acceptance scenarios replaced with real compiler/bootstrap owner assertions in PR #21180; verified 36/36 PASS + prevention spec 1/1 PASS on `linux_aarch64` Phase-1 seed `2da81aa61e2`. Evidence: `doc/08_tracking/evidence/full_bootstrap_phase1_2026-12-26.md`.)
 Severity: P1. This issue concerns the acceptance harness only. It does not label
 compiler/bootstrap production behavior unfinished. Original run on frozen8c/P1
 reported35passed1failed; none of those36 criteria called a compiler/bootstrap

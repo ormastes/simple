@@ -1,7 +1,7 @@
 # Raise BOOTSTRAP_TREE_RSS_STATIC_CEILING to 52 GiB (merged-tree plateau re-measured at 50.34 GiB)
 
 Date: 2026-11-14
-**Status: closed** (2026-12-26: static ceiling widened to `58720256` KiB >= 52 GiB in both files; `tree-rss-policy.shs --selftest` 134/134 PASS; `rss_static_ceiling_52gib_{repro,prevention}_spec.spl` 1/1 and 1/1 PASS on `linux_aarch64` `2da81aa61e2`. Evidence: `doc/08_tracking/evidence/full_bootstrap_phase1_2026-12-26.md`.)
+**Status: CLOSED** (2026-12-26: static ceiling widened to `58720256` KiB >= 52 GiB in both files; `tree-rss-policy.shs --selftest` 134/134 PASS; `rss_static_ceiling_52gib_{repro,prevention}_spec.spl` 1/1 and 1/1 PASS on `linux_aarch64` `2da81aa61e2`. Evidence: `doc/08_tracking/evidence/full_bootstrap_phase1_2026-12-26.md`.)
 Lane: work/release-1.0.0-mcp-local (MSVC), cycles 21b/24b/24d
 Requested change: `BUILD_STRAP_TREE_RSS_STATIC_CEILING_KIB` 50331648 (48 GiB)
 -> 54525952 (52 GiB) in scripts/bootstrap/lib/tree-rss-policy.shs AND
