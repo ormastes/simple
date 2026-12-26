@@ -75,6 +75,7 @@ val SVG_MAX_SIZED_FILL_PIXELS: i64 = 16777216
 val SVG_MAX_SIZED_EDGE_ROWS: i64 = 2097152
 
 val _PI: f64 = 3.141592653589793
+val _EMPTY_SK_POINTS: [SkPoint] = []
 
 fn svg_signature_valid(data: [u8]) -> bool:
     """An XML document whose first element (within 4 KiB) is <svg>."""
@@ -107,33 +108,33 @@ fn decode_svg_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<SvgImage, t
         return Err("SVG document exceeds the size limit")
     if not svg_signature_valid(data):
         return Err("Invalid SVG signature")
-    var r = _svg_renderer_new(data, max_pixels)
-    _svg_drawn(r)
+    var r = _SvgRenderer(data: data, pos: 0, max_pixels: max_pixels, width: 0, height: 0,
+        canvas: Bitmap.zeros(0, 0),
+        px: [], py: [], starts: [], closed: [], scan_work: 0,
+        points_total: 0, elements: 0, error: "",
+        attr_names: [], attr_values: [], stack: [], skip_depth: 0, depth: 0,
+        target_w: 0, target_h: 0, fill_pixels: 0, edge_rows: 0, count_only: false, measure_only: false,
+        intrinsic: SvgIntrinsicSize(width_milli: 0, height_milli: 0, ratio_w_milli: 0, ratio_h_milli: 0))
+    r.finish()
 
-fn svg_intrinsic_size(data: [u8]) -> Result<SvgIntrinsicSize, text>:
+pub fn svg_intrinsic_size(data: [u8]) -> Result<SvgIntrinsicSize, text>:
     """Read the root element's size without rendering anything."""
     if data.len() > SVG_MAX_SIZED_BYTES:
         return Err("SVG document exceeds the size limit")
     if not svg_signature_valid(data):
         return Err("Invalid SVG signature")
-    var r = _svg_renderer_new(data, 1)
-    r.measure_only = true
+    var r = _SvgRenderer(data: data, pos: 0, max_pixels: 1, width: 0, height: 0,
+        canvas: Bitmap.zeros(0, 0),
+        px: [], py: [], starts: [], closed: [], scan_work: 0,
+        points_total: 0, elements: 0, error: "",
+        attr_names: [], attr_values: [], stack: [], skip_depth: 0, depth: 0,
+        target_w: 0, target_h: 0, fill_pixels: 0, edge_rows: 0, count_only: false, measure_only: true,
+        intrinsic: SvgIntrinsicSize(width_milli: 0, height_milli: 0, ratio_w_milli: 0, ratio_h_milli: 0))
     val err = r.run()
     r.release()
     if err != "":
         return Err(err)
     Ok(r.intrinsic)
-
-fn _svg_drawn(r: _SvgRenderer) -> Result<SvgImage, text>:
-    """Run a new renderer to its end and give back its working memory. Only
-    the pixels of the picture outlive this call."""
-    val err = r.run()
-    if err != "":
-        r.release()
-        return Err(err)
-    val pixels = r.output()
-    r.release()
-    Ok(SvgImage(pixels: pixels, width: r.width.to_i32(), height: r.height.to_i32()))
 
 struct SvgWork:
     """What drawing a document at one size takes, next to SVG_MAX_SIZED_*."""
@@ -149,24 +150,31 @@ fn _svg_sized_check(data: [u8], width: i64, height: i64, max_pixels: i64) -> tex
         return "Invalid SVG signature"
     ""
 
-fn svg_sized_work(data: [u8], width: i64, height: i64, max_pixels: i64) -> Result<SvgWork, text>:
+# reason: raster dimensions and pixel budget matching decode_svg_to_argb_bounded; std.common.types has no pixel type.
+# @allow(primitive_api)
+pub fn svg_sized_work(data: [u8], width: i64, height: i64, max_pixels: i64) -> Result<SvgWork, text>:
     """Read the whole document and add up what drawing it at `width` x
     `height` takes, without drawing. The error is the one
     `decode_svg_to_argb_sized` gives."""
     val bad = _svg_sized_check(data, width, height, max_pixels)
     if bad != "":
         return Err(bad)
-    var r = _svg_renderer_new(data, max_pixels)
-    r.target_w = width
-    r.target_h = height
-    r.count_only = true
+    var r = _SvgRenderer(data: data, pos: 0, max_pixels: max_pixels, width: 0, height: 0,
+        canvas: Bitmap.zeros(0, 0),
+        px: [], py: [], starts: [], closed: [], scan_work: 0,
+        points_total: 0, elements: 0, error: "",
+        attr_names: [], attr_values: [], stack: [], skip_depth: 0, depth: 0,
+        target_w: width, target_h: height, fill_pixels: 0, edge_rows: 0, count_only: true, measure_only: false,
+        intrinsic: SvgIntrinsicSize(width_milli: 0, height_milli: 0, ratio_w_milli: 0, ratio_h_milli: 0))
     val err = r.run()
     r.release()
     if err != "":
         return Err(err)
     Ok(SvgWork(fill_pixels: r.fill_pixels, edge_rows: r.edge_rows))
 
-fn decode_svg_to_argb_sized(data: [u8], width: i64, height: i64, max_pixels: i64) -> Result<SvgImage, text>:
+# reason: raster dimensions and pixel budget matching decode_svg_to_argb_bounded; std.common.types has no pixel type.
+# @allow(primitive_api)
+pub fn decode_svg_to_argb_sized(data: [u8], width: i64, height: i64, max_pixels: i64) -> Result<SvgImage, text>:
     """Rasterize into exactly `width` x `height`, the way a CSS image is
     drawn: a viewBox is fitted into that viewport by preserveAspectRatio, a
     document without one is stretched.
@@ -176,11 +184,22 @@ fn decode_svg_to_argb_sized(data: [u8], width: i64, height: i64, max_pixels: i64
     that ends before its root is closed is an error. A caller that paints
     nothing on an error therefore never shows a half-right picture, such as
     the solid box a noise filter is applied to."""
-    svg_sized_work(data, width, height, max_pixels)?
-    var r = _svg_renderer_new(data, max_pixels)
-    r.target_w = width
-    r.target_h = height
-    _svg_drawn(r)
+    val bad = _svg_sized_check(data, width, height, max_pixels)
+    if bad != "":
+        return Err(bad)
+    var r = _SvgRenderer(data: data, pos: 0, max_pixels: max_pixels, width: 0, height: 0,
+        canvas: Bitmap.zeros(0, 0),
+        px: [], py: [], starts: [], closed: [], scan_work: 0,
+        points_total: 0, elements: 0, error: "",
+        attr_names: [], attr_values: [], stack: [], skip_depth: 0, depth: 0,
+        target_w: width, target_h: height, fill_pixels: 0, edge_rows: 0, count_only: true, measure_only: false,
+        intrinsic: SvgIntrinsicSize(width_milli: 0, height_milli: 0, ratio_w_milli: 0, ratio_h_milli: 0))
+    val cerr = r.run()
+    if cerr != "":
+        r.release()
+        return Err(cerr)
+    r.reset_for_draw()
+    r.finish()
 
 # ----------------------------------------------------------------------
 # Small helpers
@@ -321,7 +340,10 @@ fn _svg_numbers(s: text) -> [f64]:
 fn _svg_length(s: text, fallback: f64) -> f64:
     """A length in user units; absolute units convert at 96 dpi."""
     val t = s.trim()
-    val r = _svg_scan_number(t.bytes(), 0)
+    val tb = t.bytes()
+    val r = _svg_scan_number(tb, 0)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(tb)
     if not r.2:
         return fallback
     val unit = _svg_lower(t.slice(r.1, t.byte_len()).trim())
@@ -491,7 +513,10 @@ fn _svg_apply_property(s: _SvgState, name: text, value: text) -> _SvgState:
         val lv = _svg_lower(v)
         st.join = if lv == "round": 1 elif lv == "bevel": 2 else: 0
     elif name == "stroke-miterlimit":
-        val m = _svg_scan_number(v.bytes(), 0)
+        val vb = v.bytes()
+        val m = _svg_scan_number(vb, 0)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(vb)
         if m.2 and m.0 >= 1.0:
             st.miter = m.0
     elif name == "display":
@@ -503,7 +528,10 @@ fn _svg_apply_property(s: _SvgState, name: text, value: text) -> _SvgState:
     st
 
 fn _svg_opacity(v: text, fallback: f64) -> f64:
-    val r = _svg_scan_number(v.bytes(), 0)
+    val vb = v.bytes()
+    val r = _svg_scan_number(vb, 0)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(vb)
     if not r.2:
         return fallback
     val pct = v.contains("%")
@@ -512,15 +540,6 @@ fn _svg_opacity(v: text, fallback: f64) -> f64:
 # ----------------------------------------------------------------------
 # Renderer
 # ----------------------------------------------------------------------
-
-fn _svg_renderer_new(data: [u8], max_pixels: i64) -> _SvgRenderer:
-    _SvgRenderer(data: data, pos: 0, max_pixels: max_pixels, width: 0, height: 0,
-        canvas: Bitmap.zeros(0, 0),
-        px: [], py: [], starts: [], closed: [], scan_work: 0,
-        points_total: 0, elements: 0, error: "",
-        attr_names: [], attr_values: [], stack: [], skip_depth: 0, depth: 0,
-        target_w: 0, target_h: 0, fill_pixels: 0, edge_rows: 0, count_only: false, measure_only: false,
-        intrinsic: SvgIntrinsicSize(width_milli: 0, height_milli: 0, ratio_w_milli: 0, ratio_h_milli: 0))
 
 class _SvgRenderer:
     """Streaming SVG walker. Geometry for the current element is built as
@@ -555,6 +574,37 @@ class _SvgRenderer:
     # Stop after the root element's size is known.
     measure_only: bool
     intrinsic: SvgIntrinsicSize
+
+    me reset_for_draw():
+        """Prepare this renderer for the drawing pass after a clean count pass."""
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(self.stack)
+        self.pos = 0
+        self.width = 0
+        self.height = 0
+        self.scan_work = 0
+        self.points_total = 0
+        self.elements = 0
+        self.error = ""
+        self.stack = []
+        self.skip_depth = 0
+        self.depth = 0
+        self.fill_pixels = 0
+        self.edge_rows = 0
+        self.count_only = false
+        self.begin_geometry()
+        self.drop_attributes()
+
+    me finish() -> Result<SvgImage, text>:
+        """Run this renderer to its end and give back its working memory. Only
+        the pixels of the picture outlive this call."""
+        val err = self.run()
+        if err != "":
+            self.release()
+            return Err(err)
+        val pixels = self.output()
+        self.release()
+        Ok(SvgImage(pixels: pixels, width: self.width.to_i32(), height: self.height.to_i32()))
 
     fn output() -> [u32]:
         """Canvas (premultiplied RGBA8) -> straight-alpha ARGB."""
@@ -691,6 +741,8 @@ class _SvgRenderer:
             if vb.len() == 4 and vb[2] > 0.0 and vb[3] > 0.0:
                 rw = _svg_px_milli(vb[2])
                 rh = _svg_px_milli(vb[3])
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(vb)
         self.intrinsic = SvgIntrinsicSize(width_milli: w, height_milli: h, ratio_w_milli: rw, ratio_h_milli: rh)
 
     fn root_length_milli(name: text) -> i64:
@@ -700,12 +752,12 @@ class _SvgRenderer:
         _svg_px_milli(_svg_length(v, 0.0))
 
     fn starts_with_at(at: i64, lit: text) -> bool:
-        val b = lit.bytes()
-        if at + b.len() > self.data.len():
+        val n = lit.byte_len()
+        if at + n > self.data.len():
             return false
         var i: i64 = 0
-        while i < b.len():
-            if self.data[at + i] != b[i]:
+        while i < n:
+            if (self.data[at + i] as i64) != lit.byte_at(i):
                 return false
             i = i + 1
         true
@@ -713,7 +765,7 @@ class _SvgRenderer:
     me skip_past(lit: text):
         while self.pos < self.data.len() and not self.starts_with_at(self.pos, lit):
             self.pos = self.pos + 1
-        self.pos = if self.pos < self.data.len(): self.pos + lit.bytes().len() else: self.data.len()
+        self.pos = if self.pos < self.data.len(): self.pos + lit.byte_len() else: self.data.len()
 
     me drop_attributes():
         unsafe(capabilities: [ffi]):
@@ -834,6 +886,8 @@ class _SvgRenderer:
         if h_attr != "" and not h_attr.contains("%"):
             h = _svg_length(h_attr, h)
         if not (w > 0.0) or not (h > 0.0):
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(vb)
             return "SVG has no drawable size"
         if self.target_w > 0 and has_vb:
             # The caller's box is the viewport the viewBox is fitted into.
@@ -890,6 +944,8 @@ class _SvgRenderer:
                 elif align.contains("ymax"):
                     ty = ty + extra_y
                 root = _svg_mul(root, k, 0.0, 0.0, k, tx, ty)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(vb)
         val st = self.element_state(root)
         # The root's own transform attribute is not part of SVG 1.1; keep it
         # (SVG 2 allows it) since element_state already applied it.
@@ -910,7 +966,9 @@ class _SvgRenderer:
         to the caller."""
         unsafe(capabilities: [ffi]):
             heap_release_sole_array(self.canvas.pixels)
+            heap_release_sole_array(self.stack)
         self.canvas = Bitmap.zeros(0, 0)
+        self.stack = []
         self.begin_geometry()
         self.drop_attributes()
 
@@ -1134,6 +1192,8 @@ class _SvgRenderer:
                     j = r.1
                     k = k + 1
                 if not ok:
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_array(v)
                     break
                 i = j
                 if not started:
@@ -1162,6 +1222,8 @@ class _SvgRenderer:
                     cx = v[2] + ox
                     cy = v[3] + oy
                     last = "Q"
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(v)
             elif up == "A":
                 val r1 = _svg_scan_number(d, i)
                 val r2 = _svg_scan_number(d, r1.1)
@@ -1256,12 +1318,16 @@ class _SvgRenderer:
         elif name == "polyline" or name == "polygon":
             val pts = _svg_numbers(self.attr("points"))
             if pts.len() < 4:
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(pts)
                 return
             self.move_to(pts[0], pts[1])
             var k: i64 = 2
             while k + 1 < pts.len():
                 self.add_point(pts[k], pts[k + 1])
                 k = k + 2
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(pts)
             if name == "polygon":
                 self.close_contour()
         else:
@@ -1304,7 +1370,7 @@ class _SvgRenderer:
                 segs.push(SkPathSegment(verb: SkPathVerb.Line, pts: [SkPoint(x: self.px[k], y: self.py[k])], weight: 0.0))
                 k = k + 1
             if close_all or self.closed[c]:
-                segs.push(SkPathSegment(verb: SkPathVerb.Close, pts: [], weight: 0.0))
+                segs.push(SkPathSegment(verb: SkPathVerb.Close, pts: _EMPTY_SK_POINTS, weight: 0.0))
             c = c + 1
         SkPath(fill_type: SkPathFillType.Winding, segments: segs)
 
@@ -1360,6 +1426,10 @@ class _SvgRenderer:
         var y_hi: f64 = 0.0
         var first = true
         for seg in path.segments:
+            if seg.pts.len() == 0:
+                edges = edges + 1
+                segs.push(SkPathSegment(verb: seg.verb, pts: _EMPTY_SK_POINTS, weight: seg.weight))
+                continue
             var pts: [SkPoint] = []
             for p in seg.pts:
                 val x = st.a * p.x + st.c * p.y + st.e
@@ -1441,3 +1511,15 @@ fn _svg_unescape(v: text) -> text:
     if not v.contains("&"):
         return v
     v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
+
+export SvgImage
+export SvgIntrinsicSize
+export SvgWork
+export SVG_MAX_SIZED_BYTES
+export SVG_MAX_SIZED_FILL_PIXELS
+export SVG_MAX_SIZED_EDGE_ROWS
+export svg_signature_valid
+export decode_svg_to_argb_bounded
+export svg_intrinsic_size
+export svg_sized_work
+export decode_svg_to_argb_sized
