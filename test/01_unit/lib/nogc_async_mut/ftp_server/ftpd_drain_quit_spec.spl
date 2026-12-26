@@ -1,0 +1,162 @@
+"""
+## Purpose and audience
+Purpose: Prove ftpd waits briefly for QUIT after 226 during a server stop before sending 421, so busybox ftpput exits 0.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.ftp.server_conn.{ftp_conn_session}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore}
+use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase, SvcDeadline, PumpOp}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client}
+
+fn session(world: FakeWorld) -> FakeClient:
+    val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+    client.login("alice")
+    client.say("TYPE I")
+    client
+
+fn flush_writes(pump: PumpCore, conn_id: i64, now_ms: i64) -> text:
+    var written = ""
+    var ops = pump.take_ops()
+    var step = 0
+    while step < 16:
+        var progressed = false
+        for op in ops:
+            match op:
+                case PumpOp.Write(cid, size):
+                    if cid == conn_id:
+                        val slot = pump.find(cid)
+                        if slot >= 0:
+                            val chunk = pump.conns[slot].out.peek(size)
+                            written = written + bytes_to_text(chunk)
+                            pump.sent(cid, size, now_ms)
+                            progressed = true
+                case _: pass_do_nothing
+        if not progressed:
+            break
+        ops = pump.take_ops()
+        step = step + 1
+    written
+
+describe "ftpd drain wait for QUIT after 226":
+    it "answers QUIT with 221 when received within the drain window after STOR 226":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR up.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("hello")
+        expect(client.told(SvcDeadline.Drain)).to_equal("")
+        val end = client.data_close("peer_closed")
+        expect(end).to_equal("226 Transfer complete\r\n")
+        expect(client.did("close")).to_equal(false)
+        expect(client.did("deadline ")).to_equal(true)
+        val bye = client.say("QUIT")
+        expect(bye).to_equal("221 Goodbye\r\n")
+        expect(client.did("close quit")).to_equal(true)
+        expect(world.contents[world.find("/up.txt")]).to_equal("hello")
+
+    it "handles QUIT split across reads within the drain window":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR split.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("ok")
+        client.told(SvcDeadline.Drain)
+        expect(client.data_close("peer_closed")).to_equal("226 Transfer complete\r\n")
+        expect(client.raw("QU")).to_equal("")
+        expect(client.did("close")).to_equal(false)
+        expect(client.raw("IT\r\n")).to_equal("221 Goodbye\r\n")
+        expect(client.did("close quit")).to_equal(true)
+
+    it "sends 421 and closes only when the bounded drain window expires without QUIT":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR slow.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("data")
+        client.told(SvcDeadline.Drain)
+        val end = client.data_close("peer_closed")
+        expect(end).to_equal("226 Transfer complete\r\n")
+        expect(client.did("close")).to_equal(false)
+        expect(client.tick(500)).to_equal("")
+        expect(client.did("close")).to_equal(false)
+        val timeout_reply = client.tick(1500)
+        expect(timeout_reply).to_equal("421 The server is stopping\r\n")
+        expect(client.did("close drain")).to_equal(true)
+        expect(world.contents[world.find("/slow.txt")]).to_equal("data")
+
+    it "sends 421 immediately if the client sends a non-QUIT command during the drain window":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR next.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("abc")
+        client.told(SvcDeadline.Drain)
+        expect(client.data_close("peer_closed")).to_equal("226 Transfer complete\r\n")
+        expect(client.say("PWD")).to_equal("421 The server is stopping\r\n")
+        expect(client.did("close drain")).to_equal(true)
+
+    it "also waits for QUIT after a RETR completes during drain":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("RETR a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.told(SvcDeadline.Drain)
+        client.data_flushed(0)
+        expect(client.data_close("transfer complete")).to_equal("226 Transfer complete\r\n")
+        expect(client.did("close")).to_equal(false)
+        expect(client.say("QUIT")).to_equal("221 Goodbye\r\n")
+        expect(client.did("close quit")).to_equal(true)
+
+    it "flushes 226 alone through PumpCore before QUIT gets 221 or timeout gets 421":
+        for send_quit in [true, false]:
+            val world = FakeWorld.new()
+            val shared = fake_shared(world, false)
+            var limits = svc_limits_default()
+            limits.max_send_queue_bytes = 131072
+            val pump = PumpCore.new("ftpd", limits, \slot: ftp_conn_session(shared, slot))
+            var now = 1000000
+            pump.accept_fd = 7
+            val ctl = pump.accepted(1, 0, 0, "127.0.0.1:40000", "127.0.0.1:21", now)
+            expect(flush_writes(pump, ctl, now)).to_contain("220 ")
+            pump.received(ctl, "USER alice\r\nPASS pw-alice\r\nTYPE I\r\nEPSV\r\n".bytes(), now)
+            val pre = flush_writes(pump, ctl, now)
+            expect(pre).to_contain("230 ")
+            val kind = shared.channels[0].key
+            pump.child_event(ctl, SvcChildPhase.Listening, kind, 9, -1, "127.0.0.1:50001", "", "", now)
+            expect(flush_writes(pump, ctl, now)).to_contain("229 ")
+            pump.received(ctl, "STOR pump.txt\r\n".bytes(), now)
+            expect(flush_writes(pump, ctl, now)).to_contain("150 ")
+            pump.accept_fd = 8
+            val data = pump.accepted(9, ctl, kind, "127.0.0.1:41000", "127.0.0.1:50001", now)
+            pump.received(data, "body".bytes(), now)
+            pump.begin_drain()
+            pump.announce_drain(now)
+            expect(flush_writes(pump, ctl, now)).to_equal("")
+            pump.peer_eof(data, now)
+            now = now + 100
+            pump.tick(now)
+            pump.tick(now)
+            val after_upload = flush_writes(pump, ctl, now)
+            expect(after_upload).to_equal("226 Transfer complete\r\n")
+            expect(pump.find(ctl) >= 0).to_equal(true)
+            if send_quit:
+                pump.received(ctl, "QUIT\r\n".bytes(), now)
+                expect(flush_writes(pump, ctl, now)).to_equal("221 Goodbye\r\n")
+                expect(pump.find(ctl)).to_equal(-1)
+            else:
+                now = now + 2000
+                pump.tick(now)
+                expect(flush_writes(pump, ctl, now)).to_equal("421 The server is stopping\r\n")
+                expect(pump.find(ctl)).to_equal(-1)
+            expect(world.contents[world.find("/pump.txt")]).to_equal("body")

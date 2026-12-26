@@ -1,0 +1,65 @@
+# @platform: windows
+# Reproducer spec for windows_owned_process_child_inherits_stack_marker_2026-12-25.
+# Verifies that bounded children launched on Windows do not inherit the
+# parent-local _SIMPLE_STACK_SET marker (canonical, mixed-case, or empty)
+# while retaining unrelated parent environment variables and leaving the
+# parent environment intact.
+# Companion C selfcheck for the Win32 runtime_process_owned.c path:
+#   src/runtime/test/rt_process_owned_win32_stack_env_selfcheck.c
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset, env_vars}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn owned_bounded_probe(key: text, value: text):
+    val original = env_vars()
+    expect(original != nil).to_equal(true)
+    var saved_marker: [(text, text)] = []
+    var saved_control: [(text, text)] = []
+    for (name, item) in original ?? []:
+        if name.lower() == "_simple_stack_set":
+            saved_marker = saved_marker.push((name, item))
+        if name.lower() == "simple_owned_stack_control":
+            saved_control = saved_control.push((name, item))
+
+    val seeded = env_set(key, value)
+    val controlled = env_set("SIMPLE_OWNED_STACK_CONTROL", "preserved")
+    var present_before = false
+    for (name, item) in env_vars() ?? []:
+        if name.lower() == "_simple_stack_set" and item == value:
+            present_before = true
+
+    val script = r"$keys = @([Environment]::GetEnvironmentVariables('Process').Keys); if (@($keys | Where-Object { [string]::Equals([string]$_, '_SIMPLE_STACK_SET', [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { exit 41 }; if ([Environment]::GetEnvironmentVariable('SIMPLE_OWNED_STACK_CONTROL', 'Process') -ne 'preserved') { exit 42 }; [Console]::Write('OWNED_STACK_ENV_CLEAN'); exit 0"
+    val (stdout, stderr, code) = process_run_bounded(
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        30000,
+        65536
+    )
+
+    var intact = false
+    for (name, item) in env_vars() ?? []:
+        if name.lower() == "_simple_stack_set" and item == value:
+            intact = true
+
+    var restored = env_unset(key)
+    for (name, item) in saved_marker:
+        restored = env_set(name, item) and restored
+    restored = env_unset("SIMPLE_OWNED_STACK_CONTROL") and restored
+    for (name, item) in saved_control:
+        restored = env_set(name, item) and restored
+
+    expect(seeded and controlled and present_before).to_equal(true)
+    expect(intact and restored).to_equal(true)
+    expect(stderr).to_equal("")
+    expect(code).to_equal(0)
+    expect(stdout).to_equal("OWNED_STACK_ENV_CLEAN")
+
+describe "Windows bounded owned-process stack marker":
+    it "omits a canonical _SIMPLE_STACK_SET while preserving control env":
+        owned_bounded_probe("_SIMPLE_STACK_SET", "parent-only")
+
+    it "omits a mixed-case _SiMpLe_StAcK_SeT while preserving control env":
+        owned_bounded_probe("_SiMpLe_StAcK_SeT", "mixed-parent")
+
+    it "omits an explicitly empty _SIMPLE_STACK_SET while preserving control env":
+        owned_bounded_probe("_SIMPLE_STACK_SET", "")
