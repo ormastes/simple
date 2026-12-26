@@ -442,7 +442,7 @@ val _AA_SUBROWS: i64 = 4
 val _AA_UNIT: i64 = 65536
 val _AA_FULL: i64 = 262144  # _AA_SUBROWS * _AA_UNIT: a pixel fully inside
 
-val _KEY_X: i64 = 4294967296  # 2^32, above any edge number
+val _KEY_X: i64 = 16777216  # 2^24: supports up to 16.7M edges and width up to 8,388,607 px without i64 overflow
 
 # `v` held to 0..hi; not-a-number counts as 0.
 fn _held_f64(v: f64, hi: f64) -> f64:
@@ -476,15 +476,17 @@ fn fill_path_aa(bitmap: Bitmap, path: SkPath, color: SkColor4f):
             y_hi = edges[ei].y_bot
         ei = ei + 1
     val w = bitmap.width
+    if w <= 0 or bitmap.height <= 0 or w > 8388607 or edges.len() >= _KEY_X:
+        return
     val w_px: f64 = w as f64
     # Clamped before the conversion: a coordinate may exceed what i64 holds.
     val row0 = _floor_i64(_held_f64(y_lo, bitmap.height as f64))
     val row1 = _ceil_i64(_held_f64(y_hi, bitmap.height as f64))
     val even_odd = path.fill_type == SkPathFillType.EvenOdd or path.fill_type == SkPathFillType.InverseEvenOdd
-    val cr: f64 = color.r
-    val cg: f64 = color.g
-    val cb: f64 = color.b
-    val ca: f64 = color.a
+    val cr: f64 = _held_f64(color.r, 1.0)
+    val cg: f64 = _held_f64(color.g, 1.0)
+    val cb: f64 = _held_f64(color.b, 1.0)
+    val ca: f64 = _held_f64(color.a, 1.0)
     val opaque = ca >= 1.0
     val sr = _clamp_u8(cr * 255.0)
     val sg = _clamp_u8(cg * 255.0)
@@ -502,7 +504,7 @@ fn fill_path_aa(bitmap: Bitmap, path: SkPath, color: SkColor4f):
         inner.push(0)
     # Work lists with room for every edge, made once per path. `active`: the
     # edges on the current row, left to right as far as known. `keys`: the
-    # crossings of one line, x * 2^32 + edge, so that one number is sorted.
+    # crossings of one line, x * _KEY_X + edge, so that one number is sorted.
     var active: [i64] = []
     var keys: [i64] = []
     var merged: [i64] = []
@@ -654,13 +656,13 @@ fn fill_path_aa(bitmap: Bitmap, path: SkPath, color: SkColor4f):
                     val ng: f64 = (cg * eff_a + (bitmap.pixels[idx + 1] as f64) / 255.0 * ia) * 255.0
                     val nb: f64 = (cb * eff_a + (bitmap.pixels[idx + 2] as f64) / 255.0 * ia) * 255.0
                     val na: f64 = (eff_a + (bitmap.pixels[idx + 3] as f64) / 255.0 * ia) * 255.0
-                    val out_r: f64 = if nr >= 255.0: 255.0 else: nr
+                    val out_r: f64 = _held_f64(nr, 255.0)
                     bitmap.pixels[idx] = out_r as u8
-                    val out_g: f64 = if ng >= 255.0: 255.0 else: ng
+                    val out_g: f64 = _held_f64(ng, 255.0)
                     bitmap.pixels[idx + 1] = out_g as u8
-                    val out_b: f64 = if nb >= 255.0: 255.0 else: nb
+                    val out_b: f64 = _held_f64(nb, 255.0)
                     bitmap.pixels[idx + 2] = out_b as u8
-                    val out_a: f64 = if na >= 255.0: 255.0 else: na
+                    val out_a: f64 = _held_f64(na, 255.0)
                     bitmap.pixels[idx + 3] = out_a as u8
                 cov[px] = 0
             px = px + 1
