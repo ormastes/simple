@@ -1,0 +1,191 @@
+# Unit tests for guarded bare/unit/enum/region/type match patterns in the self-hosted parser.
+#
+# @cover src/compiler/10.frontend/core/_ParserStmt/match_type_pattern.spl
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# Bug: parser_case_none_with_guard_rejected_2026-12-25
+
+use std.spec.{describe, it, expect}
+use compiler.core.parser.{parse_module_silent_checked, parser_error_count, parser_get_errors}
+use compiler.core.ast.{
+    ast_reset, module_get_decls, decl_get_body,
+    arm_get_pattern, arm_get_guard, arm_get_binding
+}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.ast_stmt.{stmt_get_tag, stmt_get_body, STMT_MATCH}
+use compiler.core.ast_expr.{
+    EXPR_BINARY, EXPR_BOOL_LIT, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT,
+    EXPR_INT_LIT, EXPR_NIL_LIT, EXPR_STRING_LIT,
+    expr_get_left, expr_get_str, expr_get_tag
+}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+
+fn _parse_match_arms(source: text, path: text) -> [i64]:
+    reset_all_pools()
+    ast_reset()
+    val failed = parse_module_silent_checked(source, path)
+    if failed or parser_error_count() > 0:
+        expect(parser_get_errors().join(" | ")).to_equal("")
+    expect(failed).to_equal(false)
+    expect(parser_error_count()).to_equal(0)
+    val decls = module_get_decls()
+    expect(decls.len()).to_equal(1)
+    val body = decl_get_body(decls[0])
+    expect(body.len()).to_equal(1)
+    expect(stmt_get_tag(body[0])).to_equal(STMT_MATCH)
+    stmt_get_body(body[0])
+
+fn _cleanup_parser():
+    lexer_release_parse_source_globals()
+    core_token_text_intern_reset()
+
+describe "self-hosted parser guarded bare match patterns":
+    it "parses guarded bare None alongside unguarded None and guarded Some(x)":
+        val src = (
+            "fn pick(p: i64?, k: i64) -> text:\n" +
+            "    match p:\n" +
+            "        case None if k > 2: \"big_none\"\n" +
+            "        case None: \"none\"\n" +
+            "        case Some(x) if x > 2: \"big_some\"\n" +
+            "        case Some(_): \"some\"\n"
+        )
+        val arms = _parse_match_arms(src, "case_none_guard.spl")
+        expect(arms.len()).to_equal(4)
+        val p0 = arm_get_pattern(arms[0])
+        expect(expr_get_tag(p0)).to_equal(EXPR_IDENT)
+        expect(expr_get_str(p0)).to_equal("None")
+        expect(arm_get_guard(arms[0])).to_be_greater_than(-1)
+        val p1 = arm_get_pattern(arms[1])
+        expect(expr_get_tag(p1)).to_equal(EXPR_IDENT)
+        expect(expr_get_str(p1)).to_equal("None")
+        expect(arm_get_guard(arms[1])).to_equal(-1)
+        val p2 = arm_get_pattern(arms[2])
+        expect(expr_get_tag(p2)).to_equal(EXPR_CALL)
+        expect(arm_get_guard(arms[2])).to_be_greater_than(-1)
+        _cleanup_parser()
+
+    it "parses sibling guarded wildcard, nil, enum, literal, and variant patterns":
+        val cases = [
+            ("wild", "case _ if k > 2: \"big\"", EXPR_IDENT),
+            ("nil", "case nil if k > 2: \"big\"", EXPR_NIL_LIT),
+            ("enum_qual", "case Color.Red if k > 2: \"big\"", EXPR_FIELD_ACCESS),
+            ("enum_bare", "case Red if k > 2: \"big\"", EXPR_IDENT),
+            ("int_lit", "case 0 if k > 2: \"big\"", EXPR_INT_LIT),
+            ("bool_lit", "case true if k > 2: \"big\"", EXPR_BOOL_LIT),
+            ("str_lit", "case \"a\" if k > 2: \"big\"", EXPR_STRING_LIT),
+            ("some_call", "case Some(x) if x > 2: \"big\"", EXPR_CALL),
+            ("type_name", "case i64 if k > 2: \"big\"", EXPR_IDENT)
+        ]
+        for entry in cases:
+            val label = entry[0]
+            val arm_line = entry[1]
+            val expected_tag = entry[2]
+            val src = (
+                "fn f(p: i64?, k: i64) -> text:\n" +
+                "    match p:\n" +
+                "        " + arm_line + "\n" +
+                "        case _: \"other\"\n"
+            )
+            val arms = _parse_match_arms(src, "sibling_" + label + ".spl")
+            expect(arms.len()).to_equal(2)
+            expect(expr_get_tag(arm_get_pattern(arms[0]))).to_equal(expected_tag)
+            expect(arm_get_guard(arms[0])).to_be_greater_than(-1)
+        _cleanup_parser()
+
+    it "parses guarded bare None across arm spellings and accepts as-clause":
+        val src_as = (
+            "fn f(p: i64?) -> text:\n" +
+            "    match p:\n" +
+            "        case None as n: \"big\"\n" +
+            "        case _: \"other\"\n"
+        )
+        val arms_as = _parse_match_arms(src_as, "none_as.spl")
+        expect(arms_as.len()).to_equal(2)
+        expect(arm_get_guard(arms_as[0])).to_equal(-1)
+
+        val spellings = [
+            ("fat_arrow", "        case None if k > 2 => \"big\"\n        case _ => \"other\"\n", EXPR_IDENT),
+            ("or_nil", "        case None | nil if k > 2: \"big\"\n        case _: \"other\"\n", EXPR_BINARY),
+            ("caseless_arrow", "        None if k > 2 -> \"big\"\n        _ -> \"other\"\n", EXPR_IDENT),
+            ("pipe_arrow", "        | None if k > 2 -> \"big\"\n        | _ -> \"other\"\n", EXPR_IDENT)
+        ]
+        for entry in spellings:
+            val label = entry[0]
+            val body = entry[1]
+            val expected_tag = entry[2]
+            val src = "fn f(p: i64?, k: i64) -> text:\n    match p:\n" + body
+            val arms = _parse_match_arms(src, "none_spelling_" + label + ".spl")
+            expect(arm_get_guard(arms[0])).to_be_greater_than(-1)
+            val pat = arm_get_pattern(arms[0])
+            expect(expr_get_tag(pat)).to_equal(expected_tag)
+            if expected_tag == EXPR_IDENT:
+                expect(expr_get_str(pat)).to_equal("None")
+            else:
+                expect(expr_get_tag(expr_get_left(pat))).to_equal(EXPR_IDENT)
+                expect(expr_get_str(expr_get_left(pat))).to_equal("None")
+        _cleanup_parser()
+
+    it "parses guarded and as-bound complete/dyn bare arms without swallowing keywords":
+        val guard_cases = [
+            ("complete_guard", "case complete if k > 2: \"big\"", "complete"),
+            ("dyn_guard", "case dyn if k > 2: \"big\"", "dyn")
+        ]
+        for entry in guard_cases:
+            val label = entry[0]
+            val arm_line = entry[1]
+            val expected_name = entry[2]
+            val src = (
+                "fn f(x: i64, k: i64) -> text:\n" +
+                "    match x:\n" +
+                "        " + arm_line + "\n" +
+                "        case _: \"other\"\n"
+            )
+            val arms = _parse_match_arms(src, label + ".spl")
+            expect(arms.len()).to_equal(2)
+            val pat = arm_get_pattern(arms[0])
+            expect(expr_get_tag(pat)).to_equal(EXPR_IDENT)
+            expect(expr_get_str(pat)).to_equal(expected_name)
+            expect(arm_get_guard(arms[0])).to_be_greater_than(-1)
+            expect(arm_get_binding(arms[0])).to_equal("")
+
+        val as_cases = [
+            ("complete_as", "case complete as c: \"big\""),
+            ("dyn_as", "case dyn as d: \"big\"")
+        ]
+        for entry in as_cases:
+            val label = entry[0]
+            val arm_line = entry[1]
+            val src = (
+                "fn f(x: i64, k: i64) -> text:\n" +
+                "    match x:\n" +
+                "        " + arm_line + "\n" +
+                "        case _: \"other\"\n"
+            )
+            val arms = _parse_match_arms(src, label + ".spl")
+            expect(arms.len()).to_equal(2)
+            expect(arm_get_guard(arms[0])).to_equal(-1)
+        _cleanup_parser()
+
+    it "preserves real type-pattern and region-marker arms with identifier binders":
+        val cases = [
+            ("type_point", "case Point p: \"pt\"", "__type_test"),
+            ("region_complete", "case complete b: \"c\"", "__complete_region"),
+            ("region_dyn", "case dyn b: \"d\"", "__dyn_region")
+        ]
+        for entry in cases:
+            val label = entry[0]
+            val arm_line = entry[1]
+            val marker = entry[2]
+            val src = (
+                "fn f(x: i64) -> text:\n" +
+                "    match x:\n" +
+                "        " + arm_line + "\n" +
+                "        case _: \"other\"\n"
+            )
+            val arms = _parse_match_arms(src, label + ".spl")
+            expect(arms.len()).to_equal(2)
+            val pat = arm_get_pattern(arms[0])
+            expect(expr_get_tag(pat)).to_equal(EXPR_CALL)
+            expect(expr_get_str(expr_get_left(pat))).to_equal(marker)
+            expect(arm_get_guard(arms[0])).to_equal(-1)
+        _cleanup_parser()
