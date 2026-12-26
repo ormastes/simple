@@ -10,7 +10,7 @@
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
-use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block}
+use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block, hir_visit_expr}
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
@@ -357,6 +357,90 @@ impl HirLowering:
             pending = open
         for target in pending:
             val _ = self.settle_lambda_variable_v1(scan, target, true)
+
+    me settle_module_lambda_variables_v1(constants: [HirConst], functions: Dict<SymbolId, HirFunction>) -> [HirConst]:
+        """Types every mutable module variable that starts with a lambda
+        (`var G = \\k: ..` or `var G: fn(..) -> .. = \\k: ..`) across all
+        functions and module initializers of the module, matching
+        `settle_lambda_variables_v1` for function-local variables.
+        Bug: module_variable_with_lambda_initializer_cannot_be_assigned_native_2026-12-24"""
+        var module_lambda_ids: [i64] = []
+        var scan_needed = false
+        for raw_c in constants:
+            val c: HirConst = raw_c
+            if c.is_mutable:
+                if lambda_var_is_lambda_v1(c.value) or lambda_var_arms_v1(c.value).len() > 0:
+                    scan_needed = true
+                    module_lambda_ids = module_lambda_ids.push(c.symbol.id)
+        if not scan_needed:
+            return constants
+        var scan = LambdaVarScanV1(writes: [], calls: [], stores: [], sets: [], fields: [], fills: [], returned: [], tuples: [], joined: [], wanted: [], reads: {}, loops: {}, params: {})
+        for raw_c in constants:
+            val c: HirConst = raw_c
+            scan.fills = scan.fills.push(LambdaVarFillV1(wanted: c.type_, value: c.value))
+            val arms = lambda_var_arms_v1(c.value)
+            if arms.len() > 0:
+                scan.joined = scan.joined.push(c.symbol.id)
+                for arm in arms:
+                    scan.writes = scan.writes.push(LambdaVarWriteV1(target: c.symbol.id, value: arm, first: true, span: c.span))
+            else:
+                scan.writes = scan.writes.push(LambdaVarWriteV1(target: c.symbol.id, value: c.value, first: true, span: c.span))
+            hir_visit_expr(c.value, scan)
+        for fn_sym in functions.keys():
+            val func: HirFunction = functions[fn_sym]
+            scan.returned = []
+            hir_visit_block(func.body, scan)
+            if func.body.has:
+                scan.returned = scan.returned.push(func.body.value)
+            if hir_const_type_settled(func.return_type):
+                for ret_expr in scan.returned:
+                    scan.fills = scan.fills.push(LambdaVarFillV1(wanted: func.return_type, value: ret_expr))
+        scan.returned = []
+        var pending: [i64] = []
+        var unreassigned: [i64] = []
+        for target in module_lambda_ids:
+            var has_later = false
+            for later in scan.writes:
+                if not later.first and later.target == target:
+                    has_later = true
+            if has_later or scan.joined.contains(target):
+                if not pending.contains(target):
+                    pending = pending.push(target)
+            elif not hir_const_type_settled(self.lambda_var_symbol_type_v1(target)):
+                unreassigned = unreassigned.push(target)
+        self.settle_passed_lambdas_v1(scan, pending)
+        self.settle_filled_lambdas_v1(scan, pending, HirType(kind: HirTypeKind.Error, span: Span.empty()))
+        if pending.len() > 0:
+            self.type_kept_lambda_params_v1(scan, pending)
+            var index = 0
+            while index < pending.len():
+                for write in scan.writes:
+                    if write.target == pending[index]:
+                        val source = _hir_expr_symbol_or_invalid(write.value.kind)
+                        if source.is_valid() and not pending.contains(source.id) and self.lambda_var_starts_with_lambda_v1(scan, source.id) and not hir_const_type_settled(self.lambda_var_symbol_type_v1(source.id)):
+                            pending = pending.push(source.id)
+                index = index + 1
+            var settled_one = true
+            while settled_one and pending.len() > 0:
+                settled_one = false
+                var open: [i64] = []
+                for target in pending:
+                    if self.settle_lambda_variable_v1(scan, target, false): settled_one = true
+                    else: open = open.push(target)
+                pending = open
+            for target in pending:
+                val _ = self.settle_lambda_variable_v1(scan, target, true)
+        for target in unreassigned:
+            val _ = self.settle_lambda_variable_v1(scan, target, false)
+        var updated: [HirConst] = []
+        for raw_c in constants:
+            var c: HirConst = raw_c
+            if c.is_mutable and module_lambda_ids.contains(c.symbol.id) and not hir_const_type_settled(c.type_):
+                val settled = self.lambda_var_symbol_type_v1(c.symbol.id)
+                if hir_const_type_settled(settled):
+                    c.type_ = settled
+            updated = updated.push(c)
+        updated
 
     me settle_passed_lambdas_v1(scan: LambdaVarScanV1, reassigned: [i64]):
         """`val g = \\s: ..` passed to `fn ap<T>(f: fn(T) -> T, v: T)`: the other

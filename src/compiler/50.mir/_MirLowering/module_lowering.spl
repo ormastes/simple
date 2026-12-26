@@ -5256,30 +5256,49 @@ impl MirLowering:
 
     me hir_const_is_function_slot(const_: HirConst) -> bool:
         """True for a module-level `var` whose initializer NAMES a top-level
-        function -- a function-pointer slot (`var cleanup: fn() =
-        default_cleanup`).
+        function or is a lambda -- a function-pointer/closure slot
+        (`var cleanup: fn() = default_cleanup` or `var G: fn(i64) -> i64 = \\k: 0`).
 
         Such a binding is not a compile-time constant and `const_.type_.kind`
-        arrives as `Any` (the `fn()` annotation does not survive HIR
-        lowering), so `runtime_module_initializer_supported`'s type-driven
-        fallback rejects it and it used to get NO static slot at all: the
-        assignment in another function was dropped and every call through the
-        slot was bound DIRECTLY at lowering time. Bug
-        module_global_fn_pointer_lowered_as_direct_call_2026-08-21.
+        may arrive as `Any` or `Function`, so `runtime_module_initializer_supported`'s
+        type-driven fallback rejects it and it used to get NO static slot at all:
+        the assignment in another function stopped with "assignment target has no
+        local binding" or calls were bound directly. Bugs:
+        module_global_fn_pointer_lowered_as_direct_call_2026-08-21,
+        module_variable_with_lambda_initializer_cannot_be_assigned_native_2026-12-24.
         """
         if not const_.is_mutable:
             return false
         match const_.value.kind:
             case NamedVar(symbol, name): self.is_known_top_level_function(name, symbol)
+            case Lambda(_, _, _):
+                val declared_fn = self.lambda_variable_type_v1(const_.symbol.id, Some(const_.type_))
+                if val fn_ty = declared_fn:
+                    match fn_ty.kind:
+                        case HirTypeKind.Function(_, _, _): return true
+                        case _: ()
+                not self.lambda_words_are_no_integers_v1(const_.value, false)
             case _: false
 
     me lower_module_initializer_v1(const_: HirConst, module_name_raw: text) -> MirStatic?:
         """Evaluate one module initializer in the current function and store it;
         returns its storage, or None for a Unit value."""
+        # Recover a HIR-settled function type on a mutable module lambda when
+        # const_.type_ still carries Infer/Error/Any, without stripping Optional.
+        var init_declared = const_.type_
+        match const_.type_.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                if val sym_info = self.symbols.get_symbol_raw(const_.symbol.id):
+                    if val sym_ty = sym_info.type_:
+                        match sym_ty.kind:
+                            case HirTypeKind.Function(_, _, _):
+                                init_declared = sym_ty
+                            case _: ()
+            case _: ()
         # A typed trait val (`val t: Tag = Alpha(..)`) converts here
         # exactly as an in-function typed let does (lower_let_stmt); a
         # no-op for every non-trait declared type.
-        var value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, const_.type_), const_.type_), const_.value.kind, const_.type_, const_.value.span)
+        var value = self.coerce_native_trait_assignment(self.lower_outside_body_v1(self.list_slot_value_v1(const_.value, init_declared), init_declared), const_.value.kind, init_declared, const_.value.span)
         # `val OLD = list`: a list and a record are values, as in a function.
         if mir_expr_kind_may_alias_place(const_.value.kind):
             if val record_copy = self.maybe_copy_struct_value(value, self.struct_value_syms.get(value.id), true):
