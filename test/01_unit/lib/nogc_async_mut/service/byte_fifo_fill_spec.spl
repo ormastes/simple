@@ -1,0 +1,43 @@
+"""
+## Purpose and audience
+Purpose: Prove that a byte queue of any size starts whole, zero and packed, and is not filled byte by byte.
+Audience: maintainers of std.nogc_async_mut.service.
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+
+fn filled_by_push(size: i64) -> [u8]:
+    var out: [u8] = []
+    while out.len() < size:
+        out.push(0u8)
+    out
+
+describe "ByteFifo.with_capacity":
+    it "has exactly the asked size, all zero, around every block boundary":
+        for size in [1, 2, 1023, 1024, 1025, 2047, 2048, 2049, 5000]:
+            val queue = ByteFifo.with_capacity(size)
+            expect(queue.capacity()).to_equal(size)
+            expect(queue.buf == filled_by_push(size)).to_equal(true)
+            expect(queue.len()).to_equal(0)
+        expect(ByteFifo.with_capacity(0).capacity()).to_equal(1)
+
+    it "keeps two queues apart":
+        val one = ByteFifo.with_capacity(3000)
+        val two = ByteFifo.with_capacity(3000)
+        expect(one.append(filled_by_push(2999))).to_equal(true)
+        expect(one.append([7u8])).to_equal(true)
+        expect(two.buf[2999]).to_equal(0u8)
+        expect(one.take(3000)[2999]).to_equal(7u8)
+
+    it "costs less than a quarter of a push per byte":
+        # Both are measured here, so a busy host slows both.
+        val start = time_now_nanos()
+        val pushed = filled_by_push(131072)
+        val middle = time_now_nanos()
+        val queue = ByteFifo.with_capacity(131072)
+        val end = time_now_nanos()
+        expect(queue.capacity()).to_equal(pushed.len())
+        expect((end - middle) * 4 < middle - start).to_equal(true)
