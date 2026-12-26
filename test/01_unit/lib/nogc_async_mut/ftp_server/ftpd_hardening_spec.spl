@@ -1,0 +1,145 @@
+"""
+## Purpose and audience
+Purpose: Prove ftpd PR 1 hardening: sessions_hold memory budget, volatile fifo_wipe, password copy zeroization, and ABOR ordering when a held transfer starts from a timer or child event.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.ftp.data_channel.{fifo_wipe}
+use std.nogc_async_mut.ftp.server.{ftpd_limits_default, ftpd_pump}
+use std.nogc_async_mut.net_service.program.{svc_program_lifecycle}
+use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client, shared_conn}
+
+fn nonzero_count(bytes: [u8]) -> i64:
+    var n = 0
+    var i = 0
+    while i < bytes.len():
+        if bytes[i] != 0u8:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "ftpd hardening":
+    it "wires a non-zero sessions_hold memory budget into the pump":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        val limits = ftpd_limits_default()
+        val pump = ftpd_pump(shared, limits, svc_program_lifecycle("ftpd", limits))
+        # Buffer payload alone is 22143 B (FtpConn + FtpChannel ByteFifos).
+        expect(pump.session_bytes >= 32768).to_equal(true)
+        val without_sessions = limits.max_connections * (limits.max_send_queue_bytes + 2 * 65536) + 67108864
+        expect(pump.reclaim.budget_bytes).to_equal(without_sessions + limits.max_connections * pump.session_bytes)
+
+    it "fifo_wipe zeroes live and previously discarded capacity in place":
+        val fifo = ByteFifo.with_capacity(64)
+        fifo.append(text_to_bytes("super-secret-password"))
+        fifo.discard(6)
+        # Plant a non-zero byte past the live range to confirm full-capacity wipe.
+        fifo.buf[40] = 99u8
+        fifo_wipe(fifo)
+        expect(fifo.len()).to_equal(0)
+        expect(fifo.head).to_equal(0)
+        expect(nonzero_count(fifo.buf)).to_equal(0)
+
+    it "wipes FtpConn password and input buffers after synchronous login accepted":
+        val sc = shared_conn(fake_shared(FakeWorld.new(), false))
+        val on_bytes = sc.session.on_bytes
+        on_bytes("USER alice\r\nPASS pw-alice\r\n".bytes(), 1000000)
+        expect(sc.conn.authed).to_equal(true)
+        expect(nonzero_count(sc.conn.password.buf)).to_equal(0)
+        expect(nonzero_count(sc.conn.input.buf)).to_equal(0)
+
+    it "wipes FtpConn password and input buffers when login is refused":
+        val sc = shared_conn(fake_shared(FakeWorld.new(), false))
+        val on_bytes = sc.session.on_bytes
+        on_bytes("USER alice\r\nPASS wrong-secret-pass\r\n".bytes(), 1000000)
+        expect(sc.conn.authed).to_equal(false)
+        expect(nonzero_count(sc.conn.password.buf)).to_equal(0)
+        expect(nonzero_count(sc.conn.input.buf)).to_equal(0)
+
+    it "wipes FtpConn password buffer when address is locked and reports verified zero":
+        val shared = fake_shared(FakeWorld.new(), false)
+        for i in 0..10:
+            shared.throttle.record("127.0.0.1", "x{i}", false, 1000000)
+        val sc = shared_conn(shared)
+        val on_bytes = sc.session.on_bytes
+        on_bytes("USER alice\r\nPASS locked-secret\r\n".bytes(), 1000000)
+        expect(nonzero_count(sc.conn.password.buf)).to_equal(0)
+        expect(nonzero_count(sc.conn.input.buf)).to_equal(0)
+        var scratch = text_to_bytes("verify-volatile-wipe")
+        val report = secure_zero_u8_slots(scratch)
+        expect(report.verified()).to_equal(true)
+        expect(nonzero_count(scratch)).to_equal(0)
+
+    it "aborts a held STOR immediately when it starts from a burst timer with ABOR waiting":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.passive()
+        var burst = ""
+        for i in 0..16:
+            burst = burst + "NOOP\r\n"
+        burst = burst + "STOR held.txt\r\nABOR\r\n"
+        val first = client.raw(burst)
+        # 16 NOOPs used the event budget; STOR has not started yet.
+        expect(first.contains("150 ")).to_equal(false)
+        val after = client.tick(1)
+        expect(after).to_contain("150 ")
+        expect(after).to_contain("426 ")
+        expect(after).to_contain("226 ")
+        val pos_426 = after.index_of("426 ") ?? -1
+        val pos_226 = after.index_of("226 ") ?? -1
+        expect(pos_426 >= 0 and pos_226 > pos_426).to_equal(true)
+        expect(world.find("/held.txt")).to_equal(-1)
+
+    it "aborts a STOR immediately when it starts from Listening child event with ABOR waiting":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        val pre = client.raw("PASV\r\nSTOR held_listen.txt\r\nABOR\r\n")
+        expect(pre.contains("150 ")).to_equal(false)
+        val after = client.child(SvcChildPhase.Listening, "127.0.0.1:50001", "")
+        expect(after).to_contain("227 ")
+        expect(after).to_contain("150 ")
+        expect(after).to_contain("426 ")
+        expect(after).to_contain("226 ")
+        expect(world.find("/held_listen.txt")).to_equal(-1)
+
+    it "aborts chained held STOR+ABOR pairs started from Listening child event":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, true), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.raw("PASV\r\nSTOR first.txt\r\nABOR\r\nPORT 127,0,0,1,200,10\r\nSTOR second.txt\r\nABOR\r\n")
+        val after = client.child(SvcChildPhase.Listening, "127.0.0.1:50001", "")
+        expect(after.split("426 ").len()).to_equal(3)
+        expect(after.split("226 ").len()).to_equal(3)
+        expect(world.find("/first.txt")).to_equal(-1)
+        expect(world.find("/second.txt")).to_equal(-1)
+
+    it "does not publish a STOR in WAIT_LAST_LOOK if ABOR is waiting in input":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.passive()
+        expect(client.say("STOR last_look.txt").slice(0, 3)).to_equal("150")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("payload")
+        val on_close = client.data.on_close
+        on_close("peer_closed", client.now)
+        client.child(SvcChildPhase.Closed, "", "peer_closed")
+        # Simulate ABOR already sitting in input when WAIT_PUBLISH -> WAIT_LAST_LOOK fires.
+        client.conn.input.append(text_to_bytes("ABOR\r\n"))
+        val after = client.tick(100)
+        val final_out = if after.contains("426 "): after else: client.tick(0)
+        expect(final_out).to_contain("426 ")
+        expect(world.find("/last_look.txt")).to_equal(-1)
