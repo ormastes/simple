@@ -7,6 +7,7 @@ use std.common.animation.timing.{TimingFunction, evaluate_timing, cubic_bezier_a
 use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{
     TransformPart, interpolate_transform_parts, transform_parts_text
 }
+use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{WebAnimTransition}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 
 val MAX_ACTIVE_STYLE_ANIMATIONS: i32 = 1024
@@ -33,6 +34,11 @@ class BrowserCssAnimationInstance:
     iteration_count: f64
     # `animation-name`, reported as AnimationEvent.animationName.
     name: text = ""
+    # Position in the element's `animation-name` list.
+    list_index: i64 = 0
+    # One running CSS transition; the entry then only drives the renderer's
+    # overlay and belongs to no `animation-name`. Empty for an animation.
+    transition: [WebAnimTransition] = []
     # element.animate() animation. It is listed after the target's CSS animation
     # (at most one per element: target keys are tree paths, unique per
     # element), and carries here what CSS animations read from the style.
@@ -59,7 +65,7 @@ pub fn browser_css_animation_total_ms(inst: BrowserCssAnimationInstance) -> i64:
 pub fn browser_css_animation_end_mono_ms(inst: BrowserCssAnimationInstance, epoch_ms: i64) -> i64:
     if inst.script:
         return if inst.due_ms >= 0: epoch_ms + inst.due_ms else: -1
-    if inst.paused or inst.duration_ms <= 0:
+    if inst.transition.len() > 0 or inst.paused or inst.duration_ms <= 0:
         return -1
     val total_ms = browser_css_animation_total_ms(inst)
     if total_ms < 0:
@@ -136,7 +142,7 @@ pub fn browser_css_animation_event_step(
     var aligned = true
     var prev_by_key: Dict<text, i64> = {}
     for inst in instances:
-        if inst.script or inst.name == "" or inst.duration_ms <= 0:
+        if inst.script or inst.transition.len() > 0 or inst.name == "" or inst.duration_ms <= 0:
             continue
         val j = next_tracks.len()
         var prev_index: i64 = -1

@@ -1,0 +1,177 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_interaction_state.spl
+"""
+## Purpose and audience
+The interaction state of a live page: what restyles, what costs nothing, and
+that a hover change starts transitions. Readers: maintainers of the session
+and of hosts that feed it input.
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserRenderSnapshot}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom.{be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{SimpleWebFocusOrigin}
+use std.js.types.js_types.{JsValue}
+
+fn it_open(css: text, body: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", "<style>" + css + "</style>" + body):
+        fail("page did not load: {e}")
+    session
+
+fn it_eval(mut session: BrowserSession, script: text) -> text:
+    match session.eval_script(script):
+        Ok(JsValue.String(s)): s
+        Ok(JsValue.Number(n)): "{n}"
+        Ok(_): "[other]"
+        Err(e): "Error: {e}"
+
+# "" = no element.
+fn it_route(session: BrowserSession, id: text) -> DomNodeRoute?:
+    if val Some(node) = be_dom_find_by_id(session.current_dom, id):
+        return Some(DomNodeRoute(generation: session.document_generation(), node_id: node.node_id))
+    None
+
+fn it_origin(keyboard: bool) -> SimpleWebFocusOrigin:
+    if keyboard:
+        return SimpleWebFocusOrigin.Keyboard
+    SimpleWebFocusOrigin.Pointer
+
+# One input event as a host sends it: one shared style-change pair, opened
+# only when a style can change.
+fn it_input(mut session: BrowserSession, hovered: text, pressed: text, focused: text, keyboard: bool) -> bool:
+    val h = it_route(session, hovered)
+    val p = it_route(session, pressed)
+    val f = it_route(session, focused)
+    if not session.interaction_state_would_restyle(h, p, f, it_origin(keyboard)):
+        return session.set_interaction_state(h, p, f, it_origin(keyboard))
+    session.begin_style_state_change()
+    val restyled = session.set_interaction_state(h, p, f, it_origin(keyboard))
+    session.finish_style_state_change()
+    restyled
+
+fn it_opacity(mut session: BrowserSession, id: text) -> text:
+    it_eval(session, "getComputedStyle(document.getElementById('" + id + "')).opacity")
+
+val IT_BUTTON = "<div id=w><button id=b class=btn><span id=s>go</span></button><p id=p>x</p></div>"
+
+# The body is an argument: rc.71 native code joins a module-level text inside an
+# `it` block as a number.
+fn it_page(css: text, body: text) -> text:
+    "<style>" + css + "</style>" + body
+
+val IT_FADE = ".btn\{opacity:0;transition:opacity 200ms linear} .btn:hover\{opacity:1}"
+
+describe "interaction state and computed style":
+    it "applies and withdraws every state":
+        var s = it_open(".btn\{opacity:0.1} .btn:focus\{opacity:0.2} .btn:focus-visible\{opacity:0.3} .btn:hover\{opacity:0.4} .btn:active\{opacity:0.5} #w:focus-within p\{opacity:0.6}", IT_BUTTON)
+        expect(it_opacity(s, "b")).to_equal("0.1")
+        expect(it_input(s, "s", "", "", false)).to_equal(true)
+        expect(it_opacity(s, "b")).to_equal("0.4")
+        expect(it_input(s, "s", "s", "", false)).to_equal(true)
+        expect(it_opacity(s, "b")).to_equal("0.5")
+        expect(it_input(s, "", "", "b", false)).to_equal(true)
+        expect(it_opacity(s, "b") + " " + it_opacity(s, "p")).to_equal("0.2 0.6")
+        expect(it_input(s, "", "", "b", true)).to_equal(true)
+        expect(it_opacity(s, "b")).to_equal("0.3")
+        expect(it_input(s, "", "", "", false)).to_equal(true)
+        expect(it_opacity(s, "b") + " " + it_opacity(s, "p")).to_equal("0.1 1")
+
+    it "leaves nothing in the document that script could read":
+        var s = it_open(".btn:hover\{opacity:0.4}", IT_BUTTON)
+        val before = it_eval(s, "document.body.innerHTML")
+        val _ = it_input(s, "s", "s", "b", true)
+        expect(it_eval(s, "document.body.innerHTML")).to_equal(before)
+
+    it "follows the element when siblings are inserted before it":
+        var s = it_open(".btn\{opacity:0.1} .btn:hover\{opacity:0.4}", IT_BUTTON)
+        val _ = it_input(s, "b", "", "", false)
+        val _1 = it_eval(s, "var n=document.createElement('i'); var w=document.getElementById('w'); w.insertBefore(n, w.firstChild); 'x'")
+        expect(it_opacity(s, "b")).to_equal("0.4")
+
+    it "ends with the document":
+        var s = it_open(".btn\{opacity:0.1} .btn:hover\{opacity:0.4}", IT_BUTTON)
+        val _ = it_input(s, "b", "", "", false)
+        if val Err(e) = s.open_html("https://fx.test/2.html", it_page(".btn\{opacity:0.1} .btn:hover\{opacity:0.4}", IT_BUTTON)):
+            fail("page did not load: {e}")
+        expect(s.interaction_hovered.is_none()).to_equal(true)
+        expect(it_opacity(s, "b")).to_equal("0.1")
+
+describe "cost of a pointer move":
+    it "restyles nothing inside the same element":
+        var s = it_open(".btn:hover\{opacity:0.4}", IT_BUTTON)
+        expect(it_input(s, "b", "", "", false)).to_equal(true)
+        val revision = s.style_revision
+        for _ in 0..50:
+            expect(it_input(s, "b", "", "", false)).to_equal(false)
+        expect(s.interaction_restyle_count).to_equal(1)
+        expect(s.style_revision).to_equal(revision)
+
+    it "restyles nothing between elements no rule can tell apart":
+        var s = it_open(".btn:hover\{opacity:0.4}", IT_BUTTON)
+        expect(it_input(s, "p", "", "", false)).to_equal(false)
+        expect(it_input(s, "w", "", "", false)).to_equal(false)
+        expect(it_input(s, "b", "", "", false)).to_equal(true)
+        # From the button into its label: the button stays hovered.
+        expect(it_input(s, "s", "", "", false)).to_equal(false)
+        expect(s.interaction_restyle_count).to_equal(1)
+
+    it "restyles nothing on a page without state rules":
+        var s = it_open(".btn\{opacity:0.4}", IT_BUTTON)
+        val revision = s.style_revision
+        for id in ["b", "s", "p", "w", ""]:
+            expect(it_input(s, id, id, id, true)).to_equal(false)
+        expect(s.style_revision).to_equal(revision)
+
+    it "serves a new document text to a renderer only after a restyle":
+        var s = it_open(".btn:hover\{opacity:0.4}", IT_BUTTON)
+        val first = s.render_revisions()
+        val _ = it_input(s, "p", "", "", false)
+        val quiet = s.render_snapshot_since(first.document_revision, first.style_revision, first.resource_revision)
+        expect(quiet.document_html.is_none()).to_equal(true)
+        val _1 = it_input(s, "b", "", "", false)
+        val changed = s.render_snapshot_since(first.document_revision, first.style_revision, first.resource_revision)
+        expect(changed.document_html.is_some()).to_equal(true)
+        expect(changed.revisions.document_revision).to_equal(first.document_revision)
+        if val Some(state) = changed.interaction:
+            expect(state.hovered_key).to_equal("path:0/0")
+        else:
+            fail("the snapshot carries no interaction state")
+
+describe "transitions started by a state change":
+    it "run in and reverse out":
+        var s = it_open(IT_FADE, IT_BUTTON)
+        val _ = it_input(s, "b", "", "", false)
+        expect(s.css_transitions.len()).to_equal(1)
+        val _1 = s.advance_time(100)
+        expect(it_opacity(s, "b")).to_equal("0.5")
+        val _2 = it_input(s, "", "", "", false)
+        val _3 = s.advance_time(150)
+        expect(it_opacity(s, "b")).to_equal("0.25")
+        val _4 = s.advance_time(200)
+        expect(it_opacity(s, "b")).to_equal("0")
+
+    it "start also when script reads the layout before the next frame":
+        var s = it_open(IT_FADE, IT_BUTTON)
+        val _ = it_input(s, "b", "", "", false)
+        expect(it_eval(s, "'' + document.getElementById('b').offsetWidth").len() > 0).to_equal(true)
+        expect(it_opacity(s, "b")).to_equal("0")
+        val _1 = s.advance_time(100)
+        expect(it_opacity(s, "b")).to_equal("0.5")
+
+    it "start also when script read the layout before the state change":
+        var s = it_open(IT_FADE, IT_BUTTON)
+        expect(it_opacity(s, "b")).to_equal("0")
+        val _ = it_input(s, "b", "", "", false)
+        val _1 = s.advance_time(100)
+        expect(it_opacity(s, "b")).to_equal("0.5")
+
+    it "are not started by a move inside the element":
+        var s = it_open(IT_FADE, IT_BUTTON)
+        val _ = it_input(s, "b", "", "", false)
+        val _1 = s.advance_time(200)
+        val _2 = it_input(s, "s", "", "", false)
+        expect(s.css_transitions.len()).to_equal(0)
+        expect(it_opacity(s, "b")).to_equal("1")
