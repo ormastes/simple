@@ -1,6 +1,6 @@
 # An optional value goes into a plain place without a report
 
-Status: OPEN (P1). Decision 34 of 2026-12-24: `T?` is not `T`. A value declared optional is opened where it is used as a
+Status: VERIFICATION_PENDING (P1). Decision 34 of 2026-12-24: `T?` is not `T`. A value declared optional is opened where it is used as a
 plain one (`if val`, `??`, `.unwrap()`, a presence guard); everything else is an error.
 
 ## What the self-hosted checker does (46 small programs, both profiles, 2026-12-24)
@@ -49,6 +49,6 @@ a value whose type inference does not know, and the second and later such branch
 
 ## Steps
 
-1. Count, repair the places, then the error. The warning is written; there is no number yet.
-2. A guarded value that is handed on must arrive opened, in the native lanes and both interpreters. Not run here.
-3. Seed: bindings, fields, elements and scalar assignment. The seed reads such a value as garbage without a report.
+1. Count, repair the places, then the error. **Implemented on 2026-12-26 (Lane C46-OPT, `dc5880b9fa`)**: Phase 3b `stage3-b.log` census found 5 sites across 3 files (`expression_components.spl:823` diverging `?? return None` false positive, `driver_aot_native_output.spl:1871` unannotated copy of narrowed optional false positive, and 3 `rt_tuple_get` sites in `module_callable_types.spl`). All 5 are fixed, default-build coverage gaps (module constants, disagreeing `if`/`match` branches, imported record named fields, multi-entry `DictLit`, `ArrayRepeat`, named method arguments) are closed, and `[W-OPTION-INTO-PLAIN]` is promoted to `error[E1003] [E-OPTION-INTO-PLAIN]` in default builds, Advisory/Warn/Deny typecheck, and `simple check` (with a `SIMPLE_BOOTSTRAP=1` counted-warning fallback until full Stage-2/P4 bootstrap confirms zero closure hits).
+2. A guarded value that is handed on must arrive opened, in the native lanes and both interpreters. Pending P4 verification.
+3. Seed: bindings, fields, elements and scalar assignment. Pending seed parity.

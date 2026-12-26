@@ -113,11 +113,13 @@ pub fn simple_semantic_check_source(source: text, path: text) -> SimpleSemanticC
     if diagnostics.len() == 0:
         var inference = HmInferContext.with_builtins()
         inference.infer_module(hir)
+        var err_idx = 0
         for error in inference.errors:
             val diagnostic = check_inference_diagnostic(path, error, inference.symbol_names)
             val diagnostic_text = check_diagnostic_text(diagnostic)
             if diagnostic.message.contains("[W-TYPE-MIXED-SIGN]") or diagnostic.message.contains("warning[SPL-PAT-001]"):
                 warnings.push("{path}:{diagnostic.line}:{diagnostic.column}: warning: {diagnostic.message}")
+                err_idx = err_idx + 1
                 continue
             # Decision 20. A crossing of two number types was the generic
             # mismatch before and stays an error of an explicit check; only
@@ -125,18 +127,41 @@ pub fn simple_semantic_check_source(source: text, path: text) -> SimpleSemanticC
             # insert) is a warning here, as every kind is in a default build.
             if diagnostic_text.contains("[W-TYPE-ARRAY-ELEM] (element)") or diagnostic_text.contains("[W-RESULT-COALESCE]"):
                 warnings.push(diagnostic_text)
+                err_idx = err_idx + 1
                 continue
             # Decision 32: the same split; an index with an optional key was
             # the generic mismatch before.
             if diagnostic_text.contains("[W-DICT-OPTIONAL-KEY]") and not diagnostic_text.contains("[W-DICT-OPTIONAL-KEY] (index)"):
                 warnings.push(diagnostic_text)
+                err_idx = err_idx + 1
                 continue
-            # Decisions 34 and 51: these stand beside the mismatch, if there is one.
+            # Decisions 34 and 51: remaining warning-stage rules stand beside the mismatch.
             if diagnostic_text.contains("[W-OPTION-INTO-PLAIN]") or diagnostic_text.contains("[W-SOME-OF-OPTIONAL]") or diagnostic_text.contains("[W-OPTION-OPERAND]") or diagnostic_text.contains("[W-RETURN-TYPE]") or diagnostic_text.contains("[W-MATCH-OPT-NO-EMPTY]"):
                 warnings.push(diagnostic_text)
+                err_idx = err_idx + 1
                 continue
+            # Decision 34 error stage: skip duplicate [E-OPTION-INTO-PLAIN] when
+            # another non-warning diagnostic already covers the exact same span.
+            if diagnostic.message.contains("[E-OPTION-INTO-PLAIN]"):
+                val target_span = error.span()
+                var has_same_span_error = false
+                var other_idx = 0
+                while other_idx < inference.errors.len():
+                    if other_idx != err_idx:
+                        val other_err = inference.errors[other_idx]
+                        val other_msg = other_err.message()
+                        if not other_msg.contains("[E-OPTION-INTO-PLAIN]") and not other_msg.contains("[W-") and not other_msg.contains("warning["):
+                            val ospan = other_err.span()
+                            if ospan.line == target_span.line and ospan.col == target_span.col and ospan.start == target_span.start and ospan.end == target_span.end:
+                                has_same_span_error = true
+                                break
+                    other_idx = other_idx + 1
+                if has_same_span_error:
+                    err_idx = err_idx + 1
+                    continue
             diagnostic_records.push(diagnostic)
             diagnostics.push(diagnostic_text)
+            err_idx = err_idx + 1
 
         val (_, resolution_errors) = resolve_methods(hir)
         for error in resolution_errors:
