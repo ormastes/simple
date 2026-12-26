@@ -1583,7 +1583,7 @@ impl Lowerer {
 
     /// Like `static_call_return_type_name`, also reports return wrappers.
     /// Wrapped returns contribute a name only, never a bare payload TypeId.
-    fn static_call_return_type_name_parts(&self, init: &Expr) -> Option<(String, bool)> {
+    pub(super) fn static_call_return_type_name_parts(&self, init: &Expr) -> Option<(String, bool)> {
         let (type_name, method) = match init {
             Expr::Call { callee, .. } => match callee.as_ref() {
                 Expr::Path(segments) if segments.len() == 2 => (segments[0].clone(), segments[1].clone()),

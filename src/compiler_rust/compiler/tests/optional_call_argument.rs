@@ -362,3 +362,99 @@ fn safe(x: Input) -> i64:
     let ast = Parser::new(good_source).parse().expect("parse");
     hir::lower(&ast).expect("guarded scalar optional must be accepted");
 }
+
+fn lower_cross_module_coalesce(main_src: &str) -> Result<(), String> {
+    use simple_compiler::hir::Lowerer;
+    use simple_compiler::module_resolver::ModuleResolver;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create src dir");
+
+    let table_src = r#"
+struct Table:
+    rows: Dict<text, i64>
+    order: [text]
+
+    static fn empty() -> Table:
+        Table(rows: {}, order: [])
+"#;
+    let context_src = r#"
+use table.{Table}
+
+struct Context:
+    table: Table?
+
+fn row_count(label: text, table: Table) -> i64:
+    table.order.len()
+"#;
+    std::fs::write(src.join("table.spl"), table_src).expect("write table.spl");
+    std::fs::write(src.join("context.spl"), context_src).expect("write context.spl");
+    let main_path = src.join("main.spl");
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let ast = Parser::new(main_src).parse().expect("parse main");
+    let mut lowerer = Lowerer::with_module_resolver(ModuleResolver::new(root, src), main_path);
+    lowerer.set_strict_mode(false);
+    lowerer.lower_module(&ast).map(|_| ()).map_err(|e| e.to_string())
+}
+
+// doc/08_tracking/bug/db/seed_coalesce_local_optional_type_context_2026-12-23.sdn
+// doc/08_tracking/bug/db/seed_coalesce_static_default_stays_optional_2026-12-23.sdn
+#[test]
+fn cross_module_coalesce_static_default_to_required_argument_is_accepted() {
+    let main_src = r#"
+use context.{Context, row_count}
+use table.{Table}
+
+fn total(ctx: Context) -> i64:
+    val surfaces = ctx.table ?? Table.empty()
+    row_count("rows", surfaces)
+"#;
+    lower_cross_module_coalesce(main_src)
+        .unwrap_or_else(|e| panic!("cross-module `??` static default must be non-optional: {e}"));
+}
+
+#[test]
+fn cross_module_coalesce_optional_default_to_required_argument_is_rejected() {
+    let main_src = r#"
+use context.{Context, row_count}
+use table.{Table}
+
+fn total(ctx: Context, other: Context) -> i64:
+    val surfaces = ctx.table ?? other.table
+    row_count("rows", surfaces)
+"#;
+    let err = lower_cross_module_coalesce(main_src)
+        .expect_err("optional fallback can still be absent");
+    assert!(
+        err.contains("E1003")
+            && err.contains("E-OPTION-ARG")
+            && err.contains("argument 2 of `row_count` expected `Table`, found `Table?`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn cross_module_coalesce_optional_default_to_duplicate_typeid_local_callee_is_rejected() {
+    let main_src = r#"
+use context.{Context, row_count}
+use table.{Table}
+
+fn local_take(table: Table) -> i64:
+    table.order.len()
+
+fn total(ctx: Context, other: Context) -> i64:
+    val surfaces = ctx.table ?? other.table
+    local_take(surfaces)
+"#;
+    let err = lower_cross_module_coalesce(main_src)
+        .expect_err("optional fallback must be rejected even when callee has a duplicate TypeId");
+    assert!(
+        err.contains("E1003")
+            && err.contains("E-OPTION-ARG")
+            && err.contains("argument 1 of `local_take` expected `Table`, found `Table?`"),
+        "{err}"
+    );
+}
