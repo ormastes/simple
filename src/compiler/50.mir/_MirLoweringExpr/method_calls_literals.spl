@@ -3525,7 +3525,38 @@ impl MirLowering:
         self.builder = b
         dead_value
 
-    me lower_runtime_array_slice(receiver_local: LocalId, args: [HirCallArg]) -> LocalId:
+    me emit_inclusive_slice_end(end_local: LocalId) -> LocalId:
+        # Convert an inclusive slice end `e` to the exclusive end passed to
+        # rt_slice. `-1` maps to i64::MAX (clamped to len) so `a[1..=-1]`
+        # includes the last element instead of becoming `a[1..0]`; i64::MAX
+        # stays saturated instead of overflowing.
+        var b = self.builder
+        val end_i64 = b.emit_cast(mir_operand_copy(end_local), MirType.i64())
+        val neg_one = b.emit_const_int(-1)
+        val max_i64 = b.emit_const_int(9223372036854775807)
+        val is_neg_one = b.emit_binop(MirBinOp.Eq, mir_operand_copy(end_i64), mir_operand_copy(neg_one), MirType.bool())
+        val result = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val check_max_block = b.new_block(Some("slice_incl_check_max"))
+        val max_block = b.new_block(Some("slice_incl_max"))
+        val add_block = b.new_block(Some("slice_incl_add"))
+        val join_block = b.new_block(Some("slice_incl_join"))
+        b.terminate_if(mir_operand_copy(is_neg_one), max_block, check_max_block)
+        b.switch_to_block(check_max_block)
+        val is_max = b.emit_binop(MirBinOp.Eq, mir_operand_copy(end_i64), mir_operand_copy(max_i64), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_max), max_block, add_block)
+        b.switch_to_block(max_block)
+        b.emit_copy(result, max_i64)
+        b.terminate_goto(join_block)
+        b.switch_to_block(add_block)
+        val one = b.emit_const_int(1)
+        val plus_one = b.emit_binop(MirBinOp.Add, mir_operand_copy(end_i64), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(result, plus_one)
+        b.terminate_goto(join_block)
+        b.switch_to_block(join_block)
+        self.builder = b
+        result
+
+    me lower_runtime_array_slice(receiver_local: LocalId, args: [HirCallArg], inclusive: bool = false) -> LocalId:
         # local_is_runtime_array also accepts a bare MIR Array/Slice type,
         # including GPU/fixed-storage forms. Only producer-owned runtime
         # metadata proves the handle/header ABI required by rt_slice.
@@ -3544,12 +3575,87 @@ impl MirLowering:
             end_local = self.lower_expr(args[1].value)
             if not self.array_slice_bound_is_integer(args[1].value, end_local):
                 return self.reject_runtime_array_slice("array slice bound must be an integer", Some(args[1].value.span))
+            if inclusive:
+                end_local = self.emit_inclusive_slice_end(end_local)
         else:
             var b_len = self.builder
             end_local = b_len.emit_call_value(self.rt_array_len_operand(),
                 [mir_operand_copy(receiver_local)], MirType.i64())
             self.builder = b_len
         self.emit_runtime_array_slice_bounds(receiver_local, start_local, end_local)
+
+    me lower_runtime_array_skip(receiver_local: LocalId, args: [HirCallArg]) -> LocalId:
+        if not self.runtime_array_locals.contains(receiver_local.id):
+            return self.reject_runtime_array_slice("array skip requires a proven runtime array handle", None)
+        if args.len() != 1:
+            return self.reject_runtime_array_slice("array skip requires one integer count", None)
+        val raw_count = self.lower_expr(args[0].value)
+        if not self.array_slice_bound_is_integer(args[0].value, raw_count):
+            return self.reject_runtime_array_slice("array skip count must be an integer", Some(args[0].value.span))
+
+        val count_type = self.local_mir_type_of(raw_count)
+        var is_unsigned = false
+        var has_integer_storage = false
+        if val count_mir_type = count_type:
+            match count_mir_type.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64:
+                    is_unsigned = true
+                    has_integer_storage = true
+                case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64:
+                    has_integer_storage = true
+                case _: ()
+        if not has_integer_storage:
+            return self.reject_runtime_array_slice("array skip count requires a concrete integer type", Some(args[0].value.span))
+
+        if is_unsigned:
+            # Clamp unsigned counts against len before converting to rt_slice's
+            # signed i64 ABI so U64_MAX becomes an empty slice, not from-end.
+            var b = self.builder
+            val array_len = b.emit_call_value(self.rt_array_len_operand(),
+                [mir_operand_copy(receiver_local)], MirType.i64())
+            val count_u64 = b.emit_cast(mir_operand_copy(raw_count), MirType(kind: MirTypeKind.U64))
+            val len_u64 = b.emit_cast(mir_operand_copy(array_len), MirType(kind: MirTypeKind.U64))
+            val too_large = b.emit_binop(MirBinOp.Gt,
+                mir_operand_copy(count_u64), mir_operand_copy(len_u64), MirType.bool())
+            val bounded = b.new_local(None, MirType(kind: MirTypeKind.U64), LocalKind.Var)
+            val clamp_block = b.new_block(Some("array_skip_unsigned_clamp"))
+            val keep_block = b.new_block(Some("array_skip_unsigned_keep"))
+            val join_block = b.new_block(Some("array_skip_unsigned_join"))
+            b.terminate_if(mir_operand_copy(too_large), clamp_block, keep_block)
+            b.switch_to_block(clamp_block)
+            b.emit_copy(bounded, len_u64)
+            b.terminate_goto(join_block)
+            b.switch_to_block(keep_block)
+            b.emit_copy(bounded, count_u64)
+            b.terminate_goto(join_block)
+            b.switch_to_block(join_block)
+            val start_local = b.emit_cast(mir_operand_copy(bounded), MirType.i64())
+            self.builder = b
+            return self.emit_runtime_array_slice_bounds(receiver_local, start_local, array_len)
+        else:
+            # rt_slice treats negative start bounds as from-end; clamp signed
+            # negatives to 0 to match skip's saturating contract.
+            var b = self.builder
+            val array_len = b.emit_call_value(self.rt_array_len_operand(),
+                [mir_operand_copy(receiver_local)], MirType.i64())
+            val count_i64 = b.emit_cast(mir_operand_copy(raw_count), MirType.i64())
+            val zero = b.emit_const_int(0)
+            val negative = b.emit_binop(MirBinOp.Lt,
+                mir_operand_copy(count_i64), mir_operand_copy(zero), MirType.bool())
+            val bounded = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val clamp_block = b.new_block(Some("array_skip_signed_clamp"))
+            val keep_block = b.new_block(Some("array_skip_signed_keep"))
+            val join_block = b.new_block(Some("array_skip_signed_join"))
+            b.terminate_if(mir_operand_copy(negative), clamp_block, keep_block)
+            b.switch_to_block(clamp_block)
+            b.emit_copy(bounded, zero)
+            b.terminate_goto(join_block)
+            b.switch_to_block(keep_block)
+            b.emit_copy(bounded, count_i64)
+            b.terminate_goto(join_block)
+            b.switch_to_block(join_block)
+            self.builder = b
+            return self.emit_runtime_array_slice_bounds(receiver_local, bounded, array_len)
 
     me lower_runtime_array_take(receiver_local: LocalId, args: [HirCallArg]) -> LocalId:
         if not self.runtime_array_locals.contains(receiver_local.id):
@@ -3627,7 +3733,7 @@ impl MirLowering:
     me lower_text_codepoint_slice_v1(receiver_local: LocalId, args: [HirCallArg], span: Span) -> LocalId:
         self.lower_text_slice_v1(receiver_local, args, span, true)
 
-    me lower_text_slice_v1(receiver_local: LocalId, args: [HirCallArg], span: Span, bracket_slice: bool) -> LocalId:
+    me lower_text_slice_v1(receiver_local: LocalId, args: [HirCallArg], span: Span, bracket_slice: bool, inclusive: bool = false) -> LocalId:
         # Brackets count code points. Explicit slice/substring methods use
         # byte offsets. Both runtime entries preserve embedded NUL bytes.
         val runtime_symbol = if bracket_slice: "rt_slice" else: "rt_slice_text_bytes"
@@ -3636,6 +3742,8 @@ impl MirLowering:
         var end_local: LocalId = 0
         if args.len() == 2:
             end_local = self.lower_text_index_operand(args[1].value)
+            if inclusive:
+                end_local = self.emit_inclusive_slice_end(end_local)
         else:
             var b_end = self.builder
             end_local = b_end.emit_const_int(9223372036854775807)
@@ -5448,6 +5556,12 @@ impl MirLowering:
                 has_prelowered_method_receiver = true
             if self.runtime_array_locals.contains(prelowered_method_receiver.id):
                 return self.lower_runtime_array_take(prelowered_method_receiver, args)
+        if method == "skip" and resolution_is_unresolved and static_receiver_name == "":
+            if not has_prelowered_method_receiver:
+                prelowered_method_receiver = self.lower_expr(receiver)
+                has_prelowered_method_receiver = true
+            if self.runtime_array_locals.contains(prelowered_method_receiver.id):
+                return self.lower_runtime_array_skip(prelowered_method_receiver, args)
         var slice_recv_is_array = false
         if method == "substring" or method == "slice":
             if receiver.has_type_:
