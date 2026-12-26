@@ -4071,10 +4071,18 @@ fn try_compile_builtin_method_call<M: Module>(
         runtime_func,
         "rt_index_get" | "rt_get" | "rt_dict_remove" | "rt_collection_remove" | "rt_contains" | "rt_unwrap_or_value"
     );
-    let key_is_int = matches!(
+    let key_is_int_or_bool = matches!(
         ctx.vreg_types.get(args.first().unwrap_or(&receiver)).copied(),
         Some(
-            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
         )
     );
     let mut call_args = vec![receiver_val];
@@ -4082,17 +4090,14 @@ fn try_compile_builtin_method_call<M: Module>(
         let raw = get_vreg_or_default(ctx, builder, arg);
         let val = if runtime_func == "rt_collection_set" {
             super::methods::wrap_value(ctx, builder, *arg, raw)
-        } else if box_dict_key && arg_i == 0 && key_is_int {
+        } else if box_dict_key && arg_i == 0 && key_is_int_or_bool {
             // `raw << 3` shifts off the upper 3 bits and corrupts any i64
-            // outside [-2^60, 2^60 - 1]. `wrap_value` emits `rt_value_int`,
-            // allocating a heap Int object when needed and matching `rt_collection_set`.
-            super::methods::wrap_value(ctx, builder, *arg, raw)
-        } else if runtime_func == "rt_unwrap_or_value"
-            && arg_i == 0
-            && ctx.vreg_types.get(arg).copied() == Some(TypeId::BOOL)
-        {
-            // A bool default passed as the raw 0 or 1 is read as an integer: the
-            // absent case gave true for `false`.
+            // outside [-2^60, 2^60 - 1]. An unboxed bool arrives as raw 0/1,
+            // colliding with TAG_INT/TAG_HEAP in rt_contains, rt_dict_remove,
+            // rt_collection_remove, rt_index_get, rt_get, and
+            // rt_unwrap_or_value (where absent returned true for `false`).
+            // `wrap_value` emits `rt_value_int`/`rt_value_bool`, matching
+            // `rt_collection_set`.
             super::methods::wrap_value(ctx, builder, *arg, raw)
         } else if runtime_func == "rt_unwrap_or_value"
             && arg_i == 0
