@@ -19,6 +19,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
 use compiler.driver.scv.core.{scv_worktree_path_safe}
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals, pp_strip_memo_release_v1}
+use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
 use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
@@ -173,6 +174,9 @@ var _g_closure_n_collect: i64 = 0
 var _g_entry_scan_content_by_path: Dict<text, text> = {}
 var _g_entry_scan_imports_by_path: Dict<text, [text]> = {}
 var _g_entry_scan_siblings_by_path: Dict<text, [text]> = {}
+# Resolved cfg guard context (OS/arch/cpu/features) that produced the cached
+# imports and siblings above; empty when released or uninitialized.
+var _g_entry_scan_guard_context: text = ""
 var _g_entry_scan_read_count: i64 = 0
 var _g_entry_scan_scan_count: i64 = 0
 var _g_entry_scan_hit_count: i64 = 0
@@ -415,6 +419,7 @@ pub fn driver_entry_scan_cache_release():
     _g_entry_scan_content_by_path = {}
     _g_entry_scan_imports_by_path = {}
     _g_entry_scan_siblings_by_path = {}
+    _g_entry_scan_guard_context = ""
     pp_strip_memo_release_v1()
     driver_entry_resolver_cache_release_v1()
     # Reset without inspecting prior pointers: native_build_parse_closure_finish_session_v1
@@ -1336,7 +1341,20 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
             case Err(epoch_error):
                 eprint("[epoch-read-fail] path={path} key={key} reason={epoch_error}")
                 return ("", [], [], false)
-    if not epoch_active and _g_entry_scan_content_by_path.contains_key(key):
+    val guard_ctx = cfg_guard_context_identity_v1()
+    val in_scratch = transient_array_scope_state_v1() != 0
+    val cache_ctx_matches = _g_entry_scan_guard_context != "" and guard_ctx == _g_entry_scan_guard_context
+    # Cached imports and siblings are conditionally preprocessed for one cfg
+    # guard context (target OS/arch/cpu/features). Changing target inside the
+    # same process must never serve another target's imports to closure walk
+    # while preclosed alias replay re-evaluates against the live context.
+    if not in_scratch and not cache_ctx_matches:
+        _g_entry_scan_content_by_path = {}
+        _g_entry_scan_imports_by_path = {}
+        _g_entry_scan_siblings_by_path = {}
+        pp_strip_memo_release_v1()
+        _g_entry_scan_guard_context = guard_ctx
+    if not epoch_active and (cache_ctx_matches or not in_scratch) and _g_entry_scan_content_by_path.contains_key(key):
         _g_entry_scan_hit_count = _g_entry_scan_hit_count + 1
         driver_closure_scan_phase_trace("cached_scan:hit", path)
         return (
@@ -1371,9 +1389,10 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
     # A worker can call this scan inside its per-source scratch scope. Existing
     # process-owned hits remain readable there. Only publish a cold result
     # when its key, source and scan arrays outlive the caller's scope.
-    if transient_array_scope_state_v1() == 0:
+    if not in_scratch:
         if _g_entry_scan_content_by_path.len() >= DRIVER_ENTRY_SCAN_CACHE_MAX_ENTRIES_V1:
             driver_entry_scan_cache_release()
+            _g_entry_scan_guard_context = guard_ctx
         _g_entry_scan_content_by_path[key] = content
         _g_entry_scan_imports_by_path[key] = imports
         _g_entry_scan_siblings_by_path[key] = siblings

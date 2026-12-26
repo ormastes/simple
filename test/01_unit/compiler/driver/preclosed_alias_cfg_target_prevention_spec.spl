@@ -1,0 +1,155 @@
+# Prevention spec: entry-closure cached import scanning and preclosed alias
+# replay must stay in parity for @cfg(arch) imports when target env changes
+# inside one process (and warm host cfg caches before scratch scopes).
+use std.spec.{describe, it, expect}
+use app.io.env_ops.{env_set}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_remove_process}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1}
+use compiler.driver.driver_source_loading.{
+    _driver_entry_import_dirname,
+    _driver_collect_frozen_compiler_source_v1,
+    driver_closure_import_specs_v1,
+    driver_closure_import_specs_from_source_v1,
+    driver_entry_scan_cache_release
+}
+
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn fresh_root(label: text) -> text:
+    val root = sosix_cwd() + "/build/test_tmp/preclosed-cfg-target-{label}-{rt_getpid()}-{rt_time_now_unix_micros()}"
+    expect(rt_dir_create(root, true)).to_equal(true)
+    root
+
+fn admitted(root: text, relative: text, content: text) -> [SourceFile]:
+    val path = root + "/" + relative
+    expect(rt_dir_create(_driver_entry_import_dirname(path), true)).to_equal(true)
+    expect(rt_file_write_text(path, content)).to_equal(true)
+    val loaded = _driver_collect_frozen_compiler_source_v1(path, sha256_text(content), content.len())
+    expect(loaded.is_ok()).to_equal(true)
+    loaded.unwrap()
+
+fn restore_env(name: text, previous: text?):
+    val ok = if previous != nil:
+        env_set(name, previous!)
+    else:
+        env_remove_process(name)
+    expect(ok).to_equal(true)
+
+fn set_optional_env(name: text, value: text):
+    val ok = if value != "":
+        env_set(name, value)
+    else:
+        env_remove_process(name)
+    expect(ok).to_equal(true)
+
+fn named_path(sources: [SourceFile], name: text) -> text:
+    for source in sources:
+        if source.module_name == name: return source.path
+    ""
+
+fn dispatcher_source() -> text:
+    "@cfg(x86_64)\n" +
+    "use os.kernel.loader.x86_64_fs_exec_spawn.\{x86_64_fs_exec_spawn_authenticated_with_launch_v1\}\n" +
+    "@cfg(arm64)\n" +
+    "use os.kernel.loader.arm64_fs_exec_spawn.\{arm64_fs_exec_spawn_authenticated_with_launch_v1\}\n" +
+    "pub fn marker() -> i64:\n" +
+    "    1\n"
+
+fn replay_for_target(sources: [SourceFile], roots: [text], root: text,
+        triple: text, arch: text) -> Result<[SourceFile], text>:
+    val prev_snap = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT")
+    val prev_target = env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET")
+    val prev_arch = env_get_nullable("SIMPLE_TARGET_ARCH")
+    expect(env_set("SIMPLE_SCV_SNAPSHOT_ROOT", root)).to_equal(true)
+    set_optional_env("SIMPLE_NATIVE_BUILD_TARGET", triple)
+    set_optional_env("SIMPLE_TARGET_ARCH", arch)
+    val replay = driver_preclosed_source_aliases_v1(sources, roots, root)
+    restore_env("SIMPLE_SCV_SNAPSHOT_ROOT", prev_snap)
+    restore_env("SIMPLE_NATIVE_BUILD_TARGET", prev_target)
+    restore_env("SIMPLE_TARGET_ARCH", prev_arch)
+    replay
+
+describe "preclosed alias and entry-closure cfg target parity":
+    it "invalidates cached scan imports when SIMPLE_NATIVE_BUILD_TARGET changes in process":
+        val root = fresh_root("cache-switch")
+        val content = dispatcher_source()
+        val entry = admitted(root, "src/os/kernel/loader/authenticated_fs_exec_submission_service_v1.spl", content)
+        val path = entry[0].path
+        val prev_target = env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET")
+        val prev_arch = env_get_nullable("SIMPLE_TARGET_ARCH")
+        driver_entry_scan_cache_release()
+
+        set_optional_env("SIMPLE_NATIVE_BUILD_TARGET", "aarch64-unknown-none")
+        set_optional_env("SIMPLE_TARGET_ARCH", "")
+        val arm_cached = driver_closure_import_specs_v1(path)
+        val arm_direct = driver_closure_import_specs_from_source_v1(path, content)
+
+        # Intentionally do NOT call driver_entry_scan_cache_release() between targets.
+        set_optional_env("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-none")
+        val x86_cached = driver_closure_import_specs_v1(path)
+        val x86_direct = driver_closure_import_specs_from_source_v1(path, content)
+
+        set_optional_env("SIMPLE_NATIVE_BUILD_TARGET", "aarch64-unknown-none")
+        val arm_again = driver_closure_import_specs_v1(path)
+
+        restore_env("SIMPLE_NATIVE_BUILD_TARGET", prev_target)
+        restore_env("SIMPLE_TARGET_ARCH", prev_arch)
+
+        expect(arm_cached).to_equal(["os.kernel.loader.arm64_fs_exec_spawn"])
+        expect(arm_direct).to_equal(["os.kernel.loader.arm64_fs_exec_spawn"])
+        expect(x86_cached).to_equal(["os.kernel.loader.x86_64_fs_exec_spawn"])
+        expect(x86_direct).to_equal(["os.kernel.loader.x86_64_fs_exec_spawn"])
+        expect(arm_again).to_equal(["os.kernel.loader.arm64_fs_exec_spawn"])
+
+    it "replays only the active @cfg(x86_64) provider under x86_64-unknown-none":
+        val root = fresh_root("x86-active")
+        val entry = admitted(root, "src/os/kernel/loader/authenticated_fs_exec_submission_service_v1.spl", dispatcher_source())
+        val x86_provider = admitted(root, "src/os/kernel/loader/x86_64_fs_exec_spawn.spl",
+            "pub fn x86_64_fs_exec_spawn_authenticated_with_launch_v1() -> i64:\n    86\n")
+        val arm_provider = admitted(root, "src/os/kernel/loader/arm64_fs_exec_spawn.spl",
+            "pub fn arm64_fs_exec_spawn_authenticated_with_launch_v1() -> i64:\n    64\n")
+        expect(arm_provider.len()).to_be_greater_than(0)
+
+        # Only x86_64 provider is admitted; arm64 provider exists on disk but is outside the frontier.
+        val replay = replay_for_target(entry + x86_provider, [root + "/src/os"], root, "x86_64-unknown-none", "")
+        expect(replay.is_ok()).to_equal(true)
+        val after = replay.unwrap()
+        expect(named_path(after, "os.kernel.loader.x86_64_fs_exec_spawn")).to_equal(x86_provider[0].path)
+        expect(named_path(after, "os.kernel.loader.arm64_fs_exec_spawn")).to_equal("")
+
+    it "fails closed when the active @cfg(x86_64) provider is missing from the admitted frontier":
+        val root = fresh_root("x86-missing")
+        val entry = admitted(root, "src/os/kernel/loader/authenticated_fs_exec_submission_service_v1.spl", dispatcher_source())
+        val x86_provider = admitted(root, "src/os/kernel/loader/x86_64_fs_exec_spawn.spl",
+            "pub fn x86_64_fs_exec_spawn_authenticated_with_launch_v1() -> i64:\n    86\n")
+        expect(x86_provider.len()).to_be_greater_than(0)
+
+        val replay = replay_for_target(entry, [root + "/src/os"], root, "x86_64-unknown-none", "")
+        expect(replay.is_err()).to_equal(true)
+        expect(replay.unwrap_err()).to_start_with("PRECLOSED_ALIAS_PROVIDER_NOT_ADMITTED:")
+
+    it "replays cleanly with target env unset (warming host cfg caches before scratch scopes)":
+        val root = fresh_root("host-unset")
+        val entry = admitted(root, "src/os/kernel/loader/authenticated_fs_exec_submission_service_v1.spl", dispatcher_source())
+        val x86_provider = admitted(root, "src/os/kernel/loader/x86_64_fs_exec_spawn.spl",
+            "pub fn x86_64_fs_exec_spawn_authenticated_with_launch_v1() -> i64:\n    86\n")
+        val arm_provider = admitted(root, "src/os/kernel/loader/arm64_fs_exec_spawn.spl",
+            "pub fn arm64_fs_exec_spawn_authenticated_with_launch_v1() -> i64:\n    64\n")
+        val replay = replay_for_target(entry + x86_provider + arm_provider, [root + "/src/os"], root, "", "")
+        expect(replay.is_ok()).to_equal(true)
+        val after = replay.unwrap()
+        val prev_target = env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET")
+        val prev_arch = env_get_nullable("SIMPLE_TARGET_ARCH")
+        set_optional_env("SIMPLE_NATIVE_BUILD_TARGET", "")
+        set_optional_env("SIMPLE_TARGET_ARCH", "")
+        val expected_specs = driver_closure_import_specs_v1(entry[0].path)
+        restore_env("SIMPLE_NATIVE_BUILD_TARGET", prev_target)
+        restore_env("SIMPLE_TARGET_ARCH", prev_arch)
+        expect(expected_specs.len()).to_equal(1)
+        expect(named_path(after, expected_specs[0]) != "").to_equal(true)
