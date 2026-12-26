@@ -1,22 +1,26 @@
 # The Windows MSVC bootstrap lane has no released compiler to start from
 
-**Status:** OPEN (P2). Needs a release with a Windows MSVC package.
+**Status:** VERIFICATION_PENDING (P2). Dead deleted-release lines removed; live resolver check still needs a published Windows MSVC Phase 3+ package.
 
-`config/bootstrap/windows-msvc.sdn`, lines 53 to 62, names the Phase 3 compiler of `rc-1.0.0-rc.75` and the Phase 4 compiler
-of `rc-1.0.0-rc.71`, with hashes. Both releases and their tags are deleted.
+`config/bootstrap/windows-msvc.sdn` previously named the Phase 3 compiler of `rc-1.0.0-rc.75` and the Phase 4 compiler
+of `rc-1.0.0-rc.71`, with hashes (lines 52 to 61). Both releases and their tags were deleted, and zero callers across
+`scripts/`, `.github/`, `src/`, `test/`, and `config/` read those eight keys (`stage3_rc_tag`,
+`stage3_bootstrap_sha256`, `stage3_spk_asset`, `stage3_spk_sha256`, `stage4_rc_tag`, `stage4_cli_sha256`,
+`stage4_spk_asset`, `stage4_spk_sha256`).
 
-- No script and no source file reads these lines (`stage3_rc_tag`, `stage3_spk_*`, `stage4_rc_tag`, `stage4_spk_*` and the
-  two hashes; text search in `scripts`, `.github`, `src` and `test`). They document what was once verified.
+- 2026-12-26 cleanup: removed the ten dead lines from `config/bootstrap/windows-msvc.sdn` (keeping `stage3_cli_role`,
+  `stage4_cli_role`, `compiler: auto`, `compiler_release: latest`, `min_phase: 3`, and `allow_seed_fallback: false`).
+  Added config schema and dead-tag guards to `test/01_unit/scripts/resolve_bootstrap_min_phase_test.shs`.
 - `resolve-bootstrap-compiler.shs` goes through the newest releases (`compiler_release: latest`) and accepts only packages
-  named `*-windows-x86_64-msvc.spk` or `*-x86_64-pc-windows-msvc.spk`. On 2026-12-23 there are five releases, rc.78 to
-  rc.82. Only rc.80 has a Windows package, `simple-bootstrap-1.0.0-rc.80-windows-x86_64.spk`; its name does not say MSVC,
-  so the resolver does not take it.
+  named `*-windows-x86_64-msvc.spk` or `*-x86_64-pc-windows-msvc.spk`. Checked via `gh release list` / `gh release view`
+  on 2026-12-26 across `rc-1.0.0-rc.78`..`rc.85`, `tools-1.0.0-rc.82`/`84`/`84.2`, and `sdk-1.0.0-rc.1`: only `rc.80`
+  (`simple-bootstrap-1.0.0-rc.80-windows-x86_64.spk`) and `rc.84` (`simple-bootstrap-1.0.0-rc.84-windows-x86_64.spk`)
+  ship a Windows bootstrap `.spk`, and neither asset name carries the `msvc` suffix. The `tools-1.0.0-rc.84*` releases
+  ship `simple-tools-*-windows-x86_64.tar.gz`, not bootstrap SPKs.
 - The lane may not start from the Rust seed (`allow_seed_fallback: false`, `min_phase: 3`). Without a compiler on the
   machine or in `SIMPLE_BOOTSTRAP_COMPILER` it stops.
 
-Not run: the lane itself (no Windows host here). Read and compared only.
-
 ## Next step
 
-Publish an MSVC package of Phase 3 or later, then write its tag, name and hashes into the file, or remove the ten lines
-if nothing is going to read them.
+Publish a `*-windows-x86_64-msvc.spk` or `*-x86_64-pc-windows-msvc.spk` package of Phase 3 or later and live-test
+`scripts/bootstrap/resolve-bootstrap-compiler.shs --platform x86_64-pc-windows-msvc --config config/bootstrap/windows-msvc.sdn`.
