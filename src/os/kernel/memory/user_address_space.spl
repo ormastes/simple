@@ -3,7 +3,7 @@
 # Scheduler and segment mapping code use this layer so ARM filesystem-exec
 # lanes do not depend directly on the x86 PML4 VMM entrypoints.
 
-use os.kernel.boot.mmio.{mmio_test_mode_enabled}
+use os.kernel.boot.mmio.{mmio_read64, mmio_test_mode_enabled}
 use os.kernel.types.task_types.{AddressSpace}
 use os.kernel.types.memory_types.{VirtAddr, PhysAddr, PageFrame, VmFlags}
 use os.kernel.memory.vmm_address_space.{
@@ -12,9 +12,13 @@ use os.kernel.memory.vmm_address_space.{
     destroy_loaded_user_address_space as vmm_destroy_loaded_user_address_space,
     vmm_address_space_is_loaded,
     vmm_map_page_in, vmm_map_user_low_page,
-    vmm_clone_kernel_low_private
+    vmm_clone_kernel_low_private,
+    vmm_zero_phys_range
 }
-use os.kernel.memory.pmm.{pmm_alloc_page, pmm_free_page, pmm_free_pages, pmm_total_pages}
+use os.kernel.memory.pmm.{
+    pmm_alloc_page, pmm_free_page, pmm_free_page_raw,
+    pmm_free_pages, pmm_total_pages, pmm_get_refcount, pmm_unref_page
+}
 use os.kernel.log.klog_api.{log_raw_println}
 
 # NOTE(cross-arch import leak): riscv64 paging imports live INSIDE the
@@ -153,8 +157,55 @@ fn create_user_address_space() -> AddressSpace:
     AddressSpace(phys_root: rv64_vmm_create_address_space(), id: _next_user_as_id())
 
 @cfg(riscv64)
+fn _rv64_pte_phys(entry: u64) -> u64:
+    ((entry & 0x003FFFFFFFFFFC00u64) >> 10) * 4096u64
+
+@cfg(riscv64)
+fn _rv64_release_user_leaf(entry: u64):
+    val pte_v: u64 = 1u64
+    val pte_u: u64 = 1u64 << 4
+    val pte_rwx: u64 = 0xEu64
+    if (entry & pte_v) == 0 or (entry & pte_rwx) == 0 or (entry & pte_u) == 0:
+        return
+    val phys = _rv64_pte_phys(entry)
+    if pmm_get_refcount(phys) != 0 and pmm_unref_page(phys) == 0:
+        vmm_zero_phys_range(phys, 4096u64)
+        pmm_free_page_raw(phys)
+
+@cfg(riscv64)
+fn _rv64_destroy_user_address_space(space: AddressSpace, free_pages: bool):
+    # Sv39 3-level walk over user-half VPN[2] slots (0..255).
+    # Skip supervisor gigapage leaves (slots 0 and 2) and any L1 superpage
+    # leaves; never touch kernel-half slots (256..511).
+    if space.phys_root == 0 or space.phys_root == 1:
+        return
+    val pte_v: u64 = 1u64
+    val pte_rwx: u64 = 0xEu64
+    val root = space.phys_root
+    var i2: u64 = 0u64
+    while i2 < 256u64:
+        val l2_entry = mmio_read64(root + i2 * 8u64)
+        if (l2_entry & pte_v) != 0 and (l2_entry & pte_rwx) == 0:
+            val l1_phys = _rv64_pte_phys(l2_entry)
+            var i1: u64 = 0u64
+            while i1 < 512u64:
+                val l1_entry = mmio_read64(l1_phys + i1 * 8u64)
+                if (l1_entry & pte_v) != 0 and (l1_entry & pte_rwx) == 0:
+                    val l0_phys = _rv64_pte_phys(l1_entry)
+                    if free_pages:
+                        var i0: u64 = 0u64
+                        while i0 < 512u64:
+                            _rv64_release_user_leaf(mmio_read64(l0_phys + i0 * 8u64))
+                            i0 = i0 + 1u64
+                    pmm_free_page(PageFrame.from_phys_addr(PhysAddr(addr: l0_phys)))
+                i1 = i1 + 1u64
+            pmm_free_page(PageFrame.from_phys_addr(PhysAddr(addr: l1_phys)))
+        i2 = i2 + 1u64
+    pmm_free_page(PageFrame.from_phys_addr(PhysAddr(addr: root)))
+
+@cfg(riscv64)
 fn destroy_user_address_space(space: AddressSpace):
-    vmm_destroy_user_address_space(space)
+    _rv64_destroy_user_address_space(space, false)
 
 @cfg(riscv64)
 fn map_user_page_in(space: AddressSpace, virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
@@ -236,10 +287,44 @@ pub fn destroy_unpublished_user_address_space(space: AddressSpace):
     pages that the image mapper took for it."""
     vmm_destroy_loaded_user_address_space(space)
 
-@cfg(not(x86_64))
+@cfg(arm64)
 pub fn destroy_unpublished_user_address_space(space: AddressSpace):
-    # Only the x86_64 tables tell a program's own page from a shared one.
+    """Give back an unpublished arm64 user address space.
+
+    In hosted test mode, roots within the simulated PMM range were populated
+    through the portable 4-level VMM (`vmm_map_page_in`) and own both their
+    table tree and mapped user frames, so reclaim them with
+    `vmm_destroy_loaded_user_address_space`, matching x86_64 semantics.
+    Synthetic host-stub roots and baremetal direct-load arenas are not
+    PMM-backed table trees and delegate to `destroy_user_address_space`."""
+    if mmio_test_mode_enabled() and space.phys_root > 1 and space.phys_root < pmm_total_pages() * 4096:
+        vmm_destroy_loaded_user_address_space(space)
+        return
     destroy_user_address_space(space)
+
+@cfg(riscv64)
+pub fn destroy_unpublished_user_address_space(space: AddressSpace):
+    """Give back an unpublished riscv64 Sv39 address space: its private
+    intermediate tables and user-owned leaf frames."""
+    _rv64_destroy_user_address_space(space, true)
+
+@cfg(arm32)
+pub fn destroy_unpublished_user_address_space(space: AddressSpace):
+    """Give back an unpublished arm32 address space: its tables and mapped
+    user frames, matching x86_64 ownership/reclaim semantics."""
+    vmm_destroy_loaded_user_address_space(space)
+
+@cfg(riscv32)
+pub fn destroy_unpublished_user_address_space(space: AddressSpace):
+    """Give back an unpublished riscv32 address space: its tables and mapped
+    user frames, matching x86_64 ownership/reclaim semantics."""
+    vmm_destroy_loaded_user_address_space(space)
+
+@cfg(x86)
+pub fn destroy_unpublished_user_address_space(space: AddressSpace):
+    """Give back an unpublished x86 address space: its tables and mapped
+    user frames, matching x86_64 ownership/reclaim semantics."""
+    vmm_destroy_loaded_user_address_space(space)
 
 @cfg(x86_64)
 pub fn destroy_ended_user_address_space(space: AddressSpace):
