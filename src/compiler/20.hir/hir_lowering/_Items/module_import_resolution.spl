@@ -1083,13 +1083,78 @@ impl HirLowering:
             return surface.constant_values[position].is_public
         true
 
+    fn is_frozen_import_name_path_v1(path: text) -> bool:
+        """Counted frozen-source exception for Decision 31 (src/os/tls13 is
+        phase1_frozen in config/check/frozen_migrated_sources.sdn)."""
+        val norm = path.replace("\\", "/")
+        norm.contains("src/os/tls13/") or norm.starts_with("os/tls13/")
+
     me warn_import_name_v1(code: text, name: text, message: text, span: Span):
-        """Decision 31, warning stage: one line per file, code and name."""
+        """Decision 31, error stage: one diagnostic per file, code and name.
+        Refuses ambiguous imports with [E-HIR-IMPORT-NAME-<code>]; frozen
+        src/os/tls13 files remain warnings."""
         val key = code + " " + name
         if self.import_name_warnings.contains(key):
             return
         self.import_name_warnings = self.import_name_warnings.push(key)
-        self.warning("[W-HIR-IMPORT-NAME-" + code + "] " + message, span)
+        if self.is_frozen_import_name_path_v1(self.module_filename):
+            self.warning("[W-HIR-IMPORT-NAME-" + code + "] " + message, span)
+        else:
+            self.error("[E-HIR-IMPORT-NAME-" + code + "] " + message, span)
+
+    me check_ambiguous_facade_reexport_v1(facade_index: i64, item_name: text, local_name: text, explicit_locals: [text], span: Span, is_explicit: bool):
+        """Decision 31 (one_name_reexported_from_two_modules_is_only_a_warning_2026-12-24):
+        Detect when a facade re-exports `item_name` from two different defining
+        modules (e.g. `export use vlib.{shown as seen}` and
+        `export use two.{shown as seen}`) and record the conflict on the importer."""
+        if self.registering_sibling_symbols or self.registering_lexical_import:
+            return
+        if facade_index < 0 or facade_index >= self.module_surfaces.surfaces.len():
+            return
+        if not is_explicit and (explicit_locals.contains(local_name) or self.import_name_conflicts.contains(local_name)):
+            return
+        val facade: ModuleSurface = self.module_surfaces.surfaces[facade_index]
+        if self.surface_declares_item_indexed(facade, item_name):
+            return
+        var has_explicit_match = false
+        var first_explicit = HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        var route_idx = 0
+        while route_idx < facade.export_route_locals.len() and route_idx < facade.export_route_sources.len() and route_idx < facade.export_route_target_indices.len() and route_idx < facade.export_route_is_glob.len():
+            if not facade.export_route_is_glob[route_idx] and facade.export_route_locals[route_idx] == item_name:
+                val target_idx = facade.export_route_target_indices[route_idx]
+                if target_idx >= 0 and target_idx != facade_index:
+                    val candidate = self.import_definition_v1(target_idx, facade.export_route_sources[route_idx])
+                    if candidate.found:
+                        if not has_explicit_match:
+                            first_explicit = candidate
+                            has_explicit_match = true
+                        elif self.import_definitions_differ_v1(local_name, first_explicit, candidate, span):
+                            val code = if is_explicit: "001" else: "002"
+                            val note = "{code} `{local_name}` is re-exported from `{facade.module_name}` with two definitions: `{first_explicit.module_name}` and `{candidate.module_name}`"
+                            self.push_import_name_conflict_v1(local_name, note, span, is_explicit)
+                            return
+            route_idx = route_idx + 1
+        if has_explicit_match:
+            return
+        var has_glob_match = false
+        var first_glob = HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        route_idx = 0
+        while route_idx < facade.export_route_target_indices.len() and route_idx < facade.export_route_is_glob.len():
+            if facade.export_route_is_glob[route_idx]:
+                val target_idx = facade.export_route_target_indices[route_idx]
+                if target_idx >= 0 and target_idx != facade_index:
+                    val candidate = self.import_definition_v1(target_idx, item_name)
+                    if candidate.found:
+                        if not has_glob_match:
+                            first_glob = candidate
+                            has_glob_match = true
+                        elif self.import_definitions_differ_v1(local_name, first_glob, candidate, span) and
+                                self.import_is_public_v1(first_glob) == self.import_is_public_v1(candidate):
+                            val code = if is_explicit: "001" else: "002"
+                            val note = "{code} `{local_name}` is re-exported from `{facade.module_name}` with two definitions: `{first_glob.module_name}` and `{candidate.module_name}`"
+                            self.push_import_name_conflict_v1(local_name, note, span, is_explicit)
+                            return
+            route_idx = route_idx + 1
 
     me import_definitions_differ_v1(name: text, first: HirReexportSource, second: HirReexportSource, span: Span) -> bool:
         """False for one definition reached twice and for one extern declared
@@ -1334,6 +1399,7 @@ impl HirLowering:
                 val skip_sibling_displace = self.registering_sibling_symbols and
                     self.glob_private_would_displace(export_local, imported_mod.module_name)
                 if not skip_sibling_placeholder and not skip_sibling_displace and not self.glob_would_displace_explicit(export_local, imported_mod.module_name, explicit_locals):
+                    self.check_ambiguous_facade_reexport_v1(imported_mod.physical_index, export_local, export_local, explicit_locals, import_span, false)
                     self.register_glob_row_v1(imported_mod, imported_mod_name,
                         imported_mod.export_route_target_indices[route_index], imported_mod.export_route_target_names[route_index],
                         export_source, export_local, explicit_locals, import_span, materialize_enums)
@@ -1456,7 +1522,7 @@ impl HirLowering:
         """Bind one row that a globbed facade forwards. In
         `export use lib.{shown as seen}` the name shown belongs to lib, and the
         facade can declare another shown, so a renamed row asks lib."""
-        val asks_target = source_name != local_name and target_index >= 0 and target_index != facade.physical_index
+        val asks_target = (source_name != local_name or not hir_module_declares_item(facade, source_name)) and target_index >= 0 and target_index != facade.physical_index
         val owner_index = if asks_target: target_index else: facade.physical_index
         val owner_key = if asks_target: target_key else: facade_key
         val resolved_def = self.import_definition_v1(owner_index, source_name)
@@ -1869,6 +1935,7 @@ impl HirLowering:
                         explicit_locals = explicit_locals.push(local_name)
                         explicit_surfaces = explicit_surfaces.push(imported_surface.physical_index)
                         explicit_names = explicit_names.push(item_name)
+                        self.check_ambiguous_facade_reexport_v1(imported_surface.physical_index, item_name, local_name, explicit_locals, imp.span, true)
                         val selected_category = self.register_imported_symbol_selected_v1(imported_surface.physical_index, resolved_module_name, item_name, local_name, imp.span, true)
                         self.reject_explicit_private_selected_import_v1(imported_surface, item_name, selected_category, imp.span)
                         self.reject_explicit_private_import_v1(local_name, imp.span)

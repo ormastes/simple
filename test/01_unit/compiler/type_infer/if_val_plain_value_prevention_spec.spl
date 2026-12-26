@@ -1,0 +1,79 @@
+# Purpose and audience: compiler engineers verifying SPL-PAT-001 error enforcement for `if val`/`while val`.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: `if val` / `while val` on plain values is a compile error, while narrowed optionals stay accepted
+
+Covers decision 24 (`if_val_on_plain_value_is_only_warned_2026-12-24`):
+- `collect_module_typecheck_receipt_v1(..., TypecheckPassSeverity.Advisory)` refuses plain `if val` and `while val` with `error[SPL-PAT-001]`
+- `collect_module_fn_value_receipt_v1` refuses plain `if val` and `while val` with `error[SPL-PAT-001]`
+- narrowed optionals (`if o.is_some():`, `if o.is_none(): return`, `if not o.?: return`, including user enums with their own `Some` variant) stay accepted
+- payload bindings from `if val q = o:` and plain copies `val q: P = r` remain refused when re-tested with `if val`
+- non-optional values guarded by `!= nil` remain refused
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
+
+val HEAD = "struct P:\n    n: i64\n    maybe: i64?\n\nenum OwnSome:\n    Some(v: i64)\n    Other\n\nfn opt_p(flag: bool) -> P?:\n    if flag:\n        return Some(P(n: 1, maybe: Some(2)))\n    None\n\nfn opt_enum(flag: bool) -> OwnSome?:\n    if flag:\n        return Option.Some(OwnSome.Some(1))\n    None\n\n"
+
+fn lower(body: text) -> HirModule:
+    val parsed = parse_full_frontend(HEAD + body, "if_val_prev.spl", "if_val_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("if_val_prev.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    module
+
+fn advisory_errors(body: text) -> text:
+    collect_module_typecheck_receipt_v1("if_val_prev", lower(body), TypecheckPassSeverity.Advisory).errors.join("; ")
+
+fn default_errors(body: text) -> text:
+    collect_module_fn_value_receipt_v1("if_val_prev", lower(body)).errors.join("; ")
+
+describe "SPL-PAT-001 prevention for if val / while val":
+    it "refuses plain values in both Advisory typecheck and default build gate":
+        val plain_if = "fn f(n: i64) -> i64:\n    if val x = n:\n        return x\n    0\n"
+        val plain_while = "fn f(p: P) -> i64:\n    while val x = p:\n        return x.n\n    0\n"
+        expect(advisory_errors(plain_if)).to_contain("error[SPL-PAT-001]")
+        expect(default_errors(plain_if)).to_contain("error[SPL-PAT-001]")
+        expect(advisory_errors(plain_while)).to_contain("error[SPL-PAT-001]")
+        expect(default_errors(plain_while)).to_contain("error[SPL-PAT-001]")
+
+    it "accepts if val on an optional narrowed by is_some, is_none, or .?":
+        val after_is_some = "fn f(o: i64?) -> i64:\n    if o.is_some():\n        if val x = o:\n            return x\n    0\n"
+        val after_is_none = "fn f(o: i64?) -> i64:\n    if o.is_none():\n        return 0\n    if val x = o:\n        return x\n    0\n"
+        val after_exists = "fn f(flag: bool) -> i64:\n    val r = opt_p(flag)\n    if not r.?:\n        return 0\n    if val x = r:\n        return x.n\n    0\n"
+        val after_enum = "fn f(flag: bool) -> i64:\n    val e = opt_enum(flag)\n    if e.is_some():\n        if val x = e:\n            return 1\n    0\n"
+        expect(advisory_errors(after_is_some)).to_equal("")
+        expect(default_errors(after_is_some)).to_equal("")
+        expect(advisory_errors(after_is_none)).to_equal("")
+        expect(default_errors(after_is_none)).to_equal("")
+        expect(advisory_errors(after_exists)).to_equal("")
+        expect(default_errors(after_exists)).to_equal("")
+        expect(advisory_errors(after_enum)).to_equal("")
+        expect(default_errors(after_enum)).to_equal("")
+
+    it "still refuses if val on a payload bound by an outer if val or a plain copy":
+        val nested_payload = "fn f(o: i64?) -> i64:\n    if val q = o:\n        if val x = q:\n            return x\n    0\n"
+        val plain_copy = "fn f(flag: bool) -> i64:\n    val r = opt_p(flag)\n    if r.is_none():\n        return 0\n    val q: P = r\n    if val x = q:\n        return x.n\n    0\n"
+        expect(advisory_errors(nested_payload)).to_contain("error[SPL-PAT-001]")
+        expect(default_errors(nested_payload)).to_contain("error[SPL-PAT-001]")
+        expect(advisory_errors(plain_copy)).to_contain("error[SPL-PAT-001]")
+        expect(default_errors(plain_copy)).to_contain("error[SPL-PAT-001]")
+
+    it "still refuses if val on a plain value behind a redundant nil check":
+        val guarded_plain = "fn f(n: i64) -> i64:\n    if n != nil:\n        if val x = n:\n            return x\n    0\n"
+        expect(advisory_errors(guarded_plain)).to_contain("error[SPL-PAT-001]")
+        expect(default_errors(guarded_plain)).to_contain("error[SPL-PAT-001]")
