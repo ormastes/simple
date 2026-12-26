@@ -2298,7 +2298,8 @@ fn _cli_native_build_inner(
                     return 0
                 # A MIR shard that ended in this process wrote objects only; the
                 # worker takes the recorded code as the result of the unit.
-                if native_mir_fork_shard_ended_in_process_v1():
+                val post_success = cli_native_build_post_success_action_v1(staged_output)
+                if post_success.kind == "shard_in_process":
                     cli_native_build_restore_result_env_v1(
                         old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
                         old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
@@ -2307,7 +2308,7 @@ fn _cli_native_build_inner(
                         native_threads
                     )
                     native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
-                    return native_mir_fork_persistent_exit_code_v1()
+                    return post_success.exit_code_text.to_int() ?? native_mir_fork_persistent_exit_code_v1()
                 # Root-cause guard for the exit-0-with-no-binary hang
                 # (doc/08_tracking/bug/native_build_worker_zombie_parent_hang_2026-07-03.md):
                 # the driver/linker pipeline can report Success (e.g. a linker
@@ -2316,7 +2317,7 @@ fn _cli_native_build_inner(
                 # fail loudly here, at the single funnel all native-build exits
                 # pass through, instead of leaving callers to discover a missing
                 # binary after trusting exit code 0.
-                if not _cli_file_exists_impl(staged_output):
+                if post_success.kind == "missing_output":
                     cli_native_build_restore_result_env_v1(
                         old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
                         old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
@@ -2467,6 +2468,30 @@ fn _cli_native_build_inner(
             _cli_eprint("Error: native-build requires --backend=llvm-lib in the pure Simple command path")
         _cli_eprint("The Rust seed is bootstrap-only; native-build no longer falls back to rt_native_build.")
         return 1
+
+pub struct CliNativeBuildPostSuccessActionV1:
+    kind: text
+    exit_code_text: text
+
+# Post-driver decision on CompileResult.Success: an in-process MIR shard writes
+# objects only (never the linked output binary), so when a recorded shard exit
+# code exists we return it early before checking for `staged_output`. Real
+# linking processes still fail closed when `staged_output` is missing.
+pub fn cli_native_build_post_success_action_v1(staged_output: text) -> CliNativeBuildPostSuccessActionV1:
+    if native_mir_fork_shard_ended_in_process_v1():
+        return CliNativeBuildPostSuccessActionV1(
+            kind: "shard_in_process",
+            exit_code_text: "{native_mir_fork_persistent_exit_code_v1()}"
+        )
+    if not _cli_file_exists_impl(staged_output):
+        return CliNativeBuildPostSuccessActionV1(
+            kind: "missing_output",
+            exit_code_text: "1"
+        )
+    CliNativeBuildPostSuccessActionV1(
+        kind: "verify_output",
+        exit_code_text: "0"
+    )
 
 pub fn cli_native_build(args: [text]) -> i64:
     val rc = _cli_native_build(args, None)

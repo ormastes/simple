@@ -1,0 +1,83 @@
+# Reproducer + prevention spec for bug:
+#   file_worker_direct_unit_prints_false_no_output_error_2026-12-24
+#
+# When `native_file_unit_direct_execute_inproc_v1` compiles a MIR shard inside
+# the file worker, `native_mir_fork_exit_v1` records the shard exit code
+# in-process instead of terminating the worker. `_cli_native_build_inner` must
+# return that recorded code BEFORE checking for `staged_output` (which a shard
+# never writes), while real linking processes must keep the missing-output
+# hard-failure check intact.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, dir_create_all, getpid}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    native_mir_fork_set_persistent_worker_v1,
+    native_mir_fork_exit_v1,
+    native_mir_fork_shard_ended_in_process_v1
+}
+use app.io._CliCompile.compile_targets.{cli_native_build_post_success_action_v1}
+
+describe "file-worker in-process unit post-success output gate":
+    it "returns recorded exit 0 early instead of flagging missing staged binary for an in-process shard":
+        val missing_path = "/tmp/simple_c26_missing_shard_out_{getpid()}.bin"
+        if file_exists(missing_path):
+            val _rm = file_delete(missing_path)
+        native_mir_fork_set_persistent_worker_v1(true)
+        native_mir_fork_exit_v1(0)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(true)
+
+        val action = cli_native_build_post_success_action_v1(missing_path)
+        native_mir_fork_set_persistent_worker_v1(false)
+
+        expect(action.kind).to_equal("shard_in_process")
+        expect(action.exit_code_text).to_equal("0")
+
+    it "propagates recorded non-zero shard exit code without misreporting missing staged binary":
+        val missing_path = "/tmp/simple_c26_missing_shard_fail_{getpid()}.bin"
+        if file_exists(missing_path):
+            val _rm = file_delete(missing_path)
+        native_mir_fork_set_persistent_worker_v1(true)
+        native_mir_fork_exit_v1(1)
+
+        val action = cli_native_build_post_success_action_v1(missing_path)
+        native_mir_fork_set_persistent_worker_v1(false)
+
+        expect(action.kind).to_equal("shard_in_process")
+        expect(action.exit_code_text).to_equal("1")
+
+    it "keeps the missing staged binary check intact for real linking processes":
+        val missing_path = "/tmp/simple_c26_missing_link_out_{getpid()}.bin"
+        if file_exists(missing_path):
+            val _rm = file_delete(missing_path)
+        native_mir_fork_set_persistent_worker_v1(false)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(false)
+
+        val action = cli_native_build_post_success_action_v1(missing_path)
+        expect(action.kind).to_equal("missing_output")
+        expect(action.exit_code_text).to_equal("1")
+
+    it "still rejects missing staged binary when persistent worker has no recorded shard exit code":
+        val missing_path = "/tmp/simple_c26_missing_unrecorded_{getpid()}.bin"
+        if file_exists(missing_path):
+            val _rm = file_delete(missing_path)
+        native_mir_fork_set_persistent_worker_v1(true)
+        expect(native_mir_fork_shard_ended_in_process_v1()).to_equal(false)
+
+        val action = cli_native_build_post_success_action_v1(missing_path)
+        native_mir_fork_set_persistent_worker_v1(false)
+
+        expect(action.kind).to_equal("missing_output")
+        expect(action.exit_code_text).to_equal("1")
+
+    it "proceeds to verify and publish when a real linking build wrote staged output":
+        val dir = "/tmp/simple_c26_link_out_{getpid()}"
+        val _mk = dir_create_all(dir)
+        val present_path = "{dir}/staged.bin"
+        val _wr = file_write(present_path, "stub-binary")
+        native_mir_fork_set_persistent_worker_v1(false)
+
+        val action = cli_native_build_post_success_action_v1(present_path)
+        val _rm = file_delete(present_path)
+
+        expect(action.kind).to_equal("verify_output")
+        expect(action.exit_code_text).to_equal("0")
