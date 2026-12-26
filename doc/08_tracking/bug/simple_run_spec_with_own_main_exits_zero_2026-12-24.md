@@ -1,6 +1,6 @@
 # `simple run` on a spec with its own `fn main` exits 0 although a case fails
 
-**Status:** OPEN (P1)
+**Status:** FIXED (P1)
 
 Smallest example (`x_spec.spl`):
 
@@ -39,3 +39,10 @@ Effect: a script that trusts the exit code of `simple run <spec>` counts such a
 spec as green. Until the repair, read the "N examples, M failures" lines, or use
 `simple test`. A repair must keep the exit code of an ordinary program whose
 `main` runs no case.
+
+## Resolution (2026-12-26)
+
+Fixed in `src/compiler_rust/driver/src/exec_core.rs`:
+- Clear both `rt_bdd_*` and interpreter BDD state unconditionally right before `em.execute("main", &[])` so runs never inherit prior in-process counts.
+- Forward recorded `rt_bdd_*` results via `record_jit_bdd_results()` / `finish_jit_bdd_if_ran()` after `em.execute("main", &[])` even when `spec_entry` is false (files defining their own `fn main`), returning exit code `1` with `spec failure:` when any example fails and `main` returned `0`, while preserving explicit non-zero exit codes from `main` and leaving ordinary non-BDD programs untouched.
+- Verified by Rust driver unit test `jit_spec_with_own_main_reports_bdd_results_and_preserves_ordinary_programs` (`exec_core::` 57/57, `cli::basic::` 29/29) and Simple specs `test/01_unit/compiler/jit/simple_run_spec_with_own_main_repro_spec.spl` (1/1 PASS) and `test/01_unit/compiler/jit/simple_run_spec_with_own_main_prevention_spec.spl` (2/2 PASS).

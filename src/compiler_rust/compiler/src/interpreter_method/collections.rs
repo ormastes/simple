@@ -1022,11 +1022,19 @@ pub fn handle_array_methods(
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     if !is_condition_present(&body, &pred) {
                         break;
                     }
@@ -1048,11 +1056,19 @@ pub fn handle_array_methods(
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
                     if dropping {
-                        let mut local_env = Env::clone(&*captured);
-                        if let Some(param) = params.first() {
-                            local_env.insert(param.clone(), item.clone());
-                        }
-                        let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                            &captured,
+                            &params,
+                            std::slice::from_ref(item),
+                        );
+                        let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         if !is_condition_present(&body, &pred) {
                             dropping = false;
                             result.push(item.clone());
@@ -1124,11 +1140,19 @@ pub fn handle_array_methods(
                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                     let mut count = 0i64;
                     for item in arr {
-                        let mut local_env = Env::clone(&captured);
-                        if let Some(param) = params.first() {
-                            local_env.insert(param.clone(), item.clone());
-                        }
-                        let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                            &captured,
+                            &params,
+                            std::slice::from_ref(item),
+                        );
+                        let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                            &body,
+                            &mut local_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         if is_condition_present(&body, &pred) {
                             count += 1;
                         }
@@ -1181,11 +1205,19 @@ pub fn handle_array_methods(
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     if is_condition_present(&body, &pred) {
                         pass.push(item.clone());
                     } else {
@@ -1206,11 +1238,19 @@ pub fn handle_array_methods(
             {
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let key = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let key = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     groups
                         .entry(key.to_key_string())
                         .or_insert_with(|| (key, Vec::new()))
@@ -1461,11 +1501,19 @@ pub fn handle_tuple_methods(
                 let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
                 let mut result = Vec::new();
                 for item in tup {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
-                    }
-                    let mapped = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                        &captured,
+                        &params,
+                        std::slice::from_ref(item),
+                    );
+                    let mapped = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                        &body,
+                        &mut local_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     result.push(mapped);
                 }
                 Value::Tuple(result)
@@ -2211,14 +2259,17 @@ pub fn handle_dict_methods(
                         body,
                         env: captured,
                     } => {
-                        // Call the lambda
-                        let mut local_env = Env::clone(captured);
-                        for (i, param) in params.iter().enumerate() {
-                            let arg_val = eval_arg(args, i, Value::Nil, env, functions, classes, enums, impl_methods)?;
-                            local_env.insert(param.clone(), arg_val);
-                        }
-                        let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured);
-                        let result = evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        let result = crate::interpreter::interpreter_call::exec_lambda(
+                            params,
+                            body,
+                            args,
+                            env,
+                            &mut Env::clone(captured),
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
                         return Ok(Some(result));
                     }
                     Value::Constructor { class_name } => {

@@ -671,14 +671,19 @@ pub(super) fn eval_op_expr(
                                     env: lambda_env,
                                 } => {
                                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
-                                    let mut local_env = Env::clone(&lambda_env);
-                                    for (i, param_name) in params.iter().enumerate() {
-                                        if let Some(arg) = all_args.get(i) {
-                                            local_env.insert(param_name.clone(), arg.clone());
-                                        }
-                                    }
-                                    let result =
-                                        evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                                        &lambda_env,
+                                        &params,
+                                        &all_args,
+                                    );
+                                    let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                                        &body,
+                                        &mut local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     return Ok(Some(result));
                                 }
                                 _ => {
@@ -730,12 +735,19 @@ pub(super) fn eval_op_expr(
                                     env: lambda_env,
                                 } => {
                                     let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&lambda_env);
-                                    let mut local_env = Env::clone(&lambda_env);
-                                    if let Some(param_name) = params.first() {
-                                        local_env.insert(param_name.clone(), left_val);
-                                    }
-                                    let result =
-                                        evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                                    let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(
+                                        &lambda_env,
+                                        &params,
+                                        &[left_val],
+                                    );
+                                    let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
+                                        &body,
+                                        &mut local_env,
+                                        functions,
+                                        classes,
+                                        enums,
+                                        impl_methods,
+                                    )?;
                                     return Ok(Some(result));
                                 }
                                 _ => {

@@ -8,7 +8,7 @@ use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef, LambdaParam, Patt
 use std::collections::HashMap;
 
 use super::super::{evaluate_expr, exec_function, Control, Enums, ImplMethods};
-use super::lambda_body::eval_lambda_body;
+use super::lambda_body::{bind_lambda_params, eval_lambda_body};
 use super::args::apply_lambda_to_vec;
 use super::patterns::bind_pattern;
 use crate::interpreter::interpreter_call::exec_function_with_values;
@@ -44,13 +44,7 @@ fn is_condition_present(condition_expr: &Expr, val: &Value) -> bool {
 
 /// Setup environment with single parameter binding for a lambda
 fn bind_lambda_param(captured: &Env, params: &[String], value: &Value) -> Env {
-    let mut env = captured.clone();
-    if let Some(param) = params.first() {
-        // Local, so a same-named imported fn (`error`) cannot win the lookup.
-        env.mark_local(param.clone());
-        env.insert(param.clone(), value.clone());
-    }
-    env
+    bind_lambda_params(captured, params, std::slice::from_ref(value))
 }
 
 /// Helper for array predicate operations (filter, find, any, all)
@@ -161,16 +155,11 @@ pub(crate) fn eval_array_reduce(
             let mut acc = init;
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
-                let mut local_env = Env::clone(&captured);
-                for p in params.iter().take(2) {
-                    local_env.mark_local(p.clone());
-                }
-                if params.len() >= 2 {
-                    local_env.insert(params[0].clone(), acc);
-                    local_env.insert(params[1].clone(), item.clone());
-                } else if let Some(param) = params.first() {
-                    local_env.insert(param.clone(), item.clone());
-                }
+                let mut local_env = if params.len() >= 2 {
+                    bind_lambda_params(&captured, &params, &[acc, item.clone()])
+                } else {
+                    bind_lambda_params(&captured, &params, std::slice::from_ref(item))
+                };
                 acc = eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)?;
             }
             Ok(acc)
@@ -380,16 +369,18 @@ pub(crate) fn eval_dict_filter(
         let mut new_map = crate::value::DictMap::new();
         for (k, v) in map {
             crate::interpreter::check_execution_limit()?;
-            let mut local_env = captured.clone();
-            for p in params.iter().take(2) {
-                local_env.mark_local(p.clone());
-            }
-            if params.len() >= 2 {
-                local_env.insert(params[0].clone(), Value::dict_entry_key_for_iteration(v, k));
-                local_env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(v));
-            } else if let Some(param) = params.first() {
-                local_env.insert(param.clone(), Value::dict_entry_value_for_iteration(v));
-            }
+            let mut local_env = if params.len() >= 2 {
+                bind_lambda_params(
+                    captured,
+                    params,
+                    &[
+                        Value::dict_entry_key_for_iteration(v, k),
+                        Value::dict_entry_value_for_iteration(v),
+                    ],
+                )
+            } else {
+                bind_lambda_params(captured, params, &[Value::dict_entry_value_for_iteration(v)])
+            };
             let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
             if is_condition_present(body, &pred_val) {
                 new_map.insert(k.clone(), v.clone());
@@ -447,16 +438,15 @@ pub(crate) fn eval_dict_for_each(
         }
     }
 
-    let bound: Vec<String> = if params.len() >= 2 {
-        vec![params[0].clone(), params[1].clone()]
-    } else if let Some(p) = params.first() {
-        vec![p.clone()]
-    } else {
-        Vec::new()
-    };
+    let bound: Vec<String> = params.clone();
     // Remember what the parameter names meant before the call so the binding
     // cannot outlive the traversal.
     let saved: Vec<(String, Option<Value>)> = bound.iter().map(|n| (n.clone(), env.get(n).cloned())).collect();
+    // Mark parameters block-local for the duration of the traversal so a
+    // same-named imported/module function cannot shadow a parameter.
+    for name in &bound {
+        env.enter_block_local(name.clone());
+    }
 
     let result = (|| -> Result<(), CompileError> {
         for (k, stored) in crate::value::dict_entries_ordered(map) {
@@ -466,6 +456,9 @@ pub(crate) fn eval_dict_for_each(
             if params.len() >= 2 {
                 env.insert(params[0].clone(), Value::dict_entry_key_for_iteration(stored, k));
                 env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(stored));
+                for extra in params.iter().skip(2) {
+                    env.insert(extra.clone(), Value::Nil);
+                }
             } else if let Some(param) = params.first() {
                 env.insert(param.clone(), Value::dict_entry_value_for_iteration(stored));
             }
@@ -493,6 +486,7 @@ pub(crate) fn eval_dict_for_each(
     // Restore on BOTH the success and the error path — an error mid-traversal
     // must not leave the caller's scope carrying the loop variables.
     for (name, prev) in saved {
+        env.exit_block_local(&name);
         match prev {
             Some(v) => {
                 env.insert(name, v);

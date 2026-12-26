@@ -1385,7 +1385,6 @@ impl ExecCore {
             // for reasons unrelated to the code under test.
             let spec_entry = spec_entry_requested && synthesize_spec_main(&mut ast.items);
             if spec_entry {
-                simple_runtime::value::rt_bdd_clear_state();
                 if trace || std::env::var_os("SIMPLE_JIT_TRACE_SPEC_ENTRY").is_some() {
                     eprintln!("[jit-spec-entry] synthesized main for {}", path.display());
                 }
@@ -1887,6 +1886,13 @@ impl ExecCore {
             eprintln!("[rust-jit] execute main start");
         }
 
+        // Clear both runtime and interpreter BDD counters before executing
+        // `main` so a spec with its own `fn main` (as well as a synthesized
+        // `spec_entry`) starts from a clean slate and cannot inherit counts
+        // from an earlier run in the same process.
+        simple_runtime::value::rt_bdd_clear_state();
+        simple_compiler::interpreter::clear_bdd_state();
+
         // Mark the process as running seed-JIT code for the duration of main:
         // JIT'd code binds rt_* symbols in-process, so stdlib gates like
         // simd_kernels' write_span routing can detect this lane via
@@ -1900,7 +1906,15 @@ impl ExecCore {
         let exit_code = em.execute("main", &[]);
         simple_runtime::rt_set_jit_runtime(false);
         phase.mark("execute_main");
-        let mut exit_code = exit_code?;
+        let mut exit_code = match exit_code {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = record_jit_bdd_results();
+                set_current_file(None);
+                self.collect_gc();
+                return Err(err);
+            }
+        };
         if trace {
             eprintln!("[rust-jit] execute main done exit={}", exit_code);
         }
@@ -1909,6 +1923,14 @@ impl ExecCore {
             // describe/it/expect to it), not std.spec's counters: derive the
             // exit code and the harness evidence file from that state.
             exit_code = finish_jit_spec_entry(path) as i64;
+        } else {
+            // A spec file that defines its own `fn main` (or a script entry
+            // that runs BDD examples) also reports through `rt_bdd_*`. Forward
+            // any recorded results into the shared BDD table so the CLI verdict
+            // and exit code fail closed on failing examples, while leaving
+            // ordinary non-BDD programs and explicit non-zero exit codes
+            // untouched.
+            exit_code = finish_jit_bdd_if_ran(exit_code);
         }
         set_current_file(None);
         self.collect_gc();
@@ -2395,11 +2417,12 @@ fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -
     true
 }
 
-/// Summarise a JIT-executed spec from the rt_bdd_* runtime state: print the
-/// record each example in the shared BDD result table (verdict + evidence
-/// file), and return the exit code
-/// (1 when any example failed).
-fn finish_jit_spec_entry(path: &Path) -> i32 {
+/// Drain `rt_bdd_*` counts produced by a JIT execution into the shared
+/// interpreter BDD result table (`get_test_results`), returning
+/// `(passed, failed, skipped)`.
+///
+/// Ordinary non-BDD programs leave all three counts at zero and record nothing.
+fn record_jit_bdd_results() -> (usize, usize, usize) {
     // The process totals, which no describe block resets (as the C runtime
     // counts): they also hold an example outside every describe block.
     let total = simple_runtime::value::rt_bdd_executed_total().max(0) as usize;
@@ -2425,6 +2448,14 @@ fn finish_jit_spec_entry(path: &Path) -> i32 {
             true,
         );
     }
+    (passed, failed, skipped)
+}
+
+/// Summarise a JIT-executed spec from the rt_bdd_* runtime state: record each
+/// example in the shared BDD result table (verdict + evidence file), print the
+/// summary line, and return the exit code (1 when any example failed).
+fn finish_jit_spec_entry(path: &Path) -> i32 {
+    let (passed, failed, skipped) = record_jit_bdd_results();
     eprintln!(
         "[jit-spec-entry] {} executed on cranelift-jit: {passed} passed, {failed} failed, {skipped} skipped",
         path.display()
@@ -2434,6 +2465,26 @@ fn finish_jit_spec_entry(path: &Path) -> i32 {
     } else {
         0
     }
+}
+
+/// Forward `rt_bdd_*` counts from a JIT run with its own `fn main` into the
+/// shared BDD result table.
+///
+/// Fail-closed rules matching `cli/basic.rs::bdd_failure_exit_code`:
+/// * No BDD examples ran (`passed + failed == 0 && skipped == 0`) -> record
+///   nothing and return `exit_code` untouched (ordinary programs keep their own
+///   exit status and print no verdict line).
+/// * At least one example failed and `main` returned 0 -> print `spec failure:`
+///   and return exit code 1.
+/// * Any non-zero exit code returned by `main` is preserved.
+fn finish_jit_bdd_if_ran(exit_code: i64) -> i64 {
+    let (passed, failed, _skipped) = record_jit_bdd_results();
+    let total = passed + failed;
+    if failed > 0 && exit_code == 0 {
+        eprintln!("spec failure: {} of {} example(s) failed (exit 1)", failed, total);
+        return 1;
+    }
+    exit_code
 }
 
 /// Why the JIT lane of `run_file_with_args` did not finish with an exit code.
@@ -4459,6 +4510,119 @@ fn main() -> i64:
         };
         assert_eq!(rc_alias, Ok(37859), "alias/owner match must accept own owner and reject foreign owner");
         assert_eq!(rc_noimport, Ok(44), "unimported colliding struct pattern must fail closed");
+    }
+
+    /// Bug: `simple_run_spec_with_own_main_exits_zero_2026-12-24`.
+    /// A spec file that defines its own `fn main` runs on the JIT without
+    /// synthesizing a `spec_entry`. Its `rt_bdd_*` results must still be
+    /// forwarded to the shared BDD result table and fail closed on failing
+    /// cases, while ordinary non-BDD programs keep their exit code and record
+    /// no BDD results (even right after a failing spec in the same process).
+    #[test]
+    fn jit_spec_with_own_main_reports_bdd_results_and_preserves_ordinary_programs() {
+        let core = ExecCore::new();
+        if !core.execution_mode.is_jit() {
+            return;
+        }
+        let _env = super::execution_mode_validation_tests::jit_env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let failing_spec = dir.path().join("failing_own_main_spec.spl");
+        std::fs::write(
+            &failing_spec,
+            "\
+fn main() -> ():
+    describe(\"own main failing\", fn() -> ():
+        it(\"passes\", fn() -> ():
+            expect(1).to_equal(1)
+        )
+        it(\"fails\", fn() -> ():
+            expect(1).to_equal(2)
+        )
+    )
+",
+        )
+        .unwrap();
+
+        let passing_spec = dir.path().join("passing_own_main_spec.spl");
+        std::fs::write(
+            &passing_spec,
+            "\
+fn main() -> ():
+    describe(\"own main passing\", fn() -> ():
+        it(\"passes\", fn() -> ():
+            expect(2).to_equal(2)
+        )
+    )
+",
+        )
+        .unwrap();
+
+        let explicit_exit_spec = dir.path().join("explicit_exit_own_main_spec.spl");
+        std::fs::write(
+            &explicit_exit_spec,
+            "\
+fn main() -> i64:
+    describe(\"own main explicit exit\", fn() -> ():
+        it(\"fails\", fn() -> ():
+            expect(1).to_equal(2)
+        )
+    )
+    7
+",
+        )
+        .unwrap();
+
+        let ordinary_zero = dir.path().join("ordinary_zero.spl");
+        std::fs::write(&ordinary_zero, "fn main() -> i64:\n    0\n").unwrap();
+
+        let ordinary_seven = dir.path().join("ordinary_seven.spl");
+        std::fs::write(&ordinary_seven, "fn main() -> i64:\n    7\n").unwrap();
+
+        // 1. Failing spec with own `fn main` exits 1 and populates get_test_results().
+        let rc_fail = core.run_file_jit(&failing_spec);
+        assert_eq!(rc_fail, Ok(1), "failing spec with own main must exit 1");
+        let results_fail = simple_compiler::interpreter::get_test_results();
+        assert_eq!(results_fail.len(), 2, "both examples must be recorded");
+        assert_eq!(results_fail.iter().filter(|r| r.2 && !r.3).count(), 1);
+        assert_eq!(results_fail.iter().filter(|r| !r.2 && !r.3).count(), 1);
+
+        // 2. Same under SIMPLE_JIT_SPEC_ENTRY=1.
+        std::env::set_var("SIMPLE_JIT_SPEC_ENTRY", "1");
+        let rc_fail_opt = core.run_file_jit(&failing_spec);
+        std::env::remove_var("SIMPLE_JIT_SPEC_ENTRY");
+        assert_eq!(rc_fail_opt, Ok(1), "failing spec with own main under SIMPLE_JIT_SPEC_ENTRY=1 must exit 1");
+        let results_fail_opt = simple_compiler::interpreter::get_test_results();
+        assert_eq!(results_fail_opt.len(), 2);
+        assert_eq!(results_fail_opt.iter().filter(|r| !r.2 && !r.3).count(), 1);
+
+        // 3. Ordinary program right after a failing spec keeps exit 0 and has empty BDD results.
+        let rc_ord0 = core.run_file_jit(&ordinary_zero);
+        assert_eq!(rc_ord0, Ok(0));
+        assert!(
+            simple_compiler::interpreter::get_test_results().is_empty(),
+            "ordinary program must not inherit prior BDD results"
+        );
+
+        // 4. Ordinary program with non-zero exit keeps its own exit code.
+        let rc_ord7 = core.run_file_jit(&ordinary_seven);
+        assert_eq!(rc_ord7, Ok(7));
+        assert!(simple_compiler::interpreter::get_test_results().is_empty());
+
+        // 5. Passing spec with own main exits 0 and records its passing example.
+        let rc_pass = core.run_file_jit(&passing_spec);
+        assert_eq!(rc_pass, Ok(0));
+        let results_pass = simple_compiler::interpreter::get_test_results();
+        assert_eq!(results_pass.len(), 1);
+        assert!(results_pass[0].2 && !results_pass[0].3);
+
+        // 6. Spec with own main returning an explicit non-zero exit preserves it
+        //    while still recording the failed example.
+        let rc_explicit = core.run_file_jit(&explicit_exit_spec);
+        assert_eq!(rc_explicit, Ok(7), "explicit non-zero main exit code must be preserved");
+        let results_explicit = simple_compiler::interpreter::get_test_results();
+        assert_eq!(results_explicit.len(), 1);
+        assert!(!results_explicit[0].2 && !results_explicit[0].3);
     }
 }
 

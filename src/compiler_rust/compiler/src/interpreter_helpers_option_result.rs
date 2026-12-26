@@ -88,10 +88,7 @@ pub(crate) fn call_callable(
             env: captured,
         } => {
             let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-            let mut local_env = Env::clone(&captured);
-            for (param, arg) in params.iter().zip(args) {
-                local_env.insert(param.clone(), arg.clone());
-            }
+            let mut local_env = crate::interpreter::interpreter_helpers::bind_lambda_params(&captured, &params, args);
             eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)
         }
         Value::Function { def, captured_env, .. } => {
