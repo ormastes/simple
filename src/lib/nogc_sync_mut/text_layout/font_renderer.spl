@@ -675,6 +675,7 @@ val GLYPH_RASTER_CACHE_LIMIT: i64 = 4096
 # window titles bring any characters, in any number of sizes.
 val LCD_PHASE_GLYPH_LIMIT: i64 = 4096
 var _lcd_phase_glyph_limit: i64 = LCD_PHASE_GLYPH_LIMIT
+var _lcd_phase_evictions: i64 = 0
 var _lcd_phase_glyphs: Dict<text, CachedGlyph> = {}
 # Last atlas slot of each phase cell, same keys. A hint only: every read is
 # checked against the slot's identity before use (see _lcd_phase_atlas_index).
@@ -702,14 +703,19 @@ fn _lcd_phase_make_room():
     if _lcd_phase_glyphs.len() >= _lcd_phase_glyph_limit:
         _lcd_phase_glyphs = {}
         _lcd_phase_atlas_slots = {}
+        _lcd_phase_evictions = _lcd_phase_evictions + 1
 
 # reason: a cache entry count for tests and heap reports
 # @allow(primitive_api)
-fn lcd_phase_glyph_count() -> i64:
+pub fn lcd_phase_glyph_count() -> i64:
     _lcd_phase_glyphs.len()
 
 # Empties the phase cells and sets their limit; 0 restores the normal one.
-fn _lcd_phase_glyph_limit_for_test(limit: i64):
+# reason: test-only entry-count limit override for quarter-pixel phase cache
+# @allow(primitive_api)
+pub fn _lcd_phase_glyph_limit_for_test(limit: i64):
+    if _lcd_phase_glyphs.len() > 0:
+        _lcd_phase_evictions = _lcd_phase_evictions + 1
     _lcd_phase_glyphs = {}
     _lcd_phase_atlas_slots = {}
     _lcd_phase_glyph_limit = if limit > 0: limit else: LCD_PHASE_GLYPH_LIMIT
@@ -2621,9 +2627,10 @@ class FontRenderer:
                         _lcd_phase_make_room()
                         _lcd_phase_glyphs[key] = pg
                     if pg.glyph_index == cell_index:
-                        # A cell built just now has no atlas slot yet: skip the
-                        # whole-atlas scan (O(atlas) per cold cell).
-                        var idx: i32 = if fresh: -1 else: self._lcd_phase_atlas_index(key, pg.glyph_index, cp, font_size)
+                        # A cell built just now has no atlas slot yet unless the
+                        # shared phase cache has previously evicted entries that
+                        # may still reside in this renderer's atlas.
+                        var idx: i32 = if fresh and _lcd_phase_evictions == 0: -1 else: self._lcd_phase_atlas_index(key, pg.glyph_index, cp, font_size)
                         if idx < 0:
                             idx = self._insert_font_atlas_glyph(pg)
                             if idx >= 0:

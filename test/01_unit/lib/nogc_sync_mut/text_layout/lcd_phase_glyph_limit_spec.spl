@@ -62,3 +62,40 @@ describe "quarter-pixel glyph cells":
         val tight = _digest("File Browser")
         _lcd_phase_glyph_limit_for_test(0)
         expect(tight).to_equal(roomy)
+
+    it "reuses resident atlas slots on a reused renderer after eviction":
+        _lcd_phase_glyph_limit_for_test(4)
+        var r = FontRenderer.new()
+        assert_true(r.try_load_runtime_ttf(PHASE_FACE))
+        r.set_lcd_text(true)
+        r.set_lcd_a8(true, true)
+        val cfg = font_render_config_default_for_size(14)
+        val adv_fb = r.measure_text_advances("File Browser", 14)
+        val adv_term = r.measure_text_advances("Terminal", 14)
+        r.stage_text_with_advances_configured("File Browser", adv_fb, 0xff000000u32, cfg)
+        var first_slots: [i64] = []
+        for q in r.staged_quads:
+            first_slots.push((q.atlas_x as i64) * 4096 + (q.atlas_y as i64))
+        expect(first_slots.len()).to_be_greater_than(0)
+        # Force phase-cache evictions on the same renderer.
+        r.stage_text_with_advances_configured("Terminal", adv_term, 0xff000000u32, cfg)
+        val entries_after_both = r.atlas_codepoints.len()
+        # Repeatedly alternate the two strings: each pass evicts the shared
+        # phase cache, but every glyph is already resident in r's atlas and
+        # must reuse its existing slot without growing atlas_codepoints.
+        var round: i64 = 0
+        while round < 6:
+            r.stage_text_with_advances_configured("File Browser", adv_fb, 0xff000000u32, cfg)
+            var cur_slots: [i64] = []
+            for q in r.staged_quads:
+                cur_slots.push((q.atlas_x as i64) * 4096 + (q.atlas_y as i64))
+            expect(cur_slots.len()).to_equal(first_slots.len())
+            var i: i64 = 0
+            while i < first_slots.len():
+                expect(cur_slots[i]).to_equal(first_slots[i])
+                i = i + 1
+            r.stage_text_with_advances_configured("Terminal", adv_term, 0xff000000u32, cfg)
+            round = round + 1
+        val entries_final = r.atlas_codepoints.len()
+        _lcd_phase_glyph_limit_for_test(0)
+        expect(entries_final).to_equal(entries_after_both)
