@@ -20,11 +20,12 @@ use std.io_runtime.{env_get, file_exists, exit, get_args}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_storage_roots, tooling_storage_roots_promote}
 use app.protocol.framing.{frame_strip_line_end, frame_parse_decimal, frame_line_is_jsonl_payload, frame_content_length_of, FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES}
-use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
+use app.protocol.mcp_request_envelope.{McpRequestEnvelopeV1, mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use .mcp_log_options
 use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text, file_read_text}
+use app.io.minimal_runtime_ops.{file_size, file_is_regular_no_follow}
 use .parent_watch.{mcp_parent_watch_install}
 use .main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_line, mcp_fallback_read_chars, mcp_fallback_line_too_long}
 use app.protocol.wire_stdout.{wire_stdout_write as print_raw}
@@ -165,6 +166,10 @@ fn _mcp_colon_byte_offset(line: text) -> i64:
 fn _mcp_read_manifest_generation(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("pack_manifest.sdn missing at " + path)
+    if not file_is_regular_no_follow(path):
+        return Err("pack_manifest.sdn must be a regular non-symlink file at " + path)
+    if file_size(path) > _MCP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
     val content = file_read_text(path)
     if content.trim() == "":
         return Err("pack_manifest.sdn unreadable or empty at " + path)
@@ -598,13 +603,13 @@ fn _mcp_read_message() -> text:
 
 fn _mcp_write_message(body: text):
     if _MCP_TRANSPORT_MODE == "jsonl":
-        print_raw(body + "\n")
-        sosix_stdout_flush()
+        if print_raw(body + "\n"):
+            sosix_stdout_flush()
         return
     val nl = "\n"
-    print_raw("Content-Length: " + body.byte_len().to_string() + "\r" + nl + "\r" + nl)
-    print_raw(body)
-    sosix_stdout_flush()
+    if print_raw("Content-Length: " + body.byte_len().to_string() + "\r" + nl + "\r" + nl):
+        if print_raw(body):
+            sosix_stdout_flush()
 
 fn main() -> i64:
     val raw_args = mcp_get_cli_args()
@@ -620,7 +625,8 @@ fn main() -> i64:
     val option_error = mcp_cli_option_error(args)
     if option_error != "":
         if log_opts.log_mode == "json":
-            print "{\"command\":\"mcp\",\"status\":\"error\",\"message\":\"{option_error}\"}"
+            val escaped_err = escape_json_text(option_error)
+            print "{\"command\":\"mcp\",\"status\":\"error\",\"message\":\"{escaped_err}\"}"
         else:
             _mcp_error("mcp", option_error)
         return 1
@@ -705,6 +711,9 @@ fn _mcp_end_request_scope(scoped: bool, touched_log_level: bool, touched_static_
 @allow(primitive_api)
 pub fn mcp_handle_message(msg: text) -> text:
     val envelope = mcp_parse_request_envelope_v1(msg)
+    mcp_handle_message_with_envelope(msg, envelope)
+
+fn mcp_handle_message_with_envelope(msg: text, envelope: McpRequestEnvelopeV1) -> text:
     if not envelope.valid:
         val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
         return make_error(envelope.request_id_raw, envelope.error_code, reason)
@@ -805,7 +814,7 @@ fn _mcp_serve_one_iteration(request_scope_enabled: bool) -> bool:
         if params != "":
             touched_tool_name = extract_field(json: params, key: "name")
 
-    val response = mcp_handle_message(msg)
+    val response = mcp_handle_message_with_envelope(msg, envelope)
     if response != "":
         _mcp_write_message(response)
         if envelope.valid and envelope.has_id and _mcp_take_emit_list_changed():
