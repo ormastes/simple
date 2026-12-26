@@ -8,10 +8,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLowering.module_lowering.*
 
 impl MirLowering:
-    me try_lower_text_static_builtin(receiver: HirExpr, method: text, args: [HirCallArg]) -> LocalId?:
-        if method != "from_char_code":
-            return None
-        var builtin_text = false
+    me is_builtin_text_static_receiver(receiver: HirExpr) -> bool:
         match receiver.kind:
             case HirExprKind.NamedVar(symbol, name):
                 if name == "text":
@@ -19,19 +16,42 @@ impl MirLowering:
                         # HIR's synthetic builtin declaration has no owner or
                         # callable type. A local/user declaration keeps its
                         # ordinary method resolution, even if named text.
-                        builtin_text = definition.name == "text" and definition.kind == SymbolKind.Function and definition.defining_module == None and definition.type_ == None
+                        return definition.name == "text" and definition.kind == SymbolKind.Function and definition.defining_module == None and definition.type_ == None
+            case HirExprKind.Var(symbol):
+                if val definition = self.symbols.get_symbol_raw(symbol.id):
+                    return definition.name == "text" and definition.kind == SymbolKind.Function and definition.defining_module == None and definition.type_ == None
             case _: ()
-        if not builtin_text:
+        false
+
+    me try_lower_text_static_builtin(receiver: HirExpr, method: text, args: [HirCallArg]) -> LocalId?:
+        if method != "from_char_code" and method != "from_bytes":
             return None
+        if not self.is_builtin_text_static_receiver(receiver):
+            return None
+        if method == "from_char_code":
+            if args.len() != 1:
+                self.error_fatal("text.from_char_code expects one integer argument", Some(receiver.span))
+                return Some(self.builder.emit_const_int(0))
+            val code = self.lower_expr(args[0].value)
+            val result_type = self.bootstrap_text_type()
+            val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_char_from_code"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: result_type, is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+            var builder = self.builder
+            val result = builder.emit_call(callee, [mir_operand_copy(code)], result_type)
+            self.builder = builder
+            if val local = result:
+                self.mark_runtime_value_local(local.id)
+                self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Str, span: receiver.span), 2, 0)
+            return result
         if args.len() != 1:
-            self.error_fatal("text.from_char_code expects one integer argument", Some(receiver.span))
+            self.error_fatal("text.from_bytes expects one byte array argument", Some(receiver.span))
             return Some(self.builder.emit_const_int(0))
-        val code = self.lower_expr(args[0].value)
+        val bytes_local = self.lower_expr(args[0].value)
         val result_type = self.bootstrap_text_type()
-        val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_char_from_code"),
+        val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_bytes_to_text"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: result_type, is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
         var builder = self.builder
-        val result = builder.emit_call(callee, [mir_operand_copy(code)], result_type)
+        val result = builder.emit_call(callee, [mir_operand_copy(bytes_local)], result_type)
         self.builder = builder
         if val local = result:
             self.mark_runtime_value_local(local.id)

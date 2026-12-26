@@ -1,0 +1,159 @@
+# @cover src/lib/nogc_sync_mut/dns/resolve.spl
+# @cover src/lib/nogc_sync_mut/dns/parse.spl
+# @cover src/lib/nogc_sync_mut/dns/utilities.spl
+# @cover src/lib/nogc_sync_mut/dns/build.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Sync DNS MIR lowering & `.len()` behavioral spec
+
+Reproducer and prevention spec for:
+`sync_dns_size_method_not_compiled_2026-12-24`
+
+Verifies that `std.nogc_sync_mut.dns.{resolve,parse,utilities,build}` lower
+cleanly through multi-module frontend -> HIR -> MIR without
+`unresolved method call: size` (or `.get()` / `.append()` failures) and
+preserve domain validation, query building, response parsing, and formatting
+behavior.
+"""
+
+# @tag:unit
+# @tag:stdlib
+# @tag:dns
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use std.nogc_sync_mut.dns.resolve.{
+    dns_validate_domain, dns_validate_label, dns_normalize_domain, dns_reverse_ip_addr
+}
+use std.nogc_sync_mut.dns.build.{dns_build_a_query, dns_build_ptr_query}
+use std.nogc_sync_mut.dns.parse.{
+    dns_compress_name, dns_decompress_name, dns_parse_response, dns_filter_a_records
+}
+use std.nogc_sync_mut.dns.utilities.{dns_parse_int, dns_parse_ttl, dns_format_message}
+use std.nogc_sync_mut.dns.types.{
+    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_MX,
+    dns_create_header, dns_create_message, dns_create_question, dns_create_rr
+}
+use std.nogc_sync_mut.dns.query.{
+    dns_get_header_id, dns_get_header_qd_count, dns_get_message_header, dns_get_message_questions
+}
+
+fn lower_sync_dns_package_errors() -> [text]:
+    val log = Logger(level: 0)
+    val mod_specs = [
+        ("src/lib/nogc_sync_mut/dns/types.spl", "std.nogc_sync_mut.dns.types"),
+        ("src/lib/nogc_sync_mut/dns/query.spl", "std.nogc_sync_mut.dns.query"),
+        ("src/lib/nogc_sync_mut/dns/resolve.spl", "std.nogc_sync_mut.dns.resolve"),
+        ("src/lib/nogc_sync_mut/dns/utilities.spl", "std.nogc_sync_mut.dns.utilities"),
+        ("src/lib/nogc_sync_mut/dns/parse.spl", "std.nogc_sync_mut.dns.parse"),
+        ("src/lib/nogc_sync_mut/dns/build.spl", "std.nogc_sync_mut.dns.build")
+    ]
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for spec in mod_specs:
+        val path = spec.0
+        val mod_name = spec.1
+        val content = file_read(path)
+        val ast = parse_full_frontend(content, path, mod_name, log)
+        if parser_has_errors():
+            return ["parse " + mod_name + ": " + parser_get_errors().join("; ")]
+        modules[mod_name] = ast
+        sources.push(SourceFile(path: path, content: content, module_name: mod_name))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_modules: Dict<text, HirModule> = {}
+    var hir_list: [HirModule] = []
+    var errors: [text] = []
+    for spec in mod_specs:
+        val mod_name = spec.1
+        var hl = hirlowering_for_module(mod_name, surfaces)
+        val hm = hl.lower_module(modules[mod_name])
+        for e in hl.errors:
+            errors.push("hir " + mod_name + ": " + e.message)
+        hir_modules[mod_name] = hm
+        hir_list.push(hm)
+    val targets = [
+        "std.nogc_sync_mut.dns.resolve",
+        "std.nogc_sync_mut.dns.utilities",
+        "std.nogc_sync_mut.dns.parse",
+        "std.nogc_sync_mut.dns.build"
+    ]
+    val target_ctx = driver_mir_target_context(driver_core_compile_options_default())
+    for mod_name in targets:
+        val hm = hir_modules[mod_name]
+        var mir_lowering = MirLowering.new_for_target(hm.symbols, target_ctx)
+        for key in hir_modules.keys():
+            mir_lowering.prescan_module_struct_names(hir_modules, key)
+        val _mir = mir_lowering.lower_module(hm, hir_list)
+        for e in mir_lowering.errors:
+            if not e.message.starts_with("E-MIR-TYPE-Any"):
+                errors.push("mir " + mod_name + ": " + e.message)
+    errors
+
+describe "sync DNS MIR lowering without .size()":
+    it "has zero .size() calls remaining in public sync DNS modules":
+        val files = [
+            "src/lib/nogc_sync_mut/dns/resolve.spl",
+            "src/lib/nogc_sync_mut/dns/parse.spl",
+            "src/lib/nogc_sync_mut/dns/utilities.spl",
+            "src/lib/nogc_sync_mut/dns/build.spl"
+        ]
+        for path in files:
+            val content = file_read(path)
+            expect(content.contains(".size()")).to_equal(false)
+
+    it "lowers resolve.spl, parse.spl, utilities.spl, and build.spl through MIR without unresolved method size":
+        val errs = lower_sync_dns_package_errors()
+        expect(errs.join("; ")).to_equal("")
+
+describe "sync DNS public functions behavioral coverage":
+    it "validates, normalizes, and reverses domains and IPs":
+        expect(dns_validate_domain("example.com")).to_equal(1)
+        expect(dns_validate_domain("")).to_equal(0)
+        expect(dns_validate_label("ok-label")).to_equal(1)
+        expect(dns_validate_label("-bad")).to_equal(0)
+        expect(dns_normalize_domain("Example.COM.")).to_equal("example.com")
+        expect(dns_reverse_ip_addr("192.0.2.1")).to_equal("1.2.0.192.in-addr.arpa")
+
+    it "builds an A query and parses it back with parse.spl":
+        val wire = dns_build_a_query(42, "example.com")
+        expect(wire).to_contain("DNS-MESSAGE:")
+        expect(wire).to_contain("ID=42;")
+        expect(wire).to_contain("Q=example.com:1;")
+        val msg = dns_parse_response(wire)
+        val hdr = dns_get_message_header(msg)
+        expect(dns_get_header_id(hdr)).to_equal(42)
+        expect(dns_get_header_qd_count(hdr)).to_equal(1)
+        val qs = dns_get_message_questions(msg)
+        expect(qs.len()).to_equal(1)
+
+    it "compresses/decompresses names, filters A records, and parses/formats utilities":
+        val compressed = dns_compress_name("example.com")
+        expect(dns_decompress_name(compressed)).to_equal("example.com")
+        val rr_a = dns_create_rr("example.com", DNS_TYPE_A, DNS_CLASS_IN, 300, "93.184.216.34")
+        val rr_mx = dns_create_rr("example.com", DNS_TYPE_MX, DNS_CLASS_IN, 300, "mail.example.com")
+        val only_a = dns_filter_a_records([rr_a, rr_mx])
+        expect(only_a.len()).to_equal(1)
+        expect(dns_parse_int("12345")).to_equal(12345)
+        expect(dns_parse_ttl("5m")).to_equal(300)
+        expect(dns_parse_ttl("2h")).to_equal(7200)
+        val hdr = dns_create_header(7, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0)
+        val q = dns_create_question("example.com", DNS_TYPE_A, DNS_CLASS_IN)
+        val msg = dns_create_message(hdr, [q], [rr_a], [], [])
+        val formatted = dns_format_message(msg)
+        expect(formatted).to_contain("Header: ID=7")
+        expect(formatted).to_contain("ANSWER SECTION:")
+        val ptr = dns_build_ptr_query(9, "192.0.2.1")
+        expect(ptr).to_contain("Q=1.2.0.192.in-addr.arpa:12;")

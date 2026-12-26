@@ -1,0 +1,215 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/text_static_builtins.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native lowering & HIR interpreter support for `text.from_bytes`
+
+Reproducer and prevention spec for:
+`text_from_bytes_has_no_native_lowering_2026-12-26`
+
+Verifies frontend -> HIR -> MIR -> LLVM IR lowering and self-hosted HIR
+interpreter evaluation for `text.from_bytes(bytes)` across ASCII `[u8]`,
+multi-byte UTF-8 `[u8]`, empty `[u8]` / `[]`, `[i64]` byte lists, chained
+text operations, wrong-arity rejection, and user-variable shadowing of `text`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{BackendResult, CodegenTarget, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+struct TextFromBytesAudit:
+    parse_error: text
+    hir_errors: [text]
+    mir_errors: [text]
+    llvm_errors: [text]
+    rt_bytes_calls: i64
+    llvm_ir: text
+
+fn audit_text_from_bytes(src: text, mod_name: text, fn_match: text) -> TextFromBytesAudit:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return TextFromBytesAudit(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: [],
+            mir_errors: [],
+            llvm_errors: [],
+            rt_bytes_calls: 0,
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var hir_errs: [text] = []
+    for err in hir_lowering.errors:
+        hir_errs.push(err.message)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var mir_errs: [text] = []
+    for err in mir_lowering.errors:
+        mir_errs.push(err.message)
+    var rt_bytes_calls = 0
+    for func in mir.functions.values():
+        if func.name == fn_match or func.name.ends_with("." + fn_match):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == "rt_bytes_to_text":
+                                        rt_bytes_calls = rt_bytes_calls + 1
+                                case _: ()
+                        case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    TextFromBytesAudit(
+        parse_error: "",
+        hir_errors: hir_errs,
+        mir_errors: mir_errs,
+        llvm_errors: llvm.codegen_errors,
+        rt_bytes_calls: rt_bytes_calls,
+        llvm_ir: ir
+    )
+
+fn run_hir_interp(src: text, mod_name: text) -> text:
+    val file = "testdata/" + mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    if hir_lowering.errors.len() > 0:
+        return "hir:" + hir_lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(BackendResult.Value(Value.Nil)): "nil"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "text.from_bytes native lowering and HIR interpreter":
+    it "lowers ASCII [u8] text.from_bytes to rt_bytes_to_text without unresolved errors":
+        val src = r"""fn probe() -> text:
+    val bytes: [u8] = [104 as u8, 105 as u8]
+    val s = text.from_bytes(bytes)
+    print s
+    s
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_ascii", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.hir_errors.len()).to_equal(0)
+        expect(audit.mir_errors.len()).to_equal(0)
+        expect(audit.llvm_errors.len()).to_equal(0)
+        expect(audit.rt_bytes_calls).to_equal(1)
+        expect(audit.llvm_ir).to_contain("declare ptr @rt_bytes_to_text(ptr)")
+        expect(audit.llvm_ir).to_contain("call ptr @rt_bytes_to_text(ptr ")
+
+    it "lowers multi-byte UTF-8 [u8] bytes cleanly through MIR and LLVM":
+        val src = r"""fn probe() -> text:
+    val utf8_bytes: [u8] = [195 as u8, 169 as u8, 240 as u8, 159 as u8, 152 as u8, 128 as u8]
+    "prefix:" + text.from_bytes(utf8_bytes)
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_utf8", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.hir_errors.len()).to_equal(0)
+        expect(audit.mir_errors.len()).to_equal(0)
+        expect(audit.llvm_errors.len()).to_equal(0)
+        expect(audit.rt_bytes_calls).to_equal(1)
+        expect(audit.llvm_ir).to_contain("call ptr @rt_bytes_to_text(ptr ")
+
+    it "lowers empty [u8] and empty [] literal inputs cleanly":
+        val src = r"""fn probe() -> i64:
+    val empty_u8: [u8] = []
+    val a = text.from_bytes(empty_u8)
+    val b = text.from_bytes([])
+    a.len() + b.len()
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_empty", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.hir_errors.len()).to_equal(0)
+        expect(audit.mir_errors.len()).to_equal(0)
+        expect(audit.llvm_errors.len()).to_equal(0)
+        expect(audit.rt_bytes_calls).to_equal(2)
+
+    it "lowers [i64] byte list inputs cleanly through MIR and LLVM":
+        val src = r"""fn probe() -> text:
+    val nums: [i64] = [104, 105]
+    text.from_bytes(nums)
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_i64", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.hir_errors.len()).to_equal(0)
+        expect(audit.mir_errors.len()).to_equal(0)
+        expect(audit.llvm_errors.len()).to_equal(0)
+        expect(audit.rt_bytes_calls).to_equal(1)
+        expect(audit.llvm_ir).to_contain("call ptr @rt_bytes_to_text(ptr ")
+
+    it "preserves user variable named text shadowing the builtin":
+        val src = r"""class ByteOwner:
+    tag: i64
+
+    fn from_bytes(xs: [u8]) -> i64:
+        self.tag + xs.len()
+
+fn probe() -> i64:
+    val text = ByteOwner(tag: 40)
+    val b: [u8] = [104 as u8, 105 as u8]
+    text.from_bytes(b)
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_shadow", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.hir_errors.len()).to_equal(0)
+        expect(audit.mir_errors.len()).to_equal(0)
+        expect(audit.llvm_errors.len()).to_equal(0)
+        expect(audit.rt_bytes_calls).to_equal(0)
+
+    it "rejects wrong arity with a fatal MIR error":
+        val src = r"""fn probe() -> text:
+    text.from_bytes()
+"""
+        val audit = audit_text_from_bytes(src, "text_from_bytes_arity", "probe")
+        expect(audit.parse_error).to_equal("")
+        expect(audit.mir_errors.len()).to_be_greater_than(0)
+        expect(audit.mir_errors.join("; ")).to_contain("text.from_bytes expects one byte array argument")
+
+    it "evaluates ASCII, multi-byte UTF-8, empty, and [i64] inputs in the self-hosted HIR interpreter":
+        val ascii_src = r"""fn main() -> text:
+    val bytes: [u8] = [104 as u8, 105 as u8]
+    text.from_bytes(bytes)
+"""
+        expect(run_hir_interp(ascii_src, "interp_ascii")).to_equal("str:hi")
+
+        val utf8_src = r"""fn main() -> text:
+    val bytes: [u8] = [195 as u8, 169 as u8]
+    text.from_bytes(bytes)
+"""
+        expect(run_hir_interp(utf8_src, "interp_utf8")).to_equal("str:é")
+
+        val empty_src = r"""fn main() -> text:
+    val bytes: [u8] = []
+    text.from_bytes(bytes)
+"""
+        expect(run_hir_interp(empty_src, "interp_empty")).to_equal("str:")
+
+        val i64_src = r"""fn main() -> text:
+    val nums: [i64] = [111, 107]
+    text.from_bytes(nums)
+"""
+        expect(run_hir_interp(i64_src, "interp_i64")).to_equal("str:ok")

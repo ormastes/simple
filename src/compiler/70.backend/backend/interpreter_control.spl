@@ -27,6 +27,7 @@ use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use compiler.backend.interpreter_calls.{interp_float_place, interp_check_scalar_place_v1, interp_one_level_v1, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_round_f32_result}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
@@ -52,6 +53,26 @@ fn _interp_value_to_f64(v: Value) -> f64?:
         case Value.Float(x): Some(x)
         case Value.Int(n): Some(n as f64)
         case _: None
+
+fn _eval_text_from_bytes_v1(arg: Value) -> Result<Value, BackendError>:
+    var bytes: [u8] = []
+    match arg:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Ok(Value.Nil)
+                        bytes.push(byte as u8)
+                    case _:
+                        return Ok(Value.Nil)
+        case _:
+            return Ok(Value.Nil)
+    if bytes.len() == 0:
+        return Ok(backend_value_string_v1(""))
+    match bytes_to_text_checked(bytes):
+        case Ok(converted): Ok(backend_value_string_v1(converted))
+        case Err(_): Ok(Value.Nil)
 
 fn _eval_float_builtin_method(f: f64, recv: Value, method_name: text, a: [Value], span: Span) -> Result<Value, BackendError>?:
     if a.len() == 0:
@@ -2644,19 +2665,26 @@ impl InterpreterBackendImpl:
         # enum's NamedVar, which evaluates to a function value (TODO 1007).
         match recv:
             case Value.Function(_):
-                if method_name == "from_char_code" and a.len() == 1:
+                if method_name == "from_char_code" or method_name == "from_bytes":
                     var recv_name = ""
                     match receiver.kind:
                         case HirExprKind.NamedVar(_, rn): recv_name = rn
                         case HirExprKind.Var(rs): recv_name = resolve_sym_name(rs, ctx)
                         case _: ()
                     if recv_name == "text":
-                        match a[0]:
-                            case Value.Int(code):
-                                val ch = if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF): char_from_code_inline(0) else: char_from_code_inline(code)
-                                return Ok(backend_value_string_v1(ch))
-                            case _:
+                        if method_name == "from_char_code":
+                            if a.len() != 1:
                                 return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
+                            match a[0]:
+                                case Value.Int(code):
+                                    val ch = if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF): char_from_code_inline(0) else: char_from_code_inline(code)
+                                    return Ok(backend_value_string_v1(ch))
+                                case _:
+                                    return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
+                        else:
+                            if a.len() != 1:
+                                return Err(BackendError.type_error("text.from_bytes expects one byte array argument", Some(span)))
+                            return _eval_text_from_bytes_v1(a[0])
                 if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx, span)?:
                     return Ok(built)
                 if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
