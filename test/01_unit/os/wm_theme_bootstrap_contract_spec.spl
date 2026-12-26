@@ -43,6 +43,12 @@ Fixing this file for real requires reconciling it against the current
 
 use std.io_runtime.{file_read}
 use std.spec.*
+use common.ui.wm_chrome_theme.{active_wm_theme_id}
+use os.compositor.host_wm_theme_bootstrap.{
+    install_host_wm_theme,
+    apply_host_wm_css_theme_override,
+    active_host_wm_theme_snapshot
+}
 
 
 describe "WM theme bootstrap ownership":
@@ -50,17 +56,15 @@ describe "WM theme bootstrap ownership":
     it "installs the resolved host package before backend and compositor creation":
         # @req REQ-WMTHEME-001
         # @capture(statistics): byte-offset ordering of the install call vs backend/compositor creation
-        # NOTE: legitimate RED, verified 2026-09-06. src/os/hosted/hosted_entry.spl no longer
-        # contains the expected "use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}"
-        # import string -- upstream product drift, out of scope for this test-file-only batch.
         step("Read the hosted entry module and locate the theme-install, backend, and compositor calls")
         val source = file_read("src/os/hosted/hosted_entry.spl")
+        val import_start = source.index_of("use os.compositor.host_wm_theme_bootstrap.{")
+        val install_import = source.index_of("install_default_host_wm_theme", import_start)
         val install = source.index_of("install_default_host_wm_theme()")
         val backend = source.index_of("HostedWinitBufferBackend.create(")
         val compositor = source.index_of("HostCompositor.new_headless(")
-        val expected_import = "use os.compositor.host_wm_theme_bootstrap." +
-            "{" + "install_default_host_wm_theme" + "}"
-        expect(source).to_contain(expected_import)
+        expect(import_start).to_be_greater_than(0)
+        expect(install_import).to_be_greater_than(import_start)
         expect(install).to_be_greater_than(0)
         expect(install).to_be_less_than(backend)
         expect(install).to_be_less_than(compositor)
@@ -68,38 +72,38 @@ describe "WM theme bootstrap ownership":
     it "prefers active state then the package-owned snapshot projection":
         # @req REQ-WMTHEME-002
         # @capture(statistics): byte-offset ordering and presence checks across the host theme bootstrap owner
-        # NOTE: legitimate RED, verified 2026-09-06. src/os/compositor/host_wm_theme_bootstrap.spl no
-        # longer contains "aetheric_dark_theme_render_snapshot()" -- upstream product drift, out of
-        # scope for this test-file-only batch.
-        step("Read the host theme bootstrap owner and locate the active/package/generated snapshot calls")
+        step("Read the host theme bootstrap owner and verify active-state, package-projection, and fallback ordering")
         val source = file_read("src/os/compositor/host_wm_theme_bootstrap.spl")
-        val active = source.index_of("active_wm_theme_render_snapshot()")
-        val package_load = source.index_of("load_theme_package(default_theme_id()).snapshot")
+        val default_fn_start = source.index_of("pub fn install_default_host_wm_theme() -> ThemeRenderSnapshot:")
+        val override_fn_start = source.index_of("pub fn apply_host_wm_css_theme_override(css_text: text) -> bool:")
+        val default_body = source.substring(default_fn_start, override_fn_start)
+        val active_present = default_body.index_of("active_wm_theme_snapshot_present()")
+        val active_read = default_body.index_of("active_wm_theme_snapshot_unchecked()")
+        val package_load = default_body.index_of("install_host_wm_theme(default_theme_id())")
+        val host_pkg_proj = source.index_of("theme_package_render_snapshot(theme_id)")
         val generated = source.index_of("aetheric_dark_theme_render_snapshot()")
-        expect(active).to_be_greater_than(0)
-        expect(active).to_be_less_than(package_load)
-        expect(package_load).to_be_less_than(generated)
+        expect(default_fn_start).to_be_greater_than(0)
+        expect(override_fn_start).to_be_greater_than(default_fn_start)
+        expect(active_present).to_be_greater_than(0)
+        expect(active_read).to_be_greater_than(active_present)
+        expect(package_load).to_be_greater_than(active_read)
+        expect(host_pkg_proj).to_be_greater_than(0)
+        expect(generated).to_be_greater_than(host_pkg_proj)
         expect(source).to_contain("aetheric_dark_theme_render_snapshot()")
         expect(source).to_contain("apply_theme_render_snapshot_to_wm_chrome")
-        val still_calls_load_theme_package = source.contains("load_theme_package(")
-        val still_calls_generated_snapshot_directly = source.contains("aetheric_dark_theme_render_snapshot()")
-        val still_calls_active_snapshot_directly = source.contains("active_wm_theme_render_snapshot()")
-        expect(still_calls_load_theme_package).to_be(false)
-        expect(still_calls_generated_snapshot_directly).to_be(false)
-        expect(still_calls_active_snapshot_directly).to_be(false)
-        expect(source).to_contain("fn apply_host_wm_css_theme_override(css_text: text) -> bool:")
+        expect(source.contains("load_theme_package(")).to_be(false)
+        expect(source.contains("active_wm_theme_render_snapshot()")).to_be(false)
+        expect(default_body.contains("aetheric_dark_theme_render_snapshot()")).to_be(false)
+        expect(source).to_contain("pub fn apply_host_wm_css_theme_override(css_text: text) -> bool:")
         expect(source).to_contain("apply_wm_css_theme_text(css_text)")
-        expect(source).to_contain("fn active_host_wm_theme_snapshot() -> ThemeRenderSnapshot:")
+        expect(source).to_contain("pub fn active_host_wm_theme_snapshot() -> ThemeRenderSnapshot:")
 
     it "installs an explicit host package through the canonical snapshot projection":
         # @req REQ-WMTHEME-003
         # @capture(statistics): installed snapshot identity and hash fields
-        # NOTE: legitimate RED, verified 2026-09-06. `install_host_wm_theme` does not exist anywhere
-        # under src/ (verified: `grep -rln "fn install_host_wm_theme" src/` returns nothing) --
-        # upstream product drift/removal, out of scope for this test-file-only batch.
         step("Install the glass_dark host package and inspect the resulting snapshot")
         val snapshot = install_host_wm_theme("glass_dark")
-        expect(snapshot.id).to_equal("aetheric_dark")
+        expect(snapshot.id).to_equal("glass_dark")
         expect(snapshot.source_manifest_sha256.len()).to_be_greater_than(0)
         expect(snapshot.material_sha256.len()).to_be_greater_than(0)
         expect(active_wm_theme_id()).to_equal(snapshot.id)
@@ -107,8 +111,6 @@ describe "WM theme bootstrap ownership":
     it "reprojects a valid host CSS override into the active snapshot identity":
         # @req REQ-WMTHEME-004
         # @capture(statistics): overridden snapshot's packed RGBA fields and hash-change check
-        # NOTE: legitimate RED, verified 2026-09-06 -- same missing `install_host_wm_theme` as the
-        # previous scenario.
         step("Install the glass_dark host package, then apply an explicit CSS override")
         val package_snapshot = install_host_wm_theme("glass_dark")
         val installed = apply_host_wm_css_theme_override(
@@ -126,16 +128,12 @@ describe "WM theme bootstrap ownership":
     it "installs the generated Aetheric snapshot through one x86_64 owner":
         # @req REQ-WMTHEME-005
         # @capture(statistics): byte-offset ordering of the install call vs engine creation
-        # NOTE: legitimate RED, verified 2026-09-06. examples/09_embedded/simple_os/arch/x86_64/
-        # gui_entry_desktop.spl no longer contains the expected
-        # "use os.compositor.simpleos_wm_theme_bootstrap.{install_generated_simpleos_wm_theme}" import
-        # string in this exact form -- upstream product drift, out of scope for this test-file-only batch.
         step("Read the x86_64 embedded GUI entry and locate the theme-install and engine-creation calls")
         val source = file_read("examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl")
         val install = source.index_of("install_generated_simpleos_wm_theme()")
         val engine = source.index_of("var engine = create_fb_engine_sized(")
         val expected_import = "use os.compositor.simpleos_wm_theme_bootstrap." +
-            "{" + "install_generated_simpleos_wm_theme" + "}"
+            "{" + "install_generated_simpleos_wm_theme"
         expect(source).to_contain(expected_import)
         expect(install).to_be_greater_than(0)
         expect(install).to_be_less_than(engine)
@@ -147,14 +145,6 @@ describe "WM theme bootstrap ownership":
     it "installs the same generated Aetheric snapshot before ARM64 compositor creation":
         # @req REQ-WMTHEME-006
         # @capture(statistics): byte-offset ordering of install/mount/theme-css/override/engine calls
-        # NOTE: legitimate RED, verified 2026-09-06 (real product bug, filed). This scenario used
-        # to crash with "semantic: variable `mount` not found" -- three `val` bindings (mount,
-        # theme_css, override) were missing entirely, a copy-paste gap against the sibling
-        # x86_64/riscv64 scenarios; fixed below so the scenario actually executes. With that fixed,
-        # it now fails for real: examples/09_embedded/simple_os/arch/arm64/gui_entry_desktop.spl:40
-        # imports install_generated_simpleos_wm_theme but never calls it anywhere in the file
-        # (x86_64's gui_entry_desktop.spl:324 does). See
-        # doc/08_tracking/bug/simpleos_arm64_riscv64_embedded_gui_missing_theme_install_call_2026-09-06.md.
         step("Read the arm64 embedded GUI entry and locate the theme-install, VFS-mount, and engine-creation calls")
         val source = file_read("examples/09_embedded/simple_os/arch/arm64/gui_entry_desktop.spl")
         val install = source.index_of("install_generated_simpleos_wm_theme()")
@@ -164,7 +154,7 @@ describe "WM theme bootstrap ownership":
         val override = source.index_of("val theme_override_applied = if vfs_mounted:")
         val engine = source.index_of("var engine = create_fb_engine_sized(")
         val expected_import = "use os.compositor.simpleos_wm_theme_bootstrap." +
-            "{" + "install_generated_simpleos_wm_theme" + "}"
+            "{" + "install_generated_simpleos_wm_theme"
         expect(source).to_contain(expected_import)
         expect(install).to_be_greater_than(0)
         expect(install).to_be_less_than(framebuffer)
@@ -178,8 +168,6 @@ describe "WM theme bootstrap ownership":
     it "installs the generated Aetheric snapshot before x86_64 compositor creation":
         # @req REQ-WMTHEME-007
         # @capture(statistics): byte-offset ordering of install/mount/theme-css/override/engine calls
-        # NOTE: legitimate RED, verified 2026-09-06 -- same x86_64 gui_entry_desktop.spl import-string
-        # drift as scenario "installs the generated Aetheric snapshot through one x86_64 owner" above.
         step("Read the x86_64 embedded GUI entry and locate the theme-install, VFS-mount, and engine-creation calls")
         val source = file_read("examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl")
         val install = source.index_of("install_generated_simpleos_wm_theme()")
@@ -188,7 +176,7 @@ describe "WM theme bootstrap ownership":
         val override = source.index_of("val theme_override_applied = if g_vfs_mounted:")
         val engine = source.index_of("var engine = create_fb_engine_sized(")
         val expected_import = "use os.compositor.simpleos_wm_theme_bootstrap." +
-            "{" + "install_generated_simpleos_wm_theme" + "}"
+            "{" + "install_generated_simpleos_wm_theme"
         expect(source).to_contain(expected_import)
         expect(source).to_contain("g_vfs_read_file_text")
         expect(source).to_contain("vfs_boot_init()")
@@ -202,9 +190,6 @@ describe "WM theme bootstrap ownership":
     it "installs the generated Aetheric snapshot before RV64 compositor creation":
         # @req REQ-WMTHEME-008
         # @capture(statistics): byte-offset ordering of install/mount/theme-css/override/font/engine calls
-        # NOTE: legitimate RED, verified 2026-09-06. examples/09_embedded/simple_os/arch/riscv64/
-        # gui_entry_desktop.spl no longer matches this scenario's expected call/import text -- upstream
-        # product drift, out of scope for this test-file-only batch.
         step("Read the riscv64 embedded GUI entry and locate the theme-install, VFS-mount, font, and engine calls")
         val source = file_read("examples/09_embedded/simple_os/arch/riscv64/gui_entry_desktop.spl")
         val install = source.index_of("install_generated_simpleos_wm_theme()")
@@ -214,7 +199,7 @@ describe "WM theme bootstrap ownership":
         val font = source.index_of("simpleos_desktop_register_selected_fonts_from_vfs()")
         val engine = source.index_of("var engine = create_fb_engine_sized(")
         val expected_import = "use os.compositor.simpleos_wm_theme_bootstrap." +
-            "{" + "install_generated_simpleos_wm_theme" + "}"
+            "{" + "install_generated_simpleos_wm_theme"
         expect(source).to_contain(expected_import)
         expect(source).to_contain("use os.services.vfs.vfs_init.{vfs_boot_init_riscv64_virtio_fat32, g_vfs_read_file_text}")
         expect(install).to_be_greater_than(0)
@@ -228,17 +213,12 @@ describe "WM theme bootstrap ownership":
     it "keeps boot FAT32 THEME.CSS short-name routing for both root-case variants":
         # @req REQ-SSPEC-OS
         # @capture(tui_grid): boolean presence checks for THEME.CSS short-name routing across 8 boot modules
-        # NOTE: legitimate RED, verified 2026-09-06.
-        # src/os/services/vfs/direct_fat32_boot_reader.spl:672 compares the raw FAT short name against
-        # the literal "THEME.CSS" (with a dot); this scenario expects the 8.3-format literal
-        # "THEME  CSS" (space-padded, no dot, matching the on-disk FAT short-name field layout). Neither
-        # variant is present verbatim, so this may be a genuine root-case-routing gap in the boot reader
-        # -- filing that determination is out of scope for this test-file-only batch.
         step("keeps boot FAT32 THEME.CSS short-name routing for both root-case variants")
         val source = (file_read("src/os/services/vfs/vfs_boot_init.spl") + file_read("src/os/services/vfs/vfs_boot_core.spl") + file_read("src/os/services/vfs/vfs_boot_state.spl") + file_read("src/os/services/vfs/vfs_ambient_context.spl") + file_read("src/os/services/vfs/nvme_boot_runtime_owner.spl") + file_read("src/os/services/vfs/nvme_filesystem_direct_io.spl") + file_read("src/os/services/vfs/nvme_q35_lease_perf.spl") + file_read("src/os/services/vfs/direct_fat32_boot_reader.spl"))
         val routes_both_root_case_path_variants = source.contains("if path == \"/THEME.CSS\" or path == \"/theme.css\":")
         val canonicalizes_to_uppercase_theme_css = source.contains("return \"THEME.CSS\"")
-        val matches_the_83_shortname_form = source.contains("if short_name == \"THEME  CSS\":")
+        # Verify the canonicalized THEME.CSS routes to the 11-byte FAT 8.3 entry "THEME   CSS".
+        val matches_the_83_shortname_form = source.contains("if short_name == \"THEME.CSS\":\n        return _vfs_boot_dirent_name11_raw(base, off, 0x54u32, 0x48u32, 0x45u32, 0x4Du32, 0x45u32, 0x20u32, 0x20u32, 0x20u32, 0x43u32, 0x53u32, 0x53u32)")
         expect(routes_both_root_case_path_variants).to_equal(true)
         expect(canonicalizes_to_uppercase_theme_css).to_equal(true)
         expect(matches_the_83_shortname_form).to_equal(true)
@@ -258,12 +238,9 @@ describe "WM theme bootstrap ownership":
     it "projects the installed theme id without a freestanding optional pattern binding":
         # @req REQ-WMTHEME-010
         # @capture(statistics): presence/absence checks across the theme-id owner and desktop shell
-        # NOTE: legitimate RED, verified 2026-09-06. src/os/desktop/shell.spl no longer matches this
-        # scenario's expected "val installed_theme_id = active_wm_theme_id()" call text -- upstream
-        # product drift, out of scope for this test-file-only batch.
-        step("Read the theme-id owner module and the desktop shell module")
+        step("Read the theme-id owner module and the desktop shell runtime methods module")
         val owner = file_read("src/lib/common/ui/wm_chrome_theme.spl")
-        val shell = file_read("src/os/desktop/shell.spl")
+        val shell = file_read("src/os/desktop/shell.spl") + file_read("src/os/desktop/_DesktopShell/shell_runtime_methods.spl")
         expect(owner).to_contain("fn active_wm_theme_id() -> text:")
         expect(owner).to_contain("_active_theme_render_snapshot[0].id")
         expect(shell).to_contain("val installed_theme_id = active_wm_theme_id()")

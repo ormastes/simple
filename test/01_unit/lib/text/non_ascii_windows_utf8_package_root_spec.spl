@@ -1,0 +1,124 @@
+# Regression spec for TODO 1267 / doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Covers Windows UTF-8 checkout roots, extended-length/UNC paths, manifest root
+# byte-prefix boundaries, and UTF-8 identity ordering.
+#
+# Uses the built-in describe/it/expect (no `use std.spec.*`) so it runs cleanly
+# across seed and native lanes.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.utf8.{text_byte_len}
+use compiler.driver.scv.compile_source_inventory_core.{
+    CompileSourceInventoryEntryV1, CompileSourceInventoryV1,
+    compile_source_inventory_digest_v1,
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_checkout_cache_root_v1,
+    compile_source_inventory_path_valid_v1,
+    compile_source_inventory_identity_cmp_v1
+}
+use compiler.driver.driver_build.native_full_inventory_sources.{
+    NativeFullInventorySourcesV1
+}
+use compiler.driver.cache.cold_package_ownership_v1.{
+    ColdPackageOwnershipManifestV1,
+    cold_package_ownership_capture_v1,
+    cold_package_ownership_rules_parse_v1
+}
+
+fn _utf8_pkg_entry(path: text, content: text) -> CompileSourceInventoryEntryV1:
+    val digest = sha256_text(content)
+    CompileSourceInventoryEntryV1(path, digest, digest, digest, digest, digest, text_byte_len(content))
+
+describe "Windows UTF-8 checkout roots and package root ownership":
+    it "normalizes Windows drive, extended-length, and UNC UTF-8 checkout paths":
+        expect(compile_source_inventory_plain_checkout_v1("C:\\w\u{f6}rk\\caf\u{e9}\\simple\\")).to_equal("C:/w\u{f6}rk/caf\u{e9}/simple")
+        expect(compile_source_inventory_plain_checkout_v1("\\\\?\\C:\\\u{65e5}\u{672c}\\pkg\\")).to_equal("C:/\u{65e5}\u{672c}/pkg")
+        expect(compile_source_inventory_plain_checkout_v1("\\\\?\\UNC\\srv\\caf\u{e9}\\repo\\")).to_equal("//srv/caf\u{e9}/repo")
+        expect(compile_source_inventory_checkout_cache_root_v1("D:\\caf\u{e9}\\\u{65e5}\u{672c}\\")).to_equal("D:/caf\u{e9}/\u{65e5}\u{672c}/build/scv")
+        expect(compile_source_inventory_checkout_cache_root_v1("\\\\?\\UNC\\host\\caf\u{e9}\\")).to_equal("//host/caf\u{e9}/build/scv")
+
+    it "rejects dot segments and relative roots while keeping POSIX backslashes":
+        expect(compile_source_inventory_plain_checkout_v1("C:\\caf\u{e9}\\..\\evil")).to_equal("")
+        expect(compile_source_inventory_plain_checkout_v1("C:\\caf\u{e9}\\.\\pkg")).to_equal("")
+        expect(compile_source_inventory_plain_checkout_v1("caf\u{e9}\\rel")).to_equal("")
+        expect(compile_source_inventory_plain_checkout_v1("/tmp/caf\u{e9}\\name/")).to_equal("/tmp/caf\u{e9}\\name")
+
+    it "validates UTF-8 source and manifest paths strictly":
+        expect(compile_source_inventory_path_valid_v1("src/caf\u{e9}/main.spl")).to_equal(true)
+        expect(compile_source_inventory_path_valid_v1("src/\u{65e5}\u{672c}/simple.sdn")).to_equal(true)
+        expect(compile_source_inventory_path_valid_v1("/src/caf\u{e9}/main.spl")).to_equal(false)
+        expect(compile_source_inventory_path_valid_v1("src/caf\u{e9}\\main.spl")).to_equal(false)
+        expect(compile_source_inventory_path_valid_v1("src/caf\u{e9}//main.spl")).to_equal(false)
+        expect(compile_source_inventory_path_valid_v1("src/caf\u{e9}/../main.spl")).to_equal(false)
+
+    it "selects UTF-8 manifest root by slash-terminated byte prefix without shadowing sibling":
+        val nested_manifest = "project:\n  name: cafe-pkg\n  note: h\u{e9}llo\n"
+        val std_manifest = "project:\n  name: simple-std\n"
+        val rt_manifest = "project:\n  name: simple.runtime\n"
+        val policy = "project:\n" +
+            "  name: simple-cold-package-ownership-policy\n" +
+            "ownership_v1:\n" +
+            "  schema: 1\n" +
+            "  rules:\n" +
+            "    cafe: \"src/caf\u{e9}|simple.cafe|src/caf\u{e9}/simple.sdn|cafe-pkg\"\n" +
+            "    sibling: \"src/caf\u{e9}_extra|simple.sibling||\"\n" +
+            "    lib: \"src/lib|simple.std|src/lib/simple.sdn|simple-std\"\n" +
+            "    os: \"src/os|simple.os||\"\n" +
+            "    runtime: \"src/runtime|simple.runtime|src/runtime/simple.sdn|simple.runtime\"\n"
+        val nested_src = "src/caf\u{e9}/mod.spl"
+        val sibling_src = "src/caf\u{e9}_extra/mod.spl"
+        val std_src = "src/lib/std.spl"
+        val os_src = "src/os/boot.spl"
+        val rt_src = "src/runtime/startup.spl"
+        val nested_body = "val greeting = \"h\u{e9}llo\u{2192}w\u{f6}rld\"\n"
+        val sibling_body = "val x = 1\n"
+        val std_body = "val s = 1\n"
+        val os_body = "val o = 1\n"
+        val rt_body = "val r = 1\n"
+        val inventory = CompileSourceInventoryV1(1, 1, [
+            _utf8_pkg_entry(nested_src, nested_body),
+            _utf8_pkg_entry("src/caf\u{e9}/simple.sdn", nested_manifest),
+            _utf8_pkg_entry(sibling_src, sibling_body),
+            _utf8_pkg_entry("src/lib/simple.sdn", std_manifest),
+            _utf8_pkg_entry(std_src, std_body),
+            _utf8_pkg_entry(os_src, os_body),
+            _utf8_pkg_entry("src/package_ownership/simple.sdn", policy),
+            _utf8_pkg_entry("src/runtime/simple.sdn", rt_manifest),
+            _utf8_pkg_entry(rt_src, rt_body)
+        ])
+        val sources = NativeFullInventorySourcesV1(
+            ["C:/w\u{f6}rk/" + nested_src, "C:/w\u{f6}rk/" + sibling_src,
+                "C:/w\u{f6}rk/" + std_src, "C:/w\u{f6}rk/" + os_src,
+                "C:/w\u{f6}rk/" + rt_src],
+            [nested_src, sibling_src, std_src, os_src, rt_src],
+            [sha256_text(nested_body), sha256_text(sibling_body),
+                sha256_text(std_body), sha256_text(os_body), sha256_text(rt_body)],
+            [text_byte_len(nested_body), text_byte_len(sibling_body),
+                text_byte_len(std_body), text_byte_len(os_body), text_byte_len(rt_body)],
+            5, sha256_text("C:/w\u{f6}rk"),
+            compile_source_inventory_digest_v1(inventory), sha256_text("receipt"))
+        val manifests = [
+            ColdPackageOwnershipManifestV1("src/caf\u{e9}/simple.sdn", nested_manifest),
+            ColdPackageOwnershipManifestV1("src/lib/simple.sdn", std_manifest),
+            ColdPackageOwnershipManifestV1("src/runtime/simple.sdn", rt_manifest)
+        ]
+        val captured = cold_package_ownership_capture_v1(inventory, sources, policy, manifests)
+        expect(captured.is_ok()).to_equal(true)
+        val result = captured.unwrap()
+        expect(result.members_by_source[nested_src].manifest_source_identity).to_equal("src/caf\u{e9}/simple.sdn")
+        expect(result.members_by_source[nested_src].manifest_digest).to_equal(sha256_text(nested_manifest))
+        expect(result.members_by_source[sibling_src].manifest_source_identity).to_equal("")
+        expect(result.members_by_source[sibling_src].package_identity).to_equal("simple.sibling")
+
+    it "rejects wrong character-count byte_count on UTF-8 manifest and orders UTF-8 identities consistently":
+        val bad_manifest = "project:\n  name: cafe-pkg\n  note: h\u{e9}llo\n"
+        expect(bad_manifest.byte_len() > bad_manifest.len()).to_equal(true)
+        val bad_policy = "project:\n" +
+            "  name: simple-cold-package-ownership-policy\n" +
+            "ownership_v1:\n" +
+            "  schema: 1\n" +
+            "  rules:\n" +
+            "    bad: \"src/caf\u{e9}|simple.caf\u{e9}||\"\n"
+        expect(cold_package_ownership_rules_parse_v1(bad_policy).is_err()).to_equal(true)
+        expect(compile_source_inventory_identity_cmp_v1("src/a/x.spl", "src/caf\u{e9}/x.spl")).to_equal(-1)
+        expect(compile_source_inventory_identity_cmp_v1("src/caf\u{e9}/x.spl", "src/caf\u{e9}/x.spl")).to_equal(0)
+        expect(compile_source_inventory_identity_cmp_v1("src/\u{65e5}/x.spl", "src/caf\u{e9}/x.spl")).to_equal(1)
