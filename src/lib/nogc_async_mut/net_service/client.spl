@@ -60,7 +60,9 @@
 #
 # Secrets: the caller may wipe its own list as soon as begin_write returned. The
 # client overwrites its copy when the operation ended; the copies the driver
-# made for sending stay.
+# made for sending stay. begin_write_secret wipes the caller's list immediately
+# (including on error), the client copy when the operation ends, and the
+# driver's pending copy and any slice piece on completion, cancel, error, or close.
 #
 # Addresses are IPv4 only, as the runtime's sockets are. Names are taken from
 # /etc/hosts, else asked of the servers in /etc/resolv.conf.
@@ -76,8 +78,9 @@
 # its A records are taken, whatever name they carry. Nothing is signed: who can
 # read the way to the name server can forge the answer. TLS will tell.
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.text_bytes.{bytes_to_text}
-use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.driver.{IoDriver, TcpPeerProbe, probe_tcp_peer}
 use std.nogc_async_mut.io.file_ops.{file_read_text}
 use std.nogc_async_mut.io.time_ops.{time_now_nanos}
 use std.nogc_async_mut.net_service.client_resolve.{
@@ -145,6 +148,7 @@ class NetOp:
     # What a write sends, or what a read got.
     data: NetBytes
     written: i64
+    secret: bool
     # connect
     host: NetBytes
     port: i64
@@ -276,6 +280,35 @@ pub class NetClient:
         self._send_next(i)
         Ok(self.ops[i].handle)
 
+    # Like begin_write, for secrets: volatile-zeroes `data` before returning
+    # (even on error), wipes the client copy on completion/cancel/error, and
+    # submits through IoDriver.submit_send_secret_span so driver send buffers
+    # are volatile-zeroed on completion, cancel, error, and close.
+    me begin_write_secret(conn: i64, mut data: [u8], timeout_ms: i64) -> Result<i64, NetError>:
+        val free = self._free_socket(conn, OP_WRITE, timeout_ms)
+        match free:
+            case Err(error):
+                if data.len() > 0:
+                    val _wiped = secure_zero_u8_slots(data)
+                return Err(error)
+            case Ok(_): pass_do_nothing
+        if data.len() < 1 or data.len() > self.limits.max_write_bytes:
+            if data.len() > 0:
+                val _wiped = secure_zero_u8_slots(data)
+            return Err(NetError(kind: NetErrorKind.Limit, message: "a write of {data.len()} bytes, at most {self.limits.max_write_bytes}"))
+        val allocated = self._new_op(OP_WRITE, conn, timeout_ms)
+        match allocated:
+            case Err(error):
+                if data.len() > 0:
+                    val _wiped = secure_zero_u8_slots(data)
+                return Err(error)
+            case Ok(i):
+                self.ops[i].secret = true
+                self.ops[i].data.put(data)
+                val _wiped = secure_zero_u8_slots(data)
+                self._send_next(i)
+                Ok(self.ops[i].handle)
+
     # ---- progress ----
 
     me step(handle: i64, budget_ms: i64) -> NetStep:
@@ -348,8 +381,11 @@ pub class NetClient:
     me _send_next(i: i64):
         val op = self.ops[i]
         val left = op.data.buf.len() - op.written
-        op.main_op = self.driver.submit_send_span(self._fd_of(op.conn), op.data.buf, op.written,
-            if left > NET_WRITE_SPAN_BYTES: NET_WRITE_SPAN_BYTES else: left)
+        val span = if left > NET_WRITE_SPAN_BYTES: NET_WRITE_SPAN_BYTES else: left
+        if op.secret:
+            op.main_op = self.driver.submit_send_secret_span(self._fd_of(op.conn), op.data.buf, op.written, span)
+        else:
+            op.main_op = self.driver.submit_send_span(self._fd_of(op.conn), op.data.buf, op.written, span)
 
     # Connects to the next address. A silent one gets its share of the time
     # that is left, not all of it.
@@ -564,6 +600,13 @@ pub class NetClient:
     fn is_open(conn: i64) -> bool:
         self._fd_of(conn) >= 0
 
+    # Zero-wait non-consuming peer-readiness peek: never reads and never
+    # submits a receive operation. Closed for an unknown or closed connection.
+    fn probe_peer(conn: i64) -> TcpPeerProbe:
+        val fd = self._fd_of(conn)
+        if fd < 0: return TcpPeerProbe.Closed
+        probe_tcp_peer(fd)
+
     # ---- tables ----
 
     # The row of an ended operation of this kind, which gets free; its fields
@@ -621,7 +664,7 @@ pub class NetClient:
         if row < 0 and self.ops.len() < self.limits.max_operations and self.ops.len() < NET_SLOT_SPAN:
             row = self.ops.len()
             self.ops.push(NetOp(handle: 0, kind: OP_FREE, state: NetStep.Failed, error_kind: NetErrorKind.Invalid, message: NetBytes(buf: []),
-                deadline_ms: 0, conn: 0, main_op: 0, timer_op: 0, data: NetBytes(buf: []), written: 0,
+                deadline_ms: 0, conn: 0, main_op: 0, timer_op: 0, data: NetBytes(buf: []), written: 0, secret: false,
                 host: NetBytes(buf: []), port: 0, addresses: [], next_address: 0, servers: [], asked: 0, query_id: -1, udp_fd: -1))
         if row < 0:
             i = 0
@@ -644,6 +687,7 @@ pub class NetClient:
         op.timer_op = 0
         op.data.wipe()
         op.written = 0
+        op.secret = false
         op.addresses.clear()
         op.next_address = 0
         op.servers.clear()
@@ -690,6 +734,9 @@ pub class NetConn:
     fn peer_addr() -> text:
         self.client.peer_addr(self.conn)
 
+    fn probe_peer() -> TcpPeerProbe:
+        self.client.probe_peer(self.conn)
+
     me close():
         self.client.shutdown()
 
@@ -709,5 +756,6 @@ pub fn net_connect_wait(target: NetTarget) -> Result<NetConn, NetError>:
     Err(begun.unwrap_err())
 
 export NetClient, NetConn, net_wait, net_connect_wait
+export TcpPeerProbe
 export NetStep, NetErrorKind, NetError, NetSecurity, NetTarget, NetClientLimits
 export net_client_limits_default, net_target_plain

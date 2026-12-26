@@ -26,11 +26,12 @@ driver.close()
 ```
 """
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
 use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_async_mut.io.wait_rows.{WaitRows}
 use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
-use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_set_nonblocking, io_tcp_close, io_tcp_peer_addr, io_socket_connect_start}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_set_nonblocking, io_tcp_close, io_tcp_peer_addr, io_socket_connect_start, io_tcp_connect_start, io_tcp_connect_poll}
 use std.nogc_sync_mut.io.udp.{io_udp_recv_from}
 
 val ERR_UNSUPPORTED: i64 = -38
@@ -180,6 +181,7 @@ class IoDriver:
     _fh_data: [text]
     _bytes_pending_ids: [i64]
     _bytes_pending_data: [[u8]]
+    _bytes_pending_secret: [bool]
     _recv_byte_ids: [i64]
     _recv_byte_data: [[u8]]
     _utf8_fds: [i64]
@@ -210,6 +212,7 @@ class IoDriver:
             _fh_ids: [], _fh_paths: [], _fh_data: [],
             _bytes_pending_ids: [],
             _bytes_pending_data: [],
+            _bytes_pending_secret: [],
             _recv_byte_ids: [],
             _recv_byte_data: [],
             _utf8_fds: [],
@@ -684,14 +687,27 @@ class IoDriver:
         []
 
     me _store_send_bytes(op_id: i64, data: [u8]):
+        self._store_send_bytes_mode(op_id, data, false)
+
+    me _store_send_secret(op_id: i64, data: [u8]):
+        self._store_send_bytes_mode(op_id, data, true)
+
+    me _store_send_bytes_mode(op_id: i64, data: [u8], secret: bool):
         var i = 0
         while i < self._bytes_pending_ids.len() and i < self._bytes_pending_data.len():
             if self._bytes_pending_ids[i] == op_id:
+                if i < self._bytes_pending_secret.len() and self._bytes_pending_secret[i] and self._bytes_pending_data[i].len() > 0:
+                    val _wiped = secure_zero_u8_slots(self._bytes_pending_data[i])
                 self._bytes_pending_data[i] = data
+                if i < self._bytes_pending_secret.len():
+                    self._bytes_pending_secret[i] = secret
+                else:
+                    self._bytes_pending_secret.push(secret)
                 return
             i = i + 1
         self._bytes_pending_ids.push(op_id)
         self._bytes_pending_data.push(data)
+        self._bytes_pending_secret.push(secret)
 
     # Every ended byte send must come through here: a kept row is scanned by
     # each later send.
@@ -699,11 +715,17 @@ class IoDriver:
         var i = 0
         while i < self._bytes_pending_ids.len():
             if self._bytes_pending_ids[i] == op_id:
+                if i < self._bytes_pending_secret.len() and self._bytes_pending_secret[i] and i < self._bytes_pending_data.len() and self._bytes_pending_data[i].len() > 0:
+                    val _wiped = secure_zero_u8_slots(self._bytes_pending_data[i])
                 val last = self._bytes_pending_ids.len() - 1
                 self._bytes_pending_ids[i] = self._bytes_pending_ids[last]
                 self._bytes_pending_data[i] = self._bytes_pending_data[last]
+                if i < self._bytes_pending_secret.len() and last < self._bytes_pending_secret.len():
+                    self._bytes_pending_secret[i] = self._bytes_pending_secret[last]
                 self._bytes_pending_ids.pop()
                 self._bytes_pending_data.pop()
+                if self._bytes_pending_secret.len() > 0:
+                    self._bytes_pending_secret.pop()
                 return
             i = i + 1
 
@@ -715,12 +737,16 @@ class IoDriver:
         while i < self._bytes_pending_ids.len() and i < self._bytes_pending_data.len():
             if self._bytes_pending_ids[i] == op_id:
                 var sent: i64 = 0
+                val is_secret = i < self._bytes_pending_secret.len() and self._bytes_pending_secret[i]
                 if offset == 0 and length == self._bytes_pending_data[i].len():
                     unsafe(capabilities: [ffi]):
                         sent = rt_io_tcp_write_bytes(fd, self._bytes_pending_data[i])
                 else:
+                    var piece = self._bytes_pending_data[i][offset:offset + length]
                     unsafe(capabilities: [ffi]):
-                        sent = rt_io_tcp_write_bytes(fd, self._bytes_pending_data[i][offset:offset + length])
+                        sent = rt_io_tcp_write_bytes(fd, piece)
+                    if is_secret and piece.len() > 0:
+                        val _wiped = secure_zero_u8_slots(piece)
                 return sent
             i = i + 1
         0
@@ -752,9 +778,15 @@ class IoDriver:
     # sockets or an event loop connects inside the next poll and blocks it.
     me submit_connect_timeout(addr: text, timeout_ms: i64) -> i64:
         val limit = if timeout_ms > 0: timeout_ms else: 1
-        # The interpreter's socket numbers are no descriptors, so the event
-        # loop cannot watch them.
-        val fd = if is_interpreter_runtime(): -1 else: io_tcp_socket_create(0)
+        # The interpreter's socket numbers are no event-loop descriptors, so
+        # poll them with io_tcp_connect_poll (fd2 == 1 sentinel) instead of
+        # blocking inside rt_io_tcp_connect_timeout.
+        if is_interpreter_runtime():
+            val pending_fd = io_tcp_connect_start(addr)
+            if pending_fd >= 0:
+                return self._push_op(_OP_CONNECT, pending_fd, 1, "", 0, 0, 0, "", self._now_ms() + limit)
+            return self._push_op(_OP_CONNECT, -1, -1, addr, 0, 0, 0, "", 0)
+        val fd = io_tcp_socket_create(0)
         if fd >= 0:
             if io_tcp_set_nonblocking(fd, true):
                 # Says false while the connect is under way as well as when it
@@ -806,6 +838,17 @@ class IoDriver:
         self._ev_register_write(fd)
         val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, offset, length, "", 0)
         self._store_send_bytes(id, data)
+        return id
+
+    # Sends data[offset .. offset + length] like submit_send_span, and
+    # volatile-zeroes the driver's pending copy and any slice piece on
+    # completion, cancel, error, or close.
+    me submit_send_secret_span(fd: i64, data: [u8], offset: i64, length: i64) -> i64:
+        if offset < 0 or length < 0 or offset > data.len() or length > data.len() - offset:
+            return self._push_op(_OP_SEND_BYTES, -1, 0, "", 0, 0, 0, "", 0)
+        self._ev_register_write(fd)
+        val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, offset, length, "", 0)
+        self._store_send_secret(id, data)
         return id
 
     me submit_sendfile(sock_fd: i64, file_fd: i64, offset: i64, len: i64) -> i64:
@@ -888,7 +931,9 @@ class IoDriver:
                 return
             if now_ms < 0:
                 now_ms = self._now_ms()
-            val left = self._rows.time_of(i) - now_ms
+            var left = self._rows.time_of(i) - now_ms
+            if self._rows.type_of(i) == _OP_CONNECT and self._rows.fd2_of(i) == 1 and left > 1:
+                left = 1
             if left <= 0:
                 return
             if wait < 0 or left < wait:
@@ -960,13 +1005,15 @@ class IoDriver:
             if self._rows.type_of(scan) == _OP_TIMEOUT or self._is_connecting(scan):
                 if now_ms < 0:
                     now_ms = self._now_ms()
-                val rem = self._rows.time_of(scan) - now_ms
+                var rem = self._rows.time_of(scan) - now_ms
+                if self._rows.type_of(scan) == _OP_CONNECT and self._rows.fd2_of(scan) == 1 and rem > 1:
+                    rem = 1
                 if rem <= 0:
                     has_immediate = true
                 elif not has_timer or rem < min_timer_ms:
                     has_timer = true
                     min_timer_ms = rem
-                    min_timer_deadline_ms = self._rows.time_of(scan)
+                    min_timer_deadline_ms = now_ms + rem
             else:
                 has_immediate = true
             scan = self._rows.next_of(scan)
@@ -1090,7 +1137,22 @@ class IoDriver:
                     return true
 
         elif ot == _OP_CONNECT and fd >= 0:
-            if self._is_write_ready(ready_fds, ready_modes, fd):
+            if self._rows.fd2_of(i) == 1:
+                val state = io_tcp_connect_poll(fd)
+                if state > 0:
+                    io_tcp_set_nonblocking(fd, false)
+                    self._drop_recv_decoder(fd)
+                    self._complete_fd(oid, fd, 0, "", fd)
+                    return true
+                if state < 0:
+                    io_tcp_close(fd)
+                    self._complete_fd(oid, -1, 0, "", -1)
+                    return true
+                if self._now_ms() >= self._rows.time_of(i):
+                    io_tcp_close(fd)
+                    self._complete_fd(oid, -1, 1, "", -1)
+                    return true
+            elif self._is_write_ready(ready_fds, ready_modes, fd):
                 if (io_tcp_peer_addr(fd) ?? "") != "":
                     self._ev_deregister(fd)
                     io_tcp_set_nonblocking(fd, false)
@@ -1100,12 +1162,15 @@ class IoDriver:
                     self._close_connect_socket(fd)
                     self._complete_fd(oid, -1, 0, "", -1)
                 return true
-            if self._now_ms() >= self._rows.time_of(i):
+            elif self._now_ms() >= self._rows.time_of(i):
                 self._close_connect_socket(fd)
                 self._complete_fd(oid, -1, 1, "", -1)
                 return true
 
         elif ot == _OP_CONNECT:
+            if self._rows.fd2_of(i) < 0:
+                self._complete_fd(oid, -1, 0, "", -1)
+                return true
             val timeout = if self._rows.fd2_of(i) > 0: self._rows.fd2_of(i) else: 1
             val addr = self._rows.data_of(i)
             val connect_fd = unsafe(capabilities: [ffi]):
@@ -1367,8 +1432,14 @@ class IoDriver:
         self._fh_ids = []
         self._fh_paths = []
         self._fh_data = []
+        var si = 0
+        while si < self._bytes_pending_data.len():
+            if si < self._bytes_pending_secret.len() and self._bytes_pending_secret[si] and self._bytes_pending_data[si].len() > 0:
+                val _wiped = secure_zero_u8_slots(self._bytes_pending_data[si])
+            si = si + 1
         self._bytes_pending_ids = []
         self._bytes_pending_data = []
+        self._bytes_pending_secret = []
         self._recv_byte_ids = []
         self._recv_byte_data = []
         self._utf8_fds = []
