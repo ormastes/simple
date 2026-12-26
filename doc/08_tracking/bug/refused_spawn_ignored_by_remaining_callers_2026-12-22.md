@@ -1,7 +1,7 @@
 # Six callers ignore a refused thread spawn
 
-Status: open, partly fixed. Fix: `ac60ea9773ab823f5eb1b80c222ddd39cdfa28c8`,
-`9535888369ad6d64f3bb067c4f3fd58295cb4d4c`.
+Status: blocked (simple_make.spl fixed; 2 simple-office callers and unparseable property/runner.spl remain). Fix: `ac60ea9773ab823f5eb1b80c222ddd39cdfa28c8`,
+`9535888369ad6d64f3bb067c4f3fd58295cb4d4c`, `3ab15e0d510c0a805b1bd6d321eb34cb1c37accc`.
 
 A refused spawn returns handle 0 and never runs the closure. These callers did not
 look at the handle. "Frozen" means listed in `config/check/frozen_migrated_sources.sdn`;
