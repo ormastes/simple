@@ -1,0 +1,533 @@
+# Unit tests for spm compiled_bundle_v2 (`simple-libs-bundle/2`, T01/T09/T12).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    file_write_exact,
+    file_write_bytes,
+    file_read_result,
+    dir_create_all,
+    dir_remove_all,
+    dir_walk
+}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use app.spm.compiled_bundle_v2.{
+    COMPILED_LIB_BUNDLE_SCHEMA_V2,
+    CompiledLibVariantKeyV2,
+    CompiledLibMemberV2,
+    CompiledLibBundleManifestV2,
+    compiled_bundle_validate_v2,
+    compiled_bundle_variant_matches_v2,
+    compiled_bundle_select_variant_v2,
+    compiled_bundle_install_generation_v2,
+    compiled_bundle_rollback_generation_v2,
+    compiled_bundle_resolve_import_source_free_v2
+}
+
+val _TEST_ROOT = "build/tmp/compiled_bundle_v2_spec"
+
+fn _make_variant(
+    target_triple: text,
+    object_format: text,
+    abi_version: text,
+    runtime_family: text,
+    gc_mode: text,
+    exec_mode: text,
+    feature_set: text,
+    cpu_baseline: text
+) -> CompiledLibVariantKeyV2:
+    CompiledLibVariantKeyV2(
+        target_triple: target_triple,
+        object_format: object_format,
+        abi_version: abi_version,
+        runtime_family: runtime_family,
+        gc_mode: gc_mode,
+        exec_mode: exec_mode,
+        feature_set: feature_set,
+        cpu_baseline: cpu_baseline
+    )
+
+fn _host_variant() -> CompiledLibVariantKeyV2:
+    _make_variant(
+        "x86_64-pc-windows-msvc",
+        "coff",
+        "simple-abi-1",
+        "nogc_sync_mut",
+        "nogc",
+        "native",
+        "default",
+        "x86-64"
+    )
+
+fn _write_member_file(src_dir: text, role: text, rel_path: text, content: text) -> CompiledLibMemberV2:
+    val full = "{src_dir}/{rel_path}"
+    val slash = full.rfind("/")
+    if slash > 0:
+        val _mk = dir_create_all(full.substring(0, slash))
+    val ok = file_write_exact(full, content)
+    expect(ok).to_equal(true)
+    CompiledLibMemberV2(
+        role: role,
+        relative_path: rel_path,
+        byte_len: content.byte_len(),
+        sha256: sha256_text(content)
+    )
+
+fn _make_bundle(
+    src_dir: text,
+    package_id: text,
+    version: text,
+    generation_id: text,
+    producer_tag: text,
+    variant: CompiledLibVariantKeyV2,
+    iface_content: text,
+    exec_content: text
+) -> CompiledLibBundleManifestV2:
+    val iface_m = _write_member_file(src_dir, "interface", "meta/exports.iface", iface_content)
+    val exec_m = _write_member_file(src_dir, "executable", "lib/pkg.smf", exec_content)
+    CompiledLibBundleManifestV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: package_id,
+        version: version,
+        generation_id: generation_id,
+        producer_digest: sha256_text(producer_tag),
+        variant: variant,
+        interface_member: "meta/exports.iface",
+        executable_member: "lib/pkg.smf",
+        members: [iface_m, exec_m]
+    )
+
+fn _valid_manifest(variant: CompiledLibVariantKeyV2) -> CompiledLibBundleManifestV2:
+    val digest = sha256_text("compiled-payload-v1")
+    CompiledLibBundleManifestV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: "demo-lib",
+        version: "1.0.0",
+        generation_id: "gen-0001",
+        producer_digest: sha256_text("producer-1"),
+        variant: variant,
+        interface_member: "meta/exports.iface",
+        executable_member: "lib/demo.smf",
+        members: [
+            CompiledLibMemberV2(role: "interface", relative_path: "meta/exports.iface", byte_len: 16, sha256: digest),
+            CompiledLibMemberV2(role: "executable", relative_path: "lib/demo.smf", byte_len: 128, sha256: digest)
+        ]
+    )
+
+fn _manifest_with_single_member(rel_path: text) -> CompiledLibBundleManifestV2:
+    val digest = sha256_text("single-member")
+    CompiledLibBundleManifestV2(
+        schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+        package_id: "demo-lib",
+        version: "1.0.0",
+        generation_id: "gen-0001",
+        producer_digest: sha256_text("producer-1"),
+        variant: _host_variant(),
+        interface_member: rel_path,
+        executable_member: rel_path,
+        members: [
+            CompiledLibMemberV2(role: "both", relative_path: rel_path, byte_len: 12, sha256: digest)
+        ]
+    )
+
+fn _count_spl_files(root: text) -> i64:
+    val files = dir_walk(root)
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < files.len():
+        if files[i].lower().ends_with(".spl"):
+            count = count + 1
+        i = i + 1
+    count
+
+describe "compiled_bundle_v2 lifecycle (T01/T12)":
+    it "installs v1, upgrades to v2, resolves source-free with zero .spl files, and rolls back to v1":
+        val case_root = "{_TEST_ROOT}/lifecycle"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_v1 = "{case_root}/src_v1"
+        val src_v2 = "{case_root}/src_v2"
+        val host = _host_variant()
+        val m1 = _make_bundle(
+            src_v1,
+            "math-core",
+            "1.0.0",
+            "gen-0001",
+            "producer-v1",
+            host,
+            "export add_i64\nsymbol: mul_i64\n",
+            "SMF2-BINARY-PAYLOAD-V1-0001"
+        )
+        val m2 = _make_bundle(
+            src_v2,
+            "math-core",
+            "2.0.0",
+            "gen-0002",
+            "producer-v2",
+            host,
+            "export add_i64\nexport mul_i64\nexport fma_i64\n",
+            "SMF2-BINARY-PAYLOAD-V2-0002-EXTENDED"
+        )
+        val r1 = compiled_bundle_install_generation_v2(store_root, src_v1, m1, true)
+        expect(r1.is_ok()).to_equal(true)
+        val rec1 = r1.unwrap()
+        expect(rec1.generation_id).to_equal("gen-0001")
+        expect(rec1.previous_generation).to_equal("")
+        expect(rec1.member_count).to_equal(2)
+        expect(rec1.producer_digest).to_equal(sha256_text("producer-v1"))
+
+        val r2 = compiled_bundle_install_generation_v2(store_root, src_v2, m2, true)
+        expect(r2.is_ok()).to_equal(true)
+        val rec2 = r2.unwrap()
+        expect(rec2.generation_id).to_equal("gen-0002")
+        expect(rec2.previous_generation).to_equal("gen-0001")
+        expect(rec2.producer_digest).to_equal(sha256_text("producer-v2"))
+
+        # Confirm zero .spl files exist anywhere under store or source staging dirs.
+        expect(_count_spl_files(case_root)).to_equal(0)
+
+        # Source-free import resolves active v2 generation with source_files_opened == 0.
+        val imp2 = compiled_bundle_resolve_import_source_free_v2(store_root, "math-core", host)
+        expect(imp2.is_ok()).to_equal(true)
+        val res2 = imp2.unwrap()
+        expect(res2.generation_id).to_equal("gen-0002")
+        expect(res2.version).to_equal("2.0.0")
+        expect(res2.producer_digest).to_equal(sha256_text("producer-v2"))
+        expect(res2.executable_sha256).to_equal(sha256_text("SMF2-BINARY-PAYLOAD-V2-0002-EXTENDED"))
+        expect(res2.source_files_opened).to_equal(0)
+        expect(res2.exports.len()).to_equal(3)
+        expect(res2.exports[2]).to_equal("fma_i64")
+
+        # Delete source dirs completely to prove import does not touch source dirs.
+        val _rm1 = dir_remove_all(src_v1)
+        val _rm2 = dir_remove_all(src_v2)
+        val imp2_again = compiled_bundle_resolve_import_source_free_v2(store_root, "math-core", host)
+        expect(imp2_again.is_ok()).to_equal(true)
+        expect(imp2_again.unwrap().source_files_opened).to_equal(0)
+
+        # Rollback restores v1 atomically after verifying its stored manifest and members.
+        val rb = compiled_bundle_rollback_generation_v2(store_root, "math-core")
+        expect(rb.is_ok()).to_equal(true)
+        val rb_rec = rb.unwrap()
+        expect(rb_rec.generation_id).to_equal("gen-0001")
+        expect(rb_rec.previous_generation).to_equal("gen-0002")
+        expect(rb_rec.producer_digest).to_equal(sha256_text("producer-v1"))
+        expect(rb_rec.manifest_sha256).to_equal(rec1.manifest_sha256)
+
+        val imp1 = compiled_bundle_resolve_import_source_free_v2(store_root, "math-core", host)
+        expect(imp1.is_ok()).to_equal(true)
+        val res1 = imp1.unwrap()
+        expect(res1.generation_id).to_equal("gen-0001")
+        expect(res1.version).to_equal("1.0.0")
+        expect(res1.producer_digest).to_equal(sha256_text("producer-v1"))
+        expect(res1.executable_sha256).to_equal(sha256_text("SMF2-BINARY-PAYLOAD-V1-0001"))
+        expect(res1.source_files_opened).to_equal(0)
+        expect(res1.exports.len()).to_equal(2)
+        expect(res1.exports[0]).to_equal("add_i64")
+        expect(res1.exports[1]).to_equal("mul_i64")
+
+    it "round-trips SDN escaping for CR, LF, tab, quote, and backslash metadata":
+        val case_root = "{_TEST_ROOT}/sdn_escape"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_dir = "{case_root}/src"
+        val tricky_feature = "feat:\"a\\b\"\tline1\r\nline2"
+        val tricky_version = "1.0.0+meta\"\\v1\tln1\r\nln2"
+        val variant = _make_variant(
+            "x86_64-pc-windows-msvc",
+            "coff",
+            "simple-abi-1",
+            "nogc_sync_mut",
+            "nogc",
+            "native",
+            tricky_feature,
+            "x86-64"
+        )
+        val m = _make_bundle(
+            src_dir,
+            "esc-pkg",
+            tricky_version,
+            "gen-esc-1",
+            "producer-esc",
+            variant,
+            "export ping\n",
+            "SMF2-ESC"
+        )
+        val inst = compiled_bundle_install_generation_v2(store_root, src_dir, m, true)
+        expect(inst.is_ok()).to_equal(true)
+        val active_raw = file_read_result("{store_root}/esc-pkg/active_generation.sdn").unwrap()
+        expect(active_raw.contains("version: \"1.0.0+meta\\\"\\\\v1\\tln1\\r\\nln2\"")).to_equal(true)
+        val imp = compiled_bundle_resolve_import_source_free_v2(store_root, "esc-pkg", variant)
+        expect(imp.is_ok()).to_equal(true)
+        val res = imp.unwrap()
+        expect(res.version).to_equal(tricky_version)
+        expect(res.variant.feature_set).to_equal(tricky_feature)
+        expect(res.source_files_opened).to_equal(0)
+
+    it "handles idempotent reinstall of the same generation and rejects conflicting reinstall":
+        val case_root = "{_TEST_ROOT}/idempotent"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_a = "{case_root}/src_a"
+        val src_b = "{case_root}/src_b"
+        val host = _host_variant()
+        val m_a = _make_bundle(src_a, "idem-pkg", "1.0.0", "gen-1", "prod-a", host, "export a\n", "BIN-A")
+        val m_b = _make_bundle(src_b, "idem-pkg", "1.0.0", "gen-1", "prod-b", host, "export b\n", "BIN-B")
+        val r1 = compiled_bundle_install_generation_v2(store_root, src_a, m_a, true)
+        expect(r1.is_ok()).to_equal(true)
+        val r1_again = compiled_bundle_install_generation_v2(store_root, src_a, m_a, true)
+        expect(r1_again.is_ok()).to_equal(true)
+        val r_conflict = compiled_bundle_install_generation_v2(store_root, src_b, m_b, true)
+        expect(r_conflict.is_err()).to_equal(true)
+
+    it "fails rollback when no previous_generation exists":
+        val case_root = "{_TEST_ROOT}/rollback_none"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_dir = "{case_root}/src"
+        val host = _host_variant()
+        val m = _make_bundle(src_dir, "single-gen", "1.0.0", "gen-0001", "prod-1", host, "export only\n", "BIN-1")
+        val inst = compiled_bundle_install_generation_v2(store_root, src_dir, m, true)
+        expect(inst.is_ok()).to_equal(true)
+        val rb = compiled_bundle_rollback_generation_v2(store_root, "single-gen")
+        expect(rb.is_err()).to_equal(true)
+
+describe "compiled_bundle_v2 variant matching (T09)":
+    it "selects only an exact 8-field match":
+        val host = _host_variant()
+        val wrong_abi = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-2", "nogc_sync_mut", "nogc", "native", "default", "x86-64"))
+        val wrong_gc = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-1", "nogc_sync_mut", "gc", "native", "default", "x86-64"))
+        val wrong_cpu = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-1", "nogc_sync_mut", "nogc", "native", "default", "x86-64-v3"))
+        val exact = _valid_manifest(host)
+        val sel = compiled_bundle_select_variant_v2([wrong_abi, wrong_gc, exact, wrong_cpu], host)
+        expect(sel.is_ok()).to_equal(true)
+        expect(compiled_bundle_variant_matches_v2(sel.unwrap().variant, host)).to_equal(true)
+
+    it "fails closed on ABI, GC, and CPU baseline mismatches without fallback":
+        val host = _host_variant()
+        val wrong_abi = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-2", "nogc_sync_mut", "nogc", "native", "default", "x86-64"))
+        val wrong_gc = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-1", "nogc_sync_mut", "gc", "native", "default", "x86-64"))
+        val wrong_cpu = _valid_manifest(_make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-1", "nogc_sync_mut", "nogc", "native", "default", "avx2"))
+        expect(compiled_bundle_select_variant_v2([wrong_abi], host).is_err()).to_equal(true)
+        expect(compiled_bundle_select_variant_v2([wrong_gc], host).is_err()).to_equal(true)
+        expect(compiled_bundle_select_variant_v2([wrong_cpu], host).is_err()).to_equal(true)
+        expect(compiled_bundle_select_variant_v2([], host).is_err()).to_equal(true)
+
+    it "fails closed on duplicate matching variants and mismatched resolve host":
+        val host = _host_variant()
+        val exact_a = _valid_manifest(host)
+        val exact_b = _valid_manifest(host)
+        expect(compiled_bundle_select_variant_v2([exact_a, exact_b], host).is_err()).to_equal(true)
+
+        val case_root = "{_TEST_ROOT}/variant_resolve"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_dir = "{case_root}/src"
+        val m = _make_bundle(src_dir, "var-pkg", "1.0.0", "gen-1", "prod-1", host, "export v\n", "BIN-V")
+        expect(compiled_bundle_install_generation_v2(store_root, src_dir, m, true).is_ok()).to_equal(true)
+        val bad_cpu = _make_variant("x86_64-pc-windows-msvc", "coff", "simple-abi-1", "nogc_sync_mut", "nogc", "native", "default", "x86-64-v3")
+        expect(compiled_bundle_resolve_import_source_free_v2(store_root, "var-pkg", bad_cpu).is_err()).to_equal(true)
+
+describe "compiled_bundle_v2 validation":
+    it "rejects .spl source members under binary_only=true and allows them when false":
+        val spl_manifest = _manifest_with_single_member("src/mod.spl")
+        val spl_upper = _manifest_with_single_member("src/MOD.SPL")
+        expect(compiled_bundle_validate_v2(spl_manifest, true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(spl_upper, true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(spl_manifest, false).is_ok()).to_equal(true)
+
+    it "rejects path traversal, absolute paths, drive paths, backslashes, NUL, and control chars":
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("/abs/lib.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("\\abs\\lib.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("C:/lib/pkg.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("C:\\lib\\pkg.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("c:pkg.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/pkg.smf:stream"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("../escape.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/../escape.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("./lib.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib//pkg.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/pkg\0.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/pkg\n.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/pkg\t.smf"), true).is_err()).to_equal(true)
+        expect(compiled_bundle_validate_v2(_manifest_with_single_member("lib/pkg\r.smf"), true).is_err()).to_equal(true)
+
+    it "rejects bad schema, bad digests, duplicate/colliding paths, negative byte_len, and missing entry members":
+        val host = _host_variant()
+        val digest = sha256_text("ok")
+        val bad_schema = CompiledLibBundleManifestV2(
+            schema: "simple-libs-bundle/1",
+            package_id: "demo",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: digest,
+            variant: host,
+            interface_member: "meta/a.iface",
+            executable_member: "lib/a.smf",
+            members: [
+                CompiledLibMemberV2(role: "interface", relative_path: "meta/a.iface", byte_len: 1, sha256: digest),
+                CompiledLibMemberV2(role: "executable", relative_path: "lib/a.smf", byte_len: 1, sha256: digest)
+            ]
+        )
+        expect(compiled_bundle_validate_v2(bad_schema, true).is_err()).to_equal(true)
+
+        val upper_sha = digest.upper()
+        val bad_producer = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "demo",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: upper_sha,
+            variant: host,
+            interface_member: "lib/a.smf",
+            executable_member: "lib/a.smf",
+            members: [CompiledLibMemberV2(role: "both", relative_path: "lib/a.smf", byte_len: 1, sha256: digest)]
+        )
+        expect(compiled_bundle_validate_v2(bad_producer, true).is_err()).to_equal(true)
+
+        val dup_paths = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "demo",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: digest,
+            variant: host,
+            interface_member: "lib/a.smf",
+            executable_member: "lib/a.smf",
+            members: [
+                CompiledLibMemberV2(role: "a", relative_path: "lib/a.smf", byte_len: 1, sha256: digest),
+                CompiledLibMemberV2(role: "b", relative_path: "lib/A.smf", byte_len: 1, sha256: digest)
+            ]
+        )
+        expect(compiled_bundle_validate_v2(dup_paths, true).is_err()).to_equal(true)
+
+        val neg_len = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "demo",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: digest,
+            variant: host,
+            interface_member: "lib/a.smf",
+            executable_member: "lib/a.smf",
+            members: [CompiledLibMemberV2(role: "both", relative_path: "lib/a.smf", byte_len: -1, sha256: digest)]
+        )
+        expect(compiled_bundle_validate_v2(neg_len, true).is_err()).to_equal(true)
+
+        val missing_exec = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "demo",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: digest,
+            variant: host,
+            interface_member: "lib/a.iface",
+            executable_member: "lib/missing.smf",
+            members: [CompiledLibMemberV2(role: "interface", relative_path: "lib/a.iface", byte_len: 1, sha256: digest)]
+        )
+        expect(compiled_bundle_validate_v2(missing_exec, true).is_err()).to_equal(true)
+
+        val bad_pkg = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "../evil",
+            version: "1.0.0",
+            generation_id: "gen-1",
+            producer_digest: digest,
+            variant: host,
+            interface_member: "lib/a.smf",
+            executable_member: "lib/a.smf",
+            members: [CompiledLibMemberV2(role: "both", relative_path: "lib/a.smf", byte_len: 1, sha256: digest)]
+        )
+        expect(compiled_bundle_validate_v2(bad_pkg, true).is_err()).to_equal(true)
+
+describe "compiled_bundle_v2 integrity and tampering (T12)":
+    it "rejects truncated and corrupted members during install without moving active generation":
+        val case_root = "{_TEST_ROOT}/tamper_install"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_v1 = "{case_root}/src_v1"
+        val src_bad = "{case_root}/src_bad"
+        val host = _host_variant()
+        val m1 = _make_bundle(src_v1, "integrity-pkg", "1.0.0", "gen-0001", "prod-1", host, "export ok\n", "GOOD-PAYLOAD-123456")
+        expect(compiled_bundle_install_generation_v2(store_root, src_v1, m1, true).is_ok()).to_equal(true)
+
+        val m_trunc = _make_bundle(src_bad, "integrity-pkg", "2.0.0", "gen-0002", "prod-2", host, "export ok\n", "EXPECTED-FULL-PAYLOAD")
+        expect(file_write_exact("{src_bad}/lib/pkg.smf", "SHORT")).to_equal(true)
+        expect(compiled_bundle_install_generation_v2(store_root, src_bad, m_trunc, true).is_err()).to_equal(true)
+
+        # Same length, flipped byte -> SHA-256 mismatch.
+        expect(file_write_exact("{src_bad}/lib/pkg.smf", "EXPECTED-FULL-PAYLOAX")).to_equal(true)
+        expect(compiled_bundle_install_generation_v2(store_root, src_bad, m_trunc, true).is_err()).to_equal(true)
+
+        # Active generation remains v1 and resolves cleanly.
+        val active = compiled_bundle_resolve_import_source_free_v2(store_root, "integrity-pkg", host)
+        expect(active.is_ok()).to_equal(true)
+        expect(active.unwrap().generation_id).to_equal("gen-0001")
+
+    it "fails closed on post-install member tampering, manifest tampering, and corrupt rollback target":
+        val case_root = "{_TEST_ROOT}/tamper_runtime"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_v1 = "{case_root}/src_v1"
+        val src_v2 = "{case_root}/src_v2"
+        val host = _host_variant()
+        val m1 = _make_bundle(src_v1, "tamper-pkg", "1.0.0", "gen-0001", "prod-1", host, "export v1\n", "PAYLOAD-V1-AAAA")
+        val m2 = _make_bundle(src_v2, "tamper-pkg", "2.0.0", "gen-0002", "prod-2", host, "export v2\n", "PAYLOAD-V2-BBBB")
+        expect(compiled_bundle_install_generation_v2(store_root, src_v1, m1, true).is_ok()).to_equal(true)
+        expect(compiled_bundle_install_generation_v2(store_root, src_v2, m2, true).is_ok()).to_equal(true)
+
+        # Tamper installed v1 member -> rollback to v1 must fail closed and keep v2 active.
+        val v1_exec = "{store_root}/tamper-pkg/generations/gen-0001/lib/pkg.smf"
+        expect(file_write_exact(v1_exec, "PAYLOAD-V1-XXXX")).to_equal(true)
+        expect(compiled_bundle_rollback_generation_v2(store_root, "tamper-pkg").is_err()).to_equal(true)
+        expect(compiled_bundle_resolve_import_source_free_v2(store_root, "tamper-pkg", host).unwrap().generation_id).to_equal("gen-0002")
+
+        # Tamper active v2 executable member -> source-free resolve must fail closed.
+        val v2_exec = "{store_root}/tamper-pkg/generations/gen-0002/lib/pkg.smf"
+        expect(file_write_exact(v2_exec, "PAYLOAD-V2-XXXX")).to_equal(true)
+        expect(compiled_bundle_resolve_import_source_free_v2(store_root, "tamper-pkg", host).is_err()).to_equal(true)
+
+        # Restore v2 executable, then tamper active manifest.sdn -> must fail closed.
+        expect(file_write_exact(v2_exec, "PAYLOAD-V2-BBBB")).to_equal(true)
+        expect(compiled_bundle_resolve_import_source_free_v2(store_root, "tamper-pkg", host).is_ok()).to_equal(true)
+        val v2_manifest = "{store_root}/tamper-pkg/generations/gen-0002/manifest.sdn"
+        val orig_manifest = file_read_result(v2_manifest).unwrap()
+        expect(file_write_exact(v2_manifest, orig_manifest + "\n# tampered\n")).to_equal(true)
+        expect(compiled_bundle_resolve_import_source_free_v2(store_root, "tamper-pkg", host).is_err()).to_equal(true)
+
+    it "verifies raw non-UTF-8 binary executable members by exact byte_len and SHA-256":
+        val case_root = "{_TEST_ROOT}/binary_bytes"
+        val _clean = dir_remove_all(case_root)
+        val store_root = "{case_root}/store"
+        val src_dir = "{case_root}/src"
+        val _mk_meta = dir_create_all("{src_dir}/meta")
+        val _mk_lib = dir_create_all("{src_dir}/lib")
+        val host = _host_variant()
+        val iface_m = _write_member_file(src_dir, "interface", "meta/exports.iface", "export bin_entry\n")
+        val bin_payload: [u8] = [0x00u8, 0xFFu8, 0x7Fu8, 0x80u8, 0x53u8, 0x4Du8, 0x46u8, 0x02u8]
+        expect(file_write_bytes("{src_dir}/lib/raw.smf", bin_payload)).to_equal(true)
+        val bin_sha = sha256_u8_hex(bin_payload)
+        val exec_m = CompiledLibMemberV2(
+            role: "executable",
+            relative_path: "lib/raw.smf",
+            byte_len: bin_payload.len() as i64,
+            sha256: bin_sha
+        )
+        val m = CompiledLibBundleManifestV2(
+            schema: COMPILED_LIB_BUNDLE_SCHEMA_V2,
+            package_id: "bin-pkg",
+            version: "1.0.0",
+            generation_id: "gen-bin-1",
+            producer_digest: sha256_text("prod-bin"),
+            variant: host,
+            interface_member: "meta/exports.iface",
+            executable_member: "lib/raw.smf",
+            members: [iface_m, exec_m]
+        )
+        val inst = compiled_bundle_install_generation_v2(store_root, src_dir, m, true)
+        expect(inst.is_ok()).to_equal(true)
+        val imp = compiled_bundle_resolve_import_source_free_v2(store_root, "bin-pkg", host)
+        expect(imp.is_ok()).to_equal(true)
+        val res = imp.unwrap()
+        expect(res.executable_byte_len).to_equal(8)
+        expect(res.executable_sha256).to_equal(bin_sha)
+        expect(res.source_files_opened).to_equal(0)
+        expect(res.exports[0]).to_equal("bin_entry")
