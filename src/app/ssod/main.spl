@@ -1,58 +1,555 @@
-# `ssod` — Optional Private Identity Authority & SSO Server CLI (Phase 2/3)
+# `ssod` — Optional Private Identity Authority & SSO Server CLI
 #
-# Never started during ordinary compiler or local build paths.
-# Supports `status`, `discovery` and `jwks`. There is no server: the keys below are
-# made by a formula that anybody can read, so whatever they sign can be forged
-# (doc/08_tracking/bug/ssod_serve_signs_with_public_keys_2026-12-23.md).
+# Built on std.nogc_async_mut.net_service.{ServicePump, PasswordPool, SvcConfig, program}.
+# Never started during ordinary compiler or local build paths. Every command
+# that needs a key opens the sealed keystore first; there is no built-in key.
 
-use std.sffi.cli_args.{cli_get_args}
+use std.common.account.{AccountStore, account_new_password_verifier, account_store_parse}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_open}
+use std.nogc_async_mut.net_service.config.{SvcConfig}
+use std.nogc_async_mut.net_service.password_pool.{PasswordPoolConfig, password_worker_if_asked}
+use std.nogc_async_mut.net_service.program.{
+    SVC_EXIT_CONFIG, SVC_EXIT_FAILED, SVC_EXIT_USAGE,
+    svc_failed, svc_folders_refused, svc_help_asked, svc_program_lifecycle,
+    svc_say_error, svc_start_refused
+}
+use std.nogc_async_mut.service.event_reclaim.{event_begin}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_is_regular_no_follow, file_lock, file_mode_bits_opt,
+    file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes, package_chmod
+}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1, retained_file_open}
+use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending, signal_handler_install}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io_runtime.{file_size}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{ssod_clock_ok_v1}
+use std.nogc_sync_mut.security.ssod.ssod_keystore_v1.{SsodKeystoreV1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_entropy_check_v1, ssod_random_bytes_v1}
 use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodLimitsV1, ssod_table_bytes_v1}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use std.sffi.cli_args.{cli_get_args}
+use std.sffi.diag.{stdin_read_byte}
+use app.ssod.config.{
+    SsodConfig, SSOD_DEFAULT_PORT, SSOD_MAX_ROWS_V1, SSOD_MIN_ROWS_V1,
+    ssod_config_default_limits, ssod_config_load, ssod_config_validate, ssod_state_dir_mode_ok
+}
+use app.ssod.http_front.{SsodHttpFront}
+use app.ssod.service.{SsodMemoryStep, SsodServiceV1, ssod_memory_step_v1, ssod_reset_notes_v1}
 
-fn _deterministic_seed(tag: u8) -> [u8]:
-    var out: [u8] = []
-    var i = 0
-    while i < 32:
-        out.push(((tag as i64 + i * 7) % 256).to_u8())
+val _MAX_PASSPHRASE_BYTES: i64 = 1024
+val _ACCOUNTS_EVERY_MS: i64 = 1000
+val _IDLE_STEP_MS: i64 = 200
+val _DRAIN_TIMEOUT_MS: i64 = 30000
+# EX_TEMPFAIL: supervisor restarts the server after hitting max_memory_mb.
+val _EXIT_AGAIN: i64 = 75
+
+val _VALUE_OPTIONS = [
+    "--config", "--stop-file", "--state-dir", "--passphrase-file", "--realm", "--issuer",
+    "--accounts", "--listen", "--name", "--max-memory-mb", "--max-sessions", "--max-families"
+]
+val _FLAG_OPTIONS = ["--passphrase-stdin", "--insecure-loopback"]
+
+# Set by SIGTERM (15) or SIGINT (2), checked between pump batches.
+var _stop_asked: bool = false
+
+fn _on_stop_signal():
+    _stop_asked = true
+
+fn _stopping(stop_file: text) -> bool:
+    signal_dispatch_pending()
+    _stop_asked or (stop_file != "" and file_exists(stop_file))
+
+fn _usage() -> i64:
+    print "usage: ssod init        --state-dir DIR PASSPHRASE [--realm R] [--issuer URL]"
+    print "       ssod jwks        --state-dir DIR PASSPHRASE [--realm R] [--issuer URL]"
+    print "       ssod check       --config FILE"
+    print "       ssod serve       --config FILE [--stop-file FILE] [PASSPHRASE]"
+    print "       ssod serve       --state-dir DIR PASSPHRASE --accounts FILE --insecure-loopback"
+    print "                        [--listen 127.0.0.1:8443] [--realm R] [--issuer URL]"
+    print "                        [--max-memory-mb 512] [--max-sessions 4096] [--max-families 4096]"
+    print "                        [--stop-file FILE]"
+    print "       ssod verifier    --name ACCOUNT PASSPHRASE"
+    print "       ssod status      --state-dir DIR"
+    print "       ssod reset-clock --state-dir DIR PASSPHRASE"
+    print "PASSPHRASE is --passphrase-file FILE (mode 0600) or --passphrase-stdin"
+    SVC_EXIT_USAGE
+
+fn _options(args: [text]) -> Result<Dict<text, text>, text>:
+    var found: Dict<text, text> = {}
+    var i = 2
+    while i < args.len():
+        val name = args[i]
+        if found.contains_key(name):
+            return Err("option {name} is repeated")
+        if _FLAG_OPTIONS.contains(name):
+            found[name] = "true"
+        elif _VALUE_OPTIONS.contains(name) and i + 1 < args.len():
+            i = i + 1
+            found[name] = args[i]
+        else:
+            return Err("unknown option or missing value: {name}")
         i = i + 1
-    out
+    Ok(found)
 
-fn _build_default_ssod() -> Result<SsodServerV1, text>:
-    SsodServerV1.new(
-        "local.lan",
-        "https://sso.local.lan",
-        _deterministic_seed(11u8),
-        _deterministic_seed(22u8),
-        _deterministic_seed(33u8),
-        _deterministic_seed(44u8),
-        "sso.local.lan",
-        ["https://caret.local.lan"]
+fn _option(options: Dict<text, text>, name: text, fallback: text) -> text:
+    if options.contains_key(name): options[name] else: fallback
+
+fn _passphrase_from(path: text, from_stdin: bool) -> Result<[u8], text>:
+    if (path == "") == (not from_stdin):
+        return Err("give exactly one of --passphrase-file and --passphrase-stdin")
+    var secret: [u8] = []
+    if from_stdin:
+        while secret.len() as i64 <= _MAX_PASSPHRASE_BYTES:
+            val byte = stdin_read_byte()
+            if byte < 0 or byte == 10:
+                break
+            secret.push(byte.to_u8())
+    else:
+        if not file_is_regular_no_follow(path) or not secret_file_is_owner_only_v1(path):
+            return Err("the passphrase file must be a regular file with mode 0600")
+        secret = match file_read_regular_no_follow_bounded_bytes(path, _MAX_PASSPHRASE_BYTES + 1):
+            case Ok(bytes): bytes
+            case Err(_): return Err("cannot read the passphrase file")
+        if secret.len() as i64 > 0 and secret[secret.len() - 1] == 10u8:
+            secret = secret[0:secret.len() - 1]
+    if secret.len() as i64 == 0 or secret.len() as i64 > _MAX_PASSPHRASE_BYTES:
+        return Err("the passphrase must have 1 to 1024 bytes")
+    Ok(secret)
+
+fn _passphrase(options: Dict<text, text>, fallback_file: text) -> Result<[u8], text>:
+    val from_stdin = options.contains_key("--passphrase-stdin")
+    val path = _option(options, "--passphrase-file", if from_stdin: "" else: fallback_file)
+    _passphrase_from(path, from_stdin)
+
+fn _rows(options: Dict<text, text>, name: text) -> Result<i64, text>:
+    val rows = _option(options, name, "{SSOD_MAX_ROWS_V1}").to_int() ?? 0
+    if rows > SSOD_MAX_ROWS_V1:
+        return Err("{name} takes at most {SSOD_MAX_ROWS_V1}")
+    if rows < SSOD_MIN_ROWS_V1:
+        return Err("{name} takes a number from {SSOD_MIN_ROWS_V1} to {SSOD_MAX_ROWS_V1}")
+    Ok(rows)
+
+fn _config_from_cli(options: Dict<text, text>) -> Result<SsodConfig, text>:
+    val dir = _option(options, "--state-dir", "")
+    val addr = _option(options, "--listen", "127.0.0.1:8443")
+    val accounts_path = _option(options, "--accounts", "")
+    val max_mb = _option(options, "--max-memory-mb", "512").to_int() ?? 0
+    val max_sessions = _rows(options, "--max-sessions")?
+    val max_families = _rows(options, "--max-families")?
+    if not options.contains_key("--insecure-loopback"):
+        return Err("TLS is not available yet; plain HTTP needs --insecure-loopback")
+    val svc = SvcConfig(
+        listen: [addr],
+        tls_cert_path: "",
+        tls_key_path: "",
+        tls_required: false,
+        allow_cleartext: false,
+        limits: ssod_config_default_limits(),
+        account_store_path: accounts_path,
+        audit_path: if dir != "": dir + "/audit.log" else: "",
+        state_dir: dir,
+        extra: {}
     )
+    val cfg = SsodConfig(
+        svc: svc,
+        realm: _option(options, "--realm", "local.lan"),
+        issuer: _option(options, "--issuer", "https://sso.local.lan"),
+        passphrase_file: _option(options, "--passphrase-file", ""),
+        max_memory_mb: max_mb,
+        max_sessions: max_sessions,
+        max_families: max_families,
+        password_workers: 1,
+        password_memory_mib: 128,
+        password_waiting_per_worker: 4,
+        password_deadline_ms: 5000
+    )
+    ssod_config_validate(cfg)?
+    Ok(cfg)
+
+fn _resolve_serve_config(options: Dict<text, text>) -> Result<SsodConfig, text>:
+    if options.contains_key("--config"):
+        val cfg = ssod_config_load(_option(options, "--config", ""))?
+        ssod_config_validate(cfg)?
+        return Ok(cfg)
+    _config_from_cli(options)
+
+fn _room_beside(limits: SsodLimitsV1, max_kb: i64, state_path: text) -> Result<(), text>:
+    val table_kb = (ssod_table_bytes_v1(limits) + 1023) / 1024
+    var state_kb: i64 = 0
+    for path in [state_path, state_path + ".wal"]:
+        if file_exists(path):
+            state_kb = state_kb + 2 * (file_size(path) + 1023) / 1024
+    if table_kb <= 0 or table_kb * 2 > max_kb:
+        return Err("the tables for {limits.sessions} sessions and {limits.families} refresh families take {table_kb / 1024 + 1} MB, more than half of max_memory_mb {max_kb / 1024}")
+    if (table_kb + state_kb) * 2 > max_kb:
+        return Err("the tables and saved state take {(table_kb + state_kb) / 1024 + 1} MB, more than half of max_memory_mb {max_kb / 1024}")
+    Ok(())
+
+fn _host_of(issuer: text) -> text:
+    issuer.replace("https://", "").split("/")[0].split(":")[0]
+
+fn _keystore_path(dir: text) -> text:
+    dir + "/keystore.sdn"
+
+fn _db_path(dir: text) -> text:
+    dir + "/authority.db"
+
+fn _host_ready() -> Result<(), text>:
+    if not ssod_clock_ok_v1(current_time_ms() / 1000):
+        return Err("the clock of this host is not set")
+    ssod_entropy_check_v1()
+
+fn _lock(dir: text) -> Result<(), text>:
+    if file_lock(dir + "/ssod.lock", 0) < 0:
+        return Err("another ssod uses {dir}")
+    Ok(())
+
+fn _own_state(dir: text) -> Result<(), text>:
+    val mode = (file_mode_bits_opt(dir) ?? 0) & 511
+    if not ssod_state_dir_mode_ok(mode):
+        return Err("{dir} has the mode 0{mode / 64}{mode / 8 % 8}{mode % 8} and must have 0700: chmod 700 {dir}")
+    @when(os="linux"):
+    val real = match file_canonicalize(dir):
+        case Some(found): found
+        case None: return Err("cannot find {dir}")
+    var opened = match retained_directory_open_trusted_v1(real):
+        case Ok(found): found
+        case Err(_): return Err("{real} and the directories above it must belong to this user or root, and be writable by nobody else")
+    if not opened.close():
+        return Err("cannot read {real}")
+    for path in [_keystore_path(real), _db_path(real), _db_path(real) + ".wal", _db_path(real) + ".clock"]:
+        if file_exists(path):
+            var file = match retained_file_open(path, 1099511627776u64):
+                case Ok(found): found
+                case Err(_): return Err("{path} must be a regular file")
+            val seen = file.security_metadata_v1()
+            if not file.close() or seen.is_err() or seen.unwrap().owner_uid != seen.unwrap().effective_uid:
+                return Err("{path} must belong to the user ssod runs as")
+    @end
+    Ok(())
+
+fn _server(realm: text, issuer: text, limits: SsodLimitsV1, keys: SsodKeystoreV1) -> Result<SsodServerV1, text>:
+    var server = SsodServerV1.new(
+        realm, issuer, keys.oidc_seed(), keys.ssh_user_ca_seed(),
+        keys.ssh_host_ca_seed(), keys.trust_seed(), _host_of(issuer), [issuer]
+    )?
+    server.set_limits_v1(limits)
+    Ok(server)
+
+fn _keys(dir: text, options: Dict<text, text>, fallback_file: text) -> Result<SsodKeystoreV1, text>:
+    if dir == "":
+        return Err("--state-dir is required")
+    if not file_exists(_keystore_path(dir)):
+        return Err("no keystore in {dir}; run `ssod init` first")
+    _own_state(dir)?
+    var secret = _passphrase(options, fallback_file)?
+    val keys = SsodKeystoreV1.open(_keystore_path(dir), secret)?
+    val _wiped = secure_zero_u8_slots(secret)
+    Ok(keys)
+
+fn _accounts_text(path: text) -> Result<text, text>:
+    if path == "":
+        return Err("auth.accounts is required")
+    if not secret_file_is_owner_only_v1(path):
+        return Err("the accounts file must have mode 0600")
+    match file_read_regular_no_follow_bounded(path, 1048576):
+        case Ok(source): Ok(source)
+        case Err(_): Err("cannot read the accounts file, or it has more than 1 MB")
+
+fn _init(options: Dict<text, text>) -> Result<SsodServerV1, text>:
+    val dir = _option(options, "--state-dir", "")
+    if dir == "":
+        return Err("--state-dir is required")
+    if file_exists(_keystore_path(dir)) or file_exists(_db_path(dir)):
+        return Err("already initialized: {dir}")
+    _host_ready()?
+    var secret = _passphrase(options, "")?
+    if not dir_create_all(dir) or package_chmod(dir, 0o700) != 0:
+        return Err("cannot create the state directory with mode 0700")
+    _lock(dir)?
+    val keys = SsodKeystoreV1.create(_keystore_path(dir), secret)?
+    val _wiped = secure_zero_u8_slots(secret)
+    val limits = SsodLimitsV1(sessions: _rows(options, "--max-sessions")?, families: _rows(options, "--max-families")?, codes: 2048)
+    var server = _server(_option(options, "--realm", "local.lan"), _option(options, "--issuer", "https://sso.local.lan"), limits, keys)?
+    server.attach_db_v1(SsodAuthorityDbV1.create(_db_path(dir))?)?
+    Ok(server)
+
+fn _read(options: Dict<text, text>) -> Result<SsodServerV1, text>:
+    val dir = _option(options, "--state-dir", "")
+    val limits = SsodLimitsV1(sessions: _rows(options, "--max-sessions")?, families: _rows(options, "--max-families")?, codes: 2048)
+    var server = _server(_option(options, "--realm", "local.lan"), _option(options, "--issuer", "https://sso.local.lan"), limits, _keys(dir, options, "")?)?
+    val path = _db_path(dir)
+    var found = SsodAuthorityDbV1.open(path)
+    for _again in 0..3:
+        if found.is_err():
+            found = SsodAuthorityDbV1.open(path)
+    server.load_db_v1(found?)?
+    server.observe_clock_v1(current_time_ms() / 1000)?
+    Ok(server)
+
+fn _reset_clock(options: Dict<text, text>) -> i64:
+    val dir = _option(options, "--state-dir", "")
+    match _host_ready():
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    val keys = match _keys(dir, options, ""):
+        case Ok(k): k
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    match _lock(dir):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    val limits = SsodLimitsV1(sessions: SSOD_MAX_ROWS_V1, families: SSOD_MAX_ROWS_V1, codes: 2048)
+    var server = match _server(_option(options, "--realm", "local.lan"), _option(options, "--issuer", "https://sso.local.lan"), limits, keys):
+        case Ok(s): s
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    var db = match SsodAuthorityDbV1.open(_db_path(dir)):
+        case Ok(d): d
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    db.clock_reset = true
+    match server.attach_db_v1(db):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    if svc_audit_open(dir + "/audit.log", true).is_err():
+        return svc_failed("ssod", "the audit log is damaged or cannot be written", SVC_EXIT_FAILED)
+    if svc_audit(SvcAuditEvent(service: "ssod", peer_addr: "", principal: "", action: "clock-reset",
+            target: "every session", outcome: "ended", reason: ""), current_time_ms()).is_err():
+        return svc_failed("ssod", "the audit log is damaged or cannot be written", SVC_EXIT_FAILED)
+    val now_sec = current_time_ms() / 1000
+    val ahead_sec = server.store.clock_seen_sec - now_sec
+    if server.reset_clock_v1(now_sec).is_err():
+        return svc_failed("ssod", "the state could not be saved", SVC_EXIT_FAILED)
+    print "ssod: the clock is accepted; every session has ended"
+    for note in ssod_reset_notes_v1(server.store, ahead_sec, now_sec):
+        print "ssod: {note}"
+    0
+
+fn _verifier(options: Dict<text, text>) -> i64:
+    val secret = match _passphrase(options, ""):
+        case Ok(bytes): bytes
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    val salt = match ssod_random_bytes_v1(16):
+        case Ok(bytes): bytes
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    match account_new_password_verifier(_option(options, "--name", ""), secret, salt):
+        case Ok(made):
+            print made
+            0
+        case Err(why): svc_failed("ssod", why, SVC_EXIT_FAILED)
+
+fn _status(options: Dict<text, text>) -> i64:
+    val dir = _option(options, "--state-dir", "")
+    if dir == "":
+        return svc_failed("ssod", "--state-dir is required", SVC_EXIT_USAGE)
+    if file_exists(_keystore_path(dir)) and file_exists(_db_path(dir)):
+        print "ssod status=initialized"
+        return 0
+    print "ssod status=not-initialized"
+    1
+
+fn _serve(options: Dict<text, text>) -> i64:
+    val stop_file = _option(options, "--stop-file", "")
+    match svc_start_refused(SSOD_DEFAULT_PORT, stop_file):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    val cfg = match _resolve_serve_config(options):
+        case Ok(c): c
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    match svc_folders_refused(cfg.svc):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    val dir = cfg.svc.state_dir
+    val db_path = _db_path(dir)
+    val max_kb = cfg.max_memory_mb * 1024
+    val table_limits = SsodLimitsV1(sessions: cfg.max_sessions, families: cfg.max_families, codes: 2048)
+    match _room_beside(table_limits, max_kb, db_path):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    val source = match _accounts_text(cfg.svc.account_store_path):
+        case Ok(s): s
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    val accounts = match account_store_parse(source):
+        case Ok(store): store
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    match _host_ready():
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    val keys = match _keys(dir, options, cfg.passphrase_file):
+        case Ok(k): k
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    match _lock(dir):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    var server = match _server(cfg.realm, cfg.issuer, table_limits, keys):
+        case Ok(s): s
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    if svc_audit_open(cfg.svc.audit_path, true).is_err():
+        return svc_failed("ssod", "the audit log is damaged or cannot be written", SVC_EXIT_FAILED)
+    var service = SsodServiceV1.prepared_v1(server, accounts)
+    var front = SsodHttpFront.new(cfg.svc.limits.max_connections)
+    var pump = front.make_pump(service, cfg.svc.limits, svc_program_lifecycle("ssod", cfg.svc.limits))
+    if not pump.reclaim.functional:
+        return svc_failed("ssod", "this build cannot free the memory of a request", SVC_EXIT_FAILED)
+    val pool_cfg = PasswordPoolConfig(
+        workers: cfg.password_workers,
+        memory_mib: cfg.password_memory_mib,
+        waiting_per_worker: cfg.password_waiting_per_worker,
+        deadline_ms: cfg.password_deadline_ms,
+        run_as: None,
+        service_uid: None
+    )
+    match pump.check_passwords_with(pool_cfg, front.late_callback()):
+        case Ok(_): pass_do_nothing
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    var listeners: [i64] = []
+    for addr in cfg.svc.listen:
+        match pump.listen(addr, 0):
+            case Ok(lid): listeners.push(lid)
+            case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+    # Open DB and take over state after the port is bound and lock is held.
+    pump.batch_began = event_begin(pump.reclaim)
+    var db_ok = true
+    var db_err = ""
+    match SsodAuthorityDbV1.open(db_path):
+        case Err(why):
+            db_ok = false
+            db_err = why
+        case Ok(db):
+            match service.server.attach_db_v1(db):
+                case Err(why):
+                    db_ok = false
+                    db_err = why
+                case Ok(_):
+                    if service.server.observe_clock_v1(current_time_ms() / 1000).is_err():
+                        db_ok = false
+                        db_err = "the clock is behind the state; correct it, or see `ssod reset-clock`"
+                    else:
+                        match service.begin_v1():
+                            case Err(why):
+                                db_ok = false
+                                db_err = why
+                            case Ok(_): pass_do_nothing
+    front._end_scope(pump, service)
+    if not db_ok:
+        return svc_failed("ssod", db_err, SVC_EXIT_FAILED)
+    match service.load_failures_v1(db_path, current_time_ms()):
+        case Ok(_): pass_do_nothing
+        case Err(_): return svc_failed("ssod", "the failed logins of the last run cannot be taken over", SVC_EXIT_FAILED)
+    _stop_asked = false
+    if not signal_handler_install(15, _on_stop_signal) or not signal_handler_install(2, _on_stop_signal):
+        return svc_failed("ssod", "signals cannot be handled", SVC_EXIT_FAILED)
+    for lid in listeners:
+        print "ssod listening on {pump.listener_addr(lid)}"
+    val started_ms = time_now_monotonic_ms()
+    val started_kb = process_rss_kb()
+    if started_kb <= 0:
+        return svc_failed("ssod", "this host does not tell how much memory is used", SVC_EXIT_FAILED)
+    var accounts_read_ms: i64 = 0
+    var failure = ""
+    var hit_memory_limit = false
+    while failure == "" and not service.server.store_failed_v1() and not service.audit_failed and pump.memory_healthy() and not _stopping(stop_file):
+        val used_kb = process_rss_kb()
+        val uptime = (time_now_monotonic_ms() - started_ms) / 1000
+        val step = ssod_memory_step_v1(used_kb, started_kb, max_kb, uptime)
+        val full = step == SsodMemoryStep.Stop
+        if step == SsodMemoryStep.Again and service.crowded:
+            service.crowded = false
+            print "ssod: {used_kb / 1024} MB are used; new sessions again"
+        if full or (step == SsodMemoryStep.NoNewSessions and not service.crowded):
+            if not full:
+                print "ssod: {used_kb / 1024} MB are used after {uptime} s, the limit is {max_kb / 1024} MB; no new sessions"
+            if service.memory_limit_v1(used_kb, uptime, full, current_time_ms()).is_err():
+                failure = "the audit log cannot be written"
+                break
+        if full:
+            hit_memory_limit = true
+            break
+        val now = current_time_ms()
+        if now - accounts_read_ms >= _ACCOUNTS_EVERY_MS or now < accounts_read_ms:
+            accounts_read_ms = now
+            val src = _accounts_text(cfg.svc.account_store_path)
+            if not service.accounts_current_v1(src):
+                val before = service.accounts_ok
+                pump.batch_began = event_begin(pump.reclaim)
+                val good = service.refresh_accounts_v1(src).is_ok()
+                front._end_scope(pump, service)
+                if good != before:
+                    print if good: "ssod: the accounts file is usable again" else: "ssod: the accounts file cannot be used; every POST is refused until it can"
+        match pump.run_once(64, _IDLE_STEP_MS):
+            case Ok(_): pass_do_nothing
+            case Err(why): failure = why
+        val handled = front.step_pending(pump, service, current_time_ms())
+        if handled == 0:
+            pump.batch_began = event_begin(pump.reclaim)
+            val _idle = service.see_time_idle_v1(current_time_ms())
+            front._end_scope(pump, service)
+        val budget = pump.budget_trouble()
+        if budget != "":
+            svc_say_error("ssod", budget)
+        val trouble = pump.audit_trouble()
+        if trouble != "":
+            svc_say_error("ssod", trouble)
+    val _drained = front.drain_with_pump(pump, service, _DRAIN_TIMEOUT_MS, current_time_ms)
+    if service.close_v1(current_time_ms()).is_err():
+        return svc_failed("ssod", "the state could not be saved", SVC_EXIT_FAILED)
+    if hit_memory_limit:
+        print "ssod: the memory limit of {max_kb / 1024} MB is reached; stopped, start it again"
+        return _EXIT_AGAIN
+    if failure != "":
+        return svc_failed("ssod", failure, SVC_EXIT_FAILED)
+    if service.server.store_failed_v1() or service.audit_failed:
+        return svc_failed("ssod", "the state or the audit log could not be saved; stopping", SVC_EXIT_FAILED)
+    if not pump.memory_healthy():
+        return svc_failed("ssod", "memory is no longer freed; start again", SVC_EXIT_FAILED)
+    print "ssod: stopped"
+    0
+
+fn _show_jwks(outcome: Result<SsodServerV1, text>) -> i64:
+    match outcome:
+        case Ok(server):
+            print server.jwks_json()
+            0
+        case Err(why): svc_failed("ssod", why, SVC_EXIT_FAILED)
 
 fn main() -> i64:
     val args = cli_get_args()
-    var cmd = "status"
-    if args.len() > 1:
-        cmd = args[1]
-    if cmd == "serve":
-        eprint "ssod: serve is refused: there is no server until ssod has a key file of its own"
-        return 1
-
-    val srv_res = _build_default_ssod()
-    val srv = match srv_res:
-        Ok(s): s
-        Err(msg):
-            print "ssod error: {msg}"
-            return 1
-
-    if cmd == "status":
-        print "ssod status=ready realm={srv.realm} issuer={srv.issuer_url}"
+    # MUST run first: jailed password worker child processes exit here.
+    if password_worker_if_asked(args):
         return 0
-    if cmd == "discovery":
-        print srv.discovery_json()
-        return 0
-    if cmd == "jwks":
-        eprint "ssod: these are fixed demonstration keys that everybody has; nobody may trust them"
-        print srv.jwks_json()
-        return 0
-    print "usage: ssod [status|discovery|jwks]"
-    1
+    if args.len() < 2 or svc_help_asked(args):
+        return if svc_help_asked(args):
+            val _u = _usage()
+            0
+        else:
+            _usage()
+    val command = args[1]
+    val options = match _options(args):
+        case Ok(found): found
+        case Err(why): return svc_failed("ssod", why, SVC_EXIT_USAGE)
+    if command == "init":
+        return _show_jwks(_init(options))
+    if command == "jwks":
+        return _show_jwks(_read(options))
+    if command == "check":
+        if not options.contains_key("--config"):
+            return svc_failed("ssod", "check requires --config FILE", SVC_EXIT_USAGE)
+        return match _resolve_serve_config(options):
+            case Ok(_):
+                print "ssod configuration is valid"
+                0
+            case Err(why): svc_failed("ssod", why, SVC_EXIT_CONFIG)
+    if command == "serve":
+        return _serve(options)
+    if command == "reset-clock":
+        return _reset_clock(options)
+    if command == "verifier":
+        return _verifier(options)
+    if command == "status":
+        return _status(options)
+    _usage()
