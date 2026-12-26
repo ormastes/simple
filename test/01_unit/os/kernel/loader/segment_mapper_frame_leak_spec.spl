@@ -1,0 +1,40 @@
+"""
+Prevention spec for simpleos_segment_mapper_leaks_frame_when_map_fails_2026-12-24.
+Verifies map_segment and map_stack return the allocated PMM frame when
+map_user_page_in fails so free frame counts match before and after.
+"""
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_free_pages}
+use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
+use os.kernel.types.task_types.{UserLoadSegment, AddressSpace}
+use os.kernel.loader.segment_mapper.{map_segment, map_stack}
+
+describe "segment_mapper frame reclaim on map failure":
+    it "frees the allocated frame when map_segment fails to map a PT_LOAD page":
+        mmio_reset_for_test()
+        expect(pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024)).to_equal(true)
+        expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+        val before = pmm_free_pages()
+        val seg = UserLoadSegment(
+            virt_addr: 0x40000000,
+            file_offset: 0u64,
+            mem_size: 4,
+            file_size: 4,
+            flags: 5,
+            align: 0x1000,
+            data: [1u8, 2u8, 3u8, 4u8]
+        )
+        # AddressSpace root 0 forces map_user_page_in to fail after alloc_user_page_frame.
+        val res = map_segment(AddressSpace(phys_root: 0, id: 0), seg, [])
+        expect(res.is_err()).to_equal(true)
+        expect(pmm_free_pages()).to_equal(before)
+
+    it "frees the allocated frame when map_stack fails to map a stack page":
+        mmio_reset_for_test()
+        expect(pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024)).to_equal(true)
+        expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+        val before = pmm_free_pages()
+        val res = map_stack(AddressSpace(phys_root: 0, id: 0), 0x7FFFFFFFE000, 4096, [1u8, 2u8, 3u8, 4u8])
+        expect(res.is_err()).to_equal(true)
+        expect(pmm_free_pages()).to_equal(before)
