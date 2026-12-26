@@ -185,6 +185,122 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
     });
 }
 
+/// Tag emitted on unlisted selective-import variable diagnostics so the JIT
+/// driver propagates the error instead of silently falling back.
+pub const UNLISTED_SELECTIVE_IMPORT_TAG: &str = "[E-IMPORT-UNLISTED]";
+
+pub(crate) fn record_selective_import_source(importer: Arc<str>, source_owner: Arc<str>) {
+    if importer == source_owner {
+        return;
+    }
+    note_active_eval_owner(&importer);
+    note_active_eval_owner(&source_owner);
+    MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
+        let mut by_owner = cell.borrow_mut();
+        let bindings = by_owner.entry(importer).or_default();
+        Arc::make_mut(bindings).record_selective_source(source_owner);
+    });
+}
+
+/// Lexical module owner for `env` (or `"<entry>"` for entry-file code).
+pub(crate) fn lexical_exec_owner(env: &crate::value::Env) -> Arc<str> {
+    env.scope()
+        .map(|s| Arc::clone(s.owner()))
+        .or_else(|| env.closure_caller().cloned())
+        .or_else(|| CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone()))
+        .unwrap_or_else(|| Arc::from("<entry>"))
+}
+
+/// True when `name` resolves via an explicit or glob import binding of the
+/// executing module to a module global in another owner.
+pub(crate) fn is_bound_imported_global(name: &str, env: &crate::value::Env) -> bool {
+    if env.is_local(name) {
+        return false;
+    }
+    let owner = lexical_exec_owner(env);
+    let Some(binding) = owner_bindings(&owner).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned)) else {
+        return false;
+    };
+    owned_global(&binding.0, &binding.1).is_some()
+}
+
+/// Reject bare reads or writes of a module variable declared in a module that
+/// the executing module selectively imported without listing `name`.
+/// Matches `Lowerer::check_unlisted_selective_global` on the HIR/JIT lane.
+/// Bug: seed_unlisted_import_name_write_stays_local_2026-12-26.
+pub(crate) fn check_unlisted_selective_global(
+    name: &str,
+    env: &crate::value::Env,
+) -> Result<(), crate::error::CompileError> {
+    if env.is_local(name) {
+        return Ok(());
+    }
+    let owner = lexical_exec_owner(env);
+    let Some(bindings) = owner_bindings(&owner) else {
+        return Ok(());
+    };
+    let selective_sources = bindings.selective_sources();
+    if selective_sources.is_empty() {
+        return Ok(());
+    }
+    if owned_global(&owner, name).is_some() || bindings.get(name).is_some() {
+        return Ok(());
+    }
+    if let Some(val) = env.get(name) {
+        match val {
+            Value::Function { def, .. }
+                if crate::interpreter::interpreter_call::function_module_owner(def).as_deref()
+                    == Some(owner.as_ref()) =>
+            {
+                return Ok(());
+            }
+            Value::Dict(_) if crate::interpreter::module_cache::module_exports_owner(val).is_some() => {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let mut declaring_owner: Option<Arc<str>> = None;
+    let mut stack: Vec<Arc<str>> = selective_sources.to_vec();
+    let mut visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    while let Some(source) = stack.pop() {
+        if !visited.insert(Arc::clone(&source)) {
+            continue;
+        }
+        if owned_global(&source, name).is_some() {
+            declaring_owner = Some(source);
+            break;
+        }
+        EXTERN_LINK_NAMES.with(|cell| {
+            for edge in cell.borrow().reexports.forwards(&source, name) {
+                stack.push(Arc::from(edge.owner.as_str()));
+            }
+        });
+    }
+    let Some(declaring_owner) = declaring_owner else {
+        return Ok(());
+    };
+    let mut glob_stack = owner_glob_sources(&owner);
+    let mut glob_visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    while let Some(glob_src) = glob_stack.pop() {
+        if !glob_visited.insert(Arc::clone(&glob_src)) {
+            continue;
+        }
+        if glob_src == declaring_owner || owned_global(&glob_src, name).is_some() {
+            return Ok(());
+        }
+        glob_stack.extend(owner_glob_sources(&glob_src));
+        if let Some(src_bindings) = owner_bindings(&glob_src) {
+            if let Some(binding) = src_bindings.get(name) {
+                glob_stack.push(Arc::clone(&binding.0));
+            }
+        }
+    }
+    Err(crate::error::CompileError::semantic(format!(
+        "{UNLISTED_SELECTIVE_IMPORT_TAG} `{name}` is declared in `{declaring_owner}` which is imported selectively without listing `{name}`"
+    )))
+}
+
 /// Glob counterpart of [`record_owner_binding`]: one name of a `use m.*`
 /// expanded name by name. It never replaces an explicit binding
 /// (`ModuleBindings::insert_from_glob`).

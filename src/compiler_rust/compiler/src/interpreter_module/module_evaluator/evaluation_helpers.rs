@@ -1360,6 +1360,9 @@ fn process_use_stmt(
                         record_import_layer(module_path, source_owner.as_ref(), &view.table);
                     }
                     ImportTarget::Group(items) => {
+                        if let (Some(importer), Some(owner)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_selective_import_source(importer, Arc::clone(owner));
+                        }
                         for item in items {
                             let (local_name, source_name, aliased) = match item {
                                 ImportTarget::Single(name) => (name, name, false),
@@ -1480,6 +1483,9 @@ fn process_export_stmt(
             match &export_stmt.target {
                 ImportTarget::Single(name) => {
                     if let Some(value) = source_exports.get(name) {
+                        if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_extern_reexport(&importer, name, src, name);
+                        }
                         record_reexport_binding(module_path, name, source_owner.as_ref(), name, global_functions);
                         exports.insert(name.clone(), value.clone());
                         env.insert(name.clone(), value.clone());
@@ -1487,6 +1493,9 @@ fn process_export_stmt(
                 }
                 ImportTarget::Aliased { name, alias } => {
                     if let Some(value) = source_exports.get(name) {
+                        if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                            crate::interpreter::record_extern_reexport(&importer, alias, src, name);
+                        }
                         record_reexport_binding(module_path, alias, source_owner.as_ref(), name, global_functions);
                         exports.insert(alias.clone(), value.clone());
                         env.insert(alias.clone(), value.clone());
@@ -1494,16 +1503,25 @@ fn process_export_stmt(
                 }
                 ImportTarget::Glob => {
                     // Export everything from the source module, by reference.
+                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                        crate::interpreter::record_extern_reexport(&importer, "*", src, "*");
+                    }
                     exports.push_layer(Arc::clone(&source_exports.table));
                     record_import_layer(module_path, source_owner.as_ref(), &source_exports.table);
                     env.push_import_layer(source_exports.clone());
                 }
                 ImportTarget::Group(items) => {
                     // Export specific items
+                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                        crate::interpreter::record_selective_import_source(importer, Arc::clone(src));
+                    }
                     for item in items {
                         match item {
                             ImportTarget::Single(name) => {
                                 if let Some(value) = source_exports.get(name) {
+                                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                                        crate::interpreter::record_extern_reexport(&importer, name, src, name);
+                                    }
                                     record_reexport_binding(module_path, name, source_owner.as_ref(), name, global_functions);
                                     exports.insert(name.clone(), value.clone());
                                     env.insert(name.clone(), value.clone());
@@ -1511,6 +1529,9 @@ fn process_export_stmt(
                             }
                             ImportTarget::Aliased { name, alias } => {
                                 if let Some(value) = source_exports.get(name) {
+                                    if let (Some(importer), Some(src)) = (importing_owner(module_path), source_owner.as_ref()) {
+                                        crate::interpreter::record_extern_reexport(&importer, alias, src, name);
+                                    }
                                     record_reexport_binding(module_path, alias, source_owner.as_ref(), name, global_functions);
                                     exports.insert(alias.clone(), value.clone());
                                     env.insert(alias.clone(), value.clone());

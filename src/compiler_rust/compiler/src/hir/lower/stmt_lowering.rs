@@ -2792,6 +2792,7 @@ impl Lowerer {
                 }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
+                    self.check_unlisted_selective_global(name, ctx)?;
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a
                     // bare identifier bound to nothing — not a local, not a module
@@ -2809,6 +2810,7 @@ impl Lowerer {
                     if compound_assign_binop(assign.op).is_none()
                         && !name.starts_with('@')
                         && ctx.lookup(name).is_none()
+                        && self.resolve_flatten_owned_global(name).is_none()
                         && self.resolve_import_alias(name).is_none()
                         && self.named_callable_value_type(name).is_none()
                         && !self.globals.contains_key(name.as_str())

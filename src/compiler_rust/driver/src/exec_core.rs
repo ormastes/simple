@@ -2516,6 +2516,7 @@ fn jit_failure_must_propagate(jit_err: &str, strict_all: bool) -> bool {
         || jit_err.contains("SIMPLE_JIT_STRICT:")
         || jit_err.contains("error[SPL-PAT-001]")
         || jit_err.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
+        || jit_err.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG)
         || is_private_fn_visibility_error(jit_err)
 }
 
@@ -2609,6 +2610,10 @@ fn jit_strict_fallback_error_for(kind: &str, err: &impl std::fmt::Display, path:
         None => String::new(),
     };
     let msg = format!("{err}");
+
+    if msg.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG) {
+        return format!("{kind}: {msg}{where_}");
+    }
 
     // An import naming a module that does not exist can never be satisfied by
     // any later stage, so de-JITing to the interpreter does not "recover" it --

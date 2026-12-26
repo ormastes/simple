@@ -848,6 +848,9 @@ pub struct ModuleBindings {
     /// `forward` names recorded by a glob expansion, not an explicit import.
     from_glob: HashSet<String>,
     layers: Vec<BindingLayer>,
+    /// Modules selectively imported by this owner (`use m.{...}`), used to
+    /// reject reads and writes of unlisted module variables of those modules.
+    selective_sources: Vec<Arc<str>>,
     /// Lookups already answered once the table has layers (`None` = unbound).
     /// Each answer is boxed, so its address survives map growth. INSERT-ONLY
     /// while `&self` is borrowed; cleared only through `&mut self` (`insert`,
@@ -893,6 +896,7 @@ impl Clone for ModuleBindings {
             reverse: self.reverse.clone(),
             from_glob: self.from_glob.clone(),
             layers: self.layers.clone(),
+            selective_sources: self.selective_sources.clone(),
             memo: NameMemo::default(),
         }
     }
@@ -922,6 +926,18 @@ impl ModuleBindings {
             self.from_glob.remove(&local_name);
         }
         self.insert_entry(local_name, binding);
+    }
+
+    /// Record a module that this owner imported selectively (`use m.{...}`).
+    pub fn record_selective_source(&mut self, source: Arc<str>) {
+        if !self.selective_sources.iter().any(|existing| existing == &source) {
+            self.selective_sources.push(source);
+        }
+    }
+
+    /// Modules selectively imported by this owner.
+    pub fn selective_sources(&self) -> &[Arc<str>] {
+        &self.selective_sources
     }
 
     /// Record one name of a glob import expanded name by name (a flattened

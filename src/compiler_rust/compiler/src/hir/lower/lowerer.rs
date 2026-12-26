@@ -475,6 +475,9 @@ pub struct Lowerer {
     /// declarations are lowered under `flattened_global_symbol` (see
     /// `module_lowering/flatten_global_owner.rs`).
     pub(super) flatten_global_owners: HashMap<String, Vec<Option<String>>>,
+    /// Flattened unit only: every module-global name (colliding or not) ->
+    /// owner of each declaration in item order.
+    pub(super) flatten_all_global_owners: HashMap<String, Vec<Option<String>>>,
     /// Owner-exact symbol of each colliding flattened global -> its owner.
     pub(super) flatten_global_symbol_owners: HashMap<String, Option<String>>,
     pub(super) extern_alias_global_collisions: HashSet<String>,
@@ -772,6 +775,7 @@ impl Lowerer {
             flatten_owner_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -929,6 +933,7 @@ impl Lowerer {
             flatten_owner_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -1109,6 +1114,7 @@ impl Lowerer {
             flatten_owner_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
+            flatten_all_global_owners: HashMap::new(),
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
@@ -2262,35 +2268,142 @@ impl Lowerer {
     /// Owner-exact symbol for a bare module-global `name` referenced from the
     /// function being lowered, or `None` to keep the bare-name lookup.
     ///
+    /// Reject bare reads or writes of a module variable declared in a module
+    /// that the current module selectively imported without listing `name`.
+    /// Matches `interpreter::check_unlisted_selective_global`.
+    /// Bug: seed_unlisted_import_name_write_stays_local_2026-12-26.
+    pub(super) fn check_unlisted_selective_global(
+        &self,
+        name: &str,
+        ctx: &super::context::FunctionContext,
+    ) -> super::error::LowerResult<()> {
+        if self.flatten_all_global_owners.is_empty() || ctx.lookup(name).is_some() {
+            return Ok(());
+        }
+        let Some(global_owners) = self.flatten_all_global_owners.get(name) else {
+            return Ok(());
+        };
+        let current = self.current_function_owner.as_deref();
+        if global_owners.iter().any(|owner| owner.as_deref() == current)
+            || self.flatten_owner_defines(current, name)
+            || self.flatten_namespace_owner(name).is_some()
+            || self
+                .flatten_all_type_owners
+                .get(name)
+                .is_some_and(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+        {
+            return Ok(());
+        }
+        let importer = current.unwrap_or("<entry>");
+        let Some(bindings) = self.flatten_owner_import_bindings.get(importer) else {
+            return Ok(());
+        };
+        if bindings.contains_key(name) {
+            return Ok(());
+        }
+        let mut declaring_owner: Option<String> = None;
+        let mut stack: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        for (source_owner, _) in bindings.values() {
+            if visited.insert(source_owner.clone()) {
+                stack.push(source_owner.clone());
+            }
+        }
+        while let Some(source) = stack.pop() {
+            if global_owners.iter().any(|owner| owner.as_deref() == Some(source.as_str())) {
+                declaring_owner = Some(source);
+                break;
+            }
+            for edge in self.flattened_extern_reexports.forwards(&source, name) {
+                if visited.insert(edge.owner.clone()) {
+                    stack.push(edge.owner.clone());
+                }
+            }
+        }
+        let Some(declaring_owner) = declaring_owner else {
+            return Ok(());
+        };
+        let mut glob_stack: Vec<String> = self
+            .flatten_owner_glob_sources
+            .get(importer)
+            .cloned()
+            .unwrap_or_default();
+        let mut glob_visited: HashSet<String> = HashSet::new();
+        while let Some(glob_src) = glob_stack.pop() {
+            if !glob_visited.insert(glob_src.clone()) {
+                continue;
+            }
+            if glob_src == declaring_owner
+                || global_owners.iter().any(|owner| owner.as_deref() == Some(glob_src.as_str()))
+            {
+                return Ok(());
+            }
+            if let Some(next) = self.flatten_owner_glob_sources.get(&glob_src) {
+                glob_stack.extend(next.iter().cloned());
+            }
+            if let Some(src_bindings) = self.flatten_owner_import_bindings.get(&glob_src) {
+                if let Some((reexp_owner, _)) = src_bindings.get(name) {
+                    glob_stack.push(reexp_owner.clone());
+                }
+            }
+        }
+        Err(super::error::LowerError::UnknownVariable(format!(
+            "{} `{name}` is declared in `{declaring_owner}` which is imported selectively without listing `{name}`",
+            crate::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG
+        )))
+    }
+
     /// Mirrors `resolve_flatten_owned_callable` for globals (PR #1936 is the
     /// interpreter twin): the current module's own colliding declaration wins,
-    /// else the declaration in the module a selective import of `name` names.
+    /// else the declaration in the module a selective import of `name` names
+    /// (including aliased imports of non-colliding globals, e.g. `use m.{g as a}`).
     /// Untagged (entry-module) functions import under the `<entry>` key.
     pub(super) fn resolve_flatten_owned_global(&self, name: &str) -> Option<String> {
         use super::module_lowering::flattened_global_symbol;
-        if self.flatten_global_owners.is_empty() {
-            return None;
-        }
         let current = self.current_function_owner.as_deref();
-        let resolved = if let Some(owners) = self
-            .flatten_global_owners
-            .get(name)
-            .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
-        {
-            flattened_global_symbol(owners, current, name, self.extern_alias_global_collisions.contains(name))
-        } else {
-            let (source_owner, source_name) = self
-                .flatten_owner_import_bindings
-                .get(current.unwrap_or("<entry>"))?
-                .get(name)?;
-            let owners = self.flatten_global_owners.get(source_name).filter(|owners| {
-                owners
-                    .iter()
-                    .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
-            })?;
-            flattened_global_symbol(owners, Some(source_owner), source_name, self.extern_alias_global_collisions.contains(source_name))
-        };
-        (resolved != name).then_some(resolved)
+        if !self.flatten_global_owners.is_empty() {
+            if let Some(owners) = self
+                .flatten_global_owners
+                .get(name)
+                .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+            {
+                let resolved = flattened_global_symbol(
+                    owners,
+                    current,
+                    name,
+                    self.extern_alias_global_collisions.contains(name),
+                );
+                return (resolved != name).then_some(resolved);
+            }
+        }
+        let (source_owner, source_name) = self
+            .flatten_owner_import_bindings
+            .get(current.unwrap_or("<entry>"))?
+            .get(name)?;
+        if let Some(owners) = self.flatten_global_owners.get(source_name).filter(|owners| {
+            owners
+                .iter()
+                .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
+        }) {
+            let resolved = flattened_global_symbol(
+                owners,
+                Some(source_owner),
+                source_name,
+                self.extern_alias_global_collisions.contains(source_name),
+            );
+            return (resolved != name).then_some(resolved);
+        }
+        // Non-colliding aliased selective import (`use leaf.{counter as c}`):
+        // resolve `c` to `counter` when `source_owner` (or a re-export target)
+        // declares `source_name` as a module global.
+        if source_name != name {
+            if let Some(owners) = self.flatten_all_global_owners.get(source_name) {
+                if owners.iter().any(|owner| owner.as_deref() == Some(source_owner.as_str())) {
+                    return Some(source_name.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Source owner of namespace `ns` (`use a.b` / `use a.b as ns`) as imported

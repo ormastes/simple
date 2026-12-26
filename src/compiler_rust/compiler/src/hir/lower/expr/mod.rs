@@ -1274,11 +1274,13 @@ impl Lowerer {
 
         if let Some(idx) = ctx.lookup(name) {
             let ty = ctx.locals[idx].ty;
-            Ok(HirExpr {
+            return Ok(HirExpr {
                 kind: HirExprKind::Local(idx),
                 ty,
-            })
-        } else if let Some((symbol, ty)) = self.resolve_flatten_owned_global(name).and_then(|symbol| {
+            });
+        }
+        self.check_unlisted_selective_global(name, ctx)?;
+        if let Some((symbol, ty)) = self.resolve_flatten_owned_global(name).and_then(|symbol| {
             // Flattened unit, same-named module global of another module: the
             // bare name is last-write-wins across modules, so resolve it
             // through the owner of the function being lowered (PR #1936 is the
