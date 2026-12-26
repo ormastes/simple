@@ -1839,14 +1839,19 @@ impl MirLowering:
         """What is known of the arms before the first is lowered; nothing for a
         join of a declared type."""
         if mir_expected_join_type_v1(expected) != None:
-            return JoinArmsV1(has_plain: false, has_absent: false)
+            return JoinArmsV1(has_plain: false, has_absent: false, has_tagged_and_absent: false)
         var has_absent = false
         for block in blocks:
             if not has_absent and self.block_may_be_absent_v1(block): has_absent = true
-        # Beside the tagged word of an `any` or a `T` a number is no option.
+        # Beside the tagged word of an `any` or a `T` a number is no option,
+        # but plain scalars and nil still share the slot so every plain arm
+        # must be tagged regardless of arm order.
+        var has_tagged = false
         for block in blocks:
-            if has_absent and self.block_is_tagged_word_v1(block): has_absent = false
-        JoinArmsV1(has_plain: self.join_has_plain_arm_v1(blocks), has_absent: has_absent)
+            if self.block_is_tagged_word_v1(block): has_tagged = true
+        val has_tagged_and_absent = has_absent and has_tagged
+        if has_tagged: has_absent = false
+        JoinArmsV1(has_plain: self.join_has_plain_arm_v1(blocks), has_absent: has_absent, has_tagged_and_absent: has_tagged_and_absent)
 
     me case_arms_v1(expected: HirType?, int_cases: [(i64, HirBlock)], default_body: HirBlock) -> JoinArmsV1:
         var blocks: [HirBlock] = [default_body]
@@ -1867,6 +1872,15 @@ impl MirLowering:
         type: `l[i]` of `val l = [1, 0, 3]`, a loop variable, a tuple slot. A
         bool has no word that is nil. Robust and critical refuse the join.
         Bug: native_undeclared_word_beside_nil_reads_three_as_nil_2026-12-26"""
+        if beside.has_tagged_and_absent and mir_expected_join_type_v1(expected) == None and not optional_join_strict_v1():
+            if not self.nil_locals.contains(arm.id) and not self.option_none_locals.contains(arm.id) and not self.is_runtime_value_local(arm.id) and not self.local_is_list_element_word_v1(arm) and not self.local_is_unbound_type_param_word(arm):
+                val arm_mir = self.local_mir_type_of(arm) ?? MirType.unit()
+                if self.mir_type_is_scalar_numeric(Some(arm_mir)) or self.mir_type_is_bool_or_char_v1(arm_mir) or self.local_is_str(arm):
+                    val boxed = self.box_runtime_value(arm)
+                    self.mark_runtime_value_local(boxed.id)
+                    self.remember_local_hir_type(boxed.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+                    return boxed
+            return arm
         if not beside.has_absent or mir_expected_join_type_v1(expected) != None or optional_join_strict_v1():
             return arm
         if self.nil_locals.contains(arm.id) or self.option_none_locals.contains(arm.id) or not self.local_is_provably_scalar_payload(arm):
@@ -1955,6 +1969,8 @@ impl MirLowering:
         val arm = self.promote_presence_join_arm_v1(arm, expected)
         val arm = self.decode_scalar_call_arm_v1(arm, earlier, expected, beside.has_plain)
         val arm = self.option_beside_absent_arm_v1(arm, expected, beside)
+        if beside.has_tagged_and_absent and mir_expected_join_type_v1(expected) == None and not optional_join_strict_v1():
+            return arm
         if val declared = mir_expected_join_type_v1(expected):
             # The join has the declared type: a `list` element is decoded for it,
             # or the tagged word of `false` is stored as a true bool.
@@ -11547,9 +11563,21 @@ impl MirLowering:
                             if val suffix_name = literal_suffix:
                                 if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
                                     actual = HirType(kind: suffix_kind, span: call_arg.value.span)
+                        case HirExprKind.FloatLit(_, literal_suffix):
+                            if val suffix_name = literal_suffix:
+                                if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                    actual = HirType(kind: suffix_kind, span: call_arg.value.span)
+                        case HirExprKind.FloatLexeme(_, literal_suffix):
+                            if val suffix_name = literal_suffix:
+                                if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                    actual = HirType(kind: suffix_kind, span: call_arg.value.span)
                         case HirExprKind.Cast(_, literal_target):
                             if hir_narrow_int_code(literal_target) != 0:
                                 actual = literal_target
+                            else:
+                                match literal_target.kind:
+                                    case HirTypeKind.Float(_): actual = literal_target
+                                    case _: ()
                         case _: ()
                     found = self.erased_scalar_hir_type_v1(actual)
                     # `same(x)` with `x: i64?` hands back the option it was given.
@@ -11924,6 +11952,23 @@ impl MirLowering:
         if inner_opt == None and call_type_args.len() == 1:
             inner_opt = Some(call_type_args[0])
         if inner_opt == None:
+            if not self.option_value_locals.contains(arg_local.id) and not self.local_declared_hir_type_is_optional(arg_local.id) and not self.nil_locals.contains(arg_local.id) and self.presence_word_bit(arg_local.id) < 0 and self.local_is_provably_scalar_payload(arg_local):
+                if val plain_hir = self.find_local_hir_type(arg_local.id):
+                    inner_opt = Some(plain_hir)
+                else:
+                    val inferred = self.construct_field_source_hir_type(arg_value, arg_local, arg_value.span)
+                    match inferred.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                            if val arg_mir = self.local_mir_type_of(arg_local):
+                                if arg_mir.kind == MirTypeKind.Char:
+                                    inner_opt = Some(HirType(kind: HirTypeKind.Char, span: arg_value.span))
+                                elif arg_mir.kind == MirTypeKind.Bool:
+                                    inner_opt = Some(HirType(kind: HirTypeKind.Bool, span: arg_value.span))
+                                else:
+                                    inner_opt = mir_number_hir_type_v1(arg_mir)
+                        case _:
+                            inner_opt = Some(inferred)
+        if inner_opt == None:
             return arg_local
         val inner_hir: HirType = inner_opt.unwrap()
         if self.hir_type_mentions_type_param(inner_hir, self.symbols):
@@ -12140,6 +12185,46 @@ impl MirLowering:
                     match actual.kind:
                         case HirTypeKind.Error | HirTypeKind.Infer(_, _):
                             actual = self.arithmetic_result_hir_type(call_arg.value, arg_local) ?? actual
+                        case _: ()
+                    # `mk(200u8)`: a suffixed literal names its type (it reaches
+                    # MIR as a literal or as a cast of one), matching
+                    # remember_erased_scalar_call_result.
+                    match call_arg.value.kind:
+                        case HirExprKind.IntLit(_, literal_suffix):
+                            if val suffix_name = literal_suffix:
+                                if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                    actual = HirType(kind: suffix_kind, span: call_arg.value.span)
+                        case HirExprKind.FloatLit(_, literal_suffix):
+                            if val suffix_name = literal_suffix:
+                                if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                    actual = HirType(kind: suffix_kind, span: call_arg.value.span)
+                        case HirExprKind.FloatLexeme(_, literal_suffix):
+                            if val suffix_name = literal_suffix:
+                                if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                    actual = HirType(kind: suffix_kind, span: call_arg.value.span)
+                        case HirExprKind.Cast(_, literal_target):
+                            if hir_narrow_int_code(literal_target) != 0:
+                                actual = literal_target
+                            else:
+                                match literal_target.kind:
+                                    case HirTypeKind.Float(_): actual = literal_target
+                                    case _: ()
+                        case _: ()
+                    match actual.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                            if hir_expr_is_scalar_literal(call_arg.value):
+                                if val lit_mir = self.local_mir_type_of(arg_local):
+                                    match lit_mir.kind:
+                                        case MirTypeKind.I8: actual = HirType(kind: HirTypeKind.Int(8, true), span: call_arg.value.span)
+                                        case MirTypeKind.U8: actual = HirType(kind: HirTypeKind.Int(8, false), span: call_arg.value.span)
+                                        case MirTypeKind.I16: actual = HirType(kind: HirTypeKind.Int(16, true), span: call_arg.value.span)
+                                        case MirTypeKind.U16: actual = HirType(kind: HirTypeKind.Int(16, false), span: call_arg.value.span)
+                                        case MirTypeKind.I32: actual = HirType(kind: HirTypeKind.Int(32, true), span: call_arg.value.span)
+                                        case MirTypeKind.U32: actual = HirType(kind: HirTypeKind.Int(32, false), span: call_arg.value.span)
+                                        case MirTypeKind.U64: actual = HirType(kind: HirTypeKind.Int(64, false), span: call_arg.value.span)
+                                        case MirTypeKind.F32: actual = HirType(kind: HirTypeKind.Float(32), span: call_arg.value.span)
+                                        case MirTypeKind.Char: actual = HirType(kind: HirTypeKind.Char, span: call_arg.value.span)
+                                        case _: ()
                         case _: ()
                     val bindings: Dict<text, HirType> = self.bind_struct_type_params(declared_param, actual, [slot_param], {})
                     if bindings.has(slot_param):
@@ -14227,6 +14312,16 @@ impl MirLowering:
                 independent_call_params_known = true
             else:
                 call_param_types = self.resolved_call_hir_param_types(direct_symbol)
+            if call_param_types.len() == 0 and self.module_fn_params.contains(direct_symbol.id):
+                val mod_params: [HirParam] = self.module_fn_params[direct_symbol.id]
+                if mod_params.len() > 0:
+                    var mod_param_tys: [HirType] = []
+                    for mp in mod_params:
+                        mod_param_tys.push(mp.type_)
+                    if self.module_fn_declared_returns.contains(direct_symbol.id):
+                        call_param_types = self.native_bounded_param_types(mod_param_tys, self.module_fn_declared_returns[direct_symbol.id])
+                    else:
+                        call_param_types = mod_param_tys
         if independent_call_params_known and call_param_types.len() == 0 and args.len() > 0:
             self.error_fatal("call argument count differs from known zero-parameter declaration", Some(callee.span))
             return self.builder.emit_const_int(0)

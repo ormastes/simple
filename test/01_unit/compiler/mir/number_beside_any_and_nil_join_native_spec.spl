@@ -1,0 +1,73 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/mir_lowering_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Plain scalar, any, and nil in an if chain or match keep 3 distinct from nil
+
+Reproducer and prevention spec for
+`native_number_beside_nil_in_inner_if_reads_three_as_nil_2026-12-26`:
+when an untyped `if` chain or `match` mixed a plain value, an `any` element,
+and `nil`, clearing `has_absent` without recording `has_tagged_and_absent`
+left plain arms untagged whenever the `any` arm was not first, so `3` collided
+with `RT_NIL` (3).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val source_b3 = """
+fn f_nan(i: i64, x: i64, l: [any]) -> text:
+    val r = if i == 0: x elif i == 1: l[0] else: nil
+    "{r == nil} {r ?? 9}"
+fn f_ann(i: i64, x: i64, l: [any]) -> text:
+    val r = if i == 0: l[0] elif i == 1: x else: nil
+    "{r == nil} {r ?? 9}"
+fn f_nna(i: i64, x: i64, l: [any]) -> text:
+    val r = if i == 0: nil elif i == 1: x else: l[0]
+    "{r == nil} {r ?? 9}"
+fn f_nla(i: i64, x: i64, l: [any]) -> text:
+    val r = if i == 0: x elif i == 1: nil else: l[0]
+    "{r == nil} {r ?? 9}"
+fn m_nan(i: i64, x: i64, l: [any]) -> text:
+    val r = match i:
+        case 0: x
+        case 1: l[0]
+        case _: nil
+    "{r == nil} {r ?? 9}"
+fn f_list(i: i64, x: i64) -> text:
+    var l: list = [10, "a"]
+    val r = if i == 0: x elif i == 1: l[0] else: nil
+    "{r == nil} {r ?? 9}"
+fn f_bool(i: i64, x: bool, l: [any]) -> text:
+    val r = if i == 0: x elif i == 1: l[0] else: nil
+    "{r == nil}"
+fn f_f64_nil(i: i64, x: f64, l: [any]) -> text:
+    val r = if i == 0: x elif i == 1: l[0] else: nil
+    "{r == nil}"
+fn f_text_nil(i: i64, x: text, l: [any]) -> text:
+    val r = if i == 0: x elif i == 1: l[0] else: nil
+    "{r == nil}"
+fn main():
+    val l: [any] = [10]
+    print "nan={f_nan(0, 3, l)}|{f_nan(2, 3, l)}"
+    print "ann={f_ann(1, 3, l)}|{f_ann(2, 3, l)}"
+    print "nna={f_nna(1, 3, l)}|{f_nna(0, 3, l)}"
+    print "nla={f_nla(0, 3, l)}|{f_nla(1, 3, l)}"
+    print "mnan={m_nan(0, 3, l)}|{m_nan(2, 3, l)}"
+    print "list={f_list(0, 3)}|{f_list(2, 3)}"
+    print "bool={f_bool(0, false, l)}|{f_bool(0, true, l)}|{f_bool(2, false, l)}"
+    print "f64={f_f64_nil(0, 2.5, l)}|{f_f64_nil(2, 2.5, l)}"
+    print "text={f_text_nil(0, \"hi\", l)}|{f_text_nil(2, \"hi\", l)}"
+"""
+
+describe "Plain scalar beside any and nil in if/match joins, native":
+    if host_os() != "linux":
+        skip("tags plain arms in every arm order", "the link line uses Linux linker flags")
+    else:
+        it "keeps 3, bool, f64, and text distinct from nil in every arm order":
+            step("Compile and run if-chain and match joins with any, scalar, and nil arms")
+            val expected = "nan=false 3|true 9\nann=false 3|true 9\nnna=false 3|true 9\nnla=false 3|true 9\nmnan=false 3|true 9\nlist=false 3|true 9\nbool=false|false|true\nf64=false|true\ntext=false|true\n"
+            expect(native_program_output(source_b3, "number_beside_any_and_nil_join")).to_equal(expected)

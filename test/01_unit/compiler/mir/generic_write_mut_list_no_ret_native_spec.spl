@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic function without return annotation boxes `T` arguments
+
+Reproducer and prevention spec for
+`native_generic_write_of_scalar_into_mut_list_stores_zero_2026-12-25`:
+a generic function with no `-> ()` return annotation (`fn add<T>(mut r: [T], v: T): r.push(v)`)
+had an empty `call_param_types` at the call site when `resolved_call_hir_param_types`
+did not fall back to `self.module_fn_params`, so scalar arguments for `v: T`
+were passed raw and shifted right by 3 when read back (`7 -> 0`, `11 -> 1`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val source_b2 = """
+fn add<T>(mut r: [T], v: T):
+    r.push(v)
+fn set0<T>(mut r: [T], v: T):
+    r[0] = v
+fn dset<T>(mut d: Dict<text, T>, k: text, v: T):
+    d[k] = v
+fn repl<T>(mut r: [T], v: T):
+    r = [v]
+fn nomut_add<T>(r: [T], v: T):
+    r.push(v)
+fn ret_add<T>(mut r: [T], v: T) -> ():
+    r.push(v)
+fn main():
+    var ri: [i64] = []
+    add(ri, 7)
+    var rf: [f64] = []
+    add(rf, 2.5)
+    var rt: [text] = []
+    add(rt, "hi")
+    var si: [i64] = [1]
+    set0(si, 9)
+    var di: Dict<text, i64> = {}
+    dset(di, "k", 11)
+    var rp: [i64] = [1]
+    repl(rp, 13)
+    var nb: [i64] = []
+    nomut_add(nb, 17)
+    var rc: [i64] = []
+    ret_add(rc, 19)
+    print "add {ri[0]} {rf[0]} {rt[0]} set {si[0]} dict {di[\"k\"]} repl {rp[0]} nb {nb[0]} rc {rc[0]}"
+"""
+
+describe "Generic scalar write into mut list or dict, native":
+    if host_os() != "linux":
+        skip("boxes scalar T args when callee omits return annotation", "the link line uses Linux linker flags")
+    else:
+        it "boxes scalar T args for push, index set, dict set, replace, and no-mut":
+            step("Compile and run generic functions writing i64, f64, and text into lists and dicts")
+            expect(native_program_output(source_b2, "generic_write_mut_list_no_ret")).to_equal("add 7 2.5 hi set 9 dict 11 repl 13 nb 17 rc 19\n")
