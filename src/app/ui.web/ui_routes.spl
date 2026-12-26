@@ -91,47 +91,115 @@ fn ui_web_resume_body_status(body: text) -> text:
 export ui_web_authorization_status
 export ui_web_request_authorized
 export ui_web_resume_body_status
+export UiWsConnection
+export ui_ws_open
 
 # =========================================================================
 # /ui/ws — WebSocket upgrade + adapter loop
 # =========================================================================
 
-fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text):
-    """Gate origin + bearer, complete WS handshake, then run adapter read loop."""
+class UiWsConnection:
+    stream: ConnStream
+    session_id: text
+    session: UISession
+    out_channel: BoundedChannel<text>
+    adapter: WebRuntimeAdapter
+    host_wm_lane: HostWmPointerLane
+    gesture_lane: WmGestureLane
+    tcp_fd: i64
+
+    me arm_frame_timeout(ms: i64):
+        if val Some(tcp) = self.stream.tcp_stream:
+            tcp.set_read_deadline(ms)
+            val _ = tcp.set_read_timeout_status(ms)
+
+    me clear_frame_timeout():
+        if val Some(tcp) = self.stream.tcp_stream:
+            tcp.wait_for_messages()
+
+    me handle_one_frame() -> bool:
+        val raw_frame = _read_ws_frame_conn(self.stream)
+        if raw_frame.is_none():
+            return false
+        val frame = raw_frame.unwrap()
+        val msg_type = extract_field(frame, "t")
+        match msg_type:
+            "hello":
+                val caps_payload = "{\"granted\": [\"window_gesture\"]}"
+                val caps_frame = make_wire_frame("capabilities", self.session_id, "null", caps_payload)
+                val _ = send_ws_text(self.stream, caps_frame)
+            "open_session":
+                self.adapter.send_snapshot()
+            "resume_session":
+                val rev_str = extract_field(frame, "snapshot_revision")
+                val seq_str = extract_field(frame, "last_sequence")
+                val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
+                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
+                self.adapter.on_resume(rev, seq)
+            "ack":
+                val seq_str = extract_field(frame, "last_applied_sequence")
+                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
+                self.adapter.on_ack(seq)
+            "input_event":
+                _handle_input_event(frame, self.session, self.session_id, self.out_channel)
+            "host_wm_pointer":
+                _handle_host_wm_pointer(frame, self.session, self.session_id, self.out_channel, self.host_wm_lane)
+            "window_cmd":
+                _handle_window_cmd(frame, self.session, self.session_id, self.out_channel)
+            "window_gesture":
+                _handle_window_gesture(frame, self.session, self.session_id, self.out_channel, self.gesture_lane)
+            "ping":
+                val nonce = extract_field(frame, "nonce")
+                val pong_payload = "{\"nonce\": \"{nonce}\"}"
+                val pong_frame = make_wire_frame("pong", self.session_id, "null", pong_payload)
+                val _ = send_ws_text(self.stream, pong_frame)
+            _:
+                pass_do_nothing("unknown client frame type is ignored")
+
+        # Emit any pending patches
+        self.adapter.emit_patches()
+        _flush_out(self.stream, self.out_channel)
+        self.stream.is_open()
+
+    me close():
+        self.stream.close()
+
+fn ui_ws_open(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text) -> UiWsConnection?:
+    """Gate origin + bearer, complete WS handshake, send initial snapshot, and return the live connection."""
     # Security gate: origin check
     var origin = ""
     match guard.check(headers):
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
+            return None
         Ok(o): origin = o
 
     # Security gate: bearer token
     val bearer = _extract_bearer(headers, path)
     if bearer == "":
         stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val now = ui_routes_time_ms()
     val tok_result = verify(bearer, origin, secret, now)
     var grant_id = ""
     match tok_result:
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
+            return None
         Ok(tok): grant_id = tok.grant_id
 
     # Session id must come from the CSPRNG; fail closed before upgrading.
     val session_id_opt = random_hex(16)
     if session_id_opt.is_none():
         stream.write_all("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val session_id: text = session_id_opt ?? ""
 
     # Complete WebSocket handshake
     val key = extract_ws_key(headers)
     if key == "":
         stream.write_all("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-        return
+        return None
     val accept = compute_ws_accept(key)
     var ws_response = "HTTP/1.1 101 Switching Protocols\r\n"
     ws_response = "{ws_response}Upgrade: websocket\r\n"
@@ -142,6 +210,8 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
         ws_response = "{ws_response}Sec-WebSocket-Protocol: {protocol}\r\n"
     ws_response = "{ws_response}\r\n"
     stream.write_all(ws_response)
+    if not stream.is_open():
+        return None
 
     # Build adapter
     var out_channel: BoundedChannel<text> = BoundedChannel.new(256)
@@ -152,54 +222,33 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
     # Send initial snapshot
     adapter.send_snapshot()
     _flush_out(stream, out_channel)
+    if not stream.is_open():
+        return None
 
     # Per-connection window drag / resize gesture.
     var gesture_lane = WmGestureLane.new()
 
-    # Read loop
+    var tcp_fd: i64 = -1
     if val Some(tcp) = stream.tcp_stream:
         tcp.wait_for_messages()
-    loop:
-        val frame = _read_ws_frame_conn(stream)
-        if frame.is_none():
-            break
-        val msg_type = extract_field(frame, "t")
-        match msg_type:
-            "hello":
-                val caps_payload = "{\"granted\": [\"window_gesture\"]}"
-                val caps_frame = make_wire_frame("capabilities", session_id, "null", caps_payload)
-                send_ws_text(stream, caps_frame)
-            "open_session":
-                adapter.send_snapshot()
-            "resume_session":
-                val rev_str = extract_field(frame, "snapshot_revision")
-                val seq_str = extract_field(frame, "last_sequence")
-                val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
-                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
-                adapter.on_resume(rev, seq)
-            "ack":
-                val seq_str = extract_field(frame, "last_applied_sequence")
-                val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
-                adapter.on_ack(seq)
-            "input_event":
-                _handle_input_event(frame, session, session_id, out_channel)
-            "host_wm_pointer":
-                _handle_host_wm_pointer(frame, session, session_id, out_channel, host_wm_lane)
-            "window_cmd":
-                _handle_window_cmd(frame, session, session_id, out_channel)
-            "window_gesture":
-                _handle_window_gesture(frame, session, session_id, out_channel, gesture_lane)
-            "ping":
-                val nonce = extract_field(frame, "nonce")
-                val pong_payload = "{\"nonce\": \"{nonce}\"}"
-                val pong_frame = make_wire_frame("pong", session_id, "null", pong_payload)
-                send_ws_text(stream, pong_frame)
-            _:
-                pass_do_nothing("unknown client frame type is ignored")
+        tcp_fd = tcp.fd
 
-        # Emit any pending patches
-        adapter.emit_patches()
-        _flush_out(stream, out_channel)
+    Some(UiWsConnection(
+        stream: stream,
+        session_id: session_id,
+        session: session,
+        out_channel: out_channel,
+        adapter: adapter,
+        host_wm_lane: host_wm_lane,
+        gesture_lane: gesture_lane,
+        tcp_fd: tcp_fd
+    ))
+
+fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISession, guard: OriginGuard, secret: text):
+    """Gate origin + bearer, complete WS handshake, then run adapter read loop."""
+    if val Some(conn) = ui_ws_open(stream, path, headers, session, guard, secret):
+        while conn.handle_one_frame():
+            pass_do_nothing("continue reading WebSocket frames")
 
 fn _flush_out(stream: ConnStream, ch: BoundedChannel<text>):
     """Drain the adapter's output channel and send all frames."""
@@ -207,7 +256,8 @@ fn _flush_out(stream: ConnStream, ch: BoundedChannel<text>):
         val item = ch.try_recv()
         if item.is_none():
             break
-        send_ws_text(stream, item.unwrap())
+        if not send_ws_text(stream, item.unwrap()):
+            break
 
 fn _handle_input_event(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>):
     val surface_id = extract_field(frame, "surface_id")

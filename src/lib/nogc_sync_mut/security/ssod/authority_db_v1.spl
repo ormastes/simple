@@ -97,13 +97,17 @@ fn _receipt_from(row: text) -> Result<EnrollmentReceiptV1, text>:
 # file with the time exists, so that its loss is noticed.
 val _FORMAT = "2"
 val _FORMAT_CLOCK = "3"
+# The same two when there are rows "timed/<id>", operations that end. The first
+# such row is saved together with this number, and it never goes back.
+val _FORMAT_TIMED = "4"
+val _FORMAT_TIMED_CLOCK = "5"
 
 # True for the rows of an older version.
 fn _outdated(saved: Dict<text, text>) -> Result<bool, text>:
     if not saved.contains_key("meta"):
         return Ok(false)
     val meta = ssod_unpack_fields_v1(saved["meta"], -1)?
-    if meta.len() as i64 > 6 and meta[6] != _FORMAT and meta[6] != _FORMAT_CLOCK:
+    if meta.len() as i64 > 6 and not [_FORMAT, _FORMAT_CLOCK, _FORMAT_TIMED, _FORMAT_TIMED_CLOCK].contains(meta[6]):
         return Err("SSOD_STORE_NEWER: this state was written by a newer ssod")
     if meta.len() as i64 < 5 or (meta.len() as i64 > 6 and meta.len() as i64 != 11):
         return Err("SSOD_STORE_CORRUPT")
@@ -129,8 +133,15 @@ fn _row_keys(store: AuthorityStoreV1) -> [text]:
     for id in store.pending_devices.keys(): keys.push("pending/" + id)
     for id in store.session_rows.keys(): keys.push("session/" + id)
     for id in store.refresh_families.keys(): keys.push("family/" + id)
-    for id in store.operation_ledger.keys(): keys.push("operation/" + id)
+    for id in store.operation_ledger.keys():
+        if store.operation_ends.has(id): keys.push("timed/" + id)
+        else: keys.push("operation/" + id)
     keys
+
+fn _format_of(store: AuthorityStoreV1) -> text:
+    if store.timed_rows:
+        return if store.clock_file: _FORMAT_TIMED_CLOCK else: _FORMAT_TIMED
+    if store.clock_file: _FORMAT_CLOCK else: _FORMAT
 
 # One row, or "" when the store no longer has it. No row is empty: a principal
 # without a name cannot be registered.
@@ -138,7 +149,7 @@ fn _row(store: AuthorityStoreV1, key: text) -> text:
     if key == "meta":
         return ssod_pack_fields_v1([store.realm, "{store.policy_revision}", "{store.revocation_epoch}",
             "{store.next_serial}", "{store.next_seq}", "{store.clock_row_sec}",
-            if store.clock_file: _FORMAT_CLOCK else: _FORMAT, "{store.clock_steps_sec}", "{store.signed_until_sec}",
+            _format_of(store), "{store.clock_steps_sec}", "{store.signed_until_sec}",
             "{store.reset_serial}", "{store.reset_until_sec}"])
     if key == "revoked-serials":
         var serials: [text] = []
@@ -173,7 +184,9 @@ fn _row(store: AuthorityStoreV1, key: text) -> text:
         val r = store.refresh_families.at(id)
         return ssod_pack_fields_v1([r.family_id, r.client_id, r.principal_id, r.session_id, r.current_token,
             r.shared_part, "{r.revoked}", "{r.generation}", r.scope])
-    if kind == "operation" and store.operation_ledger.contains_key(id):
+    if kind == "timed" and store.operation_ledger.contains_key(id) and store.operation_ends.has(id):
+        return ssod_pack_fields_v1(["{store.operation_ends.end_of(id)}", store.operation_ledger[id]])
+    if kind == "operation" and store.operation_ledger.contains_key(id) and not store.operation_ends.has(id):
         return store.operation_ledger[id]
     ""
 
@@ -197,7 +210,8 @@ fn _restore_row(mut store: AuthorityStoreV1, key: text, row: text) -> Result<(),
         store.clock_saved_sec = _int(f[5])?
         store.clock_seen_sec = store.clock_saved_sec
         store.clock_row_sec = store.clock_saved_sec
-        store.clock_file = f[6] == _FORMAT_CLOCK
+        store.clock_file = f[6] == _FORMAT_CLOCK or f[6] == _FORMAT_TIMED_CLOCK
+        store.timed_rows = f[6] == _FORMAT_TIMED or f[6] == _FORMAT_TIMED_CLOCK
         store.clock_steps_sec = _int(f[7])?
         if store.clock_steps_sec < 0 or store.clock_steps_sec > store.clock_row_sec: return Err("SSOD_STORE_CORRUPT")
         store.signed_until_sec = _int(f[8])?
@@ -261,7 +275,16 @@ fn _restore_row(mut store: AuthorityStoreV1, key: text, row: text) -> Result<(),
         if not store.refresh_families.put(id, row_family):
             return Err("SSOD_STORE_CORRUPT")
     elif kind == "operation":
+        if store.operation_ledger.contains_key(id): return Err("SSOD_STORE_CORRUPT")
         store.operation_ledger[id] = row
+    elif kind == "timed":
+        val f = ssod_unpack_fields_v1(row, 2)?
+        val until = _int(f[0])?
+        # The number of the version came with the first of these rows.
+        if not store.timed_rows or store.operation_ledger.contains_key(id) or until <= 0 or until > 253438000000:
+            return Err("SSOD_STORE_CORRUPT")
+        store.operation_ledger[id] = f[1]
+        store.operation_ends.extend(id, until)
     else:
         return Err("SSOD_STORE_CORRUPT")
     Ok(())

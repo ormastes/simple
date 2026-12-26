@@ -41,7 +41,7 @@ use compiler.backend.spy_hir_interp_hook_v1.{
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
-use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_open_operand, interp_present_inner}
+use compiler.backend.interpreter_optional.{interp_absent, interp_accessor_absent_message, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_open_operand, interp_present_inner}
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use compiler.backend.interpreter_places.{interp_opened_base, interp_value_needs_type_for_format}
@@ -1540,7 +1540,7 @@ pub fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool
 
 fn interp_is_no_scalar_v1(value: Value) -> bool:
     match value:
-        case Value.Nil | Value.String(_) | Value.Array(_) | Value.Tuple(_) | Value.Dict(_) | Value.Struct(_, _): true
+        case Value.Nil | Value.String(_) | Value.Array(_) | Value.Tuple(_) | Value.Dict(_) | Value.Struct(_, _) | Value.Object(_): true
         case _: false
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
@@ -1549,6 +1549,22 @@ pub fn interp_scalar_type_name_v1(declared: HirType) -> text:
         case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
         case HirTypeKind.Float(bits): "f{bits}"
         case _: "bool"
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter scalar place check
+pub fn interp_check_scalar_place_v1(value: Value, slot: HirType, what: text, span: Span) -> Result<Value, BackendError>:
+    if not rt_heap_ref_wellformed(slot):
+        return Ok(value)
+    match slot.kind:
+        case HirTypeKind.Float(_):
+            if not value.is_float():
+                return interp_float_place(value, slot)
+            return Ok(value)
+        case HirTypeKind.Int(_, _) | HirTypeKind.Bool:
+            if interp_scalar_result_mismatch_v1(value, slot):
+                val wanted = interp_scalar_type_name_v1(slot)
+                return Err(BackendError.type_error("{what} is declared as {wanted}, but got a value of type {value.type_name()}", Some(span)))
+        case _: ()
+    Ok(value)
 
 # `value` for a place declared f64 or f32: a text, a bool, nil or a collection
 # ends the program with the line and the status of compiled code. Any other place
@@ -2411,8 +2427,27 @@ impl InterpreterBackendImpl:
                 bound = opened_param.unwrap()
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
+                    if param_has_decl and rt_heap_ref_wellformed(param.type_):
+                        val stopped_i = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
+                        if stopped_i.is_err():
+                            interp_vs_frame_pop(frame_depth)
+                            ctx.env.spy_active_fn = prev_spy_fn
+                            ctx.env.leave_frame(frame_depth, caller_base)
+                            decrement_recursion_depth()
+                            return stopped_i
+                        bound = stopped_i.unwrap()
                     if bits < 64:
                         bound = interp_narrow_to_slot(bound, param.type_)
+                case HirTypeKind.Bool:
+                    if param_has_decl and rt_heap_ref_wellformed(param.type_):
+                        val stopped_b = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
+                        if stopped_b.is_err():
+                            interp_vs_frame_pop(frame_depth)
+                            ctx.env.spy_active_fn = prev_spy_fn
+                            ctx.env.leave_frame(frame_depth, caller_base)
+                            decrement_recursion_depth()
+                            return stopped_b
+                        bound = stopped_b.unwrap()
                 case HirTypeKind.Float(bits):
                     val is_float = match bound:
                         case Value.Float(_): true
@@ -3795,8 +3830,8 @@ impl InterpreterBackendImpl:
                     ctx.env.leave_frame(frame_depth, caller_base)
                     return opened_cparam
                 bound = opened_cparam.unwrap()
-            if rt_heap_ref_wellformed(param.type_) and interp_holds_float(param.type_):
-                val stopped = interp_float_place(bound, param.type_)
+            if rt_heap_ref_wellformed(param.type_):
+                val stopped = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}'", closure.body.span)
                 if stopped.is_err():
                     ctx.env.leave_frame(frame_depth, caller_base)
                     return stopped
@@ -3891,22 +3926,21 @@ impl InterpreterBackendImpl:
             case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, unsigned_div_mod, unsigned_div_mod)
             case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, unsigned_div_mod, unsigned_div_mod)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
+        val combined_v = combined?
         if not target.has_type_:
-            # `a += 1.0` on a declared f32 variable: the target carries no
-            # type, the binding does.
-            match combined:
-                case Ok(Value.Float(_)):
-                    if val declared = self.resolve_assign_slot_type(target, ctx):
-                        match declared.kind:
-                            case HirTypeKind.Float(bits):
-                                if bits == 32:
-                                    return interp_round_f32_result(combined)
-                            case _: ()
-                case _: ()
-            return combined
+            if val declared = self.resolve_assign_slot_type(target, ctx):
+                val checked = interp_check_scalar_place_v1(combined_v, declared, "assignment target", span)?
+                match declared.kind:
+                    case HirTypeKind.Float(bits):
+                        if bits == 32:
+                            return interp_round_f32_result(Ok(checked))
+                    case _: ()
+                return Ok(checked)
+            return Ok(combined_v)
+        val checked_target = interp_check_scalar_place_v1(combined_v, target.type_, "assignment target", span)?
         match target.type_.kind:
-            case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(combined) else: combined)
-            case _: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_))
+            case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(Ok(checked_target)) else: Ok(checked_target))
+            case _: interp_wrap_narrow_result(Ok(checked_target), hir_narrow_int_code(target.type_))
 
     fn eval_fn_body(fn_: HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """The value of the body or of its `return`. An option opens for a declared
@@ -3936,7 +3970,7 @@ impl InterpreterBackendImpl:
                 case _: interp_is_plain_slot(fn_.return_type, ctx)
             if is_direct and opens:
                 if interp_absent(result):
-                    return Err(BackendError.runtime_error("{accessor} on empty array", Some(fn_.span)))
+                    return Err(BackendError.runtime_error(interp_accessor_absent_message(accessor, "access"), Some(fn_.span)))
                 return Ok(interp_present_inner(result))
         interp_open_into(result, fn_.return_type, ctx, fn_.span)
 

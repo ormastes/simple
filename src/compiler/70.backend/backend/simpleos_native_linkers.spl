@@ -432,6 +432,17 @@ pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: te
     return native_link_success_v1(Ok(output), "ld.lld")
 
 
+# Boot files of every x86_64 kernel; --gc-sections drops what a kernel does not
+# use. auto_stubs.c is linked too, but separately: its bodies only answer nil.
+# The Rust seed links the whole directory.
+val SIMPLEOS_X86_64_BOOT_ASM: [text] = ["crt0.s", "context_switch.s", "enter_user_first.s", "syscall_entry.s", "ap_trampoline.s"]
+val SIMPLEOS_X86_64_BOOT_C: [text] = ["baremetal_stubs.c", "baremetal_boot_stdout.c", "runtime_service_owners.c",
+    "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c"]
+
+fn simpleos_delete_objects(objects: [text]):
+    for obj in objects:
+        file_delete(obj)
+
 fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<text, text>:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     if target == "simpleos" or target == "simpleos-x86_64" or target == "x86_64-simpleos" or target == "x86_64-unknown-simpleos" or target == "x86_64-unknown-simpleos-elf":
@@ -447,32 +458,28 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
     if not dir_create_all("build/os"):
         return Err("SimpleOS x86_64 link cannot create build/os")
     val pid = getpid()
-    val crt_o = "build/os/simpleos_x86_64_crt0_{pid}.o"
-    val stubs_o = "build/os/simpleos_x86_64_baremetal_stubs_{pid}.o"
-    val registry_o = "build/os/simpleos_x86_64_freestanding_value_registry_{pid}.o"
-    val type_o = "build/os/simpleos_x86_64_type_stubs_{pid}.o"
     val auto_o = "build/os/simpleos_x86_64_auto_stubs_{pid}.o"
-    val service_owners_o = "build/os/simpleos_x86_64_runtime_service_owners_{pid}.o"
     val init_c = "build/os/simpleos_x86_64_module_init_{pid}.c"
     val init_o = "build/os/simpleos_x86_64_module_init_{pid}.o"
+    val boot_dir = "examples/09_embedded/simple_os/arch/x86_64/boot/"
 
-    match compile_simpleos_x86_64_asm("examples/09_embedded/simple_os/arch/x86_64/boot/crt0.s", crt_o):
-        case Err(e): return Err(e)
-        case Ok(_): pass
-    match compile_simpleos_x86_64_c("examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c", stubs_o, opt_level):
-        case Err(e): return Err(e)
-        case Ok(_): pass
-    match compile_simpleos_x86_64_c("examples/09_embedded/simple_os/arch/x86_64/boot/freestanding_value_registry.c", registry_o, opt_level):
-        case Err(e): return Err(e)
-        case Ok(_): pass
-    match compile_simpleos_x86_64_c("examples/09_embedded/simple_os/arch/x86_64/boot/type_stubs.c", type_o, opt_level):
-        case Err(e): return Err(e)
-        case Ok(_): pass
-    match compile_simpleos_x86_64_c("examples/09_embedded/simple_os/arch/x86_64/boot/auto_stubs.c", auto_o, opt_level):
-        case Err(e): return Err(e)
-        case Ok(_): pass
-    match compile_simpleos_x86_64_c("examples/09_embedded/simple_os/arch/x86_64/boot/runtime_service_owners.c", service_owners_o, opt_level):
-        case Err(e): return Err(e)
+    # Every object with a real body; auto_stubs.o stays out of this list.
+    var real_objects: [text] = []
+    for name in SIMPLEOS_X86_64_BOOT_ASM + SIMPLEOS_X86_64_BOOT_C:
+        val obj = "build/os/simpleos_x86_64_{name}_{pid}.o"
+        real_objects.push(obj)
+        val compiled = if name.ends_with(".s"): compile_simpleos_x86_64_asm(boot_dir + name, obj) else: compile_simpleos_x86_64_c(boot_dir + name, obj, opt_level)
+        match compiled:
+            case Err(e):
+                simpleos_delete_objects(real_objects)
+                return Err(e)
+            case Ok(_): pass
+    real_objects.push(init_o)
+    val boot_objects = real_objects + [auto_o]
+    match compile_simpleos_x86_64_c(boot_dir + "auto_stubs.c", auto_o, opt_level):
+        case Err(e):
+            simpleos_delete_objects(boot_objects)
+            return Err(e)
         case Ok(_): pass
 
     # crt0.s (`.weak __simple_call_module_inits`) and baremetal_stubs.c
@@ -488,28 +495,19 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
     match compile_simpleos_x86_64_c(init_c, init_o, opt_level):
         case Err(e):
             file_delete(init_c)
+            simpleos_delete_objects(boot_objects)
             return Err(e)
         case Ok(_): pass
     file_delete(init_c)
 
-    match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, [crt_o, stubs_o, service_owners_o, registry_o, type_o, init_o]):
+    match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, real_objects):
         case Err(e):
-            file_delete(crt_o)
-            file_delete(stubs_o)
-            file_delete(type_o)
-            file_delete(auto_o)
-            file_delete(init_o)
-            file_delete(service_owners_o)
+            simpleos_delete_objects(boot_objects)
             return Err(e)
         case Ok(_): pass
-    match simpleos_check_no_forbidden_allocators(user_objects, [crt_o, stubs_o, service_owners_o, registry_o, type_o, init_o]):
+    match simpleos_check_no_forbidden_allocators(user_objects, real_objects):
         case Err(e):
-            file_delete(crt_o)
-            file_delete(stubs_o)
-            file_delete(type_o)
-            file_delete(auto_o)
-            file_delete(init_o)
-            file_delete(service_owners_o)
+            simpleos_delete_objects(boot_objects)
             return Err(e)
         case Ok(_): pass
 
@@ -521,45 +519,28 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
 
     var args: [text] = [
         "-T", linker_script,
-        "-nostdlib", "--gc-sections", "-o", output,
-        crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o
+        "-nostdlib", "--gc-sections", "-o", output
     ]
-    for obj in user_objects:
+    val x64_kernel_objs = boot_objects + user_objects
+    for obj in x64_kernel_objs:
         args.push(obj)
-    var x64_kernel_objs: [text] = [crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o]
-    for obj in user_objects: x64_kernel_objs.push(obj)
     var x64_kernel_defsyms = simpleos_qualified_to_bare_defsyms(x64_kernel_objs)
     if entry_defsym != "": x64_kernel_defsyms.push(entry_defsym)
     for dflag in x64_kernel_defsyms:
         args.push(dflag)
     if _simpleos_internal_requested():
-        var internal_objects: [text] = [
-            crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o]
-        for obj in user_objects: internal_objects.push(obj)
         var internal_flags: [text] = ["-T", linker_script, "-nostdlib", "--gc-sections"]
         for dflag in x64_kernel_defsyms:
             internal_flags.push(dflag)
-        val internal = _simpleos_internal_link(internal_objects, [], output,
+        val internal = _simpleos_internal_link(x64_kernel_objs, [], output,
             "simpleos-x86_64",
             internal_flags, verbose)
-        file_delete(crt_o)
-        file_delete(stubs_o)
-        file_delete(registry_o)
-        file_delete(type_o)
-        file_delete(auto_o)
-        file_delete(init_o)
-        file_delete(service_owners_o)
+        simpleos_delete_objects(boot_objects)
         if internal.is_err():
             return Err("SimpleOS x86_64 freestanding internal link failed: {internal.unwrap_err()}")
         return internal
     val (_link_out, link_err, link_code) = process_run("ld.lld", args)
-    file_delete(crt_o)
-    file_delete(stubs_o)
-    file_delete(registry_o)
-    file_delete(type_o)
-    file_delete(auto_o)
-    file_delete(init_o)
-    file_delete(service_owners_o)
+    simpleos_delete_objects(boot_objects)
     if link_code != 0:
         return Err("SimpleOS x86_64 freestanding link failed: {link_err}")
     if verbose:

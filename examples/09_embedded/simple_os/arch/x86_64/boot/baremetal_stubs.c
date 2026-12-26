@@ -974,6 +974,21 @@ RuntimeValue rt_free(RuntimeValue ptr)
     return NIL_VALUE;
 }
 
+/* The two records of a system call (syscall_shim_state.spl), read and given back. */
+int64_t rt_syscall_result(RuntimeValue record)
+{
+    RuntimeValue block = record & ~(RuntimeValue)7;
+    int64_t value = *(int64_t *)(uintptr_t)block;
+    rt_free(block);
+    return value;
+}
+
+int64_t rt_syscall_end(RuntimeValue args, int64_t value)
+{
+    rt_free(args & ~(RuntimeValue)7);
+    return value;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch
@@ -4953,6 +4968,7 @@ enum tcp_state {
 struct tcp_socket {
     int      in_use;
     enum tcp_state state;
+    uint8_t  local_ip[4];   /* of a listener; 0.0.0.0: all of this host */
     uint16_t local_port;
     uint16_t remote_port;
     uint8_t  remote_ip[4];
@@ -5079,6 +5095,14 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     if (flags & (TCP_SYN | TCP_FIN)) s->snd_nxt += 1;
 }
 
+/* Does this socket listen on the port and address that a packet was sent to? */
+static int _tcp_listens(const struct tcp_socket *s, const uint8_t ip[4], uint16_t port)
+{
+    static const uint8_t all[4];
+    return s->in_use && s->state == TCP_LISTEN && s->local_port == port &&
+           (__builtin_memcmp(s->local_ip, all, 4) == 0 || __builtin_memcmp(s->local_ip, ip, 4) == 0);
+}
+
 /* Handle incoming TCP segment */
 static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 {
@@ -5118,9 +5142,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
     int listen_sid = -1;
     if (sid < 0 && (flags & TCP_SYN)) {
         for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (!_sockets[i].in_use) continue;
-            if (_sockets[i].state == TCP_LISTEN &&
-                _sockets[i].local_port == dst_port) {
+            if (_tcp_listens(&_sockets[i], ip->dst_ip, dst_port)) {
                 listen_sid = i;
                 break;
             }
@@ -5205,8 +5227,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
             /* Add to listening socket's accept queue */
             for (int i = 0; i < MAX_SOCKETS; i++) {
-                if (_sockets[i].in_use && _sockets[i].state == TCP_LISTEN &&
-                    _sockets[i].local_port == s->local_port) {
+                if (_tcp_listens(&_sockets[i], ip->dst_ip, s->local_port)) {
                     struct tcp_socket *ls = &_sockets[i];
                     if (ls->aq_count < TCP_ACCEPT_QUEUE) {
                         ls->accept_queue[ls->aq_tail] = sid;
@@ -5291,6 +5312,8 @@ static void _vnet_handle_ipv4(const uint8_t *frame, uint16_t frame_len)
     /* The lengths come from the sender: what lies behind the frame is not theirs. */
     uint16_t ihl = (uint16_t)((ip->ver_ihl & 0x0F) * 4), total = _net_ntohs(ip->total_len);
     if (ihl < 20 || total < ihl || ETH_HLEN + (uint32_t)total > frame_len) return;
+    /* For this host, and from outside: 127.0.0.0/8 never comes from a network. */
+    if (__builtin_memcmp(ip->dst_ip, _vnet.our_ip, 4) != 0 || ip->src_ip[0] == 127) return;
     if (ip->protocol == 1) {
         _vnet_handle_icmp(frame, frame_len);
     } else if (ip->protocol == 6) {
@@ -5393,6 +5416,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _ipc_reply.status = -9; /* EBADF */
             break;
         }
+        __builtin_memcpy(_sockets[fd].local_ip, payload + 8, 4);
         _sockets[fd].local_port = port_num;
         _ipc_reply.status = 0;
         serial_puts("[tcp] Socket ");
@@ -16654,9 +16678,9 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
-        /* The window service asks who sent a message. For a program the generic
-         * dispatcher wants a listen right, which no program has. */
-        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -1;
+        /* The window service asks who sent a message. A program gets -13 (EACCES),
+         * not -1: that says that the port is gone. */
+        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -13;
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);

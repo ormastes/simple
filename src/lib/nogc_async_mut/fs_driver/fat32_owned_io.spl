@@ -2,9 +2,9 @@
 use std.fs_driver.fat32_core.{
     Fat32Core, OpenFile, fat32_own_open_file, _fat32_handle_index, _fat32_packed_buffer
 }
-use std.fs_driver.fat32_consts.{FAT32_FREE, FAT32_EOC}
+use std.fs_driver.fat32_consts.{FAT32_FREE, FAT32_EOC, FAT32_MAX_DIRECTORY_BYTES}
 use std.fs_driver.types.{FileHandle}
-use std.fs_driver.fat32_dir_ops.{fat32_store_entry}
+use std.fs_driver.fat32_dir_ops.{fat32_store_entry, fat32_check_entry, fat32_cluster_has_entry}
 
 val _FAT32_MAX_FILE_BYTES: i64 = 4294967295
 
@@ -20,12 +20,20 @@ fn fat32_close(mut core: Fat32Core, handle: FileHandle) -> Result<(), text>:
     of.is_open = false
     core._save_open_file(idx, of)
     core.flush_dirty_clusters()?
-    if of.start_cluster >= 2 and core._file_unlink_is_deferred(of.start_cluster):
-        for other in core.open_files:
-            if other.is_open and other.start_cluster == of.start_cluster:
-                return Ok(())
-        core._set_pending_unlink(of.file_generation_slot, false)?
-        core.free_chain(of.start_cluster)?
+    if of.start_cluster >= 2:
+        val deferred = core._file_unlink_is_deferred(of.start_cluster)
+        val parked = of.entry_offset == FAT32_MAX_DIRECTORY_BYTES
+        if deferred or parked:
+            for other in core.open_files:
+                if other.is_open and other.start_cluster == of.start_cluster:
+                    return Ok(())
+            if deferred:
+                core._set_pending_unlink(of.file_generation_slot, false)?
+                core.free_chain(of.start_cluster)?
+            elif not core._changes_blocked:
+                val has_name = fat32_cluster_has_entry(core, of.start_cluster)?
+                if not has_name:
+                    core.free_chain(of.start_cluster)?
     core._save_free_count()
     Ok(())
 
@@ -121,6 +129,8 @@ fn _fat32_write_from(mut core: Fat32Core, idx: i32, open_file: OpenFile, buf: [u
     if not was_empty:
         chain = core.follow_chain(of.start_cluster)?
     fat32_check_size(core, chain, of.size)?
+    if end > of.size or was_empty:
+        fat32_check_entry(core, of)?
     if not was_empty:
         core._prepare_file_content_mutation_slot(of.file_generation_slot)?
     val old_count = chain.len()

@@ -271,6 +271,24 @@ class InterpreterBackendImpl:
     program_args: [text] = []
     spy_session_opt: SpyHirInterpSessionV1? = None
 
+fn interp_inferred_scalar_slot_type_v1(init: HirExpr, value: Value) -> HirType?:
+    match init.kind:
+        case HirExprKind.IntLit(_, _):
+            match value:
+                case Value.Int(_): Some(HirType(kind: HirTypeKind.Int(64, true), span: init.span))
+                case _: None
+        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _):
+            match value:
+                case Value.Float(_): Some(HirType(kind: HirTypeKind.Float(64), span: init.span))
+                case _: None
+        case HirExprKind.BoolLit(_):
+            match value:
+                case Value.Bool(_): Some(HirType(kind: HirTypeKind.Bool, span: init.span))
+                case _: None
+        case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+            interp_inferred_scalar_slot_type_v1(inner, value)
+        case _: None
+
 impl InterpreterBackendImpl:
     static fn new() -> InterpreterBackendImpl:
         InterpreterBackendImpl(program_args: [], spy_session_opt: None)
@@ -701,10 +719,9 @@ impl InterpreterBackendImpl:
         if has_declared_const and rt_heap_ref_wellformed(c.type_) and not interp_is_uninit_marker_init(c.value):
             if interp_is_option(cv) or interp_absent(cv):
                 cv = interp_open_into(cv, c.type_, eval_ctx, c.value.span)?
-        if has_declared_const and rt_heap_ref_wellformed(c.type_) and interp_holds_float(c.type_):
-            if not interp_is_uninit_marker_init(c.value):
-                cv = interp_float_place(cv, c.type_)?
-        val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
+        if has_declared_const and rt_heap_ref_wellformed(c.type_) and not interp_is_uninit_marker_init(c.value):
+            cv = interp_check_scalar_place_v1(cv, c.type_, "'{c.name}'", c.span)?
+        val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: interp_inferred_scalar_slot_type_v1(c.value, cv)
         ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
         ctx.env.set_global_declared_type(c.name, tracked_const)
         Ok(())
@@ -759,11 +776,7 @@ impl InterpreterBackendImpl:
                 if has_slot_type:
                     if not interp_is_uninit_marker_init(init):
                         value = interp_open_into(value, let_type, ctx, init.span)?
-                    match let_type.kind:
-                        case HirTypeKind.Float(_):
-                            if not value.is_float() and not interp_is_uninit_marker_init(init):
-                                value = interp_float_place(value, let_type)?
-                        case _: ()
+                        value = interp_check_scalar_place_v1(value, let_type, "binding '{resolve_sym_name(symbol, ctx)}'", init.span)?
                     if interp_builds_wide_elements(init):
                         value = self.built_list_for_slot(init, value, let_type, ctx)?
                 if narrow_slot:
@@ -771,6 +784,15 @@ impl InterpreterBackendImpl:
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
                 # is define-fresh (readable `.id`); resolve to its name.
                 val let_name = resolve_sym_name(symbol, ctx)
+                # The temp of a match lowered to an if-chain (text, bool, float,
+                # char and range arms; no `Some(x)` arm takes that path):
+                # `match xs.pop():` tests the element (decision 21).
+                # A name arm of that if-chain is a let from the temp: a name
+                # the arm tests keeps the option (interp_match_name_value).
+                if let_name == "__mp_scrutinee":
+                    value = interp_open_match_temp(init, value, ctx)
+                else:
+                    value = interp_match_name_value(symbol.id, init, value, ctx)
                 if hir_local_fn_calls_itself(symbol, init):
                     match value:
                         case Value.Closure(self_closure):
@@ -788,7 +810,7 @@ impl InterpreterBackendImpl:
                         ctx.env.reown_pushed_array(let_lent)
                     else:
                         ctx.env.forget_owned_array(let_lent)
-                val tracked_type: HirType? = if has_slot_type: Some(let_type) else: None
+                val tracked_type: HirType? = if has_slot_type: Some(let_type) else: interp_inferred_scalar_slot_type_v1(init, value)
                 # A script main's replay of a top-level binding writes the module
                 # global (env.spl script_main_base). One int compare otherwise.
                 # The replay sits directly in main's body scope (frame_base + 1
@@ -800,6 +822,8 @@ impl InterpreterBackendImpl:
                             ctx.env.set_global_declared_type(let_name, tracked_type)
                             if ctx.strict_mem and interp_is_uninit_marker_init(init):
                                 ctx.env.mark_uninit_global(let_name)
+                            if ctx.env.array_accessor != "":
+                                ctx.env.take_array_accessor()
                             return Ok(())
                 ctx.env.define(let_name, value)
                 ctx.env.set_declared_type(let_name, tracked_type)
@@ -810,6 +834,8 @@ impl InterpreterBackendImpl:
                 # off-mode behavior is byte-for-byte unchanged.
                 if ctx.strict_mem and interp_is_uninit_marker_init(init):
                     ctx.env.mark_uninit(let_name)
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 Ok(())
 
             case HirStmtKind.Assign(target, op, value):
@@ -819,12 +845,16 @@ impl InterpreterBackendImpl:
                 val assign_lent = if ctx.env.lent_array != "": ctx.env.take_lent_array() else: ""
                 if assign_lent != "":
                     self.settle_lent_array(assign_lent, target, op, value, ctx)
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 Ok(())
 
             case HirStmtKind.Expr(expr):
                 if interp_trace_enabled():
                     itrace("[ES] Expr arm")
                 self.eval_discarded_expr(expr, ctx)?
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 Ok(())
 
             case HirStmtKind.Block(block):

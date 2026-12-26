@@ -144,3 +144,32 @@ git show 730b925063f:src/lib/nogc_async_mut/dns/types.spl > src/lib/nogc_async_m
 
 Then compile the test natively, run it, and restore the file. The row closes when the test
 passes that way in a native program (exit 0).
+
+## 2026-12-25: not specific to imports, cause is in HIR
+
+Measured on release a442374706c with the compiler sources on the seed (LLVM, C runtime,
+linux x86_64). The function may be in the same module:
+
+```
+fn mk(name: text, qtype: i64, qclass: i64):
+    (name, qtype, qclass)
+
+fn main():
+    val p = mk("d.e", 5, 6)
+    print "direct {p.0} {p.1} {p.2}"   # native: direct 94032615018513 5 6
+    var qs = []
+    qs.push(mk("a.b", 1, 2))
+    val q = qs[0]
+    print "{q.0} {q.1} {q.2}"          # native: the program dies (x86_64 same module); imported: 96644952270977 1 2
+```
+
+On x86_64 the shifted pointer can survive the round trip, so the symptom is an address
+for the text member and no crash. With `-> (text, i64, i64)` written, both forms are right.
+
+Cause: `tail_value_return_type_v1`
+(`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl:360`) gives a tuple
+tail no type, so the function is `Any` (W-RET-INFER-001). The callee returns the raw
+pointer; the caller reads `Any` from the symbol and takes the word for a tagged value.
+The repair belongs to HIR (`bare_tuple_return_elements_v1` has the inference for a bare
+`-> tuple` already; element types other than literals, typed parameters and arithmetic
+would still be `Any`). Not changed by lane fold-tuple, which had no access to 20.hir.

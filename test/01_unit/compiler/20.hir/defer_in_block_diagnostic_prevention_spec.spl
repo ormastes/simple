@@ -1,0 +1,74 @@
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: top-level `defer` still runs LIFO; nested forms and `errdefer` report clear diagnostics
+
+Companion prevention spec for `defer_in_block_refused_with_unresolved_name_message_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn defer_prev_errors(source: text, filename: text) -> [text]:
+    val ast = parse_full_frontend(source, filename, "defer_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val _ = lowering.lower_module(ast)
+    var msgs: [text] = []
+    for err in lowering.errors:
+        msgs.push(err.message)
+    msgs
+
+fn defer_prev_run(source: text, mod_name: text) -> text:
+    val ast = parse_full_frontend(source, mod_name + ".spl", mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(mod_name + ".spl")
+    val hir = lowering.lower_module(ast)
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(BackendResult.Value(Value.String(s))): "ok:{s}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "Defer placement prevention checks":
+    it "keeps top-level defer and block defer working in LIFO order":
+        step("Single-line and block-form top-level defers run LIFO on normal and early return")
+        val src = "var trace = 0\nfn mark(d: i64):\n    trace = trace * 10 + d\nfn run(early: bool) -> i64:\n    defer mark(1)\n    defer:\n        mark(2)\n    if early:\n        return 9\n    5\nfn main() -> i64:\n    val r1 = run(false)\n    val r2 = run(true)\n    trace * 100 + r1 * 10 + r2\n"
+        expect(defer_prev_run(src, "top_level_defer")).to_equal("ok:212159")
+
+    it "reports clear placement diagnostic with span for defer inside while and match":
+        step("while body defer")
+        val w_src = "fn cleanup():\n    0\nfn f() -> i64:\n    var i = 0\n    while i < 1:\n        defer cleanup()\n        i = i + 1\n    0\n"
+        val w_errs = defer_prev_errors(w_src, "while_defer.spl")
+        expect(w_errs.len()).to_be_greater_than(0)
+        expect(w_errs.join("\n")).to_contain("`defer` is allowed only at the top level of a function body")
+        expect(w_errs.join("\n")).to_contain("while_defer.spl:6:")
+        expect(w_errs.join("\n").contains("__defer_unsupported_placement__")).to_equal(false)
+
+        step("match arm defer")
+        val m_src = "fn cleanup():\n    0\nfn f(x: i64) -> i64:\n    match x:\n        case 0:\n            defer cleanup()\n            1\n        case _: 2\n"
+        val m_errs = defer_prev_errors(m_src, "match_defer.spl")
+        expect(m_errs.len()).to_be_greater_than(0)
+        expect(m_errs.join("\n")).to_contain("`defer` is allowed only at the top level of a function body")
+        expect(m_errs.join("\n")).to_contain("match_defer.spl:6:")
+        expect(m_errs.join("\n").contains("__defer_unsupported_placement__")).to_equal(false)
+
+    it "reports clear unsupported diagnostic with span for errdefer":
+        step("Top-level errdefer reports unsupported diagnostic without leaking internal marker")
+        val e_src = "fn cleanup():\n    0\nfn f() -> i64:\n    errdefer:\n        cleanup()\n    0\n"
+        val e_errs = defer_prev_errors(e_src, "errdefer_test.spl")
+        expect(e_errs.len()).to_be_greater_than(0)
+        val joined = e_errs.join("\n")
+        expect(joined).to_contain("`errdefer` is not supported")
+        expect(joined).to_contain("errdefer_test.spl:4:")
+        expect(joined.contains("__defer_unsupported_placement__")).to_equal(false)
+        expect(joined.contains("__errdefer_unsupported__")).to_equal(false)
+        expect(joined.contains("unresolved name:")).to_equal(false)

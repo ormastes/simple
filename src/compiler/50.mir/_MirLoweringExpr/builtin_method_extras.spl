@@ -628,6 +628,9 @@ impl MirLowering:
             (method == "sorted") or
             (method == "enumerate" and args.len() == 0) or
             (method == "index_of" and args.len() == 1) or
+            # A freestanding runtime may lack the index searches; the kernel
+            # link then binds a stub that answers 0, which is a hit.
+            ((method == "last_index_of" or method == "has") and args.len() == 1 and self.packed_f64_lane_target_v1()) or
             (method == "find" and args.len() == 1) or
             (method == "reduce" and args.len() == 2) or
             ((method == "min" or method == "max") and args.len() == 0)
@@ -733,26 +736,39 @@ impl MirLowering:
         # index_of(x): first index whose element equals x, else -1 (seed:
         # `[3,1,2,1].index_of(1) == 1`, miss and empty array == -1). The
         # needle is boxed to the same tagged word the elements are stored as.
-        if method == "index_of":
+        # last_index_of(x) is the last such index; has(x) is `index_of(x) >= 0`.
+        if method == "index_of" or method == "last_index_of" or method == "has":
+            val from_end = method == "last_index_of"
+            if from_end:
+                # Only the runtime search runs from the end.
+                if self.scalar_optional_element_type(arr).?:
+                    return None
+                if val element = elem_hir:
+                    if self.element_needs_typed_eq_v1(element):
+                        return None
+            var found = LocalId(id: -1)
             val needle_raw = self.lower_expr(args[0].value)
             if val element = elem_hir:
                 if self.element_needs_typed_eq_v1(element):
                     if val needle = self.typed_needle_v1(args[0].value, needle_raw, element):
-                        val found_at = self.lower_first_element_match_v1(arr, needle, element, false)
-                        self.remember_local_hir_type(found_at.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
-                        return Some(found_at)
-            if val optional_element = self.scalar_optional_element_type(arr):
-                val found_index = self.optional_array_scan_v1(arr, needle_raw, optional_element, false)
-                self.remember_local_hir_type(found_index.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
-                return Some(found_index)
-            val needle_boxed = self.box_runtime_value(needle_raw)
-            var b_index = self.builder
-            val index_local = b_index.emit_call_value(
-                builtin_extra_rt_operand("rt_array_index_of", [MirType.i64(), MirType.i64()], MirType.i64()),
-                [mir_operand_copy(arr), mir_operand_copy(needle_boxed)], MirType.i64())
-            self.builder = b_index
-            self.remember_local_hir_type(index_local.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
-            return Some(index_local)
+                        found = self.lower_first_element_match_v1(arr, needle, element, false)
+            if found.id < 0:
+                if val optional_element = self.scalar_optional_element_type(arr):
+                    found = self.optional_array_scan_v1(arr, needle_raw, optional_element, false)
+            if found.id < 0:
+                val needle_boxed = self.box_runtime_value(needle_raw)
+                var b_index = self.builder
+                found = b_index.emit_call_value(
+                    builtin_extra_rt_operand(if from_end: "rt_array_last_index_of" else: "rt_array_index_of", [MirType.i64(), MirType.i64()], MirType.i64()),
+                    [mir_operand_copy(arr), mir_operand_copy(needle_boxed)], MirType.i64())
+                self.builder = b_index
+            if method == "has":
+                var b_has = self.builder
+                val is_member = b_has.emit_binop(MirBinOp.Ge, mir_operand_copy(found), mir_operand_const_int(0), MirType.bool())
+                self.builder = b_has
+                return Some(is_member)
+            self.remember_local_hir_type(found.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
+            return Some(found)
 
         # The remaining methods DECODE elements, so the element type must be
         # known. An erased `Array(i64)` is not evidence (it may hold text).

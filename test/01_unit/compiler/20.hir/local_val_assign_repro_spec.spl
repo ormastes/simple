@@ -1,0 +1,71 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR lowering rejects assignment to an immutable local `val`
+
+Reproducer for `assignment_to_local_val_accepted_both_lanes_2026-12-24`:
+direct assignment (`x = ...`), compound assignment (`x += ...`), self-merge
+assignment (`x = x + ...`), destructuring assignment (`(x, y) = ...`), and
+`if val` / tuple `val` rebinding must fail HIR lowering with a clear diagnostic
+covering both the HIR interpreter and native MIR/LLVM lanes.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn lv_hir_errors(source: text, filename: text) -> [text]:
+    val ast = parse_full_frontend(source, filename, "lv_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val _ = lowering.lower_module(ast)
+    var msgs: [text] = []
+    for err in lowering.errors:
+        msgs.push(err.message)
+    msgs
+
+describe "Local val immutability in HIR lowering":
+    it "rejects direct assignment to a local val":
+        step("Exact reproducer from bug report: val x = 5; x = 6 + i")
+        val src = "fn f(i: i64) -> i64:\n    val x = 5\n    x = 6 + i\n    x\npub fn answer(k: i64) -> i64:\n    f(k)\n"
+        val errs = lv_hir_errors(src, "local_val_direct.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        val joined = errs.join("\n")
+        expect(joined).to_contain("cannot assign to immutable local `val` `x`")
+        expect(joined).to_contain("local_val_direct.spl:3:")
+
+    it "rejects compound assignment `x += i` to a local val":
+        step("Compound assignment on immutable local val")
+        val src = "fn f(i: i64) -> i64:\n    val x = 5\n    x += i\n    x\n"
+        val errs = lv_hir_errors(src, "local_val_compound.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("cannot assign to immutable local `val` `x`")
+
+    it "rejects `x = x + i` (desugared via __plus_merge__) on a local val":
+        step("Plus-merge desugared assignment on immutable local val")
+        val src = "fn f(i: i64) -> i64:\n    val x = 5\n    x = x + i\n    x\n"
+        val errs = lv_hir_errors(src, "local_val_plus_merge.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("cannot assign to immutable local `val` `x`")
+
+    it "rejects tuple destructuring assignment into a local val":
+        step("Tuple destructuring assignment with an immutable local val target")
+        val src = "fn f() -> i64:\n    val x = 1\n    var y = 2\n    (x, y) = (3, 4)\n    x + y\n"
+        val errs = lv_hir_errors(src, "local_val_tuple_assign.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("cannot assign to immutable local `val` `x`")
+
+    it "rejects assignment to val tuple destructured and if-val bindings":
+        step("val (a, b) = (1, 2); a = 9")
+        val t_src = "fn f() -> i64:\n    val (a, b) = (1, 2)\n    a = 9\n    a + b\n"
+        val t_errs = lv_hir_errors(t_src, "local_val_destr.spl")
+        expect(t_errs.len()).to_be_greater_than(0)
+        expect(t_errs.join("\n")).to_contain("cannot assign to immutable local `val` `a`")
+
+        step("if val v = opt: v = 9")
+        val iv_src = "fn f(opt: i64?) -> i64:\n    if val v = opt:\n        v = 9\n        return v\n    0\n"
+        val iv_errs = lv_hir_errors(iv_src, "local_if_val.spl")
+        expect(iv_errs.len()).to_be_greater_than(0)
+        expect(iv_errs.join("\n")).to_contain("cannot assign to immutable local `val` `v`")

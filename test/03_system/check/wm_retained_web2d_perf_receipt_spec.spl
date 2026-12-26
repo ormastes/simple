@@ -34,6 +34,11 @@ schema validator in `check-wm-production-fullscreen-evidence.shs`.
   `non-live-readback`.
 - Fewer than 20 retained samples after warmup fails with
   `insufficient-samples`.
+- `[hosted-wm] frame-timing` lines in `launch.log` extract into nanosecond
+  samples (`elapsed_us * 1000`), filtering `warmup=true` and admitting the
+  receipt when `frame_samples_ns.txt` was not pre-created.
+- Malformed, negative, zero, empty, or warmup-only `frame-timing` logs fail
+  honestly without writing sample files.
 
 ## Syntax
 
@@ -190,3 +195,45 @@ describe "WM retained Web 2D perf receipt capture":
         val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", capture_command("build/test-wm-retained-web2d-perf-short")])
         expect(code).to_equal(1)
         expect(stdout).to_contain("wm_retained_web2d_perf_capture_status=fail reason=insufficient-samples")
+
+    it "extracts nanosecond samples from launch.log frame-timing lines and filters warmup":
+        # @req REQ-SSPEC-SYSTEM
+        step("extracts nanosecond samples from launch.log frame-timing lines and filters warmup")
+        val root = "build/test-wm-retained-web2d-perf-live-timing"
+        val setup = fixture_run_command(root, "cpu_simd", "presented-pixel-buffer", "false", "1") +
+            " && rm -f " + root + "/frame_samples_ns.txt" +
+            " && printf '[hosted-wm] frame-timing elapsed_us=9100 warmup=true revision=2 backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=200;completed=true;width=8;height=6\\n' >> " + root + "/launch.log" +
+            " && i=1; while [ \"$i\" -le 30 ]; do printf '[hosted-wm] frame-timing elapsed_us=%s warmup=false revision=%s backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=201;completed=true;width=8;height=6\\n' $(( 4000 + i )) $(( i + 2 )) >> " + root + "/launch.log; i=$(( i + 1 )); done"
+        val (_setup_out, _setup_err, setup_code) = process_run("/bin/sh", ["-c", setup])
+        expect(setup_code).to_equal(0)
+
+        val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", capture_command(root)])
+        expect(code).to_equal(0)
+        expect(stdout).to_contain("wm_retained_web2d_perf_capture_status=pass")
+        val samples = file_read(root + "/frame_samples_ns.txt")
+        expect(samples).to_start_with("4001000\n4002000\n")
+        val receipt = file_read(root + "/receipt.env")
+        expect(receipt).to_contain("sample_frames=26")
+
+    it "rejects negative zero empty and warmup-only frame-timing logs honestly":
+        # @req REQ-SSPEC-SYSTEM
+        step("rejects negative zero empty and warmup-only frame-timing logs honestly")
+        val root = "build/test-wm-retained-web2d-perf-bad-timing"
+        val cmd_neg = "rm -rf " + root + " && mkdir -p " + root +
+            " && printf '[hosted-wm] frame-timing elapsed_us=-7 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true\\n' > " + root + "/neg.log" +
+            " && sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --extract-frame-samples " + root + "/neg.log " + root + "/neg.txt"
+        val (neg_out, _neg_err, neg_code) = process_run("/bin/sh", ["-c", cmd_neg])
+        expect(neg_code).to_equal(1)
+        expect(neg_out).to_contain("wm_retained_web2d_perf_capture_status=fail reason=invalid-frame-timing-sample")
+
+        val cmd_zero = "printf '[hosted-wm] frame-timing elapsed_us=0 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true\\n' > " + root + "/zero.log" +
+            " && sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --extract-frame-samples " + root + "/zero.log " + root + "/zero.txt"
+        val (zero_out, _zero_err, zero_code) = process_run("/bin/sh", ["-c", cmd_zero])
+        expect(zero_code).to_equal(1)
+        expect(zero_out).to_contain("wm_retained_web2d_perf_capture_status=fail reason=invalid-frame-timing-sample")
+
+        val cmd_warm = "printf '[hosted-wm] frame-timing elapsed_us=4200 warmup=true revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true\\n' > " + root + "/warm.log" +
+            " && sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --extract-frame-samples " + root + "/warm.log " + root + "/warm.txt"
+        val (warm_out, _warm_err, warm_code) = process_run("/bin/sh", ["-c", cmd_warm])
+        expect(warm_code).to_equal(1)
+        expect(warm_out).to_contain("wm_retained_web2d_perf_capture_status=fail reason=missing-frame-samples")

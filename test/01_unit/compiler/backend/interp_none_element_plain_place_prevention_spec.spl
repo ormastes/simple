@@ -1,0 +1,92 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# Bug: interp_none_element_into_plain_place_says_last_on_empty_array_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention matrix for `interp_none_element_into_plain_place_says_last_on_empty_array_2026-12-24`:
+1. `.first()`, `.last()`, and `.pop()` over `[i64?]` holding stored `None` or
+   `nil` stop with `<method>: element is None` across plain bindings, casts
+   (`as i64`/`as f64`/`as bool`), assignments, array element stores, arguments,
+   struct fields, returns, and arithmetic operands.
+2. Truly empty arrays still stop with `<method> on empty array`.
+3. Optional places (`i64?`, `??`, `.is_none()`, `== None`, `if val`) succeed
+   and never leak a stale `:none` mark onto subsequent unrelated `None` unwraps.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val PRELUDE = """struct BoxI64:
+    v: i64
+fn take_i64(n: i64) -> i64:
+    n + 1
+fn ret_last(xs: [i64?]) -> i64:
+    return xs.last()
+fn ret_first_tail(xs: [i64?]) -> i64:
+    xs.first()
+"""
+
+fn run_prev(body: text) -> text:
+    val src = PRELUDE + "fn main() -> text:\n" + body + "\n"
+    val module = parse_full_frontend(src, "none_elem_prev.spl", "none_elem_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("none_elem_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter None-element accessor diagnostics":
+    it "reports <method>: element is None for first, last, and pop on stored None":
+        expect(run_prev("    val xs: [i64?] = [None, Some(2)]\n    val p: i64 = xs.first()\n    \"\{p\}\"")).to_equal("err:first: element is None")
+        expect(run_prev("    var xs: [i64?] = [Some(1), None]\n    val p: i64 = xs.pop()\n    \"\{p\}\"")).to_equal("err:pop: element is None")
+        expect(run_prev("    val xs: [i64?] = [Some(1), None]\n    val p = xs.last()\n    \"\{p + 1\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    \"\{xs.first() + 1\}\"")).to_equal("err:first: element is None")
+
+    it "reports <method>: element is None across casts, assignments, args, fields, and returns":
+        expect(run_prev("    val xs: [i64?] = [None]\n    val f = xs.first() as f64\n    \"\{f\}\"")).to_equal("err:first: element is None")
+        expect(run_prev("    var xs: [i64?] = [None]\n    val b = xs.pop() as bool\n    \"\{b\}\"")).to_equal("err:pop: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    var n: i64 = 1\n    n = xs.last()\n    \"\{n\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    var ys: [i64] = [1]\n    ys[0] = xs.last()\n    \"\{ys[0]\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    \"\{take_i64(xs.last())\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    val b = BoxI64(v: xs.last())\n    \"\{b.v\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    \"\{ret_last(xs)\}\"")).to_equal("err:last: element is None")
+        expect(run_prev("    val xs: [i64?] = [None]\n    \"\{ret_first_tail(xs)\}\"")).to_equal("err:first: element is None")
+
+    it "preserves <method> on empty array when the array is genuinely empty":
+        expect(run_prev("    val xs: [i64] = []\n    val p = xs.last() as i64\n    \"\{p\}\"")).to_equal("err:last on empty array")
+        expect(run_prev("    val xs: [i64] = []\n    val p = xs.first()\n    \"\{p + 1\}\"")).to_equal("err:first on empty array")
+        expect(run_prev("    var xs: [i64] = []\n    val p = xs.pop()\n    \"\{p + 1\}\"")).to_equal("err:pop on empty array")
+
+    it "keeps optional consumers working and never leaks stale :none marks to later unwraps":
+        val ok_body = """    val xs: [i64?] = [Some(1), None]
+    val o: i64? = xs.last()
+    val c1 = xs.last() ?? 9
+    val c2 = xs.last().is_none()
+    val c3 = xs.last() == None
+    var c4 = 0
+    if val v = xs.last():
+        c4 = v
+    else:
+        c4 = 8
+    "{o.is_none()} {c1} {c2} {c3} {c4}"
+"""
+        expect(run_prev(ok_body)).to_equal("str:true 9 true true 8")
+        val no_leak = """    val xs: [i64?] = [None]
+    val o: i64? = xs.last()
+    val _b = xs.last().is_none()
+    val other: i64? = None
+    val p: i64 = other
+    "{p}"
+"""
+        expect(run_prev(no_leak)).to_equal("err:unwrap called on None")

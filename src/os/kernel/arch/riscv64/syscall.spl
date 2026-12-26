@@ -7,11 +7,12 @@
 use os.kernel.arch.riscv64.console.{serial_write_byte}
 use os.kernel.scheduler.process_stdout_capture.{rv64_process_stdout_write_byte}
 use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_types.{task_control_parent_pid}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.log.klog.{KernelLog}
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
 use os.kernel.ipc.syscall_process.{dispatch_spawn_binary_syscall_state}
-use os.kernel.ipc.syscall_ipc.{_handle_ipc_send_state, _handle_ipc_recv_state, _handle_ipc_create_port_state, _handle_ipc_destroy_port_state, _handle_ipc_connect_state}
+use os.kernel.ipc.syscall_ipc.{_handle_ipc_send_state, _handle_ipc_recv_state, _handle_ipc_create_port_state, _handle_ipc_destroy_port_state, _handle_ipc_connect_state, _handle_ipc_port_owner}
 use os.kernel.ipc.syscall_net.{_handle_net_if_config_checked, net_isolation_allows}
 use os.kernel.ipc.syscall_net_portable_v1.{
     portable_net_args_precheck_v1,
@@ -64,6 +65,10 @@ fn rv64_syscall_handler_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcM
     if args.id == 4u64:
         val current = sched.get_current()
         return Rv64SyscallState(result: SyscallResult(value: current.id as i64), scheduler: sched, ipc: ipc_mgr)
+    if args.id == 9u64:
+        val task = sched.get_task(sched.get_current())
+        val parent = if task.is_none(): 0u64 else: task_control_parent_pid(task.unwrap())
+        return Rv64SyscallState(result: SyscallResult(value: parent.to_i64()), scheduler: sched, ipc: ipc_mgr)
     if args.id == 13u64:
         # SpawnBinary mutates the scheduler. Adopt the canonical owner's
         # returned state; a result-only call would report a PID whose task was
@@ -93,10 +98,7 @@ fn rv64_syscall_handler_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcM
         val state = _handle_ipc_connect_state(args, sched, ipc_mgr)
         return Rv64SyscallState(result: state.result, scheduler: state.scheduler, ipc: state.ipc)
     if args.id == 19u64:
-        val owner = ipc_mgr.port_owner_task_id(args.arg0)
-        if owner == 0:
-            return Rv64SyscallState(result: SyscallResult(value: -1), scheduler: sched, ipc: ipc_mgr)
-        return Rv64SyscallState(result: SyscallResult(value: owner.to_i64()), scheduler: sched, ipc: ipc_mgr)
+        return Rv64SyscallState(result: _handle_ipc_port_owner(args, sched, ipc_mgr), scheduler: sched, ipc: ipc_mgr)
     if args.id == 32u64:
         return Rv64SyscallState(result: SyscallResult(value: _rv64_write_stdio(args, sched)), scheduler: sched, ipc: ipc_mgr)
     if args.id == 33u64:

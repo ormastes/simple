@@ -6570,8 +6570,14 @@ int64_t rt_to_string(int64_t value) {
                  * (native_nil_element_prints_empty_2026-12-23). Text
                  * concatenation keeps nil as empty text: rt_string_concat. */
                 return rt_string_new((const uint8_t*)"nil", 3);
-            default:
+            default: {
+                /* ADR-005 char (TAG_SPECIAL, payload = 1<<40 | code point). */
+                uint64_t sp = rt_core_special_payload(value);
+                if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+                    return rt_char_from_code((int64_t)(sp & 0x1FFFFFULL));
+                }
                 return rt_string_new(NULL, 0);
+            }
         }
     }
     int len = snprintf(buf, sizeof(buf), "<value:0x%llx>", (unsigned long long)(uint64_t)value);

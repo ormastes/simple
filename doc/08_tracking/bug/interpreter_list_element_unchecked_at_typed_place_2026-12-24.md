@@ -1,6 +1,6 @@
 # Interpreter: an element of a `list` is not checked at a typed place
 
-**Status:** OPEN (P1, silent wrong value)
+**Status:** FIXED (P1, self-hosted HIR interpreter repaired 2026-12-26)
 **Date:** 2026-12-24
 
 ```

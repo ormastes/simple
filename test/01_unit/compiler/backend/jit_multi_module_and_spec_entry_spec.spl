@@ -1,0 +1,269 @@
+"""Unit and prevention spec for pure-Simple multi-module strict JIT and spec entry synthesis.
+
+Bug: llvm_plugin_specs_windows_surface_missing_and_timeout_2026-12-24
+"""
+
+use std.spec.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.mir.mir_types.{
+    MirType, MirTypeKind, MirSignature, MirConstValue, MirStatic, MirConstant,
+    LocalId, LocalKind, MirLocal}
+use compiler.mir.mir_instruction_support.{
+    BlockId, MirCallOrigin, MirOperand, MirOperandKind, MirTerminator,
+    mir_operand_runtime_function, mir_operand_foreign_function}
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind}
+use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
+use compiler.backend.jit_extern_resolution.{
+    jit_i64_entry_error, jit_module_extern_errors, jit_modules_extern_errors,
+    jit_modules_callee_names, jit_modules_refused_import_errors,
+    jit_spec_entry_requested_v1, jit_synthesize_spec_main_v1,
+    strict_jit_module_closure_error_v1}
+use compiler.backend.cranelift_codegen_adapter.{cranelift_jit_run_main, cranelift_jit_run_modules}
+
+fn _empty_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1)
+
+fn _fn_sig(ret: MirType) -> MirSignature:
+    MirSignature(params: [], return_type: ret, is_variadic: false, params_known: true)
+
+fn _source_callee(name: text, ret: MirType) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(_fn_sig(ret)))),
+        call_origin: MirCallOrigin.Source)
+
+fn _unknown_callee(name: text, ret: MirType) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(_fn_sig(ret)))),
+        call_origin: MirCallOrigin.Unknown)
+
+fn _make_fn(sym_id: i64, name: text, sig: MirSignature, locals: [MirLocal], blocks: [MirBlock], export_c: bool = false, export_name: text = "") -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        signature: sig,
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: _empty_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: export_c,
+        export_name: export_name,
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn _make_module(name: text, funcs: [MirFunction], statics: [MirStatic] = []) -> MirModule:
+    var fn_map: Dict<SymbolId, MirFunction> = {}
+    for f in funcs:
+        fn_map[f.symbol] = f
+    var st_map: Dict<SymbolId, MirStatic> = {}
+    for s in statics:
+        st_map[s.symbol] = s
+    MirModule(
+        name: name,
+        functions: fn_map,
+        statics: st_map,
+        constants: {},
+        types: {}
+    )
+
+fn _make_const_i64_fn(sym_id: i64, name: text, value: i64) -> MirFunction:
+    val ret = LocalId(id: 0)
+    val block = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Const(ret, MirConstValue.Int(value), MirType.i64()), span: Some(_empty_span()))
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(ret))))
+    )
+    _make_fn(sym_id, name, _fn_sig(MirType.i64()), [
+        MirLocal(id: ret, name: Some("r"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+    ], [block])
+
+fn _make_caller_i64_fn(sym_id: i64, name: text, callee: MirOperand) -> MirFunction:
+    val ret = LocalId(id: 0)
+    val block = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Call(Some(ret), callee, []), span: Some(_empty_span()))
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(ret))))
+    )
+    _make_fn(sym_id, name, _fn_sig(MirType.i64()), [
+        MirLocal(id: ret, name: Some("r"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+    ], [block])
+
+fn _make_unit_main(sym_id: i64, export_c: bool = false, export_name: text = "") -> MirFunction:
+    val block = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [],
+        terminator: MirTerminator.Ret(None)
+    )
+    _make_fn(sym_id, "main", _fn_sig(MirType.unit()), [], [block], export_c, export_name)
+
+describe "jit_spec_entry_requested_v1":
+    it "matches Rust seed presence semantics (unset or 0 disables; other values enable)":
+        expect(jit_spec_entry_requested_v1(None)).to_equal(false)
+        expect(jit_spec_entry_requested_v1(Some("0"))).to_equal(false)
+        expect(jit_spec_entry_requested_v1(Some("1"))).to_equal(true)
+        expect(jit_spec_entry_requested_v1(Some("true"))).to_equal(true)
+
+describe "strict_jit_module_closure_error_v1":
+    it "accepts single-module and complete multi-module closures":
+        val dep = _make_module("dep", [_make_const_i64_fn(1, "dep_val", 42)])
+        val entry = _make_module("entry", [_make_caller_i64_fn(2, "main", _source_callee("dep_val", MirType.i64()))])
+        expect(strict_jit_module_closure_error_v1([entry], ["entry"])).to_equal("")
+        expect(strict_jit_module_closure_error_v1([dep, entry], ["entry", "dep"])).to_equal("")
+        expect(strict_jit_module_closure_error_v1([dep, entry], ["entry", "dep", "dep"])).to_equal("")
+
+    it "rejects empty or incomplete lowered closures fail-closed":
+        val entry = _make_module("entry", [_make_const_i64_fn(1, "main", 0)])
+        expect(strict_jit_module_closure_error_v1([], ["entry"])).to_contain("at least one")
+        expect(strict_jit_module_closure_error_v1([entry], [])).to_contain("at least one")
+        expect(strict_jit_module_closure_error_v1([entry], ["entry", "missing_dep"])).to_contain("1 lowered of 2 sources")
+
+describe "jit_modules_extern_errors":
+    it "resolves cross-module Source callees and statics across the closure":
+        val def_static = MirStatic(
+            symbol: SymbolId(id: 10),
+            name: "shared_counter",
+            type_: MirType.i64(),
+            init: Some(MirConstant(symbol: SymbolId(id: 11), name: "shared_counter", type_: MirType.i64(), value: MirConstValue.Int(7))),
+            is_mutable: false,
+            alignment: 8,
+            visibility: Visibility.Public,
+            is_external: false
+        )
+        val ext_static = MirStatic(
+            symbol: SymbolId(id: 20),
+            name: "shared_counter",
+            type_: MirType.i64(),
+            init: None,
+            is_mutable: false,
+            alignment: 8,
+            visibility: Visibility.Public,
+            is_external: true
+        )
+        val dep = _make_module("dep", [_make_const_i64_fn(1, "dep_val", 42)], [def_static])
+        val entry = _make_module("entry", [_make_caller_i64_fn(2, "main", _source_callee("dep_val", MirType.i64()))], [ext_static])
+        expect(jit_module_extern_errors(entry).len()).to_equal(2)
+        expect(jit_modules_extern_errors([dep, entry]).len()).to_equal(0)
+
+    it "still refuses unresolved Source callees, unknown origins, and unbound extern statics":
+        val missing_static = MirStatic(
+            symbol: SymbolId(id: 20),
+            name: "ghost_global",
+            type_: MirType.i64(),
+            init: None,
+            is_mutable: false,
+            alignment: 8,
+            visibility: Visibility.Public,
+            is_external: true
+        )
+        val dep = _make_module("dep", [_make_caller_i64_fn(1, "bad_unknown", _unknown_callee("mystery", MirType.i64()))])
+        val entry = _make_module("entry", [_make_caller_i64_fn(2, "main", _source_callee("missing_fn", MirType.i64()))], [missing_static])
+        val joined = jit_modules_extern_errors([dep, entry]).join("; ")
+        expect(joined).to_contain("E-JIT-UNKNOWN-CALL-ORIGIN: mystery")
+        expect(joined).to_contain("E-JIT-UNRESOLVED-CALLEE: missing_fn")
+        expect(joined).to_contain("E-JIT-EXTERN-STATIC-UNBOUND: ghost_global")
+
+    it "collects union of callee origins and classifies refused imports across modules":
+        val rt_callee = mir_operand_runtime_function("rt_bdd_failed_total", MirType(kind: MirTypeKind.FuncPtr(_fn_sig(MirType.i64()))))
+        val fg_callee = mir_operand_foreign_function("c_helper", MirType(kind: MirTypeKind.FuncPtr(_fn_sig(MirType.i64()))))
+        val dep = _make_module("dep", [_make_caller_i64_fn(1, "call_fg", fg_callee)])
+        val entry = _make_module("entry", [_make_caller_i64_fn(2, "main", rt_callee)])
+        expect(jit_modules_callee_names([dep, entry], MirCallOrigin.Foreign).has("c_helper")).to_equal(true)
+        expect(jit_modules_callee_names([dep, entry], MirCallOrigin.Runtime).has("rt_bdd_failed_total")).to_equal(true)
+        val refused = jit_modules_refused_import_errors([dep, entry], ["rt_bdd_failed_total", "c_helper", "rt_lowering_x"]).join("; ")
+        expect(refused).to_contain("E-JIT-RUNTIME-EXTERN-UNBOUND: rt_bdd_failed_total")
+        expect(refused).to_contain("E-JIT-FOREIGN-EXTERN-UNBOUND: c_helper")
+        expect(refused).to_contain("E-JIT-LOWERING-IMPORT-UNBOUND: rt_lowering_x")
+
+describe "jit_synthesize_spec_main_v1":
+    it "wraps a 0-arg Unit main into an i64 main that calls the body and rt_bdd_failed_total":
+        val unit_mod = _make_module("spec_mod", [_make_unit_main(1, true, "main")])
+        expect(jit_i64_entry_error(unit_mod)).to_contain("must return i64")
+        val (wrapped, did_wrap) = jit_synthesize_spec_main_v1(unit_mod)
+        expect(did_wrap).to_equal(true)
+        expect(jit_i64_entry_error(wrapped)).to_equal("")
+        expect(jit_module_extern_errors(wrapped).len()).to_equal(0)
+        var saw_body = false
+        var saw_main = false
+        for f in mir_module_functions_sorted(wrapped):
+            if f.name == "__simple_spec_entry_body":
+                saw_body = true
+                expect(f.is_export_c).to_equal(false)
+                expect(f.export_name).to_equal("")
+            if f.name == "main":
+                saw_main = true
+                expect(f.signature.return_type.kind == MirTypeKind.I64).to_equal(true)
+        expect(saw_body).to_equal(true)
+        expect(saw_main).to_equal(true)
+
+    it "avoids colliding with an existing __simple_spec_entry_body":
+        val mod_ = _make_module("spec_mod", [
+            _make_const_i64_fn(1, "__simple_spec_entry_body", 1),
+            _make_unit_main(2)
+        ])
+        val (wrapped, did_wrap) = jit_synthesize_spec_main_v1(mod_)
+        expect(did_wrap).to_equal(true)
+        var saw_suffixed = false
+        for f in mir_module_functions_sorted(wrapped):
+            if f.name == "__simple_spec_entry_body_1":
+                saw_suffixed = true
+        expect(saw_suffixed).to_equal(true)
+
+    it "leaves i64 main, missing main, and parameterized main unchanged":
+        val i64_mod = _make_module("ok_mod", [_make_const_i64_fn(1, "main", 7)])
+        val (_, wrap_i64) = jit_synthesize_spec_main_v1(i64_mod)
+        expect(wrap_i64).to_equal(false)
+
+        val no_main_mod = _make_module("empty_mod", [_make_const_i64_fn(1, "helper", 7)])
+        val (same_no_main, wrap_none) = jit_synthesize_spec_main_v1(no_main_mod)
+        expect(wrap_none).to_equal(false)
+        expect(jit_i64_entry_error(same_no_main)).to_contain("defines no main")
+
+        val param_sig = MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)
+        val param_block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [], terminator: MirTerminator.Ret(None))
+        val param_mod = _make_module("param_mod", [_make_fn(1, "main", param_sig, [], [param_block])])
+        val (_, wrap_param) = jit_synthesize_spec_main_v1(param_mod)
+        expect(wrap_param).to_equal(false)
+
+describe "cranelift_jit_run_modules":
+    it "links and executes a cross-module call in one host JIT module":
+        val dep = _make_module("dep", [_make_const_i64_fn(1, "dep_answer", 42)])
+        val entry = _make_module("entry", [
+            _make_const_i64_fn(10, "main", 99)
+        ])
+        val entry_caller = _make_module("entry_caller", [
+            _make_caller_i64_fn(2, "main", _source_callee("dep_answer", MirType.i64()))
+        ])
+        match cranelift_jit_run_modules([dep, entry, entry_caller]):
+            case Ok(value):
+                expect(value).to_equal(42)
+            case Err(message):
+                fail("expected multi-module JIT to return 42, got: {message}")
+
+    it "executes a synthesized spec entry main through Cranelift JIT":
+        val unit_mod = _make_module("spec_exec", [_make_unit_main(1)])
+        val (wrapped, did_wrap) = jit_synthesize_spec_main_v1(unit_mod)
+        expect(did_wrap).to_equal(true)
+        match cranelift_jit_run_main(wrapped):
+            case Ok(value):
+                expect(value).to_equal(0)
+            case Err(message):
+                fail("expected synthesized spec main to execute cleanly, got: {message}")

@@ -8,7 +8,8 @@
 # "LOGIN <name>" authenticates under that name, "WHO" answers with the name
 # the session holds, "MARK <c>" then "BIGMARK" sends 512 KB of the byte <c>
 # (and silences the close line), "SINKBIG" is SINK with 64 KB receives,
-# "MIRRORSMALL" is MIRROR with the default 4 KB receives, "REKEY" the same
+# "MIRRORSMALL" is MIRROR with the default 4 KB receives, "MIRRORWASTE" MIRROR
+# that leaves 1 MB of garbage at every receive, "REKEY" the same
 # with 20 arrays of 1 KB replaced in the session at every event, "PASV" opens a
 # child listener and answers "PORT <addr>"; its connections echo lines too.
 # "CHECK <name> <password>" checks a password in the pool and answers with the
@@ -17,11 +18,13 @@
 # read, "stuck" never gets a result, "open" makes the worker open a file, "leak"
 # makes it lose 4 KB, "cheap" is unknown and costs a fifth less than it must, "long"
 # has a record that no request can hold.
-# Usage: pump_echo_main <config.sdn> <stop_file> [careless | passwords <workers> <waiting per worker> [<worker uid> <service uid>]]
+# "KEEP <n>" makes the session hold n KB until "GIVE", also for later clients.
+# Usage: pump_echo_main <config.sdn> <stop_file> [careless | program | passwords <workers> <waiting per worker> [<worker uid> <service uid>]]
 #        pump_echo_main x pool-walk    prints what an event that uses the pool costs
 #        pump_echo_main x refused      prints the bytes left of passwords whose check must not start
 #        pump_echo_main x split        gives a worker its request in two parts
 # The two user numbers: started as root, it becomes <service uid> after listen.
+# program: serves through svc_program_run, as the real servers do.
 # careless: the session keeps its user name when its slot gets a new client.
 # The server drains when <stop_file> appears.
 
@@ -36,6 +39,8 @@ use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCo
 use std.nogc_async_mut.net_service.pump.{ServicePump, SvcSession, SvcAction, SvcPeer, SvcChildEvent, SvcChildPhase, SvcDeadline}
 use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_async_mut.net_service.limits.{svc_limits_default, svc_limits_memory_note}
+use std.nogc_async_mut.net_service.program.{svc_program_run}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
 use std.nogc_async_mut.net_service.pump_core.{PumpCore}
 use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_start, event_end_keep, event_end_finish}
 use std.nogc_sync_mut.io.privdrop_v1.{PosixGidV1, PosixUidV1, PrivCredentialV1, privdrop_self_v1, privdrop_spawn_worker_v1, privdrop_stop_worker_v1}
@@ -123,6 +128,12 @@ class EchoSession:
         self.raw_bytes = self.raw_bytes + data.len()
         if self.raw_mode == 1:
             return [SvcAction.Send(data)]
+        if self.raw_mode == 4:
+            # Garbage of about 1 MB, as a key exchange leaves it.
+            var copies: [[u8]] = []
+            for _ in 0..16:
+                copies.push(self.block[0:65536])
+            return if copies.len() == 16: [SvcAction.Send(data)] else: []
         if self.raw_mode == 3:
             # The arrays of the event before must still hold what was written.
             for key in self.keys:
@@ -172,6 +183,18 @@ class EchoSession:
         if line == "BIGMARK".bytes():
             self.unsent = 524288
             return [SvcAction.Send(filled(524288, self.mark))]
+        if line.len() > 5 and line[0:5] == "KEEP ".bytes():
+            val size = (text_from_bytes_pure(line[5:line.len()]).to_int() ?? 0) * 1024
+            while self.block.len() < size:
+                self.block.push(120u8)
+            return [SvcAction.Send("KEPT\n".bytes())]
+        if line == "GIVE".bytes():
+            # Allocated by an earlier event, so no open scope would free it again.
+            # Not through a local: `val kept = self.block` would leave the block here.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u8_array(self.block)
+            self.block = []
+            return [SvcAction.Send("GIVEN\n".bytes())]
         if line == "FAIL".bytes():
             return [SvcAction.AuthFailed("tester")]
         if line == "BIG".bytes():
@@ -181,6 +204,11 @@ class EchoSession:
             return self.next_flood(0)
         if line == "MIRROR".bytes():
             self.raw_mode = 1
+            return [SvcAction.ReceiveSize(65536), SvcAction.Send("GO\n".bytes())]
+        if line == "MIRRORWASTE".bytes():
+            self.raw_mode = 4
+            while self.block.len() < 65536:
+                self.block.push(120u8)
             return [SvcAction.ReceiveSize(65536), SvcAction.Send("GO\n".bytes())]
         if line == "MIRRORSMALL".bytes():
             self.raw_mode = 1
@@ -311,7 +339,7 @@ fn log_late_answer(conn_id: i64, job: i64, answer: PasswordAnswer, now_ms: i64):
 fn identity(uid: i64) -> Option<PrivCredentialV1>:
     if uid == 0: None else: Some(PrivCredentialV1(uid: PosixUidV1(value: uid), gid: PosixGidV1(value: uid), groups: []))
 
-fn serve(config: SvcConfig, stop_file: text, careless: bool, workers: i64, waiting: i64, worker_uid: i64, service_uid: i64) -> Result<(), text>:
+fn serve(config: SvcConfig, stop_file: text, careless: bool, program: bool, workers: i64, waiting: i64, worker_uid: i64, service_uid: i64) -> Result<(), text>:
     svc_audit_open(config.audit_path, true)?
     # The default quota ends at 1,024 connections; the cost runs use 5,000.
     var quota = server_lifecycle_default_quota()
@@ -326,6 +354,8 @@ fn serve(config: SvcConfig, stop_file: text, careless: bool, workers: i64, waiti
         pump.check_passwords_with(PasswordPoolConfig(workers: workers, memory_mib: workers * 96, waiting_per_worker: waiting, deadline_ms: 5000,
             run_as: identity(worker_uid), service_uid: Some(PosixUidV1(value: service_uid))),
             log_late_answer)?
+    if program:
+        return svc_program_run(pump, config.listen, stop_file, \_now_ms: Ok(()))
     for addr in config.listen:
         val listener_id = pump.listen(addr, 0)?
         print "listening {pump.listener_addr(listener_id)}"
@@ -441,7 +471,7 @@ fn main() -> i64:
             val waiting = if passwords: args[5].to_int() ?? 0 else: 0
             val worker_uid = if passwords and args.len() > 7: args[6].to_int() ?? 0 else: 0
             val service_uid = if passwords and args.len() > 7: args[7].to_int() ?? 0 else: 0
-            match serve(config, args[2], args.len() > 3 and args[3] == "careless", workers, waiting, worker_uid, service_uid):
+            match serve(config, args[2], args.len() > 3 and args[3] == "careless", args.len() > 3 and args[3] == "program", workers, waiting, worker_uid, service_uid):
                 case Ok(_): return 0
                 case Err(message):
                     print "error: {message}"

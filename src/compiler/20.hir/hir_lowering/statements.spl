@@ -467,6 +467,129 @@ impl HirLowering:
         self.warning(msg, span)
         true
 
+    fn _hir_block_is_single_break_v1(block: HirBlock) -> bool:
+        if block.stmts.len() == 0 and block.has:
+            return match block.value.kind:
+                case HirExprKind.Break(_, _): true
+                case _: false
+        if block.stmts.len() == 1 and not block.has:
+            return match block.stmts[0].kind:
+                case HirStmtKind.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Break(_, _): true
+                        case _: false
+                case _: false
+        false
+
+    fn _hir_if_has_single_break_else_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.If(_, _, else_opt):
+                if val else_block = else_opt:
+                    self._hir_block_is_single_break_v1(else_block)
+                else:
+                    false
+            case HirExprKind.IfChain(arms, else_opt):
+                if arms.len() == 1:
+                    if val else_block = else_opt:
+                        return self._hir_block_is_single_break_v1(else_block)
+                false
+            case _: false
+
+    fn _hir_match_is_while_val_some_v1(expr: HirExpr) -> HirExpr?:
+        match expr.kind:
+            case HirExprKind.MatchCase(scrutinee, arms):
+                if arms.len() == 2 and self._hir_block_is_single_break_v1(arms[1].body):
+                    val arm0_is_some = match arms[0].pattern.kind:
+                        case HirPatternKind.Enum(_, variant, _): variant == "Some"
+                        case _: false
+                    val arm1_is_wild = match arms[1].pattern.kind:
+                        case HirPatternKind.Wildcard: true
+                        case _: false
+                    if arm0_is_some and arm1_is_wild:
+                        return Some(scrutinee)
+            case _: ()
+        None
+
+    fn _while_val_optional_read_expr_v1(hir_cond: HirExpr, ast_body: Block, hir_body: HirBlock) -> HirExpr?:
+        """Return the lowered read expression of a desugared `while val w = <read>:`
+        (or `while val Some(w) = <read>:`) loop; None for all other `while` loops."""
+        val is_true = match hir_cond.kind:
+            case HirExprKind.BoolLit(flag): flag
+            case _: false
+        if not is_true:
+            return None
+        if ast_body.stmts.len() == 2 and ast_body.stmts[0].bind_optional_payload:
+            var has_break_else = false
+            if hir_body.stmts.len() == 1 and hir_body.has:
+                has_break_else = self._hir_if_has_single_break_else_v1(hir_body.value)
+            elif hir_body.stmts.len() == 2 and not hir_body.has:
+                match hir_body.stmts[1].kind:
+                    case HirStmtKind.Expr(if_expr):
+                        has_break_else = self._hir_if_has_single_break_else_v1(if_expr)
+                    case _: ()
+            if has_break_else and hir_body.stmts.len() >= 1:
+                match hir_body.stmts[0].kind:
+                    case HirStmtKind.Let(_, _, init_expr):
+                        match init_expr.kind:
+                            case HirExprKind.ExistsCheck(inner): return Some(inner)
+                            case _: return Some(init_expr)
+                    case _: ()
+        if ast_body.stmts.len() == 1:
+            if hir_body.stmts.len() == 0 and hir_body.has:
+                return self._hir_match_is_while_val_some_v1(hir_body.value)
+            if hir_body.stmts.len() == 1 and not hir_body.has:
+                match hir_body.stmts[0].kind:
+                    case HirStmtKind.Expr(match_expr):
+                        return self._hir_match_is_while_val_some_v1(match_expr)
+                    case _: ()
+        None
+
+    me warn_while_val_optional_read_v1(hir_cond: HirExpr, ast_body: Block, hir_body: HirBlock, span: Span):
+        """W-WHILE-VAL-OPT-READ (decision 38, point 2, item 6): a built-in read
+        (last, first, pop, get, find, min, max on a list; get on a dict) over a
+        container of optionals returns flat `T?`, so `while val w = <read>`
+        stops at the first `None` element while elements remain. Counted
+        warning only, no change of behaviour."""
+        val read_opt = self._while_val_optional_read_expr_v1(hir_cond, ast_body, hir_body)
+        if not read_opt.?:
+            return
+        val read_expr: HirExpr = read_opt ?? hir_cond
+        val read_kind = hir_binding_transparent_kind(read_expr.kind)
+        match read_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                val container: HirType = if receiver.has_type_:
+                    receiver.type_
+                else:
+                    self.binding_source_type(receiver)
+                var is_builtin_read = false
+                var element_type = HirType(kind: HirTypeKind.Error, span: span)
+                var container_label = ""
+                match container.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                        if ["last", "first", "pop", "get", "find", "min", "max"].contains(method):
+                            is_builtin_read = true
+                            element_type = elem
+                            container_label = "list"
+                    case HirTypeKind.Dict(_, val_ty):
+                        if method == "get":
+                            is_builtin_read = true
+                            element_type = val_ty
+                            container_label = "dict"
+                    case _: ()
+                if not is_builtin_read:
+                    return
+                val is_optional_elem = match element_type.kind:
+                    case HirTypeKind.Optional(_): true
+                    case _: false
+                if not is_optional_elem:
+                    return
+                val msg = "[W-WHILE-VAL-OPT-READ] `while val` over `{method}` on a {container_label} of optionals stops at the first `None` while elements may remain; drain with `while not xs.is_empty()` or check key/bounds explicitly (line {span.line}, col {span.col})"
+                for seen in self.diagnostic_messages:
+                    if seen.contains(msg):
+                        return
+                self.warning(msg, span)
+            case _: ()
+
     # The narrow integer type of `left op right`, Error when it has none.
     me narrow_int_result_type(op: HirBinOp, left: HirExpr, right: HirExpr) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: left.span)
@@ -2473,6 +2596,20 @@ impl HirLowering:
             else:
                 self.warning("[W-CAPTURED-WRITE] {message}", span)
 
+    me flag_immutable_local_assign(lhs: HirExpr, span: Span):
+        val sym_id = match lhs.kind:
+            case HirExprKind.NamedVar(sym, _): sym.id
+            case HirExprKind.Var(sym): sym.id
+            case _: -1
+        if sym_id < 0 or not self.immutable_val_symbols.contains_key(sym_id):
+            return
+        if val info = self.symbols.get_symbol_raw(sym_id):
+            if info.kind == SymbolKind.Variable and not info.is_mutable:
+                val at = if span.line > 0: " at {span.file}:{span.line}:{span.col}" else: ""
+                self.error(
+                    "cannot assign to immutable local `val` `{info.name}`{at}; declare it with `var` to allow reassignment",
+                    span)
+
     me flag_immutable_view_write(lhs: HirExpr, span: Span):
         var cursor = lhs
         var through_member = false
@@ -2684,6 +2821,7 @@ impl HirLowering:
                         return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_slot_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
+        self.flag_immutable_local_assign(lhs, span)
         self.flag_immutable_view_write(lhs, span)
         self.flag_captured_write(lhs, span)
         val rhs = self.float_slot_assigned_v1(lhs, hir_op, self.lower_hir_expr(value))
@@ -3106,6 +3244,7 @@ impl HirLowering:
                         val hir_init = self.lower_hir_expr(elements[i])
                         val binding_type = self.binding_payload_type(hir_init)
                         val symbol = self.symbols.define(nm, SymbolKind.Variable, binding_type, span, Visibility.Private, false, nil)
+                        self.immutable_val_symbols[symbol.id] = true
                         self.local_annotation_provenance[symbol.id] = false
                         result = result.push(HirStmt(kind: HirStmtKind.Let(symbol, binding_type, hir_init), span: span))
                         i = i + 1
@@ -3252,8 +3391,10 @@ impl HirLowering:
                     HirExpr(kind: HirExprKind.Var(tmp_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span),
                     HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
                 ), has_type_: hir_type_is_known_v1(ta_idx_type), type_: ta_idx_type, span: span)
+                val ta_lhs = self.lower_hir_expr(targets[i])
+                self.flag_immutable_local_assign(ta_lhs, span)
                 stmts = stmts.push(HirStmt(kind: HirStmtKind.Assign(
-                    self.narrow_typed_assign_target(self.lower_hir_expr(targets[i])), None, ta_idx_expr), span: span))
+                    self.narrow_typed_assign_target(ta_lhs), None, ta_idx_expr), span: span))
             i = i + 1
         HirStmt(kind: HirStmtKind.Block(HirBlock(stmts: stmts, has: false, value: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span), span: span)), span: span)
 
@@ -3325,6 +3466,8 @@ impl HirLowering:
                 val part_is_f32 = i < td_declared.len() and hir_type_has_f32_part_v1(td_declared[i])
                 val binding_type = if part_is_f32: td_declared[i] else: self.binding_payload_type(idx_expr)
                 val psym = self.symbols.define(pname, SymbolKind.Variable, binding_type, span, Visibility.Private, is_mut, nil)
+                if not is_mut:
+                    self.immutable_val_symbols[psym.id] = true
                 self.local_annotation_provenance[psym.id] = false
                 stmts = stmts.push(HirStmt(kind: HirStmtKind.Let(psym, binding_type, idx_expr), span: span))
             i = i + 1
@@ -3411,6 +3554,7 @@ impl HirLowering:
             var v_symbol = SymbolId(id: -1)
             if s.binds_named_fn:
                 v_symbol = self.symbols.define(v_name, SymbolKind.Variable, v_hir_type, s.span, Visibility.Private, false, None)
+                self.immutable_val_symbols[v_symbol.id] = true
                 self.note_nested_fn_params_v1(v_symbol, v_init)
             val v_lowered_init = if v_has_annotation:
                 self.lower_hir_contextual_integer_initializer(v_init, v_annotated_hir_type)
@@ -3435,6 +3579,7 @@ impl HirLowering:
                 v_symbol = if v_is_closure: SymbolId(id: -1) else: self.replayed_module_symbol(v_name, v_sym_type, s.span)
                 if v_symbol.id < 0:
                     v_symbol = self.symbols.define(v_name, SymbolKind.Variable, v_sym_type, s.span, Visibility.Private, false, nil)
+                    self.immutable_val_symbols[v_symbol.id] = true
             self.local_annotation_provenance[v_symbol.id] = v_has_annotation
             if v_has_annotation and is_read_only_handle_name(parser_type_kind_named_name(v_ast_type.kind)):
                 self.immutable_view_symbols[v_symbol.id] = parser_type_kind_named_name(v_ast_type.kind)
@@ -3711,6 +3856,7 @@ impl HirLowering:
                 var symbol = SymbolId(id: -1)
                 if s.binds_named_fn:
                     symbol = self.symbols.define(name, SymbolKind.Variable, hir_type, s.span, Visibility.Private, false, None)
+                    self.immutable_val_symbols[symbol.id] = true
                     self.note_nested_fn_params_v1(symbol, init)
                 val lowered_init = if has_annotation:
                     self.lower_hir_contextual_integer_initializer(init, annotated_hir_type)
@@ -3728,6 +3874,7 @@ impl HirLowering:
                         case _: sym_type = inferred
                 if not s.binds_named_fn:
                     symbol = self.symbols.define(name, SymbolKind.Variable, sym_type, s.span, Visibility.Private, false, nil)
+                    self.immutable_val_symbols[symbol.id] = true
                 self.local_annotation_provenance[symbol.id] = has_annotation
                 if has_annotation and is_read_only_handle_name(parser_type_kind_named_name(ast_type.kind)):
                     self.immutable_view_symbols[symbol.id] = parser_type_kind_named_name(ast_type.kind)
@@ -3935,6 +4082,7 @@ impl HirLowering:
                 val hir_cond = self.lower_hir_expr(cond)
                 self.check_char_condition(hir_cond)
                 val hir_body = self.discarded_block_v1(self.lower_hir_block(body))
+                self.warn_while_val_optional_read_v1(hir_cond, body, hir_body, s.span)
                 self.loop_depth = self.loop_depth - 1
                 HirStmtKind.Expr(HirExpr(
                     kind: HirExprKind.While(hir_cond, hir_body, None),

@@ -87,7 +87,7 @@ impl Fat32Core:
         if idx < 0 or idx >= self.open_files.len():
             return Err("invalid file handle")
         val of = self.open_files[idx]
-        if not of.is_open or of.file_generation_slot < 0 or
+        if not of.is_open or of.is_dir or of.file_generation_slot < 0 or
            of.file_generation_slot >= self.file_generations.len() as i32:
             return Err("file generation unavailable")
         val generation = self.file_generations[of.file_generation_slot].generation
@@ -160,7 +160,7 @@ impl Fat32Core:
         Ok(())
 
     me fn alloc_file_handle(start_cluster: u32, size: i64, is_dir: bool) -> Result<FileHandle, text>:
-        val file_generation_slot = if is_dir or start_cluster < 2: -1 else: self._file_generation_slot(start_cluster)?
+        val file_generation_slot = if start_cluster < 2: -1 else: self._file_generation_slot(start_cluster)?
         var slot: i32 = 0
         var files = self.open_files
         while slot < files.len():
@@ -322,6 +322,8 @@ impl Fat32Core:
                 of.entry_dir = 0u32
                 of.entry_offset = 0
                 self._save_open_file(i, of)
+                if of.start_cluster >= 2u32 and of.file_generation_slot >= 0:
+                    val _deferred = self._set_pending_unlink(of.file_generation_slot, true)
             i = i + 1
 
     me fn _save_open_file(idx: i32, of: OpenFile):
@@ -608,6 +610,14 @@ impl Fat32Core:
                 Ok(_): Err("failed to write cluster")
                 Err(err): Err(err)
         Ok(4096)
+
+    me fn readdir_handle(handle: FileHandle) -> Result<[DirEntry], text>:
+        if not self.mounted:
+            return Err("filesystem not mounted")
+        val of = self.get_open_file(handle)?
+        if not of.is_dir:
+            return Err("not a directory")
+        self.read_dir_entries(of.start_cluster)
 
     me fn readdir(path: text) -> Result<[DirEntry], text>:
         if not self.mounted:

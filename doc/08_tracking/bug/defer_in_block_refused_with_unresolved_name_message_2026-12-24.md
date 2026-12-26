@@ -1,6 +1,6 @@
 # `defer` in a loop body, an `if` block or a lambda body is refused with "unresolved name: __defer_unsupported_placement__ at :0:0"
 
-**Status:** OPEN (P3)
+**Status:** FIXED (P3, 2026-12-26)
 
 A `defer` that is not at the top level of a function body is refused in both lanes, which is intended, but the message is the name of an internal marker with no file and no line: "hir: unresolved name: __defer_unsupported_placement__ at :0:0". It should say that `defer` is allowed only at the top level of a function body, with the place of the `defer`. Same on release fdf4151aa8e and on 32b48e2fb5b.
 
