@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-26 o6-qemu-ci-fw-fpga: matrix `--self-test` PASS, `--all-guests --preflight` passed all 6 QEMU/TCG probes on thor, freestanding UTF-8 QEMU 5/5 PASS, `sosix_qemu_remaining_owners_spec` 4/4 PASS, `rv64_real_fs_exec_spec` 5/5 PASS; awaits Stage-4 `bin/simple`, `build/os/*.elf` kernels, and external FreeBSD/macOS/Windows hosts
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)
