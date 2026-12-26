@@ -1,0 +1,55 @@
+# @cover src/compiler/30.types/type_infer/traits.spl
+# @cover src/compiler/30.types/type_infer_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `if_val_match_terminating_branch_prevention_spec_red_2026-12-26`:
+When a module is lowered with `HirLowering.with_filename("testdata/foo.spl")`
+while `ParserModule.name` is `"foo"`, local symbols carry `defining_module`
+derived from `HirModule.path` (`"testdata.foo"`), which must be accepted by
+`collect_function_bounds_from_module`, while symbols owned by a genuinely
+foreign module must still be rejected with `"owner mismatch"`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.types.type_infer.inference.*
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.traits.*
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError}
+
+fn lower_with_path(file: text, mod_name: text, src: text) -> HirModule:
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parsed)
+    expect(hl.errors.len()).to_equal(0)
+    hir
+
+describe "FunctionBoundContext accepts HirModule.path owner alongside HirModule.name":
+    it "accepts local symbols whose defining_module matches HirModule.path":
+        step("Lower module under testdata/ with short module name and run HM inference")
+        val src = "fn add_one(x: i64) -> i64:\n    x + 1\n"
+        val hir = lower_with_path("testdata/path_owner_ok.spl", "path_owner_ok", src)
+        var ctx = HmInferContext.new()
+        ctx.infer_module(hir)
+        expect(ctx.errors.len()).to_equal(0)
+
+    it "still rejects symbols explicitly owned by a foreign module":
+        step("Rewrite a function symbol's defining_module to a foreign path and verify rejection")
+        val src = "fn foreign_fn(x: i64) -> i64:\n    x\n"
+        var hir = lower_with_path("testdata/path_owner_bad.spl", "path_owner_bad", src)
+        for raw in hir.functions.values():
+            var row = hir.symbols.get_symbol_raw(raw.symbol.id).unwrap()
+            row.defining_module = Some("other_pkg/foreign_mod.spl")
+            hir.symbols.symbols[row.id.id] = row
+        var ctx = HmInferContext.new()
+        ctx.collect_function_bounds_from_module(hir)
+        expect(ctx.errors.len()).to_equal(1)
+        match ctx.errors[0]:
+            case TypeInferError.Other(msg, _):
+                expect(msg).to_contain("function owner mismatch")
+            case _:
+                expect("other").to_equal("TypeInferError.Other")

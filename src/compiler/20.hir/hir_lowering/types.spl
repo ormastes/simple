@@ -1633,6 +1633,27 @@ impl HirLowering:
                 false
             case _: false
 
+    fn admits_integer_slot_v1(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Int(_, _): true
+            case HirTypeKind.Optional(inner): self.admits_integer_slot_v1(inner)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.admits_integer_slot_v1(inner)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.admits_integer_slot_v1(slot):
+                        return true
+                false
+            case _: false
+
+    fn hir_expr_is_float_literal_v1(kind: HirExprKind) -> bool:
+        match kind:
+            case HirExprKind.FloatLit(_, _): true
+            case HirExprKind.Unary(op, inner):
+                match op:
+                    case HirUnaryOp.Neg: self.hir_expr_is_float_literal_v1(inner.kind)
+                    case _: false
+            case _: false
+
     # The value of a declared return slot: see `hir_float_slot_literal_v1`.
     fn float_slot_return_v1(value: HirExpr) -> HirExpr:
         if val declared = self.contextual_integer_return_type:
@@ -1647,7 +1668,8 @@ impl HirLowering:
         if val declared = self.contextual_integer_return_type:
             self.validate_contextual_integer_slot(value, declared)
         elif val ret_type = self.declared_return_type:
-            val _ = self.refuse_placeholder_callback_slot(value, ret_type, "the return type")
+            if not self.refuse_placeholder_callback_slot(value, ret_type, "the return type"):
+                self.validate_contextual_integer_slot(value, ret_type)
 
     me lower_hir_contextual_integer_initializer(value: Expr, declared: HirType) -> HirExpr:
         match value.kind:
@@ -1655,7 +1677,7 @@ impl HirLowering:
                 val literal_params: [LambdaParam] = lambda_params
                 match declared.kind:
                     case HirTypeKind.Function(params, result_type, _):
-                        if literal_params.len() == params.len() and (self.admits_contextual_integer_slot(result_type) or hir_float_array_slot_v1(result_type)):
+                        if literal_params.len() == params.len() and (self.admits_contextual_integer_slot(result_type) or self.admits_integer_slot_v1(result_type) or hir_float_array_slot_v1(result_type)):
                             val saved = self.staged_lambda_integer_return_type
                             self.staged_lambda_integer_return_type = Some(result_type)
                             val lowered = self.lower_hir_expr(value)
@@ -1685,7 +1707,9 @@ impl HirLowering:
     me validate_contextual_integer_slot(value: HirExpr, declared: HirType):
         if self.refuse_placeholder_callback_slot(value, declared, "the declared type"):
             return
-        if not self.admits_contextual_integer_slot(declared):
+        val check_narrow = self.admits_contextual_integer_slot(declared)
+        val check_int = self.admits_integer_slot_v1(declared)
+        if not check_narrow and not check_int:
             return
         match value.kind:
             case HirExprKind.If(_, then_, else_):
@@ -1739,10 +1763,14 @@ impl HirLowering:
                         self.validate_contextual_integer_slot(item, element)
                     case _: ()
             case HirTypeKind.Int(bits, signed):
-                if val literal = hir_contextual_integer_literal_value(value.kind):
-                    if not hir_contextual_integer_fits(literal, bits, signed):
-                        val prefix = if signed: "i" else: "u"
-                        self.error("E1003: literal {literal} is out of range for {prefix}{bits}", value.span)
+                if self.hir_expr_is_float_literal_v1(value.kind):
+                    val prefix = if signed: "i" else: "u"
+                    self.error("E1003: float literal is not allowed in integer slot {prefix}{bits}", value.span)
+                elif check_narrow:
+                    if val literal = hir_contextual_integer_literal_value(value.kind):
+                        if not hir_contextual_integer_fits(literal, bits, signed):
+                            val prefix = if signed: "i" else: "u"
+                            self.error("E1003: literal {literal} is out of range for {prefix}{bits}", value.span)
             case _: ()
 
     me error(message: text, span: Span):
