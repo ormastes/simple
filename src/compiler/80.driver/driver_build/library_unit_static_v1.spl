@@ -26,7 +26,7 @@ use compiler.driver.driver_build.library_unit_partition_v1.{LibraryUnitListedPar
     library_unit_without_listed_v1, library_unit_source_family_v1}
 use compiler.driver.driver_build.library_unit_archive_v1.{LibraryUnitReceiptV1, LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1, library_unit_archive_dir_v1, library_unit_archive_path_v1, library_unit_iface_path_v1, library_unit_receipt_path_v1, library_unit_receipt_publish_v1, library_unit_receipt_read_v1, library_unit_archive_write_v1, library_unit_archive_complete_v1, library_unit_object_hashes_v1, library_unit_rows_dir_v1}
 use compiler.driver.driver_build.library_unit_link_v1.{library_unit_link_set_v1}
-use compiler.driver.driver_build.library_unit_dynlib_v1.{LibraryUnitClosureModuleRowV1, LibraryUnitClosurePackageRequestV1, LibraryUnitHostTagV1, LibraryUnitRepoRootResolveRequestV1, library_unit_resolve_host_tag_v1, library_unit_stage3_host_match_error_v1, library_unit_source_is_primitive_static_for_host_v1, library_unit_source_is_unneeded_stage3_dynlib_v1, library_unit_resolve_repo_root_v1}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{LibraryUnitClosureModuleRowV1, LibraryUnitClosurePackageRequestV1, LibraryUnitHostTagV1, LibraryUnitRepoRootResolveRequestV1, library_unit_resolve_host_tag_v1, library_unit_stage3_host_match_error_v1, library_unit_source_is_primitive_static_for_host_v1, library_unit_source_is_unneeded_stage3_dynlib_v1, library_unit_resolve_repo_root_v1, library_unit_collect_init_symbols_v1}
 
 # reason: reused bool mirrors LibraryUnitClosureArtifactV1 internal cache-reuse flag
 @allow(primitive_api)
@@ -40,6 +40,7 @@ pub struct LibraryUnitStaticArtifactV1:
     receipt_path: text
     iface_digest: text
     reused: bool
+    init_symbols: [text] = []
     # One archive per memory-model family the unit holds (owner decision §7.3),
     # parallel arrays sorted by family; a single-family unit's one entry is
     # `archive_path` itself. `object_families` is parallel to `object_paths`.
@@ -51,6 +52,7 @@ pub struct LibraryUnitStaticLinkPlanV1:
     effective_link_objects: [text]
     unit_artifacts: [LibraryUnitStaticArtifactV1]
     extra_linker_flags: [text]
+    unit_init_symbols: [text] = []
 
 # reason: target_or_os and archive path lists are CLI/linker boundary inputs
 @allow(primitive_api)
@@ -208,7 +210,26 @@ fn _static_prune_unit_key_dirs_v1(cache_root: text, unit_name: text, current_key
     val min_age_s = if parsed_age >= 0: parsed_age else: 3600
     disk_bound_keep_newest_dirs("{cache_root}/units/{unit_name}", current_key, "", 64, keep, min_age_s)
 
-fn _static_verify_reuse_v1(unit_dir: text, unit_name: text, unit_key: text) -> Option<LibraryUnitStaticArtifactV1>:
+fn _static_reuse_base_complete_v1(unit_dir: text, unit_name: text, unit_key: text) -> bool:
+    match library_unit_archive_complete_v1(unit_dir, unit_name):
+        case Ok(_): pass
+        case Err(_): return false
+    val receipt = match library_unit_receipt_read_v1(unit_dir):
+        case Ok(r): r
+        case Err(_): return false
+    if receipt.unit_key != unit_key or receipt.artifact_kind != LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1 or receipt.objects.len() == 0:
+        return false
+    val iface = match library_unit_iface_read_v1(library_unit_iface_path_v1(unit_dir)):
+        case Ok(i): i
+        case Err(_): return false
+    if iface.unit != unit_name or iface.digest != receipt.iface_digest:
+        return false
+    for obj_name in receipt.objects:
+        if not file_exists("{unit_dir}/objects/{obj_name}"):
+            return false
+    true
+
+fn _static_verify_reuse_v1(unit_dir: text, unit_name: text, unit_key: text, target_or_os: text) -> Option<LibraryUnitStaticArtifactV1>:
     val archive_path = match library_unit_archive_complete_v1(unit_dir, unit_name):
         case Ok(a): a
         case Err(_): return None
@@ -229,10 +250,16 @@ fn _static_verify_reuse_v1(unit_dir: text, unit_name: text, unit_key: text) -> O
         if not file_exists(obj_path):
             return None
         object_paths.push(obj_path)
+    var init_symbols = receipt.init_symbols
+    if init_symbols.len() == 0:
+        init_symbols = match library_unit_collect_init_symbols_v1(object_paths, target_or_os):
+            case Ok(syms): syms
+            case Err(_): return None
     Some(LibraryUnitStaticArtifactV1(
         unit: unit_name, unit_key: unit_key, unit_dir: unit_dir, archive_path: archive_path,
         object_paths: object_paths, iface_path: iface_path,
-        receipt_path: library_unit_receipt_path_v1(unit_dir), iface_digest: receipt.iface_digest, reused: true))
+        receipt_path: library_unit_receipt_path_v1(unit_dir), iface_digest: receipt.iface_digest,
+        reused: true, init_symbols: init_symbols))
 
 # Publish one archive per family `art`'s objects hold (owner decision §7.3).
 # `families` maps a staged object name to its family. It is recorded at build
@@ -278,7 +305,7 @@ fn _static_with_families_v1(art: LibraryUnitStaticArtifactV1, families: Dict<tex
     Ok(LibraryUnitStaticArtifactV1(
         unit: art.unit, unit_key: art.unit_key, unit_dir: art.unit_dir, archive_path: art.archive_path,
         object_paths: art.object_paths, iface_path: art.iface_path, receipt_path: art.receipt_path,
-        iface_digest: art.iface_digest, reused: art.reused,
+        iface_digest: art.iface_digest, reused: art.reused, init_symbols: art.init_symbols,
         family_names: sorted, family_archives: archives, object_families: obj_fams))
 
 fn _static_families_path_v1(unit_dir: text) -> text:
@@ -392,8 +419,8 @@ fn _static_build_or_reuse_unit_v1(
         case Ok(hs): hs
         case Err(e): return Err("unit '{unit_name}': {e}")
     val base_dir = library_unit_archive_dir_v1(req.cache_root, unit_name, unit_key)
-    val unit_dir = library_unit_rows_dir_v1(base_dir, row_hashes, _static_verify_reuse_v1(base_dir, unit_name, unit_key).is_some())
-    match _static_verify_reuse_v1(unit_dir, unit_name, unit_key):
+    val unit_dir = library_unit_rows_dir_v1(base_dir, row_hashes, _static_reuse_base_complete_v1(base_dir, unit_name, unit_key))
+    match _static_verify_reuse_v1(unit_dir, unit_name, unit_key, req.target_or_os):
         case Some(reused_art):
             val fams_opt = if families_on: _static_read_families_v1(unit_dir, reused_art.object_paths) else: None
             match fams_opt:
@@ -428,11 +455,17 @@ fn _static_build_or_reuse_unit_v1(
     val set_archive = match library_unit_archive_write_v1(unit_dir, unit_name + tag, staged_names):
         case Ok(a): a
         case Err(e): return Err(e)
+    var object_paths: [text] = []
+    for obj_name in staged_names:
+        object_paths.push("{unit_dir}/objects/{obj_name}")
+    val init_symbols = match library_unit_collect_init_symbols_v1(object_paths, req.target_or_os):
+        case Ok(syms): syms
+        case Err(e): return Err("unit '{unit_name}': {e}")
     val receipt = LibraryUnitReceiptV1(
         unit: unit_name, unit_key: unit_key, scope_key: req.scope_key,
         producer_identity: req.producer_identity, source_digest: iface_built.source_digest,
         iface_digest: iface_built.iface.digest, deps: dep_ifaces, objects: staged_names,
-        verdict: "ok", failed_modules: [], artifact_kind: LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1, init_symbols: [])
+        verdict: "ok", failed_modules: [], artifact_kind: LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1, init_symbols: init_symbols)
     val receipt_path = library_unit_receipt_path_v1(unit_dir)
     if not file_exists(receipt_path):
         match library_unit_receipt_publish_v1(unit_dir, receipt):
@@ -443,14 +476,11 @@ fn _static_build_or_reuse_unit_v1(
     val verified_archive = match library_unit_archive_complete_v1(unit_dir, unit_name):
         case Ok(a): a
         case Err(e): return Err(e)
-    var object_paths: [text] = []
-    for obj_name in staged_names:
-        object_paths.push("{unit_dir}/objects/{obj_name}")
     val _pruned_fresh = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
     val plain = LibraryUnitStaticArtifactV1(
         unit: unit_name, unit_key: unit_key, unit_dir: unit_dir, archive_path: if tag == "": verified_archive else: set_archive,
         object_paths: object_paths, iface_path: iface_path, receipt_path: receipt_path,
-        iface_digest: iface_built.iface.digest, reused: false)
+        iface_digest: iface_built.iface.digest, reused: false, init_symbols: init_symbols)
     # A closure with no listed unit writes exactly what it wrote before: no
     # sidecar, no family archives.
     if not families_on:
@@ -762,19 +792,58 @@ pub fn library_unit_partition_and_archive_closure_v1(
         thin_entry_objects + unit_object_paths_in_link_order + primitive_static_objects
     else:
         thin_entry_objects + prim_archive_list
-    val extra_linker_flags = if use_direct_objects:
+    val whole_archive_flags = if use_direct_objects:
         []
     else:
         library_unit_static_whole_archive_flags_v1(link_order_archives, req.target_or_os)
+    # On ELF (GNU ld.bfd), archives are scanned single-pass left-to-right, so
+    # repeating `prim_archive_list` after `--no-whole-archive` resolves
+    # `libsimple-std.a` -> `libsimple-primitive-*.a` references without changing
+    # `effective_link_objects` or causing duplicate symbols.
+    val extra_linker_flags = if (not use_direct_objects and prim_archive_list.len() > 0 and
+            host_tag.platform != "darwin" and host_tag.platform != "windows"):
+        whole_archive_flags + prim_archive_list
+    else:
+        whole_archive_flags
+
+    # Collect unit module initializers in dependency-first order (leaves first,
+    # reverse of dependents-first `link_order_artifacts`), matching dynlib units.
+    # For restricted-family links, emit only initializers from allowed objects.
+    var unit_init_symbols: [text] = []
+    var seen_inits: Dict<text, bool> = {}
+    var rev_art_idx = link_order_artifacts.len() - 1
+    while rev_art_idx >= 0:
+        val art = link_order_artifacts[rev_art_idx]
+        var art_inits = art.init_symbols
+        if restrict:
+            var allowed_objs: [text] = []
+            var oi = 0
+            while oi < art.object_paths.len():
+                val fam = art.object_families[oi]
+                if fam == "" or req.allowed_families.contains(fam):
+                    allowed_objs.push(art.object_paths[oi])
+                oi = oi + 1
+            if allowed_objs.len() == 0:
+                art_inits = []
+            elif allowed_objs.len() < art.object_paths.len():
+                art_inits = match library_unit_collect_init_symbols_v1(allowed_objs, req.target_or_os):
+                    case Ok(syms): syms
+                    case Err(e): return Err("unit '{art.unit}': {e}")
+        for init_sym in art_inits:
+            if not seen_inits.contains_key(init_sym):
+                seen_inits[init_sym] = true
+                unit_init_symbols.push(init_sym)
+        rev_art_idx = rev_art_idx - 1
 
     val built_units = built_forward.len() - reused_units
-    print "[library-unit-static] units={built_forward.len()} reused={reused_units} built={built_units} entry_objects={thin_entry_objects.len()} archives={link_order_archives.len()}"
+    print "[library-unit-static] units={built_forward.len()} reused={reused_units} built={built_units} entry_objects={thin_entry_objects.len()} archives={link_order_archives.len()} inits={unit_init_symbols.len()}"
     stdout_flush()
 
     Ok(LibraryUnitStaticLinkPlanV1(
         effective_link_objects: effective_link_objects,
         unit_artifacts: built_forward,
-        extra_linker_flags: extra_linker_flags))
+        extra_linker_flags: extra_linker_flags,
+        unit_init_symbols: unit_init_symbols))
 
 # Typed read of a manifest's listed-source count: the seed loses the value
 # type of `manifest_by_name[k].sources` (struct 'ANY' field 'sources').
