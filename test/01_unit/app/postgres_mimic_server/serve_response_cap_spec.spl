@@ -1,0 +1,34 @@
+# Purpose and audience: PR 4 hardening unit spec for postgres_mimic_server
+# line-protocol response cap and vector provider secondary-open guard.
+# @req REQ-PGMIMIC-HARDEN-PR4
+
+use std.spec.{describe, it, expect}
+use std.database.postgres_mimic.{postgres_mimic_open_memory, postgres_mimic_startup, postgres_mimic_simple_query, postgres_mimic_close}
+use std.database.postgres_mimic.linux_limits.{pgwire_linux_limits}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.postgres_mimic_server.serve.{PgServeConfig, PG_LINE_MAX_RESPONSE_BYTES, pg_line_response_bounded}
+
+describe "postgres_mimic_server PR 4 serve and vector hardening":
+    it "aligns PG_LINE_MAX_RESPONSE_BYTES with pgwire_linux_limits().max_response":
+        expect(PG_LINE_MAX_RESPONSE_BYTES).to_equal(pgwire_linux_limits().max_response)
+
+    it "returns ERROR 54000 when a line-protocol query result exceeds the byte cap":
+        val server = postgres_mimic_open_memory().unwrap()
+        val session = postgres_mimic_startup(server, "local", "default", "spec").unwrap()
+        val _c = postgres_mimic_simple_query(server, session, "CREATE TABLE items (id INTEGER, body TEXT)")
+        val payload = "x".repeat(120)
+        for i in 0..5:
+            val _i = postgres_mimic_simple_query(server, session, "INSERT INTO items VALUES ({i}, '{payload}')")
+        val cfg = PgServeConfig(listen_addr: "127.0.0.1:0", max_requests: 1, provider_level: -1, parser_name: "scalar")
+        val ok_reply = pg_line_response_bounded(server, session, "QUERY SELECT id, body FROM items", cfg, PG_LINE_MAX_RESPONSE_BYTES)
+        expect(ok_reply).to_start_with("ROWS 5\n")
+        val capped_reply = pg_line_response_bounded(server, session, "QUERY SELECT id, body FROM items", cfg, 128)
+        expect(capped_reply).to_start_with("ERROR 54000 ")
+        expect(capped_reply).to_end_with("END\n")
+        postgres_mimic_close(server)
+
+    it "guards secondary dynlib_open in vector.spl against path swap":
+        val src = file_read("src/app/postgres_mimic_server/vector.spl")
+        expect(src.contains("file_is_regular_no_follow")).to_equal(true)
+        expect(src.contains("file_size")).to_equal(true)
+        expect(src.contains("file_modified_time")).to_equal(true)
