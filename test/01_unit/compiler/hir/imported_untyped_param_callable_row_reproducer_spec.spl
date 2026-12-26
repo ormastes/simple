@@ -1,0 +1,145 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, hir, mir
+# Reproducer for stage2_native_bare_expect_bool_subject_vacuous_2026-12-23:
+#   Imported functions and bodyless trait methods with untyped parameters must
+#   retain their callable rows (parameter types, declared return types, and
+#   effects) across direct, unit (surface-only), and TLDR stub routes so
+#   `expect(<bool>)`, `expect(x).to_equal(y)`, and `fn f(x) -> text` lower
+#   with tagged Any arguments and preserved return types.
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, HirSymbol}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_with_reason_v1}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{MirError}
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
+
+fn other_mir_errors(errors: [MirError]) -> text:
+    var found: [text] = []
+    for e in errors:
+        if not e.message.starts_with("E-MIR-TYPE-Any:") and not found.contains(e.message):
+            found.push(e.message)
+    found.join("; ")
+
+fn lower_pair(route: text, lib_src: text, main_src: text, closure_complete: bool) -> (HirModule, Dict<text, text>, text):
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    var lib_text = lib_src
+    if route == "stub":
+        val stub = module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", lib_src))
+        expect(stub.0 != "").to_equal(true)
+        lib_text = stub.0
+    val prov_ast = parse_full_frontend(lib_text, "app/lib.spl", "app.lib", log)
+    val cons_ast = parse_full_frontend(main_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.lib"] = prov_ast
+    modules["app.main"] = cons_ast
+    val sources = [
+        SourceFile(path: "app/lib.spl", content: lib_text, module_name: "app.lib"),
+        SourceFile(path: "app/main.spl", content: main_src, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var prov_hl = hirlowering_for_module("app.lib", surfaces)
+    var cons_hl = hirlowering_for_module("app.main", surfaces)
+    val prov_hir = prov_hl.lower_module(prov_ast)
+    val cons_hir = cons_hl.lower_module(cons_ast)
+    expect(cons_hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    ml.trait_impl_closure_complete = closure_complete
+    var providers: [HirModule] = [cons_hir]
+    if route == "direct":
+        var by_name: Dict<text, HirModule> = {}
+        by_name["app.lib"] = prov_hir
+        by_name["app.main"] = cons_hir
+        ml.prescan_module_struct_names(by_name, "app.lib")
+        ml.prescan_module_struct_names(by_name, "app.main")
+        providers = [prov_hir, cons_hir]
+    val mir = ml.lower_module(cons_hir, providers)
+    var bodies: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val json = serialize_mir_function(function)
+        val at = json.find("\"blocks\"") ?? 0
+        bodies[function.name.replace("app.main.", "")] = json.substring(at, json.len())
+    val errs = other_mir_errors(ml.errors)
+    bootstrap_fn_registries_reset_after_session_v1()
+    (cons_hir, bodies, errs)
+
+fn type_tag(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Int(64, true): "i64"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Unit: "unit"
+        case HirTypeKind.Named(_, _): "named"
+        case _: "other"
+
+fn callable_row_summary(hir: HirModule, name: text) -> text:
+    val id = hir.symbols.lookup_or_invalid(name)
+    if not id.is_valid():
+        return "missing"
+    val sym: HirSymbol = hir.symbols.get_symbol(id).unwrap()
+    if val fn_ty = sym.type_:
+        match fn_ty.kind:
+            case HirTypeKind.Function(params, ret, _):
+                var ps: [text] = []
+                for p in params:
+                    ps.push(type_tag(p))
+                return "fn(" + ps.join(",") + ")->" + type_tag(ret)
+            case _:
+                return "non-fn"
+    if val decl_params = sym.declared_param_types_v1:
+        var ps: [text] = []
+        for p in decl_params:
+            ps.push(type_tag(p))
+        return "params(" + ps.join(",") + ")"
+    "none"
+
+fn has_bool_tag(body: text) -> bool:
+    body.contains("\"value\":-8") and body.contains("\"value\":19") and body.contains("\"op\":\"Mul\"")
+
+val SPEC_LIKE_LIB = "pub fn expect(value) -> i64:\n    1\n\npub trait ExpectScalarMatcher:\n    fn to_equal(expected)\n    fn check(x) -> bool\n\nimpl ExpectScalarMatcher for i64:\n    fn to_equal(expected):\n        print \"eq\"\n    fn check(x) -> bool:\n        true\n"
+
+val UNTYPED_RETURN_LIB = "pub fn f(x) -> text:\n    \"ok\"\n\npub fn g(x) -> bool:\n    true\n\npub fn h(k: i64, x) -> text:\n    \"hi\"\n"
+
+describe "stage2_native_bare_expect_bool_subject_vacuous_2026-12-23 reproducer":
+    it "preserves expect(value) -> i64 callable row and tags bool subjects across direct, unit, and stub routes":
+        val main_src = "use app.lib.*\nfn holds() -> bool:\n    true\nfn c_lit():\n    expect(true)\nfn c_cmp():\n    val n = 3\n    expect(n > 2)\nfn c_call():\n    expect(holds())\n"
+        for route in ["direct", "unit", "stub"]:
+            val res = lower_pair(route, SPEC_LIKE_LIB, main_src, true)
+            expect(res.2).to_equal("")
+            expect(callable_row_summary(res.0, "expect")).to_equal("fn(any)->i64")
+            expect(has_bool_tag(res.1["c_lit"])).to_equal(true)
+            expect(has_bool_tag(res.1["c_cmp"])).to_equal(true)
+            expect(has_bool_tag(res.1["c_call"])).to_equal(true)
+
+    it "preserves bodyless trait method callable rows (ExpectScalarMatcher::to_equal and check) across direct, unit, and stub routes":
+        val main_src = "use app.lib.*\nfn c_eq_int():\n    expect(1).to_equal(1)\nfn c_eq_false():\n    expect(false).to_equal(false)\n"
+        for route in ["direct", "unit", "stub"]:
+            val res = lower_pair(route, SPEC_LIKE_LIB, main_src, true)
+            expect(callable_row_summary(res.0, "app.lib.ExpectScalarMatcher::to_equal")).to_equal("params(named,any)")
+            expect(callable_row_summary(res.0, "app.lib.ExpectScalarMatcher::check")).to_equal("fn(named,any)->bool")
+        val direct_res = lower_pair("direct", SPEC_LIKE_LIB, main_src, true)
+        expect(direct_res.2).to_equal("")
+        expect(direct_res.1["c_eq_int"].contains("rt_value_int")).to_equal(true)
+        expect(has_bool_tag(direct_res.1["c_eq_false"])).to_equal(true)
+
+    it "preserves declared return types alongside untyped parameters across direct, unit, and stub routes":
+        val main_src = "use app.lib.\{f, g, h\}\nfn c_text() -> text:\n    val a = f(1) + \"!\"\n    val b = h(2, true) + \"?\"\n    if g(1):\n        return a + b\n    \"\"\n"
+        for route in ["direct", "unit", "stub"]:
+            val res = lower_pair(route, UNTYPED_RETURN_LIB, main_src, false)
+            expect(res.2).to_equal("")
+            expect(callable_row_summary(res.0, "f")).to_equal("fn(any)->text")
+            expect(callable_row_summary(res.0, "g")).to_equal("fn(any)->bool")
+            expect(callable_row_summary(res.0, "h")).to_equal("fn(i64,any)->text")
+            expect(res.1["c_text"].contains("rt_strcat")).to_equal(true)
+            expect(res.1["c_text"].contains("rt_value_int")).to_equal(true)
+            expect(has_bool_tag(res.1["c_text"])).to_equal(true)
