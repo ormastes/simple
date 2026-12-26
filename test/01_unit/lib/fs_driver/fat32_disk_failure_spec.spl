@@ -206,6 +206,17 @@ fn _df_kind(error: FsError) -> text:
         case FsError.Corrupt: "damaged"
         case _: "other"
 
+fn _df_used_in(table: i64, cluster: i64) -> bool:
+    val at = cluster * 4
+    _df_sectors[table].slice(at, at + 4) != [0u8, 0u8, 0u8, 0u8]
+
+fn _df_free_in_first_only() -> i64:
+    # The first cluster that is free in the first table and used in the second.
+    for cluster in 2..128:
+        if _df_used_in(DF_FAT + 2, cluster) and not _df_used_in(DF_FAT, cluster):
+            return cluster
+    -1
+
 fn _df_missing(error: FsError) -> bool:
     match error:
         case FsError.NotFound: true
@@ -759,6 +770,43 @@ describe "FAT32 on a disk that fails":
                     expect(_df_content(later, "/NEW.TXT")).to_equal(3000078)
                     write = write + 1
                 expect(finished).to_equal(true)
+
+    it "uses a cluster again that a cut left free in the first table only":
+        # The power goes between the two tables while a cluster is freed. The
+        # next file must get that cluster, and both tables must agree again.
+        for change in ["delete", "truncate"]:
+            var write = 0
+            var finished = false
+            var differed = false
+            while not finished and write < 40:
+                var core = _df_format()
+                _df_write(core, "/KEEP.TXT", 600, 75u8)
+                _df_write(core, "/A.TXT", 1600, 65u8)
+                core = _df_mount()
+                if change == "delete":
+                    _df_left = write
+                    val _deleted = core.unlink("/A.TXT")
+                else:
+                    val handle = core.open("/A.TXT").unwrap()
+                    _df_left = write
+                    val _shorter = core.truncate(handle, 10)
+                finished = _df_left > 0
+                _df_good_again()
+                val cluster = _df_free_in_first_only()
+                var after = _df_mount()
+                _df_write(after, "/NEW.TXT", 1600, 78u8)
+                after = _df_mount()
+                expect(_df_same(after, "/NEW.TXT", 1600, 78u8)).to_equal(true)
+                expect(_df_same(after, "/KEEP.TXT", 600, 75u8)).to_equal(true)
+                expect(_df_content(after, "/A.TXT") == -1 or _df_same(after, "/A.TXT", 1600, 65u8) or
+                    (change == "truncate" and _df_same(after, "/A.TXT", 10, 65u8))).to_equal(true)
+                if cluster >= 0:
+                    differed = true
+                    expect(_df_used_in(DF_FAT, cluster)).to_equal(true)
+                    expect(_df_sectors[DF_FAT + 2] == _df_sectors[DF_FAT]).to_equal(true)
+                write = write + 1
+            expect(finished).to_equal(true)
+            expect(differed).to_equal(true)
 
     it "writes through an open handle to its own file after a failed replace":
         for kind in 0..5:
