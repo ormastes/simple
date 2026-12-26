@@ -13,11 +13,18 @@ use app.postgres_mimic_server.serve.{PgServeConfig, pg_seed_bench_rows, pg_line_
 use app.postgres_mimic_server.wire_serve.{PgWireServeConfig, pg_wire_serve}
 use app.postgres_mimic_server.vector.{pg_vector_admit, pg_vector_level_name}
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.text_ascii.{text_from_bytes_pure}
 use std.database.postgres_mimic.linux_limits.{pgwire_linux_limits}
 use std.database.postgres_mimic.scram.{PgScramVerifier, pg_scram_make_verifier, pg_scram_parse_users}
-use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes, file_read_text}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.privdrop_v1.{privdrop_is_root_v1}
 use std.nogc_sync_mut.sosix.entropy.{sosix_random_bytes}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.sffi.diag.{stdin_read_byte}
+
+val PG_MAX_PASSPHRASE_BYTES: i64 = 1024
 
 extern fn sys_get_args() -> [text]
 
@@ -42,7 +49,8 @@ fn print_help():
     print "       postgres-mimic-server --pgwire <host:port> [--db <path>|:memory:] [--auth-file <path>]"
     print "           [--max-connections N]   PostgreSQL protocol, simple queries, no TLS."
     print "           Without --auth-file every user is accepted and only loopback may be bound."
-    print "       PGPASSWORD=... postgres-mimic-server --make-user <name>   prints an --auth-file line"
+    print "       postgres-mimic-server --make-user <name> (--passphrase-file <path> | --passphrase-stdin)"
+    print "           prints an --auth-file line (legacy PGPASSWORD env fallback warns on stderr)"
     print "Run this entrypoint from its cached SMF or native artifact."
 
 fn main() -> i64:
@@ -55,7 +63,7 @@ fn main() -> i64:
     val pgwire = pg_flag_value(args, "--pgwire", "")
     val sql = pg_flag_value(args, "--query", "")
     val new_user = pg_flag_value(args, "--make-user", "")
-    if new_user != "": return pg_print_user(new_user)
+    if new_user != "": return pg_print_user(new_user, args)
     if sql == "" and listen == "" and pgwire == "":
         print "error: --query, --listen or --pgwire is required"
         return 2
@@ -87,6 +95,9 @@ fn main() -> i64:
     0
 
 fn pg_serve_main(server: PostgresMimicServer, session: i64, args: [text], listen: text) -> i64:
+    if privdrop_is_root_v1():
+        print "error: postgres-mimic-server refuses to run as root"
+        return 3
     val seed_rows = pg_flag_value(args, "--seed-rows", "0").to_int() ?? -1
     val max_requests = pg_flag_value(args, "--max-requests", "0").to_int() ?? -1
     if seed_rows < 0 or max_requests < 0:
@@ -120,6 +131,9 @@ fn pg_serve_main(server: PostgresMimicServer, session: i64, args: [text], listen
     code
 
 fn pg_wire_main(server: PostgresMimicServer, args: [text], addr: text) -> i64:
+    if privdrop_is_root_v1():
+        print "error: postgres-mimic-server refuses to run as root"
+        return 3
     val max_connections = pg_flag_value(args, "--max-connections", "0").to_int() ?? -1
     if max_connections < 0:
         print "error: --max-connections must be a non-negative integer"
@@ -137,14 +151,54 @@ fn pg_wire_main(server: PostgresMimicServer, args: [text], addr: text) -> i64:
     postgres_mimic_close(server)
     code
 
-fn pg_print_user(name: text) -> i64:
-    val password = env_get("PGPASSWORD")
-    if password == "" or name.contains(":") or name.trim() != name:
-        print "error: --make-user needs a name without ':' and the password in PGPASSWORD"
+fn _pg_read_passphrase(args: [text]) -> Result<[u8], text>:
+    val file_path = pg_flag_value(args, "--passphrase-file", "")
+    val has_file = pg_has_flag(args, "--passphrase-file")
+    val from_stdin = pg_has_flag(args, "--passphrase-stdin")
+    if has_file and from_stdin:
+        return Err("give at most one of --passphrase-file and --passphrase-stdin")
+    var secret: [u8] = []
+    if from_stdin:
+        while secret.len() as i64 <= PG_MAX_PASSPHRASE_BYTES:
+            val b = stdin_read_byte()
+            if b < 0 or b == 10:
+                break
+            secret.push(b.to_u8())
+    elif has_file:
+        if file_path == "" or not file_is_regular_no_follow(file_path) or not secret_file_is_owner_only_v1(file_path):
+            return Err("--passphrase-file must be a regular file with mode 0600")
+        secret = match file_read_regular_no_follow_bounded_bytes(file_path, PG_MAX_PASSPHRASE_BYTES + 1):
+            case Ok(bytes): bytes
+            case Err(_): return Err("cannot read --passphrase-file")
+        if secret.len() as i64 > 0 and secret[secret.len() - 1] == 10u8:
+            secret[secret.len() - 1] = 0u8
+            val _popped = secret.pop()
+    else:
+        val env_pw = env_get("PGPASSWORD")
+        if env_pw != "":
+            eprint("warning: PGPASSWORD is visible in process environment; prefer --passphrase-file or --passphrase-stdin")
+            for b in env_pw.bytes():
+                secret.push(b)
+    if secret.len() as i64 == 0 or secret.len() as i64 > PG_MAX_PASSPHRASE_BYTES:
+        val _wiped = secure_zero_u8_slots(secret)
+        return Err("--make-user needs a passphrase of 1 to 1024 bytes via --passphrase-file, --passphrase-stdin, or PGPASSWORD")
+    Ok(secret)
+
+fn pg_print_user(name: text, args: [text]) -> i64:
+    if name == "" or name.contains(":") or name.trim() != name:
+        print "error: --make-user needs a non-empty name without ':'"
         return 2
-    match sosix_random_bytes(16):
-        Ok(salt): print name + ":" + pg_scram_make_verifier(password, salt)
-        Err(reason):
+    var secret = match _pg_read_passphrase(args):
+        case Ok(bytes): bytes
+        case Err(reason):
             print "error: {reason}"
-            return 1
+            return 2
+    val salt_res = sosix_random_bytes(16)
+    if salt_res.is_err():
+        val _wiped = secure_zero_u8_slots(secret)
+        print "error: {salt_res.unwrap_err()}"
+        return 1
+    val password_text = text_from_bytes_pure(secret)
+    val _wiped = secure_zero_u8_slots(secret)
+    print name + ":" + pg_scram_make_verifier(password_text, salt_res.unwrap())
     0

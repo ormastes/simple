@@ -394,6 +394,8 @@ pub class SsodServerV1:
         for key in extra.keys():
             if key.starts_with("x-client/"):
                 val f = ssod_unpack_fields_v1(extra[key], 4)?
+                if self.clients.len() as i64 >= SSOD_MAX_CLIENTS_V1 and not self.clients.contains_key(f[0]):
+                    return Err("SSOD_STORE_FULL: too many clients")
                 self.clients[f[0]] = SsodClientRegistrationV1(client_id: f[0], redirect_uri: f[1],
                     allowed_scopes: ssod_unpack_fields_v1(f[2], -1)?, is_public_client: f[3] == "true")
         self.previous_oidc_x = previous
@@ -571,15 +573,15 @@ pub class SsodServerV1:
 
     # Anybody can ask for it, and a signature is dear: one is made for each hour
     # and policy revision. It is valid for a day at least.
-    me _bundle_json_v1(now_sec: i64) -> text:
+    me _bundle_json_v1(now_sec: i64) -> Result<text, text>:
         val hour = now_sec / 3600
         val kept = self.bundle.at(self.store.policy_revision, hour)
         if kept != "":
-            return kept
-        val b = self.ssh_ca.publish_trust_bundle(self.store, self.oidc_key.pubkey_hex, (hour + 1) * 3600 + 86400)
+            return Ok(kept)
+        val b = self.ssh_ca.publish_trust_bundle(self.store, self.oidc_key.pubkey_hex, (hour + 1) * 3600 + 86400)?
         val body = "{\"realm\":\"" + b.realm.value + "\",\"revision\":" + "{b.revision}" + ",\"user_ca\":\"" + b.ssh_user_ca_pubkey_hex + "\",\"host_ca\":\"" + b.ssh_host_ca_pubkey_hex + "\",\"oidc_key\":\"" + b.oidc_verify_pubkey_hex + "\",\"sig\":\"" + b.signature_hex + "\"}"
         self.bundle.keep(SsodBundleRowV1(revision: self.store.policy_revision, hour: hour, body: body))
-        body
+        Ok(body)
 
     pub fn jwks_json() -> text:
         val previous = if self.previous_oidc_x == "": "" else: "," + _jwk_v1(self.previous_oidc_x)
@@ -879,7 +881,9 @@ pub class SsodServerV1:
         if method == "GET" and path == "/.well-known/jwks.json":
             return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self.jwks_json())
         if method == "GET" and path == "/ssod/v1/trust/bundle":
-            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self._bundle_json_v1(now_sec))
+            return match self._bundle_json_v1(now_sec):
+                Ok(body): SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
+                Err(_): _error_response_v1(503, "trust_bundle_unavailable")
         if method == "POST" and path == "/oauth2/authorize":
             if req.login_principal == "":
                 return _error_response_v1(401, "login_required")

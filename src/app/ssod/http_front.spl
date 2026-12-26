@@ -9,6 +9,7 @@
 # end cost stays O(1) in stored logins.
 
 use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.crypto.types.{crypto_text_to_bytes}
 use std.common.json.value.{json_value_field, json_value_text_or}
 use std.common.text_ascii.{text_from_bytes_pure}
@@ -395,11 +396,12 @@ pub class SsodHttpFront:
                 box.state = SsodSlotState.Closing
                 return _reply_actions(ssod_http_error(400, "invalid_request"), "bad_request")
         val name = json_value_text_or(json_value_field(fields, "name"), "")
-        val password = crypto_text_to_bytes(json_value_text_or(json_value_field(fields, "password"), ""))
+        var password = crypto_text_to_bytes(json_value_text_or(json_value_field(fields, "password"), ""))
         val device_cookie = ssod_cookie_value(req.headers, "ssod_device")
         val now_ms = if wall_ms > service.seen_ms: wall_ms else: service.seen_ms
         match service.logins.ask_password_v1(service.accounts, service.throttle, name, req.peer_addr, device_cookie, now_ms):
             case Err(_):
+                val _wiped = secure_zero_u8_slots(password)
                 box.state = SsodSlotState.Closing
                 _reply_actions(ssod_http_error(429, "too_many_attempts"), "throttled")
             case Ok(asked):
@@ -472,6 +474,7 @@ pub class SsodHttpFront:
     # count for nobody, and no session is ever created for a closed socket.
     pub me drain_late_answers(service: SsodServiceV1, wall_ms: i64) -> i64:
         var handled: i64 = 0
+        var updated = false
         var i = 0
         while i + 1 < self.pending.late_jobs.len():
             val job = self.pending.late_jobs[i]
@@ -484,13 +487,18 @@ pub class SsodHttpFront:
                     case PasswordAnswer.NoResult | PasswordAnswer.Unavailable | PasswordAnswer.Busy:
                         # Release any granted slot; counts for nobody.
                         val _ignored = service.logins.told_password_v1(service.accounts, service.throttle, entry.asked, answer, wall_ms)
+                        updated = true
                     case PasswordAnswer.Match:
                         # Ended connection: discard match without creating a session.
                         pass_do_nothing
                     case _:
                         # NoMatch / Damaged / WorkerEnded: still record against throttle so hanging up gives no free guesses.
                         val _ignored = service.logins.told_password_v1(service.accounts, service.throttle, entry.asked, answer, wall_ms)
+                        updated = true
         self.pending.clear_late()
+        if updated:
+            service.audit_notices_v1(wall_ms)
+            val _saved = service.server.save_v1()
         handled
 
     # Drains all queued requests and late password answers inside the pump's event scope.

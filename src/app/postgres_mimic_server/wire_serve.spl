@@ -18,7 +18,9 @@ use std.database.postgres_mimic.wire_encode.{pgwire_authentication_ok, pgwire_au
     pgwire_parameter_status, pgwire_backend_key, pgwire_error, pgwire_ready, pgwire_encode_results}
 use std.common.base_encoding.base64.{base64_encode_bytes}
 use std.common.encoding.utf8.{utf8_decode_all, text_from_codepoints}
-use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, tcp_backend_set_nonblocking}
+use std.common.net.peer_address.{peer_is_loopback, peer_limit_key}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, tcp_backend_peer_addr, tcp_backend_set_nonblocking}
 use std.common.io.types.{Shutdown}
 use std.nogc_sync_mut.sffi.tcp.{io_tcp_probe_peer}
 use std.nogc_sync_mut.sosix.entropy.{sosix_random_bytes}
@@ -27,6 +29,9 @@ use std.nogc_sync_mut.time_prim.{thread_sleep}
 
 val PG_WRITE_WINDOW: i64 = 65536
 val PG_MAX_AUTH_FRAME: i64 = 4096
+val PG_AUTH_MAX_FAILURES: i64 = 6
+val PG_AUTH_WINDOW_MS: i64 = 300000
+val PG_AUTH_LOCK_MS: i64 = 32000
 # Rounds without work before the loop sleeps, and before it sleeps longer.
 val PG_SPIN_ROUNDS: i64 = 200
 val PG_DOZE_ROUNDS: i64 = 2000
@@ -49,11 +54,16 @@ class PgWireServeConfig:
 
 fn pg_is_loopback(addr: text) -> bool:
     if addr.starts_with("localhost:"): return true
-    if not addr.starts_with("127."): return false
-    # A name such as 127.example.com may resolve to any address.
-    for byte in addr.split(":")[0].bytes():
-        if byte != 46 and (byte < 48 or byte > 57): return false
-    true
+    peer_is_loopback(addr)
+
+fn pg_max_conns_per_peer(max_sessions: i64) -> i64:
+    if max_sessions <= 16:
+        return if max_sessions < 1: 1 else: max_sessions
+    val quarter = max_sessions / 4
+    if quarter > 16: quarter else: 16
+
+fn pg_should_throttle_peer(peer_addr: text) -> bool:
+    not peer_is_loopback(peer_addr)
 
 # Bytes written; 0 when the socket is full or broken, which the caller tells
 # apart by probing the peer.
@@ -76,6 +86,8 @@ struct PgWireRequest:
 
 class PgWireConn:
     stream: TcpStream
+    peer_addr: text
+    peer_key: text
     driver: PgWireTransportDriver
     phase: PgWirePhase
     exchange: PgScramExchange?
@@ -118,7 +130,7 @@ class PgWireConn:
             self.written = 0
         true
 
-    me open_session(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>):
+    me open_session(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, throttle: AuthThrottle, now_us: i64):
         match server.startup(self.user, self.database, self.application):
             Ok(id):
                 self.session = id
@@ -146,9 +158,9 @@ class PgWireConn:
         self.send(pgwire_backend_key(self.session, key))
         self.send(pgwire_ready("I"))
         self.driver.authentication_succeeded()
-        self.take_events(server, {}, [])
+        self.take_events(server, {}, [], throttle, now_us)
 
-    me take_events(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, secret: [u8]):
+    me take_events(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, secret: [u8], throttle: AuthThrottle, now_us: i64):
         var kind = self.driver.next_event_kind()
         while kind != PgWireTransportEventKind.None and not self.closing:
             if kind == PgWireTransportEventKind.SendSslUnsupported:
@@ -158,9 +170,12 @@ class PgWireConn:
                 self.database = self.driver.event_database()
                 self.application = self.driver.event_application_name()
                 if users.len() == 0:
-                    self.open_session(server, users)
+                    self.open_session(server, users, throttle, now_us)
                 elif self.driver.buffered_bytes() > 0:
                     self.fail("08P01", "data received before the authentication request")
+                elif pg_should_throttle_peer(self.peer_addr) and throttle.delay_ms(self.peer_key, self.user, now_us / 1000) != 0:
+                    server.count("login_throttled")
+                    self.fail("28P01", "too many authentication attempts; try again later")
                 else:
                     self.exchange = Some(PgScramExchange.start(users, self.user, secret))
                     self.phase = PgWirePhase.SaslFirst
@@ -185,7 +200,7 @@ class PgWireConn:
                     self.fail("08P01", self.driver.event_detail())
             kind = self.driver.next_event_kind()
 
-    me authenticate(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, bytes: [i64]):
+    me authenticate(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, bytes: [i64], throttle: AuthThrottle, now_us: i64):
         for byte in bytes: self.auth_buffer.push(byte)
         val buffered = self.auth_buffer.len()
         if buffered < 5: return
@@ -227,10 +242,14 @@ class PgWireConn:
         self.exchange = None
         if final_message.is_none():
             server.count("login_failures")
+            if pg_should_throttle_peer(self.peer_addr):
+                throttle.record(self.peer_key, self.user, false, now_us / 1000)
             self.fail("28P01", "password authentication failed for user \"{self.user}\"")
             return
+        if pg_should_throttle_peer(self.peer_addr):
+            throttle.record(self.peer_key, self.user, true, now_us / 1000)
         self.send(pgwire_authentication_sasl(12, final_message.unwrap()))
-        self.open_session(server, users)
+        self.open_session(server, users, throttle, now_us)
 
     fn waiting() -> bool: self.next < self.requests.len()
 
@@ -289,7 +308,7 @@ class PgWireConn:
         self.dead or peer == 2
 
     # One bounded piece of work. True when there was any.
-    me step(server: PostgresMimicServer, cfg: PgWireServeConfig, secret: [u8], now_us: i64) -> bool:
+    me step(server: PostgresMimicServer, cfg: PgWireServeConfig, secret: [u8], throttle: AuthThrottle, now_us: i64) -> bool:
         val expired = now_us - self.last_activity_us > cfg.limits.read_timeout_ms * 1000
         if self.output.len() > 0:
             if self.flush():
@@ -318,10 +337,10 @@ class PgWireConn:
             var bytes: [i64] = []
             for byte in received: bytes.push(byte.to_i64())
             if self.phase == PgWirePhase.SaslFirst or self.phase == PgWirePhase.SaslFinal:
-                self.authenticate(server, cfg.users, bytes)
+                self.authenticate(server, cfg.users, bytes, throttle, now_us)
             else:
                 self.driver.feed(bytes)
-                self.take_events(server, cfg.users, secret)
+                self.take_events(server, cfg.users, secret, throttle, now_us)
             # Connecting has one deadline; it is not extended by each byte.
             if self.phase == PgWirePhase.Ready: self.last_activity_us = now_us
             return true
@@ -349,7 +368,10 @@ fn _pg_ascii(bytes: [i64]) -> text:
     text_from_codepoints(codes)
 
 fn _pg_conn(fd: i64, limits: PgWireLinuxLimits, now_us: i64) -> PgWireConn:
+    val peer_addr = tcp_backend_peer_addr(fd) ?? "unknown"
     PgWireConn(stream: TcpStream.from_accepted_fd(fd),
+        peer_addr: peer_addr,
+        peer_key: peer_limit_key(peer_addr),
         driver: pgwire_transport_driver(PgWireSslPolicy.Disabled, limits.max_frame,
             limits.max_parameters, limits.max_buffer),
         phase: PgWirePhase.Startup, exchange: None, auth_buffer: [], user: "", database: "",
@@ -366,6 +388,7 @@ class PgWireListener:
     listener: TcpListener
     # Keys the made-up salts of unknown users.
     secret: [u8]
+    auth_throttle: AuthThrottle
     conns: [PgWireConn]
     # Accepted since the last round, perhaps while a statement ran.
     arrived: [PgWireConn]
@@ -381,8 +404,9 @@ class PgWireListener:
             Ok(value): value
             Err(error): return Err(error.message)
         if not tcp_backend_set_nonblocking(listener.fd, true): return Err("cannot poll {cfg.listen_addr}")
-        val wire = PgWireListener(server: server, cfg: cfg, listener: listener, secret: secret, conns: [],
-            arrived: [], accepted: 0, polled_us: 0)
+        val wire = PgWireListener(server: server, cfg: cfg, listener: listener, secret: secret,
+            auth_throttle: AuthThrottle.new(PG_AUTH_MAX_FAILURES, PG_AUTH_WINDOW_MS, PG_AUTH_LOCK_MS),
+            conns: [], arrived: [], accepted: 0, polled_us: 0)
         server.db.stop_statements_when(_pg_cancel_poll(wire))
         Ok(wire)
 
@@ -394,14 +418,21 @@ class PgWireListener:
         var conn = _pg_conn(fd, self.cfg.limits, now_us)
         val _nodelay = conn.stream.set_nodelay(true)
         var present = self.arrived.len()
+        var from_peer = 0
+        for known in self.arrived:
+            if known.peer_key == conn.peer_key: from_peer = from_peer + 1
         for known in self.conns:
-            if not known.dead: present = present + 1
+            if not known.dead:
+                present = present + 1
+                if known.peer_key == conn.peer_key: from_peer = from_peer + 1
         # A few clients over the limit are told so; a flood is just dropped.
         if present >= self.cfg.limits.max_sessions + 32 or conn.stream.enable_nonblocking().is_err():
             val _closed = conn.stream.close()
             self.server.count("connections_refused")
             return true
+        val per_peer_limit = pg_max_conns_per_peer(self.cfg.limits.max_sessions)
         if present >= self.cfg.limits.max_sessions: conn.fail("53300", "too many connections")
+        elif from_peer >= per_peer_limit: conn.fail("53300", "too many connections from this host")
         self.server.count(if conn.closing: "connections_refused" else: "connections_accepted")
         self.arrived.push(conn)
         self.accepted = self.accepted + 1
@@ -429,7 +460,7 @@ class PgWireListener:
 
     me greet(conn: PgWireConn, now_us: i64):
         if conn.phase == PgWirePhase.Startup and not conn.dead:
-            val _ = conn.step(self.server, self.cfg, self.secret, now_us)
+            val _ = conn.step(self.server, self.cfg, self.secret, self.auth_throttle, now_us)
             self.drop_idle_cancels()
 
     # As in PostgreSQL, a request that comes after the statement ended does
@@ -449,7 +480,7 @@ class PgWireListener:
             self.arrived = []
         var any_dead = false
         for conn in self.conns:
-            if conn.step(self.server, self.cfg, self.secret, now_us): busy = true
+            if conn.step(self.server, self.cfg, self.secret, self.auth_throttle, now_us): busy = true
             self.drop_idle_cancels()
             if conn.dead: any_dead = true
         if any_dead: self.conns = self.closed_removed(self.conns)
@@ -481,4 +512,4 @@ fn pg_wire_serve(server: PostgresMimicServer, cfg: PgWireServeConfig) -> i64:
     val _ = wire.listener.close()
     0
 
-export PgWireServeConfig, PgWireListener, pg_wire_serve, pg_is_loopback
+export PgWireServeConfig, PgWireListener, pg_wire_serve, pg_is_loopback, pg_max_conns_per_peer, pg_should_throttle_peer
