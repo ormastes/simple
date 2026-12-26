@@ -1,6 +1,6 @@
 # Native: `val v = xs.first()` stops on an empty array although `v` goes to an optional place
 
-**Status:** OPEN (P1), not repaired. Measured on release d1d2a9ff9c0.
+**Status:** `verification_pending` (P1). Repaired in source by commit `4038790792b` (`_maybe_emit_empty_accessor_guard` removed from `block_and_asm_lowering.spl`, replaced by `note_accessor_binding`); verified locally under `simple-seedbatch-final2 --no-session-daemon` with `test/01_unit/compiler/hir/empty_accessor_optional_place_prevention_spec.spl` (2/2 PASS) and `test/01_unit/compiler/backend/interpreter_empty_accessor_spec.spl` (4/4 PASS). Awaiting replay on an admitted Stage 2/3/4 self-hosted compiler. Originally measured on release `d1d2a9ff9c0`.
 
 ```simple
 struct S:
