@@ -84,6 +84,8 @@ fn _tldr_member_header_v1(line: text) -> bool:
 # reason: a signed paren count over raw source text has no domain type
 @allow(primitive_api)
 pub fn module_tldr_paren_delta_v1(line: text) -> i64:
+    if not line.contains("(") and not line.contains(")"):
+        return 0
     var depth = 0
     var in_str = false
     var escaped = false
@@ -114,19 +116,44 @@ fn _tldr_is_ident_char_v1(ch: text) -> bool:
 
 fn _tldr_line_calls_ident_v1(line: text, name: text) -> bool:
     val needle = name + "("
+    if not line.contains(needle):
+        return false
     val nlen = needle.byte_len()
     val llen = line.byte_len()
     if nlen == 0 or llen < nlen:
         return false
+    val n0 = needle.byte_at(0)
     var pos = 0
-    while pos + nlen <= llen:
-        if line.substring(pos, pos + nlen) == needle:
-            if pos == 0:
-                return true
-            val prev = line.substring(pos - 1, pos)
-            if prev != "." and not _tldr_is_ident_char_v1(prev):
-                return true
+    val limit = llen - nlen
+    while pos <= limit:
+        if line.byte_at(pos) == n0:
+            var matched = true
+            var k = 1
+            while k < nlen:
+                if line.byte_at(pos + k) != needle.byte_at(k):
+                    matched = false
+                    break
+                k = k + 1
+            if matched:
+                if pos == 0:
+                    return true
+                val pb = line.byte_at(pos - 1)
+                if pb != 46 and not _tldr_word_byte_v1(pb):
+                    return true
         pos = pos + 1
+    false
+
+# Whether `body_line` uses any pre-parsed bare parameter name from `bare`.
+# reason: pre-parsed bare parameter names and raw body line have no domain type
+@allow(primitive_api)
+pub fn module_tldr_line_uses_bare_param_v1(bare: [text], body_line: text) -> bool:
+    if bare.len() == 0:
+        return false
+    val piped = body_line.contains("|>")
+    val first = _tldr_leading_word_v1(body_line)
+    for name in bare:
+        if name == first or (piped and body_line.contains(name)) or _tldr_line_calls_ident_v1(body_line, name):
+            return true
     false
 
 # Whether `body_line`, a body line under the one-line `header`, calls
@@ -139,15 +166,9 @@ fn _tldr_line_calls_ident_v1(line: text, name: text) -> bool:
 @allow(primitive_api)
 pub fn module_tldr_calls_bare_param_v1(raw_header: text, body_line: text) -> bool:
     val header = module_tldr_fn_decl_v1(raw_header)
-    val open = header.index_of("(")
-    if open < 0:
+    if header.index_of("(") < 0:
         return false
-    val piped = body_line.contains("|>")
-    val first = _tldr_leading_word_v1(body_line)
-    for name in module_tldr_bare_param_names_v1(header):
-        if name == first or (piped and body_line.contains(name)) or _tldr_line_calls_ident_v1(body_line, name):
-            return true
-    false
+    module_tldr_line_uses_bare_param_v1(module_tldr_bare_param_names_v1(header), body_line)
 
 # Names of the parameters of `header` (from its `fn` / `me` keyword on) that
 # have neither a type nor a default; a modifier before the name (`mut f`) is
@@ -177,10 +198,21 @@ pub fn module_tldr_fn_decl_v1(header: text) -> text:
     var stripping = true
     while stripping:
         stripping = false
-        for word in ["async ", "export ", "static ", "const ", "extern "]:
-            if rest.starts_with(word):
-                rest = rest.substring(word.byte_len())
-                stripping = true
+        if rest.starts_with("async "):
+            rest = rest.substring(6)
+            stripping = true
+        elif rest.starts_with("export "):
+            rest = rest.substring(7)
+            stripping = true
+        elif rest.starts_with("static "):
+            rest = rest.substring(7)
+            stripping = true
+        elif rest.starts_with("const "):
+            rest = rest.substring(6)
+            stripping = true
+        elif rest.starts_with("extern "):
+            rest = rest.substring(7)
+            stripping = true
     if rest.starts_with("fn ") or rest.starts_with("me "): rest else: header
 
 # `f` of `f(x)`, `(f)(x)`, `(\tf)(x)`, `(f(x))`, `(f` (split callee) and
@@ -210,6 +242,8 @@ fn _tldr_word_byte_v1(b: i64) -> bool:
 # reason: one raw source line has no domain type
 @allow(primitive_api)
 pub fn module_tldr_strip_line_comment_v1(raw_line: text) -> text:
+    if not raw_line.contains("#"):
+        return raw_line
     var in_dq = false
     var in_sq = false
     var escaped = false
@@ -320,13 +354,18 @@ pub fn module_tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> boo
     in_block
 
 fn _tldr_block_end_v1(lines: [text], start: i64) -> i64:
+    val n = lines.len()
     var end = start + 1
-    var in_triple = module_tldr_scan_triple_state_v1(lines[start], false)
-    while end < lines.len():
+    val head = lines[start]
+    var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
+    while end < n:
         val line = lines[end]
-        if not in_triple and line != "" and not line.starts_with(" ") and not line.starts_with("\t"):
-            break
-        in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not in_triple and line != "":
+            val b0 = line.byte_at(0)
+            if b0 != 32 and b0 != 9:
+                break
+        if in_triple or line.contains("\"\"\""):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
         end = end + 1
     end
 
@@ -334,57 +373,104 @@ fn _tldr_block_end_v1(lines: [text], start: i64) -> i64:
 # (leading `@attribute` lines are skipped to reach the declaration). "" when
 # that line is not a top-level declaration.
 pub fn module_tldr_block_at_v1(lines: [text], index: i64, kind: text) -> text:
+    val n = lines.len()
     var start = index
-    while start >= 0 and start < lines.len() and lines[start].starts_with("@"):
+    while start >= 0 and start < n and lines[start].starts_with("@"):
         start = start + 1
-    if start < 0 or start >= lines.len():
+    if start < 0 or start >= n:
         return ""
     val head = lines[start]
     if head == "" or head.starts_with(" ") or head.starts_with("\t") or head.starts_with("#"):
         return ""
+    if kind != "impl":
+        var block: [text] = [head]
+        var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
+        var j = start + 1
+        while j < n:
+            val line = lines[j]
+            if not in_triple and line != "":
+                val b0 = line.byte_at(0)
+                if b0 != 32 and b0 != 9:
+                    break
+            if in_triple or line.contains("\"\"\""):
+                in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+            block.push(line)
+            j = j + 1
+        while block.len() > 1 and block[block.len() - 1].trim() == "":
+            val _ = block.pop()
+        return block.join("\n")
     val end = _tldr_block_end_v1(lines, start)
     var last = end - 1
     while last > start and lines[last].trim() == "":
         last = last - 1
     var block: [text] = [head]
     var j = start + 1
-    var in_triple = module_tldr_scan_triple_state_v1(head, false)
+    var in_triple = if head.contains("\"\"\""): module_tldr_scan_triple_state_v1(head, false) else: false
     while j <= last:
+        val line = lines[j]
         val was_in_triple = in_triple
-        in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
-        if kind != "impl":
-            block.push(lines[j])
-        elif not was_in_triple and _tldr_member_header_v1(lines[j]):
+        if in_triple or line.contains("\"\"\""):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not was_in_triple and _tldr_member_header_v1(line):
             # Keep the continuation lines of a multi-line parameter list, or
             # the stub reads `me f(` followed by the next member and fails
             # to parse (the summary surface then falls back to a full parse).
-            block.push(lines[j])
-            var depth = module_tldr_paren_delta_v1(lines[j])
+            block.push(line)
+            var depth = module_tldr_paren_delta_v1(line)
             while depth > 0 and j + 1 <= last:
                 j = j + 1
-                in_triple = module_tldr_scan_triple_state_v1(lines[j], in_triple)
-                block.push(lines[j])
-                depth = depth + module_tldr_paren_delta_v1(lines[j])
+                val cont = lines[j]
+                if in_triple or cont.contains("\"\"\""):
+                    in_triple = module_tldr_scan_triple_state_v1(cont, in_triple)
+                block.push(cont)
+                depth = depth + module_tldr_paren_delta_v1(cont)
         j = j + 1
     block.join("\n")
 
-pub fn module_tldr_sections_of_source_v1(source: text) -> [text]:
-    """Ordered "<kind>|<block text>" entries extracted from `source`."""
-    val lines = source.replace("\r\n", "\n").split("\n")
+# Splits raw source into LF-delimited lines, skipping the copy when no CRLF exists.
+# reason: raw source text split into lines has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_split_lines_v1(source: text) -> [text]:
+    val normalized = if source.contains("\r\n"): source.replace("\r\n", "\n") else: source
+    normalized.split("\n")
+
+# Ordered "<kind>|<block text>" entries extracted from pre-split LF `lines`.
+# `has_triple` lets callers skip per-line `"""` probes when the whole source has none.
+# reason: line array and boolean fast-path flag in, wire-format section rows out
+@allow(primitive_api)
+pub fn module_tldr_sections_of_lines_v1(lines: [text]) -> [text]:
+    _tldr_sections_of_lines_with_triple_v1(lines, true)
+
+fn _tldr_sections_of_lines_with_triple_v1(lines: [text], has_triple: bool) -> [text]:
+    val n = lines.len()
     var out: [text] = []
     var i = 0
     var in_triple = false
-    while i < lines.len():
+    while i < n:
+        val line = lines[i]
         val was_in_triple = in_triple
-        in_triple = module_tldr_scan_triple_state_v1(lines[i], in_triple)
-        if not was_in_triple:
-            val kind = module_tldr_section_kind_v1(lines[i])
-            if kind != "":
-                out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
+        if has_triple and (in_triple or line.contains("\"\"\"")):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        if not was_in_triple and line != "":
+            val b0 = line.byte_at(0)
+            if b0 != 32 and b0 != 9 and b0 != 35:
+                val kind = module_tldr_section_kind_v1(line)
+                if kind != "":
+                    out.push(kind + "|" + module_tldr_block_at_v1(lines, i, kind))
         # Visit body lines too: a literal may contain unindented declaration
         # text. Skipping by indentation loses its lexical opening delimiter.
         i = i + 1
     out
+
+# Ordered "<kind>|<block text>" entries when caller already scanned `source.contains("\"\"\"")`.
+# reason: line array and boolean fast-path flag in, wire-format section rows out
+@allow(primitive_api)
+pub fn module_tldr_sections_of_lines_fast_v1(lines: [text], has_triple: bool) -> [text]:
+    _tldr_sections_of_lines_with_triple_v1(lines, has_triple)
+
+pub fn module_tldr_sections_of_source_v1(source: text) -> [text]:
+    """Ordered "<kind>|<block text>" entries extracted from `source`."""
+    _tldr_sections_of_lines_with_triple_v1(module_tldr_split_lines_v1(source), source.contains("\"\"\""))
 
 pub fn module_tldr_sections_render_v1(entries: [text]) -> text:
     var parts: [text] = []
@@ -636,8 +722,9 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
 pub fn module_tldr_stub_source_with_reason_v1(rows: [text]) -> (text, text):
     _tldr_stub_source_or_reason_v1(rows)
 
-export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_block_at_v1
+export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_sections_of_lines_v1, module_tldr_sections_of_lines_fast_v1, module_tldr_split_lines_v1, module_tldr_block_at_v1
 export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1, module_tldr_strip_pub_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1
 export module_tldr_fn_decl_v1, module_tldr_strip_line_comment_v1
+export module_tldr_line_uses_bare_param_v1
 export module_tldr_stub_source_with_reason_v1
