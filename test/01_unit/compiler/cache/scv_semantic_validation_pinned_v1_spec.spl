@@ -1,19 +1,26 @@
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.scv_semantic_validation_v1.*
-use compiler.driver.scv.snapshot_v2.{scv_snapshot_freeze_v2, scv_snapshot_file_v2,
+use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, scv_snapshot_freeze_v2, scv_snapshot_file_v2,
     scv_snapshot_identity_v2}
-use compiler.driver.scv.source_witness_v1.{scv_pin_and_verify_snapshot_v1, scv_release_pin_v1}
+use compiler.driver.scv.source_witness_v1.{PinnedSnapshotHandleV1, VerificationReceiptV1,
+    VerifiedSourceRefV1, ScvSourceWitnessV1,
+    scv_pin_and_verify_snapshot_v1, scv_release_pin_v1,
+    scv_snapshot_lookup_v2, scv_snapshot_directory_v2,
+    scv_snapshot_directory_source_witness_v1, scv_verify_source_witnesses_v1}
 use test.fixtures.scv.semantic_validation_bridge_v1_fixture.*
 
 class TestPinnedSemanticProviderV1:
     calls: i64
     grant_full: bool
     checked_override: i64
+    seen_first_byte: u8
 
 impl ScvSemanticValidationProviderV1 for TestPinnedSemanticProviderV1:
     me validate_recorded_reads(request: ScvSemanticValidationRequestV1) -> ScvSemanticValidationResultV1:
         self.calls = self.calls + 1
+        if request.requested_snapshot.files.len() > 0 and request.requested_snapshot.files[0].bytes.len() > 0:
+            self.seen_first_byte = request.requested_snapshot.files[0].bytes[0]
         val checked = if self.checked_override >= 0: self.checked_override else: request.recorded_manifest.ordered_reads.len()
         ScvSemanticValidationResultV1(
             status: ScvSemanticValidationStatusV1.Verified,
@@ -32,7 +39,7 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         val request = setup_scv_semantic_bridge_request_v1()
         val pinned = scv_pin_and_verify_snapshot_v1(request.requested_snapshot,
             "owner-1", "workspace-a", "gen-1").unwrap()
-        val provider = TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1)
+        val provider = TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8)
         step("exercise")
         val stats_res = scv_semantic_request_reason_pinned_v1(request, pinned, false)
         val outcome = scv_semantic_validation_pinned_v1(request, pinned, false, provider)
@@ -69,7 +76,7 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         val request = setup_scv_semantic_bridge_request_v1()
         val pinned = scv_pin_and_verify_snapshot_v1(request.requested_snapshot,
             "owner-1", "workspace-a", "gen-1").unwrap()
-        val ok_provider = TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1)
+        val ok_provider = TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8)
         step("exercise valid strict rehash")
         val ok_outcome = scv_semantic_validation_pinned_v1(request, pinned, true, ok_provider)
         expect(ok_outcome.result.status).to_equal(ScvSemanticValidationStatusV1.Verified)
@@ -85,7 +92,7 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         mutated_snap.files = [mutated_file]
         mutated_pin.snapshot = mutated_snap
         val bad_outcome = scv_semantic_validation_pinned_v1(request, mutated_pin, true,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(bad_outcome.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(bad_outcome.result.reason).to_equal("pinned-object-corrupt")
         expect(bad_outcome.result.checked_reads).to_equal(0)
@@ -99,7 +106,7 @@ describe "SCV pinned semantic validation zero-rehash bridge":
             "owner-1", "workspace-a", "gen-1").unwrap()
         val released = scv_release_pin_v1(pinned)
         val inactive_out = scv_semantic_validation_pinned_v1(base_req, released, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(inactive_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(inactive_out.result.reason).to_equal("source-pin-inactive")
         step("mismatched snapshot id")
@@ -109,14 +116,14 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         val other_pin = scv_pin_and_verify_snapshot_v1(other_snap,
             "owner-1", "workspace-a", "gen-2").unwrap()
         val mismatch_out = scv_semantic_validation_pinned_v1(base_req, other_pin, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(mismatch_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(mismatch_out.result.reason).to_equal("source-pin-snapshot-mismatch")
         step("wrong source_content_digest")
         var wrong_digest_req = base_req
         wrong_digest_req.source_content_digest = sha256_text("different-source-content")
         val digest_out = scv_semantic_validation_pinned_v1(wrong_digest_req, pinned, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(digest_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(digest_out.result.reason).to_equal("semantic-source-bytes-mismatch")
         step("non-regular kind")
@@ -134,7 +141,7 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         var symlink_req = base_req
         symlink_req.requested_snapshot = symlink_snap
         val kind_out = scv_semantic_validation_pinned_v1(symlink_req, symlink_pin, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(kind_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(kind_out.result.reason).to_equal("semantic-source-bytes-mismatch")
 
@@ -145,17 +152,187 @@ describe "SCV pinned semantic validation zero-rehash bridge":
         val pinned = scv_pin_and_verify_snapshot_v1(bad_receipt_req.requested_snapshot,
             "owner-1", "workspace-a", "gen-1").unwrap()
         val receipt_out = scv_semantic_validation_pinned_v1(bad_receipt_req, pinned, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
         expect(receipt_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(receipt_out.result.reason).to_equal("source-receipt-mismatch")
         step("provider claiming full artifact authorization")
         val req = setup_scv_semantic_bridge_request_v1()
         val auth_out = scv_semantic_validation_pinned_v1(req, pinned, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: true, checked_override: -1))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: true, checked_override: -1, seen_first_byte: 0u8))
         expect(auth_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(auth_out.result.reason).to_equal("semantic-provider-subject-mismatch")
         step("provider with incomplete checked_reads")
         val inc_out = scv_semantic_validation_pinned_v1(req, pinned, false,
-            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: 0))
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: 0, seen_first_byte: 0u8))
         expect(inc_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
         expect(inc_out.result.reason).to_equal("semantic-provider-coverage-incomplete")
+
+    it "passes pinned.snapshot to provider so caller-mutated request.requested_snapshot never leaks":
+        step("setup")
+        val base_req = setup_scv_semantic_bridge_request_v1()
+        val pinned = scv_pin_and_verify_snapshot_v1(base_req.requested_snapshot,
+            "owner-1", "workspace-a", "gen-1").unwrap()
+        var mutated_req = base_req
+        var mutated_snap = mutated_req.requested_snapshot
+        var mutated_file = mutated_snap.files[0]
+        # Same length (5 bytes) so snapshot_id stays unchanged, but first byte changes 'f'(102) -> 'x'(120).
+        mutated_file.bytes = [120u8, 110u8, 32u8, 97u8, 10u8]
+        mutated_snap.files = [mutated_file]
+        mutated_req.requested_snapshot = mutated_snap
+        var spy = TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8)
+        step("exercise")
+        val outcome = scv_semantic_validation_pinned_v1(mutated_req, pinned, false, spy)
+        step("assert")
+        expect(outcome.result.status).to_equal(ScvSemanticValidationStatusV1.Verified)
+        expect(spy.calls).to_equal(1)
+        expect(spy.seen_first_byte).to_equal(102u8)
+        expect(outcome.stats.source_bytes_hashed).to_equal(0)
+        expect(outcome.stats.digest_refs_reused).to_equal(1)
+
+    it "fails closed on forged PinnedSnapshotHandleV1 structural violations and non-regular witness files":
+        step("forged namespace")
+        val base_req = setup_scv_semantic_bridge_request_v1()
+        val valid_pin = scv_pin_and_verify_snapshot_v1(base_req.requested_snapshot,
+            "owner-1", "workspace-a", "gen-1").unwrap()
+        var bad_ns_snap = valid_pin.snapshot
+        bad_ns_snap.namespace = "evil-namespace"
+        bad_ns_snap.snapshot_id = scv_snapshot_identity_v2(bad_ns_snap)
+        var bad_ns_pin = valid_pin
+        bad_ns_pin.snapshot = bad_ns_snap
+        var bad_ns_req = base_req
+        bad_ns_req.requested_snapshot = bad_ns_snap
+        val ns_out = scv_semantic_validation_pinned_v1(bad_ns_req, bad_ns_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(ns_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(ns_out.result.reason).to_equal("source-snapshot-invalid")
+
+        step("forged capture_generation < acknowledged_generation")
+        var bad_gen_snap = valid_pin.snapshot
+        bad_gen_snap.capture_generation = 1
+        bad_gen_snap.acknowledged_generation = 5
+        bad_gen_snap.snapshot_id = scv_snapshot_identity_v2(bad_gen_snap)
+        var bad_gen_pin = valid_pin
+        bad_gen_pin.snapshot = bad_gen_snap
+        var bad_gen_req = base_req
+        bad_gen_req.requested_snapshot = bad_gen_snap
+        val gen_out = scv_semantic_validation_pinned_v1(bad_gen_req, bad_gen_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(gen_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(gen_out.result.reason).to_equal("source-snapshot-invalid")
+
+        step("forged empty complete_scopes")
+        var bad_scope_snap = valid_pin.snapshot
+        bad_scope_snap.complete_scopes = []
+        bad_scope_snap.snapshot_id = scv_snapshot_identity_v2(bad_scope_snap)
+        var bad_scope_pin = valid_pin
+        bad_scope_pin.snapshot = bad_scope_snap
+        var bad_scope_req = base_req
+        bad_scope_req.requested_snapshot = bad_scope_snap
+        val scope_out = scv_semantic_validation_pinned_v1(bad_scope_req, bad_scope_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(scope_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(scope_out.result.reason).to_equal("source-snapshot-invalid")
+
+        step("forged overlapping complete_scopes")
+        var overlap_snap = valid_pin.snapshot
+        overlap_snap.complete_scopes = ["src", "src/sub"]
+        overlap_snap.snapshot_id = scv_snapshot_identity_v2(overlap_snap)
+        var overlap_pin = valid_pin
+        overlap_pin.snapshot = overlap_snap
+        var overlap_req = base_req
+        overlap_req.requested_snapshot = overlap_snap
+        val overlap_out = scv_semantic_validation_pinned_v1(overlap_req, overlap_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(overlap_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(overlap_out.result.reason).to_equal("source-snapshot-invalid")
+
+        step("forged path_policy")
+        var bad_pol_snap = valid_pin.snapshot
+        bad_pol_snap.path_policy = "case-insensitive-evil"
+        bad_pol_snap.snapshot_id = scv_snapshot_identity_v2(bad_pol_snap)
+        var bad_pol_pin = valid_pin
+        bad_pol_pin.snapshot = bad_pol_snap
+        var bad_pol_req = base_req
+        bad_pol_req.requested_snapshot = bad_pol_snap
+        val pol_out = scv_semantic_validation_pinned_v1(bad_pol_req, bad_pol_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(pol_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(pol_out.result.reason).to_equal("source-snapshot-invalid")
+
+        step("forged non-source_path symlink witness file")
+        val f_a = scv_snapshot_file_v2("src/a.spl", [102u8, 110u8, 32u8, 97u8, 10u8])
+        val f_b = scv_snapshot_file_v2("src/b.spl", [102u8, 110u8, 32u8, 98u8, 10u8])
+        val two_snap = scv_snapshot_freeze_v2("declared-source-files-v2",
+            [f_a, f_b], ["src"], 1, 1, "complete", []).unwrap()
+        val two_pin = scv_pin_and_verify_snapshot_v1(two_snap,
+            "owner-1", "workspace-a", "gen-1").unwrap()
+        var forged_b = two_snap.files[1]
+        forged_b.kind = "symlink"
+        var forged_snap = two_snap
+        forged_snap.files = [two_snap.files[0], forged_b]
+        forged_snap.snapshot_id = scv_snapshot_identity_v2(forged_snap)
+        var forged_ref_b = two_pin.verified_refs[1]
+        forged_ref_b.kind = "symlink"
+        forged_ref_b.snapshot_id = forged_snap.snapshot_id
+        var forged_ref_a = two_pin.verified_refs[0]
+        forged_ref_a.snapshot_id = forged_snap.snapshot_id
+        val forged_pin = PinnedSnapshotHandleV1(
+            snapshot: forged_snap,
+            owner_instance: two_pin.owner_instance,
+            trust_domain: two_pin.trust_domain,
+            generation: two_pin.generation,
+            pin_active: true,
+            verified_refs: [forged_ref_a, forged_ref_b],
+            initial_bytes_hashed: two_pin.initial_bytes_hashed)
+        val w_a = scv_snapshot_lookup_v2(forged_snap, "src/a.spl").unwrap()
+        val w_b = scv_snapshot_lookup_v2(forged_snap, "src/b.spl").unwrap()
+        var forged_req = base_req
+        forged_req.requested_snapshot = forged_snap
+        forged_req.source_witnesses = [w_a, w_b]
+        val sym_out = scv_semantic_validation_pinned_v1(forged_req, forged_pin, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(sym_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(sym_out.result.reason).to_equal("source-snapshot-invalid")
+
+    it "validates absent-file and directory witnesses with zero source bytes hashed":
+        step("setup absent-file and directory witnesses")
+        val base_req = setup_scv_semantic_bridge_request_v1()
+        val snap = base_req.requested_snapshot
+        val pinned = scv_pin_and_verify_snapshot_v1(snap,
+            "owner-1", "workspace-a", "gen-1").unwrap()
+        val present_w = scv_snapshot_lookup_v2(snap, "src/a.spl").unwrap()
+        val absent_w = scv_snapshot_lookup_v2(snap, "src/missing.spl").unwrap()
+        val dir_w = scv_snapshot_directory_source_witness_v1(
+            scv_snapshot_directory_v2(snap, "src").unwrap())
+        expect(absent_w.present).to_equal(false)
+        expect(absent_w.coverage).to_equal("complete")
+        expect(dir_w.query_kind).to_equal("recursive-directory-v1")
+        var req = base_req
+        req.source_witnesses = [present_w, absent_w, dir_w]
+        req.source_receipt = scv_verify_source_witnesses_v1(snap, req.action_digest, req.source_witnesses).unwrap()
+        step("exercise valid absent-file + directory witnesses")
+        val ok_out = scv_semantic_validation_pinned_v1(req, pinned, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(ok_out.result.status).to_equal(ScvSemanticValidationStatusV1.Verified)
+        expect(ok_out.stats.source_bytes_hashed).to_equal(0)
+        expect(ok_out.stats.digest_refs_reused).to_equal(1)
+
+        step("reject absent-file witness with tampered observation digest")
+        var bad_absent_w = absent_w
+        bad_absent_w.observation_digest = "sha256_" + sha256_text("tampered-absent")
+        var bad_absent_req = req
+        bad_absent_req.source_witnesses = [present_w, bad_absent_w]
+        val bad_absent_out = scv_semantic_validation_pinned_v1(bad_absent_req, pinned, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(bad_absent_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(bad_absent_out.result.reason).to_equal("source-witness-changed-or-unavailable")
+
+        step("reject directory witness with tampered membership digest")
+        var bad_dir_w = dir_w
+        bad_dir_w.observation_digest = "sha256_" + sha256_text("tampered-dir")
+        var bad_dir_req = req
+        bad_dir_req.source_witnesses = [present_w, bad_dir_w]
+        val bad_dir_out = scv_semantic_validation_pinned_v1(bad_dir_req, pinned, false,
+            TestPinnedSemanticProviderV1(calls: 0, grant_full: false, checked_override: -1, seen_first_byte: 0u8))
+        expect(bad_dir_out.result.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(bad_dir_out.result.reason).to_equal("source-witness-changed-or-unavailable")
