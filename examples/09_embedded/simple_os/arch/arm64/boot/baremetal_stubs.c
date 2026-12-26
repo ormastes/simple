@@ -1323,7 +1323,7 @@ RuntimeValue rt_typed_words_u32_set(RuntimeValue arr, RuntimeValue idx, RuntimeV
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return 0;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;

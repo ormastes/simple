@@ -28,5 +28,10 @@ int main(void) {
     CHECK(rt_typed_words_u32_at(a, 2) == 12);
     CHECK(rt_typed_words_u32_at(a, 3) == 400);
     CHECK(rt_typed_words_u32_set(ENCODE_INT(1), -1, 7) == 0);
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    _Alignas(8) RuntimeArray null_items_arr = { { HEAP_ARRAY, sizeof(RuntimeArray) }, 4, 4, NULL };
+    CHECK(rt_typed_words_u32_set(ENCODE_PTR(&null_items_arr), 0, 7) == 0);
+    CHECK(rt_typed_words_u32_set(ENCODE_PTR(&null_items_arr), -1, 7) == 0);
+#endif
     return fails != 0;
 }
