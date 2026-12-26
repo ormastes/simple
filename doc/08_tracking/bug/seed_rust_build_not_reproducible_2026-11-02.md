@@ -1,7 +1,7 @@
 # seed_rust_build_not_reproducible_2026-11-02
 
 **Severity:** P3 (perf and reproducibility. Blocks the fixpoint/reproducible-bootstrap story.)
-**Status: open** (2026-12-23: fixed and proven for builds started in `src/compiler_rust`; eight workflow calls do not get the setting)
+**Status: verification_pending** (2026-12-26: fixed and proven for builds started in `src/compiler_rust`; strengthened spec guards verified; pending two-build Windows seed digest compare, Stage 3 check, and eight root-directory workflow calls)
 
 ## Observation
 I built `cargo build --profile bootstrap -p simple-driver --features llvm` twice from identical
