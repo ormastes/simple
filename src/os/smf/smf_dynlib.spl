@@ -616,6 +616,13 @@ fn smf_dynlib_validate_relocations(reader: SmfReaderMemory, sections: [DynSmfSec
             return Err("relocation offset {offset} escapes code section")
         if symbol_index < 0 or symbol_index >= symbols.len():
             return Err("relocation symbol index {symbol_index} out of range")
+        # SMF relocation wire types 1..5 are x86_64 whole-field formulas and
+        # do not encode instruction formats for other architectures. Refuse
+        # code relocations for any non-x86_64 machine before patching bytes.
+        val arch_id = reader.data[reader.header.header_offset + 7]
+        if arch_id != 0:
+            val target_name = symbols[symbol_index].name
+            return Err("SMF code relocation type {reloc_type} against symbol {target_name} at offset {offset} cannot be applied to arch {arch_id} code: the file does not say which instruction it patches")
         var patch_byte = offset
         val patch_end = offset + patch_width
         var overlap_index = -1i64
@@ -909,6 +916,12 @@ fn _smf_dynlib_load_validated_locked(req: DynLoadRequest, next_handle: int,
             exports[symbol.name] = address
 
     if validated.relocations.len() > 0:
+        val hdr_off = smf_dynlib_header_offset(exact_bytes)
+        if hdr_off < 0:
+            return smf_dynlib_rollback(req, owner_id, mapped_count, "invalid smf header")
+        val arch_id = exact_bytes[hdr_off + 7]
+        if arch_id != 0:
+            return smf_dynlib_rollback(req, owner_id, mapped_count, "SMF code relocations are not supported for arch {arch_id}: the file does not say which instruction it patches")
         val code_section = validated.code_sections[0]
         val code_base = DYNSMF_MAPPER.segment_base(owner_id, code_section)
         for relocation in validated.relocations:

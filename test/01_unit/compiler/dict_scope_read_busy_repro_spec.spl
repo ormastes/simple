@@ -1,0 +1,45 @@
+# @req REQ-SSPEC-UNIT
+"""Reproducer for dict_scope_reader_refuses_unchanged_dict_while_other_threads_work_2026-12-24.
+
+Verifies two root-cause fixes:
+1. The C runtime bounded dict scope reader retries briefly on contended registry
+   locks and returns RT_DICT_SCOPE_READ_BUSY_V1 (-2) when a lock remains held,
+   never reporting an unchanged dict as stale/refused (-1) while other threads
+   create and free dictionaries.
+2. The Pure-Simple wrapper DictScopeReadV1 classifies -2 as Busy rather than
+   conflating it with Stale or Unavailable.
+"""
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{process_run_timeout}
+use compiler.common.dict_scope_read_v1.{
+    DictScopeReadErrorV1, DICT_SCOPE_READ_BUSY_V1, dict_scope_read_classify_error_v1
+}
+
+fn error_name(err: DictScopeReadErrorV1) -> text:
+    match err:
+        case DictScopeReadErrorV1.Resource: "Resource"
+        case DictScopeReadErrorV1.Unavailable: "Unavailable"
+        case DictScopeReadErrorV1.Stale: "Stale"
+        case DictScopeReadErrorV1.Busy: "Busy"
+
+describe "bounded dict scope reader under concurrent thread work":
+    it "classifies -2 as Busy instead of Stale or Unavailable":
+        expect(DICT_SCOPE_READ_BUSY_V1).to_equal(-2)
+        expect(error_name(dict_scope_read_classify_error_v1(-2, DictScopeReadErrorV1.Stale))).to_equal("Busy")
+        expect(error_name(dict_scope_read_classify_error_v1(-2, DictScopeReadErrorV1.Unavailable))).to_equal("Busy")
+        expect(error_name(dict_scope_read_classify_error_v1(-1, DictScopeReadErrorV1.Stale))).to_equal("Stale")
+        expect(error_name(dict_scope_read_classify_error_v1(-1, DictScopeReadErrorV1.Unavailable))).to_equal("Unavailable")
+
+    it "never reports an unchanged dict as stale (-1) in C runtime while worker threads churn dicts":
+        val (sys_out, _sys_err, _sys_rc) = process_run_timeout("uname", ["-s"], 5000)
+        if sys_out.trim() != "Linux":
+            skip("never reports an unchanged dict as stale (-1) in C runtime while worker threads churn dicts", "C selfcheck requires Linux clang")
+            return
+        val build_and_run = "out=$(mktemp -d) && trap 'rm -rf \"$out\"' EXIT && clang -std=gnu11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free -DSIMPLE_CORE_C_STANDALONE -Isrc/runtime src/runtime/test/rt_dict_scope_read_selfcheck.c src/runtime/runtime_legacy_core.c src/runtime/runtime_memtrack.c src/runtime/runtime_simd_utf8.c src/runtime/runtime_db.c src/runtime/runtime_process.c src/runtime/runtime_process_tree.c src/runtime/runtime_fork.c -lm -lpthread -ldl -o \"$out/selfcheck\" && \"$out/selfcheck\""
+        val (out, err, code) = process_run_timeout("sh", ["-c", build_and_run], 60000)
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS concurrent-scope-read")
+        expect(out).to_contain("stale=0")
+        expect(out).to_contain("PASS native-scope-read")
+        expect(out).to_contain("allocations=0")

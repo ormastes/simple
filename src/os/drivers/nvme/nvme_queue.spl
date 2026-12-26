@@ -18,12 +18,77 @@ use os.drivers.nvme.nvme_wait.{NvmeWait}
 # NVMe Queue Pair
 # ============================================================================
 
-# Number of the current start of the controller. Every enable, disable and
-# give-up raises it. Several driver objects can hold the same controller: an
-# object or queue with an older number belongs to a start that is over.
-# One number for all controllers: it must be one per controller before a second
-# NVMe controller is supported.
+# Per-controller start number and DMA-write state.
+# Every enable, disable and give-up raises that controller's start number.
+# Several driver objects can hold the same controller: an object or queue with
+# an older number belongs to a start that is over. Key 0 is the legacy default
+# for callers that do not pass a controller key.
+val NVME_MAX_CONTROLLERS: u64 = 16
 var g_nvme_start_number: u64 = 0
+var g_nvme_controller_count: u64 = 0
+var g_nvme_controller_keys: [u64; 16] = [0; 16]
+var g_nvme_controller_starts: [u64; 16] = [0; 16]
+var g_nvme_controller_may_write: [bool; 16] = [false; 16]
+
+fn _nvme_controller_slot(controller_key: u64, create: bool) -> i64:
+    var i: u64 = 0
+    while i < g_nvme_controller_count:
+        if g_nvme_controller_keys[i] == controller_key:
+            return i as i64
+        i = i + 1
+    if not create or g_nvme_controller_count >= NVME_MAX_CONTROLLERS:
+        return -1
+    val slot = g_nvme_controller_count
+    g_nvme_controller_keys[slot] = controller_key
+    g_nvme_controller_starts[slot] = 0
+    g_nvme_controller_may_write[slot] = false
+    g_nvme_controller_count = g_nvme_controller_count + 1
+    slot as i64
+
+# @allow(primitive_api) an opaque counter compared for equality only
+pub fn nvme_controller_start_number(controller_key: u64) -> u64:
+    if controller_key == 0:
+        return g_nvme_start_number
+    val slot = _nvme_controller_slot(controller_key, false)
+    if slot < 0:
+        return 0
+    g_nvme_controller_starts[slot as u64]
+
+# @allow(primitive_api) an opaque counter compared for equality only
+pub fn nvme_next_controller_start_number(controller_key: u64) -> u64:
+    """End the current start of one controller: older queues for it are refused."""
+    if controller_key == 0:
+        g_nvme_start_number = g_nvme_start_number + 1
+        return g_nvme_start_number
+    val slot = _nvme_controller_slot(controller_key, true)
+    if slot < 0:
+        g_nvme_start_number = g_nvme_start_number + 1
+        return g_nvme_start_number
+    val idx = slot as u64
+    g_nvme_controller_starts[idx] = g_nvme_controller_starts[idx] + 1
+    g_nvme_controller_starts[idx]
+
+# @allow(primitive_api) per-controller DMA write-in-flight state
+pub fn nvme_set_controller_may_still_write(controller_key: u64, value: bool):
+    val slot = _nvme_controller_slot(controller_key, true)
+    if slot >= 0:
+        g_nvme_controller_may_write[slot as u64] = value
+
+# @allow(primitive_api) per-controller DMA write-in-flight state
+pub fn nvme_controller_may_still_write(controller_key: u64) -> bool:
+    val slot = _nvme_controller_slot(controller_key, false)
+    if slot < 0:
+        return false
+    g_nvme_controller_may_write[slot as u64]
+
+# @allow(primitive_api) a plain yes or no about device DMA
+pub fn nvme_any_controller_may_still_write() -> bool:
+    var i: u64 = 0
+    while i < g_nvme_controller_count:
+        if g_nvme_controller_may_write[i]:
+            return true
+        i = i + 1
+    false
 
 # @allow(primitive_api) an opaque counter compared for equality only
 pub fn nvme_start_number() -> u64:
@@ -56,6 +121,7 @@ struct NvmeQueuePair:
     sq_dma_handle: i64  # Allocator handle for non-coherent cache maintenance
     cq_dma_handle: i64
     start_number: u64   # Start of the controller this queue belongs to
+    controller_key: u64 = 0u64  # Identity key for per-controller start tracking
 
 impl NvmeQueuePair:
     static fn new(qid: u16, depth: u16) -> NvmeQueuePair:
@@ -75,7 +141,8 @@ impl NvmeQueuePair:
             next_cmd_id: 0,
             sq_dma_handle: -1,
             cq_dma_handle: -1,
-            start_number: g_nvme_start_number
+            start_number: g_nvme_start_number,
+            controller_key: 0u64
         )
 
     me submit_command(opcode: u8, nsid: u32, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32) -> u16:
@@ -90,7 +157,7 @@ impl NvmeQueuePair:
           DW8-9: PRP2 (data pointer 2 / PRP list)
           DW10-15: command-specific dwords
         """
-        if self.start_number != g_nvme_start_number:
+        if self.start_number != nvme_controller_start_number(self.controller_key):
             log_info("[nvme] submit blocked: queue {self.qid} belongs to an earlier start")
             return 0xFFFF
         if self.sq_virt == 0 or self.cq_virt == 0:

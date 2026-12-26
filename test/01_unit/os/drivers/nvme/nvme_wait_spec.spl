@@ -1,6 +1,8 @@
 use std.spec.{describe, it, expect}
 use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read32, mmio_write32, mmio_write64}
 use os.drivers.nvme.nvme_driver.{NvmeDriver, nvme_may_still_write}
+use os.drivers.nvme.nvme_queue.{NvmeQueuePair, nvme_controller_start_number, nvme_next_controller_start_number, nvme_controller_may_still_write, nvme_set_controller_may_still_write}
+use os.drivers.pci.pci.{pci_set_ecam_base, pci_ecam_read_config_at, pci_ecam_write_config_at}
 use os.drivers.nvme.nvme_controller_contract.{nvme_ready_limit_us}
 use os.drivers.nvme.nvme_wait.{NvmeWait, NVME_STILL_CLOCK_POLLS}
 
@@ -46,3 +48,42 @@ describe "NVMe controller that is given up":
         mmio_write32(0x1000001C, 0u32)
         expect(driver.disable_controller().is_ok()).to_equal(true)
         expect(nvme_may_still_write()).to_equal(false)
+
+    it "clears PCI Bus Master Enable when disable fails":
+        mmio_reset_for_test()
+        val ecam = 0x40000000u64
+        pci_set_ecam_base(ecam)
+        # Bus 0, dev 1, func 0 command register (offset 0x04): IO|MEM|BME (0x07)
+        pci_ecam_write_config_at(ecam, 0u8, 1u8, 0u8, 0x04u8, 0x00000007u32)
+        var driver = NvmeDriver.new()
+        driver.controller_key = 0x20000000u64
+        driver.start_number = nvme_controller_start_number(driver.controller_key)
+        driver.bar0_virt = 0x20000000u64
+        driver.pci_valid = true
+        driver.pci_bus = 0u8
+        driver.pci_dev = 1u8
+        driver.pci_func = 0u8
+        mmio_write64(0x20000000, 0x2001000007)
+        mmio_write32(0x20000014, 0x00460001u32)
+        mmio_write32(0x2000001C, 1u32)          # CSTS.RDY stays set
+        expect(driver.give_up("stuck")).to_equal("stuck")
+        expect(pci_ecam_read_config_at(ecam, 0u8, 1u8, 0u8, 0x04u8)).to_equal(0x00000003u32)
+        mmio_write32(0x2000001C, 0u32)
+        expect(driver.disable_controller().is_ok()).to_equal(true)
+        pci_set_ecam_base(0u64)
+
+describe "NVMe per-controller start numbers":
+    it "tracks start numbers and write state independently per controller":
+        val key_a = 0x30000000u64
+        val key_b = 0x40000000u64
+        val a0 = nvme_controller_start_number(key_a)
+        val b0 = nvme_controller_start_number(key_b)
+        val a1 = nvme_next_controller_start_number(key_a)
+        expect(a1).to_equal(a0 + 1u64)
+        expect(nvme_controller_start_number(key_b)).to_equal(b0)
+        nvme_set_controller_may_still_write(key_a, true)
+        expect(nvme_controller_may_still_write(key_a)).to_equal(true)
+        expect(nvme_controller_may_still_write(key_b)).to_equal(false)
+        expect(nvme_may_still_write()).to_equal(true)
+        nvme_set_controller_may_still_write(key_a, false)
+        expect(nvme_controller_may_still_write(key_a)).to_equal(false)

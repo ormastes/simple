@@ -323,11 +323,39 @@ struct WinCapture {
     size_t tail_len;
     size_t tail_start;
     int raw_prefix;
+    int fail_on_overflow;
+    int overflowed;
 };
 
 #define WIN_CAPTURE_MARKER_MAX 96U
 
 static int win_capture_append(struct WinCapture* capture, const char* bytes, size_t len) {
+    if (capture->fail_on_overflow) {
+        if (UINT64_MAX - capture->total < len) capture->total = UINT64_MAX;
+        else capture->total += (uint64_t)len;
+        if (capture->total > (uint64_t)capture->limit) {
+            capture->overflowed = 1;
+            return 1;
+        }
+        size_t needed = capture->len + len + 1;
+        if (needed > capture->cap) {
+            size_t max_cap = capture->limit + 1;
+            size_t new_cap = capture->cap ? capture->cap : 4096;
+            while (new_cap < needed) {
+                if (new_cap > max_cap / 2) { new_cap = max_cap; break; }
+                new_cap *= 2;
+            }
+            if (new_cap > max_cap) new_cap = max_cap;
+            char* grown = (char*)realloc(capture->data, new_cap);
+            if (!grown) return 0;
+            capture->data = grown;
+            capture->cap = new_cap;
+        }
+        memcpy(capture->data + capture->len, bytes, len);
+        capture->len += len;
+        capture->data[capture->len] = '\0';
+        return 1;
+    }
     if (capture->raw_prefix) {
         size_t keep = capture->limit - capture->len;
         if (len > keep) len = keep;
@@ -383,7 +411,7 @@ static int win_capture_append(struct WinCapture* capture, const char* bytes, siz
 }
 
 static void win_capture_finish(struct WinCapture* capture) {
-    if (capture->raw_prefix) return;
+    if (capture->raw_prefix || capture->fail_on_overflow) return;
     if (capture->limit == SIZE_MAX || !capture->data) return;
     size_t head_limit = capture->limit / 2U + capture->limit % 2U;
     char* tail = capture->data + head_limit;
@@ -421,6 +449,7 @@ static int win_capture_drain(HANDLE pipe, struct WinCapture* capture, size_t bud
         }
         drained += (size_t)read_count;
         if (!win_capture_append(capture, bytes, (size_t)read_count)) return 0;
+        if (capture->overflowed) return 1;
         if (read_count == 0) return 1;
     }
 }
@@ -471,7 +500,7 @@ static int win_launch_admission_check_v1(int64_t expires_at_unix_ms) {
 static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_t cmd_len, SplArray* args,
                                          int64_t timeout_ms, int64_t max_output_bytes, int raw_bytes,
         const wchar_t* child_environment, int explicit_environment, int64_t* flags,
-        int64_t expires_at_unix_ms) {
+        int64_t expires_at_unix_ms, int fail_on_overflow) {
     if(flags)*flags=8; /* provider failure until the complete owner finishes */
     const char* failure = NULL;
     const char** child_args = NULL;
@@ -496,6 +525,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     int assigned_to_job = 0;
     int process_done = 0;
     int timed_out = 0;
+    int overflow = 0;
     int usercode_may_run = 0;
     int64_t admission_outcome = 0;
     int64_t code = -1;
@@ -514,6 +544,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     stdout_capture.limit = max_output_bytes < 0 ? SIZE_MAX : (size_t)max_output_bytes;
     stderr_capture.limit = stdout_capture.limit;
     stdout_capture.raw_prefix = stderr_capture.raw_prefix = raw_bytes;
+    stdout_capture.fail_on_overflow = stderr_capture.fail_on_overflow = fail_on_overflow;
     cmd_c = (char*)malloc((size_t)cmd_len + 1);
     if (!cmd_c) return process_capture_result("", 0, raw_bytes ? "" : "process spawn failed", raw_bytes ? 0 : 20, -1, 0, timeout_ms, raw_bytes, max_output_bytes);
     memcpy(cmd_c, cmd, (size_t)cmd_len);
@@ -646,6 +677,11 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             failure = "process capture failed";
             break;
         }
+        if (fail_on_overflow && (stdout_capture.overflowed || stderr_capture.overflowed)) {
+            overflow = 1;
+            failure = "process output is larger than the limit";
+            break;
+        }
 
         DWORD wait_result = WaitForSingleObject(process.hProcess, 0);
         if (wait_result == WAIT_FAILED) {
@@ -713,8 +749,14 @@ finish:
     win_close_handle(&stdout_write);
     win_close_handle(&stderr_write);
     win_close_handle(&null_input);
-    if (stdout_read) (void)win_capture_drain(stdout_read, &stdout_capture, 1048576);
-    if (stderr_read) (void)win_capture_drain(stderr_read, &stderr_capture, 1048576);
+    if (!overflow) {
+        if (stdout_read) (void)win_capture_drain(stdout_read, &stdout_capture, 1048576);
+        if (stderr_read) (void)win_capture_drain(stderr_read, &stderr_capture, 1048576);
+        if (fail_on_overflow && (stdout_capture.overflowed || stderr_capture.overflowed)) {
+            overflow = 1;
+            failure = "process output is larger than the limit";
+        }
+    }
     win_capture_finish(&stdout_capture);
     win_capture_finish(&stderr_capture);
 
@@ -726,12 +768,14 @@ finish:
             *flags = admission_outcome == 32 ? 32 : 8 | 64;
         }
     }
+    const char* result_out = overflow ? "" : stdout_capture.data;
+    size_t result_out_len = overflow ? 0 : stdout_capture.len;
     const char* result_error = failure ? failure : stderr_capture.data;
     SplArray* result = raw_bytes
-        ? process_capture_result(stdout_capture.data, stdout_capture.len, stderr_capture.data,
+        ? process_capture_result(result_out, result_out_len, stderr_capture.data,
             stderr_capture.len, failure ? -1 : code,
             0, timeout_ms, 1, max_output_bytes)
-        : process_capture_result(stdout_capture.data, stdout_capture.len,
+        : process_capture_result(result_out, result_out_len,
             result_error, failure ? strlen(failure) : stderr_capture.len,
             failure ? -1 : code, timed_out, timeout_ms, 0, -1);
     win_close_handle(&stdout_read);
@@ -754,7 +798,13 @@ finish:
 static SplArray* win_process_run_capture(const char* cmd,uint64_t cmd_len,SplArray* args,
         int64_t timeout_ms,int64_t max_output_bytes,int raw_bytes) {
     return win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,
-        max_output_bytes,raw_bytes,NULL,0,NULL,0);
+        max_output_bytes,raw_bytes,NULL,0,NULL,0,0);
+}
+
+SplArray* rt_process_run_win_limited(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t max_output_bytes) {
+    return win_process_run_capture_environment_v1(cmd, cmd_len, args, 0,
+        max_output_bytes, 0, NULL, 0, NULL, 0, 1);
 }
 
 /* Borrow immutable UTF8 assignments only while making a private UTF16 block. */
@@ -803,7 +853,7 @@ int64_t* rt_process_run_bounded_environment_tuple_v1(const char* cmd,uint64_t cm
     }
     copied=win_child_env_array_v1(environment,mode,&error);
     if(!copied)goto rejected;
-    result=win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,max_output_bytes,0,copied,1,&flags,0);
+    result=win_process_run_capture_environment_v1(cmd,cmd_len,args,timeout_ms,max_output_bytes,0,copied,1,&flags,0,0);
     free(copied);
     if(!result)return block;
     block[0]=rt_array_get(result,0);block[1]=rt_array_get(result,1);
@@ -842,7 +892,7 @@ int64_t* rt_process_run_bounded_admitted_tuple_v1(const char* cmd, uint64_t cmd_
     } else if (environment && rt_array_len(environment) != 0) return block;
     int64_t flags = 8 | 64;
     SplArray* result = win_process_run_capture_environment_v1(cmd, cmd_len, args,
-        timeout_ms, max_output_bytes, 0, copied, mode == 1, &flags, expires_at_unix_ms);
+        timeout_ms, max_output_bytes, 0, copied, mode == 1, &flags, expires_at_unix_ms, 0);
     free(copied);
     if (!result) { block[3] = 8; return block; }
     block[0] = rt_array_get(result, 0); block[1] = rt_array_get(result, 1);
@@ -861,7 +911,7 @@ int64_t* rt_process_run_bounded_observed_tuple_v1(const char* cmd, uint64_t cmd_
             timeout_ms <= 0 || max_output_bytes <= 0 || max_output_bytes > 16777216) return block;
     int64_t flags = 8;
     SplArray* result = win_process_run_capture_environment_v1(cmd, cmd_len, args,
-        timeout_ms, max_output_bytes, 0, NULL, 0, &flags, 0);
+        timeout_ms, max_output_bytes, 0, NULL, 0, &flags, 0, 0);
     if (!result) { block[3] = 8; return block; }
     block[0] = rt_array_get(result, 0); block[1] = rt_array_get(result, 1);
     block[2] = rt_value_as_int(rt_array_get(result, 2)); block[3] = flags;

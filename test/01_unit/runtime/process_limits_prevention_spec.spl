@@ -1,0 +1,50 @@
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for process_run_reads_child_output_without_limit_2026-12-23.
+
+Verifies that:
+1. Bounded child output capture enforces byte limits in the live runtime.
+2. Both POSIX and Windows C runtime rt_process_run paths enforce
+   RT_PROCESS_RUN_OUTPUT_LIMIT (no unbounded -1 capture cap on Windows).
+3. Both Rust runtime (env_process.rs) and Rust interpreter (system.rs)
+   rt_process_run paths enforce RT_PROCESS_RUN_OUTPUT_LIMIT via
+   finish_child_output_with_limit and return the canonical overflow message.
+4. Server entrypoints (MCP, UI web) do not call unbounded process_run(.
+"""
+use std.spec.*
+use std.io_runtime.{read_file}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "process_run output limit prevention invariants":
+    it "caps runaway child output via process_run_bounded without stopping the caller":
+        val (out, _err, code) = process_run_bounded("sh", ["-c", "head -c 20000 /dev/zero | tr '\\0' x"], 10000, 1024)
+        expect(code).to_equal(0)
+        expect(out.byte_len() < 4096).to_equal(true)
+        expect(out).to_contain("output truncated")
+
+    it "enforces RT_PROCESS_RUN_OUTPUT_LIMIT on both POSIX and Windows C runtime paths":
+        val native_c = read_file("src/runtime/runtime_native.c")
+        expect(native_c).to_contain("#define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)")
+        expect(native_c).to_contain("rt_process_run_win_limited(cmd, cmd_len, args, (int64_t)RT_PROCESS_RUN_OUTPUT_LIMIT)")
+        expect(native_c.contains("return rt_process_run_bounded(cmd, cmd_len, args, 0, -1);")).to_equal(false)
+
+        val proc_c = read_file("src/runtime/runtime_process.c")
+        expect(proc_c).to_contain("rt_process_run_win_limited(")
+        expect(proc_c).to_contain("fail_on_overflow")
+        expect(proc_c).to_contain("process output is larger than the limit")
+
+    it "enforces RT_PROCESS_RUN_OUTPUT_LIMIT in Rust runtime and interpreter rt_process_run":
+        val rust_env = read_file("src/compiler_rust/runtime/src/value/sffi/env_process.rs")
+        expect(rust_env).to_contain("const RT_PROCESS_RUN_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;")
+        expect(rust_env).to_contain("finish_child_output_with_limit(child, RT_PROCESS_RUN_OUTPUT_LIMIT)")
+        expect(rust_env).to_contain("process output is larger than the limit")
+
+        val interp_sys = read_file("src/compiler_rust/compiler/src/interpreter_extern/system.rs")
+        expect(interp_sys).to_contain("const RT_PROCESS_RUN_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;")
+        expect(interp_sys).to_contain("finish_child_output_with_limit(child, RT_PROCESS_RUN_OUTPUT_LIMIT)")
+        expect(interp_sys).to_contain("process output is larger than the limit")
+
+    it "keeps server entrypoints free of unbounded process_run calls":
+        val ui_web = read_file("src/app/ui.web/server.spl")
+        expect(ui_web.contains("process_run(")).to_equal(false)
+        val mcp_main = read_file("src/app/mcp/nogc_async_mut/main.spl")
+        expect(mcp_main.contains("= process_run(")).to_equal(false)

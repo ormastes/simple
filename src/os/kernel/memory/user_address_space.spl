@@ -37,6 +37,7 @@ val ARM64_HOST_USER_AS_ROOT_BASE: u64 = 0x7F0000000000
 var g_arm64_host_user_as_next_root: u64 = 0x7F0000000000
 var g_arm64_host_frame_next: u64 = 0u64
 var g_arm64_host_frame_end: u64 = 0u64
+var g_arm64_user_frames_from_boot: bool = false
 val ARM64_HOST_FRAME_POOL_PAGES: i64 = 64
 
 @when(not baremetal):
@@ -122,6 +123,7 @@ fn alloc_user_page_frame() -> PageFrame?:
     val phys = rt_arm64_user_frame_alloc()
     if phys == 0:
         return nil
+    g_arm64_user_frames_from_boot = true
     PageFrame(pfn: phys / 4096)
 
 @cfg(arm32)
@@ -255,8 +257,17 @@ pub fn destroy_ended_user_address_space(space: AddressSpace):
 
 @cfg(arm64)
 pub fn free_user_page_frame(frame: PageFrame):
-    # Such a frame may come from the boot file's pool, which takes nothing back.
-    val _frame = frame
+    # Return PMM-allocated frames; skip boot-file pool frames and host stub pool frames.
+    if g_arm64_user_frames_from_boot:
+        return
+    if pmm_total_pages() == 0:
+        return
+    val phys = frame.pfn * 4096u64
+    if g_arm64_host_frame_end != 0u64:
+        val pool_start = g_arm64_host_frame_end - (ARM64_HOST_FRAME_POOL_PAGES as u64) * 4096u64
+        if phys >= pool_start and phys < g_arm64_host_frame_end:
+            return
+    pmm_free_page(frame)
 
 @cfg(not(arm64))
 pub fn free_user_page_frame(frame: PageFrame):

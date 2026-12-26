@@ -1,6 +1,6 @@
 # `simple lsp` compiles the language server from source on every start
 
-- Status: OPEN
+- Status: verification_pending
 - Severity: P2
 - Owner: `src/app/io/_CliCommands/run_commands.spl` (`cli_run_lsp`), release packaging
 
@@ -43,7 +43,34 @@ imports helps too (PR #7874 did that for `query.spl`), but the measured rate was
 roughly one module a second in `phase=hir`, so trimming alone is unlikely to
 bring the start under 20 s.
 
-## Retest
+## Fix landed (2026-12-26)
 
-`ormastes/simple.nvim` PR #14: the job "Manifest, Plugin Syntax & SDK Version"
-must pass with the 20 s handshake limit unchanged.
+1. **CLI prebuilt binary dispatch (`src/app/io/_CliCommands/lsp_binary_dispatch.spl`, `src/app/io/_CliCommands/run_commands.spl`):**
+   `cli_run_lsp` now checks `SIMPLE_LSP_BIN` (via `app.io.env_ops.env_get`) and
+   prebuilt sibling binaries (`simple-lsp`, `simple_lsp_server`, with `.exe` on
+   Windows) beside the active `simple` executable (`cli_current_exe_path()`),
+   running the resolved server directly with inherited stdio
+   (`process_run_inherit`) before falling back to
+   `cli_run_file("src/app/lsp/main.spl", run_args, false, false)`.
+2. **Release / tools packaging (`scripts/release/`):**
+   - `scripts/release/cross-compile-platform-tools.shs` and
+     `scripts/release/publish-local-tools-rc.shs` build and package
+     `simple-lsp` (`src/app/lsp/main.spl`, `TOOL_KIND=lsp`) in both `core` and
+     `all` tool sets across all target platforms.
+   - `scripts/release/assemble-sdk-spk.shs` bundles `bin/simple-lsp[.exe]` (and
+     `simple_lsp_server[.exe]` if present) from `--tools-dir` / `--compiler-dir`
+     beside `bin/simple` in assembled `simple-sdk-*.spk` archives.
+   - `scripts/release/deploy-gh-rc-local.shs` harvests optional `simple-lsp`
+     (with `.sha256` sidecar) into `bin/release/<triple>/` when present in an RC.
+3. **Unit verification:**
+   `test/01_unit/app/io/cli_lsp_prebuilt_dispatch_spec.spl` covers
+   `SIMPLE_LSP_BIN` override, sibling binary priority, `.exe` suffix handling,
+   self/source rejection, inherited execution with argument/exit-code forwarding,
+   and source fallback.
+
+## Retest (`verification_pending`)
+
+Status remains `verification_pending` until a published RC / tools / SDK release
+ships the compiled `simple-lsp` binary and `ormastes/simple.nvim` PR #14 passes
+the job "Manifest, Plugin Syntax & SDK Version" with the 20 s handshake limit
+unchanged.

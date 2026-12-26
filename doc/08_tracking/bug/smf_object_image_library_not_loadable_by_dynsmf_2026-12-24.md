@@ -1,8 +1,8 @@
 # A library module compiled to SMF is not loadable by the dynsmf reader, before and after the object-image layout
 
-**Status:** OPEN (P2)
+**Status:** BLOCKED (P2)
 
-- Severity: P2, open (2026-12-24)
+- Severity: P2, blocked (2026-12-26)
 - File: `src/os/smf/smf_dynlib.spl:469`
 
 A module without main (pub fn three, pub fn four) compiled to .smf cannot be loaded as a library. This was so with the old code-only layout and is so with the object image. dynsmf_session.spl and packed_lib_builder.spl plan bin/simple compile <module> -o <file.smf> and expect a loadable library.

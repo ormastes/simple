@@ -4,24 +4,30 @@
 # can reuse queue submission and polling without importing hosted waits.
 
 use os.drivers.nvme.nvme_queue.{NvmeQueuePair}
+use os.drivers.nvme.nvme_wait.{NvmeWait}
 
 extern fn syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64
 
+val SYS_NOTIFICATION_POLL: u64 = 27
+
 impl NvmeQueuePair:
     me wait_completion_notify(notif_id: u64, limit_us: i64) -> bool:
-        """Wait for completion using notification-based sleep.
+        """Wait for completion using bounded notification polling.
 
-        First does a quick poll check. If the CQE is not ready, blocks on
-        the IRQ notification via syscall 26 (NotificationWait). After wakeup,
-        polls again to consume the CQE. Falls back to a limited spin-poll
-        to handle spurious wakeups or coalesced IRQs.
+        Syscall 26 (NotificationWait) has no timeout in the kernel and can
+        sleep forever if an IRQ never arrives. Poll completion and drain
+        any pending notification bits via syscall 27 (NotificationPoll)
+        under the NvmeWait deadline instead.
         """
         if self.poll_completion():
             return true
 
-        syscall(26, notif_id, 0, 0, 0, 0)
-
-        if self.poll_completion():
-            return true
-
-        self.wait_completion(limit_us)
+        var wait = NvmeWait.begin(limit_us)
+        var last_look = false
+        while not last_look:
+            last_look = wait.expired()
+            if notif_id != 0:
+                syscall(SYS_NOTIFICATION_POLL, notif_id, 0, 0, 0, 0)
+            if self.poll_completion():
+                return true
+        false
