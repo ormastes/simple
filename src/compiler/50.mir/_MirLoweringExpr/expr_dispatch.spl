@@ -2373,6 +2373,10 @@ impl MirLowering:
             fatal_bldr.emit_const(fatal_result, MirConstValue.Bool(false), MirType.bool())
             self.builder = fatal_bldr
             return fatal_result
+        val body_tag = "__body__" + layout_key
+        if not chain.contains(body_tag) and self.struct_eq_is_recursive_v1(layout_key, []):
+            val thunk_name = self.struct_eq_function_v1(layout_key)
+            return self.emit_enum_eq_call_bool_v1(thunk_name, left, right)
         val nil_word = self.lower_expr(HirExpr(kind: HirExprKind.NilLit,
             has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()))
         var gb = self.builder
@@ -2452,10 +2456,15 @@ impl MirLowering:
             var field_enum_eq_fn = ""
             if not compare_nested and (declared_field_is_enum or self.mir_layout_or_runtime_key_is_enum(nested_ownership) or self.mir_layout_or_runtime_key_is_enum(nested_layout)):
                 field_enum_eq_fn = self.enum_eq_function_for_field_v1(declared_field_enum_owner, declared_field_enum_type, nested_ownership, nested_layout)
-            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple, 6 = array
+            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple, 6 = array, 7 = optional, 8 = dict, 9 = result
             var field_mode = 0
             var declared_tuple_arity = 0
             var array_element: HirType? = None
+            var opt_inner: HirType? = None
+            var dict_key_type: HirType? = None
+            var dict_val_type: HirType? = None
+            var result_ok_type: HirType? = None
+            var result_err_type: HirType? = None
             var field_type = MirType.i64()
             if compare_nested:
                 field_mode = 3
@@ -2465,6 +2474,7 @@ impl MirLowering:
                 field_type = MirType.i64()
             elif fi < declared_field_types.len():
                 val declared = declared_field_types[fi]
+                val same_mod = self.layout_of_this_module_v1(layout_key)
                 match declared.kind:
                     case HirTypeKind.Str:
                         field_mode = 1
@@ -2473,7 +2483,7 @@ impl MirLowering:
                         field_mode = 2
                         field_type = self.lower_type(declared)
                     case HirTypeKind.Tuple(elements):
-                        if self.hir_type_is_plain_tuple_v1(declared):
+                        if self.hir_type_is_plain_tuple_v1(declared) or ((same_mod or mir_hir_type_is_symbol_free(declared)) and self.enum_eq_tuple_layout_known_v1(declared)):
                             declared_tuple_arity = elements.len()
                             field_mode = 5
                             field_type = self.lower_type(declared)
@@ -2482,6 +2492,34 @@ impl MirLowering:
                         if array_element.is_some():
                             field_mode = 6
                             field_type = self.lower_type(HirType(kind: HirTypeKind.Array(array_element.unwrap(), None), span: declared.span))
+                    case HirTypeKind.Optional(_):
+                        val rebound_opt = self.declared_field_type_in_current_table(layout_key, fi, declared)
+                        match rebound_opt.kind:
+                            case HirTypeKind.Optional(rebound_inner):
+                                var opt_named_rebound = false
+                                match rebound_inner.kind:
+                                    case HirTypeKind.Named(_, opt_args):
+                                        opt_named_rebound = opt_args.len() == 0 and self.struct_field_ownership_key_at(layout_key, fi) != ""
+                                    case _: ()
+                                val opt_inner_safe = same_mod or mir_hir_type_is_symbol_free(rebound_inner) or opt_named_rebound
+                                if opt_inner_safe and self.element_needs_typed_eq_v1(rebound_inner) and self.enum_eq_tuple_layout_known_v1(rebound_inner):
+                                    opt_inner = Some(rebound_inner)
+                                    field_mode = 7
+                                    field_type = MirType.i64()
+                            case _: ()
+                    case HirTypeKind.Dict(key_t, val_t):
+                        if same_mod or mir_hir_type_is_symbol_free(declared):
+                            dict_key_type = Some(key_t)
+                            dict_val_type = Some(val_t)
+                            field_mode = 8
+                            field_type = MirType.i64()
+                    case HirTypeKind.Result(ok_t, err_t):
+                        val res_safe = same_mod or (mir_hir_type_is_symbol_free(ok_t) and mir_hir_type_is_symbol_free(err_t))
+                        if res_safe and self.element_needs_typed_eq_v1(declared):
+                            result_ok_type = Some(ok_t)
+                            result_err_type = Some(err_t)
+                            field_mode = 9
+                            field_type = MirType.i64()
                     case _: ()
             elif fi < repr_names.len() and repr_names[fi] == "str":
                 field_mode = 1
@@ -2515,6 +2553,12 @@ impl MirLowering:
                 field_equal = self.lower_tuple_eq_v1(left_field, right_field, None, None, declared_tuple_arity, false, Span.empty())
             elif field_mode == 6:
                 field_equal = self.lower_typed_array_eq_v1(left_field, right_field, array_element.unwrap(), false)
+            elif field_mode == 7:
+                field_equal = self.lower_optional_eq_v1(left_field, right_field, opt_inner.unwrap(), false, declared_field_types[fi].span)
+            elif field_mode == 8:
+                field_equal = self.lower_typed_dict_eq_v1(left_field, right_field, dict_key_type.unwrap(), dict_val_type.unwrap(), false)
+            elif field_mode == 9:
+                field_equal = self.lower_result_eq_v1(left_field, right_field, result_ok_type.unwrap(), result_err_type.unwrap(), false)
             elif field_mode == 2:
                 var sb = self.builder
                 field_equal = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_field), mir_operand_copy(right_field), MirType.bool())
