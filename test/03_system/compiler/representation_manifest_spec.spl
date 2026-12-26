@@ -84,7 +84,7 @@ fn compile_representation_fixture_v1(source: text, path: text,
 
 fn lower_representation_fixture_v1(source: text, path: text,
         module_name: text) -> HirModule:
-    val parsed = parse_full_frontend(source, path, module_name, Logger(level: 0))
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
     var lowering = HirLowering.with_filename(path)
     var module: HirModule = lowering.lower_module(parsed)
     expect(lowering.errors.len()).to_equal(0)
@@ -97,7 +97,7 @@ fn lower_representation_fixture_v1(source: text, path: text,
     module
 
 fn lower_plain_fixture_v1(source: text, path: text, module_name: text) -> HirModule:
-    val parsed = parse_full_frontend(source, path, module_name, Logger(level: 0))
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
     var lowering = HirLowering.with_filename(path)
     val module: HirModule = lowering.lower_module(parsed)
     expect(lowering.errors.len()).to_equal(0)
@@ -481,15 +481,20 @@ describe "A5 system source-to-consumer ownership" :
         defer restore_env_value("SIMPLE_STAGE3_STREAMING_SURFACES", previous_streaming)
         val previous_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY")
         defer restore_env_value("SIMPLE_NATIVE_BUILD_ENTRY", previous_entry)
+        val previous_mcdc = env_get("SIMPLE_MCDC_MODE")
+        defer restore_env_value("SIMPLE_MCDC_MODE", previous_mcdc)
         val valid_path = root + "/entry_valid.spl"
         val invalid_path = root + "/entry_invalid.spl"
         val streaming_path = root + "/entry_streaming_invalid.spl"
         defer cleanup_entry_sources(root)
         expect(rt_dir_create_all(root)).to_equal(true)
+        val valid_source = "@representation_boundary(kind: \"layout\", reason: \"Encode a fixed device word\", reviewers: [\"platform-owner\"], capabilities: [])\n" +
+            "fn encode_device_word() -> i64:\n    val raw = 1\n    raw\n"
         val invalid_source = "@representation_boundary(kind: \"layout\", reason: \"word\", reviewers: [], capabilities: [])\n" +
-            "fn encode_device_word():\n    val raw = 6\n    raw\n"
+            "fn encode_device_word() -> i64:\n    val raw = 6\n    raw\n"
         expect(env_set("SIMPLE_SAFETY_PROFILE", "critical")).to_equal(true)
-        write_file(valid_path, system_boundary_v1())
+        expect(env_set("SIMPLE_MCDC_MODE", "off")).to_equal(true)
+        write_file(valid_path, valid_source)
         write_file(invalid_path, invalid_source)
         write_file(streaming_path, invalid_source)
         val valid_result = compile_file_with_representation_project_v1(
@@ -501,6 +506,7 @@ describe "A5 system source-to-consumer ownership" :
         val streaming_result = compile_file_with_representation_project_v1(
             streaming_path, REPRESENTATION_PROJECT_PATH, REPRESENTATION_PROJECT_SOURCE,
             CompileMode.Aot)
+        expect(valid_result.get_errors().join("\n")).to_equal("")
         expect(valid_result.is_success()).to_equal(true)
         expect(invalid_result.is_success()).to_equal(false)
         expect(invalid_result.get_errors().join("\n")).to_contain("E-MC-REP-001")
