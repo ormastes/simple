@@ -6,6 +6,7 @@ use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_api_interpret.{
     SmfCachedOutcomeV1,
     smf_cached_classify_outcome_v1,
+    smf_cached_classify_typed_outcome_v1,
     smf_cached_result_falls_back_v1
 }
 use compiler.interp.execution.jit_cache_witness_v1.{
@@ -84,6 +85,7 @@ describe "SmfCachedOutcomeV1 pre-entry vs post-entry classification":
             parser_calls: 0,
             lowering_calls: 0,
             codegen_calls: 0,
+            init_calls: 0,
             entry_calls: 0,
             entry_returned: false,
             fallback: true,
@@ -104,9 +106,73 @@ describe "SmfCachedOutcomeV1 pre-entry vs post-entry classification":
             parser_calls: 0,
             lowering_calls: 0,
             codegen_calls: 0,
+            init_calls: 0,
             entry_calls: 1,
             entry_returned: false,
             fallback: true,
             failure_phase: ExecutionFailurePhaseV1.PostEntry
         )
         expect(execution_cache_receipt_validate_v1(post_receipt, false).is_err()).to_equal(true)
+
+        step("Init calls before entry also forbid fallback (T13)")
+        val init_receipt = ExecutionCacheReceiptV1(
+            requested: "native",
+            actual: "interpreter",
+            artifact: "build/smf/demo.smf",
+            tier: "interpreter",
+            source_authority: "pinned_manifest",
+            source_bytes_hashed: 64,
+            dependency_replay: "fresh",
+            payload_verified: true,
+            parser_calls: 0,
+            lowering_calls: 0,
+            codegen_calls: 0,
+            init_calls: 1,
+            entry_calls: 0,
+            entry_returned: false,
+            fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(init_receipt, false).is_err()).to_equal(true)
+
+    it "classifies typed outcomes without parsing strings on PostEntry or None":
+        val prefixed_err = CompileResult.RuntimeError("SMF execution failed: user printed prefix")
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.PostEntry, prefixed_err):
+            case SmfCachedOutcomeV1.ProgramOutcome(inner):
+                match inner:
+                    case CompileResult.RuntimeError(msg):
+                        expect(msg).to_equal("SMF execution failed: user printed prefix")
+                    case _:
+                        expect("expected inner RuntimeError").to_equal("")
+            case _:
+                expect("expected ProgramOutcome on PostEntry").to_equal("")
+
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.None, prefixed_err):
+            case SmfCachedOutcomeV1.ProgramOutcome(_):
+                expect(prefixed_err.is_success()).to_equal(false)
+            case _:
+                expect("expected ProgramOutcome on None").to_equal("")
+
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.PreEntry, CompileResult.RuntimeError("load failed")):
+            case SmfCachedOutcomeV1.PreEntryMiss(reason):
+                expect(reason).to_equal("load failed")
+            case _:
+                expect("expected PreEntryMiss on PreEntry RuntimeError").to_equal("")
+
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.PreEntry, CompileResult.CodegenError("no lane")):
+            case SmfCachedOutcomeV1.PreEntryRefused(reason):
+                expect(reason).to_equal("no lane")
+            case _:
+                expect("expected PreEntryRefused on PreEntry CodegenError").to_equal("")
+
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.PreEntry, CompileResult.ParseError(["bad token"])):
+            case SmfCachedOutcomeV1.PreEntryMiss(reason):
+                expect(reason).to_equal("bad token")
+            case _:
+                expect("expected PreEntryMiss on PreEntry ParseError").to_equal("")
+
+        match smf_cached_classify_typed_outcome_v1(ExecutionFailurePhaseV1.PreEntry, CompileResult.Success(Some("7"))):
+            case SmfCachedOutcomeV1.ProgramOutcome(inner):
+                expect(inner.is_success()).to_equal(true)
+            case _:
+                expect("expected ProgramOutcome on Success").to_equal("")
