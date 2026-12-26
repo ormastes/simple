@@ -1,6 +1,6 @@
 # The four new themes leave the window manager's own surfaces without styling
 
-- **Status:** closed (P2, fixed 2026-12-26)
+- **Status:** closed (P2, fixed 2026-12-26 at `f3f6547376744bb217546883059daef055b12360`)
 - **Known since:** 2026-12-22, listed under "Still weak" in `doc/05_design/theme_pro_four_config.md` (615 classes, in
   `theme_pro_four_config_wm_legacy_only_classes.txt`) and left to the window manager lane. It had no bug row.
 - **Measured again:** 2026-12-25 at `434c1cd960`, while following up the red `web_wm_modern_shell_spec`
@@ -51,7 +51,7 @@ still requires the compatibility sheet's content for `glass_dark`. Both cannot p
    4-theme quality assertions) and added a package-variable WM shell coverage prevention check in
    `test/01_unit/app/ui/web_theme_css_authority_spec.spl`.
 
-### Verification (Linux x86_64, bootstrap seed interpreter, no browser)
+### Verification (Linux x86_64, rust_seed interpreter, `source_sha=f3f6547376744bb217546883059daef055b12360`, no browser)
 - `test/01_unit/app/ui/web_wm_modern_shell_spec.spl`: 5/5 passed
 - `test/01_unit/app/ui/web_theme_css_authority_spec.spl`: 8/8 passed
 - `test/01_unit/app/ui_web/html_css_theme_authority_spec.spl`: 6/6 passed
@@ -61,3 +61,4 @@ still requires the compatibility sheet's content for `glass_dark`. Both cannot p
 - `test/01_unit/app/ui/ui_web_shared_wm_multiconn_spec.spl`: 5/5 passed
 - `test/03_system/app/ui/feature/liquid_glass_theme_spec.spl`: 4/4 passed
 - `close_evidence`: `reproducer=test/01_unit/app/ui/web_wm_modern_shell_spec.spl` `prevention=test/01_unit/app/ui/web_theme_css_authority_spec.spl`
+- Tracking v2 §9 tables (`bug_classification`, `bug_acceptance`, `bug_acceptance_receipts`, `bug_disposition`, `bug_closure`) recorded in `doc/08_tracking/bug/db/wm_page_shell_unstyled_under_package_sheet_2026-12-25.sdn` with `source_sha=f3f6547376744bb217546883059daef055b12360`.
