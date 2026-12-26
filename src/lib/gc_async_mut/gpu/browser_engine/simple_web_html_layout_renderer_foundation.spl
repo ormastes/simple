@@ -2370,13 +2370,13 @@ fn gradient_layer_list_apply_longhands(raw: text, size_list: text, position_list
     val sizes = if size_list.trim() == "": [] else: split_top_level_commas_paren_aware(size_list.trim())
     val positions = if position_list.trim() == "": [] else: split_top_level_commas_paren_aware(position_list.trim())
     val repeats = if repeat_list.trim() == "": [] else: split_top_level_commas_paren_aware(repeat_list.trim())
-    # One tail-less layer that does not repeat stays on the typed
-    # single-gradient path: it already places one sized tile, with Chrome's
-    # ordered dither, which the layer path does not carry.
-    if entries.len() == 1 and gradient_layer_split(entries[0])[1].trim() == "" and repeats.len() > 0:
-        val rx_ry = background_repeat_spec(repeats[0].trim())
-        if rx_ry.len() == 2 and rx_ry[0] == 0 and rx_ry[1] == 0:
-            return ""
+    # One layer is not a special case: with a size or position of its own it
+    # takes the layer path like a list (a stripe, a hairline). It used to stay
+    # on the typed single-gradient projection when it did not repeat; the CPU
+    # lane paints that projection over the whole box, and a gradient with a
+    # translucent stop has no such projection, so nothing was painted. A layer
+    # that keeps the default geometry is still left to the typed projection
+    # (`any_change` below stays false and "" is returned).
     var out: [text] = []
     var any_change = false
     var i = 0
@@ -2403,6 +2403,67 @@ fn gradient_layer_list_apply_longhands(raw: text, size_list: text, position_list
     val color = gradient_layer_list_color_text(raw)
     if color != "" and split_top_level_commas_paren_aware(raw.trim()).len() > entries.len():
         out.push(color.trim())
+    _bg_join(out, ", ")
+
+# True for one top-level token of a background layer that is a colour: a hex
+# colour, a colour function, `transparent`, or a colour name. Position, size
+# and repeat keywords and lengths are not.
+fn _gradient_layer_token_is_color(tok: text) -> bool:
+    val lower = tok.trim().lower()
+    if lower == "":
+        return false
+    if lower == "transparent":
+        return true
+    if text_starts_with_portable(lower, "#") or text_starts_with_portable(lower, "rgb(") or text_starts_with_portable(lower, "rgba(") or text_starts_with_portable(lower, "hsl(") or text_starts_with_portable(lower, "hsla("):
+        return true
+    if lower.contains("(") or lower.contains("/") or "0123456789.-+".contains(lower.substring(0, 1)):
+        return false
+    if (lower == "left" or lower == "right" or lower == "top" or lower == "bottom" or lower == "center" or
+            lower == "auto" or lower == "cover" or lower == "contain" or lower == "scroll" or lower == "fixed" or lower == "local" or
+            lower == "repeat" or lower == "no-repeat" or lower == "repeat-x" or lower == "repeat-y" or lower == "space" or lower == "round"):
+        return false
+    parse_color(lower) != 0u32
+
+# A background list whose final layer names the background colour inside the
+# layer, before or after the image (`#eef linear-gradient(...) 20px 5px /
+# 50px 10px no-repeat`, CSS Backgrounds 3 section 2.10), rewritten to the form
+# the layer readers take: the colour as its own last entry. "" when the final
+# layer is not one gradient function with a readable tail and one colour at
+# its start or end; such a list stays as authored.
+fn gradient_final_layer_color_split(raw: text) -> text:
+    val parts = split_top_level_commas_paren_aware(raw.trim())
+    if parts.len() == 0:
+        return ""
+    val toks = _decl_top_level_tokens(parts[parts.len() - 1])
+    if toks.len() < 2:
+        return ""
+    var first = 0
+    var last = toks.len() - 1
+    var color = ""
+    if _gradient_layer_token_is_color(toks[0]):
+        color = toks[0]
+        first = 1
+    elif _gradient_layer_token_is_color(toks[last]):
+        color = toks[last]
+        last = last - 1
+    if color == "":
+        return ""
+    var rest: [text] = []
+    var i = first
+    while i <= last:  # cpu-lane-loop-ok: the tokens of one background layer
+        rest.push(toks[i])
+        i = i + 1
+    val layer = _bg_join(rest, " ")
+    val split = gradient_layer_split(layer)
+    if split.len() != 2 or parse_gradient_stops(split[0]).len() < 2 or gradient_layer_tail_parts(split[1]).len() == 0:
+        return ""
+    var out: [text] = []
+    var k = 0
+    while k < parts.len() - 1:  # cpu-lane-loop-ok: the layers of one background list
+        out.push(parts[k].trim())
+        k = k + 1
+    out.push(layer)
+    out.push(color)
     _bg_join(out, ", ")
 
 # Linear-gradient angle in CSS degrees (0 = to top, 90 = to right, 180 (the
