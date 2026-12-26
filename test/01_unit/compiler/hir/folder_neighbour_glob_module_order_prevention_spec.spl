@@ -1,0 +1,225 @@
+# Purpose and audience: executable prevention evidence for self-hosted compiler
+# engineers that `use m.*`, `use m`, `use lazy m`, and `use facade.*` in the
+# same directory bind `m`'s private helper deterministically in both module load
+# orders and under SIMPLE_STRICT_PRIVATE_IMPORTS=1, while braced imports keep
+# their warning/strict-error behavior and public/extern/exported sibling
+# callables remain visible.
+# Bug: selfhost_folder_neighbour_private_helper_bound_without_import_2026-12-24
+# Fixture: test/fixtures/repro/vpclean_r2p/same_dir/
+#
+# Harness note: run WITHOUT SIMPLE_BOOTSTRAP=1.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val PREV_ITF_SRC =
+    "fn _find_mark(s: text, target: text) -> i64:\n    -7\n" +
+    "pub fn itf_ok() -> i64:\n    _find_mark(\"a\", \"a\")\n"
+
+val PREV_OUTLINE_SRC =
+    "fn _find_mark(s: text, target: text) -> i64:\n    s.index_of(target) ?? -1\n" +
+    "pub fn outline_ok() -> bool:\n    _find_mark(\"a(\", \"(\") == 1\n"
+
+val PREV_EXTRA_SRC =
+    "fn _find_mark(s: text, target: text) -> i64:\n    -99\n" +
+    "pub fn extra_ok() -> i64:\n    0\n"
+
+val PREV_FACADE_SRC =
+    "export use vp.same_dir.outline.*\n"
+
+fn lower_same_dir_order(
+    consumer_name: text,
+    consumer_path: text,
+    consumer_src: text,
+    itf_first: bool,
+    strict: bool,
+    include_facade: bool,
+    include_extra_first: bool
+) -> [text]:
+    val log = Logger(level: 0)
+    val itf_name = "vp.same_dir.itf"
+    val outline_name = "vp.same_dir.outline"
+    val extra_name = "vp.same_dir.extra"
+    val facade_name = "vp.same_dir.facade"
+    val itf_mod = parse_full_frontend(PREV_ITF_SRC, itf_name, itf_name, log)
+    val outline_mod = parse_full_frontend(PREV_OUTLINE_SRC, outline_name, outline_name, log)
+    val consumer_mod = parse_full_frontend(consumer_src, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    if include_extra_first:
+        val extra_mod = parse_full_frontend(PREV_EXTRA_SRC, extra_name, extra_name, log)
+        modules[extra_name] = extra_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/extra.spl", content: PREV_EXTRA_SRC, module_name: extra_name))
+    if itf_first:
+        modules[itf_name] = itf_mod
+        modules[outline_name] = outline_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/itf.spl", content: PREV_ITF_SRC, module_name: itf_name))
+        sources = sources.push(SourceFile(path: "vp/same_dir/outline.spl", content: PREV_OUTLINE_SRC, module_name: outline_name))
+    else:
+        modules[outline_name] = outline_mod
+        modules[itf_name] = itf_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/outline.spl", content: PREV_OUTLINE_SRC, module_name: outline_name))
+        sources = sources.push(SourceFile(path: "vp/same_dir/itf.spl", content: PREV_ITF_SRC, module_name: itf_name))
+    if include_facade:
+        val facade_mod = parse_full_frontend(PREV_FACADE_SRC, facade_name, facade_name, log)
+        modules[facade_name] = facade_mod
+        sources = sources.push(SourceFile(path: "vp/same_dir/facade.spl", content: PREV_FACADE_SRC, module_name: facade_name))
+    modules[consumer_name] = consumer_mod
+    sources = sources.push(SourceFile(path: consumer_path, content: consumer_src, module_name: consumer_name))
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, sources):
+        case Ok(value): surfaces = value
+        case Err(_): expect(false).to_equal(true)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", if strict: "1" else: "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer_mod)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var errs = ""
+    for err in lowering.errors:
+        if errs != "":
+            errs = errs + "\n"
+        errs = errs + err.message
+    val diags = lowering.diagnostic_messages.join("\n")
+    val sym = lowering.symbols.lookup_or_invalid("_find_mark")
+    val owner = if sym.is_valid(): lowering.symbols.symbol_defining_module_scalar_raw(sym.id) else: ""
+    [errs, owner, diags]
+
+val M_GLOB_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.outline.*\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_MODULE_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.outline\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_LAZY_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use lazy vp.same_dir.outline\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_FACADE_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.facade.*\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+val M_IMPORT_SRC =
+    "use vp.same_dir.itf.\{itf_ok\}\n" +
+    "use vp.same_dir.outline.\{outline_ok, _find_mark\}\n" +
+    "fn main() -> i64:\n    val pos = _find_mark(\"fn x(\", \"(\")\n    val ok = outline_ok()\n    val v = itf_ok()\n    if ok: pos + v else: v\n"
+
+describe "same_dir glob/module/lazy binding independent of load order (prevention)":
+    it "binds outline._find_mark for use outline.* in both load orders and with strict=1":
+        step("given same_dir m_glob with itf or outline loaded first and default or strict=1 then _find_mark binds to vp.same_dir.outline with zero errors")
+        val r1 = lower_same_dir_order("vp.same_dir.m_glob", "vp/same_dir/m_glob.spl", M_GLOB_SRC, true, false, false, false)
+        expect(r1[0]).to_equal("")
+        expect(r1[1]).to_equal("vp.same_dir.outline")
+        val r2 = lower_same_dir_order("vp.same_dir.m_glob", "vp/same_dir/m_glob.spl", M_GLOB_SRC, false, false, false, false)
+        expect(r2[0]).to_equal("")
+        expect(r2[1]).to_equal("vp.same_dir.outline")
+        val r3 = lower_same_dir_order("vp.same_dir.m_glob", "vp/same_dir/m_glob.spl", M_GLOB_SRC, true, true, false, false)
+        expect(r3[0]).to_equal("")
+        expect(r3[1]).to_equal("vp.same_dir.outline")
+        val r4 = lower_same_dir_order("vp.same_dir.m_glob", "vp/same_dir/m_glob.spl", M_GLOB_SRC, false, true, false, false)
+        expect(r4[0]).to_equal("")
+        expect(r4[1]).to_equal("vp.same_dir.outline")
+        val r_extra = lower_same_dir_order("vp.same_dir.m_glob", "vp/same_dir/m_glob.spl", M_GLOB_SRC, true, true, false, true)
+        expect(r_extra[0]).to_equal("")
+        expect(r_extra[1]).to_equal("vp.same_dir.outline")
+
+    it "binds outline._find_mark for use outline in both load orders and with strict=1":
+        step("given same_dir m_module with itf or outline loaded first and default or strict=1 then _find_mark binds to vp.same_dir.outline with zero errors")
+        val r1 = lower_same_dir_order("vp.same_dir.m_module", "vp/same_dir/m_module.spl", M_MODULE_SRC, true, false, false, false)
+        expect(r1[0]).to_equal("")
+        expect(r1[1]).to_equal("vp.same_dir.outline")
+        val r2 = lower_same_dir_order("vp.same_dir.m_module", "vp/same_dir/m_module.spl", M_MODULE_SRC, false, false, false, false)
+        expect(r2[0]).to_equal("")
+        expect(r2[1]).to_equal("vp.same_dir.outline")
+        val r3 = lower_same_dir_order("vp.same_dir.m_module", "vp/same_dir/m_module.spl", M_MODULE_SRC, true, true, false, false)
+        expect(r3[0]).to_equal("")
+        expect(r3[1]).to_equal("vp.same_dir.outline")
+        val r4 = lower_same_dir_order("vp.same_dir.m_module", "vp/same_dir/m_module.spl", M_MODULE_SRC, false, true, false, false)
+        expect(r4[0]).to_equal("")
+        expect(r4[1]).to_equal("vp.same_dir.outline")
+
+    it "binds outline._find_mark for use lazy outline in both load orders and with strict=1":
+        step("given same_dir m_lazy with itf or outline loaded first and default or strict=1 then _find_mark binds to vp.same_dir.outline with zero errors")
+        val r1 = lower_same_dir_order("vp.same_dir.m_lazy", "vp/same_dir/m_lazy.spl", M_LAZY_SRC, true, false, false, false)
+        expect(r1[0]).to_equal("")
+        expect(r1[1]).to_equal("vp.same_dir.outline")
+        val r2 = lower_same_dir_order("vp.same_dir.m_lazy", "vp/same_dir/m_lazy.spl", M_LAZY_SRC, false, false, false, false)
+        expect(r2[0]).to_equal("")
+        expect(r2[1]).to_equal("vp.same_dir.outline")
+        val r3 = lower_same_dir_order("vp.same_dir.m_lazy", "vp/same_dir/m_lazy.spl", M_LAZY_SRC, true, true, false, false)
+        expect(r3[0]).to_equal("")
+        expect(r3[1]).to_equal("vp.same_dir.outline")
+        val r4 = lower_same_dir_order("vp.same_dir.m_lazy", "vp/same_dir/m_lazy.spl", M_LAZY_SRC, false, true, false, false)
+        expect(r4[0]).to_equal("")
+        expect(r4[1]).to_equal("vp.same_dir.outline")
+
+    it "binds outline._find_mark for use facade.* in both load orders and with strict=1":
+        step("given same_dir m_facade importing facade.* (export use outline.*) then _find_mark binds to vp.same_dir.outline in both orders and strict=1")
+        val r1 = lower_same_dir_order("vp.same_dir.m_facade", "vp/same_dir/m_facade.spl", M_FACADE_SRC, true, false, true, false)
+        expect(r1[0]).to_equal("")
+        expect(r1[1]).to_equal("vp.same_dir.outline")
+        val r2 = lower_same_dir_order("vp.same_dir.m_facade", "vp/same_dir/m_facade.spl", M_FACADE_SRC, false, true, true, false)
+        expect(r2[0]).to_equal("")
+        expect(r2[1]).to_equal("vp.same_dir.outline")
+
+    it "keeps braced private _-import warning in default mode and hard error in strict mode without falling back to itf":
+        step("given same_dir m_import explicitly naming _find_mark then default warns W-HIR-PRIVATE-IMPORT-001 on outline and strict=1 errors E-HIR-PRIVATE-IMPORT-001 without binding itf")
+        val r_default = lower_same_dir_order("vp.same_dir.m_import", "vp/same_dir/m_import.spl", M_IMPORT_SRC, true, false, false, false)
+        expect(r_default[0]).to_equal("")
+        expect(r_default[1]).to_equal("vp.same_dir.outline")
+        expect(r_default[2]).to_contain("[W-HIR-PRIVATE-IMPORT-001]")
+        val r_strict = lower_same_dir_order("vp.same_dir.m_import", "vp/same_dir/m_import.spl", M_IMPORT_SRC, true, true, false, false)
+        expect(r_strict[0]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        expect(r_strict[1]).to_equal("")
+
+    it "preserves public, extern, and explicitly exported sibling callables without an import":
+        step("given a same_dir sibling with pub fn, extern fn, and export-listed fn then caller resolves all three without an import while private fn stays hidden")
+        val log = Logger(level: 0)
+        val sib_src =
+            "pub fn sib_pub() -> i64:\n    1\n" +
+            "extern fn sib_ext() -> i64\n" +
+            "fn sib_exported() -> i64:\n    2\n" +
+            "fn _sib_hidden() -> i64:\n    3\n" +
+            "export sib_exported\n"
+        val sib2_src =
+            "fn _sib_hidden() -> i64:\n    4\n"
+        val caller_src =
+            "fn main() -> i64:\n    sib_pub() + sib_ext() + sib_exported()\n"
+        val sib_mod = parse_full_frontend(sib_src, "vp.pkg.sib", "vp.pkg.sib", log)
+        val sib2_mod = parse_full_frontend(sib2_src, "vp.pkg.sib2", "vp.pkg.sib2", log)
+        val caller_mod = parse_full_frontend(caller_src, "vp.pkg.caller", "vp.pkg.caller", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["vp.pkg.sib"] = sib_mod
+        modules["vp.pkg.sib2"] = sib2_mod
+        modules["vp.pkg.caller"] = caller_mod
+        val sources = [
+            SourceFile(path: "vp/pkg/sib.spl", content: sib_src, module_name: "vp.pkg.sib"),
+            SourceFile(path: "vp/pkg/sib2.spl", content: sib2_src, module_name: "vp.pkg.sib2"),
+            SourceFile(path: "vp/pkg/caller.spl", content: caller_src, module_name: "vp.pkg.caller")
+        ]
+        var surfaces = ModuleSurfacesByName.empty()
+        match module_surfaces_from_test_modules(modules, sources):
+            case Ok(value): surfaces = value
+            case Err(_): expect(false).to_equal(true)
+        env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+        var lowering = hirlowering_for_module("vp.pkg.caller", surfaces)
+        lowering.lower_module(caller_mod)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("sib_pub").is_valid()).to_equal(true)
+        expect(lowering.symbols.lookup_or_invalid("sib_ext").is_valid()).to_equal(true)
+        expect(lowering.symbols.lookup_or_invalid("sib_exported").is_valid()).to_equal(true)
+        expect(lowering.symbols.lookup_or_invalid("_sib_hidden").is_valid()).to_equal(false)
