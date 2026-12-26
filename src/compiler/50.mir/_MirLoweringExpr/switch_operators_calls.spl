@@ -3183,6 +3183,52 @@ impl MirLowering:
                     return self.lower_type(expected_found)
         return MirType.i64()
 
+    me match_option_int_payload_v1(scrut_local: LocalId, absent_target: BlockId) -> LocalId:
+        """When an integer-literal `match` scrutinee is an `Option<Int>` or
+        `Option<Char>` (e.g. `match t.first(): case 3: ... case _: ...` where
+        HIR did not wrap `case 3:` in `Some(3)`), branch on presence first:
+        absent jumps directly to `absent_target`, present unwraps the scalar
+        payload so the literal comparison tests the element, not the handle."""
+        val is_opt_handle = self.option_value_locals.contains(scrut_local.id)
+        val pres_bit = self.presence_word_bit(scrut_local.id)
+        if not is_opt_handle and pres_bit < 0:
+            return scrut_local
+        var inner_int: HirType? = None
+        if val found = self.find_local_hir_type(scrut_local.id):
+            match found.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Char:
+                            inner_int = Some(inner)
+                        case _: ()
+                case _: ()
+        val inner_type = inner_int ?? return scrut_local
+        var b = self.builder
+        val present_block = b.new_block(Some("match_opt_present"))
+        if pres_bit >= 0:
+            b.terminate_if(mir_operand_copy(LocalId(id: pres_bit)), present_block, absent_target)
+            b.switch_to_block(present_block)
+            self.builder = b
+            return scrut_local
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_some_local = b.emit_call_value(is_some_op, [mir_operand_copy(scrut_local)], MirType.bool())
+        b.terminate_if(mir_operand_copy(is_some_local), present_block, absent_target)
+        b.switch_to_block(present_block)
+        self.builder = b
+        val inner_mir = self.lower_type(inner_type)
+        val raw_payload = self.option_payload_or_self(scrut_local)
+        var payload = self.enum_payload_value(raw_payload, inner_mir)
+        if inner_mir.kind != MirTypeKind.I64:
+            var b_cast = self.builder
+            payload = b_cast.emit_cast(mir_operand_copy(payload), inner_mir)
+            self.builder = b_cast
+        self.remember_local_hir_type(payload.id, inner_type, 0, 0)
+        self.static_scalar_locals[payload.id] = true
+        payload
+
     me emit_switch_dispatch(scrut_local: LocalId, int_cases: [(i64, HirBlock)], default_body: HirBlock, default_binding: SymbolId?, expected_type: HirType?) -> LocalId:
         """Emit a MirTerminator.Switch for a dense int match. Each arm
         lowers into its own block, stores its result into a shared temp,
@@ -3214,6 +3260,9 @@ impl MirLowering:
         var merge_has_incoming = false
         val merge_block = b.new_block(Some("match_merge"))
         val default_block = b.new_block(Some("match_default"))
+        self.builder = b
+        val switch_scrut = self.match_option_int_payload_v1(scrut_local, default_block)
+        b = self.builder
 
         # Allocate one block per arm and build SwitchCase entries.
         var case_blocks: [(BlockId, HirBlock)] = []
@@ -3228,7 +3277,7 @@ impl MirLowering:
             i = i + 1
 
         # Seal the current block with the Switch terminator.
-        b.terminate_switch(mir_operand_copy(scrut_local), sw_cases, default_block)
+        b.terminate_switch(mir_operand_copy(switch_scrut), sw_cases, default_block)
         self.builder = b
 
         # Lower each arm body into its block.
@@ -3377,8 +3426,6 @@ impl MirLowering:
         """Emit a nested If chain for sparse / small int matches.
         Cheaper than a jump table when arms < 4 or key span > 1024."""
         val beside = self.case_arms_v1(expected_type, int_cases, default_body)
-        val scrut_is_word = self.match_subject_is_word_v1(scrut_local)
-        val compared_scrut = if scrut_is_word: scrut_local else: self.widen_unsigned_word_operand(scrut_local, MirType.i64())
         val result_slot_type = self.match_result_mir_type(expected_type)
         var b = self.builder
         val result = b.new_temp(result_slot_type)
@@ -3396,7 +3443,11 @@ impl MirLowering:
         var ic_narrow_lit_vals: [i64] = []
         var merge_has_incoming = false
         val merge_block = b.new_block(Some("match_merge"))
+        val default_block = b.new_block(Some("match_default"))
         self.builder = b
+        val dispatch_scrut = self.match_option_int_payload_v1(scrut_local, default_block)
+        val scrut_is_word = self.match_subject_is_word_v1(dispatch_scrut)
+        val compared_scrut = if scrut_is_word: dispatch_scrut else: self.widen_unsigned_word_operand(dispatch_scrut, MirType.i64())
 
         var result_defined = false
         var i = 0
@@ -3491,7 +3542,12 @@ impl MirLowering:
 
             i = i + 1
 
-        # After all cases, current block is the cascade tail = default.
+        # After all cases, branch into the shared default block so absent
+        # Option scrutinees and non-matching values share one default lowering.
+        var b_to_def = self.builder
+        b_to_def.terminate_goto(default_block)
+        b_to_def.switch_to_block(default_block)
+        self.builder = b_to_def
         # If the default arm came from a Binding pattern, map the
         # binding's symbol to the scrutinee local before lowering.
         if val default_symbol = default_binding:
@@ -5952,17 +6008,20 @@ impl MirLowering:
             if not irrefutable or arm.has_guard:
                 next_block = b_t.new_block(Some("match_next"))
                 if not irrefutable:
+                    self.builder = b_t
+                    val cmp_scrut = self.match_option_int_payload_v1(scrut_local, next_block)
+                    b_t = self.builder
                     val arm_block = b_t.new_block(Some("match_arm"))
                     var ki = 0
                     while ki < key_locals.len():
                         val key_local = key_locals[ki]
                         var cmp_local = key_local
-                        if self.match_subject_is_word_v1(scrut_local):
+                        if self.match_subject_is_word_v1(cmp_scrut):
                             self.builder = b_t
-                            cmp_local = self.match_word_is_key_v1(scrut_local, key_local)
+                            cmp_local = self.match_word_is_key_v1(cmp_scrut, key_local)
                             b_t = self.builder
                         else:
-                            cmp_local = b_t.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_local), MirType.bool())
+                            cmp_local = b_t.emit_binop(MirBinOp.Eq, mir_operand_copy(cmp_scrut), mir_operand_copy(key_local), MirType.bool())
                         if ki == key_locals.len() - 1:
                             b_t.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
                         else:
@@ -9221,6 +9280,10 @@ impl MirLowering:
                                 # Same witness as an annotated `val q: [T]? =
                                 # Some(p)`: the inner type is the payload's own
                                 # declared/retained type, never the slot's.
+                                self.remember_local_hir_type(tagged.id, HirType(
+                                    kind: HirTypeKind.Optional(inner_type), span: args[0].span
+                                ), 2, 0)
+                            case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Tuple(_):
                                 self.remember_local_hir_type(tagged.id, HirType(
                                     kind: HirTypeKind.Optional(inner_type), span: args[0].span
                                 ), 2, 0)

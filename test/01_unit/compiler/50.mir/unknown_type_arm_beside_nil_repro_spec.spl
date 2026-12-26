@@ -1,0 +1,122 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: arm whose type HIR does not know, beside nil, must not read 3 as nil
+
+Bug: native_arm_of_unknown_type_beside_nil_reads_three_as_nil_2026-12-24
+`val r = if c: v else: nil` must produce a real `Optional` where a present `3`
+(`RT_NIL = 3`) is never conflated with `nil` across all eight documented arm
+forms: loop variable, `xs[0]`, `d["a"]`, `xs.len()`, `o!`, `o ?? 0`, tuple
+element, and shift.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+val REPRO_SRC = """
+fn check_loop(c: bool) -> text:
+    for v in 3..4:
+        val r = if c: v else: nil
+        val iv = if val x = r: x else: 88
+        return "«r == nil»:«r ?? 99»:«iv»"
+    "none"
+
+fn check_index(c: bool) -> text:
+    val xs = [3, 4]
+    val r = if c: xs[0] else: nil
+    val iv = if val x = r: x else: 88
+    "«r == nil»:«r ?? 99»:«iv»"
+
+fn check_dict(c: bool) -> text:
+    val d = «"a": 3»
+    val r = if c: d["a"] else: nil
+    val iv = if val x = r: x else: 88
+    "«r == nil»:«r ?? 99»:«iv»"
+
+fn check_len(c: bool) -> text:
+    val xs = [1, 2, 3]
+    val r = if c: xs.len() else: nil
+    val iv = if val x = r: x else: 88
+    "«r == nil»:«r ?? 99»:«iv»"
+
+fn check_bang(c: bool, o: i64?) -> text:
+    val r = if c: o! else: nil
+    val iv = if val x = r: x else: 88
+    "«r.is_some()»:«r == nil»:«r ?? 99»:«iv»"
+
+fn check_coalesce(c: bool, o: i64?) -> text:
+    val r = if c: o ?? 0 else: nil
+    val iv = if val x = r: x else: 88
+    "«r.is_some()»:«r == nil»:«r ?? 99»:«iv»"
+
+fn check_tuple(c: bool) -> text:
+    val t = (3, 4)
+    val r = if c: t.0 else: nil
+    val iv = if val x = r: x else: 88
+    "«r == nil»:«r ?? 99»:«iv»"
+
+fn check_shift(c: bool) -> text:
+    val a = 6
+    val r = if c: a >> 1 else: nil
+    val iv = if val x = r: x else: 88
+    "«r == nil»:«r ?? 99»:«iv»"
+
+fn all() -> text:
+    val p = [
+        check_loop(true),
+        check_index(true),
+        check_dict(true),
+        check_len(true),
+        check_bang(true, Some(3)),
+        check_coalesce(true, Some(3)),
+        check_tuple(true),
+        check_shift(true)
+    ].join("|")
+    val a = [
+        check_loop(false),
+        check_index(false),
+        check_dict(false),
+        check_len(false),
+        check_bang(false, Some(3)),
+        check_coalesce(false, Some(3)),
+        check_tuple(false),
+        check_shift(false)
+    ].join("|")
+    p + "#" + a
+""".replace("«", "\{").replace("»", "\}")
+
+val EXPECTED_ALL = "false:3:3|false:3:3|false:3:3|false:3:3|true:false:3:3|true:false:3:3|false:3:3|false:3:3#true:99:88|true:99:88|true:99:88|true:99:88|false:true:99:88|false:true:99:88|true:99:88|true:99:88"
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("unknown_arm_nil_repro.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "unknown_arm_nil_repro.spl", "unknown_arm_nil_repro", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e): "err: " + e.message
+
+describe "unknown-type arm beside nil reproducer (present 3 vs nil)":
+    it "preserves present 3 across all 8 arm forms in the HIR interpreter":
+        step("Run all 8 arm forms beside nil with present 3 and absent nil in HIR interpreter")
+        expect(run_interp(REPRO_SRC)).to_equal(EXPECTED_ALL)
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "preserves present 3 across all 8 arm forms in native LLVM":
+            step("Compile C runtime and execute all 8 arm forms beside nil natively")
+            expect(aa_build_runtime("unknown_type_arm_beside_nil_repro")).to_equal("")
+            expect(aa_run(REPRO_SRC + "\nfn main(): print all()\n").trim()).to_equal(EXPECTED_ALL)

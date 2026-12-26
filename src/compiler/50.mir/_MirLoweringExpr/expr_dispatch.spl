@@ -3789,6 +3789,16 @@ impl MirLowering:
                     if self.layout_is_unit_v1(self.struct_symbol_layout_v1(sym)):
                         return local
                 case _: ()
+        if self.local_is_declared_scalar_optional(local):
+            return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        if self.option_value_locals.contains(local.id) or self.local_declared_hir_type_is_optional(local.id):
+            if val opt_inner_ch = self.find_local_hir_type(local.id):
+                match opt_inner_ch.kind:
+                    case HirTypeKind.Optional(ch_inner):
+                        if ch_inner.kind == HirTypeKind.Str:
+                            val opened_str = self.open_optional_slot_v1(local, ch_inner)
+                            return self.coerce_local_to_char_v1(opened_str, span)
+                    case _: ()
         if self.is_runtime_value_local(local.id) and not self.local_is_str(local):
             return self.decode_runtime_value(local, MirType(kind: MirTypeKind.Char))
         if self.local_is_str(local) or self.local_hir_type_is_str(local):
@@ -3805,9 +3815,6 @@ impl MirLowering:
             self.builder = b_str
             self.remember_local_hir_type(cp_char.id, HirType(kind: HirTypeKind.Char, span: span), 0, 0)
             return cp_char
-        if self.local_is_declared_scalar_optional(local):
-            val unwrapped = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
-            return self.decode_runtime_value(unwrapped, MirType(kind: MirTypeKind.Char))
         var b_cast = self.builder
         val cast_char = b_cast.emit_cast(mir_operand_copy(local), MirType(kind: MirTypeKind.Char))
         self.builder = b_cast
@@ -3827,6 +3834,8 @@ impl MirLowering:
                         return self.emit_char_const_v1(cp)
             case _: ()
         val lowered = self.lower_expr(expr)
+        if ["pop", "first", "last", "min", "max"].contains(array_accessor_name_v1(expr)) and self.option_value_locals.contains(lowered.id):
+            return lowered
         self.coerce_local_to_char_v1(lowered, expr.span)
 
     me expr_is_char_typed_v1(expr: HirExpr) -> bool:
@@ -14845,7 +14854,17 @@ impl MirLowering:
                     match payload_type_uw.kind:
                         case HirTypeKind.Tuple(_):
                             self.copy_local_hir_type_metadata(some_val_uw.id, result_local_uw.id)
-                        case _: ()
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                        case _:
+                            if not is_erased_type_param_bang:
+                                self.remember_local_hir_type(result_local_uw.id, payload_type_uw, 0, 0)
+                                if hir_type_is_plain_scalar(payload_type_uw) and not self.is_runtime_value_local(result_local_uw.id):
+                                    self.static_scalar_locals[result_local_uw.id] = true
+                                match payload_type_uw.kind:
+                                    case HirTypeKind.Optional(_):
+                                        if self.option_value_locals.contains(some_val_uw.id):
+                                            self.option_value_locals[result_local_uw.id] = true
+                                    case _: ()
 
                 if self.struct_value_syms.contains(uw_base_local.id):
                     self.struct_value_syms[result_local_uw.id] = self.struct_value_syms[uw_base_local.id]

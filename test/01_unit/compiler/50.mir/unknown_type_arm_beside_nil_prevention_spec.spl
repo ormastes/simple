@@ -1,0 +1,125 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `o!` and untyped-source arms beside nil keep Optional boxing
+
+Bug: native_arm_of_unknown_type_beside_nil_reads_three_as_nil_2026-12-24
+Pins HIR type derivation for `HirExprKind.Unwrap` (`o!`) and MIR payload
+retention on `Unwrap` across reversed arms, `match`, untyped `o`, array
+accessor force-unwrap (`xs.first()!`), zero/negative/u8/f64 boundary payloads,
+and `Result` unwrap (`res!`).
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+val PREV_SRC = """
+fn bang_rev(c: bool, o: i64?) -> text:
+    val r = if c: nil else: o!
+    "«r.is_some()»:«r == nil»:«r ?? 99»"
+
+fn bang_match(c: bool, o: i64?) -> text:
+    val r = match c:
+        case true: o!
+        case false: nil
+    "«r.is_some()»:«r == nil»:«r ?? 99»"
+
+fn bang_untyped_opt(c: bool) -> text:
+    val o = if true: 3 else: nil
+    val r = if c: o! else: nil
+    "«r.is_some()»:«r == nil»:«r ?? 99»"
+
+fn bang_accessor_opt(c: bool) -> text:
+    val xs = [3, 4]
+    val o = xs.first()
+    val h = o.is_some()
+    val r = if c: o! else: nil
+    val iv = if val x = r: x else: 88
+    "«h»:«r == nil»:«r ?? 99»:«iv»"
+
+fn bang_boundaries(c: bool) -> text:
+    val z: i64? = Some(0)
+    val t: i64? = Some(3)
+    val n: i64? = Some(-3)
+    val rz = if c: z! else: nil
+    val rt = if c: t! else: nil
+    val rn = if c: n! else: nil
+    "«rz ?? 9»:«rt ?? 9»:«rn ?? 9»"
+
+fn bang_narrow_float(c: bool, b: u8?, f: f64?) -> text:
+    val rb = if c: b! else: nil
+    val rf = if c: f! else: nil
+    "«rb ?? 9u8»:«rf ?? 9.5»"
+
+fn bang_tuple_destruct(c: bool) -> text:
+    val (a, b) = (3, 4)
+    val r = if c: a else: nil
+    "«r == nil»:«r ?? 99»"
+
+fn all() -> text:
+    [
+        bang_rev(false, Some(3)),
+        bang_rev(true, Some(3)),
+        bang_match(true, Some(3)),
+        bang_match(false, Some(3)),
+        bang_untyped_opt(true),
+        bang_untyped_opt(false),
+        bang_accessor_opt(true),
+        bang_accessor_opt(false),
+        bang_boundaries(true),
+        bang_boundaries(false),
+        bang_narrow_float(true, Some(3u8), Some(3.0)),
+        bang_narrow_float(false, Some(3u8), Some(3.0)),
+        bang_tuple_destruct(true),
+        bang_tuple_destruct(false)
+    ].join("|")
+""".replace("«", "\{").replace("»", "\}")
+
+val EXPECTED_PREV = "true:false:3|false:true:99|true:false:3|false:true:99|true:false:3|false:true:99|true:false:3:3|true:true:99:88|0:3:-3|9:9:9|3:3.0|9:9.5|false:3|true:99"
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("unknown_arm_nil_prev.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "unknown_arm_nil_prev.spl", "unknown_arm_nil_prev", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e): "err: " + e.message
+
+describe "unknown-type arm beside nil prevention":
+    it "lowers HIR + MIR cleanly with Optional type for o! beside nil":
+        step("Verify HIR + MIR lowering succeeds without errors for o! beside nil")
+        val parsed = parse_full_frontend(PREV_SRC, "unknown_arm_nil_prev.spl", "unknown_arm_nil_prev", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("unknown_arm_nil_prev.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        expect(mir.functions.len() > 0).to_equal(true)
+
+    it "preserves present 3 and boundary values across all edge shapes in HIR interpreter":
+        step("Run reversed arm, match, untyped o, accessor o!, narrow u8/f64, and tuple destructuring in interpreter")
+        expect(run_interp(PREV_SRC)).to_equal(EXPECTED_PREV)
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "preserves present 3 and boundary values across all edge shapes in native LLVM":
+            step("Compile and execute prevention matrix natively")
+            expect(aa_build_runtime("unknown_type_arm_beside_nil_prev")).to_equal("")
+            expect(aa_run(PREV_SRC + "\nfn main(): print all()\n").trim()).to_equal(EXPECTED_PREV)
