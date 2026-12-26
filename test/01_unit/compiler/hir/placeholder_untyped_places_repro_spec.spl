@@ -1,0 +1,95 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Bug placeholder_callback_accepted_by_untyped_places_2026-12-24:
+# a placeholder callback `_1 + 1` must be refused with E-HIR-PLACEHOLDER-002
+# even where HIR previously lacked a parameter type:
+#   1. constructor call as receiver `C(n: 1).m(_1 + 1)`
+#   2. builtin methods `xs.push(_1 + 1)`, `d.set(k, _1 + 1)`, `xs.contains(_1 + 1)`
+#   3. payloads `Ok(_1 + 1)` and `Some(_1 + 1)`
+#   4. calls through a function value
+
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """fn dbl(x: i64) -> i64: x * 2
+fn make_adder() -> fn(i64) -> i64:
+    \\x: x + 1
+struct Holder:
+    f: fn(i64) -> i64
+class C:
+    n: i64
+    static fn make(v: i64) -> C:
+        C(n: v)
+    fn plus(k: i64) -> i64:
+        self.n + k
+"""
+
+fn errors_of(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+fn main_errors(name: text, lines: [text]) -> text:
+    errors_of(name, "fn main():\n    " + lines.join("\n    ") + "\n")
+
+val CODE = "E-HIR-PLACEHOLDER-002"
+
+describe "placeholder callback refused in untyped places":
+    it "refuses a placeholder callback on a constructor call receiver":
+        val got_ctor = main_errors("pup_ctor", ["print C(n: 1).plus(_1 + 1)"])
+        expect(got_ctor).to_contain(CODE)
+        expect(got_ctor).to_contain("parameter `k` of `plus` (`i64`)")
+
+        val got_static = main_errors("pup_static", ["print C.make(1).plus(_1 + 1)"])
+        expect(got_static).to_contain(CODE)
+        expect(got_static).to_contain("parameter `k` of `plus` (`i64`)")
+
+    it "refuses a placeholder callback in builtin push, set, and contains":
+        expect(main_errors("pup_push_empty", ["var xs = []", "xs.push(_1 + 1)"])).to_contain(CODE)
+        expect(main_errors("pup_push_inferred", ["var xs = [1, 2]", "xs.push(_1 + 1)"])).to_contain(CODE)
+        expect(errors_of("pup_push_param", "fn go(xs):\n    xs.push(_1 + 1)\n")).to_contain(CODE)
+
+        expect(main_errors("pup_set_typed", ["var d: Dict<text, i64> = {}", "d.set(\"k\", _1 + 1)"])).to_contain(CODE)
+        expect(main_errors("pup_set_inferred", ["var d = {\"a\": 1}", "d.set(\"k\", _1 + 1)"])).to_contain(CODE)
+        expect(main_errors("pup_set_empty", ["var d = {}", "d.set(\"k\", _1 + 1)"])).to_contain(CODE)
+        expect(main_errors("pup_set_key", ["var d = {}", "d.set(_1 + 1, 1)"])).to_contain(CODE)
+
+        expect(main_errors("pup_contains_typed", ["val xs: [i64] = [1, 2]", "print xs.contains(_1 + 1)"])).to_contain(CODE)
+        expect(main_errors("pup_contains_inf", ["val xs = [1, 2]", "print xs.contains(_1 + 1)"])).to_contain(CODE)
+        expect(errors_of("pup_contains_param", "fn go(xs) -> bool:\n    xs.contains(_1 + 1)\n")).to_contain(CODE)
+
+    it "refuses a placeholder callback in Ok, Err, and Some payloads":
+        expect(main_errors("pup_ok", ["val x = Ok(_1 + 1)", "print x"])).to_contain(CODE)
+        expect(main_errors("pup_some", ["val x = Some(_1 + 1)", "print x"])).to_contain(CODE)
+        expect(main_errors("pup_err", ["val x = Err(_1 + 1)", "print x"])).to_contain(CODE)
+
+    it "refuses a placeholder callback in a call through a function value":
+        expect("fn_typed:" + main_errors("pup_fn_typed", ["val g: fn(i64) -> i64 = dbl", "print g(_1 + 1)"])).to_contain(CODE)
+        expect("fn_param_typed:" + errors_of("pup_fn_param_typed", "fn go(g: fn(i64) -> i64) -> i64:\n    g(_1 + 1)\n")).to_contain(CODE)
+        expect("fn_field:" + main_errors("pup_fn_field", ["val h = Holder(f: dbl)", "print h.f(_1 + 1)"])).to_contain(CODE)
+        expect("fn_ph_val:" + main_errors("pup_fn_ph_val", ["val f = _1 * 2", "print f(_1 + 1)"])).to_contain(CODE)
+        expect("fn_lam_val:" + main_errors("pup_fn_lam_val", ["val f = \\x: x * 2", "print f(_1 + 1)"])).to_contain(CODE)
+        expect("fn_param_untyped:" + errors_of("pup_fn_param_untyped", "fn go(g):\n    g(_1 + 1)\n")).to_contain(CODE)
+        expect("fn_iife:" + main_errors("pup_fn_iife", ["print (\\x: x + 1)(_1 + 1)"])).to_contain(CODE)
+        expect("fn_ret:" + main_errors("pup_fn_ret", ["print make_adder()(_1 + 1)"])).to_contain(CODE)
+
+    if host_os() != "linux":
+        skip("native build fails closed on untyped-place placeholder callbacks", "the link line uses Linux linker flags")
+    else:
+        it "native build fails closed on untyped-place placeholder callbacks":
+            val bad_ctor = "class C:\n    n: i64\n    fn plus(k: i64) -> i64: self.n + k\nfn main() -> i64:\n    print C(n: 1).plus(_1 + 1)\n    0\n"
+            expect(native_program_build(bad_ctor, "pup_native_ctor")).to_contain(CODE)
+
+            val bad_some = "fn main() -> i64:\n    val x = Some(_1 + 1)\n    print x\n    0\n"
+            expect(native_program_build(bad_some, "pup_native_some")).to_contain(CODE)
