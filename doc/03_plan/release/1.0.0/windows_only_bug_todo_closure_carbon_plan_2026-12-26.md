@@ -43,6 +43,7 @@
 | `W3-sync` | 3 | Consolidate `todo_receipts_f4.json` (TODO `1596` acceptance + receipt) + update this plan | `#21101` | in_progress |
 | `F5` | 4 | Harden `windows-build.yml` cache staging/pruning/env fallback marker (PR `#21089` P2s) | `#21102` | merged |
 | `M1` | 3-4 | Clean MSVC Phase 2 on latest `origin/release/1.0.0` (`jobrun.ps1` 32 GiB) -> P3 -> P4 -> P5 | - | restarting (P2) |
+| `W-BLK` | 5 | Transition host/CI-blocked Windows-only bugs (`freebsd_qemu`, `sdk_downloads`) & TODOs (`1098`, `1137`, `1596`) `open` -> `blocked` | pending | in_progress |
 | `S1-rc2` | 4 | Tools RC `51886239397` -> `sdk-release.yml` trial -> real -> `spm.exe` test -> close TODO `1596` | - | waiting CI |
 | `V2` | 4 | Post-P4 Windows verification & closure sweep | - | pending |
 | `W6` | 5 | Final single-writer `todo_db.sdn` consolidation & reseal | - | pending |
