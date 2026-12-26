@@ -1,0 +1,109 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_manifest_evidence_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `native_object_key_holds_scv_snapshot_path_2026-12-24`:
+ensures SCV snapshot revision directories do not leak into HIR surface
+resolution generations, manifest permission digests, or import resolution
+traces across v1/v2 snapshots, non-`src` roots, and checkouts under `/src/`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenceV1, VisibilityManifestReadV1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_manifest_evidence_v1.{module_surface_manifest_digest_v1}
+use compiler.hir.hir_lowering.module_surface_registry_index.{
+    module_surface_stable_resolution_generation_v1,
+    module_surface_import_resolution_trace_v1
+}
+
+val V1_A = "/home/u/src/repo/build/scv/snapshots/scv-revision-v1-1111/"
+val V2_B = "/home/u/src/repo/build/scv/snapshots/scv-revision-v2-2222/"
+
+fn single_surface_registry(name: text, path: text) -> ModuleSurfacesByName:
+    var surface = ModuleSurface.empty(name)
+    surface.canonical_path = path
+    surface.canonical_name = name
+    surface.preferred_registry_name = name
+    ModuleSurfacesByName(
+        surfaces: [surface],
+        index_by_name: {},
+        ordered_names: [name],
+        ordered_indices: [0],
+        generation: 0,
+        frozen: false)
+
+fn manifest_evidence(root: text) -> VisibilityManifestEvidenceV1:
+    val src_path = root + "src/app/a.spl"
+    val dir_path = root + "src/app"
+    val read = VisibilityManifestReadV1(
+        source_path: src_path,
+        directory_path: dir_path,
+        manifest_path: dir_path + "/__init__.spl",
+        exists: false,
+        content_sha256: "",
+        snapshot_id: "snap")
+    VisibilityManifestEvidenceV1(
+        root: root + "src",
+        snapshot_id: "snap",
+        complete: false,
+        reason: "unit-fixture",
+        reads: [read],
+        policies: [])
+
+describe "native_object_key_holds_scv_snapshot_path_2026-12-24 prevention":
+    it "ignores v1 and v2 snapshot prefixes for checkouts below a /src/ parent directory":
+        val gen_a = module_surface_stable_resolution_generation_v1(single_surface_registry("app.a", V1_A + "src/app/a.spl"))
+        val gen_b = module_surface_stable_resolution_generation_v1(single_surface_registry("app.a", V2_B + "src/app/a.spl"))
+        expect(gen_a).to_equal(gen_b)
+
+    it "ignores snapshot prefixes for modules outside src/, examples/, and test/":
+        val gen_a = module_surface_stable_resolution_generation_v1(single_surface_registry("tools.zz.a", V1_A + "tools/zz/a.spl"))
+        val gen_b = module_surface_stable_resolution_generation_v1(single_surface_registry("tools.zz.a", V2_B + "tools/zz/a.spl"))
+        expect(gen_a).to_equal(gen_b)
+
+    it "produces identical manifest permission digests across snapshot revisions":
+        val d_a = module_surface_manifest_digest_v1(V1_A + "src/app/a.spl", manifest_evidence(V1_A))
+        val d_b = module_surface_manifest_digest_v1(V2_B + "src/app/a.spl", manifest_evidence(V2_B))
+        expect(d_a).to_equal(d_b)
+        expect(d_a.len()).to_equal(64)
+
+    it "keeps import resolution trace dir_generation stable across snapshot revisions":
+        var main_a = ModuleSurface.empty("app.main")
+        main_a.canonical_path = V1_A + "src/app/main.spl"
+        main_a.canonical_name = "app.main"
+        main_a.preferred_registry_name = "app.main"
+        var dep_a = ModuleSurface.empty("app.dep")
+        dep_a.canonical_path = V1_A + "src/app/dep.spl"
+        dep_a.canonical_name = "app.dep"
+        dep_a.preferred_registry_name = "app.dep"
+        val reg_a = ModuleSurfacesByName(
+            surfaces: [main_a, dep_a],
+            index_by_name: {},
+            ordered_names: ["app.main", "app.dep"],
+            ordered_indices: [0, 1],
+            generation: 0,
+            frozen: false)
+
+        var main_b = ModuleSurface.empty("app.main")
+        main_b.canonical_path = V2_B + "src/app/main.spl"
+        main_b.canonical_name = "app.main"
+        main_b.preferred_registry_name = "app.main"
+        var dep_b = ModuleSurface.empty("app.dep")
+        dep_b.canonical_path = V2_B + "src/app/dep.spl"
+        dep_b.canonical_name = "app.dep"
+        dep_b.preferred_registry_name = "app.dep"
+        val reg_b = ModuleSurfacesByName(
+            surfaces: [main_b, dep_b],
+            index_by_name: {},
+            ordered_names: ["app.main", "app.dep"],
+            ordered_indices: [0, 1],
+            generation: 0,
+            frozen: false)
+
+        val trace_a = module_surface_import_resolution_trace_v1(reg_a, main_a, ".dep")
+        val trace_b = module_surface_import_resolution_trace_v1(reg_b, main_b, ".dep")
+        expect(trace_a.selected).to_equal("app.dep")
+        expect(trace_b.selected).to_equal("app.dep")
+        expect(trace_a.dir_generation).to_equal(trace_b.dir_generation)
+        expect(trace_a.dir_generation.contains("scv-revision-")).to_equal(false)

@@ -2382,6 +2382,7 @@ impl InterpreterBackendImpl:
         var xfer_untouched_mask: i64 = 0
         var xfer_untouched_hi: [i64] = _interp_empty_i64
         var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots
+        val module_provenance_ok = rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -2396,10 +2397,11 @@ impl InterpreterBackendImpl:
                     case _: ()
                 if copyout_candidate:
                     has_mut_param = param.name != "self" and param.name != "me"
+            val param_has_decl = (not module_provenance_ok) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             val value = if i < n_args and not (hole_idx.len() > 0 and hole_idx.contains(i)):
                 call_vals[i]
             elif param.has_default:
-                val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
+                val def_chk = if param_has_decl:
                     self.validate_contextual_integer_slot(param.default, param.type_, ctx)
                 else:
                     Ok(())
@@ -2426,9 +2428,9 @@ impl InterpreterBackendImpl:
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
-            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
+            val param_type_wellformed = rt_heap_ref_wellformed(param.type_)
             var bound = value
-            if param_has_decl and rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+            if param_has_decl and param_type_wellformed and (interp_is_option(bound) or interp_absent(bound)):
                 val opened_param = interp_open_into(bound, param.type_, ctx, fn_.span)
                 if opened_param.is_err():
                     interp_vs_frame_pop(frame_depth)
@@ -2487,8 +2489,8 @@ impl InterpreterBackendImpl:
                         bound = interp_narrow_to_slot(bound, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
-            val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
-            ctx.env.set_declared_type(param.name, tracked_param_ty)
+            if param_has_decl and param_type_wellformed:
+                ctx.env.set_declared_type(param.name, Some(param.type_))
             # Same answer as interp_copyout_param_eligible, read inline (no
             # HirParam entry copy), and only when a transfer or a shared group
             # names this position.
@@ -2841,7 +2843,9 @@ impl InterpreterBackendImpl:
             return Err(tail_chk.unwrap_err())
         val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
         val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(fn_.return_type) or interp_takes_one_level_v1(fn_.return_type)): Some(fn_.return_type) else: None
-        ctx.env.push_return_type(active_ret_ty)
+        val pushed_ret_ty = active_ret_ty.is_some() or ctx.env.return_type_stack.len() > 0
+        if pushed_ret_ty:
+            ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
         var result: Value = Value.Nil
@@ -2850,13 +2854,15 @@ impl InterpreterBackendImpl:
             case Err(e):
                 if vs_slots.len() > 0:
                     interp_vs_frame_pop(frame_depth)
-                ctx.env.pop_return_type()
+                if pushed_ret_ty:
+                    ctx.env.pop_return_type()
                 ctx.env.spy_active_fn = prev_spy_fn
                 ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
                 return Err(e)
 
-        ctx.env.pop_return_type()
+        if pushed_ret_ty:
+            ctx.env.pop_return_type()
 
         var is_mistyped = interp_scalar_result_mismatch_v1(result, fn_.return_type)
         if is_mistyped and result.is_int() and env_is_float(fn_.return_type):
