@@ -116,20 +116,44 @@ Wave 2 closes every non-blocking P2 follow-up from Wave 1 and delivers the W2 re
 | **K3** | `work/jitcache-k3-jit-entry-alignment-and-retained-roundtrip` (`C:\dev\wt-jitcache-k3`) | `src/compiler/95.interp/execution/jit_cache_witness_v1.spl`<br>`src/compiler/95.interp/load_facade/interpreter_load_facade_v1.spl`<br>`src/compiler/80.driver/driver_api_interpret.spl`<br>`test/01_unit/compiler/interp/jit_entry_descriptor_and_receipt_v1_spec.spl`<br>`test/01_unit/compiler/80.driver/execution_cache_receipt_and_pre_entry_v1_spec.spl` | Closes `#21123` P2s #1–#4: `EntryDescriptorV1.alignment` + blank `init_symbols` check, `ExecutionCacheReceiptV1.init_calls` (T13), `smf_cached_classify_typed_outcome_v1` (no string parsing on `PostEntry`), duplicate `selected_sections` rejection, happy-path pinned-archive roundtrip test, plus pure W2 `ExecutableObjectContractV1` pre-entry validator. | Running (`jitcache_worker`) |
 | **K4** | `work/jitcache-k4-origin-rebinding-and-exec-cache-adapter` (`C:\dev\wt-jitcache-k4`) | `src/compiler/10.frontend/cache_artifact/file_ast_origin_rebind_v1.spl` (new)<br>`src/compiler/80.driver/cache/execution_cache_adapter_v1.spl` (new)<br>`test/01_unit/compiler/frontend/file_ast_origin_rebind_v1_spec.spl` (new)<br>`test/01_unit/compiler/cache/execution_cache_adapter_v1_spec.spl` (new) | Pure frontend `FileAstV1` origin rebinding + unified `ExecutionCache` cross-directory adapter composing `TierRouter`, `candidate_index_v1`, `source_witness_v1`, and origin rebinding (exercising T03/T04/T06/T10/T12 with `no_compile_guard`, `ReadOnly`/`Off`, and `source_bytes_hashed == 0`). | Running (`jitcache_worker`) |
 
-### Wave 2 Merge Log
+### Wave 2 Merge Log (`release/1.0.0`)
+
+| Lane | PR | Head SHA | Merge SHA | Merged (UTC) | Carbon Review | Notes |
+|---|---|---|---|---|---|---|
+| K0 | `#21131` | `58188e1ff03` | `55365ace920d1eff287f92b6ce0e3a72f89a74c9` | `2026-12-26T06:32:57Z` | `APPROVE (0 P0, 0 P1, 0 P2, 2 P3)` | Wave 1 merge log + Wave 2 plan |
+| K1 | `#21135` | `6faa65a953a` | `636ff8bbbd9e5f7b3a3b89f8195946afc8904428` | `2026-12-26T06:29:40Z` | `APPROVE (0 P0, 0 P1, 0 P2, 1 P3)` | Script cache P2 hardening |
+| K2 | `#21136` | `dbee357c8ad` | `6d9ebbb6ad97cc2c7d4461a56c0459da3104548e` | `2026-12-26T06:33:06Z` | `APPROVE (0 P0, 0 P1, 2 P2, 3 P3)` | SCV pinned zero-rehash semantic bridge |
+| K3 | `#21139` | `4eef251dcdb` | `44f8e9155548be96ff3048414f6db896f8c479a4` | `2026-12-26T06:33:24Z` | `APPROVE (0 P0, 0 P1, 1 P2, 3 P3)` | Entry alignment, T13 `init_calls`, W2 object contract, retained roundtrip |
+| K4 | `#21133` | `10d88d2b541` | `2cc28937e7db0ef6f457463eeef369e9cd182b38` | `2026-12-26T06:33:15Z` | Round 1 fixed 2 P1s; Round 2 `APPROVE (0 P0, 0 P1, 2 P2, 4 P3)` | `FileAstV1` origin rebinding + `ExecutionCache` cross-dir adapter |
+
+---
+
+## 9. Wave 3 Disjoint Parallel Lanes (`M0`–`M4`, base `78771eabf8b`)
+
+Wave 3 closes every non-blocking Wave 2 P2 follow-up and delivers the tiered JIT persistent probe + safe generation retirement, SCV/ExecutionCache hardening + `explain`, SPM `simple-libs-bundle/2` pilot, and pure CLI cache controls contract (zero cross-lane coupling; `M2`/`M3`/`M4` do not import `jit_cache_witness_v1.spl` or `tiered_jit_manager.spl`).
+
+| Lane | Branch / Worktree | Owned Files (disjoint) | Scope & Wave 2 P2 Closures | Status |
+|---|---|---|---|---|
+| **M0** | `work/jit-cache-carbon-plan-wave3-20261226` (`C:\dev\wt-jitcache-plan3`) | `doc/03_plan/release/1.0.0/jit_and_cache_carbon_plan_2026-12-26.md` | Record Wave 2 merge SHAs and track Wave 3 (`M1`–`M4`). | PR pending Carbon review |
+| **M1** | `work/jitcache-m1-tiered-jit-persistent-probe` (`C:\dev\wt-jitcache-m1`) | `src/compiler/95.interp/execution/jit_cache_witness_v1.spl`<br>`src/compiler/95.interp/execution/tiered_jit_manager.spl`<br>`test/01_unit/compiler/interp/jit_entry_descriptor_and_receipt_v1_spec.spl`<br>`test/01_unit/compiler/interp/tiered_jit_persistent_probe_v1_spec.spl` (new) | Closes `#21139` P2 #1 (`entry_sec.offset % alignment == 0`) & trimmed duplicate section names; adds `probe_persistent_candidate_v1` (before `_ensure_jit()`), honest `admit_profile_promotion_v1`, T14 `retire_generation_v1`, and action+provider failure tracking. | Running (`jitcache_worker`) |
+| **M2** | `work/jitcache-m2-scv-and-exec-cache-hardening` (`C:\dev\wt-jitcache-m2`) | `src/compiler/80.driver/cache/scv_semantic_validation_v1.spl`<br>`src/compiler/80.driver/cache/execution_cache_adapter_v1.spl`<br>`test/01_unit/compiler/cache/scv_semantic_validation_pinned_v1_spec.spl`<br>`test/01_unit/compiler/cache/execution_cache_adapter_v1_spec.spl` | Closes `#21136` P2s #1–#2 (substitute `pinned.snapshot` to provider + forged-handle checks) and `#21133` P2s #1–#2 (pre-write 8 MiB payload cap + `candidate-index-v1.lock` T11 coordination); adds read-only `execution_cache_explain_v1` + SDN renderer. | Running (`jitcache_worker`) |
+| **M3** | `work/jitcache-m3-spm-compiled-bundle-v2` (`C:\dev\wt-jitcache-m3`) | `src/app/spm/compiled_bundle_v2.spl` (new)<br>`test/01_unit/app/spm/compiled_bundle_v2_spec.spl` (new) | Design §7 `simple-libs-bundle/2` manifest validation, 8-field variant matching, atomic generation install/rollback, and source-free import resolution (T01/T09/T12). | Running (`jitcache_worker`) |
+| **M4** | `work/jitcache-m4-cli-cache-controls-contract` (`C:\dev\wt-jitcache-m4`) | `src/app/cli/cache_cli_contract_v1.spl` (new)<br>`test/01_unit/app/cli/cache_cli_contract_v1_spec.spl` (new) | Pure CLI cache controls contract (`--cache=read-write\|read-only\|off`, `--cache-no-compile-guard`, `--engine=auto\|interp\|jit\|native`, `explain/warm/stats/verify`, SDN default / JSON opt-in, T10/T15). | Running (`jitcache_worker`) |
+
+### Wave 3 Merge Log
 
 | Lane | PR | Merge SHA | Carbon Review | Notes |
 |---|---|---|---|---|
-| K0 | TBD | TBD | Pending | Wave 1 merge log + Wave 2 plan |
-| K1 | TBD | TBD | Pending | Script cache P2 hardening |
-| K2 | TBD | TBD | Pending | SCV pinned zero-rehash semantic bridge |
-| K3 | TBD | TBD | Pending | Entry alignment, T13 `init_calls`, W2 object contract, retained roundtrip |
-| K4 | TBD | TBD | Pending | `FileAstV1` origin rebinding + `ExecutionCache` cross-dir adapter |
+| M0 | TBD | TBD | Pending | Wave 2 merge log + Wave 3 plan |
+| M1 | TBD | TBD | Pending | Tiered JIT persistent probe, T14 retirement, `K3` P2 closure |
+| M2 | TBD | TBD | Pending | SCV/ExecutionCache P2 hardening + `explain` |
+| M3 | TBD | TBD | Pending | SPM `simple-libs-bundle/2` pilot |
+| M4 | TBD | TBD | Pending | Pure CLI cache controls contract |
 
-### Remaining Wave 3 Queue (After Wave 2 Merges)
+### Remaining Wave 4 Queue (After Wave 3 Merges)
 - Real Cranelift `ObjectModule` emission & single-integer-fn execution with codegen disabled (T08, T12, T13).
-- CLI `driver_api_interpret.spl` / `standalone_run.spl` / `driver_api_compile_single.spl` opt-in wiring to `execution_cache_adapter_v1` + `simple cache explain/warm/stats`.
-- SPM `simple-libs-bundle/2` atomic generation switching & source-free library qualification (T01, T02).
+- CLI `driver_api_interpret.spl` / `standalone_run.spl` / `driver_api_compile_single.spl` opt-in wiring to `execution_cache_adapter_v1` & `cache_cli_contract_v1`.
+- SPM `tools_gh.spl` / `package-libs-rc.shs` / `qualify-sdk-install.shs` wiring to `compiled_bundle_v2`.
 - Shipped SMF writer + admitted manifest + callable SMF entry for TODO 1213 (do not close with non-SMF JIT hits).
 - Address pre-existing `src/compiler/95.interp/load_facade/facade.spl` gap (`interpreter_load_facade_spec.spl` / `interpreter_load_facade_contract_test.shs`).
-- Optional Wave 1 P3 items: manifest-digest manifest addressing in `cas_store.spl` (atomic index-last publish), `sha256_lower_hex_valid` on `producer_digest`, `candidate_probe_valid_v1` NUL/`.`/`//` checks, best partial-reuse return in `candidate_index_replay_v1`, and `source_inventory.lock` refresh.
+- Optional P3 items: manifest-digest manifest addressing in `cas_store.spl` (atomic index-last publish), `sha256_lower_hex_valid` on `producer_digest`, `candidate_probe_valid_v1` NUL/`.`/`//` checks, best partial-reuse return in `candidate_index_replay_v1`, and `source_inventory.lock` refresh.
