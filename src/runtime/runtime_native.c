@@ -10544,6 +10544,39 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     exit(1);
 }
 
+/* `v as f64` / `v as f32` where `v` is `any`: accepts float, signed/unsigned
+ * int (including heap-boxed wide u64), and bool (1.0/0.0). Text and nil stop
+ * with the interpreter's type error (exit 1).
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
+    if (rt_value_is_float(value)) {
+        return rt_value_float(rt_value_as_float(value));
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) {
+        return rt_value_float((double)u->value);
+    }
+    RtCoreWideInt* n = rt_core_as_heap_int(value);
+    if (n) {
+        return rt_value_float((double)n->value);
+    }
+    if (rt_core_is_int(value)) {
+        return rt_value_float((double)rt_core_as_int(value));
+    }
+    if (rt_value_is_bool(value)) {
+        return rt_value_float(rt_value_as_bool(value) ? 1.0 : 0.0);
+    }
+    const char* kind = "any";
+    if (rt_value_is_nil(value)) {
+        kind = "nil";
+    } else if (rt_core_as_string(value)) {
+        kind = "str";
+    }
+    fprintf(stderr, "error: semantic: type mismatch: cannot cast %s to f%d\n",
+            kind, (int)(bits < 0 ? -bits : bits));
+    exit(1);
+}
+
 /* Final values of `&mut` parameters, by parameter position: the callee leaves
  * them right before it returns, the caller takes them before any other call.
  * Twin: Rust runtime value/collections.rs. */

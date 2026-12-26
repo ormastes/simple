@@ -1603,7 +1603,9 @@ impl Lowerer {
                             is_generic_template: enum_def.is_generic_template,
                             type_bindings: std::collections::HashMap::new(),
                         };
-                        self.module.types.update_named(enum_def.name.clone(), enum_type.clone());
+                        let updated_enum_id = self.module.types.update_named(enum_def.name.clone(), enum_type.clone());
+                        let int_values = crate::hir::compute_enum_variant_int_values(&enum_def.variants);
+                        self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
                         self.record_loaded_enum(&enum_def.name, enum_type, declaration_file);
                         // Enum BODY methods: mirror the `Node::Impl` branch
                         // below for return types only. Without this an
@@ -2119,7 +2121,7 @@ impl Lowerer {
                                     (v.name.clone(), fields)
                                 })
                                 .collect();
-                            self.module.types.update_named(
+                            let updated_enum_id = self.module.types.update_named(
                                 enum_def.name.clone(),
                                 HirType::Enum {
                                     name: enum_def.name.clone(),
@@ -2129,6 +2131,8 @@ impl Lowerer {
                                     type_bindings: std::collections::HashMap::new(),
                                 },
                             );
+                            let int_values = crate::hir::compute_enum_variant_int_values(&enum_def.variants);
+                            self.module.types.set_enum_variant_int_values(updated_enum_id, int_values);
                             // Same as the direct-import branch above: a
                             // transitively registered enum keeps its body
                             // methods' return types too.

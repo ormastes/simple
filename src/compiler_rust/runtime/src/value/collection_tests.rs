@@ -440,6 +440,17 @@ fn test_any_cast_int_text_is_code_point() {
 }
 
 #[test]
+fn test_any_cast_float_checked_accepts_numeric_and_bool() {
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64).as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(-3), 32).as_float(), -3.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64).as_float(), 1.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
+    let wide = crate::rt_value_u64(u64::MAX as i64);
+    assert_eq!(super::rt_any_cast_float_checked(wide, 64).as_float(), u64::MAX as f64);
+}
+
+#[test]
 fn test_array_concat_u64_packed_and_mixed_layouts() {
     let a = rt_array_new_with_cap_u64(1);
     assert!(rt_typed_words_u64_push(a, u64::MAX as i64));
