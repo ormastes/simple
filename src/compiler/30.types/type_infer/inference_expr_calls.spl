@@ -6,6 +6,7 @@
 
 use compiler.types.type_infer.inference_effects.*
 use compiler.types.type_infer.inference_expr.*
+use compiler.semantics.narrowing.{local_symbol_id_v1}
 use compiler.hir.hir.*
 use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.frontend.core.lexer.*
@@ -133,6 +134,68 @@ impl HmInferContext:
                 case _: pass
             k = k + 1
 
+    # E-CTOR-OPTION-ARG (bug ctor_optional_argument_into_plain_field_no_type_error_2026-12-24):
+    # A positional constructor argument (`S(v)` or `S(..base, v)`) whose
+    # unguarded type is `T?` landing in a non-optional field `f: T` fails closed
+    # at compile time even under Advisory. Guarded locals are narrowed to `T`
+    # before reaching here; short-circuit `o.is_some() and ...` checks narrowing.
+    # Named field arguments keep their existing `[W-OPTION-INTO-PLAIN]` warning
+    # under Advisory (except unguarded enum payloads, which promote as
+    # `[enum payload] E-OPTION-ARG` like call arguments).
+    me classify_ctor_option_arg_error(arg: HirCallArg, err: TypeInferError, expected_field: HirType, record_name: text, field_name: text) -> TypeInferError:
+        if self.narrowing.is_present(local_symbol_id_v1(arg.value)):
+            return err
+        match err:
+            case TypeInferError.Mismatch(declared, found, span):
+                val f = self.resolve(found)
+                val d = self.resolve(declared)
+                val p = self.resolve(expected_field)
+                val found_is_optional = match f.kind:
+                    case Optional(_): true
+                    case _: false
+                val field_tag = self.option_arg_kind_tag(p)
+                if found_is_optional and field_tag != "" and self.option_arg_kind_tag(d) == field_tag:
+                    var found_name = self.nil_compare_type_name(f)
+                    match f.kind:
+                        case Optional(inner): found_name = self.nil_compare_type_name(self.resolve(inner)) + "?"
+                        case _: pass
+                    val declared_name = self.nil_compare_type_name(p)
+                    val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+                    if not arg.has_name and self.option_arg_shape_is_certain(arg.value):
+                        return TypeInferError.Other(
+                            "E-CTOR-OPTION-ARG: constructor '{record_name}': positional argument for field '{field_name}' passes optional value of type '{found_name}' into non-optional field (declared '{declared_name}'){in_fn}; unwrap it first (`if val`, `??`, or `.unwrap()`), or name the optional field explicitly",
+                            span)
+                    if arg.has_name and self.is_optional_payload_arg(arg.value):
+                        match f.kind:
+                            case Optional(inner):
+                                if self.option_arg_kind_tag(inner) == field_tag:
+                                    return TypeInferError.Other(
+                                        "[enum payload] E-OPTION-ARG: optional value of type '{found_name}' passed to the non-optional field '{field_name}' (declared '{declared_name}') in constructor `{record_name}`{in_fn} without a presence guard; guard it (`if val v = x`, `if not x.?: return`), supply a default with `??`, or declare the field optional",
+                                        span)
+                            case _: pass
+                err
+            case _: err
+
+    me tag_ctor_option_arg_scalar_errors(err_mark: i64, arg: HirCallArg, record_name: text, field_name: text):
+        if self.narrowing.is_present(local_symbol_id_v1(arg.value)):
+            return
+        val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+        var k = err_mark
+        while k < self.errors.len():
+            match self.errors[k]:
+                case TypeInferError.Other(msg, sp):
+                    if msg.starts_with("optional value of type '") and sp.start == arg.value.span.start and sp.end == arg.value.span.end:
+                        if not arg.has_name and self.option_arg_shape_is_certain(arg.value):
+                            self.errors[k] = TypeInferError.Other(
+                                "E-CTOR-OPTION-ARG: constructor '{record_name}': positional argument for field '{field_name}'{in_fn}: {msg}",
+                                sp)
+                        elif arg.has_name and self.is_optional_payload_arg(arg.value):
+                            self.errors[k] = TypeInferError.Other(
+                                "[enum payload] E-OPTION-ARG: constructor '{record_name}' field '{field_name}'{in_fn}: {msg}",
+                                sp)
+                case _: pass
+            k = k + 1
+
     fn named_argument_slot(callee: HirExpr, name: text, fallback: i64, arity: i64) -> i64:
         # A function type alone has no parameter names. Only use a declaration
         # when the callee resolves to that exact symbol in this module.
@@ -232,10 +295,13 @@ impl HmInferContext:
                 position = position + 1
             val field: HirField = fields[field_index]
             self.array_cross_site = "field"
+            val field_err_mark = self.errors.len()
             match self.check_expr(arg.value, field.type_):
-                case Ok(_): pass
+                case Ok(_):
+                    self.tag_ctor_option_arg_scalar_errors(field_err_mark, arg, record_name, field.name)
                 case Err(e):
-                    if not self.option_census: return Err(e)
+                    val classified = self.classify_ctor_option_arg_error(arg, e, field.type_, record_name, field.name)
+                    if not self.option_census: return Err(classified)
                     # The named values after it, for the counted warning only.
                     val mark = self.errors.len()
                     for later in arg_index + 1..args.len():
@@ -245,7 +311,7 @@ impl HmInferContext:
                                 self.array_cross_site = "field"
                                 val _ = self.check_expr(args[later].value, named_field.type_)
                     self.keep_census_since_v1(mark)
-                    return Err(e)
+                    return Err(classified)
         # Field defaults and omitted-slot initialization remain owned by
         # constructor lowering. HM checks the explicit values and spread.
         Ok(result)

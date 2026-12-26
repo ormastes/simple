@@ -1447,19 +1447,32 @@ fn rsf_collect_return_leaves_v1(body: HirBlock) -> [HirExpr]?:
 
 # reason: a yes/no answer about one function
 @allow(primitive_api)
-pub fn rsf_makes_every_result_v1(fn_def: HirFunction) -> bool:
+pub fn rsf_makes_every_result_v1(fn_def: HirFunction, symbols: SymbolTable? = None) -> bool:
     """Every result of `fn_def` is an `Ok(..)` or `Err(..)` written in its own body, so
-    no other holder has its box. False also when the results cannot all be listed."""
+    no other holder has its box. False also when the results cannot all be listed or
+    when `Ok`/`Err` resolves to a user-defined/imported symbol rather than the builtin."""
     if fn_def.is_async or rsf_has_body_hazard_v1(fn_def.body):
         return false
     val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
-    leaves.len() > 0 and leaves.all(\leaf: rsf_is_result_literal_v1(leaf))
+    leaves.len() > 0 and leaves.all(\leaf: rsf_is_result_literal_v1(leaf, symbols))
 
-fn rsf_is_result_literal_v1(leaf: HirExpr) -> bool:
+fn rsf_is_result_literal_v1(leaf: HirExpr, symbols: SymbolTable?) -> bool:
     match leaf.kind:
-        case HirExprKind.Call(callee, _, _):
+        case HirExprKind.Call(callee, args, _):
+            if args.len() != 1 or args[0].has_name:
+                return false
             match callee.kind:
-                case HirExprKind.NamedVar(_, name): name == "Ok" or name == "Err"
+                case HirExprKind.NamedVar(sym, name):
+                    if name != "Ok" and name != "Err":
+                        return false
+                    val table = match symbols:
+                        case Some(st): st
+                        case None: return false
+                    if val info = table.get_symbol_raw(sym.id):
+                        if name == "Ok":
+                            return info.builtin_method_tag == BUILTIN_METHOD_RESULT_OK
+                        return info.builtin_method_tag == BUILTIN_METHOD_RESULT_ERR
+                    false
                 case _: false
         case _: false
 
@@ -3699,19 +3712,33 @@ impl MirLowering:
         if parts.len() == 1: "Option" else: "Result"
 
     fn rsf_wrapper_ctor_name_v1(leaf: HirExpr) -> text:
-        """"Ok" / "Some" / "Err" for a one-argument builtin wrapper constructor call; "None" for a None leaf."""
+        """"Ok" / "Some" / "Err" for a one-argument builtin wrapper constructor call; "None" for a builtin None leaf.
+        Verifies the callee symbol's `builtin_method_tag` so a user-defined or imported
+        `fn Ok`/`fn Err`/`fn Some`/`fn None` shadowing the builtin is never treated as a fresh wrapper."""
         match leaf.kind:
             case HirExprKind.Call(callee, args, _):
                 if args.len() != 1 or args[0].has_name:
                     return ""
                 match callee.kind:
-                    case HirExprKind.NamedVar(_, name):
-                        if name == "Ok" or name == "Some" or name == "Err":
-                            return name
+                    case HirExprKind.NamedVar(sym, name):
+                        if name != "Ok" and name != "Some" and name != "Err":
+                            return ""
+                        if val info = self.symbols.get_symbol_raw(sym.id):
+                            if name == "Ok" and info.builtin_method_tag == BUILTIN_METHOD_RESULT_OK:
+                                return "Ok"
+                            if name == "Err" and info.builtin_method_tag == BUILTIN_METHOD_RESULT_ERR:
+                                return "Err"
+                            if name == "Some" and info.builtin_method_tag == BUILTIN_METHOD_OPTION_SOME:
+                                return "Some"
                         ""
                     case _: ""
-            case HirExprKind.NamedVar(_, name):
-                if name == "None": "None" else: ""
+            case HirExprKind.NamedVar(sym, name):
+                if name != "None":
+                    return ""
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.builtin_method_tag == BUILTIN_METHOD_OPTION_NONE:
+                        return "None"
+                ""
             case HirExprKind.NilLit: "None"
             case _: ""
 

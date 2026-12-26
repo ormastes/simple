@@ -687,6 +687,33 @@ impl MirLowering:
                 case _: ()
         None
 
+    fn ctor_arg_optional_into_non_optional_message(struct_name: text, field_name: text, index: i64, declared: HirType, expression: HirExpr, arg_local: LocalId) -> text?:
+        # Constructor-field twin of `call_arg_optional_into_non_optional_message`:
+        # refuses direct optional array-accessor results (`.pop()`/`.first()`/
+        # `.last()`/`.min()`/`.max()`) passed into a non-optional struct/class
+        # field (positional `S(xs.pop())`, spread+positional `S(..base, xs.pop())`,
+        # or named `S(b: xs.pop())`). Bound locals are judged by type inference
+        # (with flow narrowing) rather than here so guarded locals stay valid.
+        # doc/08_tracking/bug/ctor_optional_argument_into_plain_field_no_type_error_2026-12-24.md
+        match declared.kind:
+            case HirTypeKind.Optional(_) | HirTypeKind.Any: return None
+            case _: ()
+        var method_name = ""
+        match expression.kind:
+            case HirExprKind.MethodCall(_, method, method_args, _):
+                if method_args.len() == 0: method_name = method
+            case _: ()
+        if not ["pop", "first", "last", "min", "max"].contains(method_name): return None
+        if val actual = self.find_local_hir_type(arg_local.id):
+            match actual.kind:
+                case HirTypeKind.Optional(actual_inner):
+                    if enum_payload_types_alias_compatible(declared, actual_inner, self.symbols):
+                        val declared_name = self.enum_payload_declared_name(declared)
+                        val context = "; function={self.mir_tag_probe_active_function} module={self.current_module_id} arg_at={expression.span.file}:{expression.span.line}:{expression.span.col}"
+                        return Some("constructor '{struct_name}': field '{field_name}' type mismatch at {index}: optional '{declared_name}?' value from `.{method_name}()` into non-optional field (declared '{declared_name}'); unwrap it first (`if val`, or `.unwrap()` under a length guard){context}")
+                case _: ()
+        None
+
     fn enum_payload_declared_name(declared_type: HirType) -> text:
         match declared_type.kind:
             case HirTypeKind.Named(owner, _):
