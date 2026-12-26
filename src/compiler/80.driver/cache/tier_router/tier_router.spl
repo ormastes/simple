@@ -96,7 +96,8 @@ fn tier_router_backfill(tr: TierRouter, ns: CacheNamespace, action_digest: text,
             val content = cas_get(tr.l2_root, d)
             match content:
                 case Some(bytes):
-                    cas_put(tr.l1_root, bytes)
+                    if cas_put(tr.l1_root, bytes) != d:
+                        return false
                 case None:
                     # L2 artifact vanished/corrupt between the manifest hit
                     # and the copy — closure is broken, refuse the backfill.
@@ -142,9 +143,10 @@ fn tier_router_lookup(tr: TierRouter, ns: CacheNamespace, action_digest: text) -
             match result_manifest_get(tr.l2_root, action_digest):
                 case Some(m):
                     if result_manifest_digest(m) == expected_digest:
-                        tier_router_backfill(tr, ns, action_digest, m)
-                        tr.memo[memo_key] = m
-                        return TierLookupResult.HitL2Backfilled(m)
+                        if tier_router_backfill(tr, ns, action_digest, m):
+                            tr.memo[memo_key] = m
+                            return TierLookupResult.HitL2Backfilled(m)
+                        return TierLookupResult.Miss
                 case None:
                     pass_do_nothing
         case IndexLookupResult.Miss:
@@ -177,7 +179,53 @@ fn tier_router_publish(tr: TierRouter, ns: CacheNamespace, action_digest: text, 
     tr.memo[tier_router_memo_key(ns, action_digest)] = m
     TierPublishResult.Published
 
-export TierRouter, TierLookupResult, TierPublishResult
+# ============================================================================
+# Explicit verified L2 publication (additive, fail-closed).
+# Copies any missing verified artifacts from L1 -> L2 CAS, verifies closure
+# completeness in L2, checks the MachineLocal action index for conflicts, and
+# writes the ResultManifest into L2.
+# ============================================================================
+
+enum TierL2PublishResult:
+    PublishedL2
+    L2Unavailable
+    ClosureIncomplete
+    Conflict(text, text)
+
+fn tier_router_publish_l2(tr: TierRouter, action_digest: text, m: ResultManifest) -> TierL2PublishResult:
+    if tr.l2_root == "":
+        return TierL2PublishResult.L2Unavailable
+    if m.action_digest != action_digest:
+        return TierL2PublishResult.ClosureIncomplete
+    for d in m.artifact_digests:
+        var have_verified = false
+        if cas_has(tr.l2_root, d):
+            match cas_get(tr.l2_root, d):
+                case Some(_):
+                    have_verified = true
+                case None:
+                    have_verified = false
+        if not have_verified:
+            match cas_get(tr.l1_root, d):
+                case Some(bytes):
+                    if cas_put(tr.l2_root, bytes) != d:
+                        return TierL2PublishResult.ClosureIncomplete
+                case None:
+                    return TierL2PublishResult.ClosureIncomplete
+    if not result_manifest_closure_complete(tr.l2_root, m):
+        return TierL2PublishResult.ClosureIncomplete
+    val digest = result_manifest_digest(m)
+    match action_index_put(tr.l2_root, CacheNamespace.MachineLocal, action_digest, digest):
+        case IndexPutResult.Conflict(existing, attempted):
+            return TierL2PublishResult.Conflict(existing, attempted)
+        case IndexPutResult.Ok:
+            pass_do_nothing
+    if not result_manifest_put(tr.l2_root, action_digest, m):
+        return TierL2PublishResult.ClosureIncomplete
+    TierL2PublishResult.PublishedL2
+
+export TierRouter, TierLookupResult, TierPublishResult, TierL2PublishResult
 export tier_router_l1_root, tier_router_l2_root, tier_router_open
-export tier_router_lookup, tier_router_publish, tier_lookup_result_manifest
+export tier_router_lookup, tier_router_publish, tier_router_publish_l2
+export tier_lookup_result_manifest
 export result_manifest_digest

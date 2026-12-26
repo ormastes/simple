@@ -1,0 +1,799 @@
+# Candidate Index v1 — path-independent cross-directory candidate reuse.
+#
+# Additive, opt-in, fail-closed index mapping a path-independent
+# CandidateKeyV1 digest to at most 8 recent CandidateManifestV1 variants
+# (deduped by action_digest, evicting oldest on overflow).
+#
+# Replay verifies:
+#   - Candidate key identity match
+#   - Allowed-root containment (rejects absolute paths, drive letters, `..`,
+#     and root roles outside the caller's allowed root policy)
+#   - Ordered positive/negative ResolutionProbeV1 entries (probe order is
+#     semantic; a newly resolved negative probe catches shadowed imports)
+#   - Specialization key identity (script semantics can be reused while a
+#     different JIT specialization key refuses executable reuse)
+#   - Payload SHA-256 verification (tampered payloads are refused even when
+#     action and probes match)
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use compiler.common.cache.canonical_identity.{
+    canon_str, canon_nat, canon_field, canon_seq, canonical_identity_sort_texts
+}
+
+val CANDIDATE_INDEX_MAX_VARIANTS_V1: i64 = 8
+val CANDIDATE_KEY_DOMAIN_V1: text = "simple/candidate-key/v1"
+val CANDIDATE_PARSE_DOMAIN_V1: text = "simple/candidate-parse/v1"
+val CANDIDATE_PROBES_DOMAIN_V1: text = "simple/candidate-probes/v1"
+val CANDIDATE_SEMANTIC_DOMAIN_V1: text = "simple/candidate-semantic/v1"
+val CANDIDATE_EXECUTABLE_DOMAIN_V1: text = "simple/candidate-executable/v1"
+val CANDIDATE_ACTION_DOMAIN_V1: text = "simple/candidate-action/v1"
+val CANDIDATE_INDEX_HEADER_V1: text = "simple-candidate-index-v1"
+
+# ============================================================================
+# Core structs
+# ============================================================================
+
+struct CandidateKeyV1:
+    source_digest: text
+    language: text
+    parser_profile: text
+    entry_role: text
+    trust_domain: text
+    artifact_kind: text
+
+struct ResolutionProbeV1:
+    root_role: text
+    module_name: text
+    resolved: bool
+    content_digest: text
+
+struct CandidateManifestV1:
+    candidate_key_digest: text
+    probes: [ResolutionProbeV1]
+    dependency_digests: [text]
+    action_digest: text
+    semantic_digest: text
+    parse_digest: text
+    specialization_key: text
+    artifact_digest: text
+    payload_sha256: text
+    producer_digest: text
+    allowed_roots: [text]
+
+struct CandidateIndexBucketV1:
+    candidate_key_digest: text
+    variants: [CandidateManifestV1]
+
+struct CandidateIndexV1:
+    buckets: [CandidateIndexBucketV1]
+
+enum CandidateReplayStatusV1:
+    Matched
+    ProbeMismatch(text)
+    SpecializationMismatch(text)
+    AllowedRootViolation(text)
+    PayloadTampered(text)
+    KeyMismatch(text)
+    InvalidManifest(text)
+
+struct CandidateReplayRequestV1:
+    expected_key_digest: text
+    diagnostic_origin: text
+    allowed_roots: [text]
+    visible_modules: Dict<text, text>
+    specialization_key: text
+    payload: text
+
+struct CandidateReplayResultV1:
+    status: CandidateReplayStatusV1
+    reusable_parse: bool
+    reusable_semantic: bool
+    reusable_executable: bool
+    diagnostic_origin: text
+    parse_digest: text
+    semantic_digest: text
+    executable_digest: text
+    specialization_key: text
+
+# ============================================================================
+# Validation helpers (pure, fail-closed)
+# ============================================================================
+
+fn _is_ascii_alpha(code: i64) -> bool:
+    (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+
+fn _contains_nul(value: text) -> bool:
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        if (value.byte_at(i) as i64) == 0:
+            return true
+        i = i + 1
+    false
+
+fn _is_absolute_path_v1(value: text) -> bool:
+    if value.byte_len() == 0:
+        return false
+    if value.starts_with("/") or value.starts_with("\\"):
+        return true
+    if value.byte_len() >= 2:
+        val b0 = value.byte_at(0) as i64
+        val b1 = value.byte_at(1) as i64
+        if _is_ascii_alpha(b0) and b1 == 58:
+            return true
+    false
+
+fn _has_parent_traversal_v1(value: text) -> bool:
+    val norm = value.replace("\\", "/")
+    for seg in norm.split("/"):
+        if seg == "..":
+            return true
+    false
+
+fn _candidate_key_field_valid_v1(value: text) -> bool:
+    if value.trim() == "":
+        return false
+    if _contains_nul(value):
+        return false
+    if _is_absolute_path_v1(value):
+        return false
+    if _has_parent_traversal_v1(value):
+        return false
+    true
+
+fn candidate_relative_path_valid_v1(value: text) -> bool:
+    if value.trim() == "":
+        return false
+    if _contains_nul(value):
+        return false
+    if _is_absolute_path_v1(value):
+        return false
+    if _has_parent_traversal_v1(value):
+        return false
+    true
+
+fn _text_list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn candidate_root_role_valid_v1(role: text) -> bool:
+    if not candidate_relative_path_valid_v1(role):
+        return false
+    if role.contains("/") or role.contains("\\") or role.contains(":"):
+        return false
+    true
+
+fn candidate_probe_valid_v1(probe: ResolutionProbeV1, allowed_roots: [text]) -> bool:
+    if allowed_roots.len() == 0:
+        return false
+    if not candidate_root_role_valid_v1(probe.root_role):
+        return false
+    if not _text_list_contains(allowed_roots, probe.root_role):
+        return false
+    if not candidate_relative_path_valid_v1(probe.module_name):
+        return false
+    if probe.module_name.contains(":"):
+        return false
+    if probe.resolved:
+        if probe.content_digest.trim() == "" or _is_absolute_path_v1(probe.content_digest):
+            return false
+    else:
+        if probe.content_digest != "":
+            return false
+    true
+
+# ============================================================================
+# Canonical digests
+# ============================================================================
+
+fn candidate_key_digest_v1(key: CandidateKeyV1) -> text?:
+    if not _candidate_key_field_valid_v1(key.source_digest):
+        return None
+    if not _candidate_key_field_valid_v1(key.language):
+        return None
+    if not _candidate_key_field_valid_v1(key.parser_profile):
+        return None
+    if not _candidate_key_field_valid_v1(key.entry_role):
+        return None
+    if not _candidate_key_field_valid_v1(key.trust_domain):
+        return None
+    if not _candidate_key_field_valid_v1(key.artifact_kind):
+        return None
+    val fields = [
+        canon_field("source_digest", canon_str(key.source_digest)),
+        canon_field("language", canon_str(key.language)),
+        canon_field("parser_profile", canon_str(key.parser_profile)),
+        canon_field("entry_role", canon_str(key.entry_role)),
+        canon_field("trust_domain", canon_str(key.trust_domain)),
+        canon_field("artifact_kind", canon_str(key.artifact_kind))
+    ]
+    Some(sha256_text(canon_field(CANDIDATE_KEY_DOMAIN_V1, canon_seq(fields))))
+
+fn candidate_parse_digest_v1(source_digest: text, parser_profile: text) -> text:
+    val fields = [
+        canon_field("source_digest", canon_str(source_digest)),
+        canon_field("parser_profile", canon_str(parser_profile))
+    ]
+    sha256_text(canon_field(CANDIDATE_PARSE_DOMAIN_V1, canon_seq(fields)))
+
+# Probes stay strictly ORDERED — probe order is semantic.
+fn candidate_probes_digest_v1(probes: [ResolutionProbeV1]) -> text:
+    var items: [text] = []
+    for p in probes:
+        val resolved_nat = if p.resolved: 1 else: 0
+        val pfields = [
+            canon_field("root_role", canon_str(p.root_role)),
+            canon_field("module_name", canon_str(p.module_name)),
+            canon_field("resolved", canon_nat(resolved_nat)),
+            canon_field("content_digest", canon_str(p.content_digest))
+        ]
+        items.push(canon_seq(pfields))
+    sha256_text(canon_field(CANDIDATE_PROBES_DOMAIN_V1, canon_seq(items)))
+
+fn candidate_semantic_digest_v1(parse_digest: text, probes: [ResolutionProbeV1], dependency_digests: [text]) -> text:
+    val sorted_deps = canonical_identity_sort_texts(dependency_digests)
+    var dep_items: [text] = []
+    for d in sorted_deps:
+        dep_items.push(canon_str(d))
+    val fields = [
+        canon_field("parse_digest", canon_str(parse_digest)),
+        canon_field("probes_digest", canon_str(candidate_probes_digest_v1(probes))),
+        canon_field("deps", canon_seq(dep_items))
+    ]
+    sha256_text(canon_field(CANDIDATE_SEMANTIC_DOMAIN_V1, canon_seq(fields)))
+
+fn candidate_executable_digest_v1(semantic_digest: text, specialization_key: text, producer_digest: text) -> text:
+    val fields = [
+        canon_field("semantic_digest", canon_str(semantic_digest)),
+        canon_field("specialization_key", canon_str(specialization_key)),
+        canon_field("producer_digest", canon_str(producer_digest))
+    ]
+    sha256_text(canon_field(CANDIDATE_EXECUTABLE_DOMAIN_V1, canon_seq(fields)))
+
+fn candidate_action_digest_v1(candidate_key_digest: text, semantic_digest: text, specialization_key: text, producer_digest: text) -> text:
+    val fields = [
+        canon_field("candidate_key_digest", canon_str(candidate_key_digest)),
+        canon_field("semantic_digest", canon_str(semantic_digest)),
+        canon_field("specialization_key", canon_str(specialization_key)),
+        canon_field("producer_digest", canon_str(producer_digest))
+    ]
+    sha256_text(canon_field(CANDIDATE_ACTION_DOMAIN_V1, canon_seq(fields)))
+
+fn candidate_manifest_build_v1(
+    key: CandidateKeyV1,
+    probes: [ResolutionProbeV1],
+    dependency_digests: [text],
+    specialization_key: text,
+    payload: text,
+    producer_digest: text,
+    allowed_roots: [text]
+) -> CandidateManifestV1?:
+    val key_digest = match candidate_key_digest_v1(key):
+        case Some(d): d
+        case None: return None
+    val parse_digest = candidate_parse_digest_v1(key.source_digest, key.parser_profile)
+    val sorted_deps = canonical_identity_sort_texts(dependency_digests)
+    val semantic_digest = candidate_semantic_digest_v1(parse_digest, probes, sorted_deps)
+    val exec_digest = candidate_executable_digest_v1(semantic_digest, specialization_key, producer_digest)
+    val action_digest = candidate_action_digest_v1(key_digest, semantic_digest, specialization_key, producer_digest)
+    val payload_sha = sha256_text(payload)
+    Some(CandidateManifestV1(
+        candidate_key_digest: key_digest,
+        probes: probes,
+        dependency_digests: sorted_deps,
+        action_digest: action_digest,
+        semantic_digest: semantic_digest,
+        parse_digest: parse_digest,
+        specialization_key: specialization_key,
+        artifact_digest: exec_digest,
+        payload_sha256: payload_sha,
+        producer_digest: producer_digest,
+        allowed_roots: allowed_roots
+    ))
+
+# ============================================================================
+# Bounded CandidateIndexV1 (max 8 recent variants per candidate key)
+# ============================================================================
+
+fn candidate_index_empty_v1() -> CandidateIndexV1:
+    CandidateIndexV1(buckets: [])
+
+fn candidate_index_variants_v1(index: CandidateIndexV1, candidate_key_digest: text) -> [CandidateManifestV1]:
+    for bucket in index.buckets:
+        if bucket.candidate_key_digest == candidate_key_digest:
+            return bucket.variants
+    []
+
+fn _append_bounded_variant_v1(existing: [CandidateManifestV1], entry: CandidateManifestV1) -> [CandidateManifestV1]:
+    var kept: [CandidateManifestV1] = []
+    for item in existing:
+        if item.action_digest != entry.action_digest:
+            kept.push(item)
+    kept.push(entry)
+    val overflow = kept.len() - CANDIDATE_INDEX_MAX_VARIANTS_V1
+    if overflow <= 0:
+        return kept
+    var trimmed: [CandidateManifestV1] = []
+    var i: i64 = overflow
+    while i < kept.len():
+        trimmed.push(kept[i])
+        i = i + 1
+    trimmed
+
+fn candidate_index_insert_v1(index: CandidateIndexV1, manifest: CandidateManifestV1) -> CandidateIndexV1:
+    if manifest.candidate_key_digest.trim() == "" or manifest.action_digest.trim() == "":
+        return index
+    var new_buckets: [CandidateIndexBucketV1] = []
+    var updated = false
+    for bucket in index.buckets:
+        if bucket.candidate_key_digest == manifest.candidate_key_digest:
+            val variants = _append_bounded_variant_v1(bucket.variants, manifest)
+            new_buckets.push(CandidateIndexBucketV1(
+                candidate_key_digest: bucket.candidate_key_digest,
+                variants: variants
+            ))
+            updated = true
+        else:
+            new_buckets.push(bucket)
+    if not updated:
+        new_buckets.push(CandidateIndexBucketV1(
+            candidate_key_digest: manifest.candidate_key_digest,
+            variants: [manifest]
+        ))
+    CandidateIndexV1(buckets: new_buckets)
+
+# ============================================================================
+# Pure length-prefixed encode / decode (fail-closed)
+# ============================================================================
+
+fn _enc_str(value: text) -> text:
+    "{value.len()}:{value}"
+
+fn _enc_nat(value: i64) -> text:
+    "{value};"
+
+fn _enc_bool(value: bool) -> text:
+    if value: "1" else: "0"
+
+fn _enc_text_list(items: [text]) -> text:
+    var parts: [text] = [_enc_nat(items.len())]
+    for item in items:
+        parts.push(_enc_str(item))
+    parts.join("")
+
+fn _enc_probe(p: ResolutionProbeV1) -> text:
+    _enc_str(p.root_role) + _enc_str(p.module_name) + _enc_bool(p.resolved) + _enc_str(p.content_digest)
+
+fn _enc_manifest(m: CandidateManifestV1) -> text:
+    var probe_parts: [text] = [_enc_nat(m.probes.len())]
+    for p in m.probes:
+        probe_parts.push(_enc_probe(p))
+    val parts = [
+        _enc_str(m.candidate_key_digest),
+        probe_parts.join(""),
+        _enc_text_list(m.dependency_digests),
+        _enc_str(m.action_digest),
+        _enc_str(m.semantic_digest),
+        _enc_str(m.parse_digest),
+        _enc_str(m.specialization_key),
+        _enc_str(m.artifact_digest),
+        _enc_str(m.payload_sha256),
+        _enc_str(m.producer_digest),
+        _enc_text_list(m.allowed_roots)
+    ]
+    parts.join("")
+
+fn candidate_index_encode_v1(index: CandidateIndexV1) -> text:
+    var parts: [text] = [_enc_str(CANDIDATE_INDEX_HEADER_V1), _enc_nat(index.buckets.len())]
+    for bucket in index.buckets:
+        parts.push(_enc_str(bucket.candidate_key_digest))
+        parts.push(_enc_nat(bucket.variants.len()))
+        for v in bucket.variants:
+            parts.push(_enc_manifest(v))
+    parts.join("")
+
+struct _NatDecode:
+    ok: bool
+    value: i64
+    next_pos: i64
+
+struct _StrDecode:
+    ok: bool
+    value: text
+    next_pos: i64
+
+struct _BoolDecode:
+    ok: bool
+    value: bool
+    next_pos: i64
+
+struct _TextListDecode:
+    ok: bool
+    items: [text]
+    next_pos: i64
+
+struct _ProbeDecode:
+    ok: bool
+    probe: ResolutionProbeV1
+    next_pos: i64
+
+struct _ManifestDecode:
+    ok: bool
+    manifest: CandidateManifestV1
+    next_pos: i64
+
+fn _dec_nat_until(data: text, start: i64, term_code: i64) -> _NatDecode:
+    val total = data.len()
+    var pos = start
+    var value: i64 = 0
+    var digits: i64 = 0
+    while pos < total:
+        val ch = data.substring(pos, pos + 1)
+        if ch.len() != 1:
+            return _NatDecode(ok: false, value: 0, next_pos: start)
+        val code = ch.byte_at(0) as i64
+        if code == term_code:
+            if digits == 0:
+                return _NatDecode(ok: false, value: 0, next_pos: start)
+            return _NatDecode(ok: true, value: value, next_pos: pos + 1)
+        if code < 48 or code > 57:
+            return _NatDecode(ok: false, value: 0, next_pos: start)
+        val digit = code - 48
+        if value > 100000000:
+            return _NatDecode(ok: false, value: 0, next_pos: start)
+        value = value * 10 + digit
+        digits = digits + 1
+        pos = pos + 1
+    _NatDecode(ok: false, value: 0, next_pos: start)
+
+fn _dec_nat(data: text, start: i64) -> _NatDecode:
+    _dec_nat_until(data, start, 59)
+
+fn _dec_str(data: text, start: i64) -> _StrDecode:
+    val len_res = _dec_nat_until(data, start, 58)
+    if not len_res.ok:
+        return _StrDecode(ok: false, value: "", next_pos: start)
+    val n = len_res.value
+    val s = len_res.next_pos
+    val e = s + n
+    if n < 0 or e > data.len():
+        return _StrDecode(ok: false, value: "", next_pos: start)
+    _StrDecode(ok: true, value: data.substring(s, e), next_pos: e)
+
+fn _dec_bool(data: text, start: i64) -> _BoolDecode:
+    if start + 1 > data.len():
+        return _BoolDecode(ok: false, value: false, next_pos: start)
+    val ch = data.substring(start, start + 1)
+    if ch == "1":
+        return _BoolDecode(ok: true, value: true, next_pos: start + 1)
+    if ch == "0":
+        return _BoolDecode(ok: true, value: false, next_pos: start + 1)
+    _BoolDecode(ok: false, value: false, next_pos: start)
+
+fn _dec_text_list(data: text, start: i64) -> _TextListDecode:
+    val cnt = _dec_nat(data, start)
+    if not cnt.ok or cnt.value < 0:
+        return _TextListDecode(ok: false, items: [], next_pos: start)
+    var pos = cnt.next_pos
+    var items: [text] = []
+    var i: i64 = 0
+    while i < cnt.value:
+        val item = _dec_str(data, pos)
+        if not item.ok:
+            return _TextListDecode(ok: false, items: [], next_pos: start)
+        items.push(item.value)
+        pos = item.next_pos
+        i = i + 1
+    _TextListDecode(ok: true, items: items, next_pos: pos)
+
+fn _empty_probe() -> ResolutionProbeV1:
+    ResolutionProbeV1(root_role: "", module_name: "", resolved: false, content_digest: "")
+
+fn _empty_manifest() -> CandidateManifestV1:
+    CandidateManifestV1(
+        candidate_key_digest: "",
+        probes: [],
+        dependency_digests: [],
+        action_digest: "",
+        semantic_digest: "",
+        parse_digest: "",
+        specialization_key: "",
+        artifact_digest: "",
+        payload_sha256: "",
+        producer_digest: "",
+        allowed_roots: []
+    )
+
+fn _dec_probe(data: text, start: i64) -> _ProbeDecode:
+    val role = _dec_str(data, start)
+    if not role.ok:
+        return _ProbeDecode(ok: false, probe: _empty_probe(), next_pos: start)
+    val mod_name = _dec_str(data, role.next_pos)
+    if not mod_name.ok:
+        return _ProbeDecode(ok: false, probe: _empty_probe(), next_pos: start)
+    val resolved = _dec_bool(data, mod_name.next_pos)
+    if not resolved.ok:
+        return _ProbeDecode(ok: false, probe: _empty_probe(), next_pos: start)
+    val digest = _dec_str(data, resolved.next_pos)
+    if not digest.ok:
+        return _ProbeDecode(ok: false, probe: _empty_probe(), next_pos: start)
+    _ProbeDecode(
+        ok: true,
+        probe: ResolutionProbeV1(
+            root_role: role.value,
+            module_name: mod_name.value,
+            resolved: resolved.value,
+            content_digest: digest.value
+        ),
+        next_pos: digest.next_pos
+    )
+
+fn _dec_manifest(data: text, start: i64) -> _ManifestDecode:
+    val ckey = _dec_str(data, start)
+    if not ckey.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val pcnt = _dec_nat(data, ckey.next_pos)
+    if not pcnt.ok or pcnt.value < 0:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    var pos = pcnt.next_pos
+    var probes: [ResolutionProbeV1] = []
+    var pi: i64 = 0
+    while pi < pcnt.value:
+        val pr = _dec_probe(data, pos)
+        if not pr.ok:
+            return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+        probes.push(pr.probe)
+        pos = pr.next_pos
+        pi = pi + 1
+    val deps = _dec_text_list(data, pos)
+    if not deps.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val act = _dec_str(data, deps.next_pos)
+    if not act.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val sem = _dec_str(data, act.next_pos)
+    if not sem.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val parse = _dec_str(data, sem.next_pos)
+    if not parse.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val spec = _dec_str(data, parse.next_pos)
+    if not spec.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val art = _dec_str(data, spec.next_pos)
+    if not art.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val psha = _dec_str(data, art.next_pos)
+    if not psha.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val prod = _dec_str(data, psha.next_pos)
+    if not prod.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    val roots = _dec_text_list(data, prod.next_pos)
+    if not roots.ok:
+        return _ManifestDecode(ok: false, manifest: _empty_manifest(), next_pos: start)
+    _ManifestDecode(
+        ok: true,
+        manifest: CandidateManifestV1(
+            candidate_key_digest: ckey.value,
+            probes: probes,
+            dependency_digests: deps.items,
+            action_digest: act.value,
+            semantic_digest: sem.value,
+            parse_digest: parse.value,
+            specialization_key: spec.value,
+            artifact_digest: art.value,
+            payload_sha256: psha.value,
+            producer_digest: prod.value,
+            allowed_roots: roots.items
+        ),
+        next_pos: roots.next_pos
+    )
+
+fn candidate_index_decode_v1(raw: text) -> CandidateIndexV1?:
+    val hdr = _dec_str(raw, 0)
+    if not hdr.ok or hdr.value != CANDIDATE_INDEX_HEADER_V1:
+        return None
+    val bcnt = _dec_nat(raw, hdr.next_pos)
+    if not bcnt.ok or bcnt.value < 0:
+        return None
+    var pos = bcnt.next_pos
+    var buckets: [CandidateIndexBucketV1] = []
+    var seen_keys: [text] = []
+    var bi: i64 = 0
+    while bi < bcnt.value:
+        val bkey = _dec_str(raw, pos)
+        if not bkey.ok or bkey.value.trim() == "":
+            return None
+        if _text_list_contains(seen_keys, bkey.value):
+            return None
+        seen_keys.push(bkey.value)
+        val vcnt = _dec_nat(raw, bkey.next_pos)
+        if not vcnt.ok or vcnt.value < 0 or vcnt.value > CANDIDATE_INDEX_MAX_VARIANTS_V1:
+            return None
+        pos = vcnt.next_pos
+        var variants: [CandidateManifestV1] = []
+        var seen_actions: [text] = []
+        var vi: i64 = 0
+        while vi < vcnt.value:
+            val md = _dec_manifest(raw, pos)
+            if not md.ok:
+                return None
+            if md.manifest.candidate_key_digest != bkey.value:
+                return None
+            if md.manifest.action_digest.trim() == "" or _text_list_contains(seen_actions, md.manifest.action_digest):
+                return None
+            seen_actions.push(md.manifest.action_digest)
+            variants.push(md.manifest)
+            pos = md.next_pos
+            vi = vi + 1
+        buckets.push(CandidateIndexBucketV1(
+            candidate_key_digest: bkey.value,
+            variants: variants
+        ))
+        bi = bi + 1
+    if pos != raw.len():
+        return None
+    Some(CandidateIndexV1(buckets: buckets))
+
+# ============================================================================
+# Replay verification (fail-closed)
+# ============================================================================
+
+fn _replay_fail(
+    status: CandidateReplayStatusV1,
+    reusable_parse: bool,
+    reusable_semantic: bool,
+    origin: text,
+    parse_digest: text,
+    semantic_digest: text,
+    specialization_key: text
+) -> CandidateReplayResultV1:
+    CandidateReplayResultV1(
+        status: status,
+        reusable_parse: reusable_parse,
+        reusable_semantic: reusable_semantic,
+        reusable_executable: false,
+        diagnostic_origin: origin,
+        parse_digest: parse_digest,
+        semantic_digest: semantic_digest,
+        executable_digest: "",
+        specialization_key: specialization_key
+    )
+
+fn candidate_replay_v1(manifest: CandidateManifestV1, request: CandidateReplayRequestV1) -> CandidateReplayResultV1:
+    if request.expected_key_digest.trim() == "" or manifest.candidate_key_digest != request.expected_key_digest:
+        return _replay_fail(
+            CandidateReplayStatusV1.KeyMismatch("candidate key digest mismatch"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+
+    if request.allowed_roots.len() == 0 or manifest.allowed_roots.len() == 0:
+        return _replay_fail(
+            CandidateReplayStatusV1.AllowedRootViolation("empty allowed_roots policy"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+
+    for req_root in request.allowed_roots:
+        if not candidate_root_role_valid_v1(req_root):
+            return _replay_fail(
+                CandidateReplayStatusV1.AllowedRootViolation("invalid caller root role: {req_root}"),
+                false, false, request.diagnostic_origin, "", "", request.specialization_key
+            )
+
+    for man_root in manifest.allowed_roots:
+        if not candidate_root_role_valid_v1(man_root) or not _text_list_contains(request.allowed_roots, man_root):
+            return _replay_fail(
+                CandidateReplayStatusV1.AllowedRootViolation("manifest root escapes allowed policy: {man_root}"),
+                false, false, request.diagnostic_origin, "", "", request.specialization_key
+            )
+
+    for probe in manifest.probes:
+        if not candidate_probe_valid_v1(probe, manifest.allowed_roots):
+            return _replay_fail(
+                CandidateReplayStatusV1.AllowedRootViolation("probe escapes manifest allowed roots: {probe.root_role}:{probe.module_name}"),
+                false, false, request.diagnostic_origin, "", "", request.specialization_key
+            )
+        if not candidate_probe_valid_v1(probe, request.allowed_roots):
+            return _replay_fail(
+                CandidateReplayStatusV1.AllowedRootViolation("probe escapes caller allowed roots: {probe.root_role}:{probe.module_name}"),
+                false, false, request.diagnostic_origin, "", "", request.specialization_key
+            )
+
+    if manifest.parse_digest == "" or manifest.semantic_digest == "" or manifest.action_digest == "" or manifest.artifact_digest == "" or not sha256_lower_hex_valid(manifest.payload_sha256):
+        return _replay_fail(
+            CandidateReplayStatusV1.InvalidManifest("missing or malformed manifest digest"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+
+    for probe in manifest.probes:
+        val lookup_key = "{probe.root_role}:{probe.module_name}"
+        if probe.resolved:
+            if not request.visible_modules.has(lookup_key):
+                return _replay_fail(
+                    CandidateReplayStatusV1.ProbeMismatch("positive probe missing: {lookup_key}"),
+                    true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
+                )
+            val actual_digest = request.visible_modules[lookup_key]
+            if actual_digest != probe.content_digest:
+                return _replay_fail(
+                    CandidateReplayStatusV1.ProbeMismatch("positive probe digest changed: {lookup_key}"),
+                    true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
+                )
+        else:
+            if request.visible_modules.has(lookup_key):
+                return _replay_fail(
+                    CandidateReplayStatusV1.ProbeMismatch("negative probe now resolves: {lookup_key}"),
+                    true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
+                )
+
+    if request.specialization_key != manifest.specialization_key:
+        return _replay_fail(
+            CandidateReplayStatusV1.SpecializationMismatch("specialization key differs"),
+            true, true, request.diagnostic_origin, manifest.parse_digest, manifest.semantic_digest, request.specialization_key
+        )
+
+    val actual_payload_sha = sha256_text(request.payload)
+    if actual_payload_sha != manifest.payload_sha256:
+        return _replay_fail(
+            CandidateReplayStatusV1.PayloadTampered("payload sha256 mismatch"),
+            true, true, request.diagnostic_origin, manifest.parse_digest, manifest.semantic_digest, request.specialization_key
+        )
+
+    val exec_digest = candidate_executable_digest_v1(
+        manifest.semantic_digest, manifest.specialization_key, manifest.producer_digest
+    )
+    CandidateReplayResultV1(
+        status: CandidateReplayStatusV1.Matched,
+        reusable_parse: true,
+        reusable_semantic: true,
+        reusable_executable: true,
+        diagnostic_origin: request.diagnostic_origin,
+        parse_digest: manifest.parse_digest,
+        semantic_digest: manifest.semantic_digest,
+        executable_digest: exec_digest,
+        specialization_key: manifest.specialization_key
+    )
+
+fn candidate_index_replay_v1(index: CandidateIndexV1, request: CandidateReplayRequestV1) -> CandidateReplayResultV1:
+    val variants = candidate_index_variants_v1(index, request.expected_key_digest)
+    if variants.len() == 0:
+        return _replay_fail(
+            CandidateReplayStatusV1.KeyMismatch("no candidate variants for key"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+    var best = _replay_fail(
+        CandidateReplayStatusV1.KeyMismatch("no candidate variants matched"),
+        false, false, request.diagnostic_origin, "", "", request.specialization_key
+    )
+    var i: i64 = variants.len() - 1
+    var have_best = false
+    while i >= 0:
+        val res = candidate_replay_v1(variants[i], request)
+        match res.status:
+            case CandidateReplayStatusV1.Matched:
+                return res
+            case _:
+                if not have_best:
+                    best = res
+                    have_best = true
+        i = i - 1
+    best
+
+export CANDIDATE_INDEX_MAX_VARIANTS_V1, CANDIDATE_KEY_DOMAIN_V1
+export CANDIDATE_PARSE_DOMAIN_V1, CANDIDATE_PROBES_DOMAIN_V1
+export CANDIDATE_SEMANTIC_DOMAIN_V1, CANDIDATE_EXECUTABLE_DOMAIN_V1
+export CANDIDATE_ACTION_DOMAIN_V1, CANDIDATE_INDEX_HEADER_V1
+export CandidateKeyV1, ResolutionProbeV1, CandidateManifestV1
+export CandidateIndexBucketV1, CandidateIndexV1
+export CandidateReplayStatusV1, CandidateReplayRequestV1, CandidateReplayResultV1
+export candidate_relative_path_valid_v1, candidate_root_role_valid_v1, candidate_probe_valid_v1
+export candidate_key_digest_v1, candidate_parse_digest_v1, candidate_probes_digest_v1
+export candidate_semantic_digest_v1, candidate_executable_digest_v1, candidate_action_digest_v1
+export candidate_manifest_build_v1
+export candidate_index_empty_v1, candidate_index_variants_v1, candidate_index_insert_v1
+export candidate_index_encode_v1, candidate_index_decode_v1
+export candidate_replay_v1, candidate_index_replay_v1
