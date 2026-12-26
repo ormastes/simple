@@ -36,6 +36,7 @@ fn as_f64(v: &Value) -> Result<f64, CompileError> {
         Value::Float(f) => Ok(*f),
         Value::Float32(f) => Ok(*f as f64),
         Value::Int(i) => Ok(*i as f64),
+        Value::UInt { value, .. } => Ok(*value as f64),
         _ => {
             let ctx = ErrorContext::new()
                 .with_code(codes::TYPE_MISMATCH)
@@ -91,6 +92,47 @@ pub fn abs(args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
+/// Compare two integer values without losing unsigned range.
+/// When both operands are `Value::UInt`, compares as `u64` and returns
+/// `Value::UInt` with the wider width. When mixing `Value::UInt` and
+/// `Value::Int`, compares as `i128` and preserves `Value::UInt` if the
+/// winning value exceeds `i64::MAX`.
+fn int_min_max(a: &Value, b: &Value, want_max: bool) -> Result<Value, CompileError> {
+    if let (Value::UInt { value: av, width: aw }, Value::UInt { value: bv, width: bw }) = (a, b) {
+        let chosen = if want_max { (*av).max(*bv) } else { (*av).min(*bv) };
+        return Ok(Value::UInt {
+            value: chosen,
+            width: (*aw).max(*bw),
+        });
+    }
+    if matches!(a, Value::UInt { .. }) || matches!(b, Value::UInt { .. }) {
+        let to_i128 = |v: &Value| -> Result<i128, CompileError> {
+            match v {
+                Value::UInt { value, .. } => Ok(i128::from(*value)),
+                other => other.as_int().map(i128::from),
+            }
+        };
+        let av = to_i128(a)?;
+        let bv = to_i128(b)?;
+        let chosen = if want_max { av.max(bv) } else { av.min(bv) };
+        if chosen > i128::from(i64::MAX) {
+            let width = match (a, b) {
+                (Value::UInt { width, .. }, _) | (_, Value::UInt { width, .. }) => *width,
+                _ => 64,
+            };
+            return Ok(Value::UInt {
+                value: chosen as u64,
+                width,
+            });
+        }
+        return Ok(Value::Int(chosen as i64));
+    }
+    let av = a.as_int()?;
+    let bv = b.as_int()?;
+    let chosen = if want_max { av.max(bv) } else { av.min(bv) };
+    Ok(Value::Int(chosen))
+}
+
 /// Minimum of two numbers
 ///
 /// Callable from Simple as: `min(a, b)`. Float if either argument is float.
@@ -103,7 +145,7 @@ pub fn min(args: &[Value]) -> Result<Value, CompileError> {
     if is_float(a) || is_float(b) {
         return Ok(Value::Float(as_f64(a)?.min(as_f64(b)?)));
     }
-    Ok(Value::Int(a.as_int()?.min(b.as_int()?)))
+    int_min_max(a, b, false)
 }
 
 /// Maximum of two numbers
@@ -118,7 +160,7 @@ pub fn max(args: &[Value]) -> Result<Value, CompileError> {
     if is_float(a) || is_float(b) {
         return Ok(Value::Float(as_f64(a)?.max(as_f64(b)?)));
     }
-    Ok(Value::Int(a.as_int()?.max(b.as_int()?)))
+    int_min_max(a, b, true)
 }
 
 /// Square root
@@ -601,6 +643,32 @@ mod tests {
     fn test_max() {
         assert_eq!(max(&[Value::Int(10), Value::Int(20)]).unwrap(), Value::Int(20));
         assert_eq!(max(&[Value::Int(20), Value::Int(10)]).unwrap(), Value::Int(20));
+    }
+
+    #[test]
+    fn test_min_max_unsigned_and_mixed() {
+        let top = Value::UInt {
+            value: u64::MAX,
+            width: 64,
+        };
+        let ten = Value::UInt { value: 10, width: 64 };
+        assert_eq!(min(&[top.clone(), ten.clone()]).unwrap(), ten);
+        assert_eq!(max(&[top.clone(), ten.clone()]).unwrap(), top);
+
+        // Mixed u64 and i64 must compare by mathematical magnitude and preserve
+        // Value::UInt when the winning value exceeds i64::MAX.
+        assert_eq!(min(&[top.clone(), Value::Int(-5)]).unwrap(), Value::Int(-5));
+        assert_eq!(max(&[top.clone(), Value::Int(-5)]).unwrap(), top);
+        assert_eq!(min(&[top.clone(), Value::Int(10)]).unwrap(), Value::Int(10));
+        assert_eq!(max(&[top.clone(), Value::Int(10)]).unwrap(), top);
+
+        // Wider unsigned width wins when both operands are unsigned.
+        let u8_max = Value::UInt { value: 255, width: 8 };
+        let u16_ten = Value::UInt { value: 10, width: 16 };
+        assert_eq!(
+            max(&[u8_max, u16_ten]).unwrap(),
+            Value::UInt { value: 255, width: 16 }
+        );
     }
 
     #[test]
