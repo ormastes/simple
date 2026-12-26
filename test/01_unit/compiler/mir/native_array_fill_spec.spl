@@ -1,0 +1,142 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# Reproducer and prevention spec for native array.fill(value) lowering:
+# doc/08_tracking/bug/db/array_fill_differs_by_lane_2026-12-25.sdn
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val FILL_I64 = """fn main() -> i64:
+    var a = [1, 2, 3]
+    a.fill(0)
+    print "{a}"
+    0
+"""
+
+val FILL_TEXT = """fn main() -> i64:
+    var xs = ["a", "b", "c"]
+    xs.fill("z")
+    print "{xs}"
+    0
+"""
+
+val FILL_F64 = """fn main() -> i64:
+    var fs = [1.5, 2.5]
+    fs.fill(0.5)
+    print "{fs}"
+    0
+"""
+
+val FILL_U8 = """fn main() -> i64:
+    var bs: [u8] = [1u8, 2u8, 3u8]
+    bs.fill(7u8)
+    print "{bs[0]} {bs[1]} {bs[2]}"
+    0
+"""
+
+val FILL_U64 = """fn main() -> i64:
+    var us: [u64] = [1u64, 2u64]
+    us.fill(9u64)
+    print "{us[0]} {us[1]}"
+    0
+"""
+
+val FILL_EMPTY = """fn main() -> i64:
+    var e: [i64] = []
+    e.fill(9)
+    print "{e}"
+    0
+"""
+
+val FILL_CONTAINER_COPY = """fn main() -> i64:
+    var seed = [1, 2]
+    var grid = [[0], [0]]
+    grid.fill(seed)
+    grid[0][0] = 9
+    print "{grid[0][0]} {grid[1][0]} {seed[0]}"
+    0
+"""
+
+val FILL_F32_INT = """fn main() -> i64:
+    var fs: [f32] = [1.0, 2.0]
+    fs.fill(3)
+    var r: [f32] = [1.0]
+    r.fill(0.1)
+    val rx = ((r[0] as f64) * 1000000000000.0) as i64
+    print "{fs[0]} {fs[1]} {rx}"
+    0
+"""
+
+val FILL_I16_NARROW = """fn main() -> i64:
+    val n: i64 = 40000
+    var xs: [i16] = [1, 2]
+    xs.fill(n)
+    print "{xs[0]} {xs[1]}"
+    0
+"""
+
+val FILL_MUT_PARAM = """fn wipe(mut xs: [i64]):
+    xs.fill(0)
+
+fn main() -> i64:
+    var a = [1, 2, 3]
+    wipe(a)
+    print "{a}"
+    0
+"""
+
+val FILL_DECISION_49 = """fn grow_and_val(mut rows: [[i64]]) -> i64:
+    rows.push([3, 4])
+    9
+
+fn main() -> i64:
+    var rows = [[1, 2]]
+    rows[1].fill(grow_and_val(rows))
+    print "{rows[0]} {rows[1]}"
+    0
+"""
+
+describe "native array.fill lowering":
+    if host_os() == "linux":
+        it "fills an i64 array in place":
+            val out = native_program_output(FILL_I64, "native_array_fill_i64")
+            expect(out).to_equal("[0, 0, 0]\n")
+
+        it "fills a text array in place":
+            val out = native_program_output(FILL_TEXT, "native_array_fill_text")
+            expect(out).to_equal("[z, z, z]\n")
+
+        it "fills an f64 array in place":
+            val out = native_program_output(FILL_F64, "native_array_fill_f64")
+            expect(out).to_equal("[0.5, 0.5]\n")
+
+        it "fills a u8 byte array in place":
+            val out = native_program_output(FILL_U8, "native_array_fill_u8")
+            expect(out).to_equal("7 7 7\n")
+
+        it "fills a u64 packed array in place":
+            val out = native_program_output(FILL_U64, "native_array_fill_u64")
+            expect(out).to_equal("9 9\n")
+
+        it "leaves an empty array unchanged":
+            val out = native_program_output(FILL_EMPTY, "native_array_fill_empty")
+            expect(out).to_equal("[]\n")
+
+        it "copies mutable container fill values per slot without aliasing":
+            val out = native_program_output(FILL_CONTAINER_COPY, "native_array_fill_container_copy")
+            expect(out).to_equal("9 1 1\n")
+
+        it "coerces integer literal and rounds float literal for f32 array fill":
+            val out = native_program_output(FILL_F32_INT, "native_array_fill_f32_int")
+            expect(out).to_equal("3.0 3.0 100000001490\n")
+
+        it "narrows i64 value for i16 array fill":
+            val out = native_program_output(FILL_I16_NARROW, "native_array_fill_i16_narrow")
+            expect(out).to_equal("-25536 -25536\n")
+
+        it "fills a borrowed mutable array parameter":
+            val out = native_program_output(FILL_MUT_PARAM, "native_array_fill_mut_param")
+            expect(out).to_equal("[0, 0, 0]\n")
+
+        it "evaluates fill argument before reading deferred place receiver (Decision 49)":
+            val out = native_program_output(FILL_DECISION_49, "native_array_fill_decision49")
+            expect(out).to_equal("[1, 2] [9, 9]\n")

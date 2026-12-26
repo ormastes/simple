@@ -3512,6 +3512,126 @@ impl MirLowering:
         self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, ws_recv)
         ws_result
 
+    me lower_unresolved_array_fill_v1(receiver: HirExpr, fill_recv_in: LocalId, fill_arg: HirExpr, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64, wb_deferred: bool = false) -> LocalId:
+        """Builtin Array.fill(value) -> [T] (in-place, returns receiver).
+
+        Dispatched before the deferred-writeback safety net so Decision 49
+        evaluates `fill_arg` BEFORE reading/bounds-checking a deferred place
+        receiver. Handles borrowed `&mut [T]`, narrow integer / f32 / char
+        element coercion, packed `[f64]` (`rt_typed_f64_set`) and `[u64]`
+        (`rt_typed_words_u64_set`) fast paths, hoists invariant boxed words
+        outside the loop to avoid leaking N permanent slab boxes, and deep-
+        copies mutable containers / non-unit value structs per slot."""
+        var fill_recv = fill_recv_in
+        var actual_wb_base = wb_base
+        if not self.local_is_runtime_array(fill_recv):
+            if val fill_recv_ty = self.local_mir_type_of(fill_recv):
+                if self.borrowed_runtime_array_inner_mir_type(fill_recv_ty).?:
+                    self.runtime_array_locals[fill_recv.id] = true
+        val fill_is_u64 = self.array_receiver_is_u64_v1(fill_recv)
+        var fill_raw = self.option_record_element_payload_v1(fill_recv, fill_arg, self.lower_stored_element_v1(fill_recv, fill_arg))
+        if val fill_arr_hir = self.receiver_declared_or_result_type(receiver, fill_recv):
+            match fill_arr_hir.kind:
+                case HirTypeKind.Array(fill_elem, _) | HirTypeKind.Slice(fill_elem):
+                    if fill_elem.kind == HirTypeKind.Char:
+                        fill_raw = self.coerce_local_to_char_v1(fill_raw, fill_arg.span)
+                    else:
+                        match fill_elem.kind:
+                            case HirTypeKind.Float(f_bits):
+                                if f_bits == 32:
+                                    if val fill_val_ty = self.local_mir_type_of(fill_raw):
+                                        match fill_val_ty.kind:
+                                            case MirTypeKind.I64 | MirTypeKind.I32 | MirTypeKind.I16 | MirTypeKind.I8 | MirTypeKind.U64 | MirTypeKind.U32 | MirTypeKind.U16 | MirTypeKind.U8:
+                                                var b_f32 = self.builder
+                                                fill_raw = b_f32.emit_cast(mir_operand_copy(fill_raw), MirType.f32())
+                                                self.builder = b_f32
+                                            case _: ()
+                            case _: ()
+                case _: ()
+        if val fill_float_lit = self.packed_f64_int_literal_v1(fill_recv, fill_arg.kind):
+            fill_raw = fill_float_lit
+        # Decision 49 step (3): read the current content of the fixed place
+        # AFTER the fill argument expression has finished running.
+        if wb_deferred:
+            val loaded_fill = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, fill_recv)
+            fill_recv = loaded_fill.recv
+            actual_wb_base = loaded_fill.base
+        self.note_container_elem_type(fill_recv, fill_raw)
+        val fill_is_f64 = self.array_receiver_is_f64_v1(fill_recv) and self.local_is_raw_f64_v1(fill_raw)
+        var fill_u64_bits = fill_raw
+        if fill_is_u64:
+            if self.is_runtime_value_local(fill_u64_bits.id):
+                fill_u64_bits = self.decode_runtime_value(fill_u64_bits, MirType(kind: MirTypeKind.U64))
+            var b_u64_cast = self.builder
+            fill_u64_bits = b_u64_cast.emit_cast(mir_operand_copy(fill_u64_bits), MirType.i64())
+            self.builder = b_u64_cast
+        val fill_struct_sym = self.struct_value_syms.get(fill_raw.id) ?? ""
+        val fill_is_record = fill_struct_sym != "" and fill_struct_sym != "__runtime_array__" and not self.layout_is_unit_v1(fill_struct_sym)
+        var fill_hir = self.find_local_hir_type(fill_raw.id)
+        if fill_hir == None and fill_arg.has_type_:
+            fill_hir = Some(fill_arg.type_)
+        var fill_is_mutable_container = self.runtime_array_locals.contains(fill_raw.id) or self.runtime_dict_locals.contains(fill_raw.id)
+        if not fill_is_mutable_container:
+            if val known_fill_hir = fill_hir:
+                match known_fill_hir.kind:
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Set(_):
+                        fill_is_mutable_container = true
+                    case _: ()
+        val fill_needs_per_slot_copy = not fill_is_u64 and not fill_is_f64 and (fill_is_record or fill_is_mutable_container)
+        val fill_hoisted_word = if not fill_is_u64 and not fill_is_f64 and not fill_needs_per_slot_copy:
+            self.stored_element_word_v1(fill_raw)
+        else:
+            fill_raw
+        val fill_set_op = if fill_is_f64:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_f64_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.f64(), false), MirType.i64(), MirType.f64()],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        elif fill_is_u64:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64(), MirType.i64()],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        else:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        var b_fill = self.builder
+        val fill_len = b_fill.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(fill_recv)], MirType.i64())
+        val fill_zero = b_fill.emit_const_int(0)
+        val fill_one = b_fill.emit_const_int(1)
+        val fill_idx = b_fill.new_local(None, MirType.i64(), LocalKind.Var)
+        b_fill.emit_copy(fill_idx, fill_zero)
+        val fill_cond = b_fill.new_block(Some("array_fill_cond"))
+        val fill_body = b_fill.new_block(Some("array_fill_body"))
+        val fill_done = b_fill.new_block(Some("array_fill_done"))
+        b_fill.terminate_goto(fill_cond)
+        b_fill.switch_to_block(fill_cond)
+        val fill_more = b_fill.emit_binop(MirBinOp.Lt, mir_operand_copy(fill_idx), mir_operand_copy(fill_len), MirType.bool())
+        b_fill.terminate_if(mir_operand_copy(fill_more), fill_body, fill_done)
+        b_fill.switch_to_block(fill_body)
+        self.builder = b_fill
+        val fill_slot_op = if fill_is_f64:
+            mir_operand_copy(fill_raw)
+        elif fill_is_u64:
+            mir_operand_copy(fill_u64_bits)
+        elif fill_needs_per_slot_copy:
+            val fill_own = if fill_is_record:
+                self.maybe_copy_struct_value(fill_raw, Some(fill_struct_sym), true) ?? fill_raw
+            else:
+                self.copy_repeat_container_v1(fill_raw, fill_hir, 0)
+            val fill_word = self.stored_element_word_v1(fill_own)
+            mir_operand_copy(fill_word)
+        else:
+            mir_operand_copy(fill_hoisted_word)
+        b_fill = self.builder
+        b_fill.emit_call(fill_set_op, [mir_operand_copy(fill_recv), mir_operand_copy(fill_idx), fill_slot_op], MirType(kind: MirTypeKind.I8))
+        val fill_next = b_fill.emit_binop(MirBinOp.Add, mir_operand_copy(fill_idx), mir_operand_copy(fill_one), MirType.i64())
+        b_fill.emit_copy(fill_idx, fill_next)
+        b_fill.terminate_goto(fill_cond)
+        b_fill.switch_to_block(fill_done)
+        self.builder = b_fill
+        self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, fill_recv)
+        fill_recv
+
     me lower_unresolved_array_fill_span(receiver: HirExpr, fs_recv_in: LocalId, fs_args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64, wb_deferred: bool = false) -> LocalId:
         """Builtin Array.fill_span(dst_off, count, value) -> i64.
 
@@ -7572,6 +7692,11 @@ impl MirLowering:
                 if method == "fill_span" and args.len() == 3:
                     return self.lower_unresolved_array_fill_span(
                         receiver, unresolved_receiver_local, args,
+                        wb_kind, wb_base, wb_index, wb_field_idx, wb_deferred)
+                # Builtin Array.fill (before deferred-wb safety net for Decision 49).
+                if method == "fill" and args.len() == 1 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
+                    return self.lower_unresolved_array_fill_v1(
+                        receiver, unresolved_receiver_local, self.int_stored_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx, wb_deferred)
 
                 # Safety net: if a deferred writeback receiver was not handled
