@@ -1,7 +1,8 @@
 # A bounded semantic read-set check, never a full artifact admission receipt.
 # The caller chooses a trusted concrete provider; request data cannot supply one.
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
-use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_digest_valid_v1}
+use compiler.driver.scv.compile_source_inventory_core.{
+    compile_source_inventory_digest_valid_v1, compile_source_inventory_identity_cmp_v1}
 use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, scv_snapshot_valid_v2,
     scv_snapshot_file_index_v2, scv_snapshot_path_valid_v2, scv_snapshot_identity_v2}
 use compiler.driver.scv.source_witness_v1.{ScvSourceWitnessV1, VerificationReceiptV1,
@@ -177,6 +178,89 @@ fn _scv_empty_lookup_stats_v1(strict_rehash: bool) -> ScvLookupStatsV1:
         digest_refs_reused: 0,
         strict_rehash_checked: strict_rehash)
 
+fn _scv_pinned_snapshot_structure_valid_v2(snapshot: ScvSnapshotV2, source_path: text) -> bool:
+    if (snapshot.schema != 2 or
+            snapshot.path_policy != "logical-exact-case-sensitive-v1"):
+        return false
+    val snap_prefix = "scv-snapshot-v2-sha256-"
+    if (not snapshot.snapshot_id.starts_with(snap_prefix) or
+            not compile_source_inventory_digest_valid_v1(snapshot.snapshot_id.substring(snap_prefix.byte_len()))):
+        return false
+    if (snapshot.namespace != "declared-source-files-v2" and
+            snapshot.namespace != "compile-inventory-v1"):
+        return false
+    if (snapshot.capture_generation < 0 or snapshot.acknowledged_generation < 0 or
+            snapshot.capture_generation < snapshot.acknowledged_generation):
+        return false
+    if snapshot.source_coverage != "complete" and snapshot.source_coverage != "unknown":
+        return false
+    if snapshot.source_coverage == "complete" and snapshot.complete_scopes.len() == 0:
+        return false
+    if (snapshot.files.len() > 4096 or snapshot.complete_scopes.len() > 4096 or
+            snapshot.unsupported_inputs.len() > 4096):
+        return false
+    var previous_scope = ""
+    for scope in snapshot.complete_scopes:
+        if not scv_snapshot_path_valid_v2(scope):
+            return false
+        if previous_scope != "":
+            if compile_source_inventory_identity_cmp_v1(previous_scope, scope) >= 0:
+                return false
+            if scope.starts_with(previous_scope + "/"):
+                return false
+        previous_scope = scope
+    for scope in snapshot.complete_scopes:
+        for other in snapshot.complete_scopes:
+            if other.starts_with(scope + "/"):
+                return false
+    var previous_capability = ""
+    for capability in snapshot.unsupported_inputs:
+        if not scv_snapshot_path_valid_v2(capability):
+            return false
+        if (previous_capability != "" and
+                compile_source_inventory_identity_cmp_v1(previous_capability, capability) > 0):
+            return false
+        previous_capability = capability
+    if scv_snapshot_identity_v2(snapshot) != snapshot.snapshot_id:
+        return false
+    val content_prefix = "sha256_"
+    var previous_path = ""
+    var paths: [text] = []
+    for file in snapshot.files:
+        if not scv_snapshot_path_valid_v2(file.path):
+            return false
+        if file.mode != "materialized-bytes-v1":
+            return false
+        if file.path != source_path and file.kind != "regular":
+            return false
+        if (not file.content_id.starts_with(content_prefix) or
+                not compile_source_inventory_digest_valid_v1(file.content_id.substring(content_prefix.byte_len()))):
+            return false
+        if (previous_path != "" and
+                compile_source_inventory_identity_cmp_v1(previous_path, file.path) >= 0):
+            return false
+        previous_path = file.path
+        paths = paths.push(file.path)
+    for path in paths:
+        var prefix = ""
+        val parts = path.split("/")
+        var part_index = 0
+        while part_index + 1 < parts.len():
+            prefix = if prefix == "": parts[part_index] else: prefix + "/" + parts[part_index]
+            var low = 0
+            var high = paths.len()
+            while low < high:
+                val middle = low + (high - low) / 2
+                val order = compile_source_inventory_identity_cmp_v1(paths[middle], prefix)
+                if order == 0:
+                    return false
+                if order < 0:
+                    low = middle + 1
+                else:
+                    high = middle
+            part_index = part_index + 1
+    true
+
 pub fn scv_semantic_request_reason_pinned_v1(request: ScvSemanticValidationRequestV1,
         pinned: PinnedSnapshotHandleV1, strict_rehash: bool) -> Result<ScvLookupStatsV1, text>:
     if not pinned.pin_active:
@@ -187,9 +271,7 @@ pub fn scv_semantic_request_reason_pinned_v1(request: ScvSemanticValidationReque
             request.requested_snapshot.path_policy != "logical-exact-case-sensitive-v1" or
             scv_snapshot_identity_v2(request.requested_snapshot) != request.requested_snapshot.snapshot_id):
         return Err("source-snapshot-invalid")
-    if (pinned.snapshot.schema != 2 or
-            pinned.snapshot.path_policy != "logical-exact-case-sensitive-v1" or
-            scv_snapshot_identity_v2(pinned.snapshot) != pinned.snapshot.snapshot_id):
+    if not _scv_pinned_snapshot_structure_valid_v2(pinned.snapshot, request.source_path):
         return Err("source-snapshot-invalid")
     if pinned.snapshot.snapshot_id != request.requested_snapshot.snapshot_id:
         return Err("source-pin-snapshot-mismatch")
@@ -255,6 +337,11 @@ pub fn scv_semantic_request_reason_pinned_v1(request: ScvSemanticValidationReque
                         return Err(w_reason)
                     return Err("source-witness-changed-or-unavailable")
                 val w_ok = w_res.unwrap()
+                if w_ok.witness.present:
+                    if w_ok.source_ref.is_none():
+                        return Err("source-witness-changed-or-unavailable")
+                    if w_ok.source_ref.unwrap().kind != "regular":
+                        return Err("source-witness-changed-or-unavailable")
                 total_read = total_read + w_ok.stats.source_bytes_read
                 total_hashed = total_hashed + w_ok.stats.source_bytes_hashed
                 total_reused = total_reused + w_ok.stats.digest_refs_reused
@@ -323,20 +410,33 @@ pub fn scv_semantic_validation_pinned_v1<P: ScvSemanticValidationProviderV1>(
             result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, reason, 0),
             stats: _scv_empty_lookup_stats_v1(strict_rehash))
     val stats = stats_res.unwrap()
-    val result = provider.validate_recorded_reads(request)
-    if (result.requested_snapshot_id != request.requested_snapshot.snapshot_id or
-            result.action_digest != request.action_digest or
-            result.recorded_manifest_digest != request.recorded_manifest_digest or
-            result.semantic_generation_digest != request.semantic_generation_digest or
-            result.semantic_profile_digest != request.semantic_profile_digest or
+    val provider_request = ScvSemanticValidationRequestV1(
+        requested_snapshot: pinned.snapshot,
+        source_witnesses: request.source_witnesses,
+        source_receipt: request.source_receipt,
+        source_path: request.source_path,
+        source_content_digest: request.source_content_digest,
+        action_digest: request.action_digest,
+        recorded_manifest: request.recorded_manifest,
+        recorded_manifest_digest: request.recorded_manifest_digest,
+        semantic_generation_digest: request.semantic_generation_digest,
+        semantic_profile_digest: request.semantic_profile_digest,
+        max_reads: request.max_reads,
+        max_bytes: request.max_bytes)
+    val result = provider.validate_recorded_reads(provider_request)
+    if (result.requested_snapshot_id != pinned.snapshot.snapshot_id or
+            result.action_digest != provider_request.action_digest or
+            result.recorded_manifest_digest != provider_request.recorded_manifest_digest or
+            result.semantic_generation_digest != provider_request.semantic_generation_digest or
+            result.semantic_profile_digest != provider_request.semantic_profile_digest or
             result.full_artifact_authorized or result.checked_reads < 0 or
-            result.checked_reads > request.recorded_manifest.ordered_reads.len()):
+            result.checked_reads > provider_request.recorded_manifest.ordered_reads.len()):
         return ScvSemanticPinnedValidationOutcomeV1(
-            result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-subject-mismatch", 0),
+            result: scv_semantic_outcome_v1(provider_request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-subject-mismatch", 0),
             stats: stats)
     if (result.status == ScvSemanticValidationStatusV1.Verified and
-            result.checked_reads != request.recorded_manifest.ordered_reads.len()):
+            result.checked_reads != provider_request.recorded_manifest.ordered_reads.len()):
         return ScvSemanticPinnedValidationOutcomeV1(
-            result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-coverage-incomplete", 0),
+            result: scv_semantic_outcome_v1(provider_request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-coverage-incomplete", 0),
             stats: stats)
     ScvSemanticPinnedValidationOutcomeV1(result: result, stats: stats)

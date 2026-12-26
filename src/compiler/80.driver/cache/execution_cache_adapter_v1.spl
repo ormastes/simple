@@ -12,9 +12,12 @@ use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.io_runtime.{
     file_exists, file_write_exact, file_delete, file_rename,
-    dir_create_all, getpid, time_now_unix_micros
+    dir_create_all, dir_exists, getpid, process_is_running,
+    time_now_unix_micros, thread_sleep
 }
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{
+    file_create_exclusive, file_read_regular_no_follow_bounded
+}
 use compiler.common.cache_contract.file_ast_v1.{FileAstV1}
 use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{
     SourceOriginMapV1, file_ast_rebind_origin_v1, file_ast_rebind_origin_verified_v1
@@ -44,9 +47,14 @@ use compiler.driver.scv.source_witness_v1.{
 }
 
 val EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1: text = "candidate-index-v1.bin"
+val EXECUTION_CACHE_CANDIDATE_INDEX_LOCK_FILE_V1: text = "candidate-index-v1.lock"
 val EXECUTION_CACHE_MAX_INDEX_BYTES_V1: i64 = 4194304
 val EXECUTION_CACHE_MAX_MANIFEST_BYTES_V1: i64 = 1048576
 val EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1: i64 = 8388608
+val EXECUTION_CACHE_MAX_LOCK_BYTES_V1: i64 = 4096
+val EXECUTION_CACHE_LOCK_STALE_MICROS_V1: i64 = 30000000
+val EXECUTION_CACHE_LOCK_MAX_ATTEMPTS_V1: i64 = 20
+val EXECUTION_CACHE_LOCK_RETRY_MS_V1: i64 = 5
 val EXECUTION_CACHE_CAS_SCHEMA_VERSION_V1: i64 = 1
 
 pub enum ExecutionCacheModeV1:
@@ -108,10 +116,33 @@ pub struct ExecutionCacheProbeRequestV1:
     file_ast: FileAstV1?
     origin_map: SourceOriginMapV1?
 
+pub struct ExecutionCacheExplainReportV1:
+    mode: text
+    search_tiers: [text]
+    hit: bool
+    decision: text
+    tier: text
+    source_authority: text
+    source_bytes_hashed: i64
+    candidate_count: i64
+    candidate_key_digest: text
+    artifact_digest: text
+    miss_reason: text
+    rebound_display_path: text
+    reusable_parse: bool
+    reusable_semantic: bool
+    reusable_executable: bool
+    wrote_cache: bool
+
 pub fn execution_cache_candidate_index_path_v1(l2_root: text) -> text:
     if l2_root == "":
         return ""
     "{l2_root}/{EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1}"
+
+pub fn execution_cache_candidate_index_lock_path_v1(l2_root: text) -> text:
+    if l2_root == "":
+        return ""
+    "{l2_root}/{EXECUTION_CACHE_CANDIDATE_INDEX_LOCK_FILE_V1}"
 
 fn _normalize_sha256_hex_v1(digest: text) -> text?:
     if digest.starts_with("sha256_"):
@@ -257,35 +288,109 @@ fn _replay_status_reason_v1(status: CandidateReplayStatusV1) -> text:
         case CandidateReplayStatusV1.KeyMismatch(msg): "key-mismatch:{msg}"
         case CandidateReplayStatusV1.InvalidManifest(msg): "invalid-manifest:{msg}"
 
-pub fn execution_cache_publish_l2_v1(request: ExecutionCachePublishRequestV1) -> ExecutionCachePublishResultV1:
-    if not _mode_allows_write_v1(request.mode):
-        return _publish_fail_v1("cache-write-disabled-by-mode")
-    if request.router.l1_root == "":
-        return _publish_fail_v1("l1-unavailable")
-    if request.router.l2_root == "":
-        return _publish_fail_v1("l2-unavailable")
-    if request.producer_digest.trim() == "":
-        return _publish_fail_v1("producer-digest-empty")
-    if request.allowed_roots.len() == 0:
-        return _publish_fail_v1("allowed-roots-empty")
-    for root_role in request.allowed_roots:
-        if not candidate_root_role_valid_v1(root_role):
-            return _publish_fail_v1("invalid-allowed-root-role:{root_role}")
-    for probe in request.probes:
-        if not candidate_probe_valid_v1(probe, request.allowed_roots):
-            return _publish_fail_v1("invalid-probe:{probe.root_role}:{probe.module_name}")
-    val manifest = match candidate_manifest_build_v1(
-        request.key,
-        request.probes,
-        request.dependency_digests,
-        request.specialization_key,
-        request.payload,
-        request.producer_digest,
-        request.allowed_roots
-    ):
-        case Some(m): m
-        case None: return _publish_fail_v1("invalid-candidate-key")
+struct _CandidateIndexLockMetaV1:
+    valid: bool
+    pid: i64
+    created_us: i64
+    token: text
 
+fn _parse_lock_i64_v1(raw: text) -> i64?:
+    val n = raw.byte_len()
+    if n == 0:
+        return None
+    var value: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return None
+        if value > 922337203685477580:
+            return None
+        val digit = b - 48
+        if value == 922337203685477580 and digit > 7:
+            return None
+        value = value * 10 + digit
+        i = i + 1
+    Some(value)
+
+fn _parse_candidate_index_lock_v1(raw: text) -> _CandidateIndexLockMetaV1:
+    var pid: i64 = -1
+    var created_us: i64 = -1
+    var token = ""
+    for line_raw in raw.split("\n"):
+        val line = line_raw.replace("\r", "").trim()
+        if line.starts_with("pid="):
+            match _parse_lock_i64_v1(line.substring(4)):
+                case Some(v): pid = v
+                case None: return _CandidateIndexLockMetaV1(valid: false, pid: -1, created_us: -1, token: "")
+        elif line.starts_with("created_us="):
+            match _parse_lock_i64_v1(line.substring(11)):
+                case Some(v): created_us = v
+                case None: return _CandidateIndexLockMetaV1(valid: false, pid: -1, created_us: -1, token: "")
+        elif line.starts_with("token="):
+            token = line.substring(6).trim()
+    val valid = pid > 0 and created_us > 0 and token != ""
+    _CandidateIndexLockMetaV1(valid: valid, pid: pid, created_us: created_us, token: token)
+
+fn _candidate_index_lock_is_stale_v1(raw: text, now_us: i64) -> bool:
+    val meta = _parse_candidate_index_lock_v1(raw)
+    if not meta.valid:
+        return false
+    if now_us >= meta.created_us and (now_us - meta.created_us) >= EXECUTION_CACHE_LOCK_STALE_MICROS_V1:
+        return true
+    if meta.pid != getpid() and not process_is_running(meta.pid):
+        return true
+    false
+
+fn _acquire_candidate_index_lock_v1(l2_root: text) -> Result<text, text>:
+    val lock_path = execution_cache_candidate_index_lock_path_v1(l2_root)
+    if lock_path == "" or not dir_exists(l2_root):
+        return Err("l2-unavailable")
+    val my_pid = getpid()
+    var attempt: i64 = 0
+    while attempt < EXECUTION_CACHE_LOCK_MAX_ATTEMPTS_V1:
+        val now_us = time_now_unix_micros()
+        val token = "{my_pid}-{now_us}-{attempt}"
+        val content = "pid={my_pid}\ncreated_us={now_us}\ntoken={token}\n"
+        if file_create_exclusive(lock_path, content):
+            return Ok(token)
+        if file_exists(lock_path):
+            match file_read_regular_no_follow_bounded(lock_path, EXECUTION_CACHE_MAX_LOCK_BYTES_V1):
+                case Ok(existing):
+                    if _candidate_index_lock_is_stale_v1(existing, now_us):
+                        match file_read_regular_no_follow_bounded(lock_path, EXECUTION_CACHE_MAX_LOCK_BYTES_V1):
+                            case Ok(confirm):
+                                if confirm == existing:
+                                    file_delete(lock_path)
+                                    attempt = attempt + 1
+                                    continue
+                            case Err(_):
+                                pass_do_nothing
+                case Err(_):
+                    pass_do_nothing
+        attempt = attempt + 1
+        if attempt < EXECUTION_CACHE_LOCK_MAX_ATTEMPTS_V1:
+            thread_sleep(EXECUTION_CACHE_LOCK_RETRY_MS_V1)
+    Err("candidate-index-lock-busy")
+
+fn _release_candidate_index_lock_v1(l2_root: text, token: text):
+    if l2_root == "" or token == "":
+        return
+    val lock_path = execution_cache_candidate_index_lock_path_v1(l2_root)
+    if not file_exists(lock_path):
+        return
+    match file_read_regular_no_follow_bounded(lock_path, EXECUTION_CACHE_MAX_LOCK_BYTES_V1):
+        case Ok(existing):
+            val meta = _parse_candidate_index_lock_v1(existing)
+            if meta.valid and meta.token == token:
+                file_delete(lock_path)
+        case Err(_):
+            pass_do_nothing
+
+fn _execution_cache_publish_l2_locked_v1(
+    request: ExecutionCachePublishRequestV1,
+    manifest: CandidateManifestV1
+) -> ExecutionCachePublishResultV1:
     val existing_idx = match _load_candidate_index_v1(request.router.l2_root):
         case Err(err): return _publish_fail_v1(err)
         case Ok(Some(idx)): idx
@@ -329,6 +434,44 @@ pub fn execution_cache_publish_l2_v1(request: ExecutionCachePublishRequestV1) ->
         artifact_digest: manifest.artifact_digest,
         error_reason: ""
     )
+
+pub fn execution_cache_publish_l2_v1(request: ExecutionCachePublishRequestV1) -> ExecutionCachePublishResultV1:
+    if not _mode_allows_write_v1(request.mode):
+        return _publish_fail_v1("cache-write-disabled-by-mode")
+    if request.router.l1_root == "":
+        return _publish_fail_v1("l1-unavailable")
+    if request.router.l2_root == "":
+        return _publish_fail_v1("l2-unavailable")
+    if request.payload.byte_len() > EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1:
+        return _publish_fail_v1("payload-too-large")
+    if request.producer_digest.trim() == "":
+        return _publish_fail_v1("producer-digest-empty")
+    if request.allowed_roots.len() == 0:
+        return _publish_fail_v1("allowed-roots-empty")
+    for root_role in request.allowed_roots:
+        if not candidate_root_role_valid_v1(root_role):
+            return _publish_fail_v1("invalid-allowed-root-role:{root_role}")
+    for probe in request.probes:
+        if not candidate_probe_valid_v1(probe, request.allowed_roots):
+            return _publish_fail_v1("invalid-probe:{probe.root_role}:{probe.module_name}")
+    val manifest = match candidate_manifest_build_v1(
+        request.key,
+        request.probes,
+        request.dependency_digests,
+        request.specialization_key,
+        request.payload,
+        request.producer_digest,
+        request.allowed_roots
+    ):
+        case Some(m): m
+        case None: return _publish_fail_v1("invalid-candidate-key")
+
+    val lock_token = match _acquire_candidate_index_lock_v1(request.router.l2_root):
+        case Err(err): return _publish_fail_v1(err)
+        case Ok(tok): tok
+    val result = _execution_cache_publish_l2_locked_v1(request, manifest)
+    _release_candidate_index_lock_v1(request.router.l2_root, lock_token)
+    result
 
 pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> ExecutionCacheProbeReceiptV1:
     val default_display_path = match request.origin_map:
@@ -619,9 +762,122 @@ pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> Execut
 
     best_miss
 
+fn _mode_label_v1(mode: ExecutionCacheModeV1) -> text:
+    match mode:
+        case ExecutionCacheModeV1.ReadWrite: "read_write"
+        case ExecutionCacheModeV1.ReadOnly: "read_only"
+        case ExecutionCacheModeV1.Off: "off"
+
+fn _search_tiers_v1(mode: ExecutionCacheModeV1, router: TierRouter) -> [text]:
+    match mode:
+        case ExecutionCacheModeV1.Off:
+            return []
+        case _:
+            pass_do_nothing
+    var tiers: [text] = []
+    if router.l1_root != "":
+        tiers.push("l1")
+    if router.l2_root != "":
+        tiers.push("l2")
+    tiers
+
+# Strictly read-only execution cache explanation (Design §10).
+# Forces ReadOnly (preserving Off) so zero files/dirs are created or modified,
+# and executes zero scripts, macros, or initializers.
+pub fn execution_cache_explain_v1(request: ExecutionCacheProbeRequestV1) -> ExecutionCacheExplainReportV1:
+    val mode_label = _mode_label_v1(request.mode)
+    val search_tiers = _search_tiers_v1(request.mode, request.router)
+    val effective_mode = match request.mode:
+        case ExecutionCacheModeV1.Off: ExecutionCacheModeV1.Off
+        case _: ExecutionCacheModeV1.ReadOnly
+    val key_digest = match candidate_key_digest_v1(request.key):
+        case Some(d): d
+        case None: ""
+    var candidate_count: i64 = 0
+    if effective_mode != ExecutionCacheModeV1.Off and key_digest != "" and request.router.l2_root != "":
+        match _load_candidate_index_v1(request.router.l2_root):
+            case Ok(Some(idx)):
+                candidate_count = candidate_index_variants_v1(idx, key_digest).len()
+            case _:
+                candidate_count = 0
+    val read_only_req = ExecutionCacheProbeRequestV1(
+        mode: effective_mode,
+        router: request.router,
+        key: request.key,
+        expected_producer_digest: request.expected_producer_digest,
+        allowed_roots: request.allowed_roots,
+        visible_modules: request.visible_modules,
+        expected_dependency_digests: request.expected_dependency_digests,
+        specialization_key: request.specialization_key,
+        diagnostic_origin: request.diagnostic_origin,
+        no_compile_guard: request.no_compile_guard,
+        pinned_snapshot: request.pinned_snapshot,
+        pinned_source_path: request.pinned_source_path,
+        source_bytes: request.source_bytes,
+        file_ast: request.file_ast,
+        origin_map: request.origin_map
+    )
+    val receipt = execution_cache_probe_v1(read_only_req)
+    ExecutionCacheExplainReportV1(
+        mode: mode_label,
+        search_tiers: search_tiers,
+        hit: receipt.hit,
+        decision: if receipt.hit: "hit" else: "miss",
+        tier: receipt.tier,
+        source_authority: receipt.source_authority,
+        source_bytes_hashed: receipt.source_bytes_hashed,
+        candidate_count: candidate_count,
+        candidate_key_digest: key_digest,
+        artifact_digest: receipt.artifact_digest,
+        miss_reason: receipt.miss_reason,
+        rebound_display_path: receipt.rebound_display_path,
+        reusable_parse: receipt.reusable_parse,
+        reusable_semantic: receipt.reusable_semantic,
+        reusable_executable: receipt.reusable_executable,
+        wrote_cache: false
+    )
+
+fn _sdn_quote_v1(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    "\"{out}\""
+
+pub fn execution_cache_explain_render_sdn_v1(report: ExecutionCacheExplainReportV1) -> text:
+    var tier_items: [text] = []
+    for t in report.search_tiers:
+        tier_items.push(_sdn_quote_v1(t))
+    val tiers_str = tier_items.join(", ")
+    var lines: [text] = [
+        "execution_cache_explain_v1:",
+        "  mode: {_sdn_quote_v1(report.mode)}",
+        "  search_tiers: [{tiers_str}]",
+        "  hit: {report.hit}",
+        "  decision: {_sdn_quote_v1(report.decision)}",
+        "  tier: {_sdn_quote_v1(report.tier)}",
+        "  source_authority: {_sdn_quote_v1(report.source_authority)}",
+        "  source_bytes_hashed: {report.source_bytes_hashed}",
+        "  candidate_count: {report.candidate_count}",
+        "  candidate_key_digest: {_sdn_quote_v1(report.candidate_key_digest)}",
+        "  artifact_digest: {_sdn_quote_v1(report.artifact_digest)}",
+        "  miss_reason: {_sdn_quote_v1(report.miss_reason)}",
+        "  rebound_display_path: {_sdn_quote_v1(report.rebound_display_path)}",
+        "  reusable_parse: {report.reusable_parse}",
+        "  reusable_semantic: {report.reusable_semantic}",
+        "  reusable_executable: {report.reusable_executable}",
+        "  wrote_cache: {report.wrote_cache}"
+    ]
+    lines.join("\n") + "\n"
+
 export EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1
+export EXECUTION_CACHE_CANDIDATE_INDEX_LOCK_FILE_V1
+export EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1
+export EXECUTION_CACHE_LOCK_STALE_MICROS_V1
 export ExecutionCacheModeV1, ExecutionCacheProbeReceiptV1
 export ExecutionCachePublishRequestV1, ExecutionCachePublishResultV1
-export ExecutionCacheProbeRequestV1
+export ExecutionCacheProbeRequestV1, ExecutionCacheExplainReportV1
 export execution_cache_candidate_index_path_v1
+export execution_cache_candidate_index_lock_path_v1
 export execution_cache_publish_l2_v1, execution_cache_probe_v1
+export execution_cache_explain_v1, execution_cache_explain_render_sdn_v1
