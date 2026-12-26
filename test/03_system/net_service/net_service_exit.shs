@@ -48,17 +48,28 @@ wait $p1 $p2
 grep -q '1: ping' "$dir/ping" && [ $t1 -lt 1000 ]; item $? "idle and non-reading peers do not delay others" "${t1} ms"
 stop
 
-# 2. Per-peer cap and total cap, both audited.
+# 2. Per-peer cap, total cap (authenticated), and unauthenticated gave_way eviction.
 start "max_connections_per_peer: 2" "max_connections: 3"
-hold 4 h1; hold 4 h2; sleep 0.5
+{ echo AUTH; sleep 4; } | nc 127.0.0.1 "$port" >/dev/null 2>&1 & pids="$pids $!"
+{ echo AUTH; sleep 4; } | nc 127.0.0.1 "$port" >/dev/null 2>&1 & pids="$pids $!"
+sleep 0.5
 t0=$(now_ms); sleep 3 | nc 127.0.0.1 "$port" >/dev/null & p1=$!
 sleep 0.5; grep -c 'max_connections_per_peer' "$dir/audit.log" >"$dir/n"
 [ "$(cat "$dir/n")" -eq 1 ]; item $? "connection 3 of one address refused and audited" "entries=$(cat "$dir/n")"
-hold 3 h3 "-s 127.0.0.2"; sleep 0.3
+{ echo AUTH; sleep 3; } | nc -s 127.0.0.2 127.0.0.1 "$port" >/dev/null 2>&1 & pids="$pids $!"
+sleep 0.3
 echo x | nc -s 127.0.0.3 127.0.0.1 "$port" >"$dir/over" 2>/dev/null
 n=$(grep -c 'max_connections ' "$dir/audit.log"); n2=$(grep -c 'reason=max_connections"' "$dir/audit.log")
-[ ! -s "$dir/over" ] && [ $((n + n2)) -ge 1 ]; item $? "connection N+1 refused and audited" "entries=$((n + n2))"
+[ ! -s "$dir/over" ] && [ $((n + n2)) -ge 1 ]; item $? "connection N+1 refused and audited when all authenticated" "entries=$((n + n2))"
 stop
+start "max_connections_per_peer: 2" "max_connections: 3"
+hold 4 h1; hold 4 h2; sleep 0.3
+hold 4 h3 "-s 127.0.0.2"; sleep 0.3
+echo x | nc -s 127.0.0.3 127.0.0.1 "$port" >"$dir/evict" 2>/dev/null
+sleep 0.3
+grep -q '^1: x$' "$dir/evict" && grep -q 'reason=gave_way"' "$dir/audit.log"
+item $? "unauthenticated connection of heaviest host gave_way to newcomer" "$(tr '\n' ' ' <"$dir/evict")gave_way=$(grep -c 'reason=gave_way"' "$dir/audit.log")"
+stop; [ $server_rc -eq 0 ]; item $? "server drains cleanly after gave_way eviction" "rc=$server_rc"
 
 # 3. Deadlines.
 start "preauth_deadline_ms: 2000" "idle_timeout_ms: 4000"
