@@ -3,14 +3,48 @@ use std.common.jwt.encode.{base64url_encode, jwt_segment_text, base64url_encode_
     base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
 use std.common.jwt.decode.{split_token, jwt_require_header_alg}
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked}
 use std.common.jwt.jwks.{JwkEntryV1, jwk_okp_ed25519_pubkey}
 use std.common.jwt.verify_policy_v1.{verify_jwk_metadata_v1, verify_jwt_with_jwks_policy_v1}
 
-# Sign with EdDSA (Ed25519).
-# seed_32: 32-byte Ed25519 private seed.
-pub fn jwt_sign_eddsa_v1(payload_json: text, seed_32: [u8], kid: text) -> Result<text, text>:
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+@unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+@representation_boundary(kind: "ffi", reason: "detect interpreter runtimes where optional native Ed25519 seed signer may be unbound", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _eddsa_is_interpreter_runtime() -> bool:
+    unsafe(capabilities: [ffi]):
+        val probe = rt_atomic_int_new(0)
+        if probe == nil:
+            return true
+        val is_hir = probe >= 2097152 and probe < 3145728
+        if probe != 0:
+            rt_atomic_int_free(probe)
+        if is_hir:
+            return true
+        rt_is_interpreter_runtime()
+
+fn _eddsa_sign_seed_v1(seed_32: [u8], pubkey_32: [u8], signing_input: [u8]) -> Result<[u8], text>:
     if seed_32.len() != 32u64:
         return Err("EdDSA seed must be 32 bytes")
+    if pubkey_32.len() != 32u64:
+        return Err("EdDSA public key must be 32 bytes")
+    if _eddsa_is_interpreter_runtime():
+        return Ok(pure_ed25519_sign(seed_32, pubkey_32, signing_input))
+    ed25519_sign_seed_checked(seed_32, pubkey_32, signing_input)
+
+# Sign with EdDSA (Ed25519) using a caller-supplied public key paired with seed_32.
+# Avoids re-deriving the public key on every token signature and routes native
+# signing through the zeroizing runtime provider (`rt_ed25519_sign_seed`), which
+# rejects mismatched seed/pubkey pairs fail-closed.
+pub fn jwt_sign_eddsa_with_pubkey_v1(payload_json: text, seed_32: [u8], pubkey_32: [u8], kid: text) -> Result<text, text>:
+    if seed_32.len() != 32u64:
+        return Err("EdDSA seed must be 32 bytes")
+    if pubkey_32.len() != 32u64:
+        return Err("EdDSA public key must be 32 bytes")
     val header_json = if kid != "":
         "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}"
     else:
@@ -18,10 +52,17 @@ pub fn jwt_sign_eddsa_v1(payload_json: text, seed_32: [u8], kid: text) -> Result
     val header_b64 = base64url_encode(header_json)
     val payload_b64 = base64url_encode(payload_json)
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
-    val pub_bytes = ed25519_pubkey(seed_32)
-    val sig = pure_ed25519_sign(seed_32, pub_bytes, signing_input)
+    val sig = _eddsa_sign_seed_v1(seed_32, pubkey_32, signing_input)?
     val sig_b64 = base64url_encode_bytes(sig)
     Ok(header_b64 + "." + payload_b64 + "." + sig_b64)
+
+# Sign with EdDSA (Ed25519).
+# seed_32: 32-byte Ed25519 private seed.
+pub fn jwt_sign_eddsa_v1(payload_json: text, seed_32: [u8], kid: text) -> Result<text, text>:
+    if seed_32.len() != 32u64:
+        return Err("EdDSA seed must be 32 bytes")
+    val pub_bytes = ed25519_pubkey(seed_32)
+    jwt_sign_eddsa_with_pubkey_v1(payload_json, seed_32, pub_bytes, kid)
 
 # Verify the EdDSA (Ed25519) signature and the header of a compact JWT, and no claim.
 pub fn jwt_verify_signature_eddsa_v1(compact: text, pubkey_32: [u8]) -> Result<text, text>:
