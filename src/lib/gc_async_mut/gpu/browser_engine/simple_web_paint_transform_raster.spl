@@ -1,0 +1,140 @@
+# The CSS transforms of simple_web_paint_transform.spl for the software raster
+# lane (`paint()` and the solid-fill ops): the laid-out boxes and the lengths
+# in their styles, mapped once after layout. Everything downstream (clips,
+# opacity groups, tiles, iframes) then reads painted px.
+#
+# ponytail: this lane paints on whole px, so edges and lengths are rounded and
+# text keeps an integer size. The Draw IR lane carries the exact ones.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{LayoutResult}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{_css_transform_number}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    simple_web_paint_transforms_build, simple_web_transform_rect, simple_web_transform_round,
+    simple_web_transform_snapped_size}
+
+class SimpleWebRasterLayout:
+    styles: [Style]
+    boxes: LayoutResult
+
+fn _wpr_abs(v: f64) -> f64:
+    if v < 0.0: 0.0 - v else: v
+
+fn _wpr_len(v: i32, scale: f64) -> i32:
+    simple_web_transform_round((v as f64) * scale)
+
+# A length that stays visible when it was.
+fn _wpr_edge(v: i32, scale: f64) -> i32:
+    val r = _wpr_len(v, scale)
+    if v > 0 and r < 1 and scale > 0.0: 1 else: r
+
+# The px lengths of a `box-shadow` / `text-shadow` list, scaled.
+fn _wpr_shadow_raw(raw: text, scale: f64) -> text:
+    if raw == "" or raw == "none":
+        return raw
+    var out: [text] = []
+    for token in raw.split(" "):  # cpu-lane-loop-ok: one box's shadow list
+        var scaled = token
+        if token.ends_with("px"):
+            val v = _css_transform_number(token.substring(0, token.byte_len() - 2), false)
+            if v.len() == 1:
+                scaled = "{simple_web_transform_round(v[0] * scale)}px"
+        out.push(scaled)
+    out.join(" ")
+
+# `st` as painted: x lengths by `sx`, y lengths by `sy`, axis-free ones (text,
+# corners, shadows) by `sy`.
+fn _wpr_style(st: Style, sx: f64, sy: f64) -> Style:
+    var out = renderer_default_style()
+    out.copy_from(st)
+    out.pad_l = _wpr_len(st.pad_l, sx)
+    out.pad_r = _wpr_len(st.pad_r, sx)
+    out.pad_t = _wpr_len(st.pad_t, sy)
+    out.pad_b = _wpr_len(st.pad_b, sy)
+    out.border_w = _wpr_edge(st.border_w, sy)
+    out.border_l = _wpr_edge(st.border_l, sx)
+    out.border_r = _wpr_edge(st.border_r, sx)
+    out.border_t = _wpr_edge(st.border_t, sy)
+    out.border_b = _wpr_edge(st.border_b, sy)
+    out.outline_w = _wpr_edge(st.outline_w, sy)
+    out.outline_offset_px = _wpr_len(st.outline_offset_px, sy)
+    out.border_radius_px = _wpr_len(st.border_radius_px, sy)
+    out.border_radius_tl_px = _wpr_len(st.border_radius_tl_px, sy)
+    out.border_radius_tr_px = _wpr_len(st.border_radius_tr_px, sy)
+    out.border_radius_br_px = _wpr_len(st.border_radius_br_px, sy)
+    out.border_radius_bl_px = _wpr_len(st.border_radius_bl_px, sy)
+    out.box_shadow_x_px = _wpr_len(st.box_shadow_x_px, sx)
+    out.box_shadow_y_px = _wpr_len(st.box_shadow_y_px, sy)
+    out.box_shadow_blur_px = _wpr_len(st.box_shadow_blur_px, sy)
+    out.box_shadow_raw = _wpr_shadow_raw(st.box_shadow_raw, sy)
+    out.text_shadow_x_px = _wpr_len(st.text_shadow_x_px, sx)
+    out.text_shadow_y_px = _wpr_len(st.text_shadow_y_px, sy)
+    out.text_shadow_raw = _wpr_shadow_raw(st.text_shadow_raw, sy)
+    out.font_size = _wpr_edge(st.font_size, sy)
+    out.font_size_milli = _wpr_len(st.font_size_milli, sy)
+    if st.line_height_px > 0:
+        out.line_height_px = _wpr_edge(st.line_height_px, sy)
+    out.letter_spacing_px = _wpr_len(st.letter_spacing_px, sx)
+    out.word_spacing_px = _wpr_len(st.word_spacing_px, sx)
+    out.text_indent_px = _wpr_len(st.text_indent_px, sx)
+    out.text_decoration_thickness_px = _wpr_edge(st.text_decoration_thickness_px, sy)
+    out.text_underline_offset_px = _wpr_len(st.text_underline_offset_px, sy)
+    out
+
+# The styles and boxes the raster lane paints; both come back as they are on
+# a page without a transform.
+fn simple_web_raster_layout(nodes: [HNode], styles: [Style], boxes: LayoutResult) -> SimpleWebRasterLayout:
+    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, true)
+    if not xf.active:
+        return SimpleWebRasterLayout(styles: styles, boxes: boxes)
+    var out_styles: [Style] = []
+    var bx: [i32] = []
+    var by: [i32] = []
+    var bw: [i32] = []
+    var bh: [i32] = []
+    var first_dx: [i32] = []
+    var lines: [[i32]] = []
+    var i = 0
+    while i < nodes.len():  # cpu-lane-loop-ok: one visit per node, only on a page with a transform
+        val m = xf.m[i]
+        val sx = _wpr_abs(m[0]) + _wpr_abs(m[1])
+        val sy = _wpr_abs(m[2]) + _wpr_abs(m[3])
+        val scaled = xf.is_on[i] and (sx != 1.0 or sy != 1.0)
+        if xf.is_on[i]:
+            val size = simple_web_transform_snapped_size(styles[i], boxes.bw[i], boxes.bh[i])
+            val r = simple_web_transform_rect(m, boxes.bx[i] as f64, boxes.by[i] as f64,
+                (boxes.bx[i] + size[0]) as f64, (boxes.by[i] + size[1]) as f64)
+            val x = simple_web_transform_round(r[0])
+            val y = simple_web_transform_round(r[1])
+            bx.push(x)
+            by.push(y)
+            bw.push(simple_web_transform_round(r[2]) - x)
+            bh.push(simple_web_transform_round(r[3]) - y)
+        else:
+            bx.push(boxes.bx[i])
+            by.push(boxes.by[i])
+            bw.push(boxes.bw[i])
+            bh.push(boxes.bh[i])
+        out_styles.push(if scaled: _wpr_style(styles[i], sx, sy) else: styles[i])
+        if i < boxes.first_line_dx.len():
+            first_dx.push(if scaled: _wpr_len(boxes.first_line_dx[i], sx) else: boxes.first_line_dx[i])
+        if i < boxes.line_boxes.len():
+            var row = boxes.line_boxes[i]
+            if scaled:
+                row = []
+                for v in boxes.line_boxes[i]:  # cpu-lane-loop-ok: the float-shortened lines of one run
+                    row.push(_wpr_len(v, sx))
+            lines.push(row)
+        i = i + 1
+    SimpleWebRasterLayout(
+        styles: out_styles,
+        boxes: LayoutResult(
+            bx: bx, by: by, bw: bw, bh: bh,
+            wrap_starts: boxes.wrap_starts, wrap_ends: boxes.wrap_ends,
+            intrinsic_widths: boxes.intrinsic_widths, height: boxes.height,
+            first_line_dx: first_dx, line_boxes: lines,
+            pen_origin_milli: boxes.pen_origin_milli, rest_pen_origin_milli: boxes.rest_pen_origin_milli,
+            line_y_steps: boxes.line_y_steps))
+
+export SimpleWebRasterLayout, simple_web_raster_layout

@@ -38,6 +38,9 @@ use std.common.ui.draw_ir.{
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_default_font_config_for}
 use std.common.numeric_round.{ceil_f64, floor_f64}
+use std.gc_async_mut.gpu.engine2d.draw_ir_transformed_box.{
+    engine2d_draw_ir_has_transformed_box, engine2d_draw_ir_render_transformed_border,
+    engine2d_draw_ir_render_transformed_fill}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans}
 use std.gc_async_mut.gpu.engine2d.gradient_layer_list.{gradient_layer_list_round_image}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface, css_opacity_group_surface_id}
@@ -887,6 +890,17 @@ fn _engine2d_draw_ir_opaque_thick_border_insets(style: [DrawIrStyleProp]) -> [i3
         return []
     [tw / 2, rw / 2, bw / 2, lw / 2]
 
+# The colour all painted border sides share; 0 when they differ or none paints.
+fn _engine2d_draw_ir_one_border_color(style: [DrawIrStyleProp]) -> u32:
+    var color = 0u32
+    for side in ["top", "right", "bottom", "left"]:  # cpu-lane-loop-ok: four sides
+        if _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-{side}-width"), 0, 0) > 0:
+            val c = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-{side}-color"), 0, 0) as u32
+            if not _engine2d_draw_ir_has_visible_alpha(c) or (color != 0u32 and c != color):
+                return 0u32
+            color = c
+    color
+
 fn _engine2d_draw_ir_render_borders(engine: Engine2D, style: [DrawIrStyleProp], x: i32, y: i32, w: i32, h: i32, radius: i32, corners: Engine2dDrawIrCornerRadii, nonuniform_corners: bool) -> Engine2D:
     var eng = engine
     val top_w = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-top-width"), 0, 0) as i32
@@ -1440,7 +1454,13 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
     # path) covers them. A box taller than the frame then composites only
     # its falloff bands, not its whole in-frame interior.
     var hole_rows: [i32] = []
-    if knockout_pre.len() > 0:
+    # A box under a CSS transform: its exact edges are off the px grid, so its
+    # edge px show what is under them (the shadow included).
+    val off_grid = not bg.clipped and engine2d_draw_ir_has_transformed_box(style)
+    val off_grid_border: u32 = if off_grid: _engine2d_draw_ir_one_border_color(style) else: 0u32
+    if off_grid and knockout_pre.len() == 0:
+        pass_do_nothing
+    elif knockout_pre.len() > 0:
         hole_rows = engine2d_draw_ir_box_straight_rows(y, w, h, effective_corners)
     elif (not bg.clipped and ((command.color >> 24) & 0xFFu32) == 0xFFu32 and not typed_nonuniform and
         _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") == "" and
@@ -1511,6 +1531,9 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
     val layered = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") != "" and (layer_clip_radii != "" or (radius <= 0 and not typed_nonuniform))
     if not paint_background or bg.w <= 0 or bg.h <= 0:
         pass_do_nothing
+    elif (off_grid and not layered and _engine2d_draw_ir_gradient_stop_count(style) < 2 and
+        not bg_image.starts_with("linear-gradient(")):
+        eng = engine2d_draw_ir_render_transformed_fill(eng, style, x, y, command.color, off_grid_border)
     elif bg.nonuniform and not layered:
         eng = engine2d_draw_ir_render_typed_background(
             eng, command, bg.x, bg.y, bg.w, bg.h, bg.corners)
@@ -1712,7 +1735,10 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
                 eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
-        eng = _engine2d_draw_ir_render_borders(eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
+        if off_grid_border != 0u32:
+            eng = engine2d_draw_ir_render_transformed_border(eng, style, x, y, off_grid_border)
+        else:
+            eng = _engine2d_draw_ir_render_borders(eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
         eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
     Engine2dDrawIrBoxOutcome(
         engine: eng,
