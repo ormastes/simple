@@ -1,0 +1,190 @@
+"""
+## Purpose and audience
+Purpose: Failing-first unit tests for Wave 22B (`NetClient.adopt_descriptor`
+and `EAGAIN result == 0` partial-write retry in `NetClient._main_done`).
+"""
+# @req: REQ-NET-SERVICE-CLIENT
+# @cover src/lib/nogc_async_mut/net_service/client.spl
+
+use std.spec.*
+use std.nogc_async_mut.net_service.client.{
+    NetClient, NetStep, NetErrorKind, net_client_limits_default, net_wait
+}
+use std.nogc_sync_mut.sffi.tcp.{
+    io_tcp_bind, io_tcp_connect_timeout, io_tcp_accept_timeout, io_tcp_close, io_tcp_local_addr, io_tcp_read, io_tcp_write
+}
+
+class LoopPair:
+    listen_fd: i64
+    client_fd: i64
+    server_fd: i64
+    addr: text
+
+fn _open_pair() -> LoopPair:
+    val lfd = io_tcp_bind("127.0.0.1:0")
+    val addr = io_tcp_local_addr(lfd) ?? ""
+    val cfd = io_tcp_connect_timeout(addr, 2000)
+    val sfd = io_tcp_accept_timeout(lfd, 2000)
+    LoopPair(listen_fd: lfd, client_fd: cfd, server_fd: sfd, addr: addr)
+
+fn _close_pair(p: LoopPair):
+    if p.client_fd >= 0: io_tcp_close(p.client_fd)
+    if p.server_fd >= 0: io_tcp_close(p.server_fd)
+    if p.listen_fd >= 0: io_tcp_close(p.listen_fd)
+
+fn _err_kind_name(k: NetErrorKind) -> text:
+    match k:
+        case NetErrorKind.Refused: "Refused"
+        case NetErrorKind.NameNotFound: "NameNotFound"
+        case NetErrorKind.Timeout: "Timeout"
+        case NetErrorKind.Tls: "Tls"
+        case NetErrorKind.Closed: "Closed"
+        case NetErrorKind.Cancelled: "Cancelled"
+        case NetErrorKind.Limit: "Limit"
+        case NetErrorKind.StaleHandle: "StaleHandle"
+        case NetErrorKind.Invalid: "Invalid"
+
+fn _step_name(s: NetStep) -> text:
+    match s:
+        case NetStep.Pending: "Pending"
+        case NetStep.Done: "Done"
+        case NetStep.Failed: "Failed"
+
+describe "NetClient adopt_descriptor":
+    it "rejects negative fd, malformed peer_addr, duplicate fd, and enforces max_connections":
+        var limits = net_client_limits_default()
+        limits.max_connections = 1
+        var client = NetClient.standalone(limits)
+        val bad_fd = client.adopt_descriptor(-1, "127.0.0.1:21")
+        expect(bad_fd.is_err()).to_equal(true)
+        expect(_err_kind_name(bad_fd.unwrap_err().kind)).to_equal("Invalid")
+
+        val p1 = _open_pair()
+        val p2 = _open_pair()
+        expect(p1.client_fd >= 0 and p2.client_fd >= 0).to_equal(true)
+
+        for bad_addr in ["not-an-addr", "127.0.0.1:0", "127.0.0.1:70000", "host:21", ":21"]:
+            val bad = client.adopt_descriptor(p1.client_fd, bad_addr)
+            expect(bad.is_err()).to_equal(true)
+            expect(_err_kind_name(bad.unwrap_err().kind)).to_equal("Invalid")
+
+        val c1 = client.adopt_descriptor(p1.client_fd, p1.addr)
+        expect(c1.is_ok()).to_equal(true)
+        val conn1 = c1.unwrap()
+        expect(client.peer_addr(conn1)).to_equal(p1.addr)
+
+        # Duplicate fd rejected (no double-close).
+        val dup = client.adopt_descriptor(p1.client_fd, p1.addr)
+        expect(dup.is_err()).to_equal(true)
+        expect(_err_kind_name(dup.unwrap_err().kind)).to_equal("Invalid")
+
+        # Limit enforced without closing p2.client_fd.
+        val over = client.adopt_descriptor(p2.client_fd, p2.addr)
+        expect(over.is_err()).to_equal(true)
+        expect(_err_kind_name(over.unwrap_err().kind)).to_equal("Limit")
+
+        # Reclaiming fd leaves socket open for caller.
+        val taken = client.take_descriptor(conn1)
+        expect(taken).to_equal(p1.client_fd)
+        expect(client.is_open(conn1)).to_equal(false)
+        client.close(conn1)
+        expect(io_tcp_write(p1.client_fd, [0x5Au8])).to_equal(1)
+
+        client.shutdown()
+        _close_pair(p1)
+        _close_pair(p2)
+
+    it "adopts a socket with empty peer_addr, performs secret write and read, and returns clean empty peer_addr":
+        val p = _open_pair()
+        var client = NetClient.standalone(net_client_limits_default())
+        val conn = client.adopt_descriptor(p.client_fd, "").unwrap()
+        expect(client.peer_addr(conn)).to_equal("")
+
+        var pw = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        val wh = client.begin_write_secret(conn, pw, 2000).unwrap()
+        expect(net_wait(client, wh).is_ok()).to_equal(true)
+        expect(client.result_write(wh).unwrap()).to_equal(4)
+        expect(io_tcp_read(p.server_fd, 16) ?? []).to_equal([0x41u8, 0x42u8, 0x43u8, 0x44u8])
+
+        expect(io_tcp_write(p.server_fd, [0x58u8, 0x59u8])).to_equal(2)
+        val rh = client.begin_read(conn, 16, 2000).unwrap()
+        expect(net_wait(client, rh).is_ok()).to_equal(true)
+        expect(client.result_read(rh).unwrap()).to_equal([0x58u8, 0x59u8])
+
+        val fd = client.take_descriptor(conn)
+        expect(fd).to_equal(p.client_fd)
+        client.shutdown()
+        _close_pair(p)
+
+describe "NetClient EAGAIN result == 0 partial-write handling":
+    it "keeps an alive secret write pending and resubmits instead of failing Closed":
+        val p = _open_pair()
+        var client = NetClient.standalone(net_client_limits_default())
+        val conn = client.adopt_descriptor(p.client_fd, p.addr).unwrap()
+        var pw = [0x70u8, 0x71u8, 0x72u8]
+        val wh = client.begin_write_secret(conn, pw, 5000).unwrap()
+        val slot = client._op(wh)
+        val first_op = client.ops[slot].main_op
+        # Simulate a driver zero-byte (EAGAIN) completion while peer is Alive
+        # (real IoDriver removes the completed row before calling completed()).
+        client.driver.cancel(first_op)
+        client.driver._complete_fd(first_op, 0, 0, "", p.client_fd)
+        expect(client.completed(0)).to_equal(true)
+        expect(_step_name(client.state(wh))).to_equal("Pending")
+        expect(client.ops[slot].main_op > 0).to_equal(true)
+        expect(client.ops[slot].main_op != first_op).to_equal(true)
+        expect(client.ops[slot].written).to_equal(0)
+        expect(client.ops[slot].secret).to_equal(true)
+        # Complete the retried write normally.
+        client.driver.release_completions()
+        expect(net_wait(client, wh).is_ok()).to_equal(true)
+        expect(client.result_write(wh).unwrap()).to_equal(3)
+        expect(io_tcp_read(p.server_fd, 16) ?? []).to_equal([0x70u8, 0x71u8, 0x72u8])
+
+        val fd = client.take_descriptor(conn)
+        expect(fd).to_equal(p.client_fd)
+        client.shutdown()
+        _close_pair(p)
+
+    it "fails Timeout when result == 0 arrives after the write deadline":
+        val p = _open_pair()
+        var client = NetClient.standalone(net_client_limits_default())
+        val conn = client.adopt_descriptor(p.client_fd, p.addr).unwrap()
+        val wh = client.begin_write(conn, [0x41u8], 5000).unwrap()
+        val slot = client._op(wh)
+        val first_op = client.ops[slot].main_op
+        client.ops[slot].deadline_ms = 0
+        client.driver.cancel(first_op)
+        client.driver._complete_fd(first_op, 0, 0, "", p.client_fd)
+        expect(client.completed(0)).to_equal(true)
+        expect(_step_name(client.state(wh))).to_equal("Failed")
+        val res = client.result(wh)
+        expect(res.is_err()).to_equal(true)
+        expect(_err_kind_name(res.unwrap_err().kind)).to_equal("Timeout")
+
+        val fd = client.take_descriptor(conn)
+        expect(fd).to_equal(p.client_fd)
+        client.shutdown()
+        _close_pair(p)
+
+    it "fails Closed when result == 0 arrives after the peer closed":
+        val p = _open_pair()
+        var client = NetClient.standalone(net_client_limits_default())
+        val conn = client.adopt_descriptor(p.client_fd, p.addr).unwrap()
+        io_tcp_close(p.server_fd)
+        p.server_fd = -1
+        val wh = client.begin_write(conn, [0x41u8], 5000).unwrap()
+        val slot = client._op(wh)
+        val first_op = client.ops[slot].main_op
+        client.driver.cancel(first_op)
+        client.driver._complete_fd(first_op, 0, 0, "", p.client_fd)
+        expect(client.completed(0)).to_equal(true)
+        expect(_step_name(client.state(wh))).to_equal("Failed")
+        val res = client.result(wh)
+        expect(res.is_err()).to_equal(true)
+        expect(_err_kind_name(res.unwrap_err().kind)).to_equal("Closed")
+
+        val fd = client.take_descriptor(conn)
+        expect(fd).to_equal(p.client_fd)
+        client.shutdown()
+        _close_pair(p)

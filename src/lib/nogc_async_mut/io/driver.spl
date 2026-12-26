@@ -840,15 +840,20 @@ class IoDriver:
         self._store_send_bytes(id, data)
         return id
 
-    # Sends data[offset .. offset + length] like submit_send_span, and
-    # volatile-zeroes the driver's pending copy and any slice piece on
-    # completion, cancel, error, or close.
+    # Sends data[offset .. offset + length] using a driver-owned copy, and
+    # volatile-zeroes that copy on completion, cancel, error, or close without
+    # aliasing the caller's buffer (needed for multi-span sends and EAGAIN retries).
     me submit_send_secret_span(fd: i64, data: [u8], offset: i64, length: i64) -> i64:
         if offset < 0 or length < 0 or offset > data.len() or length > data.len() - offset:
             return self._push_op(_OP_SEND_BYTES, -1, 0, "", 0, 0, 0, "", 0)
+        var owned: [u8] = []
+        var k = 0
+        while k < length:
+            owned.push(data[offset + k])
+            k = k + 1
         self._ev_register_write(fd)
-        val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, offset, length, "", 0)
-        self._store_send_secret(id, data)
+        val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, 0, length, "", 0)
+        self._store_send_secret(id, owned)
         return id
 
     me submit_sendfile(sock_fd: i64, file_fd: i64, offset: i64, len: i64) -> i64:
