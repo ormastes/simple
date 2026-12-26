@@ -1,7 +1,8 @@
 # Replan of the web/GUI and four-theme handovers, 2026-12-25 (updated 2026-12-26)
 
 Covers `doc/03_plan/ui/web_gui_handover_2026-12-25.md` and `doc/08_tracking/handover/theme_four_config_handover_2026-12-25.md` on the
-Linux `x86_64` host (AMD Ryzen AI MAX+ 395, 61 GiB usable RAM, RADV Vulkan), checked against `origin/release/1.0.0` through `2026-12-26`.
+Linux `x86_64` host (Ubuntu 26.04.1 LTS GNOME Shell Wayland/XWayland, AMD Ryzen AI MAX+ 395, 61 GiB usable RAM, RADV Vulkan 1.4.354
+on AMD Radeon 8060S + `llvmpipe`), checked against `origin/release/1.0.0` through `2026-12-26`.
 The handovers stay the reference for each lane's commit details; `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md` is the
 companion Carbon wave/lane execution plan.
 
@@ -9,14 +10,20 @@ companion Carbon wave/lane execution plan.
 
 None of the 28 `work/*` branches named in the web handover is on a remote of `simple`, `simple-browser` or `simple-os`, and the 71
 theme/renderer commits named across the two handovers are still only on the old Windows host (`C:/dev/wt-*`, `handover-20261225`, and
-`C:/dev/keep`). Until that host pushes or transfers them (tracked under blocked retrieval items `todo:1604`..`1606`), those branches
-cannot be rebased or reviewed here:
+`C:/dev/keep`). Once transferred, Waves 2–4 build/GUI/Vulkan verification runs on this Linux Ubuntu 26.04.1 LTS GUI environment with
+RADV Vulkan (`todo:1604`..`1605`); only actual on-screen Windows theme/WM sign-off by the user stays on Windows (`todo:1607`):
 
-1. Push the `work/*` branches from `C:/dev/wt-*` across `simple`, `simple-browser` and `simple-os` (`todo:1604`).
-2. Copy `handover-20261225` (git bundle, WIP patches, score sheets, forward-port ledger) and `C:/dev/keep` notes to this host out-of-band;
-   never push or describe `handover-20261225/private` or corpus archives in public (`todo:1605`).
-3. Record owner answers on theme visual sign-off, fullscreen host WM test timing, `private/` publication, and the Top-100 corpus manifest,
-   and close `web_wm_entry_native_build_fails_2026-12-25` once an admitted Phase-4 Linux compiler RC is published (`todo:1606`).
+1. Transfer and verify the 26 valid `work/*` branches from `C:/dev/wt-*` across `simple`, `simple-browser` and `simple-os` in the Linux
+   Ubuntu GUI + Vulkan environment (`todo:1604`, `host_os=linux`, `backend=vulkan`).
+2. Transfer `handover-20261225` (git bundle, WIP patches, score sheets, forward-port ledger) and `C:/dev/keep` notes out-of-band and
+   execute Wave 4 theme/renderer/WM verification in the Linux Ubuntu GUI + Vulkan environment; never push or describe
+   `handover-20261225/private` or corpus archives in public (`todo:1605`, `host_os=linux`, `backend=vulkan`).
+3. Record non-screen owner answers (`private/` publication, SimpleOS knobs/allowlist, Top-100 manifest, block-end release), close
+   `web_wm_entry_native_build_fails_2026-12-25` once an admitted Phase-4 Linux compiler RC is published, and finish the Fable re-check of
+   the remaining 27/30 Opus web/GUI PRs (`todo:1606`).
+4. Run actual on-screen Windows theme & WM visual checks by the user on a physical Windows display: 4-theme look (`liquid_light`,
+   `liquid_dark` white switch knob `7b104ec79f8ce`, `glass_light`, `glass_dark`), interactive/fullscreen (`f11`/`page`) Windows host WM,
+   and real-display presentation sign-off (`todo:1607`, `host_os=windows`).
 
 Do not rewrite those lanes from handover prose; most are large and partially verified.
 
@@ -43,8 +50,9 @@ adapter styling) plus POSIX/Linux/Darwin `_SIMPLE_STACK_SET` parity have landed.
 
 1. Close `web_wm_entry_native_build_fails_2026-12-25` from `verification` to `closed` as soon as an admitted Phase-4 self-hosted Linux
    compiler (`wt-rel100-bootstrap` or published Phase-4 GH RC) compiles `src/app/ui/backend_entry_web.spl` (`todo:1606`).
-2. Retrieve the Windows branches/bundle and record owner decisions (`todo:1604`..`1606`), then execute Waves 2–5 of
-   `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.
+2. Transfer the branches/bundle and run Waves 2–4 in the Linux Ubuntu GUI + Vulkan environment (`todo:1604`..`1605`), complete
+   non-screen decisions & Phase-4/Fable items (`todo:1606`), and leave Windows physical-screen theme/WM visual checks to the user on
+   Windows (`todo:1607`) per `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.
 
 ## Order once the branches arrive
 
