@@ -1,0 +1,260 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/30.types/type_infer/inference_expr_calls.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+"""
+# Constructor: optional `T?` passed to a plain `T` struct/class field
+
+Regression spec for `ctor_optional_argument_into_plain_field_no_type_error_2026-12-24`:
+verifies that passing an unguarded `T?` to a non-optional `T` field in a struct or
+class constructor fails closed:
+- positional `S(v)` and spread+positional `S(..base, v)` emit `E-CTOR-OPTION-ARG`
+  even under default Advisory builds (`collect_module_fn_value_receipt_v1` and
+  `CompilerDriver.lower_and_check_impl`), for scalar, text, and record fields;
+- direct optional array-accessor calls (`xs.pop()`, `.first()`, `.last()`) into a
+  non-optional field (positional `S(xs.pop())`, spread+positional `S(..base, xs.pop())`,
+  and named `S(b: xs.pop())`) are refused at MIR lowering time just like
+  `call_arg_optional_into_non_optional_spec.spl`;
+- named `S(b: v)` reports `[W-OPTION-INTO-PLAIN]` in Advisory, errors in Deny, and
+  promotes unguarded enum payloads as `[enum payload] E-OPTION-ARG`;
+- valid unwrapped, guarded, and optional-field forms compile with zero errors.
+"""
+# @tag: unit, compiler, mir, type_infer
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_types.{CompileContext, SourceFile}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn _lower_hir(src: text, name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    lowering.lower_module(parsed)
+
+fn _advisory_receipt(src: text) -> HirTypecheckReceiptV1:
+    val hir = _lower_hir(src, "ctor_opt")
+    collect_module_fn_value_receipt_v1("ctor_opt", hir)
+
+fn _deny_receipt(src: text) -> HirTypecheckReceiptV1:
+    val hir = _lower_hir(src, "ctor_opt")
+    collect_module_typecheck_receipt_v1("ctor_opt", hir, TypecheckPassSeverity.Deny)
+
+fn _drive_advisory(src: text, name: text) -> (CompileContext, bool):
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var drv = compiler_driver_create(opts)
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    drv.ctx.sources = [SourceFile(path: name + ".spl", content: src, module_name: name)]
+    var mods: Dict<text, ParserModule> = {}
+    mods[name] = ast
+    drv.ctx.modules = mods
+    drv.lower_and_check_impl()
+
+fn _mir_errors(src: text) -> [text]:
+    val filename = "ctor_opt_mir.spl"
+    val parsed = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val _mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors.push("MIR: " + error.message)
+    errors
+
+fn _ctor_mir_refusals(errors: [text], declared: text, method: text) -> i64:
+    var count = 0
+    for error in errors:
+        if error.starts_with("MIR: constructor ") and error.contains("optional '{declared}?' value from `.{method}()` into non-optional field (declared '{declared}')"):
+            count = count + 1
+    count
+
+val _BUG_REPRO_SPREAD =
+    "fn opt(i: i64) -> i64?:\n" +
+    "    if i % 2 == 1: return None\n" +
+    "    Some(i + 5)\n" +
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "pub fn answer(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    val s = S(..base, v)\n" +
+    "    (s.v ?? 40) + s.b * 100\n"
+
+val _POSITIONAL_NO_SPREAD =
+    "fn opt(i: i64) -> i64?:\n" +
+    "    if i % 2 == 1: return None\n" +
+    "    Some(i + 5)\n" +
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "pub fn answer(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val s = S(v, Some(9))\n" +
+    "    s.b\n"
+
+val _CLASS_SPREAD_REPRO =
+    "fn opt(i: i64) -> i64?:\n" +
+    "    if i % 2 == 1: return None\n" +
+    "    Some(i + 5)\n" +
+    "class C:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "pub fn answer(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = C(b: 3, v: Some(9))\n" +
+    "    val c = C(..base, v)\n" +
+    "    c.b\n"
+
+val _TEXT_AND_RECORD_SPREAD =
+    "struct Item:\n" +
+    "    id: i64\n" +
+    "struct Holder:\n" +
+    "    label: text\n" +
+    "    item: Item\n" +
+    "    tag: text?\n" +
+    "fn check_text(t: text?, base: Holder) -> text:\n" +
+    "    val h = Holder(..base, t)\n" +
+    "    h.label\n" +
+    "fn check_item(it: Item?, base: Holder) -> i64:\n" +
+    "    val h = Holder(..base, label: \"ok\", it)\n" +
+    "    h.item.id\n"
+
+val _NAMED_OPT =
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "fn mk(v: i64?) -> S:\n" +
+    "    S(b: v, v: None)\n"
+
+val _NAMED_ENUM_PAYLOAD =
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "enum Input:\n" +
+    "    Num(x: i64?)\n" +
+    "    Empty\n" +
+    "fn mk(inp: Input) -> i64:\n" +
+    "    match inp:\n" +
+    "        case Input.Num(x):\n" +
+    "            val s = S(b: x, v: None)\n" +
+    "            return s.b\n" +
+    "        case _: return 0\n"
+
+val _VALID_CONTROLS =
+    "fn opt(i: i64) -> i64?:\n" +
+    "    if i % 2 == 1: return None\n" +
+    "    Some(i + 5)\n" +
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "pub fn valid_named_opt(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    val s = S(..base, v: v)\n" +
+    "    (s.v ?? 40) + s.b * 100\n" +
+    "pub fn valid_if_val(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    if val present = v:\n" +
+    "        val s = S(..base, present)\n" +
+    "        return s.b\n" +
+    "    0\n" +
+    "pub fn valid_guarded(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    if v.is_none(): return 0\n" +
+    "    val s = S(..base, v)\n" +
+    "    s.b\n" +
+    "pub fn valid_coalesce(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    val s = S(..base, v ?? 0)\n" +
+    "    s.b\n" +
+    "pub fn valid_unwrap(k: i64) -> i64:\n" +
+    "    val v = opt(k)\n" +
+    "    val base = S(b: 3, v: Some(9))\n" +
+    "    val s = S(..base, v.unwrap())\n" +
+    "    s.b\n"
+
+val _MIR_PRELUDE =
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n"
+
+describe "constructor optional argument into plain field":
+    it "rejects the exact spread+positional repro `S(..base, v)` under Advisory and CompilerDriver":
+        val r = _advisory_receipt(_BUG_REPRO_SPREAD)
+        expect(r.errors.len()).to_equal(1)
+        expect(r.errors[0]).to_contain("E-CTOR-OPTION-ARG")
+
+        val (ctx, ok) = _drive_advisory(_BUG_REPRO_SPREAD, "ctor_spread_bad")
+        expect(ok).to_equal(false)
+        expect(ctx.errors.join("\n")).to_contain("E-CTOR-OPTION-ARG")
+
+    it "rejects positional `S(v, ...)` without spread and class constructor `C(..base, v)`":
+        val r_pos = _advisory_receipt(_POSITIONAL_NO_SPREAD)
+        expect(r_pos.errors.len()).to_equal(1)
+        expect(r_pos.errors[0]).to_contain("E-CTOR-OPTION-ARG")
+
+        val r_cls = _advisory_receipt(_CLASS_SPREAD_REPRO)
+        expect(r_cls.errors.len()).to_equal(1)
+        expect(r_cls.errors[0]).to_contain("E-CTOR-OPTION-ARG")
+
+    it "rejects non-scalar text? and record? positional constructor arguments":
+        val r = _advisory_receipt(_TEXT_AND_RECORD_SPREAD)
+        expect(r.errors.len()).to_equal(2)
+        expect(r.errors[0]).to_contain("E-CTOR-OPTION-ARG")
+        expect(r.errors[1]).to_contain("E-CTOR-OPTION-ARG")
+
+    it "reports named `S(b: v)` as W-OPTION-INTO-PLAIN in Advisory, error in Deny, and E-OPTION-ARG for enum payload":
+        val r_adv = _advisory_receipt(_NAMED_OPT)
+        expect(r_adv.errors.len()).to_equal(0)
+        expect(r_adv.warnings.join("\n")).to_contain("[W-OPTION-INTO-PLAIN]")
+
+        val r_deny = _deny_receipt(_NAMED_OPT)
+        expect(r_deny.errors.len() > 0).to_equal(true)
+
+        val r_ep = _advisory_receipt(_NAMED_ENUM_PAYLOAD)
+        expect(r_ep.errors.len()).to_equal(1)
+        expect(r_ep.errors[0]).to_contain("E-OPTION-ARG")
+
+    it "accepts valid named-optional, if-val, guarded, coalesced, and unwrapped constructions":
+        val r = _advisory_receipt(_VALID_CONTROLS)
+        expect(r.errors.len()).to_equal(0)
+        val (ctx, ok) = _drive_advisory(_VALID_CONTROLS, "ctor_valid")
+        expect(ok).to_equal(true)
+        expect(ctx.error_count_value).to_equal(0)
+
+    it "rejects direct .pop()/.first()/.last() in positional, spread+positional, and named constructor fields at MIR time":
+        val mir_pos = _mir_errors(_MIR_PRELUDE + "fn run() -> i64:\n    var xs: [i64] = [1, 2]\n    val s = S(xs.pop(), None)\n    s.b\n")
+        expect(_ctor_mir_refusals(mir_pos, "i64", "pop")).to_equal(1)
+
+        val mir_spread = _mir_errors(_MIR_PRELUDE + "fn run() -> i64:\n    var xs: [i64] = [1, 2]\n    val base = S(b: 3, v: Some(9))\n    val s = S(..base, xs.last())\n    s.b\n")
+        expect(_ctor_mir_refusals(mir_spread, "i64", "last")).to_equal(1)
+
+        val mir_named = _mir_errors(_MIR_PRELUDE + "fn run() -> i64:\n    var xs: [i64] = [1, 2]\n    val s = S(b: xs.first(), v: None)\n    s.b\n")
+        expect(_ctor_mir_refusals(mir_named, "i64", "first")).to_equal(1)
+
+        val mir_opt_field = _mir_errors(_MIR_PRELUDE + "fn run() -> i64:\n    var xs: [i64] = [1, 2]\n    val s = S(b: 3, v: xs.pop())\n    s.b\n")
+        expect(mir_opt_field.len()).to_equal(0)
+
+        val mir_unwrapped = _mir_errors(_MIR_PRELUDE + "fn run() -> i64:\n    var xs: [i64] = [1, 2]\n    val s = S(b: xs.pop().unwrap(), v: None)\n    s.b\n")
+        expect(mir_unwrapped.len()).to_equal(0)

@@ -87,15 +87,58 @@ fn run_leak_workload_child() -> (text, text, i64):
         return run_with("src/compiler_rust/target/debug/simple")
     (out, err, code)
 
-fn extract_field(output: text, key: text) -> i64:
+fn extract_text_field(output: text, key: text) -> text:
     val idx = output.find(key)
     if idx < 0:
-        return -1
+        return ""
     val start = idx + key.len()
     val rest = output.substring(start, output.len())
     val nl = rest.find("\n")
     val field = if nl < 0: rest else: rest.substring(0, nl)
-    field.trim().parse_int() ?? -1
+    field.trim()
+
+fn extract_field(output: text, key: text) -> i64:
+    val field = extract_text_field(output, key)
+    if field == "":
+        return -1
+    field.parse_int() ?? -1
+
+fn alloc_failure_message(output: text, err: text, code: i64) -> text:
+    val recorded = extract_text_field(output, "gpu_device_leak_workload: alloc_error=")
+    if recorded != "":
+        return recorded
+    if code != 0 and not output.contains("no_cuda"):
+        val detail = err.trim()
+        if detail != "":
+            return "cuda_mem_alloc failed: workload exited with code {code}: {detail}"
+        return "cuda_mem_alloc failed: workload exited with code {code}"
+    ""
+
+fn assert_no_alloc_failure(output: text, err: text, code: i64):
+    val failure = alloc_failure_message(output, err, code)
+    assert_true(failure == "", failure)
+
+describe "GPU device-memory leak detection allocation failure reporting":
+    it "reports named cuda_mem_alloc failure instead of misreporting leak count 0":
+        val oom_out = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: live_after_balanced=0\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)\n"
+        val msg = alloc_failure_message(oom_out, "", 1)
+        assert_equal(msg, "cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)")
+
+    it "reports balanced-phase allocation failures and non-zero exits without skipping":
+        val init_out = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (balanced): CUDA_ERROR_NOT_INITIALIZED (code=-3)\n"
+        val init_msg = alloc_failure_message(init_out, "", 1)
+        assert_equal(init_msg, "cuda_mem_alloc failed (balanced): CUDA_ERROR_NOT_INITIALIZED (code=-3)")
+
+        val crash_msg = alloc_failure_message("gpu_device_leak_workload: live_before=0\n", "driver error", 2)
+        assert_equal(crash_msg, "cuda_mem_alloc failed: workload exited with code 2: driver error")
+
+        val oom_plus_no_cuda = "gpu_device_leak_workload: no_cuda\ngpu_device_leak_workload: alloc_error=cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)\n"
+        assert_equal(alloc_failure_message(oom_plus_no_cuda, "", 1), "cuda_mem_alloc failed (leaked): CUDA_ERROR_OUT_OF_MEMORY (code=-2)")
+
+    it "returns empty error message for healthy workload and honest no_cuda skip":
+        val healthy_out = "gpu_device_leak_workload: live_before=0\ngpu_device_leak_workload: live_after_balanced=0\ngpu_device_leak_workload: live_after_leak=1048576\ngpu_device_leak_workload: peak_after_leak=1048576\n"
+        assert_equal(alloc_failure_message(healthy_out, "", 0), "")
+        assert_equal(alloc_failure_message("gpu_device_leak_workload: no_cuda\n", "", 0), "")
 
 describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
     # @manual scenario evidence
@@ -106,7 +149,8 @@ describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
         step("Run the device-leak workload fixture in a child process with SIMPLE_MEM_ATTR=1")
         val (out, err, code) = run_leak_workload_child()
 
-        step("Confirm the child process exited cleanly and the extern is known")
+        step("Confirm no device allocation failed, child process exited cleanly, and the extern is known")
+        assert_no_alloc_failure(out, err, code)
         assert_equal(code, 0)
         assert_equal(err.contains("unknown extern function"), false)
         assert_equal(out.contains("gpu_device_leak_workload:"), true)
@@ -114,7 +158,8 @@ describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
     it "on a GPU-less host: reports no_cuda rather than a false leak signal":
         # @req REQ-SSPEC-LIB
         step("on a GPU-less host: reports no_cuda rather than a false leak signal")
-        val (out, _err, _code) = run_leak_workload_child()
+        val (out, err, code) = run_leak_workload_child()
+        assert_no_alloc_failure(out, err, code)
         if out.contains("no_cuda"):
             assert_true(true, "no CUDA device present -- skip is the correct, honest result")
         else:
@@ -123,7 +168,8 @@ describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
     it "a balanced alloc+free pair leaves live bytes exactly where it started":
         # @req REQ-SSPEC-LIB
         step("a balanced alloc+free pair leaves live bytes exactly where it started")
-        val (out, _err, _code) = run_leak_workload_child()
+        val (out, err, code) = run_leak_workload_child()
+        assert_no_alloc_failure(out, err, code)
         if out.contains("no_cuda"):
             assert_true(true, "skipped: no CUDA device present")
         else:
@@ -136,7 +182,8 @@ describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
         # @req REQ-SSPEC-LIB
         step("SEEDED LEAK: an allocation with no matching free is caught -- live bytes equal exactly the leaked size")
         step("Run the fixture: alloc " + ALLOC_SIZE.to_text() + " bytes on-device and deliberately skip the free")
-        val (out, _err, _code) = run_leak_workload_child()
+        val (out, err, code) = run_leak_workload_child()
+        assert_no_alloc_failure(out, err, code)
         if out.contains("no_cuda"):
             assert_true(true, "skipped: no CUDA device present")
         else:
@@ -147,7 +194,8 @@ describe "GPU device-memory leak detection (real CUDA driver, seeded defect)":
     it "peak survives both the free and the leak, tracking cumulative high-water device usage":
         # @req REQ-SSPEC-LIB
         step("peak survives both the free and the leak, tracking cumulative high-water device usage")
-        val (out, _err, _code) = run_leak_workload_child()
+        val (out, err, code) = run_leak_workload_child()
+        assert_no_alloc_failure(out, err, code)
         if out.contains("no_cuda"):
             assert_true(true, "skipped: no CUDA device present")
         else:

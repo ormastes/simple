@@ -704,6 +704,11 @@ impl HirLowering:
         var slotted: [HirCallArg] = []
         val order_key = self.constructor_field_order_key_v1(symbol_id)
         val field_order: [text] = if order_key != "": self.struct_field_order_by_name[order_key] else: []
+        var named_fields: [text] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and not named_fields.contains(arg.name):
+                named_fields.push(arg.name)
         var positional = 0
         for raw_arg in args:
             val arg: HirCallArg = raw_arg
@@ -711,12 +716,17 @@ impl HirLowering:
                 val named_type = self.binding_declared_field_type(symbol_id, arg.name, span)
                 val _ = self.refuse_placeholder_callback_slot(arg.value, named_type, "field `{arg.name}`")
                 slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, named_type, self), span: arg.span))
-            elif positional < field_order.len() and not hir_arg_is_spread_expr(arg.value):
-                # `P(3, 1)`: the field of a positional argument is the next declared one.
-                val field_type = self.binding_declared_field_type(symbol_id, field_order[positional], span)
-                val _ = self.refuse_placeholder_callback_slot(arg.value, field_type, "field `{field_order[positional]}`")
-                slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, field_type, self), span: arg.span))
-                positional = positional + 1
+            elif not hir_arg_is_spread_expr(arg.value):
+                while positional < field_order.len() and named_fields.contains(field_order[positional]):
+                    positional = positional + 1
+                if positional < field_order.len():
+                    # `P(3, 1)` / `P(..base, v)`: a positional argument binds the next free declared field.
+                    val field_type = self.binding_declared_field_type(symbol_id, field_order[positional], span)
+                    val _ = self.refuse_placeholder_callback_slot(arg.value, field_type, "field `{field_order[positional]}`")
+                    slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, field_type, self), span: arg.span))
+                    positional = positional + 1
+                else:
+                    slotted.push(arg)
             else:
                 slotted.push(arg)
         slotted

@@ -1,6 +1,6 @@
 # Constructor: an optional given to a plain field compiles; natively it stops at run time with ".unwrap() called on None"
 
-**Status:** OPEN (P2)
+**Status:** CLOSED (P2, fixed 2026-12-26 by rel100-lane-c24; verified by `test/01_unit/compiler/mir/ctor_optional_argument_into_plain_field_spec.spl`)
 
 `S(..base, v)` with `v: i64?`: by the argument rule the bare `v` takes the next free field, here the plain `b: i64`. Neither lane reports that an `i64?` is given to an `i64` field. Natively answer(0) gives 509 (b took the 5 that v held) and answer(1), where v is absent, stops with "simple runtime: .unwrap() called on None". The interpreter stops with "invalid operands for *" when `s.b` is used. The seed computes with the raw word of the optional (440898615657709 for k = 0). Wanted: a type error at the construction, as for a call argument (compare call_arg_optional_into_non_optional_spec). The same holds for a positional constructor argument in general, the spread only makes it easy to write by mistake. Same on d1d2a9ff9c0 and 60c2aa68b67. The file named is a guess at the place.
 
