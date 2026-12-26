@@ -1,41 +1,121 @@
 """
 # Redis Server entry point
 
-Launches the pure-Simple RESP key/value server so a real `redis-benchmark` or
-`memtier_benchmark` can be run against it.
-
-## Run
-
-```bash
-bin/simple run src/app/redis_server/main.spl          # binds 127.0.0.1:6399
-REDIS_HOST=0.0.0.0 REDIS_PORT=6399 bin/simple run src/app/redis_server/main.spl
-```
-
-Then, from another shell:
-
-```bash
-redis-benchmark -h 127.0.0.1 -p 6399 -t set,get,incr -n 100000 -q
-redis-cli -h 127.0.0.1 -p 6399 ping
-```
-
-Default bind is 127.0.0.1:6399 (port 6399 avoids clashing with a real redis
-on 6379).
+Launches the pure-Simple RESP key/value server with hardened defaults:
+- Refuses to run as root.
+- Binds loopback (`127.0.0.1:6399`) by default and refuses non-loopback binds
+  unless `REDIS_ALLOW_REMOTE=1` AND a password is configured.
+- Accepts `--passphrase-file <path>` (mode 0600, no-follow) or
+  `--passphrase-stdin` (zeroing the buffer in place); falls back to
+  `REDIS_PASSWORD` with a stderr warning for backward compatibility.
+- Bounds stored keys (`REDIS_MAX_KEYS`) and client count (`REDIS_MAX_CLIENTS`).
 """
 
-use std.nogc_sync_mut.redis.server.{RedisServer}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.net.peer_address.{peer_is_loopback}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.privdrop_v1.{privdrop_is_root_v1}
+use std.nogc_sync_mut.redis.server.{RedisServer, REDIS_DEFAULT_MAX_KEYS, REDIS_DEFAULT_MAX_CLIENTS}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.sffi.cli_args.{cli_get_args}
+use std.sffi.diag.{stdin_read_byte}
 use app.io.env_ops.{env_get as redis_env_get}
 
-fn main():
+val REDIS_MAX_PASSPHRASE_BYTES: i64 = 1024
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for arg in args:
+        if arg == flag:
+            return true
+    false
+
+fn _flag_value(args: [text], flag: text) -> text:
+    var i = 0
+    while i < args.len():
+        if args[i] == flag and i + 1 < args.len():
+            return args[i + 1]
+        val prefix = flag + "="
+        if args[i].starts_with(prefix):
+            return args[i].substring(prefix.len())
+        i = i + 1
+    ""
+
+fn _read_passphrase(args: [text]) -> Result<[u8], text>:
+    val has_file = _has_flag(args, "--passphrase-file")
+    val from_stdin = _has_flag(args, "--passphrase-stdin")
+    if has_file and from_stdin:
+        return Err("give at most one of --passphrase-file and --passphrase-stdin")
+    var secret: [u8] = []
+    if from_stdin:
+        while secret.len() as i64 <= REDIS_MAX_PASSPHRASE_BYTES:
+            val b = stdin_read_byte()
+            if b < 0 or b == 10:
+                break
+            secret.push(b.to_u8())
+        if secret.len() as i64 == 0 or secret.len() as i64 > REDIS_MAX_PASSPHRASE_BYTES:
+            val _wiped = secure_zero_u8_slots(secret)
+            return Err("passphrase must have 1 to 1024 bytes")
+        return Ok(secret)
+    if has_file:
+        val path = _flag_value(args, "--passphrase-file")
+        if path == "" or not file_is_regular_no_follow(path) or not secret_file_is_owner_only_v1(path):
+            return Err("--passphrase-file must be a regular file with mode 0600")
+        secret = match file_read_regular_no_follow_bounded_bytes(path, REDIS_MAX_PASSPHRASE_BYTES + 1):
+            case Ok(bytes): bytes
+            case Err(_): return Err("cannot read --passphrase-file")
+        if secret.len() as i64 > 0 and secret[secret.len() - 1] == 10u8:
+            secret[secret.len() - 1] = 0u8
+            val _popped = secret.pop()
+        if secret.len() as i64 == 0 or secret.len() as i64 > REDIS_MAX_PASSPHRASE_BYTES:
+            val _wiped = secure_zero_u8_slots(secret)
+            return Err("passphrase must have 1 to 1024 bytes")
+        return Ok(secret)
+    val env_pw = redis_env_get("REDIS_PASSWORD") ?? ""
+    if env_pw != "":
+        eprint("warning: REDIS_PASSWORD is visible in process environment; prefer --passphrase-file or --passphrase-stdin")
+        for b in env_pw.bytes():
+            secret.push(b)
+        if secret.len() as i64 > REDIS_MAX_PASSPHRASE_BYTES:
+            val _wiped = secure_zero_u8_slots(secret)
+            return Err("REDIS_PASSWORD exceeds 1024 bytes")
+        return Ok(secret)
+    Ok([])
+
+fn main() -> i64:
+    if privdrop_is_root_v1():
+        print("error: redis-server refuses to run as root")
+        return 3
+    val args = cli_get_args()
     val host = redis_host()
     val port = redis_port()
-    print("simple redis-server (RESP) listening on {host}:{port}")
+    var secret = match _read_passphrase(args):
+        case Ok(bytes): bytes
+        case Err(reason):
+            print("error: {reason}")
+            return 2
+    val has_auth = secret.len() > 0
+    val is_loopback = peer_is_loopback(host + ":0")
+    val allow_remote = (redis_env_get("REDIS_ALLOW_REMOTE") ?? "") == "1"
+    if not is_loopback and (not allow_remote or not has_auth):
+        val _wiped = secure_zero_u8_slots(secret)
+        print("error: refusing non-loopback bind {host}:{port}; set REDIS_ALLOW_REMOTE=1 and configure a password")
+        return 3
     var server = RedisServer.create()
+    server.set_max_keys(redis_env_int("REDIS_MAX_KEYS", REDIS_DEFAULT_MAX_KEYS))
+    server.set_max_clients(redis_env_int("REDIS_MAX_CLIENTS", REDIS_DEFAULT_MAX_CLIENTS))
+    if has_auth:
+        server.set_requirepass(secret)
+    val _wiped = secure_zero_u8_slots(secret)
+    val auth_mode = if has_auth: "requirepass" else: "none (loopback only)"
+    print("simple redis-server (RESP) listening on {host}:{port} auth={auth_mode}")
     val r = server.run(host, port)
     match r:
         case Ok(_):
             print("server stopped")
+            0
         case Err(e):
             print("server error: {e.message}")
+            1
 
 fn redis_host() -> text:
     val h = redis_env_get("REDIS_HOST") ?? ""
@@ -47,12 +127,19 @@ fn redis_port() -> i64:
     val p = redis_env_get("REDIS_PORT") ?? ""
     if p.len() > 0:
         val parsed = parse_port(p)
-        if parsed > 0:
+        if parsed > 0 and parsed <= 65535:
             return parsed
     6399
 
+fn redis_env_int(name: text, fallback: i64) -> i64:
+    val raw = redis_env_get(name) ?? ""
+    if raw.len() == 0:
+        return fallback
+    val parsed = parse_port(raw)
+    if parsed > 0: parsed else: fallback
+
 fn parse_port(s: text) -> i64:
-    val bytes = rt_text_to_bytes(s)
+    val bytes = s.bytes()
     if bytes.len() == 0:
         return -1
     var acc = 0
@@ -61,8 +148,6 @@ fn parse_port(s: text) -> i64:
         val b = bytes[i]
         if b < 48 or b > 57:
             return -1
-        acc = acc * 10 + (b - 48)
+        acc = acc * 10 + (b.to_i64() - 48)
         i = i + 1
     acc
-
-extern fn rt_text_to_bytes(s: text) -> [u8]
