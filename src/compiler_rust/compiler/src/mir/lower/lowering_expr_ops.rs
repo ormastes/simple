@@ -827,7 +827,17 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U64
             )
         {
-            return self.with_func(|func, current_block| {
+            let temp_local_index = self.with_func(|func, _| {
+                let index = func.params.len() + func.locals.len();
+                func.locals.push(MirLocal {
+                    name: format!("__int_char_cast_{}", index),
+                    ty: TypeId::I64,
+                    kind: LocalKind::Local,
+                    is_ghost: false,
+                });
+                index
+            })?;
+            let (check_high_block, call_block, merge_block) = self.with_func(|func, current_block| {
                 let code = if inner.ty == TypeId::I64 {
                     source_reg
                 } else {
@@ -840,13 +850,115 @@ impl<'a> MirLowerer<'a> {
                     });
                     widened
                 };
-                let dest = func.new_vreg();
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                    dest: Some(dest),
+                let store_addr = func.new_vreg();
+                let zero = func.new_vreg();
+                let is_non_neg = func.new_vreg();
+                let check_high_block = func.new_block();
+                let call_block = func.new_block();
+                let merge_block = func.new_block();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: store_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr: store_addr,
+                    value: code,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                block.instructions.push(MirInst::BinOp {
+                    dest: is_non_neg,
+                    op: BinOp::GtEq,
+                    left: code,
+                    right: zero,
+                });
+                block.terminator = Terminator::Branch {
+                    cond: is_non_neg,
+                    then_block: check_high_block,
+                    else_block: merge_block,
+                };
+                (check_high_block, call_block, merge_block)
+            })?;
+            self.set_current_block(check_high_block)?;
+            self.with_func(|func, current_block| {
+                let load_addr = func.new_vreg();
+                let code = func.new_vreg();
+                let max_cp = func.new_vreg();
+                let in_range = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: load_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: code,
+                    addr: load_addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: max_cp,
+                    value: 0x10FFFF,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: in_range,
+                    op: BinOp::LtEq,
+                    left: code,
+                    right: max_cp,
+                });
+                block.terminator = Terminator::Branch {
+                    cond: in_range,
+                    then_block: call_block,
+                    else_block: merge_block,
+                };
+            })?;
+            self.set_current_block(call_block)?;
+            self.with_func(|func, current_block| {
+                let load_addr = func.new_vreg();
+                let code = func.new_vreg();
+                let char_str = func.new_vreg();
+                let store_addr = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: load_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: code,
+                    addr: load_addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(char_str),
                     target: crate::mir::CallTarget::from_name("rt_char_from_code"),
                     args: vec![code],
                 });
-                dest
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: store_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr: store_addr,
+                    value: char_str,
+                    ty: TypeId::I64,
+                });
+                block.terminator = Terminator::Jump(merge_block);
+            })?;
+            self.set_current_block(merge_block)?;
+            return self.with_func(|func, current_block| {
+                let load_addr = func.new_vreg();
+                let result = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: load_addr,
+                    local_index: temp_local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: result,
+                    addr: load_addr,
+                    ty: TypeId::I64,
+                });
+                result
             });
         }
 
@@ -911,9 +1023,7 @@ impl<'a> MirLowerer<'a> {
         // Bug: doc/08_tracking/bug/db/seed_jit_char_as_int_gives_address_2026-12-25.sdn
         let checked_target = Self::int_cast_target_code(target).filter(|_| {
             self.signed_word_lane
-                && (from_ty == TypeId::STRING
-                    || from_ty == TypeId::CHAR
-                    || from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
+                && (from_ty == TypeId::STRING || from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
         });
         let (source_reg, from_ty) = if let Some(code) = checked_target {
             let decoded = self.with_func(|func, current_block| {
