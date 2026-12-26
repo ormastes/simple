@@ -175,15 +175,154 @@ validate_tar_safety() {
     rm -rf "$_vts_tmp"
     return 1
   }
-  while IFS= read -r _vts_rec; do
-    case "$_vts_rec" in
-      h*|l*)
-        rm -rf "$_vts_tmp"
-        echo "deploy-gh-rc-local: symlinks/hardlinks forbidden in release archive" >&2
-        return 1
-        ;;
-    esac
-  done < "$_vts_tmp/verbose"
+  # Reject hardlinks and device/FIFO entries unconditionally. Allow only
+  # non-escaping internal relative symlinks outside `bin/` that do not act as
+  # directory prefixes for other archive entries or chain to other symlinks.
+  if ! awk -v norm_file="$_vts_tmp/norm" '
+    function is_bin_path(p) {
+      return (p == "bin" || substr(p, 1, 4) == "bin/" || index(p, "/bin/") > 0 || substr(p, length(p) - 3) == "/bin")
+    }
+    function strip_dots(p) {
+      gsub(/\\/, "/", p)
+      while (substr(p, 1, 2) == "./") p = substr(p, 3)
+      while (length(p) > 1 && substr(p, length(p), 1) == "/") p = substr(p, 1, length(p) - 1)
+      return p
+    }
+    function split_rest(rec,    pos) {
+      # Match the HH:MM (or HH:MM:SS) timestamp column across GNU and BSD tar -tvf output.
+      if (match(rec, /[ \t]+[0-9][0-9]:[0-9][0-9](:[0-9][0-9])?[ \t]+/)) {
+        return substr(rec, RSTART + RLENGTH)
+      }
+      return ""
+    }
+    BEGIN {
+      n_entries = 0
+      top = ""
+      shared_top = 1
+      while ((getline line < norm_file) > 0) {
+        if (line == "") continue
+        gsub(/\\/, "/", line)
+        while (substr(line, 1, 2) == "./") line = substr(line, 3)
+        sub(/\/+$/, "", line)
+        if (line == "") continue
+        n_entries++
+        entries[n_entries] = line
+        slash = index(line, "/")
+        seg = (slash > 0) ? substr(line, 1, slash - 1) : line
+        if (top == "") top = seg
+        else if (seg != top) shared_top = 0
+      }
+      close(norm_file)
+      n_links = 0
+    }
+    {
+      t = substr($0, 1, 1)
+      if (t == "h" || t == "b" || t == "c" || t == "p") {
+        print "deploy-gh-rc-local: hardlinks/special entries forbidden in release archive" > "/dev/stderr"
+        bad = 1
+        exit 1
+      }
+      if (t == "l") {
+        rest = split_rest($0)
+        arrow = index(rest, " -> ")
+        if (rest == "" || arrow <= 1) {
+          print "deploy-gh-rc-local: malformed symlink entry in release archive" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        link_raw = substr(rest, 1, arrow - 1)
+        target_raw = substr(rest, arrow + 4)
+        if (index(target_raw, " -> ") > 0 || index(link_raw, "\\") > 0 || index(target_raw, "\\") > 0) {
+          print "deploy-gh-rc-local: unsafe symlink syntax in release archive" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        link_path = strip_dots(link_raw)
+        if (link_path == "" || link_path == "." || link_path == ".." || substr(link_path, 1, 1) == "/" ||
+            link_path ~ /(^|\/)\.\.(\/|$)/ || is_bin_path(link_path)) {
+          print "deploy-gh-rc-local: unsafe symlink path '" link_raw "' in release archive" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        if (target_raw == "" || substr(target_raw, 1, 1) == "/" || target_raw ~ /^[A-Za-z]:/) {
+          print "deploy-gh-rc-local: absolute symlink target forbidden: '" link_path "' -> '" target_raw "'" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        # Resolve target relative to parent(link_path) lexically.
+        min_depth = (shared_top && top != "" && index(link_path, "/") > 0) ? 1 : 0
+        depth = 0
+        n_lp = split(link_path, lp_parts, "/")
+        for (i = 1; i < n_lp; i++) {
+          if (lp_parts[i] != "" && lp_parts[i] != ".") {
+            depth++
+            stack[depth] = lp_parts[i]
+          }
+        }
+        n_tp = split(target_raw, tp_parts, "/")
+        for (i = 1; i <= n_tp; i++) {
+          seg = tp_parts[i]
+          if (seg == "" || seg == ".") continue
+          if (seg == "..") {
+            depth--
+            if (depth < min_depth) {
+              print "deploy-gh-rc-local: escaping symlink target forbidden: '" link_path "' -> '" target_raw "'" > "/dev/stderr"
+              bad = 1
+              exit 1
+            }
+          } else {
+            depth++
+            stack[depth] = seg
+          }
+        }
+        if (depth <= min_depth) {
+          print "deploy-gh-rc-local: root-targeting symlink forbidden: '" link_path "' -> '" target_raw "'" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        resolved = ""
+        for (i = 1; i <= depth; i++) {
+          resolved = (i == 1) ? stack[i] : (resolved "/" stack[i])
+        }
+        if (is_bin_path(resolved)) {
+          print "deploy-gh-rc-local: symlink targeting bin/ forbidden: '" link_path "' -> '" target_raw "'" > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        n_links++
+        links[n_links] = link_path
+        link_set[link_path] = 1
+        targets[n_links] = resolved
+      }
+    }
+    END {
+      if (bad) exit 1
+      for (i = 1; i <= n_links; i++) {
+        lp = links[i]
+        lp_pref = lp "/"
+        lp_len = length(lp_pref)
+        for (j = 1; j <= n_entries; j++) {
+          e = entries[j]
+          if (e != lp && substr(e, 1, lp_len) == lp_pref) {
+            print "deploy-gh-rc-local: archive entry traverses symlink '" lp "': '" e "'" > "/dev/stderr"
+            exit 1
+          }
+        }
+        tp = targets[i]
+        for (k = 1; k <= n_links; k++) {
+          kp = links[k]
+          kp_pref = kp "/"
+          if (tp == kp || substr(tp, 1, length(kp_pref)) == kp_pref) {
+            print "deploy-gh-rc-local: chained symlink forbidden: '" lp "' -> '" tp "'" > "/dev/stderr"
+            exit 1
+          }
+        }
+      }
+    }
+  ' "$_vts_tmp/verbose"; then
+    rm -rf "$_vts_tmp"
+    return 1
+  fi
   rm -rf "$_vts_tmp"
   return 0
 }
@@ -952,7 +1091,70 @@ EOF
     exit 1
   fi
 
-  echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed)"
+  # 4. Tar symlink/hardlink safety: allow internal relative symlinks outside bin/,
+  # reject escaping/absolute/bin/root-targeting/chained/traversing symlinks & hardlinks.
+  mkdir -p "$_st/tar-ok/pkg/bin" "$_st/tar-ok/pkg/src/app" "$_st/tar-ok/pkg/examples/10_tooling/trace32_tools/cmm_lsp"
+  make_mock_bin "$_st/tar-ok/pkg/bin/simple" "stage4"
+  ln -s "../../examples/10_tooling/trace32_tools/cmm_lsp" "$_st/tar-ok/pkg/src/app/cmm_lsp"
+  (cd "$_st/tar-ok" && tar -czf "$_st/ok-rel-symlink.tar.gz" pkg)
+  validate_tar_safety "$_st/ok-rel-symlink.tar.gz" >/dev/null 2>&1 || {
+    echo "SELFTEST FAIL: rejected benign internal relative symlink outside bin/" >&2
+    exit 1
+  }
+
+  mkdir -p "$_st/tar-esc/pkg/src/app"
+  ln -s "../../../etc/passwd" "$_st/tar-esc/pkg/src/app/escape"
+  (cd "$_st/tar-esc" && tar -czf "$_st/bad-esc-symlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-esc-symlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted escaping symlink" >&2
+    exit 1
+  fi
+
+  mkdir -p "$_st/tar-abs/pkg/src/app"
+  ln -s "/etc/passwd" "$_st/tar-abs/pkg/src/app/abs"
+  (cd "$_st/tar-abs" && tar -czf "$_st/bad-abs-symlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-abs-symlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted absolute symlink" >&2
+    exit 1
+  fi
+
+  mkdir -p "$_st/tar-bin/pkg/bin" "$_st/tar-bin/pkg/other"
+  printf 'x\n' > "$_st/tar-bin/pkg/other/simple"
+  ln -s "../other/simple" "$_st/tar-bin/pkg/bin/simple"
+  (cd "$_st/tar-bin" && tar -czf "$_st/bad-bin-symlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-bin-symlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted symlink inside bin/" >&2
+    exit 1
+  fi
+
+  mkdir -p "$_st/tar-tobin/pkg/bin" "$_st/tar-tobin/pkg/src"
+  printf 'x\n' > "$_st/tar-tobin/pkg/bin/simple"
+  ln -s "../bin/simple" "$_st/tar-tobin/pkg/src/link"
+  (cd "$_st/tar-tobin" && tar -czf "$_st/bad-tobin-symlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-tobin-symlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted symlink targeting bin/" >&2
+    exit 1
+  fi
+
+  mkdir -p "$_st/tar-hl/pkg"
+  printf 'x\n' > "$_st/tar-hl/pkg/a"
+  ln "$_st/tar-hl/pkg/a" "$_st/tar-hl/pkg/b"
+  (cd "$_st/tar-hl" && tar -czf "$_st/bad-hardlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-hardlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted hardlink" >&2
+    exit 1
+  fi
+
+  mkdir -p "$_st/tar-chain/pkg/src" "$_st/tar-chain/pkg/other"
+  ln -s "../other/b" "$_st/tar-chain/pkg/src/a"
+  ln -s "../src/x" "$_st/tar-chain/pkg/other/b"
+  (cd "$_st/tar-chain" && tar -czf "$_st/bad-chain-symlink.tar.gz" pkg)
+  if validate_tar_safety "$_st/bad-chain-symlink.tar.gz" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted chained symlink" >&2
+    exit 1
+  fi
+
+  echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed, tar symlink/hardlink checks)"
   exit 0
 }
 
