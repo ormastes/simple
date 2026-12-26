@@ -15,7 +15,7 @@ use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet}
 use os.kernel.memory.user_copy.{user_copyin_bytes_validated, user_copyout_bytes, kernel_caller_copyin_bytes, caller_copyin_bytes}
 use os.kernel.text_checked.{kernel_text_checked}
 use os.userlib.syscall_raw.{bytes_address}
-use os.kernel.errno.{EAGAIN, EFAULT, EINVAL, EIO, EMSGSIZE, ENOENT, ENOSPC, ENOSYS, EPERM}
+use os.kernel.errno.{EAGAIN, EEXIST, EFAULT, EINVAL, EIO, EMSGSIZE, ENOENT, ENOSPC, ENOSYS, EPERM}
 
 # ============================================================================
 # IPC Syscall Handlers
@@ -405,7 +405,13 @@ fn _handle_ipc_create_port_state(args: SyscallArgs, scheduler: Scheduler, ipc: I
                 result: SyscallResult(value: -(EFAULT as i64)),
                 scheduler: scheduler, ipc: ipc_mgr
             )
-    val created = ipc_mgr.create_port_authorized_v1(current, name)
+    var created = ipc_mgr.create_port_authorized_v1(current, name)
+    # A missing right is -1 as well; it does not start a search.
+    val may_listen = name == "" or ipc_mgr.cap_check(current, CapabilityKind.IpcListen(port_name: name))
+    if may_listen and (created == -(EEXIST as i64) or created == -1):
+        # The table is full or the name is taken, perhaps by programs that ended.
+        if _drop_ports_of_ended_tasks(ipc_mgr, scheduler):
+            created = ipc_mgr.create_port_authorized_v1(current, name)
     IpcSyscallState(result: SyscallResult(value: created), scheduler: scheduler, ipc: ipc_mgr)
 
 fn _handle_ipc_create_port(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
