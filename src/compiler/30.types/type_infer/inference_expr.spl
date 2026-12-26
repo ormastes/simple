@@ -391,6 +391,19 @@ impl HmInferContext:
                     case _:
                         self._subsume_fallback(expr, expected)
 
+            # Array repeat: propagate expected element type to fill value
+            case ArrayRepeat(fill, count, _):
+                val resolved_expected = self.resolve(expected)
+                match resolved_expected.kind:
+                    case Array(elem_ty, _):
+                        match self.infer_expr(count, InferMode.Check(HirType(kind: HirTypeKind.Int(64, true), span: span))):
+                            case Err(e): return Err(e)
+                            case _: pass
+                        self.array_cross_site = "element of an outer array"
+                        self.check_expr(fill, elem_ty)
+                    case _:
+                        self._subsume_fallback(expr, expected)
+
             # Unsuffixed integer literal in a known integer slot: adopt the
             # expected width/signedness when the value fits instead of
             # defaulting to i64 and failing unification against i32/u8/... .
@@ -719,6 +732,9 @@ impl HmInferContext:
             case Optional(inner): self.resolve(inner)
             case _: ok_resolved
         val default_ = self.resolve(default_type)
+        match default_.kind:
+            case HirTypeKind.Never: return payload
+            case _: pass
         # An optional default keeps the value optional, as for `T? ?? T?`.
         val default_value = match default_.kind:
             case Optional(inner): inner
@@ -888,13 +904,17 @@ impl HmInferContext:
 
     me note_option_into_plain_v1(site: text, value: HirExpr, given: HirType, declared: HirType):
         """Decision 34 (2026-12-24): a value declared `T?` does not go into a
-        place of type `T` unopened. `[W-OPTION-INTO-PLAIN]` counts the places
-        before that is an error everywhere. It only adds a line: the check
-        that follows accepts or refuses as before. A guarded local has type `T`
-        here; a `var`, a field and an index never do. Not reported: the direct
-        result of `pop`/`first`/`last`/`get` (decision 21) and a number, text
-        or name of another type, which the generic mismatch covers."""
+        place of type `T` unopened. Emits `error[E1003] [E-OPTION-INTO-PLAIN]`
+        (mandatory compile error in default builds; stays a counted warning
+        under `SIMPLE_BOOTSTRAP=1` until Stage-2/P4 bootstrap confirms zero
+        closure hits). A guarded local has type `T` here; a `var`, a field and
+        an index never do. Not reported: the direct result of
+        `pop`/`first`/`last`/`get` (decision 21), sites already covered by
+        `E-CTOR-OPTION-ARG` or `[enum payload] E-OPTION-ARG`, and a number,
+        text or name of another type, which the generic mismatch covers."""
         self.note_some_of_optional_v1(site, value, declared)
+        # Positional constructor args are already rejected as E-CTOR-OPTION-ARG.
+        if site == "ctor_positional": return
         # Every value that enters a place comes here: leave at once for a type
         # that is plainly not optional.
         match given.kind:
@@ -911,6 +931,17 @@ impl HmInferContext:
                                 if entries.len() > 0:
                                     val (_, first_value) = entries[0]
                                     self.note_option_into_plain_v1("element", first_value, given_value, declared_value)
+                                    var ei = 1
+                                    while ei < entries.len():
+                                        val (_, entry_value) = entries[ei]
+                                        val mark = self.errors.len()
+                                        match self.synthesize_expr(entry_value):
+                                            case Ok(entry_ty):
+                                                self.keep_census_since_v1(mark)
+                                                self.note_option_into_plain_v1("element", entry_value, entry_ty, declared_value)
+                                            case Err(_):
+                                                self.keep_census_since_v1(mark)
+                                        ei = ei + 1
                             case _: pass
                     case _: pass
                 return
@@ -922,11 +953,12 @@ impl HmInferContext:
         val payload: HirType = inner.unwrap()
         if not self.option_payload_fits_v1(payload, target): return
         if self.option_from_container_v1(value): return
-        # `o.is_some() and g(o)`: only the warning is left out, the type of `o`
+        # `o.is_some() and g(o)`: only this check is left out, the type of `o`
         # stays `T?`, so a strict profile refuses what it refused before.
         if self.narrowing.is_present(local_symbol_id_v1(value)): return
-        # The payload of an enum pattern as an argument is an error already.
-        if site == "argument" and self.is_optional_payload_arg(value): return
+        # The payload of an enum pattern as an argument or named field is an
+        # `[enum payload] E-OPTION-ARG` error already.
+        if (site == "argument" or site == "field") and self.is_optional_payload_arg(value): return
         var at = value.span
         if at.line <= 0:
             if val statement = self.statement_span: at = statement
@@ -935,7 +967,7 @@ impl HmInferContext:
             case "declaration": "binding"
             case "element of a tuple" | "element of an outer array": "element"
             case _: site
-        self.report_array_elem_message("[W-OPTION-INTO-PLAIN] ({place}) a value of type `{self.nil_compare_type_name(payload)}?` goes into a place of type `{self.nil_compare_type_name(target)}` in function `{self.current_fn_name}`: nothing opens it, and this becomes an error; open it (`if val v = x`, `x ?? default`, `x.unwrap()`) or declare the place optional", at)
+        self.report_array_elem_message("error[E1003] [E-OPTION-INTO-PLAIN] ({place}) a value of type `{self.nil_compare_type_name(payload)}?` goes into a place of type `{self.nil_compare_type_name(target)}` in function `{self.current_fn_name}`: nothing opens it; open it (`if val v = x`, `x ?? default`, `x.unwrap()`) or declare the place optional", at)
 
     me note_option_branch_v1(branch: HirBlock, given: HirType, declared: HirType):
         if branch.has:
@@ -1044,7 +1076,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]") or message.starts_with("[W-MATCH-OPT-NO-EMPTY]")
+                case TypeInferError.Other(message, _): message.starts_with("error[E1003] [E-OPTION-INTO-PLAIN]") or message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]") or message.starts_with("[W-MATCH-OPT-NO-EMPTY]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -1054,8 +1086,8 @@ impl HmInferContext:
 
     me count_options_in_branches_v1(value: HirExpr, declared: HirType):
         """`return if c: o else: 3`: the branches disagree, so the value has no
-        type to compare with `declared`. Check each branch, for the count only."""
-        if not self.option_census: return
+        type to compare with `declared`. Check each branch against `declared`
+        so an optional branch is reported even when synthesis already failed."""
         val is_choice = match value.kind:
             # A `match` can arrive as a block: the subject, then the tests.
             case Block(block):
@@ -1526,13 +1558,13 @@ impl HmInferContext:
                     self.report_return_type_v1("?", at, found_parts[1], wanted_parts[1])
 
     me count_return_after_error_v1(value: HirExpr, declared: HirType):
-        """The check of a returned or last value ended with an error. With
-        SIMPLE_OPTION_CENSUS its type, or that of each branch, is still
-        compared, for the count only."""
-        if not self.option_census: return
-        self.branch_return = true
+        """The check of a returned or last value ended with an error. Check
+        disagreeing choice branches against `declared` for option-into-plain,
+        and under SIMPLE_OPTION_CENSUS also compare the synthesized return type."""
+        self.branch_return = self.option_census
         self.count_options_in_branches_v1(value, declared)
         self.branch_return = false
+        if not self.option_census: return
         val mark = self.errors.len()
         match self.synthesize_expr(value):
             case Ok(given): self.note_return_type_v1(value, given, declared)
@@ -1803,6 +1835,7 @@ impl HmInferContext:
                                         match self.infer_expr(ki, InferMode.Check(key_ty)):
                                             case Ok(_): pass
                                             case Err(e): return Err(e)
+                                        self.array_cross_site = "element"
                                         match self.infer_expr(vi, InferMode.Check(val_ty)):
                                             case Ok(_): pass
                                             case Err(e): return Err(e)
@@ -2426,21 +2459,31 @@ impl HmInferContext:
                         val resolved_left = self.resolve(left_ty)
                         match self.synthesize_expr(nc_right):
                             case Ok(right_ty):
+                                val resolved_right = self.resolve(right_ty)
+                                val rhs_diverges = match nc_right.kind:
+                                    case Return(_) | Break(_, _) | Continue(_): true
+                                    case Block(block): definitely_terminates(block)
+                                    case _: resolved_right.kind == HirTypeKind.Never
                                 match resolved_left.kind:
                                     case Optional(left_inner):
-                                        val resolved_right = self.resolve(right_ty)
-                                        match resolved_right.kind:
-                                            case Optional(right_inner):
-                                                match self.unify(left_inner, right_inner):
-                                                    case Ok(_): Ok(self.resolve(resolved_right))
-                                                    case Err(_): Err(TypeInferError.Mismatch(expected: left_inner, found: resolved_right, span: span))
-                                            case _:
-                                                match self.unify(left_inner, resolved_right):
-                                                    case Ok(_): Ok(self.resolve(left_inner))
-                                                    case Err(_): Err(TypeInferError.Mismatch(expected: left_inner, found: resolved_right, span: span))
-                                    case HirTypeKind.Result(ok_type, _): Ok(self.result_coalesce_type(ok_type, right_ty, span))
+                                        if rhs_diverges:
+                                            Ok(self.resolve(left_inner))
+                                        else:
+                                            match resolved_right.kind:
+                                                case Optional(right_inner):
+                                                    match self.unify(left_inner, right_inner):
+                                                        case Ok(_): Ok(self.resolve(resolved_right))
+                                                        case Err(_): Err(TypeInferError.Mismatch(expected: left_inner, found: resolved_right, span: span))
+                                                case _:
+                                                    match self.unify(left_inner, resolved_right):
+                                                        case Ok(_): Ok(self.resolve(left_inner))
+                                                        case Err(_): Err(TypeInferError.Mismatch(expected: left_inner, found: resolved_right, span: span))
+                                    case HirTypeKind.Result(ok_type, _):
+                                        val effective_right = if rhs_diverges: HirType(kind: HirTypeKind.Never, span: nc_right.span) else: right_ty
+                                        Ok(self.result_coalesce_type(ok_type, effective_right, span))
                                     case Named(sym, args) if args.len() == 2 and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result":
-                                        Ok(self.result_coalesce_type(args[0], right_ty, span))
+                                        val effective_right = if rhs_diverges: HirType(kind: HirTypeKind.Never, span: nc_right.span) else: right_ty
+                                        Ok(self.result_coalesce_type(args[0], effective_right, span))
                                     case _: Ok(resolved_left)
                             case Err(e): Err(e)
                     case Err(e): Err(e)

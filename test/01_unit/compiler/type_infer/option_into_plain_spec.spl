@@ -1,14 +1,15 @@
 # @req REQ-SSPEC-UNIT
 """
-# W-OPTION-INTO-PLAIN: an optional value at a place of the plain type
+# E-OPTION-INTO-PLAIN (E1003): an optional value at a place of the plain type
 
 Decision 34 (2026-12-24). `T?` is not `T`: a value declared optional is opened
-where it is used as a plain one. Type inference reports `[W-OPTION-INTO-PLAIN]`
-for a binding with a written type, a field, an element, an argument and a
-branch of a returned or bound `if`. A default build accepted all of them
-without a word. `return o` and `x = o` are errors already and `push` of an
-optional number or text is `[W-TYPE-ARRAY-ELEM]`; they keep their code. It is a
-warning until the places in the tree are repaired.
+where it is used as a plain one. Type inference reports
+`error[E1003] [E-OPTION-INTO-PLAIN]` for a binding with a written type, a
+field, an element, an argument and a branch of a returned or bound `if`.
+`return o` and `x = o` are errors already and `push` of an optional number or
+text is `[W-TYPE-ARRAY-ELEM]`; they keep their code. Default builds fail closed
+with `error[E1003] [E-OPTION-INTO-PLAIN]` (while `SIMPLE_BOOTSTRAP=1` keeps it
+a counted warning until full Stage-2/P4 bootstrap confirms zero closure hits).
 Bug: doc/08_tracking/bug/option_into_plain_place_accepted_silently_2026-12-24.md
 """
 
@@ -44,14 +45,15 @@ fn op_receipt(source: text) -> HirTypecheckReceiptV1:
 fn op_places_of(lines: [text]) -> text:
     var out = ""
     for line in lines:
-        val parts = line.split("[W-OPTION-INTO-PLAIN] (")
+        val parts = line.split("[E-OPTION-INTO-PLAIN] (")
         if parts.len() > 1:
             out = out + parts[1].split(")")[0] + " " + parts[1].split("`")[1] + ";"
     out
 
 fn op_places(body: text) -> text:
     val receipt = op_receipt(op_source(body))
-    if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: op_places_of(receipt.warnings)
+    val other_errors = receipt.errors.filter(\e: not e.contains("[E-OPTION-INTO-PLAIN]"))
+    if other_errors.len() > 0: "errors: " + other_errors.join(" ") else: op_places_of(receipt.errors)
 
 fn op_operands(body: text) -> text:
     """The operator and the type of every [W-OPTION-OPERAND]."""
@@ -143,7 +145,7 @@ describe "an optional value at a place of the plain type":
 
     it "is reported for a constant of the module":
         val receipt = op_receipt("fn mk() -> i64?: Some(3)\n\nval N: i64 = mk()\n\nfn f() -> i64: N\n")
-        expect(op_places_of(receipt.warnings)).to_equal("binding i64?;")
+        expect(op_places_of(receipt.errors)).to_equal("binding i64?;")
 
     it "is reported for the fields of an imported type, whose constructor ends the check":
         var opts = driver_core_compile_options_default()
@@ -160,12 +162,13 @@ describe "an optional value at a place of the plain type":
         driver.ctx.sources = sources
         driver.ctx.modules = modules
         val (ctx, ok) = driver.lower_and_check_impl()
-        expect(ok).to_equal(true)
+        expect(ok).to_equal(false)
         val hir = ctx.hir_modules["test.fixtures.compiler.option_into_plain.main"]
         val receipt = collect_module_fn_value_receipt_v1("main", hir, ctx.hir_modules)
-        expect(receipt.errors.len()).to_equal(0)
+        val other_errors = receipt.errors.filter(\e: not e.contains("[E-OPTION-INTO-PLAIN]"))
+        expect(other_errors.len()).to_equal(0)
         # `P(x: o, t: t)` and `val n: i64 = h.o`; not `P(x: o, ..)` and `twice(o)` after a guard.
-        expect(op_places_of(receipt.warnings)).to_equal("field i64?;field text?;binding i64?;")
+        expect(op_places_of(receipt.errors)).to_equal("field i64?;field text?;binding i64?;")
 
     it "counts the places after a mismatch that ends the check of a function":
         expect(op_places("    val n: S = s\n    val m: i64 = o\n    val k: text = t\n    0")).to_equal("binding S?;binding i64?;binding text?;")
@@ -228,7 +231,8 @@ describe "an optional value at a place of the plain type":
         expect(strict.errors.len()).to_equal(1)
         expect(strict.errors[0]).to_contain("type mismatch: expected S, found S?")
 
-    it "is a warning of an explicit check as well":
+    it "is an E1003 error of an explicit check as well":
         val checked = simple_semantic_check_source(op_source("    c.put(o, \"a\")\n    0"), "op.spl")
-        expect(op_places_of(checked.warnings)).to_equal("method argument i64?;")
-        expect(checked.diagnostics.len()).to_equal(0)
+        expect(op_places_of(checked.diagnostics)).to_equal("method argument i64?;")
+        expect(checked.diagnostics.len()).to_equal(1)
+        expect(checked.diagnostics[0]).to_contain("error[E1003]")
