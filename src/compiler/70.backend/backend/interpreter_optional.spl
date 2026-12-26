@@ -151,16 +151,35 @@ fn interp_read_option(found: Value) -> Value:
             backend_value_option_v1(absent)
         case _: backend_value_option_v1(Some(found))
 
+fn interp_accessor_is_none_element(mark: text) -> bool:
+    """True when the array was non-empty and the read element itself was None/nil."""
+    mark.ends_with(":none")
+
+fn interp_accessor_absent_message(mark: text, fallback_method: text) -> text:
+    """Error message for an absent array accessor read: distinguish a stored None
+    element from an empty array (interp_none_element_into_plain_place_says_last_on_empty_array_2026-12-24)."""
+    if mark.ends_with(":none"):
+        val method = mark.replace(":none", "")
+        return "{method}: element is None"
+    val method = if mark != "": mark else: fallback_method
+    "{method} on empty array"
+
 fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
     """interp_read_option for `pop`, `first` and `last`, which have marked the
     accessor (env.mark_array_accessor) for a place of type T. The array was
-    not empty, so a stored nil or None drops the mark: the read is None, and
-    a plain place must not stop on it with "last on empty array"."""
+    not empty, so a stored nil or None re-marks the accessor with `:none` so
+    a plain place or cast stops with '<method>: element is None' rather than
+    '<method> on empty array' or an opaque unwrap/cast message."""
     match found:
-        case Value.Nil: ctx.env.take_array_accessor()
+        case Value.Nil:
+            val method = ctx.env.take_array_accessor()
+            if method != "":
+                ctx.env.mark_array_accessor("{method}:none")
         case Value.Option(found_inner):
             if found_inner.is_none():
-                ctx.env.take_array_accessor()
+                val method = ctx.env.take_array_accessor()
+                if method != "":
+                    ctx.env.mark_array_accessor("{method}:none")
             else:
                 ctx.env.mark_array_accessor("some")
         case _: ()
@@ -169,9 +188,9 @@ fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
 fn interp_mark_opens_element(marked: text) -> bool:
     """Whether the accessor mark is that of an element of a `[T]` array, which
     a literal or binding match arm sees opened: not a stored Some of a `[T?]`
-    array ("some"), whose arms see the option. A stored nil or None has no
-    mark (interp_read_accessor)."""
-    marked != "" and marked != "some"
+    array ("some") and not a stored nil/None ("<method>:none"), whose arms
+    see the option."""
+    marked != "" and marked != "some" and not interp_accessor_is_none_element(marked)
 
 fn interp_is_option(v: Value) -> bool:
     match v:
@@ -200,18 +219,25 @@ fn interp_is_get_call(e: HirExpr) -> bool:
         case HirExprKind.MethodCall(_, method, args, _): args.len() == 1 and method == "get"
         case _: false
 
+fn interp_take_array_accessor(e: HirExpr, ctx: EvalContext) -> text:
+    """The accessor mark (`last`, `last:none`, ...) just evaluated from `e`, or ""."""
+    if interp_is_accessor_call(e): ctx.env.take_array_accessor() else: ""
+
 fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
     """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`,
     `a.last()`, `a.min()` or `a.max()` on an array."""
     interp_is_accessor_call(e) and ctx.env.take_array_accessor() != ""
 
-fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
+fn interp_open_element_mark(e: HirExpr, v: Value, mark: text) -> Result<Value, BackendError>:
     if interp_absent(v):
-        val method = match e.kind:
+        val fallback = match e.kind:
             case HirExprKind.MethodCall(_, name, _, _): name
             case _: "access"
-        return Err(BackendError.runtime_error("{method} on empty array", Some(e.span)))
+        return Err(BackendError.runtime_error(interp_accessor_absent_message(mark, fallback), Some(e.span)))
     Ok(interp_present_inner(v))
+
+fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
+    interp_open_element_mark(e, v, "")
 
 fn interp_is_plain_slot(t: HirType, ctx: EvalContext) -> bool:
     """Whether `t` names a type that cannot hold an option. A type parameter, an
@@ -238,7 +264,12 @@ pub fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -
         if not interp_absent(v) or env_is_float(slot):
             return Ok(v)
     if not interp_is_plain_slot(slot, ctx):
+        if interp_accessor_is_none_element(ctx.env.array_accessor):
+            ctx.env.take_array_accessor()
         return Ok(v)
+    if interp_absent(v) and interp_accessor_is_none_element(ctx.env.array_accessor):
+        val mark = ctx.env.take_array_accessor()
+        return Err(BackendError.runtime_error(interp_accessor_absent_message(mark, "access"), Some(span)))
     interp_open_number(v, span)
 
 fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
@@ -265,7 +296,8 @@ fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value,
     """The element for a direct array accessor call in a place of type T
     (decision 21); any other value as it is."""
     if not interp_is_option(v) or not interp_is_accessor_call(e): return Ok(v)
-    if ctx.env.take_array_accessor() != "": interp_open_element(e, v) else: Ok(v)
+    val mark = ctx.env.take_array_accessor()
+    if mark != "": interp_open_element_mark(e, v, mark) else: Ok(v)
 
 fn interp_open_cast_option(e: HirExpr, v: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
     """Open direct container reads (`pop`/`first`/`last` and 1-arg `get`) for
@@ -479,6 +511,8 @@ impl InterpreterBackendImpl:
                 return Ok(interp_present_inner(value))
             case _: ()
         val lv = self.eval_expr(left, ctx)?
+        if ctx.env.array_accessor != "":
+            ctx.env.take_array_accessor()
         if interp_absent(lv):
             return self.eval_expr(right, ctx)
         Ok(interp_present_inner(lv))
@@ -499,6 +533,8 @@ impl InterpreterBackendImpl:
                     case _: ()
                 if payload_mode:
                     val bv = self.eval_expr(base, ctx)?
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
                     # A bare optional binding checks the tag. Only a written
                     # .? filters a present payload by its collection contents.
                     val absent = if init.implicit_option_binding: interp_absent(bv) else: interp_exists_absent(bv)
@@ -519,6 +555,8 @@ impl InterpreterBackendImpl:
 
     fn eval_exists(base: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         val v = self.eval_expr(base, ctx)?
+        if ctx.env.array_accessor != "":
+            ctx.env.take_array_accessor()
         Ok(backend_value_bool_v1(not interp_exists_absent(v)))
 
     fn eval_exists_for_interp(base: HirExpr, debug: bool, ctx: EvalContext) -> Result<Value, BackendError>:

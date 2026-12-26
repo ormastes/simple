@@ -17,7 +17,7 @@ use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use compiler.backend.interpreter_optional.{interp_absent, interp_declared_variant, interp_hir_type_identity, hir_type_is_unsigned_v1, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_into, interp_open_present, interp_present_inner, interp_type_is_any, interp_type_keeps_option}
+use compiler.backend.interpreter_optional.{interp_absent, interp_accessor_is_none_element, interp_declared_variant, interp_hir_type_identity, hir_type_is_unsigned_v1, interp_is_array_accessor, interp_is_option, interp_open_accessor, interp_open_element, interp_open_element_mark, interp_open_into, interp_open_present, interp_present_inner, interp_take_array_accessor, interp_type_is_any, interp_type_keeps_option}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
@@ -1516,6 +1516,16 @@ impl InterpreterBackendImpl:
                             owner_name = stype
                         case _: ()
         if owner_name == "":
+            if val expr_ty = self.resolve_expr_hir_type(fbase, ctx):
+                match expr_ty.kind:
+                    case HirTypeKind.Named(tsym, _):
+                        owner_name = resolve_sym_name(tsym, ctx)
+                        if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                            if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
+                                owner_name = sinfo.name
+                        owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+                    case _: ()
+        if owner_name == "":
             return None
         val decl_fields = self.resolve_decl_fields_for_type(owner_name, ctx)
         for df_ in decl_fields:
@@ -1672,7 +1682,12 @@ impl InterpreterBackendImpl:
                             if val mf = self.method_of_key(key, ctx): return self.declared_result_type(mf, ctx.method_by_key.has(key))
                             return None
                         case _: ()
-                    if val built_in = interp_builtin_method_type(rt, method_name, expr.span): return Some(built_in)
+                    if val built_in = interp_builtin_method_type(rt, method_name, expr.span):
+                        if expr.implicit_option_binding and ["first", "last", "pop"].contains(method_name):
+                            match built_in.kind:
+                                case HirTypeKind.Optional(opened_el): return Some(opened_el)
+                                case _: ()
+                        return Some(built_in)
                     if interp_type_is_built_in(rt):
                         if val converted = interp_unsigned_conversion_type(method_name, expr.span): return Some(converted)
                 if val converted = interp_unsigned_conversion_type(method_name, expr.span):
@@ -2127,14 +2142,19 @@ impl InterpreterBackendImpl:
                     if self.check_narrow_slot(value, slot_type, ctx)?:
                         stored_slot = Some(slot_type)
         var new_value = self.eval_expr(value, ctx)?
-        if interp_is_option(new_value) and interp_is_array_accessor(value, ctx) and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
-            new_value = interp_open_element(value, new_value)?
+        val assign_acc = if interp_is_option(new_value): interp_take_array_accessor(value, ctx) else: ""
+        if assign_acc != "" and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
+            new_value = interp_open_element_mark(value, new_value, assign_acc)?
+        elif interp_accessor_is_none_element(assign_acc):
+            ctx.env.mark_array_accessor(assign_acc)
         if interp_is_option(new_value) or interp_absent(new_value):
             if val open_slot = self.assigned_place(target, ctx):
                 new_value = interp_open_into(new_value, open_slot, ctx, value.span)?
             elif op.is_some() and interp_is_option(new_value):
                 if val open_slot2 = self.resolve_assign_slot_type(target, ctx):
                     new_value = interp_open_into(new_value, open_slot2, ctx, value.span)?
+        if ctx.env.array_accessor != "":
+            ctx.env.take_array_accessor()
         match op:
             case None:
                 # Runs at every assignment, so the usual cases are told without a
