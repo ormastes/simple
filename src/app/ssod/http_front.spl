@@ -1,0 +1,266 @@
+#![allow(primitive_api)] # pump clock milliseconds, slot indices and HTTP status codes
+# Decoupled HTTP front for `ssod` on ServicePump + HttpRequestParser (D2 step c).
+#
+# Memory invariant: NO SvcSession closure ever holds a reference to SsodHttpFront,
+# SsodServiceV1, or AuthorityStoreV1. Each slot owns a small SsodHttpSlotBox
+# (its incremental HttpRequestParser, peer bytes, state, and pending flag) and
+# pushes only its integer slot index to SsodPendingQueue. The pump's keep_hook
+# keeps only pending.slots and SsodServiceV1's small delta containers, so event
+# end cost stays O(1) in stored logins.
+
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.http_server.error.{HttpServerError, error_status_code}
+use std.nogc_async_mut.http_server.parser.{HttpRequestParser}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcPeer, SvcSession}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_keep}
+use app.ssod.service.{
+    SsodServiceV1, ssod_http_error, ssod_keep_service_deltas, ssod_new_http_parser,
+    ssod_has_duplicate_sensitive_headers
+}
+
+pub val SSOD_FRONT_MAX_FRAME_BYTES: i64 = 131072
+val _DEFAULT_MAX_CONNS: i64 = 128
+
+pub enum SsodSlotState:
+    Idle
+    Reading
+    Pending
+    Closing
+
+# Pure integer queue shared between slot sessions and the front driver.
+# Holds NO reference to SsodServiceV1 or AuthorityStoreV1.
+pub class SsodPendingQueue:
+    slots: [i64]
+
+    pub static fn new() -> SsodPendingQueue:
+        SsodPendingQueue(slots: [])
+
+    pub me push(slot: i64):
+        self.slots.push(slot)
+
+    pub fn len() -> i64:
+        self.slots.len() as i64
+
+    pub me clear():
+        self.slots.clear()
+
+# Per-slot reusable box. Holds NO reference to SsodHttpFront, SsodServiceV1, or store.
+pub class SsodHttpSlotBox:
+    slot: i64
+    conn_id: i64
+    peer_bytes: [u8]
+    parser: HttpRequestParser
+    state: SsodSlotState
+    received_bytes: i64
+
+    pub static fn new(slot: i64) -> SsodHttpSlotBox:
+        SsodHttpSlotBox(
+            slot: slot,
+            conn_id: 0,
+            peer_bytes: [],
+            parser: ssod_new_http_parser(),
+            state: SsodSlotState.Idle,
+            received_bytes: 0
+        )
+
+    pub me reset_for_open(conn_id: i64, peer_addr: text):
+        self.conn_id = conn_id
+        self.peer_bytes.clear()
+        for b in peer_addr.bytes():
+            self.peer_bytes.push(b)
+        self.parser.discard_received()
+        self.state = SsodSlotState.Reading
+        self.received_bytes = 0
+
+    pub me reset_for_close():
+        self.conn_id = 0
+        self.peer_bytes.clear()
+        self.parser.discard_received()
+        self.state = SsodSlotState.Idle
+        self.received_bytes = 0
+
+    pub fn peer_addr() -> text:
+        text_from_bytes_pure(self.peer_bytes)
+
+pub fn ssod_front_limits_default() -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = _DEFAULT_MAX_CONNS
+    limits.max_connections_per_peer = 32
+    limits.preauth_deadline_ms = 30000
+    limits.idle_timeout_ms = 30000
+    limits.max_frame_bytes = SSOD_FRONT_MAX_FRAME_BYTES
+    limits.max_auth_attempts = 6
+    limits.max_send_queue_bytes = 65536
+    limits
+
+pub fn ssod_http_parse_error_response(err: HttpServerError) -> text:
+    val status = error_status_code(err)
+    val code = match status:
+        413: "request too large"
+        431: "header_too_large"
+        501: "unsupported_transfer_encoding"
+        _: "invalid_request"
+    ssod_http_error(status, code)
+
+fn _slot_on_open(box: SsodHttpSlotBox, peer: SvcPeer, _now: i64) -> [SvcAction]:
+    box.reset_for_open(peer.conn_id, peer.peer_addr)
+    []
+
+fn _slot_on_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], _now: i64) -> [SvcAction]:
+    if box.state != SsodSlotState.Reading:
+        return []
+    box.received_bytes = box.received_bytes + (data.len() as i64)
+    if box.received_bytes > SSOD_FRONT_MAX_FRAME_BYTES:
+        box.state = SsodSlotState.Closing
+        return [
+            SvcAction.Send(text_to_bytes(ssod_http_error(413, "request too large"))),
+            SvcAction.Close("too_large")
+        ]
+    match box.parser.feed_bytes(data):
+        case Err(err):
+            box.state = SsodSlotState.Closing
+            [
+                SvcAction.Send(text_to_bytes(ssod_http_parse_error_response(err))),
+                SvcAction.Close("bad_request")
+            ]
+        case Ok(_):
+            if not box.parser.is_complete():
+                return []
+            if ssod_has_duplicate_sensitive_headers(box.parser.headers):
+                box.state = SsodSlotState.Closing
+                return [
+                    SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
+                    SvcAction.Close("bad_request")
+                ]
+            box.state = SsodSlotState.Pending
+            pending.push(box.slot)
+            [SvcAction.PauseRead(true)]
+
+fn _slot_on_deadline(box: SsodHttpSlotBox, why: SvcDeadline, _now: i64) -> [SvcAction]:
+    match why:
+        case SvcDeadline.Drain:
+            if box.state == SsodSlotState.Reading:
+                box.state = SsodSlotState.Closing
+                return [SvcAction.Close("draining")]
+            []
+        case SvcDeadline.InputEnd:
+            if box.state == SsodSlotState.Reading:
+                box.state = SsodSlotState.Closing
+                return [
+                    SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
+                    SvcAction.Close("truncated_request")
+                ]
+            []
+        case _: []
+
+# Built from a top-level function so closures can NEVER capture SsodHttpFront or SsodServiceV1.
+fn _make_slot_session(box: SsodHttpSlotBox, pending: SsodPendingQueue) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: _slot_on_open(box, peer, now),
+        on_bytes: \data, now: _slot_on_bytes(box, pending, data, now),
+        on_sent: \_bytes, _queued, _now: [],
+        on_deadline: \why, now: _slot_on_deadline(box, why, now),
+        on_child: \_event, _now: [],
+        on_password: \_job, _answer, _now: [],
+        on_close: \_reason, _now: box.reset_for_close(),
+        pending_frame_bytes: \: box.received_bytes
+    )
+
+# Keep hook passed to ServicePump.new_with_keep. Must allocate nothing.
+fn _keep_front_and_service(reclaim: EventReclaim, pending: SsodPendingQueue, service: SsodServiceV1):
+    event_end_keep(reclaim, pending.slots)
+    if service.server.store.lasting:
+        event_end_keep(reclaim, service)
+    else:
+        ssod_keep_service_deltas(reclaim, service)
+
+pub class SsodHttpFront:
+    boxes: [SsodHttpSlotBox]
+    pending: SsodPendingQueue
+
+    pub static fn new(slot_count: i64) -> SsodHttpFront:
+        var boxes: [SsodHttpSlotBox] = []
+        var i: i64 = 0
+        while i < slot_count:
+            boxes.push(SsodHttpSlotBox.new(i))
+            i = i + 1
+        SsodHttpFront(boxes: boxes, pending: SsodPendingQueue.new())
+
+    pub fn pending_count() -> i64:
+        self.pending.len()
+
+    pub fn session_for(slot: i64) -> SvcSession:
+        _make_slot_session(self.boxes[slot], self.pending)
+
+    pub fn make_pump(service: SsodServiceV1, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> ServicePump:
+        val boxes = self.boxes
+        val pending = self.pending
+        var pump = ServicePump.new_with_keep(
+            "ssod",
+            limits,
+            lifecycle,
+            \slot: _make_slot_session(boxes[slot], pending),
+            \reclaim: _keep_front_and_service(reclaim, pending, service)
+        )
+        pump.preallocate_slots(limits.max_connections)
+        pump
+
+    # Handles one slot whose parser completed. Always saves via service.answer_parsed
+    # before returning the response bytes (and returns Connection: close + nosniff).
+    pub me handle_slot_request(slot: i64, service: SsodServiceV1, wall_ms: i64) -> text:
+        val box = self.boxes[slot]
+        val req = box.parser.to_request(box.peer_addr())
+        val _seen = service.see_time_v1(wall_ms)
+        val place = service.early_parsed(req, wall_ms)
+        val reply = if place >= 0: service.fixed[place] else: service.answer_parsed(req, wall_ms)
+        box.state = SsodSlotState.Closing
+        reply
+
+    # Drains all queued requests inside the pump's event scope, sending one reply
+    # and closing each connection.
+    pub me step_pending(pump: ServicePump, service: SsodServiceV1, wall_ms: i64) -> i64:
+        if self.pending.slots.len() == 0:
+            return 0
+        pump.batch_began = event_begin(pump.reclaim)
+        val now_pump = pump.now_ms()
+        var count: i64 = 0
+        var i = 0
+        while i < self.pending.slots.len():
+            val slot = self.pending.slots[i]
+            val box = self.boxes[slot]
+            if box.conn_id != 0 and box.state == SsodSlotState.Pending:
+                val conn_id = box.conn_id
+                val reply = self.handle_slot_request(slot, service, wall_ms)
+                pump.core.apply(conn_id, [
+                    SvcAction.Send(text_to_bytes(reply)),
+                    SvcAction.Close("done")
+                ], now_pump)
+                pump.core.settle(conn_id, now_pump)
+                count = count + 1
+            i = i + 1
+        self.pending.clear()
+        self._end_scope(pump, service)
+        count
+
+    me _end_scope(pump: ServicePump, service: SsodServiceV1):
+        var store = service.server.store
+        var logins = service.logins
+        val whole = store.lasting or not pump.batch_began
+        val workspace = logins.workspace
+        var lines = store.lines
+        val fixed = lines.fixed
+        if whole:
+            logins.workspace = None
+            lines.fixed = None
+        pump._end_scope()
+        if whole:
+            logins.workspace = workspace
+            lines.fixed = fixed
+            store.lasting = false
+
+export SsodHttpFront, SsodHttpSlotBox, SsodPendingQueue, SsodSlotState
+export SSOD_FRONT_MAX_FRAME_BYTES, ssod_front_limits_default, ssod_http_parse_error_response

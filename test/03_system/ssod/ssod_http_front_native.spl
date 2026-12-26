@@ -1,0 +1,161 @@
+# Native verification for ssod http_front (D2 step c).
+# Prints one ok/FAIL line per case; exits 0 only when every case passes.
+
+use std.common.account.{AccountStore, AccountRecord}
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+use app.ssod.service.{SsodServiceV1}
+use app.ssod.http_front.{SsodHttpFront, SsodSlotState, ssod_front_limits_default}
+
+fn _seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 7) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _make_service() -> SsodServiceV1:
+    val srv = SsodServerV1.new(
+        "local.lan",
+        "https://sso.local.lan",
+        _seed(1u8),
+        _seed(2u8),
+        _seed(3u8),
+        _seed(4u8),
+        "sso.local.lan",
+        ["https://sso.local.lan"]
+    ).unwrap()
+    val accounts = AccountStore(records: [
+        AccountRecord(name: "alice", password_verifier: "", authorized_keys: [], home: "/alice", roles: [], disabled: false)
+    ])
+    SsodServiceV1.new(srv, accounts).unwrap()
+
+fn _open_peer(conn_id: i64, addr: text) -> SvcPeer:
+    SvcPeer(conn_id: conn_id, parent_id: 0, listener_id: 1, kind: 0, peer_addr: addr, local_addr: "127.0.0.1:8443", opened_ms: 1000, socket: SvcSocket(fd: -1))
+
+fn _is_close(actions: [SvcAction]) -> bool:
+    for a in actions:
+        match a:
+            case SvcAction.Close(_): return true
+            case _: pass_do_nothing
+    false
+
+fn _is_paused(actions: [SvcAction]) -> bool:
+    for a in actions:
+        match a:
+            case SvcAction.PauseRead(p):
+                if p:
+                    return true
+            case _: pass_do_nothing
+    false
+
+fn _sent_text(actions: [SvcAction]) -> text:
+    for a in actions:
+        match a:
+            case SvcAction.Send(bytes): return bytes_to_text(bytes)
+            case _: pass_do_nothing
+    ""
+
+fn _check(name: text, ok: bool) -> i64:
+    if ok:
+        print "ok   {name}"
+        return 0
+    print "FAIL {name}"
+    1
+
+fn main() -> i64:
+    var failed: i64 = 0
+
+    # 1. Incremental byte-by-byte feeding
+    var front1 = SsodHttpFront.new(4)
+    val s1 = front1.session_for(0)
+    val o1 = s1.on_open
+    val _o1 = o1(_open_peer(65536, "127.0.0.1:40000"), 1000)
+    val b1 = s1.on_bytes
+    val raw1 = "GET /.well-known/jwks.json HTTP/1.1\r\nHost: sso.local.lan\r\nConnection: keep-alive\r\n\r\n"
+    val bytes1 = text_to_bytes(raw1)
+    var paused = false
+    for i in 0..bytes1.len():
+        val actions = b1([bytes1[i]], 1000 + i as i64)
+        if _is_paused(actions):
+            paused = true
+    failed = failed + _check("byte-by-byte feed completes and pauses", paused and front1.pending_count() == 1 and front1.boxes[0].state == SsodSlotState.Pending)
+
+    # 2. Smuggling refusal
+    val bad_requests = [
+        "POST /oauth2/token HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /oauth2/token HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "GET /.well-known/jwks.json HTTP/1.1\r\n\r\n",
+        "GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        "GET /.well-known/jwks.json HTTP/1.1\r\nHost: bad host\r\n\r\n",
+        "GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"
+    ]
+    var all_bad_ok = true
+    for bad in bad_requests:
+        var f = SsodHttpFront.new(2)
+        val s = f.session_for(0)
+        val o = s.on_open
+        val _o = o(_open_peer(65536, "127.0.0.1:40001"), 1000)
+        val b = s.on_bytes
+        val actions = b(text_to_bytes(bad), 1001)
+        val reply = _sent_text(actions)
+        if not reply.starts_with("HTTP/1.1 400 ") or not reply.contains("X-Content-Type-Options: nosniff\r\n") or not reply.contains("Connection: close\r\n") or not _is_close(actions) or f.pending_count() != 0:
+            print "  BAD reply for [{bad}]: {reply}"
+            all_bad_ok = false
+    failed = failed + _check("smuggling requests rejected with 400 + nosniff + close", all_bad_ok)
+
+    # 3. Connection: close + nosniff on 200 answer
+    var service = _make_service()
+    var front3 = SsodHttpFront.new(4)
+    val s3 = front3.session_for(0)
+    val o3 = s3.on_open
+    val _o3 = o3(_open_peer(65536, "127.0.0.1:40002"), 1000)
+    val b3 = s3.on_bytes
+    val _a3 = b3(text_to_bytes(raw1), 1001)
+    val reply3 = front3.handle_slot_request(0, service, 1800000000000)
+    failed = failed + _check("200 JWKS has nosniff and Connection: close", reply3.starts_with("HTTP/1.1 200 ") and reply3.contains("X-Content-Type-Options: nosniff\r\n") and reply3.contains("Connection: close\r\n") and reply3.contains("\"keys\""))
+
+    # 4. Save-before-send returns 503 store_unavailable when store failed
+    service.server.db_failed = true
+    var front4 = SsodHttpFront.new(4)
+    val s4 = front4.session_for(0)
+    val o4 = s4.on_open
+    val _o4 = o4(_open_peer(65536, "127.0.0.1:40003"), 1000)
+    val b4 = s4.on_bytes
+    val post_raw = "POST /oauth2/device_authorization HTTP/1.1\r\nHost: sso.local.lan\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    val _a4 = b4(text_to_bytes(post_raw), 1001)
+    val reply4 = front4.handle_slot_request(0, service, 1800000000000)
+    failed = failed + _check("failed save returns 503 store_unavailable", reply4.starts_with("HTTP/1.1 503 ") and reply4.contains("store_unavailable") and reply4.contains("X-Content-Type-Options: nosniff\r\n") and reply4.contains("Connection: close\r\n"))
+
+    # 5. Decoupled ServicePump.new_with_keep + preallocate_slots
+    var service5 = _make_service()
+    var limits = ssod_front_limits_default()
+    limits.max_connections = 8
+    limits.max_connections_per_peer = 8
+    var front5 = SsodHttpFront.new(limits.max_connections)
+    val lifecycle = server_lifecycle_v1_new("ssod", server_lifecycle_default_quota())
+    var pump = front5.make_pump(service5, limits, lifecycle)
+    failed = failed + _check("preallocated pump has keep hook and no grew", pump.core.conns.len() == 8 and not pump.core.grew and pump.has_keep_hook and (not pump.reclaim.functional or pump.reclaim.root_proven))
+
+    # 6. Slot reset on close
+    var front6 = SsodHttpFront.new(2)
+    val s6 = front6.session_for(0)
+    val o6 = s6.on_open
+    val _o6 = o6(_open_peer(65536, "127.0.0.1:40004"), 1000)
+    val b6 = s6.on_bytes
+    val _b6 = b6(text_to_bytes("GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\n"), 1001)
+    val c6 = s6.on_close
+    c6("done", 1002)
+    val clean_after_close = front6.boxes[0].conn_id == 0 and front6.boxes[0].state == SsodSlotState.Idle
+    val _o6b = o6(_open_peer(131072, "127.0.0.1:40005"), 1003)
+    val _b6b = b6(text_to_bytes("GET /.well-known/jwks.json HTTP/1.1\r\nHost: b\r\n\r\n"), 1004)
+    failed = failed + _check("slot resets cleanly across connections", clean_after_close and front6.pending_count() == 1 and front6.boxes[0].conn_id == 131072)
+
+    if failed == 0:
+        print "PASS ssod_http_front_native"
+        return 0
+    print "FAIL ssod_http_front_native ({failed} failed)"
+    1
