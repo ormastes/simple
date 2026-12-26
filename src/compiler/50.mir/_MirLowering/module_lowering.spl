@@ -3262,7 +3262,7 @@ impl MirLowering:
         _mir_fn_checkpoint_reverse_token_v1 = reverse_token
         _mir_fn_checkpoint_rti_epoch_v1 = rti_epoch_at_begin
         _mir_fn_checkpoint_failed_v1 = false
-        val lowered: MirModule = self.lower_module(module, providers, is_entry_module, scoped_archive_symbols,
+        val _lowered_raw: MirModule = self.lower_module(module, providers, is_entry_module, scoped_archive_symbols,
             scoped_archive_globals, scoped_archive_thunks)
         _mir_fn_checkpoint_active_v1 = false
         reverse_token = _mir_fn_checkpoint_reverse_token_v1
@@ -3271,6 +3271,10 @@ impl MirLowering:
         if _mir_fn_checkpoint_failed_v1:
             _mir_fn_checkpoint_failed_v1 = false
             return Err("transient MIR per-function checkpoint failed for {module.name}")
+        if self.verification_capture_error == "":
+            self.publish_short_call_contracts(module)
+        var lowered: MirModule = self.builder.module
+        lowered.attr_sites = module.attr_sites
         mir_section_profile_mark("s1_lowered", module.name)
         # Function-local lookup tables and builder scratch buffers are dead
         # once the module finishes lowering. The completed MIR owns its
@@ -3542,8 +3546,12 @@ impl MirLowering:
         val guarded_module = self.script_main_prepare_v1(self.apply_decl_cfg_guards(module), is_entry_module)
         var result = self.lower_module_guarded_v1(guarded_module, providers, is_entry_module,
             archive_function_symbols, archive_primary_globals, archive_trait_thunks)
+        if _mir_fn_checkpoint_failed_v1:
+            mir_trace_scope_exit(saved_trace_scope_depth)
+            return result
         # Attribute access sites ride along as metadata (data plan W2b).
-        result.attr_sites = module.attr_sites
+        if not _mir_fn_checkpoint_active_v1:
+            result.attr_sites = module.attr_sites
         # P6: resolve this task's symbol-writer overlay (shadow: fatal on
         # divergence from the legacy journal; typed: merge conflicts fatal).
         val symbol_writes = mir_symbol_write_ledger_resolve(self.symbol_write_ledger)
@@ -4710,12 +4718,15 @@ impl MirLowering:
             if self.verification_capture_error != "": return self.builder.module
         self.compute_fresh_struct_returns_v1(module)
         self.lower_module_emit_all_v1(module, archive_function_symbols, bootstrap_trace, trace_enabled)
+        if _mir_fn_checkpoint_failed_v1:
+            return self.builder.module
 
         if bootstrap_trace:
             print "[mir-lower] lower_module:done"
         self.publish_native_trait_thunks(false)
         self.attach_external_layout_traces()
-        self.publish_short_call_contracts(module)
+        if not _mir_fn_checkpoint_active_v1:
+            self.publish_short_call_contracts(module)
         self.release_per_function_working_data_v1()
         self.builder.module
 
@@ -4836,8 +4847,10 @@ impl MirLowering:
     # (bug mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24).
     # Promotes ONLY the newly-lowered chunk of MirFunctions + owner delta, ends
     # the transient arena to immediately reclaim dead per-function intermediates,
-    # drains the promoted MirFunctions into a persistent list (avoiding O(N^2)
-    # re-walks on subsequent checkpoints), and reopens a fresh transient scope.
+    # and drains the promoted MirFunctions into a persistent list (avoiding O(N^2)
+    # re-walks on subsequent checkpoints). Returns WHILE NO TRANSIENT SCOPE IS
+    # ACTIVE so the caller's tuple-unpack/array-copy of `persisted_fns` stays on
+    # the persistent heap; the caller immediately invokes reopen_fn_transient_scope_v1.
     me checkpoint_fn_transient_scope_v1(emit_fn_values_persisted: bool,
             persisted_fns: [MirFunction]) -> ([MirFunction], bool):
         self.release_per_function_working_data_v1()
@@ -4907,14 +4920,18 @@ impl MirLowering:
             if val cf = cf_opt:
                 next_persisted.push(cf)
             ci = ci + 1
+        (next_persisted, true)
+
+    me reopen_fn_transient_scope_v1() -> bool:
+        """Open the next chunk's transient scope after the caller stores `persisted_fns`."""
         if not transient_array_scope_begin_v1():
             _mir_fn_checkpoint_failed_v1 = true
-            return (next_persisted, false)
+            return false
         val next_tok = reverse_reference_module_begin_v1()
         if next_tok < 0:
             val _ended = transient_array_scope_end_v1()
             _mir_fn_checkpoint_failed_v1 = true
-            return (next_persisted, false)
+            return false
         # Allocate the fresh empty chunk dict INSIDE the newly opened transient
         # scope (root_class != 0) so promote_transient_owner walks and promotes
         # the next chunk's MirFunctions instead of treating an immortal root as
@@ -4926,7 +4943,7 @@ impl MirLowering:
         self.builder = bldr_clear
         _mir_fn_checkpoint_reverse_token_v1 = next_tok
         _mir_fn_checkpoint_count_v1 = _mir_fn_checkpoint_count_v1 + 1
-        (next_persisted, true)
+        true
 
     me lower_module_emit_all_v1(module: HirModule, archive_function_symbols: [i64]?,
             bootstrap_trace: bool, trace_enabled: bool):
@@ -4970,7 +4987,7 @@ impl MirLowering:
             # an optional, unwrap via if val, pass that binding.
             val emit_element: HirFunction? = self.lower_emit_fn_values[fni]
             if val emit_fn = emit_element:
-                self.lower_module_emit_fn_v1(module, emit_fn,
+                self.lower_module_emit_fn_named_v1(self.current_module_id, emit_fn,
                         archive_function_symbols, bootstrap_trace, trace_enabled, fni)
                 emitted_since_cp = emitted_since_cp + 1
             fni = fni + 1
@@ -4980,6 +4997,8 @@ impl MirLowering:
                 persisted_fns = next_persisted
                 if not cp_ok:
                     return
+                if not self.reopen_fn_transient_scope_v1():
+                    return
                 emit_fns_persisted = true
                 emitted_since_cp = 0
         self.generic_spec_drain_v1()
@@ -4987,6 +5006,8 @@ impl MirLowering:
             val (all_persisted, final_ok) = self.checkpoint_fn_transient_scope_v1(
                 true, persisted_fns)
             if not final_ok:
+                return
+            if not self.reopen_fn_transient_scope_v1():
                 return
             # Rebuilt inside the freshly opened final transient scope so
             # downstream publish_native_trait_thunks and lower_module_transient_scoped
@@ -5008,6 +5029,12 @@ impl MirLowering:
     # fn_ is the by-value param (callee-prologue copy, the proven
     # class); no named bind of the array element at any call site.
     me lower_module_emit_fn_v1(module: HirModule, fn_: HirFunction,
+        archive_function_symbols: [i64]?, bootstrap_trace: bool,
+        trace_enabled: bool, index: i64):
+        self.lower_module_emit_fn_named_v1(module.name, fn_,
+            archive_function_symbols, bootstrap_trace, trace_enabled, index)
+
+    me lower_module_emit_fn_named_v1(module_name: text, fn_: HirFunction,
         archive_function_symbols: [i64]?, bootstrap_trace: bool,
         trace_enabled: bool, index: i64):
         var selected_for_emission = true
@@ -5032,14 +5059,14 @@ impl MirLowering:
             # keys materialization AND the skip chain passed; absence with
             # fn-keys nonzero means a skip branch misfired.
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
-                eprint("[enum-reg] fn-emit: module={module.name} fn={fn_.name} idx={index}")
+                eprint("[enum-reg] fn-emit: module={module_name} fn={fn_.name} idx={index}")
             if bootstrap_trace:
                 print "[mir-lower] function:start"
             # SIMPLE_ENUM_REG_TRACE=1 progression receipt: names the
             # function whose lowering follows. On a livelock the LAST
             # fn-start line in the log is the spinning function.
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
-                eprint("[enum-reg] fn-start module={module.name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
+                eprint("[enum-reg] fn-start module={module_name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
             var mir_fn = self.lower_function(fn_)
             if cold_has_vhdl_metadata_v1(fn_.cold):
                 mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))

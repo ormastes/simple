@@ -40,7 +40,7 @@ fn synthetic_many_fn_source(count: i64) -> text:
         i = i + 1
     out
 
-fn lower_synthetic_module(count: i64) -> Result<MirModule, text>:
+fn lower_synthetic_module_with_errors(count: i64) -> (Result<MirModule, text>, i64):
     val log = Logger(level: 0)
     val src = synthetic_many_fn_source(count)
     val ast = parse_full_frontend(src, "app/many.spl", "app.many", log)
@@ -51,7 +51,11 @@ fn lower_synthetic_module(count: i64) -> Result<MirModule, text>:
     var hir_lowering = hirlowering_for_module("app.many", surfaces)
     val hir_mod = hir_lowering.lower_module(ast)
     var mir_lowering = MirLowering.new(hir_mod.symbols)
-    mir_lowering.lower_module_transient_scoped(hir_mod, [hir_mod], true)
+    val res = mir_lowering.lower_module_transient_scoped(hir_mod, [hir_mod], true)
+    (res, mir_lowering.errors.len())
+
+fn lower_synthetic_module(count: i64) -> Result<MirModule, text>:
+    lower_synthetic_module_with_errors(count).0
 
 describe "MIR per-chunk transient scope checkpointing":
 
@@ -95,3 +99,31 @@ describe "MIR per-chunk transient scope checkpointing":
         expect(mod_cp.functions.len()).to_be_greater_than(11)
         expect(no_cp_count).to_equal(0)
         expect(cp_count).to_be_greater_than(1)
+
+    it "survives 6+ checkpoints without UAF or spurious errors":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        step("lower 24 functions with checkpoint interval 4")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "4")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_cp, cp_errors) = lower_synthetic_module_with_errors(24)
+        val cp_count = mir_fn_scope_checkpoint_count_v1()
+
+        step("lower same 24 functions with checkpointing disabled")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "0")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_no_cp, no_cp_errors) = lower_synthetic_module_with_errors(24)
+
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+
+        expect(res_cp.is_ok()).to_equal(true)
+        expect(res_no_cp.is_ok()).to_equal(true)
+        expect(cp_errors).to_equal(0)
+        expect(no_cp_errors).to_equal(0)
+        val mod_cp = res_cp.unwrap()
+        val mod_no_cp = res_no_cp.unwrap()
+        expect(mod_cp.functions.len()).to_equal(24)
+        expect(mod_cp.functions.len()).to_equal(mod_no_cp.functions.len())
+        expect(cp_count).to_be_greater_than(4)
