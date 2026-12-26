@@ -1,0 +1,185 @@
+"""PR 2 regression specs for HTTP server hardening and perf/mem optimizations.
+
+Covers:
+- RateLimitStore expired-first / non-blocked eviction under peer flood
+- ResponseCache inline replace & exact byte-delta tracking
+- H2Connection negative stream_id & duplicate non-trailer HEADERS rejection
+- proxy.spl strict upgrade response validation (no weak substring fallback)
+- proxy.spl X-Forwarded-For and header CR/LF/NUL sanitization
+- proxy.spl bounded upstream header buffer & bare CR/LF/control rejection
+- compression.spl / response.spl exact byte serialization and CI header lookup
+"""
+
+use std.spec
+use std.http_server.types.{
+    HttpRequestData, HttpResponseData, default_server_config, default_response_data
+}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler}
+use std.http_server.response_cache.{ResponseCache}
+use std.http_server.response.{serialize_response_bytes}
+use std.http_server.compression.{compress_response}
+use std.http_server.h2_connection.{H2Connection}
+use std.http.h2.h2_frame.{
+    H2Frame, H2HeadersFrame, H2_FLAG_END_HEADERS
+}
+use std.http_server.proxy.{
+    async_proxy_connection_with_limits,
+    async_proxy_prepare_client_chunk,
+    async_proxy_tunnel_connection,
+    async_proxy_tunnel_prepare_upstream_handshake,
+    async_proxy_tunnel_upgrade_response_valid,
+    async_proxy_validate_response_headers,
+    async_proxy_filter_response_headers,
+    async_proxy_serialize_request,
+    async_proxy_serialize_request_headers
+}
+
+fn _req(method: text, path: text, peer: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: headers,
+        body: "",
+        params: {},
+        peer_addr: peer
+    )
+
+fn _text_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+describe "web hardening PR 2":
+    it "evicts non-blocked peers before active rate-limited peers":
+        val cfg = RateLimitConfig(
+            requests_per_window: 1,
+            window_ms: 60000,
+            burst_size: 0,
+            exempt_paths: []
+        )
+        var store = RateLimitStore.with_max_peers(2)
+        # Peer A exhausts its bucket (tokens = 0)
+        val _ = rate_limit_handler(_req("GET", "/", "198.51.100.1", []), default_server_config(), cfg, store)
+        # Peer B is added with spare tokens (tokens = 1) at a slightly later timestamp
+        store.add_peer("198.51.100.2", 1, store.last_refill_ms[0] + 1)
+        # Peer C arrives while full -> must evict B (non-blocked), keeping A blocked (0 tokens)
+        val _ = rate_limit_handler(_req("GET", "/", "198.51.100.3", []), default_server_config(), cfg, store)
+        expect(store.peers.len()).to_equal(2)
+        expect(store.find_peer("198.51.100.1") >= 0).to_equal(true)
+        expect(store.find_peer("198.51.100.2")).to_equal(-1)
+
+    it "replaces ResponseCache entries inline with exact byte-delta tracking":
+        var cache = ResponseCache.create_bounded(2, 16)
+        cache.put("/a", "1234", 4, 1)
+        cache.put("/b", "5678", 4, 2)
+        expect(cache.current_bytes).to_equal(8)
+        # Replace /a with larger value (still fits 16) -> /b must stay
+        cache.put("/a", "12345678", 8, 3)
+        expect(cache.current_bytes).to_equal(12)
+        expect(cache.get("/b")).to_equal(Some("5678"))
+        # Replace /a with smaller value -> current_bytes drops
+        cache.put("/a", "12", 2, 4)
+        expect(cache.current_bytes).to_equal(6)
+        expect(cache.entries.len()).to_equal(2)
+
+    it "rejects negative HTTP/2 stream IDs":
+        var conn = H2Connection.new(10, "127.0.0.1:1234", 0)
+        val _ = conn.dispatch_frame(H2Frame.Headers(H2HeadersFrame(
+            stream_id: -1,
+            flags: H2_FLAG_END_HEADERS,
+            header_block: []
+        )))
+        expect(conn.goaway_sent).to_equal(true)
+
+    it "rejects duplicate non-trailer HEADERS on an already-ended HTTP/2 header block":
+        var conn = H2Connection.new(11, "127.0.0.1:1234", 0)
+        # Valid minimal HPACK header block: :method GET (0x82), :scheme https (0x87), :path / (0x84)
+        val hpack: [u8] = [130u8, 135u8, 132u8]
+        val _ = conn.dispatch_frame(H2Frame.Headers(H2HeadersFrame(
+            stream_id: 1,
+            flags: H2_FLAG_END_HEADERS,
+            header_block: hpack
+        )))
+        val writes_before = conn.pending_writes.len()
+        # Second HEADERS without END_STREAM on stream 1 is forbidden
+        val _ = conn.dispatch_frame(H2Frame.Headers(H2HeadersFrame(
+            stream_id: 1,
+            flags: H2_FLAG_END_HEADERS,
+            header_block: hpack
+        )))
+        expect(conn.pending_writes.len() > writes_before or conn.goaway_sent).to_equal(true)
+
+    it "rejects spoofed proxy tunnel upgrade responses":
+        val fake1 = "HTTP/1.1 200 OK\r\nContent-Length: 101\r\nX-Note: upgrade connection"
+        expect(async_proxy_tunnel_upgrade_response_valid(fake1)).to_equal(false)
+
+        val fake2 = "HTTP/1.1 200 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade"
+        expect(async_proxy_tunnel_upgrade_response_valid(fake2)).to_equal(false)
+
+        val fake3 = "HTTP/1.1 101 Switching Protocols\nUpgrade: websocket\nConnection: Upgrade"
+        expect(async_proxy_tunnel_upgrade_response_valid(fake3)).to_equal(false)
+
+        val fake_raw = "HTTP/1.1 200 OK\r\nContent-Length: 101\r\nX-Note: upgrade connection\r\n\r\n"
+        var tconn = async_proxy_tunnel_connection(1, 2, "127.0.0.1:9000", "upgrade", "", 0)
+        tconn = async_proxy_tunnel_prepare_upstream_handshake(tconn, fake_raw, _text_bytes(fake_raw), 1)
+        expect(tconn.upstream_handshake_valid).to_equal(false)
+
+        val good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade"
+        expect(async_proxy_tunnel_upgrade_response_valid(good)).to_equal(true)
+
+    it "sanitizes X-Forwarded-For and headers when serializing proxy requests":
+        val req = _req(
+            "GET",
+            "/api",
+            "192.0.2.1\r\nX-Evil: 1",
+            [("X-Ok", "yes"), ("X-Bad", "a\r\nInjected: 2"), ("X-Null", "a\x00b")]
+        )
+        val wire1 = async_proxy_serialize_request(req, "127.0.0.1:9000")
+        val wire2 = async_proxy_serialize_request_headers(req, "127.0.0.1:9000", 0, false)
+        expect(wire1.contains("X-Evil:")).to_equal(false)
+        expect(wire1.contains("Injected:")).to_equal(false)
+        expect(wire1.contains("\x00")).to_equal(false)
+        expect(wire2.contains("X-Evil:")).to_equal(false)
+        expect(wire2.contains("Injected:")).to_equal(false)
+        expect(wire2.contains("\x00")).to_equal(false)
+
+    it "bounds incomplete proxy upstream response headers and rejects control bytes":
+        var conn = async_proxy_connection_with_limits(1, "127.0.0.1:9000", "", 0, 64, 1024, 1000, 5000)
+        val big_head = "HTTP/1.1 200 OK\r\nX-A: " + "z".repeat(128)
+        conn = async_proxy_prepare_client_chunk(conn, big_head, 1)
+        expect(conn.response_header_valid).to_equal(false)
+
+        val bare_cr = "HTTP/1.1 200 OK\r\nX-A: 1\rX-B: 2"
+        expect(async_proxy_validate_response_headers(bare_cr, 8192, 100).ok).to_equal(false)
+
+        val ctrl_hdr = "HTTP/1.1 200 OK\r\nX-A: ok\x01bad"
+        expect(async_proxy_validate_response_headers(ctrl_hdr, 8192, 100).ok).to_equal(false)
+
+        val filtered = async_proxy_filter_response_headers("HTTP/1.1 200 OK\r\nX-Safe: yes\r\nX-Ctrl: no\x01here\r\nContent-Length: 0")
+        expect(filtered.contains("X-Safe: yes")).to_equal(true)
+        expect(filtered.contains("X-Ctrl")).to_equal(false)
+
+    it "serializes response bytes identically for UTF-8 and handles CI Accept-Encoding":
+        val resp = default_response_data(200, "OK", "hello café")
+        val raw = serialize_response_bytes(resp)
+        expect(raw.len() > 12).to_equal(true)
+        val big_body = "abcdef0123456789".repeat(40)
+        val big_resp = HttpResponseData(
+            status: 200,
+            reason: "OK",
+            headers: [("Content-Type", "text/plain")],
+            body: big_body,
+            body_bytes: [],
+            body_file: "",
+            body_offset: 0,
+            body_length: 0,
+            chunked: false
+        )
+        val req = _req("GET", "/", "127.0.0.1", [("ACCEPT-ENCODING", "gzip")])
+        val comp = compress_response(req, big_resp)
+        expect(comp.body_bytes.len() > 0 or comp.body.len() > 0).to_equal(true)

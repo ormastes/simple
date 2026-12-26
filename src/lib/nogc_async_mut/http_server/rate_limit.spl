@@ -120,26 +120,51 @@ class RateLimitStore:
                 i = i + 1
         -1
 
-    me _find_eviction_slot() -> i64:
-        """Pick the stalest peer slot (lowest last_refill_ms)."""
+    me _find_eviction_slot(now_ms: i64, window_ms: i64) -> i64:
+        """Pick the best slot to evict:
+        1. Oldest expired bucket (`now_ms - last_refill_ms >= window_ms`).
+        2. Oldest non-blocked bucket (`tokens > 0`) so floods do not reset active 429s.
+        3. Oldest bucket overall as last resort.
+        """
         if self.peers.len() == 0:
             return -1
+        var expired_idx = -1
+        var expired_ms: i64 = 0
+        var active_idx = -1
+        var active_ms: i64 = 0
         var oldest_idx = 0
         var oldest_ms = self.last_refill_ms[0]
-        var i = 1
+        var i = 0
         while i < self.peers.len():
-            if self.last_refill_ms[i] < oldest_ms:
-                oldest_ms = self.last_refill_ms[i]
+            val ts = self.last_refill_ms[i]
+            if ts < oldest_ms:
+                oldest_ms = ts
                 oldest_idx = i
+            if window_ms > 0 and now_ms - ts >= window_ms:
+                if expired_idx < 0 or ts < expired_ms:
+                    expired_idx = i
+                    expired_ms = ts
+            if self.tokens[i] > 0:
+                if active_idx < 0 or ts < active_ms:
+                    active_idx = i
+                    active_ms = ts
             i = i + 1
+        if expired_idx >= 0:
+            return expired_idx
+        if active_idx >= 0:
+            return active_idx
         oldest_idx
 
     me add_peer(peer_addr: text, initial_tokens: i64, now_ms: i64):
-        """Register a new peer with initial tokens, evicting the oldest if full."""
+        """Register a new peer with initial tokens, evicting when full."""
+        self.add_peer_for_window(peer_addr, initial_tokens, now_ms, 0)
+
+    me add_peer_for_window(peer_addr: text, initial_tokens: i64, now_ms: i64, window_ms: i64):
+        """Register a new peer, preferring expired then non-blocked eviction if full."""
         if self.max_peers <= 0:
             return
         if self.peers.len() >= self.max_peers:
-            val evict_idx = self._find_eviction_slot()
+            val evict_idx = self._find_eviction_slot(now_ms, window_ms)
             if evict_idx < 0:
                 return
             val evicted_peer = self.peers[evict_idx]
@@ -245,7 +270,7 @@ pub fn rate_limit_handler(request: HttpRequestData,
 
     if idx == -1:
         # First request from this peer — initialize bucket
-        store.add_peer(peer, max_tokens - 1, now_ms)
+        store.add_peer_for_window(peer, max_tokens - 1, now_ms, config.window_ms)
         return PhaseResult.Continue
 
     # Refill tokens based on elapsed time without i64 overflow.

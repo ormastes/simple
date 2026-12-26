@@ -66,7 +66,25 @@ class ResponseCache:
         if entry_bytes > self.max_bytes:
             return
         if self.entries.contains_key(path):
-            self.invalidate(path)
+            val old_bytes = self.entries[path].content_length
+            var next_bytes = self.current_bytes - old_bytes
+            if next_bytes < 0:
+                next_bytes = 0
+            while next_bytes + entry_bytes > self.max_bytes:
+                val evicted = self._evict_oldest_except(path)
+                if evicted <= 0:
+                    break
+                next_bytes = next_bytes - evicted
+                if next_bytes < 0:
+                    next_bytes = 0
+            self.entries[path] = CacheEntry(
+                response_bytes: response_bytes,
+                content_length: entry_bytes,
+                timestamp: now,
+                hit_count: 0
+            )
+            self.current_bytes = next_bytes + entry_bytes
+            return
         while self.entries.len() >= self.max_entries or self.current_bytes + entry_bytes > self.max_bytes:
             if self.entries.len() == 0:
                 return
@@ -91,13 +109,15 @@ class ResponseCache:
         self.entries = {}
         self.current_bytes = 0
 
-    me evict_oldest():
+    me _evict_oldest_except(keep_path: text) -> i64:
         var oldest_path = ""
         var oldest_ts: i64 = 0
         var oldest_hits: i64 = 0
         var oldest_bytes: i64 = 0
         var found = false
         for entry in self.entries:
+            if entry.0 == keep_path:
+                continue
             val e = entry.1
             if not found or e.hit_count < oldest_hits or (e.hit_count == oldest_hits and e.timestamp < oldest_ts):
                 oldest_path = entry.0
@@ -106,10 +126,18 @@ class ResponseCache:
                 oldest_bytes = e.content_length
                 found = true
         if found:
-            self.current_bytes = self.current_bytes - oldest_bytes
+            self.entries.remove(oldest_path)
+            return oldest_bytes
+        0
+
+    me evict_oldest():
+        val evicted = self._evict_oldest_except("")
+        if evicted > 0:
+            self.current_bytes = self.current_bytes - evicted
             if self.current_bytes < 0:
                 self.current_bytes = 0
-            self.entries.remove(oldest_path)
+        elif self.entries.contains_key(""):
+            self.invalidate("")
 
     me hit_rate() -> f64:
         val total = self.total_hits + self.total_misses
