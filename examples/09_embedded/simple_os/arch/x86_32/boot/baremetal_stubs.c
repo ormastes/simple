@@ -3131,6 +3131,32 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 #define CRYPTO_ARRAY_HDR_TYPE(arr) ((arr)->type)
 #include "../../shared/crypto_common.h"
 
+/* Missing freestanding symbols required by i686 os_entry.spl (POSIX/fd_table/signal_compat). */
+RuntimeValue rt_value_int_wide(RuntimeValue value)
+{
+    return ENCODE_INT(value);
+}
+
+RuntimeValue rt_array_repeat(RuntimeValue value, RuntimeValue count_val)
+{
+    int64_t count = (int64_t)count_val;
+    if (count <= 0) return ENCODE_PTR(array_new(64));
+    if (count > 0x0FFFFFFF) rt_heap_exhausted((size_t)-1);
+    uint32_t n = (uint32_t)count;
+    RuntimeArray *a = array_new(n);
+    for (uint32_t i = 0; i < n; i++) a->items[i] = value;
+    a->len = n;
+    return ENCODE_PTR(a);
+}
+
+int64_t rt_strlen(const char *s)
+{
+    if (!s) return 0;
+    uint32_t n = 0;
+    while (s[n] != '\0') n++;
+    return (int64_t)n;
+}
+
 /* End of x86_32 baremetal_stubs.c */
 
 /* Port I/O for src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl (x86_32):
