@@ -5546,27 +5546,32 @@ impl Lowerer {
         // non-optional parameter compatibility. Struct/enum nil/optional
         // fallbacks retain their wrapper. Scalar slots keep the tagged/raw
         // rules above; other references are unchanged.
+        let default_matches_owner = |inner: TypeId| -> bool {
+            let owner_name = match self.module.types.get(inner) {
+                Some(HirType::Struct { name, .. }) => Some(name.as_str()),
+                Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result" => Some(name.as_str()),
+                _ => None,
+            };
+            let Some(owner_name) = owner_name else { return false };
+            self.module.types.same_declared_type(default_hir.ty, inner)
+                || (default_hir.ty == TypeId::ANY
+                    && self
+                        .static_call_return_type_name_parts(default)
+                        .is_some_and(|(ret_name, wrapped)| !wrapped && ret_name == owner_name))
+        };
         let result_ty = match self.module.types.get(result_ty) {
             Some(HirType::Pointer {
                 kind: PointerKind::Shared,
                 inner,
                 ..
             }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. } | HirType::Dict { .. }))
-                || (self.module.types.same_declared_type(default_hir.ty, *inner)
-                    && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
-                        || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
+                || default_matches_owner(*inner) =>
             {
                 *inner
             }
             Some(HirType::Enum { name, .. }) if name == "Option" => {
                 match self.optional_enum_payload_inner(result_ty) {
-                    Some(inner)
-                        if self.module.types.same_declared_type(default_hir.ty, inner)
-                            && (matches!(self.module.types.get(inner), Some(HirType::Struct { .. }))
-                                || matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result")) =>
-                    {
-                        inner
-                    }
+                    Some(inner) if default_matches_owner(inner) => inner,
                     _ => result_ty,
                 }
             }

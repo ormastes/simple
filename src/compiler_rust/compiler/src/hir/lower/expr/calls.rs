@@ -2300,8 +2300,11 @@ impl Lowerer {
         ctx: &FunctionContext,
     ) -> LowerResult<()> {
         let HirExprKind::Local(index) = arg.kind else { return Ok(()) };
+        let Some(arg_inner) = self.module.types.optional_inner(arg.ty) else {
+            return Ok(());
+        };
         if ctx.unsafe_depth != 0
-            || self.module.types.optional_inner(arg.ty) != Some(expected)
+            || (arg_inner != expected && !self.module.types.same_declared_type(arg_inner, expected))
             || ctx.presence_guarded.contains(&index)
             || ctx.narrowed_view_payloads.contains_key(&index)
             || !ctx.locals.get(index).is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Immutable)
