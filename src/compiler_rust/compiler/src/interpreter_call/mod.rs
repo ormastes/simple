@@ -964,6 +964,91 @@ fn walk_import_binding_to_declaration(
     None
 }
 
+/// The functions that `namespace.name` means when `namespace` is a module
+/// (`use m`, `use m as namespace`): what that module declares or hands on
+/// under `name`. The flat table knows one function per bare name, of whatever
+/// module came last. `None` when `namespace` is no such module or no function
+/// is found through it.
+pub(crate) fn module_functions(
+    namespace: &str,
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Vec<Arc<FunctionDef>>> {
+    let source = crate::interpreter::module_namespace_source(namespace)?;
+    // The usual case: one function has this name, and it is of that module.
+    let single = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).is_none_or(|all| all.len() < 2));
+    if let Some(flat) = functions.get(name).filter(|_| single) {
+        if FUNCTION_MODULE_OWNER.with(|cell| owned_by(&cell.borrow(), flat, &source)) {
+            return Some(vec![Arc::clone(flat)]);
+        }
+    }
+    let current = CURRENT_EXEC_MODULE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    let (owner, source_name, first) =
+        walk_import_binding_to_declaration(&current, source, name.to_string(), functions)?;
+    let mut found = vec![first];
+    for candidate in all_candidates(&source_name, functions) {
+        if !Arc::ptr_eq(&candidate, &found[0]) && function_module_owner(&candidate).is_some_and(|o| o == owner) {
+            found.push(candidate);
+        }
+    }
+    Some(found)
+}
+
+/// `namespace.name(args)` for a module `namespace`; `None` when it is none
+/// (`module_functions`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_module_function(
+    namespace: &str,
+    name: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    let Some(candidates) = module_functions(namespace, name, functions) else {
+        return Ok(None);
+    };
+    // A bare-name call spelled `m.f()`: same visibility rule.
+    gate_private_call(&candidates[0].name, &candidates[0])?;
+    if candidates.len() == 1 {
+        return core::exec_function(&candidates[0], args, env, functions, classes, enums, impl_methods, None).map(Some);
+    }
+    let (values, places) = core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
+    // The values are in the order of the call, so named ones do not rank.
+    let by_type = if args.iter().any(|arg| arg.name.is_some()) {
+        None
+    } else {
+        select_overload(&candidates, &values, None)
+    };
+    let func = by_type
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|f| {
+                    let required = f.params.iter().filter(|p| p.default.is_none()).count();
+                    (required..=f.params.len()).contains(&values.len())
+                })
+                .cloned()
+        })
+        .unwrap_or_else(|| Arc::clone(&candidates[0]));
+    core::exec_function_with_values_and_writeback(
+        &func,
+        values,
+        places,
+        args,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    )
+    .map(Some)
+}
+
 fn visibility_caller_for_owner(current: &Arc<str>) -> Arc<str> {
     if &**current == "<entry>" {
         if let Some(entry_path) = crate::interpreter::get_current_file() {
@@ -2993,6 +3078,13 @@ pub(crate) fn evaluate_call(
             }
 
             // Fall back to global functions if module lookup failed
+            if env.get(module_name).is_none() {
+                if let Some(result) =
+                    call_module_function(module_name, field, args, env, functions, classes, enums, impl_methods)?
+                {
+                    return Ok(result);
+                }
+            }
             if let Some(func) = caller_bound_function(field, functions) {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 gate_private_call(&func.name, &func)?;

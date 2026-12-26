@@ -1071,3 +1071,39 @@ fn empty_lambdas_capture_i18n_bindings_for_both_spellings() {
         assert_eq!(evaluate_loaded(&main_path), 1, "{spelling}");
     }
 }
+
+#[test]
+fn entry_top_level_reads_own_list_after_imported_same_named_list_changes() {
+    let dir = tempdir().unwrap();
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &helper_path,
+        "var rows: [i64] = []\npub fn change_rows():\n    rows = []\n    rows.push(4)\npub fn read_helper() -> i64:\n    rows[0]\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "use helper.{change_rows, read_helper}\nvar rows: [i64] = [9, 8]\nchange_rows()\nreturn (rows[0] * 100 + rows[1] * 10 + read_helper()).to_i32()\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 984);
+}
+
+#[test]
+fn entry_top_level_push_uses_own_list_after_imported_same_named_list_changes() {
+    let dir = tempdir().unwrap();
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &helper_path,
+        "var rows: [i64] = []\npub fn change_rows():\n    rows = []\n    rows.push(4)\npub fn read_helper() -> i64:\n    rows.len()\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "use helper.{change_rows, read_helper}\nvar rows: [i64] = [9, 8]\nchange_rows()\nrows.push(7)\nreturn (rows.len() * 100 + rows[0] * 10 + read_helper()).to_i32()\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 391);
+}

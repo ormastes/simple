@@ -2319,11 +2319,14 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Arm the owner-qualified class probes and record the unit's whole-module
-/// import namespaces (`(importer, local, source_owner)`).
-pub(crate) fn enable_owner_qualified_classes<'a>(namespaces: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+/// Arm the owner-qualified class probes.
+pub(crate) fn enable_owner_qualified_classes() {
     OWNER_QUALIFIED_CLASSES.with(|flag| flag.set(true));
     note_renamed_class();
+}
+
+/// Record the unit's whole-module imports (`(importer, local, source_owner)`).
+pub(crate) fn record_module_namespaces<'a>(namespaces: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
     FLATTEN_MODULE_NAMESPACES.with(|table| {
         let mut table = table.borrow_mut();
         for (importer, local, source) in namespaces {
@@ -2331,6 +2334,12 @@ pub(crate) fn enable_owner_qualified_classes<'a>(namespaces: impl IntoIterator<I
             table.entry(Arc::<str>::from(importer)).or_default().insert(local.to_string(), Arc::<str>::from(source));
         }
     });
+}
+
+/// The module that `namespace` names in the executing module (`use m`,
+/// `use m as namespace`).
+pub(crate) fn module_namespace_source(namespace: &str) -> Option<Arc<str>> {
+    FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&current_owner())?.get(namespace).cloned())
 }
 
 /// Whether any flattened unit renamed a class for a same-name collision (the
@@ -2469,8 +2478,7 @@ pub fn owner_qualified_namespace_class_symbol(namespace: &str, name: &str) -> Op
     if !OWNER_QUALIFIED_CLASSES.with(|flag| flag.get()) {
         return None;
     }
-    let owner = current_owner();
-    let source = FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&owner)?.get(namespace).cloned())?;
+    let source = module_namespace_source(namespace)?;
     let def = FLATTEN_OWNER_CLASSES.with(|t| t.borrow().get(&source).and_then(|m| m.get(name).cloned()))?;
     owner_qualified_symbol(&def, name)
 }

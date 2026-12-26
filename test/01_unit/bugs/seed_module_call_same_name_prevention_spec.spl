@@ -1,0 +1,58 @@
+# @cover src/compiler_rust/compiler/src/interpreter_method/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: module-qualified calls and values stay bound to the named module
+
+Verifies that `alias.f(...)` never dispatches to another module's same-named
+function or an own function, even under reversed import order, facade
+re-exports, overloads, or first-class value reads.
+Bug: interp_module_call_takes_same_named_function_of_another_module_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, dir_create_all}
+
+val FIXTURES = "test/fixtures/compiler/module_call_same_name"
+
+fn run_interp(path: text) -> (text, text, i64):
+    dir_create_all("build")
+    process_run("env", ["SIMPLE_EXECUTION_MODE=interpreter", simple_binary(), "run", "--no-session-daemon", path])
+
+describe "module-qualified call isolation prevention":
+    it "keeps alias dispatch independent of import order":
+        val lb = "{"
+        val rb = "}"
+        dir_create_all("build")
+        val tmp = "build/_seed_mod_call_order.spl"
+        val code = "use test.fixtures.compiler.module_call_same_name.two as second\n" +
+            "use test.fixtures.compiler.module_call_same_name.one as first\n" +
+            "fn bump(n: i64) -> text: \"own " + lb + "n" + rb + "\"\n" +
+            "fn main():\n" +
+            "    print \"" + lb + "bump(3)" + rb + "|" + lb + "first.bump(3)" + rb + "|" + lb + "second.bump(3)" + rb + "\"\n"
+        file_write(tmp, code)
+        val (out, err, exit_code) = run_interp(tmp)
+        file_delete(tmp)
+        expect(exit_code).to_equal(0)
+        expect(out.trim()).to_equal("own 3|one 3|two 3")
+
+    it "keeps module function values bound to their declaring module regardless of import order":
+        val lb = "{"
+        val rb = "}"
+        dir_create_all("build")
+        val tmp = "build/_seed_mod_call_val_order.spl"
+        val code = "use test.fixtures.compiler.module_call_same_name.two\n" +
+            "use test.fixtures.compiler.module_call_same_name.one\n" +
+            "fn main():\n" +
+            "    val f_two = two.bump\n" +
+            "    val f_one = one.bump\n" +
+            "    print \"" + lb + "f_two(7)" + rb + "|" + lb + "f_one(7)" + rb + "\"\n"
+        file_write(tmp, code)
+        val (out, err, exit_code) = run_interp(tmp)
+        file_delete(tmp)
+        expect(exit_code).to_equal(0)
+        expect(out.trim()).to_equal("two 7|one 7")
+
+    it "resolves facade re-exported calls and module overloads without leaking into sibling modules":
+        val (out, err, exit_code) = run_interp(FIXTURES + "/overloads.spl")
+        expect(exit_code).to_equal(0)
+        expect(out.trim()).to_equal("handed on: one 1 | two 1\noverloads: three int | three text | three pair 1 2 | two int")
