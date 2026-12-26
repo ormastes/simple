@@ -42,14 +42,17 @@ use common.ui.wm_chrome_theme.{
     active_wm_theme_id,
     active_wm_theme_snapshot_unchecked,
     active_wm_theme_snapshot_present,
+    set_wm_theme_glass,
     wm_chrome_colors_css_override,
-    wm_chrome_theme
+    wm_chrome_theme,
+    wm_theme_glass_enabled
 }
 use common.ui.window_scene.{
     SharedWmScene,
     SharedWmWindow,
     WM_CHROME_KIND_BORDERLESS,
     WmContentFrame,
+    shared_wm_window_paint_insets,
     wm_content_frame_web_provenance_valid
 }
 use common.ui.window_scene_draw_ir.{
@@ -62,6 +65,9 @@ use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
     shared_wm_scene_draw_ir_composition_with_content_font
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages}
+use os.compositor.baremetal_heap_observer.{baremetal_heap_observe}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dResolvedDrawIrImage,
     engine2d_draw_ir_adv_batch_owner_with_images,
@@ -169,13 +175,26 @@ fn engine2d_wm_taskbar_layout_key(taskbar: TaskbarModel) -> text:
         key = key + "t:{_engine2d_wm_key_field(item.item_id)}|{_engine2d_wm_key_field(item.icon)}|{_engine2d_wm_key_field(label)};"
     key
 
+# Free heap that must stay after the glass was painted, beside one more plane of
+# the whole screen: a frame at 3840x2160 asks for such a plane.
+val _THEME_GLASS_RESERVE_BYTES: i64 = 16777216
+
+# reason: heap bytes and screen size in px
+@allow(primitive_api)
+pub fn engine2d_wm_theme_glass_fits(free_bytes: i64, needed_bytes: i64, width: i32, height: i32) -> bool:
+    """Whether the glass can be painted without endangering the frame. A heap
+    of unknown size (below 0) counts as large enough."""
+    if free_bytes < 0 or needed_bytes <= 0:
+        return true
+    free_bytes >= needed_bytes + (width as i64) * (height as i64) * 8 + _THEME_GLASS_RESERVE_BYTES
+
 fn engine2d_wm_local_frame_key(scene: SharedWmScene, content_frames: [WmContentFrame], degraded_window_count: i32) -> text:
     # Inputs a local retained replay depends on beyond the revisions: the
     # lane, the active WM theme, and which windows' content resolved (ids: a
     # content update damages its window rect, see retained_scene_damage_plan).
     val theme_id = active_wm_theme_id()
     val palette = wm_chrome_colors_css_override(wm_chrome_theme())
-    var key = "{engine2d_wm_background_key(scene)}|lane=local|theme={theme_id}:{palette}|degraded={degraded_window_count}"
+    var key = "{engine2d_wm_background_key(scene)}|lane=local|theme={theme_id}:{palette}|glass={wm_theme_glass_enabled()}|degraded={degraded_window_count}"
     for frame in content_frames:
         key = key + "|{frame.window_id}"
     key
@@ -588,6 +607,14 @@ class Engine2dWmFrameExecutor:
     # a changed URI damages only that window's rect.
     last_successful_content_ids: [text] = []
     last_successful_content_uris: [text] = []
+    # The active theme's wallpaper, painted once per theme and screen size.
+    theme_images: WmThemeImages = WmThemeImages()
+    # Bar, dock and windows show the blurred wallpaper. False draws them in the
+    # theme's solid colours, for reduced transparency.
+    theme_glass: bool = true
+    # Decided once per theme and screen size: false when the heap is too full.
+    theme_glass_key: text = ""
+    theme_glass_fits: bool = true
     damage_tiles: DirtyTilePyramid
 
     static fn create(engine: Engine2D, framebuffer: FramebufferDriver, fb_w: i64 = 0, fb_h: i64 = 0, cpu_simd_enabled: bool = false) -> Engine2dWmFrameExecutor:
@@ -903,6 +930,15 @@ class Engine2dWmFrameExecutor:
             case Some(port): port.pending_header.is_some()
             case None: false
 
+    # A window's rectangle and what it paints around it.
+    # reason: window bounds in px, as the damage tiles take them.
+    @allow(primitive_api)
+    me _mark_window_damage(x: i64, y: i64, w: i64, h: i64):
+        val paint = shared_wm_window_paint_insets(1)
+        self.damage_tiles.mark_rect(
+            x - paint.left.to_i64(), y - paint.top.to_i64(),
+            w + (paint.left + paint.right).to_i64(), h + (paint.top + paint.bottom).to_i64())
+
     # Retained old/new damage plan. Admission requires a successful prior
     # frame and an unchanged background identity; a changed scene revision
     # marks BOTH the retained old window extents and the current extents
@@ -928,6 +964,8 @@ class Engine2dWmFrameExecutor:
                 return engine2d_wm_full_damage_plan(width, height)
             if not (clock_changed and taskbar_key == self.last_successful_taskbar_key):
                 taskbar_strip_dirty = true
+        elif taskbar_key != "" and taskbar_key != self.last_successful_taskbar_key:
+            taskbar_strip_dirty = true
         if clock_changed:
             val old_rects = self.last_successful_clock_rect
             if (clock_rect.len() == 0 or clock_rect.len() % 4 != 0 or
@@ -935,7 +973,13 @@ class Engine2dWmFrameExecutor:
                 return engine2d_wm_full_damage_plan(width, height)
         self.damage_tiles.begin_frame()
         if taskbar_strip_dirty:
-            val strip_h = if height >= 56: 56 else: height
+            var strip_h = if height >= 56: 56 else: height
+            if wm_theme_chrome_present():
+                # The theme's bar at the top shows the active window too.
+                val chrome = wm_theme_chrome_unchecked()
+                val dock_h = wm_theme_reserved_bottom(chrome, 1).to_i64()
+                strip_h = if height >= dock_h: dock_h else: height
+                self.damage_tiles.mark_rect(0, 0, width, wm_theme_reserved_top(chrome, 1).to_i64())
             val strip_y = height - strip_h
             self.damage_tiles.mark_rect(0, strip_y, width, strip_h)
         if clock_changed:
@@ -948,7 +992,7 @@ class Engine2dWmFrameExecutor:
             var old: i64 = 0
             while old + 4 < self.last_successful_window_rects.len():
                 if self.last_successful_window_rects[old + 4] != 0:
-                    self.damage_tiles.mark_rect(
+                    self._mark_window_damage(
                         self.last_successful_window_rects[old],
                         self.last_successful_window_rects[old + 1],
                         self.last_successful_window_rects[old + 2],
@@ -960,7 +1004,7 @@ class Engine2dWmFrameExecutor:
                     # borders, titlebar, and chrome are drawn across the whole
                     # window.x/y/width/height extent, and a moved window must
                     # repaint the vacated chrome too (external review F3).
-                    self.damage_tiles.mark_rect(
+                    self._mark_window_damage(
                         window.x.to_i64(), window.y.to_i64(),
                         window.width.to_i64(), window.height.to_i64())
         # The frame key pins WHICH windows resolved content; an updated
@@ -1018,6 +1062,19 @@ class Engine2dWmFrameExecutor:
         self.last_successful_content_ids = ids
         self.last_successful_content_uris = uris
 
+    me _theme_glass_allowed(width: i32, height: i32) -> bool:
+        if not self.theme_glass:
+            return false
+        val key = "{active_wm_theme_id()}/{width}x{height}"
+        if key != self.theme_glass_key:
+            self.theme_glass_key = key
+            val needed = self.theme_images.glass_bytes(width, height)
+            val available = baremetal_heap_observe(0)
+            self.theme_glass_fits = engine2d_wm_theme_glass_fits(available, needed, width, height)
+            if not self.theme_glass_fits:
+                _engine2d_wm_log("[wm-frame] theme-glass-solid theme={active_wm_theme_id()} size={width}x{height} free={available} needed={needed} reason=low-heap")
+        self.theme_glass_fits
+
     me render(scene: SharedWmScene, taskbar: TaskbarModel, content_frames: [WmContentFrame], scene_revision: i64, taskbar_revision: i64, clock_label: text) -> i64:
         if scene_revision <= 0 or taskbar_revision <= 0:
             return 0
@@ -1047,9 +1104,14 @@ class Engine2dWmFrameExecutor:
         # hang cannot be attributed to a callee. One line per window plus four
         # phase markers is negligible beside a 4K repaint.
         val dbg_window_total = scene.windows.len()
+        val theme_chrome = wm_theme_chrome_present()
         var can_occlude_titled = true
         var occluder_corner_inset: i32 = 0
-        if active_wm_theme_snapshot_present():
+        if theme_chrome:
+            # The theme's frame is drawn opaque; only its corners show what is
+            # below.
+            occluder_corner_inset = wm_theme_chrome_unchecked().window_focused.radius_px
+        elif active_wm_theme_snapshot_present():
             val occ_snap = active_wm_theme_snapshot_unchecked()
             val occ_mat = occ_snap.material
             val occ_target = self.local_draw_ir_backend_target
@@ -1068,6 +1130,8 @@ class Engine2dWmFrameExecutor:
             elif occ_mat.corner_radius_px > 0:
                 occluder_corner_inset = occ_mat.corner_radius_px
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=window-loop-begin windows={dbg_window_total} content_frames={content_frames.len()}")
+        # A window is hidden only when its shadow is hidden too.
+        val paint = shared_wm_window_paint_insets(1)
         var wi: i64 = 0
         while wi < dbg_window_total:
             val window = scene.windows[wi]
@@ -1101,7 +1165,7 @@ class Engine2dWmFrameExecutor:
                                 oh.push(uh)
                     oj = oj + 1
                 if ox.len() > 0:
-                    occluded = _wm_exec_rect_covered(window.x, window.y, window.width + 5, window.height + 6, ox, oy, ow, oh, 0)
+                    occluded = _wm_exec_rect_covered(window.x - paint.left, window.y - paint.top, window.width + paint.left + paint.right, window.height + paint.top + paint.bottom, ox, oy, ow, oh, 0)
             if occluded:
                 wi = wi + 1
                 continue
@@ -1159,8 +1223,18 @@ class Engine2dWmFrameExecutor:
                 if self.host_gpu_base != 0u64:
                     host_images.push(simpleos_host_gpu_image_resource(image_uri, frame.width, frame.height, frame.pixels))
                 good_content_frames.push(frame)
+        set_wm_theme_glass(self._theme_glass_allowed(scene.width, scene.height))
+        if self.theme_images.prepare(scene.width, scene.height):
+            for theme_image in self.theme_images.images:
+                images.push(theme_image)
+                if self.host_gpu_base != 0u64:
+                    host_images.push(simpleos_host_gpu_image_resource(theme_image.image_uri, theme_image.width, theme_image.height, theme_image.pixels))
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-begin")
         val composition = shared_wm_scene_draw_ir_composition_with_content_font(filtered_scene, taskbar, good_content_frames, self.draw_ir_backend_target, 1000, clock_label, 0)
+        for named_image in self.theme_images.prepare_named(composition):
+            images.push(named_image)
+            if self.host_gpu_base != 0u64:
+                host_images.push(simpleos_host_gpu_image_resource(named_image.image_uri, named_image.width, named_image.height, named_image.pixels))
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-end")
         if has_ivshmem:
             if self._render_host_gpu(composition, host_images, scene_revision):
@@ -1199,7 +1273,12 @@ class Engine2dWmFrameExecutor:
         # — FULL/NONE plans, empty rects, or a rejected/empty replay — falls
         # closed through to the unconditional full composition below.
         val background_key = engine2d_wm_local_frame_key(scene, good_content_frames, degraded_window_count)
-        val taskbar_key = engine2d_wm_taskbar_layout_key(taskbar)
+        var taskbar_key = engine2d_wm_taskbar_layout_key(taskbar)
+        if wm_theme_chrome_present():
+            # The dock marks the focused window and the bar names it.
+            for window in scene.windows:
+                if window.focused and not window.minimized:
+                    taskbar_key = "{taskbar_key}f:{_engine2d_wm_key_field(window.window_id)}|{_engine2d_wm_key_field(window.title)};"
         val clock_rect = engine2d_wm_clock_rect(local_composition)
         val retained_plan = self.retained_scene_damage_plan(scene, background_key, scene_revision, taskbar_revision, clock_label, clock_rect, taskbar_key, good_content_frames)
         if retained_plan.mode == DAMAGE_PLAN_LOCAL and retained_plan.rects.len() > 0:
