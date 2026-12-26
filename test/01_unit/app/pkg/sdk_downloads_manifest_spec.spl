@@ -275,3 +275,52 @@ describe "Downloads Manifest v1 Parser and Strict Selector (app.pkg.downloads_ma
         val r6 = select_qualified_download_row_v1(rev_rec, q)
         expect(_dm_is_ok(r6)).to_equal(false)
         expect(_dm_err_msg(r6)).to_contain("source_revision")
+
+    it "validates a dual-platform sdk-1.0.0-rc.2 manifest and index and rejects cross-platform receipt reuse":
+        val manifest_text = _dm_read_fixture("sdk_rc2_linux_and_windows.sdn")
+        val manifest = _dm_unwrap_manifest(parse_downloads_manifest_v1(manifest_text))
+        expect(manifest.release_tag).to_equal("sdk-1.0.0-rc.2")
+        expect(manifest.rows.len()).to_equal(2)
+        expect(manifest.receipts.len()).to_equal(12)
+
+        val lin_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "release"
+        )))
+        expect(lin_row.asset_name).to_equal("simple-sdk-1.0.0-rc.2-linux-x86_64.spk")
+        expect(lin_row.sha256).to_equal("4444444444444444444444444444444444444444444444444444444444444444")
+
+        val win_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64", abi: "gnu", variant: "release"
+        )))
+        expect(win_row.asset_name).to_equal("simple-sdk-1.0.0-rc.2-windows-x86_64.spk")
+        expect(win_row.sha256).to_equal("5555555555555555555555555555555555555555555555555555555555555555")
+
+        val dual_index = _dm_unwrap_index(parse_downloads_index_v1(_dm_read_fixture("sdk_rc2_dual_index.sdn")))
+        val lin_idx = verify_downloads_index_entry_v1(
+            dual_index, "rc", "linux-x86_64", "gnu", "release", manifest_text
+        )
+        expect(_dm_is_ok(lin_idx)).to_equal(true)
+        val win_idx = verify_downloads_index_entry_v1(
+            dual_index, "rc", "windows-x86_64", "gnu", "release", manifest_text
+        )
+        expect(_dm_is_ok(win_idx)).to_equal(true)
+
+        # Cross-platform receipt reuse must fail: replacing the Windows archive_sha256
+        # on a Windows receipt with the Linux digest leaves Windows missing that gate.
+        var tampered = manifest
+        var swapped = manifest.receipts[6]
+        swapped.platform = "linux-x86_64"
+        var receipts: [DownloadReceiptV1] = []
+        var idx = 0
+        while idx < manifest.receipts.len():
+            if idx == 6:
+                receipts.push(swapped)
+            else:
+                receipts.push(manifest.receipts[idx])
+            idx = idx + 1
+        tampered.receipts = receipts
+        val tampered_win = select_qualified_download_row_v1(tampered, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64", abi: "gnu", variant: "release"
+        ))
+        expect(_dm_is_ok(tampered_win)).to_equal(false)
+        expect(_dm_err_msg(tampered_win)).to_contain("identity_cli")
