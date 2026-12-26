@@ -434,6 +434,19 @@ jobs:
           python scripts/check/prepare-msvc-single-unit-diagnostic.py restore --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --github-env "$env:GITHUB_ENV"
           if ($LASTEXITCODE -ne 0) { throw 'historical member/request verification failed' }
 
+      - name: Restore Stage 2 compiler-test cache
+        id: stage2_tests_cache
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
+        uses: actions/cache/restore@v4
+        with:
+          # Restored outside build/bootstrap/pinned-src because
+          # bootstrap-pin-archive.shs deletes and recreates pinned-<sha12> on Windows.
+          path: build/bootstrap/stage2-compiler-tests-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-
+            ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-
+
       - name: Strict full bootstrap
         id: strict_full_bootstrap
         # The job is killed at 6 h (360 min) and a killed job skips the failure()
@@ -465,6 +478,28 @@ jobs:
           export SIMPLE_BOOTSTRAP_PINNED_ARCHIVE="$pinned"
           export SIMPLE_BOOTSTRAP_HOST_REPO_ROOT="$host_root"
           export SIMPLE_PROJECT_ROOT="$pinned"
+          # Move restored Stage 2 compiler-test cache (including unit-resume-v1
+          # completion records from 88dd3f2723f) into the pinned storage root.
+          # Inside bootstrap-from-scratch.sh, stale per-compiler-hash dirs are
+          # pruned and unit_resume_record_v1 verifies every record before adopt.
+          restored_stage2_cache="$host_root/build/bootstrap/stage2-compiler-tests-cache"
+          restored_stage2_count=0
+          if [ -d "$restored_stage2_cache" ] && [ ! -L "$restored_stage2_cache" ]; then
+            for plat_dir in "$restored_stage2_cache"/*; do
+              [ -d "$plat_dir" ] && [ ! -L "$plat_dir" ] || continue
+              [ -d "$plat_dir/cache" ] && [ ! -L "$plat_dir/cache" ] || continue
+              plat="$(basename "$plat_dir")"
+              dest_parent="$bootstrap_out/stage2-compiler-tests/$plat"
+              mkdir -p "$dest_parent"
+              if [ ! -e "$dest_parent/cache" ]; then
+                mv "$plat_dir/cache" "$dest_parent/cache"
+                chmod -R u+w "$dest_parent/cache" 2>/dev/null || :
+                restored_stage2_count=$((restored_stage2_count + 1))
+                echo "Restored Stage 2 compiler-test cache for $plat into $dest_parent/cache"
+              fi
+            done
+          fi
+          echo "Stage 2 compiler-test cache restore moved $restored_stage2_count platform cache(s)"
           cd "$pinned"
           # Initialize .spipe/spipe with core.symlinks=false before bootstrap-windows.sh
           # so its mode-120000 entries check out as plain placeholders instead of
@@ -602,6 +637,47 @@ jobs:
           path: build/bootstrap/logs/**
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Stage Stage 2 compiler-test cache for save
+        id: stage2_tests_cache_stage
+        if: always() && steps.strict_full_bootstrap.outcome != 'skipped' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        shell: bash
+        run: |
+          set -u
+          stage_root="build/bootstrap/stage2-compiler-tests-cache"
+          rm -rf "$stage_root"
+          staged_count=0
+          if [ -d build/bootstrap/pinned-src ]; then
+            for cache_dir in build/bootstrap/pinned-src/pinned-*/.simple/storage/build/bootstrap/stage2-compiler-tests/*/cache; do
+              [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ] || continue
+              plat="$(basename "$(dirname "$cache_dir")")"
+              dest_parent="$stage_root/$plat"
+              if [ -e "$dest_parent/cache" ]; then
+                continue
+              fi
+              mkdir -p "$dest_parent"
+              mv "$cache_dir" "$dest_parent/cache"
+              # Ephemeral per-pid queue-* ledgers are never reused across jobs;
+              # unit-resume-v1/*.done completion records live beside them.
+              find "$dest_parent/cache" -type d -name 'queue-*' -exec rm -rf {} + 2>/dev/null || :
+              staged_count=$((staged_count + 1))
+              echo "Staged Stage 2 compiler-test cache for $plat from $cache_dir"
+            done
+          fi
+          if [ "$staged_count" -gt 0 ]; then
+            echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Staged $staged_count Stage 2 compiler-test cache(s) for save"
+
+      - name: Save Stage 2 compiler-test cache
+        if: always() && steps.strict_full_bootstrap.outcome != 'skipped' && steps.stage2_tests_cache_stage.outputs.has_cache == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/bootstrap/stage2-compiler-tests-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-stage2-tests-${{ matrix.toolchain }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Qualify and package canonical MSVC P3
         if: github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
