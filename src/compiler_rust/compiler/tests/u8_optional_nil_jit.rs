@@ -272,3 +272,27 @@ fn main() -> i64:
 "#;
     assert_eq!(run_jit(src), 0);
 }
+
+#[test]
+fn seed_jit_empty_u8_pop_fixture_prints_nine() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("test/fixtures/repro/rel100_p3p4_sdk/seed_jit_empty_u8_pop.spl");
+    let src = std::fs::read_to_string(&fixture).expect("read seed_jit_empty_u8_pop.spl");
+    let ast = Parser::new(&src).parse().expect("parse");
+    let hir_module = hir::lower(&ast).expect("HIR");
+    let mir_module = mir::lower_to_mir(&hir_module).expect("MIR");
+    let mut jit = JitCompiler::new_static().expect("Cranelift JIT");
+    jit.compile_module(&mir_module).expect("compile");
+    simple_runtime::value::rt_capture_stdout_start();
+    let rc = unsafe { jit.call_i64_void("main").expect("execute main") };
+    let out = simple_runtime::value::rt_capture_stdout_stop();
+    assert_eq!(rc, 0);
+    assert_eq!(out.trim(), "9", "stdout={out:?}");
+}
