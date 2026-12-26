@@ -1,0 +1,241 @@
+# Carbon Parallel SimpleOS & QEMU Bug/TODO Closure Plan (2026-12-26)
+
+- **Branch:** `release/1.0.0`
+- **Baseline SHA:** `27e0917df35` (`27e0917df35a394ac24c3b3c81d0fdcadff2881a`)
+- **Upstream `ormastes/simple-os` mirror SHA:** `5aaacf443f4` (`5aaacf443f4b6a46dd2c4fb6007dede173f720c9`)
+- **Host:** `thor` (`linux_aarch64`, 14 CPUs, 122 GiB RAM)
+- **Prior plans superseded/extended:** `qemu_simpleos_only_carbon_closure_plan_2026-12-19.md`
+
+## Host Capability Matrix (`thor`)
+
+| Capability | Status | Path / Details |
+|---|---|---|
+| Simple CLI / Test Runner | Available | `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple` |
+| QEMU 8.2.2 (6 arches) | Available | `/home/yoon/.local/simpleos-tools/bin/qemu-system-{x86_64,i386,aarch64,arm,riscv64,riscv32}` |
+| Cross Clang/LLD/LLVM-18 | Available | `/home/yoon/.local/simpleos-tools/bin/{clang,ld.lld,lld,llvm-objcopy,llvm-objdump,llvm-readelf,llvm-nm,llvm-ar}` |
+| Host GCC / Clang-23 / ISO tools | Available | `/usr/lib/llvm-23/bin/clang`, `/usr/bin/aarch64-linux-gnu-gcc`, `/usr/bin/grub-mkrescue`, `/usr/sbin/mkfs.vfat` |
+| OVMF (x86_64 UEFI) | Available | `/home/yoon/.local/simpleos-tools/root/usr/share/qemu/OVMF.fd`, `OVMF/OVMF_CODE_4M.fd` |
+| AAVMF (ARM64 UEFI) | Available | `/usr/share/AAVMF/AAVMF_CODE.fd` |
+| OpenSBI (RISC-V64) | Available | `/home/yoon/.local/simpleos-tools/root/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin` |
+| SeaBIOS | Available | `/home/yoon/.local/simpleos-tools/root/usr/share/seabios` |
+| Physical boards (KV260, StarFive VF2, UP2, Cosmos+, Arduino UNO Q) | Unavailable | Hardware-only items stay honestly `blocked` with explicit hardware blockers |
+
+## Live Inventory Snapshot (at baseline)
+
+- **In-scope Bugs:** `131` total — `53` `open`, `78` `verification_pending` (`17` already `closed` upstream in `ormastes/simple-os`)
+- **In-scope TODOs:** `34` total — `28` `open`, `3` `verification_pending`, `3` `blocked` (hardware)
+
+## Excluded Items (Non-SimpleOS / Non-QEMU / Other-OS Host)
+
+- **Excluded Bugs (4):** `freebsd_qemu_check_windows_host_prereq_2026-12-24` (Windows host prereq), `gui_web_2d_retained_metal_simd_wm_perf_evidence_gap_2026-07-06` (macOS Metal), `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` (macOS Vulkan), `wm_metal_glass_multi_receipt_opacity_2026-07-27` (macOS Metal).
+- **Excluded TODOs (15):** `1578`, `1579`, `1583`, `1604`, `1605`, `1606` (CUDA/Windows/UI theme), `474`, `481`–`486`, `491` (Linux container/Podman/Docker), `870` (non-Linux web renderer perf).
+
+## Execution Waves & Parallel Lanes
+
+| Wave | Phase | Lane | Scope | Status |
+|---|---|---|---|---|
+| 0 | Plan | `C0` | Baseline sync, upstream mirror, Carbon plan PR | in_progress |
+| 1 | Open-Drain | `O1-boot-arm-x86` | `examples/09_embedded/simple_os/arch/**` open bugs | pending |
+| 1 | Open-Drain | `O2-kernel-mm-sched-ipc` | `src/os/kernel/**` memory/sched/loader/IPC/syscall/IDT open bugs | pending |
+| 1 | Open-Drain | `O3-drivers-fs-services` | `src/os/drivers/**`, `src/os/kernel/fs/**`, `src/os/services/**`, `src/os/smf/**` open bugs | pending |
+| 1 | Open-Drain | `O4-apps-crypto-wm-lib` | `src/os/apps/**`, `src/os/tls13/**`, `src/os/port/**`, `src/lib/**`, compositor spec open bugs | pending |
+| 1 | Open-Drain | `O5-compiler-specs-toolchain` | `src/compiler/**`, `src/app/**`, `test/**` open bugs | pending |
+| 1 | Open-Drain | `O6-qemu-ci-fw-fpga` | `scripts/**`, `examples/09_embedded/fpga_riscv/**`, CI/doc open bugs | pending |
+| 2 | Open-Drain | `W2-todo-sync` | Single-writer `todo_db.sdn` open -> closed/VP/blocked drain | pending |
+| 3 | VP-Close | `V1-boot-x86` | x86_64/x86_32 boot/runtime/desktop/network VP bugs (QEMU+OVMF) | pending |
+| 3 | VP-Close | `V2-boot-arm-riscv` | ARM64/ARM32/RISC-V64/StarFive boot/runtime VP bugs (QEMU+AAVMF+OpenSBI) | pending |
+| 3 | VP-Close | `V3-kernel-sec-ipc-mm` | Kernel/security/IPC/VMM/scheduler/loader VP bugs | pending |
+| 3 | VP-Close | `V4-drivers-fs-apps-tls` | Drivers/FS/apps/TLS/SSHD/compositor/userlib VP bugs | pending |
+| 3 | VP-Close | `V5-compiler-linker-ci` | Compiler/backend/linker/CLI/CI/lib VP bugs | pending |
+| 3 | VP-Close | `V6-qemu-todo-verify` | Live QEMU & host verification of all VP/open-moved TODOs | pending |
+| 4 | Residual | `W4-residual` | Follow-up fixes for any failing VP checks | pending |
+| 5 | Closeout | `W5-final-sync` | Single-writer `todo_db.sdn` closure, all gates, final Carbon plan ledger | pending |
+
+## Mandatory Rules & Closure Gates
+
+- **Disjoint worktrees:** Every parallel lane runs in `/home/yoon/dev/simple-wt-sq-<lane>` on `work/rel100-sq-<lane>-20261226`.
+- **Single-writer DB rules:** Workers NEVER edit `doc/08_tracking/bug/bug_db.sdn` (frozen) or `doc/08_tracking/todo/todo_db.sdn` (coordinator writes from `/tmp/sq-receipts/<lane>.json`).
+- **Frozen source trailers:** Commits editing `src/os/**` require `Allow-Frozen-Legacy-Update: simple-os`; commits editing `examples/09_embedded/simple_os/**` require `Allow-Frozen-Legacy-Update: simple-os-examples`.
+- **CU-015 + Tracking v2 §9 closure:** Every `closed` bug requires `close_evidence reproducer=<path1>_spec.spl prevention=<path2>_spec.spl` (two distinct existing passing `_spec.spl` files) OR verified `bug_disposition=superseded` with 40-hex `ormastes/simple-os` blob URL, canonical `component_id` (18 families), `confidence=reviewed` (plus `root_owner_ref` & `review_ref` for `common`), `bug_acceptance`, valid passing `bug_acceptance_receipts` (zero `fail`), `bug_closure`, matching `.md` `Status: CLOSED (2026-12-26)`, and single resealed `.xxh3_*.csm` sidecar.
+- **Pre-merge checks:** `bug-db-shard.shs check`, `check-bug-status-consistency.shs`, `check-bug-records-not-truncated.shs`, `check-sdn-crc32-sealed.shs`, `check-bug-close-evidence.shs origin/release/1.0.0..HEAD`, `check-frozen-migrated-sources.shs --range origin/release/1.0.0..HEAD`, `direct-env-runtime-guard.shs --working`, plus `check-todo-db-ids.shs`, `check-tracking-db-unique-ids.shs`, `check-open-bug-todos.shs`, `check-todo-seal-sidecar-count.shs` on TODO PRs.
+- **Concurrent PR avoidance:** External open PRs `#21156` (loader/filesystem servers pipeline) and `#21159` (PS2 interrupt queue) were noted at wave start; avoid colliding on their edited files.
+
+## Open Bugs (53)
+
+| ID | Sev | Upstream | MD | Component | File |
+|---|---|---|---|---|---|
+| `arm64_mount_table_shows_old_data_2026-12-24` | P2 | open | no | `-` | `src/os/services/vfs/arm_fs_exec_vfs.spl` |
+| `arm64_user_stack_frames_never_given_back_2026-12-26` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `bound_u8_copy_unpacked_on_freestanding_and_wasm_2026-12-25` | P1 | - | yes | `compiler.mir` | `src/compiler/50.mir/mir_lowering_stmts.spl` |
+| `direct_spawn_stages_only_x86_64_elf_2026-12-24` | P2 | - | no | `-` | `src/os/kernel/loader/process_image.spl` |
+| `fat32_kernel_leaves_fsinfo_free_count_2026-12-25` | P3 | closed | no | `-` | `src/os/kernel/fs/fat32.spl` |
+| `host_compositor_entry_spec_eleven_failures_2026-12-24` | P2 | - | no | `-` | `test/01_unit/os/compositor/host_compositor_entry_spec.spl` |
+| `hosted_syscall_specs_stop_at_missing_externs_2026-12-24` | P3 | - | no | `-` | `test/01_unit/os/kernel/ipc/syscall_exec_spec.spl` |
+| `hosted_wm_glyph_oracle_uncalibratable_2026-08-01` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-linux-hosted-wm-live-window-evidence.shs` |
+| `native_module_initializers_sorted_by_name_2026-12-23` | P1 | - | no | `-` | `src/compiler/70.backend/backend/simpleos_native_guards.spl` |
+| `nvme_notify_wait_without_limit_2026-12-24` | P2 | open | no | `-` | `src/os/drivers/nvme/nvme_queue_notify.spl` |
+| `nvme_one_start_number_for_all_controllers_2026-12-24` | P2 | open | no | `-` | `src/os/drivers/nvme/nvme_queue.spl` |
+| `nvme_unstopped_controller_keeps_bus_mastering_2026-12-24` | P2 | open | no | `-` | `src/os/drivers/nvme/_NvmeDriver/driver_operations.spl` |
+| `refused_spawn_ignored_by_remaining_callers_2026-12-22` | P3 | - | yes | `runtime` | `src/os/port/build_tools/simple_make.spl` |
+| `rv32_exec_core_no_external_debug_ports_2026-07-22` | P3 | - | yes | `platform.fpga` | `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd` |
+| `secrets_outside_the_reserved_tree_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/types/capability_types.spl` |
+| `simpleos_arm64_image_load_leaves_old_bytes_2026-12-24` | P1 | closed | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `simpleos_dispatchers_miss_calls_the_libc_makes_2026-12-24` | P3 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_dma_clear_stays_in_cache_arm64_riscv_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/memory/memory_dma_syscall_owner.spl` |
+| `simpleos_enum_variants_without_payload_use_heap_2026-12-25` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `simpleos_file_calls_need_right_to_every_file_2026-12-25` | P3 | open | no | `-` | `src/os/kernel/ipc/syscall.spl` |
+| `simpleos_green_carrier_probe_has_no_page_table_2026-12-24` | P3 | open | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/green_carrier_probe_entry.spl` |
+| `simpleos_hal_specs_crash_on_hosted_seed_2026-12-24` | P3 | - | no | `-` | `test/01_unit/os/kernel/arch/x86_64_hal_spec.spl` |
+| `simpleos_in_kernel_vfs_over_ipc_gets_efault_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/ipc/syscall_ipc.spl` |
+| `simpleos_qemu_wm_retained_perf_capture_2026-12-24` | P2 | - | yes | `app_lib.ui` | `test/03_system/ui/simpleos_qemu_wm_quality_perf_spec.spl` |
+| `simpleos_riscv64_user_mode_parts_missing_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/arch/riscv64/boot.spl` |
+| `simpleos_segment_mapper_leaks_frame_when_map_fails_2026-12-24` | P3 | - | no | `-` | `src/os/kernel/loader/segment_mapper.spl` |
+| `simpleos_shared_objects_of_ended_program_stay_2026-12-25` | P2 | open | no | `-` | `src/os/kernel/ipc/shared_dataset.spl` |
+| `simpleos_ssp_codegen_feature_lag_2026-06-28` | P2 | - | yes | `toolchain.cli` | `src/app/compile/native.spl` |
+| `simpleos_terminal_answers_are_fixed_text_2026-12-24` | P3 | open | no | `-` | `src/os/apps/terminal/terminal.spl` |
+| `simpleos_tls_server_sends_no_alerts_2026-12-24` | P3 | open | no | `-` | `src/os/tls13/server.spl` |
+| `simpleos_toolchain_deployment_desktop_boot_blockers_2026-08-14` | P2 | - | yes | `compiler.mir` | `scripts/os/simpleos-native-build.shs` |
+| `simpleos_user_task_without_page_table_can_fork_2026-12-24` | P2 | - | no | `-` | `src/os/kernel/scheduler/scheduler_exec.spl` |
+| `simpleos_wm_lane_not_board_runnable_2026-08-08` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-simpleos-x86-64-wm-render-event-evidence.shs` |
+| `simpleos_x86_32_text_join_compare_length_not_linked_2026-12-25` | P2 | - | no | `simpleos` | `examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c` |
+| `simpleos_x86_32_userlib_syscall_missing_2026-12-24` | P2 | - | no | `simpleos` | `src/os/userlib/syscall_raw.spl` |
+| `simpleos_x86_64_boot_runtime_lacks_array_calls_2026-12-25` | P2 | - | no | `simpleos.kernel` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_x86_64_fault_of_unwaited_program_stops_kernel_2026-12-24` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_x86_64_fork_shares_page_tables_uncounted_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/memory/vmm_address_space.spl` |
+| `simpleos_x86_64_hardware_interrupts_not_delivered_2026-12-24` | P2 | - | no | `-` | `src/os/kernel/interrupts/idt.spl` |
+| `simpleos_x86_64_ring3_loader_installs_no_exit_token_2026-12-24` | P3 | - | no | `-` | `src/os/kernel/loader/x86_64_fs_exec_ring3.spl` |
+| `simpleos_x86_64_server_rollback_task_not_collected_2026-12-24` | P3 | open | no | `-` | `src/os/kernel/loader/x86_64_server_scheduler_bridge.spl` |
+| `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24` | P1 | open | no | `-` | `src/os/kernel/abi/syscall_shim_state.spl` |
+| `smf_dynlib_patches_aarch64_code_with_x86_relocations_2026-12-25` | P2 | - | no | `os.smf` | `src/os/smf/smf_dynlib.spl` |
+| `smf_object_image_library_not_loadable_by_dynsmf_2026-12-24` | P2 | - | yes | `os.smf` | `src/os/smf/smf_dynlib.spl` |
+| `smux_request_question_mark_passes_decode_error_2026-12-25` | P2 | - | no | `-` | `src/os/apps/smux/runtime_control_request_v1.spl` |
+| `sosix_qemu_matrix_remaining_owners_2026-08-14` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-sosix-qemu-matrix.shs` |
+| `specs_question_dot_on_result_2026-12-23` | P3 | - | yes | `-` | `test/02_integration/os/hosted/browser_profile_store_spec.spl` |
+| `squashed_snapshot_e274cd33719_gutted_81_files_2026-09-07` | P3 | - | yes | `infrastructure` | `doc/08_tracking/bug/squashed_snapshot_e274cd33719_gutted_81_files_2026-09-07.md` |
+| `starfive_nvme_storage_spec_identify_live_case_red_2026-12-26` | P3 | - | no | `os.drivers` | `test/03_system/os/starfive/starfive_visionfive2_simpleos_spec.spl` |
+| `theme_snapshot_catalog_review_hard_stop_2026-07-27` | P3 | - | yes | `app_lib.ui` | `src/lib/common/ui/theme_package_wire.spl` |
+| `unit_spec_hangs_42_excluded_2026-08-27` | P3 | - | yes | `testing.test_runner` | `doc/08_tracking/bug/unit_spec_hangs_42_excluded_2026-08-27.md` |
+| `up_squared_kernel_has_no_clock_2026-12-24` | P2 | open | no | `-` | `src/os/kernel/arch/x86_64/up_squared/nvme_storage.spl` |
+| `x86_64_scheduler_specs_take_arm64_branches_on_arm64_host_2026-12-25` | P3 | - | no | `testing` | `test/01_unit/os/kernel/scheduler/scheduler_spec.spl` |
+
+## Verification-Pending Bugs (78)
+
+| ID | Sev | Upstream | MD | Component | File |
+|---|---|---|---|---|---|
+| `aes_gcm_encrypt_length_unchecked_and_rewound_hardening_2026-11-13` | P2 | - | yes | `core_lib.crypto` | `doc/08_tracking/bug/aes_gcm_encrypt_length_unchecked_and_rewound_hardening_2026-11-13.md` |
+| `arm32_u64_list_read_decodes_plain_index_2026-12-26` | P2 | - | no | `-` | `src/os/kernel/arch/arm32/runtime_array_shims.spl` |
+| `arm64_u32_list_write_refuses_negative_index_2026-12-26` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `backend_tool_failures_drop_exit_code_2026-12-23` | P3 | - | yes | `compiler.backend` | `src/compiler/70.backend/backend/baremetal_native_link.spl` |
+| `boot_web_server_serves_hidden_files_2026-12-26` | P1 | closed | no | `-` | `src/os/kernel/boot/http_baremetal.spl` |
+| `desktop_hides_missing_disk_2026-12-24` | P1 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl` |
+| `freestanding_text_local_recompare_flips_material_admission_2026-08-10` | P2 | - | yes | `-` | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl` |
+| `hosted_wm_runtime_dso_unadmitted_security_evidence_2026-07-29` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-linux-hosted-wm-live-window-evidence.shs` |
+| `kv260_rv32_fabric_uart_not_routed_golden_is_sim_2026-07-25` | P2 | - | yes | `platform.riscv64` | `scripts/fpga/soak_rv32_board.shs` |
+| `llvm_import_path_mangling_os_prefix_mismatch_2026-06-15` | P1 | - | yes | `toolchain.bootstrap_seed` | `src/compiler_rust/compiler/src/pipeline/native_project/imports.rs` |
+| `native_tuple_spill_clobber_across_call_2026-07-19` | P2 | - | yes | `compiler.backend` | `src/lib/nogc_sync_mut/sffi/spl_fonts.spl` |
+| `nvme_admin_answer_status_ignored_2026-12-24` | P1 | verification_pending | no | `-` | `src/os/drivers/nvme/_NvmeDriver/driver_operations.spl` |
+| `nvme_dead_controller_is_asked_again_2026-12-25` | P1 | - | no | `-` | `src/os/drivers/nvme/_NvmeDriver/driver_operations.spl` |
+| `nvme_dma_answer_read_from_list_object_2026-12-25` | P2 | - | no | `-` | `src/os/drivers/dma/dma_answer_cell.spl` |
+| `nvme_gen_spec_exceeds_runner_budget_after_rescoring_2026-09-01` | P3 | - | yes | `testing.test_runner` | `doc/08_tracking/bug/nvme_gen_spec_exceeds_runner_budget_after_rescoring_2026-09-01.md` |
+| `nvme_rv32_firmware_build_timeout_2026-07-05` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-nvme-rv32-minimal-live.shs` |
+| `seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28` | P1 | - | yes | `toolchain.bootstrap_seed` | `src/os/kernel/loader/byte_utils.spl` |
+| `self_hosted_simpleos_target_native_build_crash_2026-07-11` | P1 | - | yes | `toolchain.cli` | `src/app/cli/native_build_main.spl` |
+| `service_state_visible_in_desktop_view_2026-12-26` | P2 | closed | no | `-` | `src/os/kernel/types/capability_types.spl` |
+| `sfnt_fvar_option_match_nil_baremetal_2026-08-04` | P2 | - | yes | `core_lib` | `src/lib/common/encoding/sfnt.spl` |
+| `shim_init_keepalive_function_ptr_cast_breaks_interpreter_2026-08-06` | P2 | - | yes | `simpleos.kernel` | `src/os/kernel/abi/syscall_shim.spl` |
+| `simpleos_arm64_code_at_counts_bytes_2026-12-24` | P2 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `simpleos_arm64_user_range_check_always_refuses_2026-12-23` | P2 | closed | no | `-` | `src/os/kernel/memory/user_copy.spl` |
+| `simpleos_arm_array_bounds_checks_2026-12-24` | P1 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `simpleos_arm_riscv_kernel_builds_accept_failed_boot_source_2026-12-24` | P3 | - | no | `infrastructure.ci` | `scripts/os/build-simpleos-aarch64-components-kernel.shs` |
+| `simpleos_ci_stage2_matrix_refused_whole_program_2026-12-22` | P1 | - | yes | `-` | `scripts/bootstrap/phase-c-backend-commands.shs` |
+| `simpleos_descriptor_ignores_access_mode_2026-12-25` | P1 | closed | no | `-` | `src/os/kernel/ipc/syscall_file.spl` |
+| `simpleos_direct_lfb_blend_span_qemu_gate_2026-08-12` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` |
+| `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25` | P1 | - | no | `-` | `src/os/kernel/scheduler/_Scheduler/scheduler_priority_exec.spl` |
+| `simpleos_fat32_dir_entry_layout_collision_2026-12-24` | P1 | - | no | `-` | `src/os/services/fat32/shared_fat32_driver.spl` |
+| `simpleos_limine_framebuffer_check_missing_and_truncates_pitch_2026-12-25` | P2 | - | no | `-` | `src/os/kernel/boot/ports.spl` |
+| `simpleos_mmap_and_brk_calls_do_not_keep_the_area_list_2026-12-25` | P2 | closed | no | `-` | `src/os/kernel/memory/vmm_vma.spl` |
+| `simpleos_one_program_can_take_every_open_file_2026-12-24` | P2 | closed | no | `-` | `src/os/kernel/fd_table.spl` |
+| `simpleos_open_ignores_truncate_2026-12-25` | P2 | closed | no | `-` | `src/os/kernel/ipc/syscall_file.spl` |
+| `simpleos_open_needs_right_to_every_file_2026-12-25` | P2 | closed | no | `-` | `src/os/kernel/ipc/syscall.spl` |
+| `simpleos_program_reads_uncleared_frames_2026-12-24` | P1 | closed | no | `-` | `src/os/kernel/loader/segment_mapper.spl` |
+| `simpleos_ps2_key_lost_while_pointer_moves_2026-12-25` | P1 | - | no | `-` | `src/os/compositor/compositor.spl` |
+| `simpleos_refuse_oversize_program_2026-12-24` | P1 | - | no | `-` | `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c` |
+| `simpleos_release_desktop_calls_stubs_that_answer_zero_2026-12-24` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_riscv64_boot_files_lack_four_more_functions_2026-12-24` | P2 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/riscv64/boot/baremetal_stubs.c` |
+| `simpleos_riscv64_boot_files_lack_functions_2026-12-24` | P2 | closed | no | `-` | `examples/09_embedded/simple_os/arch/riscv64/boot/baremetal_stubs.c` |
+| `simpleos_riscv64_boot_files_lack_text_functions_2026-12-24` | P1 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/riscv64/boot/rv64_llvm_text.inc.h` |
+| `simpleos_server_program_does_not_build_2026-12-24` | P1 | open | no | `-` | `src/os/tls13/server_types.spl` |
+| `simpleos_sftp_create_modes_writable_by_all_2026-12-25` | P1 | - | no | `-` | `src/os/apps/sshd/ssh_sftp_namespace_v3.spl` |
+| `simpleos_shared_objects_give_creator_no_right_2026-12-25` | P2 | closed | no | `-` | `src/os/kernel/ipc/syscall.spl` |
+| `simpleos_signal_senders_disagree_on_unknown_signals_2026-12-24` | P2 | closed | no | `-` | `src/os/posix/signal_compat.spl` |
+| `simpleos_simple_web_decode_string_fault_storm_2026-07-12` | P2 | - | yes | `app_lib.ui` | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl` |
+| `simpleos_simplebox_len_unsigned_div_2026-12-24` | P1 | - | no | `-` | `src/os/tools/simplebox/simplebox_fs_applets.spl` |
+| `simpleos_slice_copy_arch_2026-12-25` | P1 | - | no | `-` | `src/os/kernel/arch/arm64/text_runtime_shims.spl` |
+| `simpleos_sshd_wipe_secrets_and_revoke_abort_2026-12-25` | P2 | - | no | `-` | `src/os/apps/sshd/ssh_cipher_live.spl` |
+| `simpleos_stage3_native_ast_mode_cache_segfault_2026-08-20` | P3 | - | yes | `compiler.driver` | `doc/08_tracking/bug/simpleos_stage3_native_ast_mode_cache_segfault_2026-08-20.md` |
+| `simpleos_sys_secret_broad_grants_2026-12-25` | P1 | - | no | `-` | `src/os/kernel/types/capability_types.spl` |
+| `simpleos_text_reads_large_index_2026-12-24` | P1 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/primitives.c` |
+| `simpleos_tls_key_bytes_on_serial_log_2026-12-25` | P2 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_tls_session_hands_over_zeros_2026-12-24` | P1 | closed | no | `-` | `src/os/tls13/application_record_session_v1.spl` |
+| `simpleos_userlib_call_addresses_2026-12-25` | P2 | - | no | `-` | `src/os/userlib/call_memory.spl` |
+| `simpleos_x64_ssh_live_banner_exchange_timeout_2026-06-29` | P2 | - | yes | `testing` | `test/03_system/os/ssh_live_login_in_qemu_spec.spl` |
+| `simpleos_x86_32_wm_host_seam_runtime_missing_2026-12-23` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_32/wm_host_seam_entry.spl` |
+| `simpleos_x86_64_any_program_can_end_any_other_2026-12-25` | P1 | - | no | `-` | `src/os/kernel/ipc/syscall_proc_ext.spl` |
+| `simpleos_x86_64_block_copies_2026-12-25` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_x86_64_ended_program_keeps_pages_and_devices_2026-12-25` | P1 | - | no | `-` | `src/os/kernel/scheduler/scheduler_task_mgmt.spl` |
+| `simpleos_x86_64_exec_empties_memory_record_2026-12-25` | P2 | - | no | `-` | `src/os/kernel/ipc/syscall_process.spl` |
+| `simpleos_x86_64_link_leaves_out_boot_files_2026-12-24` | P1 | - | no | `-` | `src/compiler/70.backend/backend/simpleos_native_linkers.spl` |
+| `simpleos_x86_64_mmap_call_maps_into_kernel_table_2026-12-24` | P1 | verification_pending | no | `-` | `src/os/kernel/ipc/syscall_memory.spl` |
+| `simpleos_x86_64_nvme_start_depends_on_heap_layout_2026-12-23` | P1 | - | no | `-` | `src/os/drivers/nvme/_NvmeDriver/dma_allocation.spl` |
+| `simpleos_x86_64_packed_byte_arrays_read_as_words_2026-12-24` | P1 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23` | P1 | - | no | `-` | `src/compiler/70.backend/backend/simpleos_native_linkers.spl` |
+| `simpleos_x86_64_server_start_missing_methods_2026-12-24` | P1 | closed | no | `-` | `src/os/kernel/loader/x86_64_server_scheduler_bridge.spl` |
+| `sosix_stage2_blocked_by_runtime_wide_int_merge_2026-08-11` | P3 | - | yes | `runtime.memory` | `doc/08_tracking/bug/sosix_stage2_blocked_by_runtime_wide_int_merge_2026-08-11.md` |
+| `starfive_check_deployed_simple_segv_2026-08-15` | P1 | - | yes | `compiler.driver` | `src/lib/nogc_async_mut/fs_driver/ramfs.spl` |
+| `starfive_clock_runs_at_wrong_rate_2026-12-24` | P2 | verification_pending | no | `-` | `src/os/kernel/arch/riscv64/boot/freestanding_runtime.c` |
+| `starfive_dtb_policy_rv64_object_link_2026-08-20` | P3 | - | yes | `compiler.backend` | `doc/08_tracking/bug/starfive_dtb_policy_rv64_object_link_2026-08-20.md` |
+| `syscall_spm_imports_four_names_that_vmm_does_not_export_2026-12-24` | P2 | - | no | `os.kernel` | `src/os/kernel/ipc/syscall_spm.spl` |
+| `vulkan_icd_virtio_and_gpu_probe_report_no_real_device_enumeration_2026-08-11` | P2 | - | yes | `platform` | `src/lib/nogc_async_mut/gpu/vulkan_icd_virtio.spl` |
+| `web_server_key_visible_in_desktop_view_2026-12-26` | P2 | closed | no | `-` | `src/os/kernel/types/capability_types.spl` |
+| `wm_glass_qemu_evidence_contract_p1_2026-07-27` | P2 | - | yes | `infrastructure.ci` | `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` |
+| `x86_64_boot_network_checks_frame_lengths_2026-12-26` | P1 | verification_pending | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+| `x86_64_c_boot_drivers_unordered_device_memory_2026-12-24` | P2 | - | no | `-` | `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c` |
+
+## In-Scope TODOs (34)
+
+| ID | Status | Priority | Issue | Component | Description |
+|---|---|---|---|---|---|
+| `184` | blocked | P2 | `-` | `platform` | POSTPONED until an Arduino UNO Q and debug access are available: run supplementary QRB2210 AArch64 and STM32U585 build/UART checks without c |
+| `185` | blocked | P0 | `-` | `platform` | POSTPONED until identified Cosmos+ hardware and lab fixtures are available: execute and retain BT-001 through BT-006. The 2026-07-29 host au |
+| `1197` | blocked | P3 | `rv32_exec_core_no_external_debug_ports_2026-07-22` | `platform` | [host: ghdl-openocd-kv260] verify external debug ports of the RV32 exec core with GHDL, OpenOCD and a KV260 |
+| `187` | open | P3 | `-` | `runtime.abi_sffi` | SOSIX runtime unification — blocked rows (resume conditions) |
+| `188` | open | P3 | `-` | `app_lib.ui` | (sosix F1) land the GPU G1 proxy storage slice on a host with a real GPU and a deployed pure-Simple binary; resume via doc/03_plan/agent_tas |
+| `191` | open | P3 | `-` | `testing.test_runner` | (sosix startup-ab) re-run check-startup-size-performance-audit.shs on a host where its Simple probe rows do not exit 127, and diff against d |
+| `302` | open | P2 | `-` | `app_lib.ui` | BLOCKED ON BOOTSTRAP. The freestanding `ud2` / |
+| `319` | open | P1 | `-` | `toolchain.cli` | After Linux bootstrap succeeds, run canonical FreeBSD QEMU --full and verify the admitted Phase-2 compiler, interpreter, and loader binaries |
+| `585` | open | P2 | `-` | `jit.cranelift` | BLOCKED: rt_jit_* exists only in the Rust seed. The pure-Simple binary needs the same externs plus a non-JIT fallback for W^X baremetal targ |
+| `735` | open | P2 | `-` | `compiler.backend` | Cross-compile and execute the release performance matrix on supported macOS FreeBSD Windows Linux ARM RISC-V and 32-bit SimpleOS and board t |
+| `794` | open | P2 | `-` | `runtime` | (cross-platform-release-matrix) Qualify Linux, Windows MSVC/GNU, macOS, BSD, SimpleOS, and baremetal/noalloc watchdog/process capabilities a |
+| `895` | open | P2 | `sffi_authority_census_ambient_call_gap_2026-08-24` | `compiler.driver` | SFFI authority census: drive sffi_hir_call_rows over the whole resolved tree (CLI/driver entry) and make interpreter, JIT, native, dynload a |
+| `961` | open | P1 | `-` | `platform.freebsd` | Qualify FreeBSD QEMU release maintenance matrix |
+| `1159` | open | P2 | `simpleos_ssp_codegen_feature_lag_2026-06-28` | `compiler.backend` | [host: qemu-x86_64-ovmf] run pie_ssp_relro_preset_spec in a QEMU guest and land Cranelift SSP codegen; linkage script no longer needs /usr/b |
+| `1160` | open | P2 | `simpleos_toolchain_deployment_desktop_boot_blockers_2026-08-14` | `simpleos` | [host: qemu-x86_64-ovmf] produce Stage 4 and QEMU desktop boot receipts; gate currently reports blocked:simple-bin-not-set |
+| `1162` | open | P2 | `sosix_qemu_matrix_remaining_owners_2026-08-14` | `platform.sosix` | [host: qemu-x86_64-ovmf] run the SOSIX QEMU matrix rows (24 blocked) on a QEMU-capable host; shared-owners gate repaired (PR #16051), rv64 c |
+| `1190` | open | P3 | `boot_layout_a9_board_blocked_2026-09-19` | `linker` | [host: qemu-aarch64-or-a9-board] verify the A9 boot layout with qemu-system-aarch64 (AAVMF present) or the board |
+| `1194` | open | P2 | `simpleos_wm_lane_not_board_runnable_2026-08-08` | `simpleos.gui` | [host: board] run the WM lane on a physical board with a built kernel ELF (kv260 vacuous-exit defect already fixed) |
+| `1198` | open | P3 | `starfive_dtb_policy_rv64_object_link_2026-08-20` | `compiler.backend` | [host: starfive-board] prove compiler admission of the RV64 policy object and a StarFive board run (verification-pending; PR #16033) |
+| `1215` | open | P2 | `stage2_interpreter_rt_process_run_unbound_2026-12-12` | `simpleos` | Run both RV64 OpenSBI guest boot SPipe cases with the self-hosted runner and record compiler revision and two passing cases covering four se |
+| `1243` | open | P2 | `simpleos_toolchain_deployment_desktop_boot_blockers_2026-08-14` | `simpleos` | BG5+-External: qualify SimpleOS baremetal guest toolchain deployment and QEMU x86_64 desktop boot (R1-R6 guest blockers) |
+| `1244` | open | P2 | `-` | `compiler.mir` | Integer division and modulo by zero are unchecked on non-hosted MIR lowering. Split from todo 1099 (hosted scope verified natively 2026-12-1 |
+| `1260` | open | P3 | `lib_specs_import_133_modules_that_do_not_exist_2026-08-04` | `core_lib` | Resolve 9 missing import sets including CUDA layout proof fields and safe file-backed block creation and restore the Postgres worker config  |
+| `1276` | open | P3 | `ora_batch_aa_pre_existing_red_specs_2026-08-26` | `app_lib.ui` | Verify production host and SimpleOS WM rendering with physical resize and scale events, Unicode glyph output and correlated capture evidence |
+| `1339` | open | P2 | `hosted_wm_glyph_oracle_uncalibratable_2026-08-01` | `infrastructure.ci` | On Linux X11 with Xvfb, xdotool, ImageMagick, clang and a self-hosted builder, capture the live hosted WM glyph region. Derive the oracle ha |
+| `1363` | open | P2 | `nil_return_non_optional_deferred_2026-10-31` | `compiler.semantic` | Verify SSpec profile, architecture and compiler version fallbacks on the deployed CLI. Verify SSpec absent and empty environment conditions  |
+| `1402` | open | P3 | `squashed_snapshot_e274cd33719_gutted_81_files_2026-09-07` | `simpleos` | Resolve the three compositor snapshot decisions and reproduce NVMe firmware test_fw.spl failures on the bare-metal target. Reconcile against |
+| `1444` | open | P3 | `verification_layer_orphans_and_dangling_refs_2026-08-02` | `infrastructure.ci` | Resolve the 30 findings by owner in doc/10_metrics/tracking/dangling_reference_census.md and verify pkg inspect on SimpleOS, legacy socket a |
+| `1458` | open | P2 | `fn_self_mutation_migration_2026-12-14` | `compiler.semantic` | fn-self ruling 2026-12-14: migrate the 97 plain-fn struct self stores in src/lib (50) and src/os (47) to me methods or copy-and-return (W-FN |
+| `1467` | open | P2 | `specs_assert_against_nonexistent_product_paths_2026-08-10` | `infrastructure.ci` | Resolve the remaining integration path audit findings. Verify launcher deployment and Rust and RISC-V artifacts with their producers. Run co |
+| `1471` | open | P2 | `specs_assert_against_nonexistent_product_paths_2026-08-10` | `infrastructure.ci` | Complete the Evidence Showcase traceability chain for 21 feature and 10 nonfunctional requirements. Verify still captures and the live QEMU  |
+| `1246` | verification_pending | P2 | `specs_assert_against_nonexistent_product_paths_2026-08-10` | `simpleos.kernel` | Boot the x86 register wrappers under QEMU. Exercise x86_64 page-table switching and invalidation and verify the x86_32 unavailable path agai |
+| `1367` | verification_pending | P3 | `optional_scalar_unwrap_returns_box_address_baremetal_2026-08-31` | `compiler.backend` | Correct baremetal Cranelift optional scalar unwrap so the result is the payload rather than a box address. Exercise present and absent PCI t |
+| `1397` | verification_pending | P3 | `simpleos_stage3_native_ast_mode_cache_segfault_2026-08-20` | `compiler.driver` | Replay Stage 3 native AST parsing of multiple files in one invocation. Compare parser state with isolated parses and record exit status and  |

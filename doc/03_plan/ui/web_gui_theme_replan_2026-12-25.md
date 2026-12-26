@@ -6,26 +6,28 @@ on AMD Radeon 8060S + `llvmpipe`), checked against `origin/release/1.0.0` throug
 The handovers stay the reference for each lane's commit details; `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md` is the
 companion Carbon wave/lane execution plan.
 
-## The unlanded Windows worktrees are still not on GitHub
+## Do items 1 (`todo:1604`) and 2 (`todo:1605`) need Windows? No — only file custody is on the old disk
 
-None of the 28 `work/*` branches named in the web handover is on a remote of `simple`, `simple-browser` or `simple-os`, and the 71
-theme/renderer commits named across the two handovers are still only on the old Windows host (`C:/dev/wt-*`, `handover-20261225`, and
-`C:/dev/keep`). Once transferred, Waves 2–4 build/GUI/Vulkan verification runs on this Linux Ubuntu 26.04.1 LTS GUI environment with
-RADV Vulkan (`todo:1604`..`1605`); only actual on-screen Windows theme/WM sign-off by the user stays on Windows (`todo:1607`):
+Items 1 and 2 **do not require Windows to build, run, or GUI/Vulkan-verify**. 100% of Waves 2–4 compilation, browser checks, GNOME
+Wayland/XWayland desktop WM checks, software `llvmpipe`, and hardware RADV Vulkan (`AMD Radeon 8060S`) verification runs on this Linux
+host. Windows appeared in items 1 and 2 solely because the 26 valid `work/*` branches (`C:/dev/wt-*`) and the 71-commit
+`handover-20261225` bundle were never pushed before switching hosts. Only `todo:1607` (user visual sign-off on a physical Windows
+monitor) actually requires Windows:
 
-1. Transfer and verify the 26 valid `work/*` branches from `C:/dev/wt-*` across `simple`, `simple-browser` and `simple-os` in the Linux
-   Ubuntu GUI + Vulkan environment (`todo:1604`, `host_os=linux`, `backend=vulkan`).
-2. Transfer `handover-20261225` (git bundle, WIP patches, score sheets, forward-port ledger) and `C:/dev/keep` notes out-of-band and
-   execute Wave 4 theme/renderer/WM verification in the Linux Ubuntu GUI + Vulkan environment; never push or describe
-   `handover-20261225/private` or corpus archives in public (`todo:1605`, `host_os=linux`, `backend=vulkan`).
-3. Record non-screen owner answers (`private/` publication, SimpleOS knobs/allowlist, Top-100 manifest, block-end release), close
-   `web_wm_entry_native_build_fails_2026-12-25` once an admitted Phase-4 Linux compiler RC is published, and finish the Fable re-check of
-   the remaining 27/30 Opus web/GUI PRs (`todo:1606`).
-4. Run actual on-screen Windows theme & WM visual checks by the user on a physical Windows display: 4-theme look (`liquid_light`,
-   `liquid_dark` white switch knob `7b104ec79f8ce`, `glass_light`, `glass_dark`), interactive/fullscreen (`f11`/`page`) Windows host WM,
-   and real-display presentation sign-off (`todo:1607`, `host_os=windows`).
-
-Do not rewrite those lanes from handover prose; most are large and partially verified.
+- **Path A (Recommended if the old disk/PC is reachable, even read-only):** Copy/push once via `git push`, `git bundle`, USB, SCP/SMB,
+  or a read-only Linux NTFS mount (keeping `handover-20261225/private` and corpus archives out of git), then run 100% of Waves 2–4 on
+  Linux (`todo:1604`, `todo:1605`).
+- **Path B0 (Runnable on Linux TODAY, zero Windows disk needed):** Execute `W5-2a` (Fable re-audit of the remaining 27/30 Opus web/GUI
+  PRs on GitHub), `W1-L` (unrun PR `#20577` Step-1 theme/parity/ancestry/Electron specs, live RADV Vulkan + GNOME Wayland/XWayland window
+  checks, live Firefox 4-theme `#21137` WM verification, and in-tree `todo:1600` / `todo:1594`), and `W5-2b` (post-P4 Linux native build
+  closure of `web_wm_entry_native_build_fails_2026-12-25`).
+- **Path B1 (Clean-room Linux re-implementation — ONLY if the old disk is permanently unavailable and the owner explicitly approves):**
+  Re-implement on Linux in three prioritized tiers (`Tier B1-1` localized `session.spl`/painter/`draw_ir_adv.spl` fixes -> `Tier B1-2`
+  JS session isolation, DOM observers, single-owner UI session, WM restore/arrange -> `Tier B1-3` unified WAAPI+CSS animation, Caret,
+  CPU+RADV Vulkan renderer, Glass, Linux/SimpleOS WM). Do not rewrite blindly from prose without owner Path B1 approval.
+- **Only genuinely Windows-only check (`todo:1607`, non-blocking to Linux Waves 2–5):** User on-screen Windows visual sign-off of the 4
+  themes (`liquid_light`, `liquid_dark` white switch knob `7b104ec79f8ce`, `glass_light`, `glass_dark`) and fullscreen (`f11`/`page`)
+  Windows desktop host WM.
 
 ## Done on `release/1.0.0` (2026-12-25 to 2026-12-26)
 
@@ -43,18 +45,21 @@ Do not rewrite those lanes from handover prose; most are large and partially ver
 | Hosted WM timing & SimpleOS theme-switch heap prerequisites | Merged in **#21004** (`01ec75f881`, retained WM frame-timing extraction) and **#21076** (`484d656262`, drop kept style sheets on theme change, port of `simple-os#337`). |
 | `simple-browser` `subresource-pump-end` | Green on `simple-browser` `main` `00b7629` (`browser_shell_page_interaction` 4/4, `browser_navigation_bookmark` 11/11, `browser_subresource_pump` 8/8). Diff `76617a4537d` against `main` once pushed before landing or retiring it. |
 
-## Ready on Linux right now
+## Ready on Linux right now (Path B0 — no Windows disk required)
 
-All three local items from 2026-12-25 (shared WM server multiplexing, `backend_entry_web.spl` native build, and four-theme WM shell
-adapter styling) plus POSIX/Linux/Darwin `_SIMPLE_STACK_SET` parity have landed. Immediately actionable work before the Windows bundle arrives:
+1. **Fable re-audit (`W5-2a`):** Audit the remaining 27/30 older Opus-reviewed web/GUI PRs already merged on GitHub (`#18658`, `#18470`,
+   `#18629` cleared).
+2. **Step-1 & live Linux GUI/Vulkan verification (`W1-L`):** Run the four unrun PR `#20577` final-head suites
+   (`simple_gui_liquid_theme_rendering_spec.spl`, `draw_ir_v2_v3_pixel_parity_spec.spl`,
+   `draw_ir_web_renderer_event_ancestry_spec.spl`, `electron_app_run_test.js`), RADV Vulkan + GNOME Wayland/XWayland window checks
+   (`backend_vulkan_device_glass_blur_spec.spl`, `check-gui-vulkan-window.shs`, `linux_hosted_wm_live_window_spec.spl`), live Firefox +
+   native `backend_entry_web` (`#21009`) 4-theme `#21137` WM verification, and in-tree items `todo:1600` / `todo:1594`.
+3. **Post-Phase-4 Linux closure (`W5-2b` / `todo:1606`):** Compile `src/app/ui/backend_entry_web.spl` with the admitted Linux Phase-4
+   self-hosted compiler (`wt-rel100-bootstrap` or published Phase-4 GH RC) to close `web_wm_entry_native_build_fails_2026-12-25`.
+4. **Waves 2–4 unlock:** Choose **Path A** (one-time branch/bundle transfer from old disk -> 100% Linux execution) or owner-approved
+   **Path B1** (clean-room Linux re-implementation) per `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.
 
-1. Close `web_wm_entry_native_build_fails_2026-12-25` from `verification` to `closed` as soon as an admitted Phase-4 self-hosted Linux
-   compiler (`wt-rel100-bootstrap` or published Phase-4 GH RC) compiles `src/app/ui/backend_entry_web.spl` (`todo:1606`).
-2. Transfer the branches/bundle and run Waves 2–4 in the Linux Ubuntu GUI + Vulkan environment (`todo:1604`..`1605`), complete
-   non-screen decisions & Phase-4/Fable items (`todo:1606`), and leave Windows physical-screen theme/WM visual checks to the user on
-   Windows (`todo:1607`) per `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.
-
-## Order once the branches arrive
+## Order once Waves 2–4 start on Linux (Path A or Path B1)
 
 1. **Web (Waves 2–3):** session isolation (`b90283caa0c`), window restore (`822124d909c`), single web painter (`5c1042c0fac` /
    `45c352508ff`), UI single owner (`e321d344f8e`), UI keyed changelog (`dbe6e514b5c`), JS object/array methods (`a682bb91721`), DOM
