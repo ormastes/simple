@@ -542,7 +542,7 @@ impl RenderBackend for SoftwareBackend:
                 if alpha_end > clip_y_end:
                     alpha_end = clip_y_end
             if effect_engine_override_code() == 0 and not mask_active and self.native_simd_spans and native_pixel_rows_enabled():
-                # The x clip _clip_span applies to every row, done once.
+                # The x clip _clip_span_start/_end apply to every row, done once.
                 if w <= 0 or alpha_end <= alpha_row:
                     return
                 var blend_x = if x > 0: x else: 0
@@ -1729,7 +1729,7 @@ impl SoftwareBackend:
 # The compiler silently drops mutations when `self` or `self.field` is passed
 # to a free function. All helpers that write into `self.buf` or
 # `self.dirty_tiles` are therefore `me` methods so that writes persist.
-# Read-only helpers (_clip_span, _sw_mask_blocks, _sw_isqrt) remain free
+# Read-only helpers (_clip_span_start, _clip_span_end, _sw_mask_blocks, _sw_isqrt) remain free
 # functions since they never mutate.
 # See: doc/08_tracking/bug/self_pass_to_free_fn_mutation_loss_2026-05-29.md
 # ============================================================================
@@ -2586,36 +2586,36 @@ impl SoftwareBackend:
         self.mark_pixel_dirty(x, y)
 
     me sw_hline(x: i32, y: i32, length: i32, color: u32):
-        val clipped = _clip_span(self, x, y, length)
-        val count = clipped.2
+        val start = _clip_span_start(self, x)
+        val count = _clip_span_end(self, x, y, length) - start
         if count <= 0:
             return
         val mask_active = self.mask_buf.len() > 0
         if mask_active:
             var xoff = 0
             while xoff < count:
-                self.sw_set_pixel(clipped.0 + xoff, y, color)
+                self.sw_set_pixel(start + xoff, y, color)
                 xoff = xoff + 1
             return
-        val off = y * self.w + clipped.0
+        val off = y * self.w + start
         self.sw_fill_raw_span(off, count, color)
-        self.mark_span_dirty(clipped.0, y, count)
+        self.mark_span_dirty(start, y, count)
 
     me sw_hline_blend(x: i32, y: i32, length: i32, color: u32):
-        val clipped = _clip_span(self, x, y, length)
-        val count = clipped.2
+        val start = _clip_span_start(self, x)
+        val count = _clip_span_end(self, x, y, length) - start
         if count <= 0:
             return
         val mask_active = self.mask_buf.len() > 0
         if mask_active:
             var xoff = 0
             while xoff < count:
-                self.sw_set_pixel_blend(clipped.0 + xoff, y, color, true)
+                self.sw_set_pixel_blend(start + xoff, y, color, true)
                 xoff = xoff + 1
             return
-        val off = y * self.w + clipped.0
+        val off = y * self.w + start
         self.sw_blend_const_raw_span(off, count, color)
-        self.mark_span_dirty(clipped.0, y, count)
+        self.mark_span_dirty(start, y, count)
 
     me sw_vline(x: i32, y: i32, length: i32, color: u32):
         var i = 0
@@ -2785,31 +2785,35 @@ fn _span_copy_safe_count(dst_len: i32, dst_offset: i32, src_len: i32, src_offset
         return dst_count
     src_remaining.to_i32()
 
-fn _clip_span(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> (i32, i32, i32):
-    """Clip a horizontal span to framebuffer and active clip rectangle.
+# Two functions, not one that returns a tuple: a tuple is a heap object, and
+# this runs once per drawn row.
 
-    Returns (start_x, end_x_exclusive, count). A zero count means no pixels
-    should be touched.
-    """
-    if length <= 0 or y < 0 or y >= backend.h:
-        return (0, 0, 0)
+fn _clip_span_start(backend: SoftwareBackend, x: i32) -> i32:
+    """First column of a span at `x` inside the framebuffer and the clip."""
     var start = x
-    var end = x + length
     if start < 0:
         start = 0
+    if backend.clip_enabled and start < backend.clip_x:
+        start = backend.clip_x
+    start
+
+fn _clip_span_end(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> i32:
+    """Column after the last one, 0 when row `y` has no visible pixel.
+
+    At or before `_clip_span_start` when the span is clipped away.
+    """
+    if length <= 0 or y < 0 or y >= backend.h:
+        return 0
+    var end = x + length
     if end > backend.w:
         end = backend.w
     if backend.clip_enabled:
         if y < backend.clip_y or y >= backend.clip_y + backend.clip_h:
-            return (0, 0, 0)
-        if start < backend.clip_x:
-            start = backend.clip_x
+            return 0
         val clip_end = backend.clip_x + backend.clip_w
         if end > clip_end:
             end = clip_end
-    if end <= start:
-        return (0, 0, 0)
-    (start, end, end - start)
+    end
 
 fn _sw_mask_blocks(backend: SoftwareBackend, x: i32, y: i32) -> bool:
     if backend.mask_buf.len() == 0:
