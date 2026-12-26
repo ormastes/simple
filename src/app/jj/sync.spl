@@ -1,6 +1,6 @@
 # JJ Sync - Full sync workflow with file count safety
 #
-# Implements: sj raw jj git fetch && sj raw jj rebase -d main@origin && sj bookmark set work/... -r @- && sj git push --bookmark work/...
+# Implements: sj raw jj git fetch && sj raw jj rebase -d <target>@origin && sj bookmark set work/... -r @- && sj git push --bookmark work/...
 # With file count safety guard: checks file count before/after rebase to detect unexpected file reduction.
 #
 # Usage: use app.jj.sync.{jj_sync, SyncResult}
@@ -74,13 +74,45 @@ fn current_work_bookmark() -> text:
                 return trimmed
     ""
 
-fn jj_sync(push: bool) -> SyncResult:
+fn sync_target_valid(target_ref: text) -> bool:
+    """main, or release/ and a version of numbers with at least one dot. The
+    name becomes part of a revset, so nothing else may pass."""
+    if target_ref == "main":
+        return true
+    val prefix = "release/"
+    if not target_ref.starts_with(prefix):
+        return false
+    val parts = target_ref.slice(prefix.byte_len(), target_ref.byte_len()).split(".")
+    if parts.len() < 2:
+        return false
+    for part in parts:
+        if part == "":
+            return false
+        for ch in part.chars():
+            if ch < "0" or ch > "9":
+                return false
+    true
+
+fn sync_target_from_args(args: [text]) -> text:
+    """The value after --target, "" when it is missing. There is no default:
+    work for a release line rebased onto main carries all of main with it."""
+    var i = 0
+    while i + 1 < args.len():
+        if args[i] == "--target":
+            return args[i + 1]
+        i = i + 1
+    ""
+
+fn sync_rebase_args(target_ref: text) -> [text]:
+    ["raw", "jj", "rebase", "-d", target_ref + "@origin"]
+
+fn jj_sync(push: bool, target_ref: text) -> SyncResult:
     """Execute full jj sync workflow with file count safety
 
     Steps:
     1. Count files before sync
     2. sj raw jj git fetch
-    3. sj raw jj rebase -d main@origin
+    3. sj raw jj rebase -d <target_ref>@origin
     4. Count files after rebase (safety check)
     5. Discover owned work/* bookmark and update it to @-
     6. sj git push --bookmark <work_branch> (if push=true)
@@ -88,6 +120,19 @@ fn jj_sync(push: bool) -> SyncResult:
     var steps: [StepResult] = []
     var file_count_warning = false
     var warning_message = ""
+
+    if not sync_target_valid(target_ref):
+        steps.push(StepResult(
+            step_name: "Check the target line",
+            success: false,
+            output: "Name the line this work lands on: --target main|release/X.Y",
+            exit_code: 1
+        ))
+        return SyncResult(
+            success: false, steps: steps,
+            file_count_before: 0, file_count_after: 0,
+            file_count_warning: false, warning_message: ""
+        )
 
     # Step 1: Count files before
     val count_before = count_tracked_files()
@@ -118,15 +163,15 @@ fn jj_sync(push: bool) -> SyncResult:
             file_count_warning: false, warning_message: ""
         )
 
-    # Step 3: sj raw jj rebase -d main@origin
-    val rebase_result = run_step("sj raw jj rebase -d main@origin", ["raw", "jj", "rebase", "-d", "main@origin"])
+    # Step 3: rebase onto the named line
+    val rebase_result = run_step("sj raw jj rebase -d {target_ref}@origin", sync_rebase_args(target_ref))
     steps.push(rebase_result)
     if not rebase_result.success:
         # Rebase can fail if already up-to-date or conflicts; warn but continue
         if rebase_result.output.contains("Nothing changed"):
             # Already up to date, that's fine
             steps[steps.len() - 1] = StepResult(
-                step_name: "sj raw jj rebase -d main@origin (already up-to-date)",
+                step_name: "sj raw jj rebase -d {target_ref}@origin (already up-to-date)",
                 success: true,
                 output: rebase_result.output,
                 exit_code: 0
@@ -219,9 +264,10 @@ fn run_sync(args: [text]) -> i64:
     """CLI entry point for jj sync
 
     Usage:
-      simple jj sync            - Fetch, rebase, set bookmark, push
-      simple jj sync --no-push  - Fetch and rebase only (no push)
-      simple jj sync --force    - Push even with file count warning
+      simple run src/app/jj/main.spl sync --target main|release/X.Y   - Fetch, rebase, set bookmark, push
+      (`simple jj sync` loses --target: the launcher takes the flag for itself)
+      ... --no-push  - Fetch and rebase only (no push)
+      ... --force    - Push even with file count warning
     """
     var push = true
     var force = false
@@ -235,7 +281,7 @@ fn run_sync(args: [text]) -> i64:
     print "Starting jj sync..."
     print ""
 
-    val result = jj_sync(push)
+    val result = jj_sync(push, sync_target_from_args(args))
 
     print result.display()
 
