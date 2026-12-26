@@ -19,12 +19,17 @@
 # makes it lose 4 KB, "cheap" is unknown and costs a fifth less than it must, "long"
 # has a record that no request can hold.
 # "KEEP <n>" makes the session hold n KB until "GIVE", also for later clients.
-# Usage: pump_echo_main <config.sdn> <stop_file> [careless | program | passwords <workers> <waiting per worker> [<worker uid> <service uid>]]
+# "TOUCH <path>" stores its own audit entry, then creates the file <path><connection number>.
+# "SWAP <n>" replaces an object of the session, "TAG" answers with its number, or
+# "tag lost" when it no longer holds what was written.
+# Usage: pump_echo_main <config.sdn> <stop_file> [careless | program | steady | passwords <workers> <waiting per worker> [<worker uid> <service uid>]]
 #        pump_echo_main x pool-walk    prints what an event that uses the pool costs
 #        pump_echo_main x refused      prints the bytes left of passwords whose check must not start
 #        pump_echo_main x split        gives a worker its request in two parts
 # The two user numbers: started as root, it becomes <service uid> after listen.
 # program: serves through svc_program_run, as the real servers do.
+# steady: serves through svc_program_run, as the real servers do, and notes each
+# session it makes in a list of its own; at the end it says whether the list is whole.
 # careless: the session keeps its user name when its slot gets a new client.
 # The server drains when <stop_file> appears.
 
@@ -33,11 +38,11 @@ use std.common.contracts.execution.simpleos_server_v1.{
 }
 use std.common.crypto.purpose.{password_check_argon2id, password_policy_login_v1}
 use std.common.text_ascii.{text_from_bytes_pure}
-use std.io_runtime.{file_exists}
-use std.nogc_async_mut.net_service.policy.{SvcConfig, svc_config_load, svc_audit_open}
+use std.io_runtime.{file_exists, file_write}
+use std.nogc_async_mut.net_service.policy.{SvcAuditEvent, SvcConfig, svc_audit, svc_audit_open, svc_config_load}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolConfig, PasswordPoolCore, PASSWORD_FRAME_BYTES, PASSWORD_REPLY_BYTES, password_worker_with_test_check}
 use std.nogc_async_mut.net_service.pump.{ServicePump, SvcSession, SvcAction, SvcPeer, SvcChildEvent, SvcChildPhase, SvcDeadline}
-use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
+use std.nogc_async_mut.io.time_ops.{current_time_ms, sleep_ms, time_now_nanos}
 use std.nogc_async_mut.net_service.limits.{svc_limits_default, svc_limits_memory_note}
 use std.nogc_async_mut.net_service.program.{svc_program_run}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
@@ -60,6 +65,31 @@ fn filled(count: i64, byte: i64) -> [u8]:
         out.push(byte.to_u8())
         i = i + 1
     out
+
+# What the server notes about a session it made; reached only from the function
+# that makes them.
+class Made:
+    slot: i64
+    name: [u8]
+
+class MadeList:
+    all: [Made]
+
+    fn whole() -> bool:
+        var i = 0
+        while i < self.all.len():
+            if self.all[i].slot != i or self.all[i].name != "made {i}".bytes():
+                return false
+            i = i + 1
+        true
+
+# SWAP puts a new one in the place of the old.
+class Tag:
+    number: i64
+    parts: [[u8]]
+
+fn tag_of(number: i64) -> Tag:
+    Tag(number: number, parts: [filled(300, number % 251), filled(40, number % 7)])
 
 # One per connection slot: on_open starts every connection that gets the slot.
 # Retained fields are changed in place (clear, push), never replaced.
@@ -84,6 +114,7 @@ class EchoSession:
     unsent: i64
     # Handed to the pool, which must leave zeros.
     password: [u8]
+    tag: Tag
 
     me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
         self.conn_id = peer.conn_id
@@ -195,6 +226,19 @@ class EchoSession:
                 heap_release_sole_u8_array(self.block)
             self.block = []
             return [SvcAction.Send("GIVEN\n".bytes())]
+        if line.len() > 6 and line[0:6] == "TOUCH ".bytes():
+            val path = "{text_from_bytes_pure(line[6:line.len()])}{self.conn_id / 65536}"
+            if svc_audit(SvcAuditEvent(service: "echo", peer_addr: "", principal: "", action: "touch", target: path,
+                outcome: "begin", reason: ""), current_time_ms()).is_err():
+                return [SvcAction.Send("NO\n".bytes())]
+            file_write(path, "x")
+            return [SvcAction.Send("DONE\n".bytes())]
+        if line.len() > 5 and line[0:5] == "SWAP ".bytes():
+            self.tag = tag_of(text_from_bytes_pure(line[5:line.len()]).to_int() ?? 0)
+            return [SvcAction.Send("SWAPPED\n".bytes())]
+        if line == "TAG".bytes():
+            val same = self.tag.parts == tag_of(self.tag.number).parts
+            return [SvcAction.Send((if same: "tag {self.tag.number}\n" else: "tag lost\n").bytes())]
         if line == "FAIL".bytes():
             return [SvcAction.AuthFailed("tester")]
         if line == "BIG".bytes():
@@ -287,7 +331,7 @@ class EchoSession:
 
 fn new_echo(slot: i64, careless: bool) -> SvcSession:
     val session = EchoSession(slot: slot, careless: careless, conn_id: 0, user: [], line: [], lines: 0,
-        flood_left: 0, block: [], use_block: false, mark: 120, raw_mode: 0, raw_bytes: 0, reads: 0, keys: [], key_round: 0, unsent: 0, password: [])
+        flood_left: 0, block: [], use_block: false, mark: 120, raw_mode: 0, raw_bytes: 0, reads: 0, keys: [], key_round: 0, unsent: 0, password: [], tag: tag_of(slot))
     SvcSession(
         on_open: \peer, now: session.on_open(peer, now),
         on_bytes: \data, now: session.on_bytes(data, now),
@@ -298,6 +342,11 @@ fn new_echo(slot: i64, careless: bool) -> SvcSession:
         on_close: \reason, now: session.on_close(reason, now),
         pending_frame_bytes: \: session.pending_frame_bytes()
     )
+
+fn note_and_make(made: MadeList, slot: i64, careless: bool, steady: bool) -> SvcSession:
+    if steady:
+        made.all.push(Made(slot: slot, name: "made {slot}".bytes()))
+    new_echo(slot, careless)
 
 fn answer_word(answer: PasswordAnswer) -> text:
     match answer:
@@ -339,21 +388,26 @@ fn log_late_answer(conn_id: i64, job: i64, answer: PasswordAnswer, now_ms: i64):
 fn identity(uid: i64) -> Option<PrivCredentialV1>:
     if uid == 0: None else: Some(PrivCredentialV1(uid: PosixUidV1(value: uid), gid: PosixGidV1(value: uid), groups: []))
 
-fn serve(config: SvcConfig, stop_file: text, careless: bool, program: bool, workers: i64, waiting: i64, worker_uid: i64, service_uid: i64) -> Result<(), text>:
+fn serve(config: SvcConfig, stop_file: text, careless: bool, program: bool, steady: bool, workers: i64, waiting: i64, worker_uid: i64, service_uid: i64) -> Result<(), text>:
     svc_audit_open(config.audit_path, true)?
     # The default quota ends at 1,024 connections; the cost runs use 5,000.
     var quota = server_lifecycle_default_quota()
     if config.limits.max_connections > quota.max_connections:
         quota.max_connections = config.limits.max_connections
     print svc_limits_memory_note(config.limits)
+    val made = MadeList(all: [])
     var pump = ServicePump.new("echo", config.limits,
-        server_lifecycle_v1_new("echo", quota), \slot: new_echo(slot, careless))
+        server_lifecycle_v1_new("echo", quota), \slot: note_and_make(made, slot, careless, steady))
     if not pump.memory_healthy():
         print "memory: no reclaim on this runtime"
     if workers > 0:
         pump.check_passwords_with(PasswordPoolConfig(workers: workers, memory_mib: workers * 96, waiting_per_worker: waiting, deadline_ms: 5000,
             run_as: identity(worker_uid), service_uid: Some(PosixUidV1(value: service_uid))),
             log_late_answer)?
+    if steady:
+        val ended = svc_program_run(pump, config.listen, stop_file, \_now_ms: Ok(()))
+        print "made {made.all.len()} whole={made.whole()}"
+        return ended
     if program:
         return svc_program_run(pump, config.listen, stop_file, \_now_ms: Ok(()))
     for addr in config.listen:
@@ -471,7 +525,7 @@ fn main() -> i64:
             val waiting = if passwords: args[5].to_int() ?? 0 else: 0
             val worker_uid = if passwords and args.len() > 7: args[6].to_int() ?? 0 else: 0
             val service_uid = if passwords and args.len() > 7: args[7].to_int() ?? 0 else: 0
-            match serve(config, args[2], args.len() > 3 and args[3] == "careless", args.len() > 3 and args[3] == "program", workers, waiting, worker_uid, service_uid):
+            match serve(config, args[2], args.len() > 3 and args[3] == "careless", args.len() > 3 and args[3] == "program", args.len() > 3 and args[3] == "steady", workers, waiting, worker_uid, service_uid):
                 case Ok(_): return 0
                 case Err(message):
                     print "error: {message}"

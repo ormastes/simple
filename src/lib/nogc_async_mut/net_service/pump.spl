@@ -29,11 +29,11 @@ use std.common.contracts.execution.simpleos_server_v1.{
 use std.common.text_ascii.{text_from_bytes_pure}
 use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
 use std.nogc_async_mut.io.tcp_backend.{
-    tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
+    tcp_backend_accept, tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
     tcp_backend_set_nodelay, tcp_backend_set_nonblocking
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos, sleep_ms}
-use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open}
+use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open, svc_audit_waiting, svc_audit_sync, svc_audit_lost, svc_audit_tell_lost}
 use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_error}
 use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN, PUMP_RECV_MAX_BYTES}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPool, PasswordPoolConfig}
@@ -48,6 +48,8 @@ export use std.nogc_async_mut.net_service.pump_types.{
 val PUMP_IDLE_SLEEP_MS: i64 = 10
 # A batch that allocated this much ends its scope early (a key derivation).
 val PUMP_SCOPE_HIGH_WATER_BYTES: i64 = 8388608
+# Connections accepted in one round, so that a round's logins share one sync.
+val PUMP_ACCEPTS_PER_ROUND: i64 = 64
 # What the pump may keep beyond its slots before it reports unhealthy memory.
 val PUMP_RETAINED_SLACK_BYTES: i64 = 67108864
 
@@ -59,6 +61,8 @@ class PumpListener:
     kind: i64
     fd: i64
     accept_op: i64
+    # It accepted a connection in this round: more may wait, see _accept_more.
+    burst: bool
     addr: [u8]
 
 fn _budget_bytes(limits: SvcLimits, session_bytes: i64) -> i64:
@@ -90,8 +94,15 @@ pub class ServicePump:
     next_listener_id: i64
     start_wall_ms: i64
     start_mono_ms: i64
-    # Message of a failed audit write, as bytes changed in place.
+    # Message of a failed listener reported by the event loop, as bytes changed in place.
     error_note: [u8]
+    # Connections whose login entry waits for the sync of this round.
+    unsynced: [i64]
+    # One of those entries could not be written.
+    unwritten: bool
+    # Login entries cannot be stored at the moment; why, as bytes changed in place.
+    audit_fault: bool
+    audit_note: [u8]
     # Slot + 1 of each descriptor (4 bytes each), changed in place.
     fd_slot: [u8]
     # SIMPLE_NET_SERVICE_FULL_KEEP=1: keep the whole pump at every batch end.
@@ -111,7 +122,7 @@ pub class ServicePump:
             listeners: [],
             dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
             start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
-            error_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
+            error_note: [], unsynced: [], unwritten: false, audit_fault: false, audit_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
             drain_announced: true, password_workers: PasswordPool.none())
 
     # What one session of the service keeps for itself at most, beside the
@@ -196,9 +207,11 @@ pub class ServicePump:
 
     # Processes at most `max_events` completions, waiting up to `timeout_ms`
     # (sooner when a deadline is due). Returns the number processed. Err means
-    # the service must stop or repair: it is not running, an audit entry could
-    # not be stored, or memory is no longer reclaimed (reported once);
-    # connections stay open and the next call continues.
+    # the service must stop or repair: it is not running, or memory is no
+    # longer reclaimed (reported once); connections stay open and the next call
+    # continues. A lost audit entry is no Err: the pump's entries tell what
+    # strangers cause, and on a full disk they would end the server. Nobody gets
+    # the answer to a login whose entry was lost; audit_trouble tells it.
     me run_once(max_events: i64, timeout_ms: i64) -> Result<i64, text>:
         val state = self.lifecycle.state
         if state != ServerLifecycleState.Ready and state != ServerLifecycleState.Draining:
@@ -217,6 +230,15 @@ pub class ServicePump:
             self.health_reported = true
             return Err("memory is no longer reclaimed: restart the service")
         Ok(count)
+
+    # Why audit entries could not be stored, once for each such period; "" when
+    # there is nothing new to tell.
+    me audit_trouble() -> text:
+        if self.audit_note.len() == 0:
+            return ""
+        val why = text_from_bytes_pure(self.audit_note)
+        self.audit_note.clear()
+        why
 
     # Blocks until a descriptor is ready, a deadline is due or the time is up.
     # Runs outside the event scope and allocates nothing.
@@ -255,6 +277,8 @@ pub class ServicePump:
             self.drain_announced = true
             self.core.announce_drain(now)
         self._perform(now)
+        # Answers leave in a poll only.
+        self._sync_audit(now)
         val count = self.driver.poll_count(max_events, 0)
         now = self.now_ms()
         self._end_reset_waiting(now)
@@ -268,6 +292,11 @@ pub class ServicePump:
             self._perform(now)
             i = i + 1
             self._checkpoint(i, count)
+        # After every other result of this round: a client that left has given
+        # back its place, and nobody who is connected waits for a newcomer.
+        # They count like the other results, so a busy round takes few more.
+        val left = max_events - count
+        self._accept_more(if left < PUMP_ACCEPTS_PER_ROUND: left else: PUMP_ACCEPTS_PER_ROUND, count)
         # The driver looks at 64 descriptors at most and takes them in turn.
         self.core.passwords.all_seen = count < max_events and count < 64
         # Answers first: a check that is finished counts, also when the login
@@ -279,6 +308,8 @@ pub class ServicePump:
             self.core.report("password_worker", note)
         self.password_workers.notes.clear()
         self._perform(self.now_ms())
+        # Here and not only before the next poll: the pump may wait in between.
+        self._sync_audit(self.now_ms())
         # No result of this poll is left: forget the accepts of dropped listeners.
         i = 0
         while i < self.listeners.len():
@@ -308,7 +339,8 @@ pub class ServicePump:
     # the fixed part of the pump, one keep per field (the pump itself would
     # lead into every slot), and the slots the core marked as touched. Idle
     # connections are not walked, so a batch costs the same beside any number
-    # of them. A batch that created a slot keeps everything once.
+    # of them. The same holds for a batch that created a slot: it also keeps
+    # what the function that made the session reaches.
     #
     # A session must not hold the pump (no closure of a service captures
     # it): its slot would then reach every other slot and each batch would
@@ -322,7 +354,7 @@ pub class ServicePump:
     # start and finish.
     me _end_scope():
         if event_end_start(self.reclaim, self.batch_began, self):
-            if self.core.grew or self.full_keep:
+            if self.full_keep:
                 event_end_keep(self.reclaim, self)
             else:
                 event_end_keep(self.reclaim, self.driver)
@@ -333,11 +365,17 @@ pub class ServicePump:
                 event_end_keep(self.reclaim, self.dial_parent)
                 event_end_keep(self.reclaim, self.dial_kind)
                 event_end_keep(self.reclaim, self.error_note)
+                event_end_keep(self.reclaim, self.unsynced)
+                event_end_keep(self.reclaim, self.audit_note)
                 event_end_keep(self.reclaim, self.fd_slot)
                 event_end_keep(self.reclaim, self.core.ops)
                 event_end_keep(self.reclaim, self.core.touched)
                 if self.core.passwords.used:
                     event_end_keep(self.reclaim, self.password_workers)
+                # A new slot is among the touched ones; the list of slots grows
+                # in place, its memory belongs to no event.
+                if self.core.grew:
+                    event_end_keep(self.reclaim, self.core.maker)
                 # What the service's function changed is reached from here only.
                 if self.core.late.used:
                     event_end_keep(self.reclaim, self.core.late)
@@ -436,6 +474,11 @@ pub class ServicePump:
         self.password_workers.stop(self.driver, now)
         self.core.answer_passwords(now)
         self._perform(now)
+        self._sync_audit(now)
+        # The last chance to tell of lost entries.
+        match svc_audit_tell_lost(current_time_ms()):
+            case Ok(_): pass_do_nothing
+            case Err(message): self._entry_lost(message)
         var i = 0
         while i < self.dial_op.len():
             self.driver.cancel(self.dial_op[i])
@@ -490,11 +533,69 @@ pub class ServicePump:
                     case PumpOp.Audit(event):
                         match svc_audit(event, current_time_ms()):
                             case Ok(_): pass_do_nothing
+                            # What it tells happened anyway and gives nobody
+                            # anything, and strangers can cause it: go on.
+                            case Err(message): self._entry_lost(message)
+                    case PumpOp.AuditLogin(conn_id, event):
+                        self.unsynced.push(conn_id)
+                        match svc_audit_waiting(event, current_time_ms()):
+                            case Ok(_): pass_do_nothing
                             case Err(message):
-                                self.error_note.clear()
-                                for byte in message.bytes():
-                                    self.error_note.push(byte)
+                                self.unwritten = true
+                                self._entry_lost(message)
             ops = self.core.take_ops()
+
+    # Told once until an entry is stored again.
+    me _entry_lost(message: text):
+        if not self.audit_fault:
+            self.audit_fault = true
+            self.audit_note.clear()
+            for byte in message.bytes():
+                self.audit_note.push(byte)
+
+    # Puts the login entries of this round on disk. When that fails, their
+    # connections end without an answer: closing cancels what is queued.
+    me _sync_audit(now_ms: i64):
+        if self.unsynced.len() > 0:
+            match svc_audit_sync(current_time_ms()):
+                case Ok(_): pass_do_nothing
+                case Err(message):
+                    self.unwritten = true
+                    self._entry_lost(message)
+        if svc_audit_lost() == 0:
+            self.audit_fault = false
+        if self.unsynced.len() == 0:
+            return
+        if self.unwritten:
+            var i = 0
+            while i < self.unsynced.len():
+                self.core.finish(self.unsynced[i], "audit_failed", now_ms)
+                i = i + 1
+        self.unwritten = false
+        self.unsynced.clear()
+        self._perform(now_ms)
+
+    # Takes more of the connections that wait at a listener which just accepted
+    # one. Stops at the first refusal and when every place is taken: whoever is
+    # still in the queue is served as before, one per round, so a client that
+    # leaves meanwhile makes room. Holds only numbers, like _run_scoped.
+    me _accept_more(limit: i64, count: i64):
+        var left = limit
+        var i = 0
+        while i < self.listeners.len():
+            while self.listeners[i].burst:
+                self.listeners[i].burst = false
+                val room = self.core.active < self.core.limits.max_connections
+                if left > 0 and room and self.listeners[i].active:
+                    val fd = tcp_backend_accept(self.listeners[i].fd)
+                    if fd >= 0:
+                        left = left - 1
+                        val now = self.now_ms()
+                        val taken = self._adopt(fd, self.listeners[i].listener_id, self.listeners[i].parent_id, self.listeners[i].kind, now)
+                        self.listeners[i].burst = taken
+                        self._perform(now)
+                        self._checkpoint(count, count)
+            i = i + 1
 
     # Returns the row of the new listener, or -1.
     me _open_listener(parent_id: i64, addr: text, kind: i64) -> i64:
@@ -505,7 +606,7 @@ pub class ServicePump:
         while index < self.listeners.len() and (self.listeners[index].active or self.listeners[index].accept_op != 0):
             index = index + 1
         if index == self.listeners.len():
-            self.listeners.push(PumpListener(active: false, listener_id: 0, parent_id: 0, kind: 0, fd: -1, accept_op: 0, addr: []))
+            self.listeners.push(PumpListener(active: false, listener_id: 0, parent_id: 0, kind: 0, fd: -1, accept_op: 0, burst: false, addr: []))
         var listener = self.listeners[index]
         listener.active = true
         listener.listener_id = self.next_listener_id
@@ -513,6 +614,7 @@ pub class ServicePump:
         listener.parent_id = parent_id
         listener.kind = kind
         listener.fd = fd
+        listener.burst = false
         listener.accept_op = self.driver.submit_accept(fd)
         listener.addr.clear()
         for byte in (tcp_backend_local_addr(fd) ?? addr).bytes():
@@ -615,7 +717,7 @@ pub class ServicePump:
                     return
                 listener.accept_op = self.driver.submit_accept(listener.fd)
                 if result >= 0:
-                    self._adopt(result, listener.listener_id, listener.parent_id, listener.kind, now_ms)
+                    listener.burst = self._adopt(result, listener.listener_id, listener.parent_id, listener.kind, now_ms)
                 else:
                     val local = self.listener_addr(listener.listener_id)
                     val reason = if self.driver.poll_flags(index) == IO_REFUSED: "event_loop_refused" else: "accept_failed"
@@ -663,28 +765,30 @@ pub class ServicePump:
             for byte in "the event loop refuses the listener on {addr}".bytes():
                 self.error_note.push(byte)
 
-    me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64):
+    # False: refused by a limit, or the client has left; its socket is closed.
+    me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64) -> bool:
         val peer_addr = _peer_addr_of(fd)
         val local_addr = tcp_backend_local_addr(fd) ?? self.listener_addr(listener_id)
         # Without O_NONBLOCK one peer that stops reading would block the pump.
         if peer_addr == "":
             tcp_backend_close(fd)
             self.core.accept_dropped(listener_id, parent_id, kind, local_addr, "", "peer_gone_before_accept", now_ms)
-            return
+            return false
         if not tcp_backend_set_nonblocking(fd, true):
             tcp_backend_close(fd)
             self.core.accept_dropped(listener_id, parent_id, kind, local_addr, peer_addr, "set_nonblocking_failed", now_ms)
-            return
+            return false
         tcp_backend_set_nodelay(fd, true)
         self.core.accept_fd = fd
         val conn_id = self.core.accepted(listener_id, parent_id, kind, peer_addr, local_addr, now_ms)
         self.core.accept_fd = -1
         if conn_id == 0:
             tcp_backend_close(fd)
-            return
+            return false
         val slot = conn_id % PUMP_SLOT_SPAN
         self.core.conns[slot].sock_conn = conn_id
         self.core.conns[slot].sock_fd = fd
         self._set_slot_of_fd(fd, slot)
+        true
 
 export ServicePump

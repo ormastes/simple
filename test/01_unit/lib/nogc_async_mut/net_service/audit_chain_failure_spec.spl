@@ -7,10 +7,11 @@ Audience: maintainers of the security audit chain and of net_service.
 # @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
 
 use std.spec.*
-use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify}
+use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify, _build_chained_line}
+use std.security.audit_log.{format_audit_entry}
 use std.nogc_async_mut.security.types.{AuditEntry, AuditConfig, SecurityEvent}
 use std.nogc_async_mut.net_service.audit.{svc_audit_open}
-use std.io_runtime.{dir_create_all, dir_remove_all, file_read, file_append_text}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_delete, file_read, file_append_text}
 use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
 
 fn zeros() -> [u8]:
@@ -54,6 +55,26 @@ describe "audit_chain_append":
         expect(first.prev_hash[0:32]).to_equal(zeros())
         expect(second.prev_hash).to_equal(first.entry_hash)
         dir_remove_all(dir)
+
+    it "finishes a line that a full disk cut, so the chain stays whole":
+        # Length of the part that reached the file; 0: nothing did.
+        for cut in [0, 1, 20, -1]:
+            val dir = "/tmp/net_service_audit_{time_now_unix_micros()}"
+            val path = "{dir}/a.log"
+            dir_create_all(dir)
+            val before = two_entries(path)
+            # A folder in place of the file makes the append fail.
+            file_delete(path)
+            dir_create_all(path)
+            val lost = entry()
+            expect(audit_chain_append(lost, AuditConfig.default()).is_err()).to_equal(true)
+            dir_remove_all(path)
+            val line = _build_chained_line(lost, format_audit_entry(lost, AuditConfig.default().mask_secrets))
+            file_append_text(path, before + line.slice(0, if cut < 0: line.byte_len() else: cut))
+            expect(audit_chain_append(entry(), AuditConfig.default()).is_ok()).to_equal(true)
+            expect(audit_chain_append(entry(), AuditConfig.default()).is_ok()).to_equal(true)
+            expect(audit_chain_verify(path)).to_equal(if cut == 0: 4 else: 5)
+            dir_remove_all(dir)
 
 describe "audit_chain_init":
     it "refuses a file whose last line is torn, and append then refuses too":

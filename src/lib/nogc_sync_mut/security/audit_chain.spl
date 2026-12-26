@@ -13,7 +13,8 @@
 use std.security.types.{AuditEntry, AuditConfig, SecurityEvent, SecuritySeverity}
 use std.security.audit_log.{format_audit_entry, severity_rank}
 use std.common.crypto.sha256.{sha256_bytes}
-use std.io_runtime.{file_exists, file_read, file_write}
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.io_runtime.{file_exists, file_read, file_size, file_write}
 
 # audit_log.spl already declares this extern; re-declare here for direct use
 # (Simple's resolver doesn't transitively expose `extern` decls across modules).
@@ -83,6 +84,18 @@ var _audit_chain_next_seq: i64 = 1
 var _audit_chain_last_hash: [u8] = []
 var _audit_chain_initialized: bool = false
 var _audit_chain_fsync_each: bool = false
+# Entries in the file that no sync has covered yet, see audit_chain_append_waiting.
+var _audit_chain_waiting: i64 = 0
+# A sync failed while entries waited. The kernel reports that once: the next
+# sync succeeds although their bytes may be lost.
+var _audit_chain_waiting_lost: bool = false
+# Length of the file at the end of the last whole entry.
+var _audit_chain_size: i64 = 0
+# The line of an append that failed, with its newline, and its hash. A full disk
+# may have taken the first part of it; see _finish_failed_line. Bytes changed in
+# place: a text would end with the event that made it.
+var _audit_chain_failed_line: [u8] = []
+var _audit_chain_failed_hash: [u8] = []
 
 ## Initialize (or re-initialize) the chain bound to `file_path`.
 ##
@@ -99,10 +112,15 @@ pub fn audit_chain_init(file_path: text, fsync_each: bool) -> Result<(), text>:
     _audit_chain_path = file_path
     _audit_chain_fsync_each = fsync_each
     _audit_chain_initialized = false
+    _audit_chain_waiting = 0
+    _audit_chain_waiting_lost = false
     _audit_chain_next_seq = 1
     if _audit_chain_last_hash.len() != 32:
         _audit_chain_last_hash = _zero_hash()
     _set_last_hash(_zero_hash())
+    # New arrays: a chain is opened outside every event.
+    _audit_chain_failed_line = []
+    _audit_chain_failed_hash = _zero_hash()
     val content = if file_exists(file_path): file_read(file_path) else: ""
     if content != "":
         val (seq, ts_ms, sev_rank, event_json, prev_hash, entry_hash) = _parse_chained_line(_last_nonempty_line(content))
@@ -112,6 +130,7 @@ pub fn audit_chain_init(file_path: text, fsync_each: bool) -> Result<(), text>:
             return Err("audit chain: last entry is incomplete or damaged: {file_path}")
         _audit_chain_next_seq = seq + 1
         _set_last_hash(entry_hash)
+    _audit_chain_size = content.byte_len()
     _audit_chain_initialized = true
     Ok(())
 
@@ -130,9 +149,49 @@ fn _set_last_hash(hash: [u8]):
 ## does not advance, so the next append reuses the sequence number; after a
 ## failed fsync the line is in the file but may not survive a power loss.
 ## Also Err unless a preceding `audit_chain_init` succeeded.
+# Stores one entry; with fsync_each it is on disk when this returns Ok, and so
+# is every entry that waited.
 pub fn audit_chain_append(entry: AuditEntry, config: AuditConfig) -> Result<(), text>:
+    _append_entry(entry, config)?
+    if _audit_chain_fsync_each:
+        return _sync_chain()
+    Ok(())
+
+# Writes one entry at its place in the chain and leaves the sync to the next
+# audit_chain_append or audit_chain_sync. Only for an entry whose effect does
+# not leave the process before that sync.
+pub fn audit_chain_append_waiting(entry: AuditEntry, config: AuditConfig) -> Result<(), text>:
+    _append_entry(entry, config)?
+    if _audit_chain_fsync_each:
+        _audit_chain_waiting = _audit_chain_waiting + 1
+    Ok(())
+
+# Puts the waiting entries on disk. Err: a sync failed since the first of them
+# was written, now or in an audit_chain_append; they may be lost.
+pub fn audit_chain_sync() -> Result<(), text>:
+    if _audit_chain_waiting_lost:
+        _audit_chain_waiting_lost = false
+        return Err("audit fsync failed: {_audit_chain_path}")
+    if _audit_chain_waiting == 0:
+        return Ok(())
+    val synced = _sync_chain()
+    _audit_chain_waiting_lost = false
+    synced
+
+fn _sync_chain() -> Result<(), text>:
+    val waited = _audit_chain_waiting > 0
+    _audit_chain_waiting = 0
+    if not file_fsync(_audit_chain_path):
+        if waited:
+            _audit_chain_waiting_lost = true
+        return Err("audit fsync failed: {_audit_chain_path}")
+    Ok(())
+
+fn _append_entry(entry: AuditEntry, config: AuditConfig) -> Result<(), text>:
     if not _audit_chain_initialized:
         return Err("audit chain is not initialised")
+    if _audit_chain_failed_line.len() > 0:
+        _finish_failed_line()?
 
     entry.seq = _audit_chain_next_seq
     # A copy: the module array changes with the next entry.
@@ -146,12 +205,36 @@ pub fn audit_chain_append(entry: AuditEntry, config: AuditConfig) -> Result<(), 
 
     val line = _build_chained_line(entry, event_json)
     if not file_append_text(_audit_chain_path, line + "\n"):
+        for byte in line.bytes():
+            _audit_chain_failed_line.push(byte)
+        _audit_chain_failed_line.push(10u8)
+        var i = 0
+        while i < 32:
+            _audit_chain_failed_hash[i] = hash[i]
+            i = i + 1
         return Err("audit append failed: {_audit_chain_path}")
 
+    _entry_stored(hash, line.byte_len() + 1)
+    Ok(())
+
+fn _entry_stored(hash: [u8], bytes: i64):
     _set_last_hash(hash)
-    _audit_chain_next_seq = entry.seq + 1
-    if _audit_chain_fsync_each and not file_fsync(_audit_chain_path):
-        return Err("audit fsync failed: {_audit_chain_path}")
+    _audit_chain_next_seq = _audit_chain_next_seq + 1
+    _audit_chain_size = _audit_chain_size + bytes
+
+# Before the next entry: a line of which only the first part reached the file is
+# written to its end and stays an entry, because an entry behind half a line
+# would break the chain. Of a line that left nothing, nothing is written.
+fn _finish_failed_line() -> Result<(), text>:
+    val whole = _audit_chain_failed_line.len()
+    val there = if file_exists(_audit_chain_path): file_size(_audit_chain_path) - _audit_chain_size else: 0
+    if there > whole:
+        return Err("audit file was changed by another program: {_audit_chain_path}")
+    if there > 0:
+        if there < whole and not file_append_text(_audit_chain_path, text_from_bytes_pure(_audit_chain_failed_line[there:whole])):
+            return Err("audit append failed: {_audit_chain_path}")
+        _entry_stored(_audit_chain_failed_hash, whole)
+    _audit_chain_failed_line.clear()
     Ok(())
 
 ## Verify the entire chain at `path`. Returns the count of valid entries on
