@@ -17,7 +17,7 @@
 #      UserProcessImage (its file_bytes is a pass-through copy of the raw ELF; the
 #      module-val-bound structured fields are unreliable under freestanding, so the
 #      handoff re-parses file_bytes).
-#   3. Hand the image to x86_64_fs_exec_enter_image_ring3 — the control-transfer
+#   3. Hand the image to _x86_64_fs_exec_enter_ring3 — the control-transfer
 #      handoff — which maps it into a fresh user AS and iretq's to CPL3.
 #
 # The payload writes "FDR\n" (only when its CS says ring 3) then
@@ -54,7 +54,7 @@ use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
 use os.kernel.memory.vmm.{vmm_init}
 use os.kernel.arch.arch_context.{Architecture}
 use os.kernel.loader.process_image.{build_user_process_image_unchecked}
-use os.kernel.loader.x86_64_fs_exec_ring3.{x86_64_fs_exec_enter_image_ring3}
+use os.kernel.loader.x86_64_fs_exec_ring3.{_x86_64_fs_exec_enter_ring3}
 
 fn _read_fsexec_bytes() -> [u8]:
     """Stream /FSEXEC.ELF off the FAT32/NVMe disk into the static path-read buffer
@@ -128,11 +128,17 @@ fn spl_start():
     )
     serial_println("[gen] general image built")
 
-    # THE HANDOFF: map + enter ring 3. Does not return on success. Pass the raw
-    # identity-mapped FAT read buffer (still holds the full ELF, disjoint from the
-    # pmm/vmm arenas) so the handoff parses the ELF via mmio, not the boxed-[u8]
+    # THE HANDOFF: map + enter ring 3 via the current internal loader
+    # entrypoint (installs its own exec token). Pass the raw identity-mapped
+    # FAT read buffer (still holds the full ELF, disjoint from the pmm/vmm
+    # arenas) so the handoff parses the ELF via mmio, not the boxed-[u8]
     # image.file_bytes channel.
-    val rc = x86_64_fs_exec_enter_image_ring3(image, simpleos_fat32_path_read_buffer_addr())
+    val fsize_u = bytes.len().to_u64()
+    val rc = _x86_64_fs_exec_enter_ring3(
+        image.binary_path,
+        simpleos_fat32_path_read_buffer_addr(),
+        fsize_u, fsize_u, false, false, [], []
+    )
     serial_println("[gen] handoff returned rc={rc} (unexpected)")
     serial_println("TEST FAILED")
     rt_debug_exit_success()
