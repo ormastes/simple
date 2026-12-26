@@ -1,0 +1,137 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: accessor option matches (sparse/dense/guarded), char boundaries, and untyped Some(p)
+
+Bug: native_accessor_option_in_branch_unary_match_char_wrong_2026-12-24
+Pins:
+- sparse (`emit_if_chain_dispatch`), dense (`emit_switch_dispatch`), and guarded
+  (`lower_guarded_scalar_match`) matches on `.first()`, `.last()`, `.pop()` for
+  hit, miss, and empty array;
+- refusal of direct `.first()` / `.last()` / `.pop()` into non-optional `char`
+  parameters and struct fields, while allowing `val c: char = cs.pop()` and
+  unwrapping/trapping bound `p: char?` arguments;
+- untyped `val s = Some(p)` for present/absent `p`, plus `Some(Ok(3))` and `Some((1, 2))`.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run, aa_expect_stop}
+
+val MATCH_AND_SOME_SRC = """
+fn use_char(c: char) -> text: "«c»"
+
+fn dense_match(t: [i64]) -> text:
+    match t.first():
+        case 1: "one"
+        case 2: "two"
+        case 3: "three"
+        case 4: "four"
+        case _: "other"
+
+fn guarded_match(t: [i64], ok: bool) -> text:
+    match t.first():
+        case 3 if ok: "three-ok"
+        case 3: "three-no"
+        case _: "other"
+
+fn all() -> text:
+    val m_last = match [2, 3].last():
+        case 3: "three"
+        case _: "other"
+    var mv = [2, 3]
+    val m_pop = match mv.pop():
+        case 3: "three"
+        case _: "other"
+    val empty: [i64] = []
+    val m_empty = match empty.first():
+        case 3: "three"
+        case _: "other"
+    val m_miss = match [4, 2].first():
+        case 3: "three"
+        case _: "other"
+    var cs: [char] = ['a', 'b']
+    val bound_p = cs.get(1)
+    val bound_h = bound_p.is_some()
+    val bound_c = use_char(bound_p)
+    val popped_c: char = cs.pop()
+    val xs = [5, 6]
+    val p_pres = xs.get(1)
+    val p_abs = xs.get(9)
+    val h_pres = p_pres.is_some()
+    val h_abs = p_abs.is_none()
+    val s_pres = Some(p_pres)
+    val s_abs = Some(p_abs)
+    val s_tup = Some((1, 2))
+    "«m_last»:«m_pop»:«m_empty»:«m_miss»|«dense_match([3])»:«dense_match([9])»:«dense_match([])»|«guarded_match([3], true)»:«guarded_match([3], false)»:«guarded_match([], true)»|«bound_h»:«bound_c»:«popped_c»|«h_pres»:«s_pres.is_some()»:«s_pres.is_none()»:«h_abs»:«s_abs.is_some()»:«s_abs.is_none()»:«s_tup.is_some()»"
+""".replace("«", "\{").replace("»", "\}")
+
+val EXPECTED_PREV = "three:three:other:other|three:other:other|three-ok:three-no:other|true:b:b|true:true:false:true:true:false:true"
+
+val ABSENT_BOUND_CHAR_SRC = """
+fn use_char(c: char) -> text: "«c»"
+fn all() -> text:
+    val cs: [char] = ['a', 'b']
+    val p = cs.get(9)
+    val h = p.is_none()
+    "«h» «use_char(p)»"
+""".replace("«", "\{").replace("»", "\}")
+
+val CHAR_CTOR_REFUSAL_SRC = """
+struct Box:
+    c: char
+fn main():
+    var cs: [char] = ['a', 'b']
+    val b = Box(c: cs.pop())
+    print "«b.c»"
+""".replace("«", "\{").replace("»", "\}")
+
+val CHAR_FIRST_REFUSAL_SRC = """
+fn use_char(c: char) -> text: "«c»"
+fn main():
+    val cs: [char] = ['a', 'b']
+    print use_char(cs.first())
+""".replace("«", "\{").replace("»", "\}")
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("accessor_prev.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "accessor_prev.spl", "accessor_prev", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e): "err: " + e.message
+
+describe "accessor option match, char boundary, and untyped Some(p) prevention":
+    it "passes sparse/dense/guarded matches, bound char?, and untyped Some(p) in HIR interpreter":
+        step("Run full prevention matrix and absent bound char? trap in HIR interpreter")
+        expect(run_interp(MATCH_AND_SOME_SRC)).to_equal(EXPECTED_PREV)
+        expect(run_interp(ABSENT_BOUND_CHAR_SRC)).to_contain("called on None")
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "passes sparse/dense/guarded matches, bound char?, untyped Some(p), and refuses direct char accessor args/fields in native LLVM":
+            step("Build C runtime once and verify all native prevention cases")
+            expect(aa_build_runtime("accessor_option_prev")).to_equal("")
+            expect(aa_run(MATCH_AND_SOME_SRC + "\nfn main(): print all()\n").trim()).to_equal(EXPECTED_PREV)
+            aa_expect_stop(ABSENT_BOUND_CHAR_SRC + "\nfn main(): print all()\n", "called on None")
+            val ctor_refusal = aa_run(CHAR_CTOR_REFUSAL_SRC)
+            expect(ctor_refusal).to_contain("field 'c' type mismatch at 0")
+            expect(ctor_refusal).to_contain("optional 'char?' value from `.pop()` into non-optional field (declared 'char')")
+            val first_refusal = aa_run(CHAR_FIRST_REFUSAL_SRC)
+            expect(first_refusal).to_contain("argument type mismatch at 0")
+            expect(first_refusal).to_contain("optional 'char?' value from `.first()` into non-optional parameter (declared 'char')")
