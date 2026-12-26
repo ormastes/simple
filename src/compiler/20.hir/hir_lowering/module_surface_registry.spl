@@ -11,7 +11,7 @@ use compiler.common.cache.native_resolution_trace.{NativeResolutionTraceV1}
 use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
 use compiler.hir.hir_lowering.module_surface_export_index.{module_surface_name_index_build}
 use compiler.hir.hir_lowering.module_surface_registry_index.{module_surfaces_freeze, module_surfaces_frozen_alignment, module_surfaces_frozen_alignment_error, module_surfaces_validate_index_alignment}
-use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_declaration_matches, module_surface_logical_name_from_path}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_declaration_matches, module_surface_logical_name_from_path, module_surface_scv_snapshot_split_v1}
 use std.io_runtime.{hash_text}
 
 extern fn rt_hash_text(content: text) -> i64
@@ -149,6 +149,36 @@ fn module_surface_manifest_roots_v1(evidence: VisibilityManifestEvidenceV1) -> [
         roots.push(ModuleSurfaceRoot.Texts(policy.child_target_kinds))
         roots.push(ModuleSurfaceRoot.Texts(policy.child_resolution_outcomes))
     roots
+
+fn module_surface_admission_src_rel_v1(canonical_path: text) -> text:
+    """Repo-relative `src/...` path when `canonical_path` belongs to the
+    repository's `src/` tree, or `""` for non-src roots (`examples/`, `test/`,
+    `doc/`) even when those contain a nested `src/` directory
+    (bug module_below_nested_src_refused_by_name_check_2026-12-25)."""
+    val (_checkout, snap_root, snap_rel) = module_surface_scv_snapshot_split_v1(canonical_path)
+    if snap_root != "":
+        return if snap_rel.starts_with("src/"): snap_rel else: ""
+    if canonical_path.starts_with("src/"):
+        return canonical_path
+    if canonical_path.starts_with("examples/") or canonical_path.starts_with("test/") or canonical_path.starts_with("doc/"):
+        return ""
+    val cwd = module_surface_canonical_path(".")
+    if cwd != "" and canonical_path.byte_len() > cwd.byte_len() + 1:
+        val prefix = cwd + "/"
+        val cwd_is_drive = cwd.byte_len() >= 2 and cwd.char_code_at(1) == 58
+        val under_cwd = canonical_path.starts_with(prefix) or (cwd_is_drive and canonical_path.lower().starts_with(prefix.lower()))
+        if under_cwd:
+            val rel = canonical_path.substring(prefix.byte_len())
+            return if rel.starts_with("src/"): rel else: ""
+    val src_at = canonical_path.index_of("/src/")
+    if src_at < 0:
+        return ""
+    val ex_at = canonical_path.index_of("/examples/")
+    val test_at = canonical_path.index_of("/test/")
+    val doc_at = canonical_path.index_of("/doc/")
+    if (ex_at >= 0 and ex_at < src_at) or (test_at >= 0 and test_at < src_at) or (doc_at >= 0 and doc_at < src_at):
+        return ""
+    "src/" + canonical_path.substring(src_at + 5)
 
 fn module_surface_promote_roots(roots: [ModuleSurfaceRoot]) -> bool:
     val promoted = rt_transient_heap_promote(roots)
@@ -333,9 +363,13 @@ impl ModuleSurfaceBuilder:
         # admitted under their own naming conventions -- the cli closure
         # resolves examples/10_tooling/trace32_tools/t32_cli/mod.spl as
         # app.t32_cli.mod (cycle-39 verifier regression: this check rejected
-        # that admission and killed the whole cli closure at parse). The
-        # dual-tree mis-tagging the check targets only exists under src/.
-        val admit_in_src_tree = canonical_path.starts_with("src/") or canonical_path.contains("/src/")
+        # that admission and killed the whole cli closure at parse). Derive the
+        # repo-relative `src/...` path against SCV snapshot / cwd / earliest
+        # root marker so a nested `src/` under `examples/` (or a checkout
+        # directory under a parent `src/` folder) never mismatches the loader's
+        # repo-relative identity (module_below_nested_src_refused_by_name_check_2026-12-25).
+        val admit_src_rel = module_surface_admission_src_rel_v1(canonical_path)
+        val admit_in_src_tree = admit_src_rel != ""
         # Mirror-layout carve-out: vendored crates at src/lib/<crate>/src/ use
         # crate-relative module names (loader-authoritative: collections.hashmap
         # for src/lib/nogc_sync_mut/src/collections/hashmap.spl), which this
@@ -345,17 +379,11 @@ impl ModuleSurfaceBuilder:
         # mis-tagged with a compiler.* name) can never match on these paths:
         # the derivation yields lib.<crate>.src.*, never compiler.*, so the
         # comparison is vacuous here anyway.
-        var admit_path_rest = canonical_path
-        if admit_path_rest.starts_with("src/"):
-            admit_path_rest = admit_path_rest.substring(4)
-        else:
-            val src_at = admit_path_rest.index_of("/src/")
-            if src_at >= 0:
-                admit_path_rest = admit_path_rest.substring(src_at + 5)
+        val admit_path_rest = if admit_in_src_tree: admit_src_rel.substring(4) else: ""
         val admit_is_mirror_layout = admit_path_rest.starts_with("lib/") and admit_path_rest.contains("/src/")
         if admit_in_src_tree and not admit_is_mirror_layout:
             val admit_derived = module_surface_fold_std_alias(
-                module_surface_logical_name_from_path(canonical_path))
+                module_surface_logical_name_from_path(admit_src_rel))
             val admit_folded_name = module_surface_fold_std_alias(module_name)
             var admit_overlay_match = false
             if admit_derived.starts_with("compositions."):
@@ -365,7 +393,15 @@ impl ModuleSurfaceBuilder:
                     val overlay_rest = after_comp.substring(dot_idx + 1)
                     if overlay_rest != "__init__" and admit_folded_name == overlay_rest:
                         admit_overlay_match = true
-            if admit_folded_name != admit_derived and not admit_overlay_match:
+            var admit_nested_src_match = false
+            if not admit_overlay_match and admit_folded_name != admit_derived and admit_path_rest.contains("/src/"):
+                val inner_src_at = admit_path_rest.index_of("/src/")
+                if inner_src_at >= 0:
+                    val nested_derived = module_surface_fold_std_alias(
+                        module_surface_logical_name_from_path("src/" + admit_path_rest.substring(inner_src_at + 5)))
+                    if admit_folded_name == nested_derived:
+                        admit_nested_src_match = true
+            if admit_folded_name != admit_derived and not admit_overlay_match and not admit_nested_src_match:
                 return Err("module surface name disagrees with its path derivation: path={canonical_path} module_name={module_name} derived={admit_derived}")
         val surface_index = self.surfaces.len()
         val name_result = self.add_indexed_canonical_identity(
