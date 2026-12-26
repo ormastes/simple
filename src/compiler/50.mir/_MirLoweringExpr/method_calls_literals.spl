@@ -9092,7 +9092,15 @@ impl MirLowering:
                                     if nv_name == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case HirExprKind.Var(nv_sym):
                                     if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
-                                case _: ()
+                                case _:
+                                    if self.local_is_bool(local):
+                                        current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
+                                    elif self.local_is_str(local):
+                                        current_hir = HirType(kind: HirTypeKind.Str, span: elem.span)
+                                    elif self.local_is_provably_scalar_payload(local):
+                                        if val elem_mir = self.local_mir_type_of(local):
+                                            if val scalar_hir = mir_number_hir_type_v1(elem_mir):
+                                                current_hir = scalar_hir
                         case _: ()
                     if self.list_element_needs_type_v1(current_hir): shaped_element = true
                     # `-5` or a call has no type of its own; the lowered local shows its kind.
@@ -9252,7 +9260,7 @@ impl MirLowering:
         self.fresh_tuple_keys = []
         self.box_dict_key_v1(key_local, hir_expr_is_tuple_literal_v1(key_expr))
 
-    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None) -> LocalId:
+    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None, any_key: bool = false) -> LocalId:
         """Lower a dict literal `{k: v, ...}` to rt_dict_new + rt_dict_set calls.
 
         The result is a tagged i64 dict handle; the local is registered in
@@ -9288,6 +9296,8 @@ impl MirLowering:
         # name-keyed provenance to fall back on -- `{"k": P(...)}["k"].y` still
         # read field 0 (`x`) after the store-side half of #189 was fixed.
         var value_struct_name = ""
+        var first_word_struct_key = ""
+        var first_word_struct_span = Span.empty()
         var b_new = self.builder
         val new_res = b_new.emit_call(new_op, [cap_hint], MirType.i64())
         self.builder = b_new
@@ -9369,6 +9379,16 @@ impl MirLowering:
                                 observed_key_hir = true
                             elif not hir_types_equal(inferred_key_hir, current_key_hir):
                                 complete_key_hir = false
+                var entry_key_struct = self.dict_key_optional_struct_name_v1(key_local_raw)
+                if entry_key_struct == "":
+                    entry_key_struct = self.dict_key_struct_name_v1(key_local_raw)
+                if entry_key_struct != "" and self.dict_key_struct_is_word_v1(entry_key_struct):
+                    if any_key:
+                        self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{entry_key_struct}' keys a dict declared with key type 'any'; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(key_expr.span))
+                        return self.builder.emit_const_int(0)
+                    if first_word_struct_key == "":
+                        first_word_struct_key = entry_key_struct
+                        first_word_struct_span = key_expr.span
                 val key_local = self.box_struct_or_runtime_value_key_v1(self.declared_tuple_key_v1(key_expr, key_local_raw, key_context), hir_expr_is_tuple_literal_v1(key_expr))
                 var value_local: LocalId = 0
                 if val expected = value_context:
@@ -9450,6 +9470,9 @@ impl MirLowering:
                     if val insertion_result = inserted:
                         collection_operands = collection_operands.push((key_local, insertion_result))
                 self.builder = b_set
+            if not key_context.? and not complete_key_hir and first_word_struct_key != "":
+                self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{first_word_struct_key}' keys a dict literal with mixed (inferred 'any') key types; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(first_word_struct_span))
+                return self.builder.emit_const_int(0)
             val dict_type = MirType(kind: MirTypeKind.Dict(key_type, value_type))
             var b_typed = self.builder
             val typed = b_typed.new_temp(dict_type)
@@ -10400,7 +10423,17 @@ impl MirLowering:
         val mapped_raw = self.lower_inline_lambda_with_locals(map_params, map_body, [elem_raw])
         if val found_mapped_type = self.local_mir_type_of(mapped_raw):
             mapped_elem_type = found_mapped_type
-        val mapped_hir_type = self.aggregate_literal_source_type(map_body, mapped_raw)
+        var mapped_hir_type = self.aggregate_literal_source_type(map_body, mapped_raw)
+        match mapped_hir_type.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                if self.local_is_bool(mapped_raw):
+                    mapped_hir_type = HirType(kind: HirTypeKind.Bool, span: map_body.span)
+                elif self.local_is_str(mapped_raw):
+                    mapped_hir_type = HirType(kind: HirTypeKind.Str, span: map_body.span)
+                elif self.local_is_provably_scalar_payload(mapped_raw):
+                    if val scalar_hir = mir_number_hir_type_v1(mapped_elem_type):
+                        mapped_hir_type = scalar_hir
+            case _: ()
         val mapped_tagged = self.box_runtime_value(mapped_raw)
 
         var b_push = self.builder

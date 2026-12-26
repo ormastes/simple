@@ -1112,6 +1112,29 @@ impl MirLowering:
             case _: ()
         local
 
+    me presence_optional_value_promotes_v1(local: LocalId) -> bool:
+        """True iff `presence_optional_value_handle(local)` emits a canonical
+        Option handle in place of a presence-bit scalar word."""
+        if self.presence_scalar_word_bit(local) < 0 or self.is_decoded_text_option_local(local.id):
+            return false
+        if val word_ty = self.local_mir_type_of(local):
+            if not self.mir_type_is_integer(word_ty):
+                return false
+        else:
+            return false
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    match found.kind:
+                        case HirTypeKind.Optional(inner):
+                            match inner.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Named(_, _) | HirTypeKind.DynTrait(_):
+                                    return true
+                                case _: ()
+                        case _: ()
+            case None: ()
+        false
+
     me presence_optional_value_handle(local: LocalId) -> LocalId:
         """For a consumer that KEEPS a value (container element, dict value,
         tuple slot, generic argument, closure capture): an int presence word
@@ -13319,13 +13342,14 @@ impl MirLowering:
                             lw.lambda_capture_snapshot[capture_owner] = owner_snap
                         else:
                             lw.bind_local(capture_sid, loaded_local)
-                        if self.option_value_locals.contains(source_local.id):
+                        val capture_promoted_opt = self.presence_optional_value_promotes_v1(source_local)
+                        if self.option_value_locals.contains(source_local.id) or capture_promoted_opt:
                             lw.option_value_locals[loaded_local.id] = true
                         if val capture_hir = self.find_local_hir_type(source_local.id):
                             lw.remember_local_hir_type(loaded_local.id, capture_hir, 0, 0)
                         if self.kept_exists_int_locals.contains(source_local.id):
                             lw.kept_exists_int_locals[loaded_local.id] = true
-                        if self.is_runtime_value_local(source_local.id) and not (boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
+                        if (self.is_runtime_value_local(source_local.id) or capture_promoted_opt) and not (boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
                             lw.mark_runtime_value_local(loaded_local.id)
                         val capture_struct = self.struct_value_syms.get(source_local.id)
                         if capture_struct != None:
@@ -14205,7 +14229,7 @@ impl MirLowering:
             # rt_strcat_tagged concat consumers expect); an already-str local
             # passes through; any other (any-typed, tagged at runtime) value
             # routes to rt_value_to_string (tagged in, tagged out).
-            if (direct_name == "str" or direct_name == "text") and args.len() == 1:
+            if (direct_name == "str" or direct_name == "text") and args.len() == 1 and not self.is_known_top_level_function(direct_name, direct_symbol):
                 val str_arg_local = self.lower_expr(args[0].value)
                 if self.local_is_str(str_arg_local):
                     return str_arg_local
@@ -14232,7 +14256,7 @@ impl MirLowering:
                     self.mark_tagged_text_local(str_local.id)
                     return str_local
                 return str_arg_local
-            if direct_name == "int" and args.len() == 1:
+            if direct_name == "int" and args.len() == 1 and not self.is_known_top_level_function(direct_name, direct_symbol):
                 val int_arg_local = self.lower_expr(args[0].value)
                 val int_op = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_string_to_int_any"),
