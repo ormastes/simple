@@ -314,13 +314,11 @@ fn _merge_bug_database_shards_inner(mut db: SdnDatabase, path: text, retain: boo
     val shard_dir = bug_shard_dir(path)
     if _bug_is_single_shard_path(path):
         val observed = _bug_single_shard_observed(db, path)?
-        val baseline = if retain: _bug_shard_contents(db, shard_dir) else: {}
-        return Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: baseline, shard_observed: observed, readonly: not retain))
+        return Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: {}, shard_observed: observed, readonly: not retain))
     if not is_dir(shard_dir):
         return Ok(bug_database_from_sdn(db))
     val observed = _bug_merge_shards(db, shard_dir, retain)?
-    val baseline = if retain: _bug_shard_contents(db, shard_dir) else: {}
-    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: baseline, shard_observed: observed, readonly: not retain))
+    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: {}, shard_observed: observed, readonly: not retain))
 
 # Wrap an in-memory SdnDatabase in single-file mode (fixtures, snapshots).
 pub fn bug_database_from_sdn(db: SdnDatabase) -> BugDatabase:
@@ -659,6 +657,27 @@ fn _bug_shard_dbs(db: SdnDatabase, shard_dir: text) -> Dict<text, SdnDatabase>:
             per_id[id] = shard
     per_id
 
+# Single-bug shard database for `id` (valid rows only); None when empty.
+fn _bug_shard_db_for_id(db: SdnDatabase, shard_dir: text, id: text) -> SdnDatabase?:
+    if id == "":
+        return None
+    var shard = SdnDatabase.new(bug_shard_path(shard_dir, id))
+    var found = false
+    for name in bug_shard_tables():
+        if not db.tables.contains_key(name):
+            continue
+        val table: SdnTable = db.tables[name]
+        var target: SdnTable = SdnTable.new(name, table.columns)
+        var any = false
+        for row in table.valid_rows():
+            if _bug_row_id(row) == id:
+                target.add_row(row)
+                any = true
+        if any:
+            shard.tables[name] = target
+            found = true
+    if found: Some(shard) else: None
+
 # Canonical shard payload per bug id — the comparison key for "changed since load".
 fn _bug_shard_contents(db: SdnDatabase, shard_dir: text) -> Dict<text, text>:
     var out: Dict<text, text> = {}
@@ -828,11 +847,25 @@ class BugDatabase:
                 _ => pass
         row
 
+    # Capture the canonical pre-mutation logical payload of `id` once (copy-on-
+    # first-write baseline tracking), so loading thousands of shards never
+    # serializes untouched bugs in memory.
+    me _snapshot_bug_baseline(id: text):
+        if self.shard_dir == "" or self.readonly or id == "":
+            return
+        if self.shard_baseline.contains_key(id):
+            return
+        if val Some(shard) = _bug_shard_db_for_id(self.db, self.shard_dir, id):
+            self.shard_baseline[id] = shard.serialized_content()
+        else:
+            self.shard_baseline[id] = ""
+
     # Add new bug
     me add_bug(bug: Bug) -> bool:
         if self.get_bug(bug.id).?:
             return false
 
+        self._snapshot_bug_baseline(bug.id)
         val table_name = self.target_table_name(bug.status)
         if not self.db.add_row_to_table(table_name, bug_to_row(bug)):
             return false
@@ -850,6 +883,7 @@ class BugDatabase:
         if not table_opt.?:
             return
 
+        self._snapshot_bug_baseline(bug_id)
         var table = match table_opt:
             case Some(value): value
             case None: return
@@ -914,6 +948,7 @@ class BugDatabase:
             return true
         if numbering_exhausted:
             return false
+        self._snapshot_bug_baseline(id)
         val row = SdnRow.empty()
         row.set("bug_id", id)
         row.set("line_num", "{next_line}")
@@ -1006,6 +1041,7 @@ class BugDatabase:
             case Ok(value): value
             case Err(_reason): return false
 
+        self._snapshot_bug_baseline(id)
         val table_name = "bug_token_usage"
         var table: SdnTable = SdnTable.new(table_name, bug_token_usage_columns())
         match self.db.get_table(table_name):
@@ -1044,6 +1080,7 @@ class BugDatabase:
     me set_classification(c: TrackingClassification) -> bool:
         if not self.get_bug(c.item_id).?:
             return false
+        self._snapshot_bug_baseline(c.item_id)
         var db_copy = self.db
         if not upsert_classification_in_sdn(db_copy, BUG_CLASSIFICATION_TABLE, "bug_id", c):
             return false
@@ -1254,6 +1291,7 @@ class BugDatabase:
         if current_table_name == "":
             return false
 
+        self._snapshot_bug_baseline(id)
         val target_table_name = self.target_table_name(bug.status)
         var current_table = self.db.get_table_mut(current_table_name)?
         val previous_row = current_table.get_row(id)
@@ -1335,6 +1373,7 @@ class BugDatabase:
         val row = _bug_verified_fix_row(evidence, history.len() + 1)?
         val current_table_name = self.find_bug_table_name(id.value)
         val target_table_name = self.target_table_name(BugStatus.Closed)
+        self._snapshot_bug_baseline(id.value)
         val prior_modified = self.db.modified
         var prior_tables: Dict<text, SdnTable> = {}
         for (name, existing) in self.db.tables:
@@ -1387,15 +1426,17 @@ class BugDatabase:
             return published
         if not dir_create_all(self.shard_dir):
             return false
-        val shards = _bug_shard_dbs(self.db, self.shard_dir)
+        var shards: Dict<text, SdnDatabase> = {}
         var touched: [text] = []
-        for (id, shard) in shards:
-            val typed: SdnDatabase = shard
-            val before: text = self.shard_baseline.get(id) ?? ""
-            if before != typed.serialized_content():
-                touched.push(id)
-        for (id, _before) in self.shard_baseline:
-            if not shards.contains_key(id):
+        for (id, before) in self.shard_baseline:
+            val before_text: text = before
+            val shard_opt = _bug_shard_db_for_id(self.db, self.shard_dir, id)
+            val after_text: text = if val Some(s) = shard_opt:
+                shards[id] = s
+                s.serialized_content()
+            else:
+                ""
+            if before_text != after_text:
                 touched.push(id)
         if val selected = only_bug:
             if touched.len() != 1 or touched[0] != selected.value:
@@ -1425,10 +1466,12 @@ class BugDatabase:
     fn pending_shard_ids() -> [text]:
         if self.shard_dir == "":
             return []
-        val current = _bug_shard_contents(self.db, self.shard_dir)
         var touched: [text] = []
-        for (id, content) in current:
-            if (self.shard_baseline.get(id) ?? "") != content:
+        for (id, before) in self.shard_baseline:
+            val before_text: text = before
+            val shard_opt = _bug_shard_db_for_id(self.db, self.shard_dir, id)
+            val after_text: text = if val Some(s) = shard_opt: s.serialized_content() else: ""
+            if before_text != after_text:
                 touched.push(id)
         touched
 
