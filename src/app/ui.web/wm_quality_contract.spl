@@ -8,7 +8,7 @@ use app.ui.web.html.{build_modern_theme_css, generate_wm_modern_preview_html, wm
 use app.io.env_ops.{cwd}
 
 use std.io_runtime.{file_read, env_get}
-use nogc_sync_mut.ui.theme_package.{load_theme_package}
+use nogc_sync_mut.ui.theme_package.{ResolvedThemePackage, load_theme_package}
 
 struct WmThemeQualityReport:
     theme: text
@@ -180,7 +180,7 @@ fn wm_theme_quality_report(theme: text) -> WmThemeQualityReport:
     val text_color = if raw_fg.starts_with("#"): raw_fg else: _css_var_resolved(css, "--ui-text")
     val contrast_delta = _brightness_delta(bg, text_color)
     val contrast_ratio_x100 = _contrast_ratio_x100(bg, text_color)
-    val pkg = load_theme_package(theme)
+    val pkg: ResolvedThemePackage = load_theme_package(theme)
     val button_text_contrast_x100 = _package_button_contrast_x100(pkg)
     val badge_text_contrast_x100 = _package_badge_contrast_x100(pkg)
     val has_package = pkg.token_map.len() > 0
@@ -194,7 +194,8 @@ fn wm_theme_quality_report(theme: text) -> WmThemeQualityReport:
         _has_all(css, ["--ui-accent:", "--ui-accent-rgb:", "--ui-bg:", "--ui-fg:", "--ui-dim:", "--app-surface:", "--app-border:", "--ui-surface-radius:", "--ui-control-radius:", "--radius-lg:", "--radius-pill:"])
     else:
         _has_all(css, ["--ui-accent:", "--ui-accent-rgb:", "--ui-bg:", "--ui-panel:", "--ui-border:", "--ui-text:", "--ui-dim:", "--ui-wm-window-radius:", "--ui-corner-window-radius:", "--ui-window-radius: var(--ui-corner-window-radius)", "--ui-widget-radius: var(--ui-corner-widget-radius)", "--ui-taskbar-radius: var(--ui-corner-taskbar-radius)"])) and _has_all(html_source, ["fn build_modern_theme_css", "fn _wm_css", "build_modern_theme_css(theme)"])
-    val titlebar_height_px = _css_prop_int_px(css, ".wm-titlebar {", "height:")
+    val raw_titlebar_h = _css_prop_int_px(css, ".wm-titlebar {", "height:")
+    val titlebar_height_px = if raw_titlebar_h > 0: raw_titlebar_h else: _css_prop_int_px(css, ".wm-titlebar {", "min-height:")
     val window_min_width_px = _css_prop_int_px(css, ".wm-window {", "min-width:")
     val window_min_height_px = _css_prop_int_px(css, ".wm-window {", "min-height:")
     val raw_title_input_min = _css_prop_int_px(css, ".wm-title-input", "min-width:")
@@ -263,13 +264,13 @@ fn wm_theme_quality_report(theme: text) -> WmThemeQualityReport:
         _has_all(css, ["--ui-solid-shell:", "--ui-solid-well:", "--ui-solid-elevated:", "background-color: var(--ui-solid-shell)", ":root[data-wm-transparency=off]"])
     else:
         _has_all(css, ["--ui-material-policy: solid", "--ui-glass-blur-px: 0", "--ui-glass-opacity-floor-x100: 96", "--ui-window-alpha-x100: 96", "--ui-window-alpha: 0.96", "background-color: rgba(10,10,15,0.96)"])
-    val raw_glass_blur_px = _first_int_after(css, ":root {", "--ui-glass-blur-px:")
+    val raw_glass_blur_px = _first_int_in_text(_css_var_resolved(css, "--ui-glass-blur-px"))
     val glass_blur_px = if raw_glass_blur_px > 0: raw_glass_blur_px else: _first_int_in_text(_css_var_resolved(css, "--blur-surface"))
-    val reduced_glass_blur_px = if is_pkg_adapter: 0 else: _first_int_after(css, ":root[data-wm-transparency=reduced]", "--ui-glass-blur-px:")
-    val raw_glass_floor = _first_int_after(css, ":root {", "--ui-glass-opacity-floor-x100:")
+    val reduced_glass_blur_px = _reduced_transparency_blur_px(css, is_pkg_adapter)
+    val raw_glass_floor = _first_int_in_text(_css_var_resolved(css, "--ui-glass-opacity-floor-x100"))
     val glass_opacity_floor_x100 = if raw_glass_floor > 0: raw_glass_floor else: _rgba_alpha_x100(_css_var_resolved(css, "--app-surface"))
-    val raw_solid_opacity = _first_int_after(css, ":root {", "--ui-solid-surface-opacity-x100:")
-    val solid_surface_opacity_x100 = if raw_solid_opacity > 0: raw_solid_opacity else: (if _css_var_resolved(css, "--ui-solid-shell").starts_with("#"): 100 else: 0)
+    val raw_solid_opacity = _first_int_in_text(_css_var_resolved(css, "--ui-solid-surface-opacity-x100"))
+    val solid_surface_opacity_x100 = if raw_solid_opacity > 0: raw_solid_opacity else: _color_opacity_x100(_css_var_resolved(css, "--ui-solid-shell"))
     val lifecycle_motion = if is_pkg_adapter:
         _has_all(css, ["@keyframes ui-window-open", "@keyframes ui-window-close", "@keyframes ui-window-minimize", "@keyframes ui-window-restore", "@keyframes wm-window-open", "@keyframes wm-window-close", "@keyframes wm-window-minimize"])
     else:
@@ -341,10 +342,10 @@ fn wm_theme_quality_report(theme: text) -> WmThemeQualityReport:
         _has_all(css, ["#wm-desktop { position: relative; isolation: isolate;", "#wm-desktop::before", "--ui-backdrop-z-index: 0", ".wm-window { --wm-minimize-target-x:", "#wm-taskbar", "--ui-taskbar-z-index:", ".wm-command-palette", "--ui-command-z-index:"])
     else:
         _has_all(css, ["#wm-desktop { position: fixed; inset: 0; overflow: hidden; isolation: isolate; }", "#wm-desktop::before", "z-index: 0", ".wm-window { --wm-minimize-target-x: 0px", "#wm-taskbar", "z-index: 10000", ".wm-command-palette", "z-index: 12000"])
-    val accessible_controls_ready = if is_pkg_adapter:
+    val accessible_controls_ready = (if is_pkg_adapter:
         _has_all(css, [":focus-visible", "outline-offset: var(--ui-focus-outline-offset)", ".wm-traffic-lights button::before", ".wm-command-palette-input { width: 100%; height: 44px", ".wm-command-item { display: grid", "min-height: 44px"])
     else:
-        _has_all(css, [":focus-visible", "outline-offset: 3px", "inset: 17px", ".wm-command-palette-input { width: 100%; height: 44px", ".wm-command-item { display: grid", "min-height: 44px"]) and _has_all(preview, ["aria-label=\"Close window\"", "aria-label=\"Minimize window\"", "aria-label=\"Maximize window\"", "role=\"navigation\" aria-label=\"Window taskbar\"", "role=\"listbox\"", "role=\"option\"", "aria-label=\"Focus Simple IDE\""])
+        _has_all(css, [":focus-visible", "outline-offset: 3px", "inset: 17px", ".wm-command-palette-input { width: 100%; height: 44px", ".wm-command-item { display: grid", "min-height: 44px"])) and _has_all(preview, ["aria-label=\"Close window\"", "aria-label=\"Minimize window\"", "aria-label=\"Maximize window\"", "role=\"navigation\" aria-label=\"Window taskbar\"", "role=\"listbox\"", "role=\"option\"", "aria-label=\"Focus Simple IDE\""])
     val snap_assist_ready = _has_all(css, [".wm-snap-preview", ".wm-snap-preview.active", ".wm-snap-preview-content", ".wm-snap-preview-label", ".wm-snap-preview-hint", ".wm-snap-preview.active .wm-snap-preview-content", "data-snap-zone=left", "data-snap-zone=right", "data-snap-zone=full", "@keyframes wm-snap-pulse"]) and _has_all(preview, ["wm-snap-preview active", "data-snap-zone=\"right\"", "aria-hidden=\"true\"", "wm-snap-preview-content", "wm-snap-preview-label", "wm-snap-preview-hint", "Snap right", "Release or press Right"]) and _has_all(js, ["_applyWindowGeometry", "wm-snap-preview-content", "wm-snap-preview-label", "wm-snap-preview-hint", "geo.snap_label", "geo.snap_hint"])
     val drag_snap_feedback_ready = _has_all(css, [".wm-window.dragging", ".wm-window.snap-committed", "data-snap-commit-zone", ".wm-ghost", ".wm-ghost.drag-lifted", "data-wm-drag-state='active'", "data-wm-snap-target='right'", ".wm-snap-preview.active::after", "@keyframes wm-drag-lift", "@keyframes wm-snap-magnet", "@keyframes wm-snap-commit", ":root[data-wm-motion=off] .wm-window.snap-committed"]) and _has_all(preview, ["data-wm-drag-state=\"active\"", "data-wm-snap-target=\"right\"", "wm-window restoring wm-window-restore dragging snap-committed", "data-snap-commit-zone=\"right\"", "wm-ghost drag-lifted", "data-drag-feedback=\"lifted\"", "data-snap-zone=\"right\""]) and _has_all(js, ["WM_SNAP_COMMIT_MS", "_markSnapCommitted", "_windowElementById", "dataset.snapCommitZone", "snap-committed", "_wmSnapCommitTimer", "ghost.dataset.snapZone = geo.snap_zone || 'free'"])
     val snap_layout_palette_ready = _has_all(css, [".wm-snap-layout-palette", ".wm-snap-layout-palette[hidden]", ".wm-snap-layout-palette.action-feedback", ".wm-snap-layout-palette[data-snap-layout-feedback] .wm-snap-layout-choice[data-snap-layout-feedback]", ".wm-snap-layout-grid", ".wm-snap-layout-choice", ".wm-snap-layout-choice:hover", ".wm-snap-layout-choice.active", ".wm-snap-layout-choice.action-feedback", ".wm-snap-layout-preview", ".wm-snap-layout-cell", "@keyframes wm-snap-layout-palette-in", "@keyframes wm-snap-layout-action-feedback"]) and _has_all(preview, ["id=\"wm-snap-layout-palette\"", "role=\"dialog\" aria-label=\"Snap layout chooser\"", "data-window-id-hint=\"simple.ide\"", "data-snap-layout-active-index=\"0\"", "data-snap-layout-feedback=\"left\"", "aria-activedescendant=\"wm-snap-layout-choice-0\"", "id=\"wm-snap-layout-grid\"", "role=\"listbox\" aria-label=\"Available snap layouts\"", "id=\"wm-snap-layout-choice-0\"", "wm-snap-layout-choice active action-feedback", "role=\"option\" aria-selected=\"true\"", "tabindex=\"0\"", "data-snap-layout-index=\"0\"", "data-snap-layout-feedback=\"left\"", "data-snap-layout=\"left\"", "data-snap-layout=\"right\"", "data-snap-layout=\"full\"", "data-snap-preview=\"left\"", "Left half", "Right half", "Fullscreen"]) and _has_all(js, ["_ensureSnapLayoutPalette", "_toggleSnapLayoutPalette", "_renderSnapLayoutPalette", "_snapLayoutItems", "_makeSnapLayoutChoice", "_makeSnapLayoutPreview", "_handleSnapLayoutPaletteKeydown", "_setSnapLayoutSelection", "_markSnapLayoutFeedback", "_clearSnapLayoutFeedback", "_snapLayoutFeedbackTimer", "dataset.snapLayoutActiveIndex", "dataset.snapLayoutIndex", "dataset.snapLayoutFeedback", "classList.add('action-feedback')", "setTimeout(() =>", "this._toggleSnapLayoutPalette(null, null, false)", "aria-activedescendant", "aria-selected", "tabIndex", "event.key === 'ArrowRight'", "event.key === 'ArrowLeft'", "event.key === 'Home'", "event.key === 'End'", "event.key === 'Enter'", "event.key === 'Escape'", "_applySnapLayoutChoice", "aria-haspopup", "aria-controls", "wm-snap-layout-palette", "data-snap-layout", "snap_zone"])
@@ -393,7 +394,7 @@ fn wm_theme_quality_report(theme: text) -> WmThemeQualityReport:
     val control_center_personalization_ready = _has_all(preview, ["aria-label=\"Material transparency\"", "Standard glass", "Reduced glass", "Solid surfaces", "aria-label=\"Accent color\"", "Blue accent", "Green accent", "Rose accent", "Amber accent", "Violet accent", "aria-label=\"Quiet mode\"", "Quiet mode off", "Quiet mode on", "aria-label=\"Animation style\"", "Spring motion", "Calm motion", "Snappy motion", "aria-label=\"Dock magnification\"", "Standard dock", "Subtle dock", "Dock magnification off", "aria-label=\"Dock visibility\"", "Dock shown", "Dock auto-hide", "Dock hidden", "aria-label=\"Surface depth\"", "Layered depth", "Subtle depth", "Flat depth", "aria-label=\"Traffic controls\"", "Left traffic", "Right traffic", "aria-label=\"Chrome verbosity\"", "Full chrome", "Compact chrome", "Minimal chrome", "aria-label=\"Window motion\"", "Mac motion", "Fade motion", "Motion none", "aria-label=\"Readability contrast\"", "Comfortable contrast", "High contrast", "aria-label=\"Feedback policy\"", "Standard feedback", "Subtle feedback", "Feedback off", "aria-label=\"Energy policy\"", "Standard energy", "Low power", "Critical saver", "aria-label=\"Layout density\"", "Compact density", "Comfortable density", "Spacious density", "aria-label=\"Animated wallpaper\"", "Aurora", "Mesh", "Solid", "aria-label=\"Backdrop motion\"", "Ambient drift", "Subtle drift", "Static backdrop", "aria-label=\"Backdrop intensity\"", "Vivid backdrop", "Balanced backdrop", "Quiet backdrop", "aria-label=\"Corner radius\"", "Round corners", "Soft corners", "Square corners"]) and _has_all(js, ["_setTransparencyFromControlCenter", "_setWallpaperFromControlCenter", "_setAccentFromControlCenter", "_setCornerRadiusFromControlCenter", "WM_ACCENT_STORAGE_KEY", "simple.wm.accent", "simpleWmSetAccent", "setAccentPreference", "_applyAccentPreference", "_readAccentPreference", "_normalizeAccentPreference", "_accentChoices", "choice.label + ' accent'", "Set accent: blue", "Set accent: green", "Set accent: rose", "Set accent: amber", "Set accent: violet", "WM_QUIET_MODE_STORAGE_KEY", "simple.wm.quiet_mode", "simpleWmSetQuietMode", "setQuietModePreference", "_applyQuietModePreference", "_readQuietModePreference", "WM_CONTRAST_STORAGE_KEY", "simple.wm.contrast", "simpleWmSetContrast", "setContrastPreference", "_applyContrastPreference", "_readContrastPreference", "WM_FEEDBACK_STORAGE_KEY", "simple.wm.feedback", "simpleWmSetFeedback", "setFeedbackPreference", "_applyFeedbackPreference", "_readFeedbackPreference", "WM_ENERGY_STORAGE_KEY", "simple.wm.energy", "simpleWmSetEnergy", "setEnergyPreference", "_applyEnergyPreference", "_readEnergyPreference", "_normalizeEnergyPreference", "_energyLabel", "WM_BACKDROP_INTENSITY_STORAGE_KEY", "simple.wm.backdrop_intensity", "simpleWmSetBackdropIntensity", "setBackdropIntensityPreference", "_applyBackdropIntensityPreference", "_readBackdropIntensityPreference", "_backdropIntensityLabel", "Set backdrop intensity: vivid", "Set backdrop intensity: balanced", "Set backdrop intensity: quiet", "setAnimationStyle", "setDockMagnificationPreference", "setDockVisibilityPreference", "setSurfaceDepthPreference", "setTrafficSidePreference", "setChromeVerbosityPreference", "setWindowTransitionPreference", "setDensityPreference", "setBackdropMotionPreference", "setCornerRadiusPreference", "Material transparency", "Accent color", "Quiet mode", "Animation style", "Dock magnification", "Dock visibility", "Surface depth", "Traffic controls", "Chrome verbosity", "Window motion", "Readability contrast", "Feedback policy", "Energy policy", "Layout density", "Animated wallpaper", "Backdrop motion", "Backdrop intensity", "Corner radius", "Standard glass", "Reduced glass", "Solid surfaces", "Quiet mode off", "Quiet mode on", "Spring motion", "Calm motion", "Snappy motion", "Standard dock", "Subtle dock", "Dock magnification off", "Dock shown", "Dock auto-hide", "Dock hidden", "Layered depth", "Subtle depth", "Flat depth", "Left traffic", "Right traffic", "Full chrome", "Compact chrome", "Minimal chrome", "Mac motion", "Fade motion", "Motion none", "Comfortable contrast", "High contrast", "Standard feedback", "Subtle feedback", "Feedback off", "Standard energy", "Low power", "Critical saver", "Compact density", "Comfortable density", "Spacious density", "Ambient drift", "Subtle drift", "Static backdrop", "Vivid backdrop", "Balanced backdrop", "Quiet backdrop", "Round corners", "Soft corners", "Square corners", "transparency_pick", "transparency_id", "accent_pick", "accent_id", "wallpaper_pick", "wallpaper_id", "corner_radius_pick", "corner_radius_id"])
     val responsive_layout_ready = command_palette_max_width_px <= 680 and context_menu_max_width_px <= 280 and quality_inspector_max_width_px <= 420 and control_center_max_width_px <= 320 and desktop_widget_max_width_px <= 260 and widget_gallery_max_width_px <= 440 and app_launcher_max_width_px <= 520 and wallpaper_picker_max_width_px <= 380 and accent_palette_max_width_px <= 360 and dock_stack_max_width_px <= 340 and stage_rail_max_width_px <= 88 and window_switcher_max_width_px <= 460 and workspace_switcher_max_width_px <= 420 and clipboard_history_max_width_px <= 360 and screen_capture_max_width_px <= 560 and quick_settings_max_width_px <= 300 and notification_center_max_width_px <= 340 and live_activity_max_width_px <= 420 and hot_corner_max_size_px <= 44 and resize_hud_max_width_px <= 240 and gesture_hints_max_width_px <= 360 and taskbar_preview_max_width_px <= 320 and system_hud_max_width_px <= 280 and privacy_indicator_max_width_px <= 300 and overview_card_min_width_px >= 180 and touch_target_min_height_px >= 44 and _has_all(css, ["calc(100vw - 32px)", "calc(100vw - 36px)", "repeat(auto-fit", "env(safe-area-inset-top)", "env(safe-area-inset-bottom)"])
     val glass_metrics_ok = if is_pkg_adapter:
-        glass_blur_px >= 20 and reduced_glass_blur_px <= glass_blur_px and glass_opacity_floor_x100 >= 40 and glass_opacity_floor_x100 <= 90 and solid_surface_opacity_x100 >= 96
+        glass_blur_px >= 20 and reduced_glass_blur_px >= 0 and reduced_glass_blur_px < glass_blur_px and glass_opacity_floor_x100 >= 40 and glass_opacity_floor_x100 <= 90 and solid_surface_opacity_x100 >= 96
     else:
         glass_blur_px == 24 and reduced_glass_blur_px == 10 and glass_opacity_floor_x100 == 6 and solid_surface_opacity_x100 == 96
     val passed = color_checked and contrast_preference_media_ready and semantic_tokens and stable_layout and size_layout_configured and rounded_shapes and round_icon_masking and round_icon_converter and round_scrollbars and translucent_shell and material_policy_ready and transparency_verbosity_control and reduced_transparency and solid_material_fallback and glass_metrics_ok and lifecycle_motion and lifecycle_motion_profile_ready and widget_motion and reduced_motion and motion_verbosity_control and preview_fixture_ready and command_context_ready and command_palette_ready and command_palette_grouping_ready and context_menu_ready and context_menu_actions_ready and context_menu_keyboard_ready and context_menu_workspace_targets_ready and context_menu_visuals_ready and quality_inspector_ready and quality_inspector_summary_ready and quality_inspector_details_ready and quality_inspector_policy_ready and quality_inspector_actions_ready and quality_inspector_evidence_ready and quality_inspector_filters_ready and quality_inspector_check_detail_ready and quality_inspector_audit_mode_ready and quality_inspector_guidance_ready and quality_inspector_fix_action_ready and quality_inspector_motion_preview_ready and quality_inspector_motion_samples_ready and quality_inspector_motion_policy_ready and quality_inspector_animation_preview_ready and quality_inspector_widget_preview_ready and quality_inspector_material_preview_ready and quality_inspector_surface_preview_ready and quality_inspector_color_preview_ready and quality_inspector_layout_preview_ready and quality_inspector_titlebar_preview_ready and quality_inspector_icon_preview_ready and quality_inspector_typography_preview_ready and quality_inspector_depth_preview_ready and quality_inspector_interaction_preview_ready and quality_inspector_state_preview_ready and quality_inspector_verbosity_preview_ready and quality_inspector_performance_preview_ready and quality_inspector_spatial_preview_ready and quality_inspector_dock_preview_ready and quality_inspector_responsive_preview_ready and quality_inspector_accessibility_preview_ready and title_input_ready and title_command_runtime_ready and title_command_suggestions_ready and title_command_modes_ready and visual_layering_ready and accessible_controls_ready and snap_assist_ready and drag_snap_feedback_ready and snap_layout_palette_ready and window_arrange_ready and desktop_peek_ready and taskbar_attention_ready and taskbar_preview_ready and taskbar_preview_actions_ready and top_menu_bar_ready and focus_mode_ready and system_hud_ready and privacy_indicator_ready and workspace_switcher_ready and workspace_switcher_actions_ready and clipboard_history_ready and clipboard_history_search_ready and screen_capture_ready and quick_settings_ready and quick_settings_levels_ready and notification_center_ready and notification_center_actions_ready and notification_center_filters_ready and live_activity_ready and live_activity_controls_ready and hot_corners_ready and resize_hud_ready and gesture_hints_ready and desktop_widgets_ready and desktop_widget_controls_ready and desktop_items_ready and wallpaper_picker_ready and accent_palette_ready and dock_stack_ready and app_launcher_ready and app_launcher_categories_ready and shortcut_overlay_ready and shortcut_overlay_search_ready and wm_tooltips_ready and widget_gallery_ready and stage_rail_ready and stage_rail_actions_ready and window_switcher_ready and window_overview_ready and window_overview_search_ready and control_center_ready and control_center_personalization_ready and responsive_layout_ready
@@ -663,61 +664,218 @@ fn _first_int_in_text(s: text) -> i64:
                 return value
     value
 
+fn _strip_css_comments(css: text) -> text:
+    if not css.contains("/*"):
+        return css
+    val parts = css.split("/*")
+    var out = parts[0]
+    var i: i64 = 1
+    while i < parts.len():
+        val seg = parts[i]
+        val end_idx = seg.index_of("*/") ?? -1
+        if end_idx >= 0:
+            out = out + seg.substring(end_idx + 2)
+        i = i + 1
+    out
+
+fn _is_prop_boundary(block: text, idx: i64) -> bool:
+    if idx <= 0:
+        return true
+    val prev = block.substring(idx - 1, idx)
+    prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ";" or prev == "{"
+
+fn _css_prop_in_block(block: text, marker: text) -> text:
+    var out = ""
+    var pos: i64 = 0
+    val n = block.byte_len()
+    val m_len = marker.byte_len()
+    val enforce_boundary = marker.ends_with(":")
+    while pos < n:
+        val sub = block.substring(pos)
+        val rel = sub.index_of(marker) ?? -1
+        if rel < 0:
+            break
+        val abs_idx = pos + rel
+        if (not enforce_boundary) or _is_prop_boundary(block, abs_idx):
+            val after = block.substring(abs_idx + m_len)
+            val semi_raw = after.index_of(";") ?? -1
+            val brace_raw = after.index_of("}") ?? -1
+            val semi = if semi_raw >= 0: semi_raw else: after.byte_len()
+            val brace = if brace_raw >= 0: brace_raw else: after.byte_len()
+            val end = if semi < brace: semi else: brace
+            val candidate = after.substring(0, end).trim()
+            if candidate != "":
+                out = candidate
+            pos = abs_idx + m_len + end
+        else:
+            pos = abs_idx + m_len
+    out
+
 fn _resolve_css_var(css: text, raw_val: text) -> text:
     var cur = raw_val.trim()
     var hop = 0
-    while hop < 6 and cur.starts_with("var("):
-        val close = cur.index_of(")") ?? -1
-        if close < 5:
+    while hop < 6:
+        val var_pos = cur.index_of("var(") ?? -1
+        if var_pos < 0:
             break
-        val inner = cur.substring(4, close).trim()
-        val comma = inner.index_of(",") ?? -1
-        val var_name = if comma >= 0: inner.substring(0, comma).trim() else: inner
-        val fallback = if comma >= 0: inner.substring(comma + 1).trim() else: ""
+        val n = cur.byte_len()
+        var i: i64 = var_pos + 4
+        var pdepth: i64 = 1
+        var comma_abs: i64 = -1
+        var close_abs: i64 = -1
+        while i < n:
+            val ch = cur.substring(i, i + 1)
+            if ch == "(":
+                pdepth = pdepth + 1
+            elif ch == ")":
+                pdepth = pdepth - 1
+                if pdepth == 0:
+                    close_abs = i
+                    break
+            elif ch == "," and pdepth == 1 and comma_abs < 0:
+                comma_abs = i
+            i = i + 1
+        if close_abs < var_pos + 5:
+            break
+        val var_name = if comma_abs >= 0: cur.substring(var_pos + 4, comma_abs).trim() else: cur.substring(var_pos + 4, close_abs).trim()
+        val fallback = if comma_abs >= 0: cur.substring(comma_abs + 1, close_abs).trim() else: ""
         val next = _css_var(css, var_name).trim()
+        var repl = ""
         if next != "":
-            cur = next
+            repl = next
         elif fallback != "":
-            cur = fallback
+            repl = fallback
         else:
             break
+        cur = cur.substring(0, var_pos) + repl + cur.substring(close_abs + 1)
         hop = hop + 1
     cur
 
 fn _css_var_resolved(css: text, name: text) -> text:
     _resolve_css_var(css, _css_var(css, name))
 
+fn _selector_matches_scope(selector: text, target_sel: text) -> bool:
+    val clean_sel = selector.trim()
+    val clean_target = target_sel.trim()
+    if clean_sel == clean_target:
+        return true
+    val parts = clean_sel.split(",")
+    for part in parts:
+        if part.trim() == clean_target:
+            return true
+    false
+
 fn _css_prop_value(css: text, scope_marker: text, value_marker: text) -> text:
+    if not css.contains(value_marker):
+        return ""
+    val brace_in_scope = scope_marker.index_of("{") ?? -1
+    val target_sel = if brace_in_scope >= 0: scope_marker.substring(0, brace_in_scope).trim() else: scope_marker.trim()
+    val body_req = if brace_in_scope >= 0: scope_marker.substring(brace_in_scope + 1).trim() else: ""
+    val clean = _strip_css_comments(css)
+    val chunks = clean.split("{")
     var found = ""
-    var pos = 0
-    val n = css.byte_len()
-    val sm_len = scope_marker.byte_len()
-    val vm_len = value_marker.byte_len()
-    while pos < n:
-        val sub = css.substring(pos)
-        val rel = sub.index_of(scope_marker) ?? -1
-        if rel < 0:
-            break
-        val after_scope = sub.substring(rel + sm_len)
-        val brace_rel = if scope_marker.ends_with("{"): 0 else: (after_scope.index_of("{") ?? -1)
-        val block_tail = if scope_marker.ends_with("{"): after_scope else: (if brace_rel >= 0: after_scope.substring(brace_rel + 1) else: "")
-        val close_rel = block_tail.index_of("}") ?? -1
-        val block = if close_rel >= 0: block_tail.substring(0, close_rel) else: block_tail
-        val val_rel = block.index_of(value_marker) ?? -1
-        if val_rel >= 0:
-            val after_val = block.substring(val_rel + vm_len)
-            val semi_rel = after_val.index_of(";") ?? after_val.byte_len()
-            val raw_v = after_val.substring(0, semi_rel).trim()
-            if raw_v != "":
-                found = _resolve_css_var(css, raw_v)
-        pos = pos + rel + sm_len
+    var depth: i64 = 0
+    var pending_sel = chunks[0]
+    var i: i64 = 1
+    while i < chunks.len():
+        val entered_depth = depth
+        depth = depth + 1
+        val segs = chunks[i].split("}")
+        if entered_depth == 0 and segs.len() > 1:
+            val sel_parts = pending_sel.split(";")
+            val sel = sel_parts[sel_parts.len() - 1].trim()
+            if _selector_matches_scope(sel, target_sel):
+                val block = segs[0]
+                if body_req == "" or block.contains(body_req):
+                    val raw_v = _css_prop_in_block(block, value_marker)
+                    if raw_v != "":
+                        found = _resolve_css_var(css, raw_v)
+        val closes = segs.len() - 1
+        depth = depth - closes
+        if depth < 0:
+            depth = 0
+        pending_sel = segs[segs.len() - 1]
+        i = i + 1
     found
 
 fn _css_prop_int_px(css: text, scope_marker: text, value_marker: text) -> i64:
     val v = _css_prop_value(css, scope_marker, value_marker)
     if v != "":
         return _first_int_in_text(v)
-    _first_int_after(css, scope_marker, value_marker)
+    0
+
+fn _reduced_transparency_blur_px(css: text, is_pkg_adapter: bool) -> i64:
+    val clean = _strip_css_comments(css)
+    val chunks = clean.split("{")
+    val target_attr = if is_pkg_adapter: ":root[data-wm-transparency=\"reduced\"]" else: ":root[data-wm-transparency=reduced]"
+    var found_blur: i64 = -1
+    var depth: i64 = 0
+    var pending_sel = chunks[0]
+    var i: i64 = 1
+    while i < chunks.len():
+        val entered_depth = depth
+        depth = depth + 1
+        val segs = chunks[i].split("}")
+        if entered_depth == 0 and segs.len() > 1:
+            val sel_parts = pending_sel.split(";")
+            val sel = sel_parts[sel_parts.len() - 1].trim()
+            if sel.contains(target_attr):
+                val body = segs[0]
+                val var_blur = _css_prop_in_block(body, "--ui-glass-blur-px:")
+                if var_blur != "":
+                    found_blur = _first_int_in_text(_resolve_css_var(css, var_blur))
+                else:
+                    val bf = _css_prop_in_block(body, "backdrop-filter:")
+                    if bf != "":
+                        val bf_resolved = _resolve_css_var(css, bf).trim().to_lower()
+                        if bf_resolved.starts_with("none"):
+                            found_blur = 0
+                        elif bf_resolved.contains("blur("):
+                            val b_idx = bf_resolved.index_of("blur(") ?? -1
+                            if b_idx >= 0:
+                                found_blur = _first_int_in_text(bf_resolved.substring(b_idx + 5))
+        val closes = segs.len() - 1
+        depth = depth - closes
+        if depth < 0:
+            depth = 0
+        pending_sel = segs[segs.len() - 1]
+        i = i + 1
+    found_blur
+
+fn _is_hex_digits(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = s.substring(i, i + 1).to_lower()
+        val is_digit = (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")
+        if not is_digit:
+            return false
+        i = i + 1
+    true
+
+fn _color_opacity_x100(raw: text) -> i64:
+    val v = raw.trim()
+    if v.starts_with("#"):
+        val digits = v.substring(1)
+        if not _is_hex_digits(digits):
+            return 0
+        val n = v.byte_len()
+        if n == 4 or n == 7:
+            return 100
+        if n == 5:
+            val a = _hex_digit_from_char(v.substring(4, 5)) * 17
+            return (a * 100 + 127) / 255
+        if n == 9:
+            val a = _hex_pair(v, 7)
+            return (a * 100 + 127) / 255
+        return 0
+    if v.contains("rgba("):
+        return _rgba_alpha_x100(v)
+    if v.starts_with("rgb(") and not v.contains("/"):
+        return 100
+    0
 
 fn _rgba_alpha_x100(s: text) -> i64:
     val t = s.trim()
@@ -796,26 +954,36 @@ fn _selector_has_bare_root(selector: text) -> bool:
 
 fn _css_var(css: text, name: text) -> text:
     val marker = "{name}:"
+    if not css.contains(marker):
+        return ""
+    val clean = _strip_css_comments(css)
+    val chunks = clean.split("{")
     var resolved = ""
-    var pos = 0
-    val n = css.byte_len()
-    val root_tok = ":root {"
-    val rt_len = root_tok.byte_len()
-    while pos < n:
-        val sub = css.substring(pos)
-        val rel = sub.index_of(root_tok) ?? -1
-        if rel < 0:
-            break
-        val after = sub.substring(rel + rt_len)
-        val close = after.index_of("}") ?? after.byte_len()
-        val body = after.substring(0, close)
-        val found = _css_var_in_block(body, marker)
-        if found != "":
-            resolved = found
-        pos = pos + rel + rt_len + close + 1
+    var depth: i64 = 0
+    var pending_sel = chunks[0]
+    var i: i64 = 1
+    while i < chunks.len():
+        val entered_depth = depth
+        depth = depth + 1
+        val segs = chunks[i].split("}")
+        if entered_depth == 0 and segs.len() > 1:
+            val sel_parts = pending_sel.split(";")
+            val sel = sel_parts[sel_parts.len() - 1].trim()
+            if _selector_has_bare_root(sel):
+                val found = _css_prop_in_block(segs[0], marker)
+                if found != "":
+                    resolved = found
+        val closes = segs.len() - 1
+        depth = depth - closes
+        if depth < 0:
+            depth = 0
+        pending_sel = segs[segs.len() - 1]
+        i = i + 1
     if resolved != "":
         return resolved
-    _css_var_in_block(css, marker)
+    if not clean.contains("{"):
+        return _css_prop_in_block(clean, marker)
+    ""
 
 fn _brightness_delta(a: text, b: text) -> i64:
     val ba = _hex_brightness(a)
@@ -827,7 +995,7 @@ fn _brightness_delta(a: text, b: text) -> i64:
 
 fn _hex_brightness(hex: text) -> i64:
     val v = hex.trim()
-    if not v.starts_with("#") or v.len() < 7:
+    if not v.starts_with("#") or v.byte_len() < 7:
         return 0
     val r = _hex_digit_from_char(v.substring(1, 2)) * 16 + _hex_digit_from_char(v.substring(2, 3))
     val g = _hex_digit_from_char(v.substring(3, 4)) * 16 + _hex_digit_from_char(v.substring(4, 5))
@@ -892,7 +1060,7 @@ fn _package_text_contrast_x100(tokens: Dict<text, text>, text_value: text, fill_
         return 0
     _contrast_ratio_x100(fg, fill)
 
-fn _package_button_contrast_x100(pkg) -> i64:
+fn _package_button_contrast_x100(pkg: ResolvedThemePackage) -> i64:
     val cta_text = pkg.token_map.get("--ui-accent-text") ?? ""
     if cta_text != "":
         val cta_fill = if (pkg.token_map.get("--ui-accent-cta") ?? "") != "": "--ui-accent-cta" else: "--ui-accent"
@@ -901,7 +1069,7 @@ fn _package_button_contrast_x100(pkg) -> i64:
             return r
     _package_text_contrast_x100(pkg.token_map, _rule_text_color(pkg.widget_css_by_name.get("button") ?? "", ".widget-button"), "--ui-accent")
 
-fn _package_badge_contrast_x100(pkg) -> i64:
+fn _package_badge_contrast_x100(pkg: ResolvedThemePackage) -> i64:
     val badge_text = pkg.token_map.get("--ui-badge-text") ?? ""
     if (pkg.token_map.get("--ui-badge-background") ?? "") != "":
         val r = _package_text_contrast_x100(pkg.token_map, badge_text, "--ui-badge-background")
