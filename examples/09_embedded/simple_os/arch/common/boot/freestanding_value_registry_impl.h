@@ -220,6 +220,9 @@ void *rt_struct_alloc(int64_t size)
         return 0;
     }
     simpleos_fv_append_locked(chunk, raw, (size_t)size);
+#ifdef SIMPLEOS_FV_STRUCT_REGISTERED
+    SIMPLEOS_FV_STRUCT_REGISTERED();
+#endif
     simpleos_fv_unlock();
     return ptr;
 }
