@@ -1110,34 +1110,92 @@ impl HirLowering:
         match formal.kind:
             case HirTypeKind.TypeParam(name, _):
                 for expected_name in names:
-                    if expected_name == name and not out.has(name):
-                        out[name] = actual
+                    if expected_name == name:
+                        if not out.has(name):
+                            out[name] = actual
+                        elif not hir_types_equal(out[name], actual):
+                            out[name] = HirType(kind: HirTypeKind.Error, span: actual.span)
                         return out
                 out
-            case HirTypeKind.Optional(f_inner) | HirTypeKind.Array(f_inner, _) | HirTypeKind.Slice(f_inner) | HirTypeKind.Unique(f_inner) | HirTypeKind.Shared(f_inner) | HirTypeKind.Weak(f_inner) | HirTypeKind.Isolated(f_inner) | HirTypeKind.Ref(f_inner, _) | HirTypeKind.Ptr(f_inner, _):
+            case HirTypeKind.Optional(f_inner):
                 match actual.kind:
-                    case HirTypeKind.Optional(a_inner) | HirTypeKind.Array(a_inner, _) | HirTypeKind.Slice(a_inner) | HirTypeKind.Unique(a_inner) | HirTypeKind.Shared(a_inner) | HirTypeKind.Weak(a_inner) | HirTypeKind.Isolated(a_inner) | HirTypeKind.Ref(a_inner, _) | HirTypeKind.Ptr(a_inner, _):
+                    case HirTypeKind.Optional(a_inner):
                         return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
                     case _: ()
-            case HirTypeKind.Dict(fk, fv) | HirTypeKind.Result(fk, fv):
+            case HirTypeKind.Array(f_inner, _):
                 match actual.kind:
-                    case HirTypeKind.Dict(ak, av) | HirTypeKind.Result(ak, av):
+                    case HirTypeKind.Array(a_inner, _):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Slice(f_inner):
+                match actual.kind:
+                    case HirTypeKind.Slice(a_inner):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Unique(f_inner):
+                match actual.kind:
+                    case HirTypeKind.Unique(a_inner):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Shared(f_inner):
+                match actual.kind:
+                    case HirTypeKind.Shared(a_inner):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Weak(f_inner):
+                match actual.kind:
+                    case HirTypeKind.Weak(a_inner):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Isolated(f_inner):
+                match actual.kind:
+                    case HirTypeKind.Isolated(a_inner):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Ref(f_inner, _):
+                match actual.kind:
+                    case HirTypeKind.Ref(a_inner, _):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Ptr(f_inner, _):
+                match actual.kind:
+                    case HirTypeKind.Ptr(a_inner, _):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Dict(fk, fv):
+                match actual.kind:
+                    case HirTypeKind.Dict(ak, av):
                         out = self.hir_infer_type_param_bindings(fk, ak, names, out)
                         return self.hir_infer_type_param_bindings(fv, av, names, out)
                     case _: ()
-            case HirTypeKind.Tuple(felems) | HirTypeKind.Union(felems):
+            case HirTypeKind.Result(fk, fv):
                 match actual.kind:
-                    case HirTypeKind.Tuple(aelems) | HirTypeKind.Union(aelems):
+                    case HirTypeKind.Result(ak, av):
+                        out = self.hir_infer_type_param_bindings(fk, ak, names, out)
+                        return self.hir_infer_type_param_bindings(fv, av, names, out)
+                    case _: ()
+            case HirTypeKind.Tuple(felems):
+                match actual.kind:
+                    case HirTypeKind.Tuple(aelems):
                         if felems.len() == aelems.len():
                             var ti = 0
                             while ti < felems.len():
                                 out = self.hir_infer_type_param_bindings(felems[ti], aelems[ti], names, out)
                                 ti = ti + 1
                     case _: ()
+            case HirTypeKind.Union(felems):
+                match actual.kind:
+                    case HirTypeKind.Union(aelems):
+                        if felems.len() == aelems.len():
+                            var ui = 0
+                            while ui < felems.len():
+                                out = self.hir_infer_type_param_bindings(felems[ui], aelems[ui], names, out)
+                                ui = ui + 1
+                    case _: ()
             case HirTypeKind.Named(f_owner, f_args):
                 match actual.kind:
-                    case HirTypeKind.Named(_, a_args):
-                        if f_args.len() == a_args.len():
+                    case HirTypeKind.Named(a_owner, a_args):
+                        if f_owner.id == a_owner.id and f_args.len() == a_args.len():
                             var ni = 0
                             while ni < f_args.len():
                                 out = self.hir_infer_type_param_bindings(f_args[ni], a_args[ni], names, out)
@@ -1166,11 +1224,22 @@ impl HirLowering:
             case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
             case _: return bound
         match arg_expr.kind:
-            case HirExprKind.IntLit(_, _): HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span)
-            case HirExprKind.FloatLit(_, _): HirType(kind: HirTypeKind.Float(64), span: arg_expr.span)
-            case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: arg_expr.span)
-            case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: arg_expr.span)
-            case _: HirType(kind: HirTypeKind.Error, span: arg_expr.span)
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() == 0 and args.len() == 1:
+                    val ctor_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                    if ctor_sym.is_valid():
+                        if val ctor = self.symbols.get_symbol_raw(ctor_sym.id):
+                            if ctor.builtin_method_tag == BUILTIN_METHOD_OPTION_SOME:
+                                val inner_arg: HirCallArg = args[0]
+                                val inner_ty = self.hir_arg_inferred_type_for_static_call(inner_arg.value)
+                                if hir_const_type_settled(inner_ty):
+                                    return HirType(kind: HirTypeKind.Optional(inner_ty), span: arg_expr.span)
+            case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span)
+            case HirExprKind.FloatLit(_, _): return HirType(kind: HirTypeKind.Float(64), span: arg_expr.span)
+            case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: arg_expr.span)
+            case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: arg_expr.span)
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: arg_expr.span)
 
     fn hir_collect_type_param_names(ty: HirType, names: [text]) -> [text]:
         var out = names
@@ -1225,18 +1294,39 @@ impl HirLowering:
                     return None
                 var bindings: Dict<text, HirType> = {}
                 val offset = if self.callable_has_leading_self_param(callee_sym) and params.len() > args.len(): 1 else: 0
+                var seen_named = false
                 var ai = 0
-                while ai < args.len() and (ai + offset) < params.len():
+                while ai < args.len():
                     val arg_t: HirCallArg = args[ai]
+                    var param_idx = ai + offset
+                    if arg_t.has_name:
+                        seen_named = true
+                        if not callee_sym.is_valid():
+                            return None
+                        val named_slot = self.named_param_slot_v1(callee_sym.id, arg_t.name)
+                        if named_slot < 0:
+                            return None
+                        param_idx = named_slot + offset
+                    elif seen_named:
+                        return None
+                    if param_idx < 0 or param_idx >= params.len():
+                        return None
                     val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(arg_t.value)
-                    bindings = self.hir_infer_type_param_bindings(params[ai + offset], actual_arg_ty, names, bindings)
+                    bindings = self.hir_infer_type_param_bindings(params[param_idx], actual_arg_ty, names, bindings)
                     ai = ai + 1
+                var bound_names: [text] = []
                 var actuals: [HirType] = []
                 for tp_name in names:
                     if not bindings.has(tp_name):
+                        continue
+                    val bound_ty: HirType = bindings[tp_name]
+                    if not declared_pattern_slot_type_is_resolved(bound_ty):
                         return None
-                    actuals = actuals.push(bindings[tp_name])
-                val substituted = substitute_declared_pattern_type(ret, names, actuals)
+                    bound_names = bound_names.push(tp_name)
+                    actuals = actuals.push(bound_ty)
+                if bound_names.len() == 0:
+                    return None
+                val substituted = substitute_declared_pattern_type(ret, bound_names, actuals)
                 if not declared_pattern_slot_type_is_resolved(substituted):
                     return None
                 return Some(substituted)
@@ -1386,6 +1476,17 @@ impl HirLowering:
                     if not declared_pattern_slot_type_is_concrete(substituted):
                         return None
                     return Some(substituted)
+                if val fn_sym = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count > 0:
+                        if val fn_sig = fn_sym.type_:
+                            val tp_names = if self.struct_type_param_names_by_name.has(tp_key): self.struct_type_param_names_by_name[tp_key] else: []
+                            val ret_override: HirType? = if self.class_method_return_types_by_name.has(ret_key): Some(self.class_method_return_types_by_name[ret_key]) else: None
+                            if val inferred = self.infer_generic_callable_return_from_args(fn_sig, tp_names, args, callee_symbol, ret_override):
+                                match inferred.kind:
+                                    case HirTypeKind.Optional(inner):
+                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner):
+                                            return Some(inferred)
+                                    case _: ()
             case _: ()
         None
 
