@@ -254,4 +254,25 @@ describe "a function with a defaulted untyped parameter":
         # An `Infer` slot in the importer's parameter row stopped MIR lowering
         # with "[infer-arm] unresolved inference variable".
         expect(tags("unit", "pub fn k(n = 5) -> i64:\n    n\n", USE_K + "fn c() -> i64:\n    k(7)\n")).to_equal("unit=false")
-        expect(tags("unit", "pub fn k(value, n = 5) -> i64:\n    n\n", USE_K + "fn c() -> i64:\n    k(true, 7)\n")).to_equal("unit=false")
+        expect(all_routes("pub fn k(value, n = 5) -> i64:\n    if value == true:\n        return n\n    0\n\npub fn lc() -> i64:\n    k(true, 7)\n", USE_K + "fn c() -> i64:\n    k(true, 7)\n")).to_equal("own=true direct=true unit=true stub=true")
+
+    it "tags the untyped parameter beside text, bool, float and negative int defaults across routes":
+        expect(all_routes("pub fn k(value, n = \"abc\") -> i64:\n    if value == true:\n        return n.len()\n    0\n\npub fn lc() -> i64:\n    k(true, \"x\")\n", USE_K + "fn c() -> i64:\n    k(true, \"x\")\n")).to_equal("own=true direct=true unit=true stub=true")
+        expect(all_routes("pub fn k(value, n = true) -> i64:\n    if value == true:\n        return 1\n    0\n\npub fn lc() -> i64:\n    k(true, false)\n", USE_K + "fn c() -> i64:\n    k(true, false)\n")).to_equal("own=true direct=true unit=true stub=true")
+        expect(all_routes("pub fn k(value, n = 1.5) -> i64:\n    if value == true:\n        return 1\n    0\n\npub fn lc() -> i64:\n    k(true, 2.5)\n", USE_K + "fn c() -> i64:\n    k(true, 2.5)\n")).to_equal("own=true direct=true unit=true stub=true")
+        expect(all_routes("pub fn k(value, n = -5) -> i64:\n    if value == true:\n        return n\n    0\n\npub fn lc() -> i64:\n    k(true, 7)\n", USE_K + "fn c() -> i64:\n    k(true, 7)\n")).to_equal("own=true direct=true unit=true stub=true")
+
+    it "tags the untyped parameter beside a settled default without a declared return type":
+        expect(tags("unit", "pub fn k(value, n = 5):\n    print \"x\"\n", USE_K + "fn c():\n    k(true, 7)\n")).to_equal("unit=true")
+
+    it "fails closed without an error when the default is unsettled (nil)":
+        expect(tags("unit", "pub fn k(value, n = nil) -> i64:\n    0\n", USE_K + "fn c() -> i64:\n    k(true, 7)\n")).to_equal("unit=false")
+
+# Bug: typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24
+describe "a function with an untyped parameter called through a typed function value":
+    it "wraps the callee in an adapter that tags the bool argument":
+        val lib = "pub fn k(value) -> i64:\n    if value == true:\n        return 1\n    2\n\npub fn ap(f: fn(bool) -> i64) -> i64:\n    f(true)\n\npub fn lc() -> i64:\n    ap(k)\n"
+        val bodies = own_bodies(lib)
+        expect(bodies["#mir_errors"]).to_equal("")
+        expect(bodies["lc"].contains("__lambda_lift_")).to_equal(true)
+        expect(tags_a_bool(bodies["ap"])).to_equal(false)
