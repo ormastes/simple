@@ -237,10 +237,31 @@ describe "ssod folds from the lines it holds":
             srv.save_v1().unwrap()
         val image = file_read(path)
         val log = file_read(path + ".wal")
-        # As a control: that opening does fold a copy of these files.
+        # PureLogWriterV1 WAL carries D| ops, so PureDatabase.open() preserves it
+        # until explicit checkpoint()/fold().
         _copy(path, dir + "/copy.db")
-        val _folded = PureDatabase.open(dir + "/copy.db").unwrap()
+        var _kept = PureDatabase.open(dir + "/copy.db").unwrap()
+        expect(file_exists(dir + "/copy.db.wal")).to_equal(true)
+        _kept.checkpoint().unwrap()
         expect(file_exists(dir + "/copy.db.wal")).to_equal(false)
+        # Control: a plain non-log-writer WAL past 2 * _WAL_FOLD_MIN_BYTES (32 KiB)
+        # IS auto-folded by PureDatabase.open().
+        val plain = dir + "/plain.db"
+        var plain_db = PureDatabase.open_deferred(plain).unwrap()
+        plain_db.exec("CREATE TABLE items (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+        plain_db.exec("INSERT INTO items (k, v) VALUES ('k0', 'init')", []).unwrap()
+        plain_db.checkpoint().unwrap()
+        plain_db.set_auto_checkpoint(false)
+        val filler = "p".repeat(400)
+        plain_db.exec("UPDATE items SET v = '{filler}' WHERE k = 'k0'", []).unwrap()
+        plain_db.commit_wal().unwrap()
+        val plain_log = file_read(plain + ".wal")
+        val plain_lines = plain_log.trim().split("\n")
+        val plain_last = plain_lines[plain_lines.len() - 1] + "\n"
+        val plain_more = (34000 - plain_log.byte_len()) / plain_last.byte_len() + 1
+        expect(file_atomic_write(plain + ".wal", plain_log + plain_last.repeat(plain_more))).to_equal(true)
+        val _plain_folded = PureDatabase.open(plain).unwrap()
+        expect(file_exists(plain + ".wal")).to_equal(false)
         val opened = SsodAuthorityDbV1.open(path).unwrap()
         expect(file_read(path) == image and file_read(path + ".wal") == log).to_equal(true)
         val again = _started(path)
