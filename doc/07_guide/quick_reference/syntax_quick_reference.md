@@ -560,9 +560,10 @@ Operators work on the field, equally in the interpreter and in native code. A
 | operands | operators | result |
 |---|---|---|
 | same unit | `+` `-` | that unit |
-| same unit | `<` `<=` `>` `>=` | bool |
+| same unit | `==` `!=` `<` `<=` `>` `>=` | bool, by the field |
 | two units | `*` `/` | the declared derived unit, else the plain number |
 | unit and number | `u * n`, `n * u`, `u / n` | that unit |
+| unit and a number, bool, text or another unit | `==` `!=` | `false` and `true`, whatever the fields hold; counted as `W-UNIT-EQ-MIXED` in compiled code, later an error: compare `.value` |
 | anything else (`u + n`, `u < n`, `u % u`, `n / u`) | | refused; use `.value` |
 
 An operator that the type declares for the kind of operand comes first. Only a

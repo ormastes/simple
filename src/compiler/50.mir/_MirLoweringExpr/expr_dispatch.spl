@@ -3689,6 +3689,14 @@ impl MirLowering:
         if val ty = self.local_mir_type_of(local):
             if ty.kind == MirTypeKind.Char:
                 return local
+        if self.layout_is_unit_v1(self.struct_value_syms.get(local.id) ?? ""):
+            return local
+        if val hty = self.find_local_hir_type(local.id):
+            match hty.kind:
+                case HirTypeKind.Named(sym, _):
+                    if self.layout_is_unit_v1(self.struct_symbol_layout_v1(sym)):
+                        return local
+                case _: ()
         if self.is_runtime_value_local(local.id) and not self.local_is_str(local):
             return self.decode_runtime_value(local, MirType(kind: MirTypeKind.Char))
         if self.local_is_str(local) or self.local_hir_type_is_str(local):
@@ -9628,11 +9636,11 @@ impl MirLowering:
         optional unit is none."""
         # Asked for every number operator: a literal and a known number leave here.
         match operand.kind:
-            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, _): return SymbolId(id: -1)
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.CharLit(_): return SymbolId(id: -1)
             case _: ()
         if val known = self.find_local_hir_type(local.id):
             match known.kind:
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: return SymbolId(id: -1)
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return SymbolId(id: -1)
                 case _: ()
         if val declared = self.receiver_declared_type(operand):
             match declared.kind:
@@ -9697,6 +9705,8 @@ impl MirLowering:
             if self.local_is_plain_number_v1(factor):
                 admitted = (op == HirBinOp.Mul or (op == HirBinOp.Div and left_layout != "")) and
                     (unit_is_float or not self.local_is_float(factor))
+            elif self.local_is_char_v1(factor):
+                admitted = false
             elif not self.box_runtime_value_local_is_record(factor):
                 return None
             result_symbol = unit_symbol
@@ -9728,6 +9738,62 @@ impl MirLowering:
         val payload = self.builder.emit_cast(mir_operand_copy(value), self.lower_type(field_type))
         self.remember_local_hir_type(payload.id, field_type, 0, 0)
         Some(self.unit_record_v1(payload, HirType(kind: HirTypeKind.Named(result_symbol, []), span: span), result_symbol, result_layout))
+
+    me unit_eq_peer_is_plain_v1(peer: HirExpr, local: LocalId) -> bool:
+        """A number, a bool, a char or a text: a value that is never a unit."""
+        match peer.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): return true
+            case HirExprKind.NilLit: return false
+            case _: ()
+        if self.option_value_locals.contains(local.id) or self.option_none_locals.contains(local.id) or self.nil_locals.contains(local.id):
+            return false
+        if val declared = self.receiver_declared_type(peer):
+            match declared.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return true
+                case _: return false
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return true
+                case _: return false
+        self.local_is_plain_number_v1(local) or self.local_is_str(local) or self.local_is_char_v1(local)
+
+    me lower_unit_eq_v1(negate: bool, left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, span: Span) -> LocalId?:
+        """`==` / `!=` with a `unit` or `newtype` value on a side and a value
+        of another type on the other: a number, a bool, a text or another
+        unit. They are never equal, whatever the fields hold (decision 48);
+        W-UNIT-EQ-MIXED counts the site, which is to become an error. Struct
+        equality compared the fields of two different units, and read a
+        number as the address of a record
+        (native_two_different_units_compare_equal_2026-12-24,
+        native_unit_compared_with_number_ends_program_2026-12-24).
+        None: no unit, two values of one unit (compared by the field below),
+        an operand whose type is not known here, or the unit's own `__eq__`
+        for this kind of operand."""
+        val left_symbol = self.unit_operand_symbol_v1(left, left_local)
+        val right_symbol = self.unit_operand_symbol_v1(right, right_local)
+        if left_symbol.id < 0 and right_symbol.id < 0:
+            return None
+        val left_layout = if left_symbol.id >= 0: self.struct_symbol_layout_v1(left_symbol) else: ""
+        val right_layout = if right_symbol.id >= 0: self.struct_symbol_layout_v1(right_symbol) else: ""
+        if left_layout == right_layout:
+            return None
+        if left_layout == "" and not self.unit_eq_peer_is_plain_v1(left, left_local):
+            return None
+        if right_layout == "" and not self.unit_eq_peer_is_plain_v1(right, right_local):
+            return None
+        if left_layout != "":
+            val left_owner = self.binary_struct_owner(left, left_local, left_layout)
+            if left_owner != "" and self.unit_own_operator_v1(left_owner, "__eq__", right_symbol, right_layout):
+                return None
+        val unit_name = if left_layout != "": left_layout else: right_layout
+        val peer_name = if left_layout != "" and right_layout != "": right_layout else: "a plain value"
+        val operator = if negate: "!=" else: "=="
+        self.advisory("W-UNIT-EQ-MIXED", "`{operator}` of unit {unit_name} and {peer_name} is always {negate}: different types; compare `.value`. This becomes an error", Some(span))
+        var b_mixed = self.builder
+        val never_equal = b_mixed.new_temp(MirType.bool())
+        b_mixed.emit_const(never_equal, MirConstValue.Bool(negate), MirType.bool())
+        self.builder = b_mixed
+        Some(never_equal)
 
     me lower_compound_on_units_v1(op: HirBinOp, place: HirExpr, current: LocalId, rhs_kind: HirExprKind, rhs: LocalId) -> LocalId?:
         """`place <op>= rhs` with a unit on a side is `place <op> rhs`; both
@@ -10698,15 +10764,22 @@ impl MirLowering:
                     case _: false
                 val left_is_char_hint = op_is_char_cmp and self.expr_is_char_typed_v1(left)
                 val right_is_char_hint = op_is_char_cmp and self.expr_is_char_typed_v1(right)
-                var left_local = if not left_is_char_hint and right_is_char_hint:
+                val left_is_char_lit_slot = match left.kind:
+                    case HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _): true
+                    case _: false
+                val right_is_char_lit_slot = match right.kind:
+                    case HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _): true
+                    case _: false
+                var left_local = if not left_is_char_hint and right_is_char_hint and left_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(left)
                 else:
                     self.lower_concat_operand_v1(left, op == HirBinOp.Add and self.operand_is_u64_array_v1(right), plain_operands)
-                var right_local = if not right_is_char_hint and left_is_char_hint:
+                var right_local = if not right_is_char_hint and left_is_char_hint and right_is_char_lit_slot:
                     self.lower_expr_for_char_slot_v1(right)
                 else:
                     self.lower_concat_operand_v1(right, op == HirBinOp.Add and self.array_receiver_is_u64_v1(left_local), plain_operands)
-                if op_is_char_cmp:
+                val either_unit_cmp = op_is_char_cmp and (self.unit_operand_symbol_v1(left, left_local).id >= 0 or self.unit_operand_symbol_v1(right, right_local).id >= 0)
+                if op_is_char_cmp and not either_unit_cmp:
                     val lc = left_is_char_hint or self.local_is_char_v1(left_local)
                     val rc = right_is_char_hint or self.local_is_char_v1(right_local)
                     if lc and not rc:
@@ -10750,6 +10823,8 @@ impl MirLowering:
                     val eq_negate = match op:
                         case NotEq: true
                         case _: false
+                    if val mixed_units = self.lower_unit_eq_v1(eq_negate, left, left_local, right, right_local, expr_value.span):
+                        return mixed_units
                     if val trait_equal = self.lower_trait_operands_eq_v1(left, left_local, right, right_local, eq_negate):
                         return trait_equal
                     val left_optional_tuple = self.tuple_eq_operand_type_v1(left, left_local)
