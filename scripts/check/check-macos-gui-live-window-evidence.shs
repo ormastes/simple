@@ -128,9 +128,54 @@ host_os_name() {
 
 resolve_launch_path() {
     case "$1" in
-        ""|/*|*:*) printf '%s\n' "$1" ;;
+        ""|/*|[A-Za-z]:[\\/]*) printf '%s\n' "$1" ;;
         *) printf '%s/%s\n' "$ROOT_DIR" "$1" ;;
     esac
+}
+
+resolve_launch_path_list() {
+    _rlpl_rest=$1
+    _rlpl_out=""
+    while :; do
+        case "$_rlpl_rest" in
+            [A-Za-z]:[\\/]*)
+                _rlpl_drive=${_rlpl_rest%%:*}
+                _rlpl_after=${_rlpl_rest#*:}
+                case "$_rlpl_after" in
+                    *:*)
+                        _rlpl_part="${_rlpl_drive}:${_rlpl_after%%:*}"
+                        _rlpl_rest=${_rlpl_after#*:}
+                        _rlpl_more=1
+                        ;;
+                    *)
+                        _rlpl_part=$_rlpl_rest
+                        _rlpl_rest=""
+                        _rlpl_more=0
+                        ;;
+                esac
+                ;;
+            *:*)
+                _rlpl_part=${_rlpl_rest%%:*}
+                _rlpl_rest=${_rlpl_rest#*:}
+                _rlpl_more=1
+                ;;
+            *)
+                _rlpl_part=$_rlpl_rest
+                _rlpl_rest=""
+                _rlpl_more=0
+                ;;
+        esac
+        if [ -n "$_rlpl_part" ]; then
+            _rlpl_resolved="$(resolve_launch_path "$_rlpl_part")"
+            if [ -n "$_rlpl_out" ]; then
+                _rlpl_out="${_rlpl_out}:${_rlpl_resolved}"
+            else
+                _rlpl_out="$_rlpl_resolved"
+            fi
+        fi
+        [ "$_rlpl_more" -eq 1 ] || break
+    done
+    printf '%s\n' "$_rlpl_out"
 }
 
 write_report() {
@@ -295,13 +340,10 @@ prepare_live_artifact() {
     LIVE_ARTIFACT_STATUS=compiled
     _live_host_os=""
     if _live_host_os="$(host_os 2>/dev/null)"; then :; else _live_host_os="unknown"; fi
-    _live_host_arch=""
-    if _live_host_arch="$(host_arch 2>/dev/null)"; then :; else _live_host_arch="unknown"; fi
-    if [ "$_live_host_os" = "macos" ] && { [ "$_live_host_arch" = "aarch64" ] || grep -Fq "holds code only and cannot be run" "$LIVE_ARTIFACT_LOG" 2>/dev/null; }; then
-        # Darwin/arm64 (and Mach-O code_only SMF output) cannot execute .smf
-        # images via smf_image_exec.spl (x86_64/ELF-only). Keep SMF packaging
-        # validation above and launch the .spl source in SimpleGui.app
-        # interpreter mode.
+    if [ "$_live_host_os" = "macos" ]; then
+        # smf_image_exec.spl is ELF/x86_64-only, so macOS cannot execute .smf
+        # images on either arm64 or x86_64. Keep SMF packaging validation above
+        # and launch the .spl source in SimpleGui.app interpreter mode.
         LIVE_LAUNCH_INPUT="$SAMPLE_SPL"
     else
         LIVE_LAUNCH_INPUT="$LIVE_ARTIFACT"
@@ -410,7 +452,7 @@ set +e
 # window cannot block before TIMEOUT_SECS starts.
 LAUNCH_PID_PATH_ABS="$(resolve_launch_path "$LAUNCH_PID_ENV")"
 EVENT_EVIDENCE_ABS="$(resolve_launch_path "$EVENT_EVIDENCE")"
-LAUNCH_SIMPLE_LIB="$(resolve_launch_path "${SIMPLE_LIB:-src}")"
+LAUNCH_SIMPLE_LIB="$(resolve_launch_path_list "${SIMPLE_LIB:-src}")"
 SIMPLE_GUI_RUN_SKIP_NUDGE=1 SIMPLE_EXECUTION_MODE="${SIMPLE_EXECUTION_MODE:-interpret}" SIMPLE_GUI_LAUNCHED_PID_PATH="$LAUNCH_PID_PATH_ABS" SIMPLE_GUI_EVENT_EVIDENCE_PATH="$EVENT_EVIDENCE_ABS" SIMPLE_LIB="$LAUNCH_SIMPLE_LIB" SIMPLE_TIMEOUT_SECONDS="${SIMPLE_TIMEOUT_SECONDS:-120}" \
     bash scripts/gui/gui-run.shs "$LIVE_LAUNCH_INPUT" >"$LAUNCH_LOG" 2>&1
 launch_code=$?
