@@ -400,18 +400,28 @@ fn native_build_parse_closure_clear_v1() -> bool:
     val selected_cleared = env_set(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1, "")
     path_cleared and digest_cleared and consumer_cleared and selected_cleared
 
+var _g_last_publish_closure_error_v1: text = ""
+
+pub fn native_build_last_publish_closure_error_v1() -> text:
+    _g_last_publish_closure_error_v1
+
 pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
         entry_identity: text, policy_digest: text, producer: text,
         frontend_cache_dir: text, library_mode: text = "",
         selected_compiler: NativeBuildSelectedCompilerV1? = None) -> bool:
-    if not native_build_parse_closure_clear_v1(): return false
+    _g_last_publish_closure_error_v1 = ""
+    if not native_build_parse_closure_clear_v1():
+        _g_last_publish_closure_error_v1 = "stale parse closure request could not be cleared"
+        return false
     # A parent coordinator has no active compiler epoch. Refuse reuse from a
     # worker instead of clearing its semantic owner or promoting its full graph.
     if driver_admitted_epoch_active_v1():
-        eprint "error: parse-closure scratch owner cannot replace an active compiler epoch"
+        _g_last_publish_closure_error_v1 = "parse-closure scratch owner cannot replace an active compiler epoch"
+        eprint "error: " + _g_last_publish_closure_error_v1
         return false
     if transient_array_scope_state_v1() != 0:
-        eprint "error: parse-closure scratch scope unavailable"
+        _g_last_publish_closure_error_v1 = "parse-closure scratch scope unavailable"
+        eprint "error: " + _g_last_publish_closure_error_v1
         return false
     # The publication stages below run in a transient session. Decode the
     # already-published generation once outside that session so its verified
@@ -425,11 +435,13 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
         # Parent publication needs an independent lifetime for its global
         # cache resets. Never leave global containers in a borrowed session
         # that an unrelated caller may retire later.
-        eprint "error: parse-closure scratch session unavailable"
+        _g_last_publish_closure_error_v1 = "parse-closure scratch session unavailable"
+        eprint "error: " + _g_last_publish_closure_error_v1
         return false
     if not transient_scope_begin():
         val closed = native_build_parse_closure_session_end_v1(session)
-        eprint "error: parse-closure scratch scope unavailable"
+        _g_last_publish_closure_error_v1 = "parse-closure scratch scope unavailable"
+        eprint "error: " + _g_last_publish_closure_error_v1
         return false
     # No heap-global mutation before successful acquisition: a refused nested
     # begin must leave the caller's existing scope and globals untouched.
@@ -449,14 +461,18 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
         # A checkpoint already tried to end its scope. Never retry a failed
         # retirement or mistake an inactive owner for a new scope we can end.
         val closed = native_build_parse_closure_finish_session_v1(session)
-        eprint "error: parse-closure stage ownership/reclamation failed"
+        _g_last_publish_closure_error_v1 = "parse-closure stage ownership/reclamation failed"
+        eprint "error: " + _g_last_publish_closure_error_v1
         return false
     # Publish by copying into the OS environment while publication is alive.
     # Promotion with a live session is session adoption, not permanent escape;
     # no field of publication may be read after either owner is retired.
     val selected_count = publication.count
     var published = false
+    val err_bridge_env = "SIMPLE_PARSE_CLOSURE_LAST_ERROR_TMP_V1"
+    env_unset(err_bridge_env)
     if publication.error != "":
+        val _saved_err = env_set(err_bridge_env, publication.error)
         eprint "error: " + publication.error
     else:
         published = env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", publication.digest) and
@@ -465,6 +481,7 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
             env_set(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1, "{selected_count}")
         if not published:
             val cleared = native_build_parse_closure_clear_v1()
+            val _saved_err = env_set(err_bridge_env, "parse-shard closure request publication failed")
             eprint "error: parse-shard closure request publication failed"
     val paused = transient_scope_pause()
     # Detach before scope reclamation, then finish_session replaces the
@@ -478,8 +495,14 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
         native_build_closure_release_snapshot_memo_v1()
         host_path_release_cached_platform_v1()
     val session_closed = native_build_parse_closure_finish_session_v1(session)
+    val bridged_error = env_get(err_bridge_env) ?? ""
+    env_unset(err_bridge_env)
+    if bridged_error != "":
+        _g_last_publish_closure_error_v1 = bridged_error
     if not paused or not ended or not session_closed:
         val cleared = native_build_parse_closure_clear_v1()
+        if _g_last_publish_closure_error_v1 == "":
+            _g_last_publish_closure_error_v1 = "parse-closure scratch ownership/reclamation failed"
         eprint "error: parse-closure scratch ownership/reclamation failed"
         return false
     if not published: return false

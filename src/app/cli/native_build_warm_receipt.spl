@@ -13,6 +13,8 @@ use app.io.file_ops.{path_absolute, file_exists, file_read}
 use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1, build_mode_default_profile_from_args_v1, build_mode_capability_with_bootstrap_args_v1}
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_entry_and_sources_v1,
+    native_build_is_value_consuming_flag}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
     compiler_source_authority_open_published_v1, compiler_source_authority_admitted_handle_v1}
 use compiler.driver.scv.compile_cost_v1.{
@@ -249,15 +251,22 @@ fn _warm_arg_path_flag(flag: text) -> bool:
 
 fn _warm_args_paths_supported(args: [text]) -> bool:
     var i = 0
+    var seen_entry = false
     while i < args.len():
         val arg = args[i]
         if _warm_arg_path_flag(arg) and i + 1 < args.len():
+            if arg == "--entry":
+                seen_entry = true
             if _warm_lexical_abs(args[i + 1]) == "":
                 return false
             i = i + 2
             continue
+        if native_build_is_value_consuming_flag(arg) and i + 1 < args.len():
+            i = i + 2
+            continue
         var path_value = ""
         if arg.starts_with("--entry="):
+            seen_entry = true
             path_value = arg.substring(8)
         elif arg.starts_with("--source="):
             path_value = arg.substring(9)
@@ -273,6 +282,9 @@ fn _warm_args_paths_supported(args: [text]) -> bool:
             path_value = arg.substring(9)
         elif arg.starts_with("-o") and arg.byte_len() > 2:
             path_value = arg.substring(2)
+        elif not arg.starts_with("-") and not seen_entry:
+            seen_entry = true
+            path_value = arg
         if path_value != "" and _warm_lexical_abs(path_value) == "":
             return false
         i = i + 1
@@ -284,15 +296,35 @@ fn _warm_canonical_args(args: [text]) -> text:
     # lines whose last-option-wins behavior may differ.
     var normalized: [text] = []
     var i = 0
+    var seen_entry = false
     while i < args.len():
         val arg = args[i]
         if _warm_arg_path_flag(arg) and i + 1 < args.len():
             var flag = arg
+            if flag == "--entry": seen_entry = true
             if flag == "-o": flag = "--output"
             normalized.push(flag + "=" + _warm_lexical_abs(args[i + 1]))
             i = i + 2
             continue
-        if arg.starts_with("--entry="):
+        if arg == "--jobs" or arg == "-j":
+            normalized.push("--threads")
+            if i + 1 < args.len():
+                normalized.push(args[i + 1])
+                i = i + 2
+                continue
+        elif arg == "--build-mode":
+            normalized.push("--mode")
+            if i + 1 < args.len():
+                normalized.push(args[i + 1])
+                i = i + 2
+                continue
+        elif native_build_is_value_consuming_flag(arg) and i + 1 < args.len():
+            normalized.push(arg)
+            normalized.push(args[i + 1])
+            i = i + 2
+            continue
+        elif arg.starts_with("--entry="):
+            seen_entry = true
             normalized.push("--entry=" + _warm_lexical_abs(arg.substring(8)))
         elif arg.starts_with("--source="):
             normalized.push("--source=" + _warm_lexical_abs(arg.substring(9)))
@@ -308,14 +340,13 @@ fn _warm_canonical_args(args: [text]) -> text:
             normalized.push("--output=" + _warm_lexical_abs(arg.substring(9)))
         elif arg.starts_with("-o") and arg.byte_len() > 2:
             normalized.push("--output=" + _warm_lexical_abs(arg.substring(2)))
-        elif arg == "--jobs" or arg == "-j":
-            normalized.push("--threads")
         elif arg.starts_with("--jobs="):
             normalized.push("--threads=" + arg.substring(7))
-        elif arg == "--build-mode":
-            normalized.push("--mode")
         elif arg.starts_with("--build-mode="):
             normalized.push("--mode=" + arg.substring(13))
+        elif not arg.starts_with("-") and not seen_entry:
+            seen_entry = true
+            normalized.push(_warm_lexical_abs(arg))
         else:
             normalized.push(arg)
         i = i + 1
@@ -345,11 +376,14 @@ fn _warm_cache_dir(args: [text]) -> text:
     _warm_lexical_abs(result)
 
 fn _warm_has_entry_closure(args: [text]) -> bool:
+    if args.contains("--whole-source"):
+        return false
     for arg in args:
         if (arg == "--entry-closure" or arg == "--emit-object" or arg == "--emit-entry-object" or
                 arg == "--emit-archive" or arg == "--emit-shared"):
             return true
-    false
+    # --entry-closure is the default for entry builds (compile_targets.spl).
+    native_build_entry_and_sources_v1(args).len() > 0
 
 fn _warm_has_explicit_output(args: [text]) -> bool:
     var i = 0

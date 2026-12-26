@@ -1,0 +1,120 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_build_entry_closure_stdlib_warm_shortcut_and_diag_2026-12-25:
+- `--whole-source` and entry-less builds remain ineligible for the warm shortcut.
+- Distinct positional entry paths receive distinct warm receipt keys.
+- `scripts/release/qualify-sdk-install.shs` Gate 4a2 keeps both positional and
+  `--entry-closure` packaged-stdlib checks and requires `_g4_count -ge 6`.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_read, file_write, getpid}
+use app.io.env_ops.{env_get, env_set}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use app.cli.native_build_warm_receipt.{native_build_warm_receipt_prepare}
+
+fn make_auth(snap_root: text, rev_id: text) -> CompilerSourceAuthorityV1:
+    val _made = dir_create_all(snap_root)
+    val _written = file_write(snap_root + "/SCV_COMPILE_INVENTORY", "")
+    val inv_digest = sha256_text("")
+    val src_inv_digest = sha256_text("source-inv-" + rev_id)
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    env_set("SIMPLE_SCV_COMMIT_ID", "commit-" + rev_id)
+    env_set("SIMPLE_SCV_TREE_ID", "tree-" + rev_id)
+    env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: "commit-" + rev_id,
+            tree_id: "tree-" + rev_id,
+            inventory_digest: inv_digest,
+            inventory_count: 0,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
+
+describe "warm shortcut boundaries and Gate 4a2 contract (prevention)":
+    it "keeps --whole-source and entry-less builds ineligible and separates positional keys":
+        val env_names = [
+            "SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_CACHE",
+            "SIMPLE_PROJECT_ROOT", "SIMPLE_PACKAGE_INDEX_DIGEST",
+            "SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST",
+            "SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING",
+            "SIMPLE_PACKAGE_INDEX_COLD_INIT", "SIMPLE_SCV_SNAPSHOT_ROOT",
+            "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID",
+            "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+            "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED"
+        ]
+        var saved: [text] = []
+        for name in env_names:
+            saved.push(env_get(name) ?? "")
+
+        val root = "build/test_tmp/warm-no-ec-prev-" + getpid().to_text()
+        expect(dir_create_all(root + "/project/src/runtime")).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+        val entry_a = root + "/project/src/a.spl"
+        val entry_b = root + "/project/src/b.spl"
+        val binary_path = root + "/simple"
+        val output_path = root + "/out"
+        expect(file_write(root + "/project/src/runtime/runtime.c", "int main(void){return 0;}\n")).to_equal(true)
+        expect(file_write(entry_a, "fn main() -> i64:\n    1\n")).to_equal(true)
+        expect(file_write(entry_b, "fn main() -> i64:\n    2\n")).to_equal(true)
+        expect(file_write(binary_path, "compiler-bin\n")).to_equal(true)
+
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root + "/project")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+
+        val authority = make_auth(root + "/scv_snap", "rev-no-ec-prev")
+
+        val whole = native_build_warm_receipt_prepare(
+            ["--whole-source", "--entry", entry_a, "--source", root + "/project/src", "-o", output_path],
+            binary_path, "", Some(authority))
+        expect(whole.eligible).to_equal(false)
+
+        val no_entry = native_build_warm_receipt_prepare(
+            ["--source", root + "/project/src", "-o", output_path],
+            binary_path, "", Some(authority))
+        expect(no_entry.eligible).to_equal(false)
+
+        val pos_a = native_build_warm_receipt_prepare(
+            [entry_a, "--source", root + "/project/src", "--cache-dir", root + "/cache", "-o", output_path],
+            binary_path, "", Some(authority))
+        val pos_b = native_build_warm_receipt_prepare(
+            [entry_b, "--source", root + "/project/src", "--cache-dir", root + "/cache", "-o", output_path],
+            binary_path, "", Some(authority))
+        expect(pos_a.eligible).to_equal(true)
+        expect(pos_b.eligible).to_equal(true)
+        expect(pos_a.key == pos_b.key).to_equal(false)
+
+        var idx = 0
+        while idx < env_names.len():
+            env_set(env_names[idx], saved[idx])
+            idx = idx + 1
+        val _cleaned = dir_remove_all(root)
+
+    it "pins Gate 4a2 --entry-closure coverage in qualify-sdk-install.shs":
+        val script = file_read("scripts/release/qualify-sdk-install.shs")
+        expect(script).to_contain("native-build --entry-closure --entry \"$_tmp_work/work/g4/src/usestd.spl\"")
+        expect(script).to_contain("native build with packaged stdlib (--entry-closure): PASS")
+        expect(script).to_contain("[ \"$_g4_count\" -ge 6 ]")

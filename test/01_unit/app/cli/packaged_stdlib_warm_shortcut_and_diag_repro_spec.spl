@@ -1,0 +1,191 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer for native_build_entry_closure_stdlib_warm_shortcut_and_diag_2026-12-25:
+(1) The packaged stdlib warm shortcut is taken even without explicit `--entry-closure`
+    (both `--entry <file> -o <out>` and positional `<file> --source <dir> -o <out>`).
+(2) Positional-form native-build surfaces the publish-failure message via
+    `native_build_shard_aggregate_fail_reason_v1` and returns `"fail"` instead of
+    swallowing it as `""`.
+(3) Gate 4a2 in `scripts/release/qualify-sdk-install.shs` covers `--entry-closure`
+    and passes `--selftest`.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.env_ops.{env_get, env_set, cwd}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use app.cli.native_build_warm_receipt.{
+    NATIVE_BUILD_WARM_CANDIDATE_ENV,
+    native_build_warm_candidate_publish,
+    native_build_warm_receipt_finish,
+    native_build_warm_receipt_prepare
+}
+use app.cli.native_build_main.{
+    native_build_focused_capsule_shards_v1,
+    native_build_shard_aggregate_fail_reason_v1,
+    native_build_clear_shard_aggregate_fail_reason_v1
+}
+
+fn make_authority(snap_root: text, rev_id: text) -> CompilerSourceAuthorityV1:
+    val _made = dir_create_all(snap_root)
+    val _written = file_write(snap_root + "/SCV_COMPILE_INVENTORY", "")
+    val inv_digest = sha256_text("")
+    val src_inv_digest = sha256_text("source-inv-" + rev_id)
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    env_set("SIMPLE_SCV_COMMIT_ID", "commit-" + rev_id)
+    env_set("SIMPLE_SCV_TREE_ID", "tree-" + rev_id)
+    env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: "commit-" + rev_id,
+            tree_id: "tree-" + rev_id,
+            inventory_digest: inv_digest,
+            inventory_count: 0,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
+
+describe "packaged stdlib warm shortcut, positional publish error, and Gate 4a2 (reproducer)":
+    it "takes the warm shortcut for --entry and positional forms without --entry-closure":
+        val env_names = [
+            "SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_CACHE",
+            "SIMPLE_PROJECT_ROOT", "SIMPLE_PACKAGE_INDEX_DIGEST",
+            "SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST",
+            "SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING",
+            "SIMPLE_PACKAGE_INDEX_COLD_INIT", "SIMPLE_SCV_SNAPSHOT_ROOT",
+            "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID",
+            "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+            "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
+            NATIVE_BUILD_WARM_CANDIDATE_ENV
+        ]
+        var saved: [text] = []
+        for name in env_names:
+            saved.push(env_get(name) ?? "")
+
+        val root = cwd() + "/build/test_tmp/warm-no-ec-repro-" + getpid().to_text()
+        expect(dir_create_all(root + "/project/src/runtime")).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+        val source_path = root + "/project/src/main.spl"
+        val binary_path = root + "/simple"
+        val output_entry = root + "/out_entry"
+        val output_pos = root + "/out_pos"
+        val object_path = root + "/cache/object.main.o"
+        expect(file_write(root + "/project/src/runtime/runtime.c", "int main(void){return 0;}\n")).to_equal(true)
+        expect(file_write(source_path, "fn main() -> i64:\n    0\n")).to_equal(true)
+        expect(file_write(binary_path, "compiler-bin\n")).to_equal(true)
+        expect(file_write(output_entry, "built-entry\n")).to_equal(true)
+        expect(file_write(output_pos, "built-pos\n")).to_equal(true)
+        expect(file_write(object_path, "object-fixture\n")).to_equal(true)
+        expect(file_write(object_path + ".capsule-receipt", "native-capsule-result-v1\nfixture\n")).to_equal(true)
+        val manifest = "version: 1\nentries: [\n  " + r"{" + " source: \"" + source_path + "\", fingerprint: " + r"{" + " hash: \"fixture\", size: 22, modified_time: 0 " + r"}" + ", dependencies: [], outputs: [\"" + object_path + "\"], deps_iface: \"\" " + r"}" + "\n]\n"
+        expect(file_write(root + "/cache/build_cache.sdn", manifest)).to_equal(true)
+
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root + "/project")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+
+        val authority = make_authority(root + "/scv_snap", "rev-no-ec-1")
+        val complete = "[frontend-cache] hits=1 misses=0 parses=0\n" +
+            "[hir-cache] hits=1 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+
+        # 1. Named --entry form without --entry-closure
+        val entry_args = [
+            "--source", root + "/project/src", "--entry", source_path,
+            "--cache-dir", root + "/cache", "-o", output_entry
+        ]
+        val cold_entry = native_build_warm_receipt_prepare(entry_args, binary_path, "", Some(authority))
+        expect(cold_entry.eligible).to_equal(true)
+        expect(cold_entry.hit).to_equal(false)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold_entry.candidate_path)
+        expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
+        expect(native_build_warm_receipt_finish(cold_entry, complete, true, true)).to_equal(true)
+        val warm_entry = native_build_warm_receipt_prepare(entry_args, binary_path, "", Some(authority))
+        expect(warm_entry.eligible).to_equal(true)
+        expect(warm_entry.hit).to_equal(true)
+
+        # 2. Positional form without --entry-closure
+        val pos_args = [
+            source_path, "--source", root + "/project/src",
+            "--cache-dir", root + "/cache", "-o", output_pos
+        ]
+        val cold_pos = native_build_warm_receipt_prepare(pos_args, binary_path, "", Some(authority))
+        expect(cold_pos.eligible).to_equal(true)
+        expect(cold_pos.hit).to_equal(false)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold_pos.candidate_path)
+        expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
+        expect(native_build_warm_receipt_finish(cold_pos, complete, true, true)).to_equal(true)
+        val warm_pos = native_build_warm_receipt_prepare(pos_args, binary_path, "", Some(authority))
+        expect(warm_pos.eligible).to_equal(true)
+        expect(warm_pos.hit).to_equal(true)
+
+        var idx = 0
+        while idx < env_names.len():
+            env_set(env_names[idx], saved[idx])
+            idx = idx + 1
+        val _cleaned = dir_remove_all(root)
+
+    it "surfaces publish-failure reason instead of swallowing it on positional native-build":
+        val saved_mir = env_get("SIMPLE_MIR_SHARD") ?? ""
+        val saved_hir = env_get("SIMPLE_HIR_SHARD") ?? ""
+        val saved_parse = env_get("SIMPLE_PARSE_SHARD") ?? ""
+        val saved_link = env_get("SIMPLE_MIR_SHARD_LINK") ?? ""
+        val saved_req = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+        val saved_dig = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
+        val saved_cons = env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? ""
+        val saved_sharding = env_get("SIMPLE_MIR_SHARDING") ?? ""
+        val saved_tldr = env_get("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_MIR_SHARD", "")
+        env_set("SIMPLE_HIR_SHARD", "")
+        env_set("SIMPLE_PARSE_SHARD", "")
+        env_set("SIMPLE_MIR_SHARD_LINK", "")
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "")
+        env_set("SIMPLE_PARSE_CLOSURE_CONSUMER", "")
+        env_set("SIMPLE_MIR_SHARDING", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        native_build_clear_shard_aggregate_fail_reason_v1()
+        val bad_args = ["/nonexistent-outside-root-xyz/main.spl", "-o", "/tmp/bad_out"]
+        val verdict = native_build_focused_capsule_shards_v1(["native-build"] + bad_args, bad_args, true)
+        val reason = native_build_shard_aggregate_fail_reason_v1()
+
+        env_set("SIMPLE_MIR_SHARD", saved_mir)
+        env_set("SIMPLE_HIR_SHARD", saved_hir)
+        env_set("SIMPLE_PARSE_SHARD", saved_parse)
+        env_set("SIMPLE_MIR_SHARD_LINK", saved_link)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", saved_req)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved_dig)
+        env_set("SIMPLE_PARSE_CLOSURE_CONSUMER", saved_cons)
+        env_set("SIMPLE_MIR_SHARDING", saved_sharding)
+        env_set("SIMPLE_TLDR_IMPORTS", saved_tldr)
+
+        expect(verdict).to_equal("fail")
+        expect(reason.len()).to_be_greater_than(0)
+
+    it "passes scripts/release/qualify-sdk-install.shs --selftest including Gate 4a2 --entry-closure":
+        val (out, err, rc) = process_run("sh", ["scripts/release/qualify-sdk-install.shs", "--selftest"])
+        expect(rc).to_equal(0)
+        expect(out + err).to_contain("PASS")
+        expect(out + err).to_contain("Gate 4a2 --entry-closure failure rejected")
