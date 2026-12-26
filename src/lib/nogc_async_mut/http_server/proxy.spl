@@ -717,11 +717,6 @@ fn async_proxy_tunnel_find_header_end_bytes(data: [u8]) -> (i64, i64):
         if (data[i] as i64) == 13 and (data[i + 1] as i64) == 10 and (data[i + 2] as i64) == 13 and (data[i + 3] as i64) == 10:
             return (i, 4)
         i = i + 1
-    i = 0
-    while i + 1 < data.len():
-        if (data[i] as i64) == 10 and (data[i + 1] as i64) == 10:
-            return (i, 2)
-        i = i + 1
     (-1, 0)
 
 fn async_proxy_tunnel_upgrade_response_valid_bytes(data: [u8], header_len: i64) -> bool:
@@ -788,33 +783,28 @@ fn async_proxy_tunnel_prepare_upstream_handshake(conn: AsyncProxyTunnelConnectio
     if next.closed or next.tunnel_kind != "upgrade" or next.upstream_handshake_complete:
         return async_proxy_tunnel_queue_upstream_bytes(next, raw_bytes, now)
     if raw_bytes.len() == 0 and header_text.byte_len() > 0:
-        var direct_split_at = header_text.index_of("\r\n\r\n")
-        var direct_delimiter_len = 4
-        if direct_split_at < 0:
-            direct_split_at = header_text.index_of("\n\n")
-            direct_delimiter_len = 2
+        val direct_split_at = header_text.index_of("\r\n\r\n")
         if direct_split_at >= 0:
-            val direct_header_end = direct_split_at + direct_delimiter_len
+            val direct_header_end = direct_split_at + 4
             val direct_header = header_text.slice(0, direct_split_at)
-            val direct_header_lower = direct_header.to_lower()
-            if direct_header_lower.contains("http/1.") and direct_header_lower.contains(" 101") and direct_header_lower.contains("upgrade: websocket") and (direct_header_lower.contains("connection: upgrade") or direct_header_lower.contains("connection: keep-alive, upgrade") or direct_header_lower.contains("connection: upgrade, keep-alive")):
-                next.upstream_handshake_complete = true
-                next.client_recv_inflight = false
-                next.pending_upstream_to_client = header_text.slice(0, direct_header_end)
-                next.bytes_upstream_to_client = next.bytes_upstream_to_client + next.pending_upstream_to_client.byte_len()
-                if direct_header_end < header_text.byte_len():
-                    val direct_tail_text = header_text.slice(direct_header_end, header_text.byte_len())
-                    val direct_tail_bytes = async_proxy_text_to_bytes(direct_tail_text)
-                    var direct_tail_i = 0
-                    while direct_tail_i < direct_tail_bytes.len():
-                        next.pending_upstream_to_client_bytes.push(direct_tail_bytes[direct_tail_i])
-                        direct_tail_i = direct_tail_i + 1
-                    next.bytes_upstream_to_client = next.bytes_upstream_to_client + direct_tail_bytes.len()
-                next.upstream_handshake_buffer = ""
-                next.upstream_handshake_bytes = []
+            if not async_proxy_tunnel_upgrade_response_valid(direct_header):
+                next.upstream_handshake_valid = false
+                next.upstream_handshake_error = "Proxy tunnel upstream upgrade response invalid"
                 return next
-            next.upstream_handshake_valid = false
-            next.upstream_handshake_error = "Proxy tunnel upstream upgrade response invalid"
+            next.upstream_handshake_complete = true
+            next.client_recv_inflight = false
+            next.pending_upstream_to_client = header_text.slice(0, direct_header_end)
+            next.bytes_upstream_to_client = next.bytes_upstream_to_client + next.pending_upstream_to_client.byte_len()
+            if direct_header_end < header_text.byte_len():
+                val direct_tail_text = header_text.slice(direct_header_end, header_text.byte_len())
+                val direct_tail_bytes = async_proxy_text_to_bytes(direct_tail_text)
+                var direct_tail_i = 0
+                while direct_tail_i < direct_tail_bytes.len():
+                    next.pending_upstream_to_client_bytes.push(direct_tail_bytes[direct_tail_i])
+                    direct_tail_i = direct_tail_i + 1
+                next.bytes_upstream_to_client = next.bytes_upstream_to_client + direct_tail_bytes.len()
+            next.upstream_handshake_buffer = ""
+            next.upstream_handshake_bytes = []
             return next
         next.upstream_handshake_buffer = "{next.upstream_handshake_buffer}{header_text}"
         next.last_activity_ms = now
@@ -830,13 +820,9 @@ fn async_proxy_tunnel_prepare_upstream_handshake(conn: AsyncProxyTunnelConnectio
         val split_at = found.0
         val delimiter_len = found.1
         if split_at < 0:
-            var text_split_at = next.upstream_handshake_buffer.index_of("\r\n\r\n")
-            var text_delimiter_len = 4
-            if text_split_at < 0:
-                text_split_at = next.upstream_handshake_buffer.index_of("\n\n")
-                text_delimiter_len = 2
+            val text_split_at = next.upstream_handshake_buffer.index_of("\r\n\r\n")
             if text_split_at >= 0:
-                val text_header_end = text_split_at + text_delimiter_len
+                val text_header_end = text_split_at + 4
                 val text_header = next.upstream_handshake_buffer.slice(0, text_split_at)
                 if not async_proxy_tunnel_upgrade_response_valid(text_header):
                     next.upstream_handshake_valid = false
@@ -900,11 +886,8 @@ fn async_proxy_tunnel_prepare_upstream_handshake(conn: AsyncProxyTunnelConnectio
     val prior_buffer_len = next.upstream_handshake_buffer.byte_len()
     next.upstream_handshake_buffer = "{next.upstream_handshake_buffer}{header_text}"
     next.last_activity_ms = now
-    var split_at = next.upstream_handshake_buffer.index_of("\r\n\r\n")
-    var delimiter_len = 4
-    if split_at < 0:
-        split_at = next.upstream_handshake_buffer.index_of("\n\n")
-        delimiter_len = 2
+    val split_at = next.upstream_handshake_buffer.index_of("\r\n\r\n")
+    val delimiter_len = 4
     if split_at < 0:
         if next.upstream_handshake_buffer.byte_len() > next.max_pending_each_direction_bytes:
             next.upstream_handshake_valid = false
@@ -1632,12 +1615,16 @@ fn async_proxy_tunnel_plan_with_peers(location: LocationConfig, request: HttpReq
         return async_proxy_tunnel_plan_error(resolved.status, resolved.reason)
     async_proxy_tunnel_plan_ok(resolved.upstream_addr, kind)
 
-fn async_proxy_serialize_request(req: HttpRequestData, upstream_addr: text) -> text:
-    val target = _proxy_sanitize_header_val(async_proxy_target_path(req))
-    val method = _proxy_sanitize_header_val(req.method)
-    val safe_upstream = _proxy_sanitize_header_val(upstream_addr)
-    var wire = "{method} {target} HTTP/1.1\r\n"
-    wire = "{wire}Host: {safe_upstream}\r\n"
+fn async_proxy_serialize_request_checked(req: HttpRequestData, upstream_addr: text) -> Result<text, text>:
+    val raw_target = async_proxy_target_path(req)
+    if req.method == "" or _proxy_has_cr_lf_or_ctrl(req.method):
+        return Err("invalid proxy request method")
+    if raw_target == "" or _proxy_has_cr_lf_or_ctrl(raw_target):
+        return Err("invalid proxy request target")
+    if upstream_addr == "" or _proxy_has_cr_lf_or_ctrl(upstream_addr):
+        return Err("invalid proxy upstream address")
+    var wire = "{req.method} {raw_target} HTTP/1.1\r\n"
+    wire = "{wire}Host: {upstream_addr}\r\n"
     wire = "{wire}Connection: keep-alive\r\n"
     if req.body != "":
         wire = "{wire}Content-Length: {req.body.byte_len()}\r\n"
@@ -1657,7 +1644,12 @@ fn async_proxy_serialize_request(req: HttpRequestData, upstream_addr: text) -> t
     wire = "{wire}\r\n"
     if req.body != "":
         wire = "{wire}{req.body}"
-    wire
+    Ok(wire)
+
+fn async_proxy_serialize_request(req: HttpRequestData, upstream_addr: text) -> text:
+    match async_proxy_serialize_request_checked(req, upstream_addr):
+        Ok(wire): wire
+        Err(_): ""
 
 fn async_proxy_serialize_request_headers(req: HttpRequestData, upstream_addr: text,
                                          body_length: i64, chunked: bool) -> text:
@@ -1848,6 +1840,8 @@ fn async_proxy_hex_value(ch: text) -> i64:
     -1
 
 fn async_proxy_parse_chunk_size(line: text) -> i64:
+    if _proxy_has_cr_lf_or_ctrl(line):
+        return -1
     val size_text = line.split(";")[0].trim()
     if size_text == "":
         return -1
@@ -2234,12 +2228,29 @@ fn async_proxy_validate_response_headers(header_block: text, max_header_line: i6
         return async_proxy_target_error(502, "Proxy upstream transfer encoding unsupported")
     async_proxy_target_ok("")
 
+fn _proxy_collect_connection_tokens(lines: [text]) -> [text]:
+    var tokens: [text] = []
+    var i = 1
+    while i < lines.len():
+        val raw_line = lines[i]
+        if not _proxy_has_cr_lf_or_ctrl(raw_line):
+            val line = raw_line.trim()
+            if async_proxy_header_name(line).to_lower() == "connection":
+                val value = async_proxy_header_value(line)
+                for part in value.split(","):
+                    val tok = part.trim().to_lower()
+                    if tok != "":
+                        tokens.push(tok)
+        i = i + 1
+    tokens
+
 fn async_proxy_filter_response_headers(header_block: text) -> text:
     val lines = header_block.split("\r\n")
     if lines.len() == 0:
         return "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
     var wire = "{lines[0]}\r\n"
     val chunked = async_proxy_transfer_chunked(header_block)
+    val hop_by_hop = _proxy_collect_connection_tokens(lines)
     var i = 1
     while i < lines.len():
         val raw_line = lines[i]
@@ -2249,11 +2260,18 @@ fn async_proxy_filter_response_headers(header_block: text) -> text:
         val line = raw_line.trim()
         if line != "":
             val name = async_proxy_header_name(line)
+            val lname = name.to_lower()
             if name != "" and not async_proxy_drop_response_header(name):
-                if chunked and name.to_lower() == "content-length":
+                if chunked and lname == "content-length":
                     i = i + 1
                     continue
-                wire = "{wire}{line}\r\n"
+                var is_hop = false
+                for tok in hop_by_hop:
+                    if tok == lname:
+                        is_hop = true
+                        break
+                if not is_hop:
+                    wire = "{wire}{line}\r\n"
         i = i + 1
     wire = "{wire}Connection: close\r\n"
     "{wire}\r\n"
