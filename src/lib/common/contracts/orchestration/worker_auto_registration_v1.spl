@@ -1,0 +1,738 @@
+# Pure wire contracts, strict SDN codecs, reconnect backoff, and pinned SSH
+# command builder for automatic outbound worker registration (Sky Dive §6).
+use std.common.sdn.value.SdnValue
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.crypto.sha256.sha256_text
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.config_core.server_context_types_v1.server_host_validate_v1
+
+pub const WORKER_HEARTBEAT_INTERVAL_MS_V1: i64 = 15000
+pub const WORKER_STALE_AFTER_MS_V1: i64 = 45000
+pub const WORKER_PLACEMENT_LEASE_MS_V1: i64 = 60000
+pub const WORKER_RECONNECT_MIN_MS_V1: i64 = 1000
+pub const WORKER_RECONNECT_MAX_MS_V1: i64 = 60000
+pub const WORKER_CHANNEL_PROTOCOL_VERSION_V1: i64 = 1
+pub const WORKER_GATEWAY_COMMAND_V1: text = "worker-channel-v1"
+
+# reason: Hardware/runtime capacity scalars are integer millis/MiB/slot counts matching the wire contract.
+@allow(primitive_api)
+pub struct WorkerCapabilitiesV1:
+    os_name: text
+    arch: text
+    runtime_class: text
+    cpu_capacity_millis: i64
+    mem_capacity_mib: i64
+    gpu_summary: text
+    max_concurrent_launches: i64
+    package_version: text
+    package_digest: text
+
+# reason: Generation and Unix-millisecond issuance/expiry timestamps travel as canonical i64 wire fields.
+@allow(primitive_api)
+pub struct WorkerEnrollmentGrantV1:
+    grant_id: text
+    worker_id: text
+    expected_host_key_fp: text
+    controller_id: text
+    controller_generation: i64
+    issued_at_unix_ms: i64
+    expires_at_unix_ms: i64
+    allowed_os: text
+    allowed_arch: text
+    allowed_runtime_class: text
+    authorized_principals: [text]
+    grant_digest: text = ""
+
+# reason: Protocol version and controller generation are exact integer wire fencing fields.
+@allow(primitive_api)
+pub struct WorkerChannelHelloV1:
+    protocol_version: i64
+    worker_id: text
+    boot_id: text
+    controller_id: text
+    controller_generation: i64
+    session_nonce: text
+    host_key_fp: text
+    grant_id: text
+    capabilities: WorkerCapabilitiesV1
+
+# reason: Ack carries boolean ok, generation fence, and negotiated millisecond liveness timers.
+@allow(primitive_api)
+pub struct WorkerChannelAckV1:
+    ok: bool
+    status: text
+    code: text
+    worker_id: text
+    controller_id: text
+    controller_generation: i64
+    session_nonce: text
+    heartbeat_interval_ms: i64
+    stale_after_ms: i64
+    placement_lease_ms: i64
+
+# reason: Heartbeat carries monotonic sequence, generation fence, and integer resource usage scalars.
+@allow(primitive_api)
+pub struct WorkerHeartbeatV1:
+    worker_id: text
+    boot_id: text
+    session_nonce: text
+    controller_generation: i64
+    seq: i64
+    active_launches: i64
+    cpu_reserved_millis: i64
+    mem_reserved_mib: i64
+    free_slots: i64
+
+# reason: Redacted roster row carries capacity, slot, age scalars, and lease verification flag (no listenAddr/token).
+@allow(primitive_api)
+pub struct WorkerRosterEntryV1:
+    worker_id: text
+    state: text
+    os_name: text
+    arch: text
+    cpu_capacity_millis: i64
+    mem_capacity_mib: i64
+    runtime_class: text
+    gpu_summary: text
+    free_slots: i64
+    max_slots: i64
+    last_seen_age_ms: i64
+    lease_verified: bool
+    reason: text
+
+# reason: Roster reply carries controller leadership generation integer alongside redacted entries.
+@allow(primitive_api)
+pub struct WorkerRosterReplyV1:
+    controller_id: text
+    controller_generation: i64
+    principal: text
+    entries: [WorkerRosterEntryV1]
+
+fn _worker_ascii_alnum_v1(code: i64) -> bool:
+    (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+
+fn _worker_safe_text_v1(value: text, max_len: i64) -> bool:
+    if value.byte_len() > max_len:
+        return false
+    if value.contains("\0") or value.contains("\n") or value.contains("\r") or value.contains("\t"):
+        return false
+    value.trim() == value
+
+fn _worker_safe_token_v1(value: text, min_len: i64, max_len: i64) -> bool:
+    val n = value.byte_len()
+    if n < min_len or n > max_len:
+        return false
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if not (_worker_ascii_alnum_v1(c) or c == 45 or c == 95 or c == 46):
+            return false
+        i = i + 1
+    true
+
+fn _worker_safe_abs_path_v1(path: text) -> bool:
+    val n = path.byte_len()
+    if n < 2 or n > 512 or not path.starts_with("/"):
+        return false
+    if path.contains("\0") or path.contains("\n") or path.contains("\r") or path.contains("\t") or path.contains(" "):
+        return false
+    val parts = path.substring(1, n).split("/")
+    for part in parts:
+        if part == "" or part == "." or part == "..":
+            return false
+        var i = 0
+        while i < part.byte_len():
+            val c = part.byte_at(i) as i64
+            if not (_worker_ascii_alnum_v1(c) or c == 45 or c == 95 or c == 46):
+                return false
+            i = i + 1
+    true
+
+# reason: Pure format predicate returns bool matching builder_identifier_valid_v1.
+@allow(primitive_api)
+pub fn worker_host_key_fp_valid_v1(fp: text) -> bool:
+    if not fp.starts_with("SHA256:"):
+        return false
+    val n = fp.byte_len()
+    if n < 15 or n > 128:
+        return false
+    var i = 7
+    while i < n:
+        val c = fp.byte_at(i) as i64
+        # Base64 / URL-safe base64 / hex safe ASCII characters without whitespace or control chars.
+        val ok = _worker_ascii_alnum_v1(c) or c == 43 or c == 47 or c == 61 or c == 45 or c == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+# reason: Pure format predicate returns bool matching builder_identifier_valid_v1.
+@allow(primitive_api)
+pub fn worker_nonce_valid_v1(nonce: text) -> bool:
+    _worker_safe_token_v1(nonce, 16, 128)
+
+# reason: Pure enum-tag predicate returns bool matching server_consumer_valid_v1.
+@allow(primitive_api)
+pub fn worker_roster_state_valid_v1(state: text) -> bool:
+    ["Local", "Ready", "Busy", "Stale", "Draining", "Revoked", "Unreachable"].contains(state)
+
+fn _worker_parse_dict_v1(source: text, max_bytes: i64, max_nodes: i64,
+        err_prefix: text) -> Result<Dict<text, SdnValue>, text>:
+    if source.byte_len() == 0 or source.byte_len() > max_bytes:
+        return Err(err_prefix + "-size")
+    val limits = SdnStrictLimitsV1(max_source_bytes: max_bytes, max_depth: 5,
+        max_nodes: max_nodes, max_rows: 0, max_cells: 0, max_columns: 32)
+    val parsed = match sdn_parse_strict_v1(source, limits):
+        case Err(issue): return Err(err_prefix + "-sdn:" + issue.code)
+        case Ok(doc): doc
+    match parsed.value:
+        case SdnValue.Dict(fields): Ok(fields)
+        case _: Err(err_prefix + "-object-required")
+
+fn _worker_check_keys_v1(fields: Dict<text, SdnValue>, required: [text],
+        allowed: [text], expected_kind: text, expected_version: i64,
+        err_prefix: text) -> Result<bool, text>:
+    for k in fields.keys():
+        if not allowed.contains(k):
+            return Err(err_prefix + "-unknown-field:" + k)
+    for k in required:
+        if not fields.contains_key(k):
+            return Err(err_prefix + "-missing-field:" + k)
+    match fields["version"]:
+        case SdnValue.Int(v):
+            if v != expected_version:
+                return Err(err_prefix + "-version-invalid")
+        case _: return Err(err_prefix + "-version-invalid")
+    match fields["kind"]:
+        case SdnValue.String(k):
+            if k != expected_kind:
+                return Err(err_prefix + "-kind-invalid")
+        case _: return Err(err_prefix + "-kind-invalid")
+    Ok(true)
+
+fn _worker_req_str_v1(fields: Dict<text, SdnValue>, key: text, err_prefix: text) -> Result<text, text>:
+    match fields[key]:
+        case SdnValue.String(s): Ok(s)
+        case _: Err(err_prefix + "-text-required:" + key)
+
+fn _worker_opt_str_v1(fields: Dict<text, SdnValue>, key: text, err_prefix: text) -> Result<text, text>:
+    if not fields.contains_key(key):
+        return Ok("")
+    _worker_req_str_v1(fields, key, err_prefix)
+
+fn _worker_req_int_v1(fields: Dict<text, SdnValue>, key: text, err_prefix: text) -> Result<i64, text>:
+    match fields[key]:
+        case SdnValue.Int(n): Ok(n)
+        case _: Err(err_prefix + "-int-required:" + key)
+
+fn _worker_req_bool_v1(fields: Dict<text, SdnValue>, key: text, err_prefix: text) -> Result<bool, text>:
+    match fields[key]:
+        case SdnValue.Bool(b): Ok(b)
+        case _: Err(err_prefix + "-bool-required:" + key)
+
+fn _worker_req_str_list_v1(fields: Dict<text, SdnValue>, key: text,
+        max_items: i64, err_prefix: text) -> Result<[text], text>:
+    match fields[key]:
+        case SdnValue.Array(items):
+            if items.len() > max_items:
+                return Err(err_prefix + "-list-limit:" + key)
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case SdnValue.String(s): out.push(s)
+                    case _: return Err(err_prefix + "-text-item-required:" + key)
+            Ok(out)
+        case _: Err(err_prefix + "-list-required:" + key)
+
+fn _worker_sort_texts_v1(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > cur:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+fn _worker_caps_to_sdn_v1(caps: WorkerCapabilitiesV1) -> SdnValue:
+    SdnValue.Dict({
+        "osName": SdnValue.String(caps.os_name),
+        "arch": SdnValue.String(caps.arch),
+        "runtimeClass": SdnValue.String(caps.runtime_class),
+        "cpuCapacityMillis": SdnValue.Int(caps.cpu_capacity_millis),
+        "memCapacityMib": SdnValue.Int(caps.mem_capacity_mib),
+        "gpuSummary": SdnValue.String(caps.gpu_summary),
+        "maxConcurrentLaunches": SdnValue.Int(caps.max_concurrent_launches),
+        "packageVersion": SdnValue.String(caps.package_version),
+        "packageDigest": SdnValue.String(caps.package_digest)
+    })
+
+fn _worker_caps_from_sdn_v1(val_node: SdnValue, err_prefix: text) -> Result<WorkerCapabilitiesV1, text>:
+    val fields = match val_node:
+        case SdnValue.Dict(d): d
+        case _: return Err(err_prefix + "-capabilities-object-required")
+    val keys = ["osName", "arch", "runtimeClass", "cpuCapacityMillis", "memCapacityMib",
+        "gpuSummary", "maxConcurrentLaunches", "packageVersion", "packageDigest"]
+    for k in fields.keys():
+        if not keys.contains(k):
+            return Err(err_prefix + "-capabilities-unknown-field:" + k)
+    for k in keys:
+        if not fields.contains_key(k):
+            return Err(err_prefix + "-capabilities-missing-field:" + k)
+    val caps = WorkerCapabilitiesV1(
+        os_name: _worker_req_str_v1(fields, "osName", err_prefix)?,
+        arch: _worker_req_str_v1(fields, "arch", err_prefix)?,
+        runtime_class: _worker_req_str_v1(fields, "runtimeClass", err_prefix)?,
+        cpu_capacity_millis: _worker_req_int_v1(fields, "cpuCapacityMillis", err_prefix)?,
+        mem_capacity_mib: _worker_req_int_v1(fields, "memCapacityMib", err_prefix)?,
+        gpu_summary: _worker_req_str_v1(fields, "gpuSummary", err_prefix)?,
+        max_concurrent_launches: _worker_req_int_v1(fields, "maxConcurrentLaunches", err_prefix)?,
+        package_version: _worker_req_str_v1(fields, "packageVersion", err_prefix)?,
+        package_digest: _worker_req_str_v1(fields, "packageDigest", err_prefix)?
+    )
+    worker_capabilities_validate_v1(caps)?
+    Ok(caps)
+
+# reason: Validation returns Result<bool, text> matching server_record_validate_v1.
+@allow(primitive_api)
+pub fn worker_capabilities_validate_v1(caps: WorkerCapabilitiesV1) -> Result<bool, text>:
+    if not builder_identifier_valid_v1(caps.os_name):
+        return Err("worker-capability-os-invalid")
+    if not builder_identifier_valid_v1(caps.arch):
+        return Err("worker-capability-arch-invalid")
+    if not builder_identifier_valid_v1(caps.runtime_class):
+        return Err("worker-capability-runtime-invalid")
+    if caps.cpu_capacity_millis <= 0 or caps.cpu_capacity_millis > 1024000:
+        return Err("worker-capability-cpu-invalid")
+    if caps.mem_capacity_mib <= 0 or caps.mem_capacity_mib > 16777216:
+        return Err("worker-capability-memory-invalid")
+    if caps.max_concurrent_launches <= 0 or caps.max_concurrent_launches > 1024:
+        return Err("worker-capability-slots-invalid")
+    if not _worker_safe_text_v1(caps.gpu_summary, 256):
+        return Err("worker-capability-gpu-invalid")
+    if not _worker_safe_token_v1(caps.package_version, 1, 64):
+        return Err("worker-capability-package-version-invalid")
+    if not builder_digest_valid_v1(caps.package_digest):
+        return Err("worker-capability-package-digest-invalid")
+    Ok(true)
+
+fn _worker_grant_fields_v1(grant: WorkerEnrollmentGrantV1, include_digest: bool) -> Dict<text, SdnValue>:
+    var principals: [SdnValue] = []
+    for p in _worker_sort_texts_v1(grant.authorized_principals):
+        principals.push(SdnValue.String(p))
+    var fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-enrollment-grant"),
+        "grantId": SdnValue.String(grant.grant_id),
+        "workerId": SdnValue.String(grant.worker_id),
+        "expectedHostKeyFp": SdnValue.String(grant.expected_host_key_fp),
+        "controllerId": SdnValue.String(grant.controller_id),
+        "controllerGeneration": SdnValue.Int(grant.controller_generation),
+        "issuedAtUnixMs": SdnValue.Int(grant.issued_at_unix_ms),
+        "expiresAtUnixMs": SdnValue.Int(grant.expires_at_unix_ms),
+        "allowedOs": SdnValue.String(grant.allowed_os),
+        "allowedArch": SdnValue.String(grant.allowed_arch),
+        "allowedRuntimeClass": SdnValue.String(grant.allowed_runtime_class),
+        "authorizedPrincipals": SdnValue.Array(principals)
+    }
+    if include_digest:
+        fields["grantDigest"] = SdnValue.String(grant.grant_digest)
+    fields
+
+pub fn worker_enrollment_grant_finalize_v1(grant: WorkerEnrollmentGrantV1) -> Result<WorkerEnrollmentGrantV1, text>:
+    if not builder_identifier_valid_v1(grant.grant_id):
+        return Err("worker-grant-id-invalid")
+    if not builder_identifier_valid_v1(grant.worker_id):
+        return Err("worker-grant-worker-id-invalid")
+    if not worker_host_key_fp_valid_v1(grant.expected_host_key_fp):
+        return Err("worker-grant-host-key-fp-invalid")
+    if not builder_identifier_valid_v1(grant.controller_id):
+        return Err("worker-grant-controller-id-invalid")
+    if grant.controller_generation <= 0:
+        return Err("worker-grant-generation-invalid")
+    if grant.issued_at_unix_ms <= 0 or grant.expires_at_unix_ms <= grant.issued_at_unix_ms:
+        return Err("worker-grant-expiry-invalid")
+    if grant.allowed_os != "" and not builder_identifier_valid_v1(grant.allowed_os):
+        return Err("worker-grant-os-invalid")
+    if grant.allowed_arch != "" and not builder_identifier_valid_v1(grant.allowed_arch):
+        return Err("worker-grant-arch-invalid")
+    if grant.allowed_runtime_class != "" and not builder_identifier_valid_v1(grant.allowed_runtime_class):
+        return Err("worker-grant-runtime-invalid")
+    if grant.authorized_principals.len() == 0 or grant.authorized_principals.len() > 64:
+        return Err("worker-grant-principals-invalid")
+    var unique_principals: [text] = []
+    for p in _worker_sort_texts_v1(grant.authorized_principals):
+        if not builder_identifier_valid_v1(p):
+            return Err("worker-grant-principal-invalid")
+        if not unique_principals.contains(p):
+            unique_principals.push(p)
+    val base = WorkerEnrollmentGrantV1(
+        grant_id: grant.grant_id,
+        worker_id: grant.worker_id,
+        expected_host_key_fp: grant.expected_host_key_fp,
+        controller_id: grant.controller_id,
+        controller_generation: grant.controller_generation,
+        issued_at_unix_ms: grant.issued_at_unix_ms,
+        expires_at_unix_ms: grant.expires_at_unix_ms,
+        allowed_os: grant.allowed_os,
+        allowed_arch: grant.allowed_arch,
+        allowed_runtime_class: grant.allowed_runtime_class,
+        authorized_principals: unique_principals,
+        grant_digest: ""
+    )
+    val canonical = sdn_encode_canonical(SdnValue.Dict(_worker_grant_fields_v1(base, false)))
+    val digest = sha256_text("worker-enrollment-grant-v1\n" + canonical)
+    Ok(WorkerEnrollmentGrantV1(
+        grant_id: base.grant_id,
+        worker_id: base.worker_id,
+        expected_host_key_fp: base.expected_host_key_fp,
+        controller_id: base.controller_id,
+        controller_generation: base.controller_generation,
+        issued_at_unix_ms: base.issued_at_unix_ms,
+        expires_at_unix_ms: base.expires_at_unix_ms,
+        allowed_os: base.allowed_os,
+        allowed_arch: base.allowed_arch,
+        allowed_runtime_class: base.allowed_runtime_class,
+        authorized_principals: base.authorized_principals,
+        grant_digest: digest
+    ))
+
+pub fn worker_enrollment_grant_encode_v1(grant: WorkerEnrollmentGrantV1) -> Result<text, text>:
+    val finalized = worker_enrollment_grant_finalize_v1(grant)?
+    Ok(sdn_encode_canonical(SdnValue.Dict(_worker_grant_fields_v1(finalized, true))) + "\n")
+
+pub fn worker_enrollment_grant_decode_v1(source: text) -> Result<WorkerEnrollmentGrantV1, text>:
+    val fields = _worker_parse_dict_v1(source, 16384, 128, "worker-grant")?
+    val required = ["version", "kind", "grantId", "workerId", "expectedHostKeyFp",
+        "controllerId", "controllerGeneration", "issuedAtUnixMs", "expiresAtUnixMs",
+        "allowedOs", "allowedArch", "allowedRuntimeClass", "authorizedPrincipals"]
+    val allowed = required + ["grantDigest"]
+    _worker_check_keys_v1(fields, required, allowed, "worker-enrollment-grant", 1, "worker-grant")?
+    val raw_digest = _worker_opt_str_v1(fields, "grantDigest", "worker-grant")?
+    val raw = WorkerEnrollmentGrantV1(
+        grant_id: _worker_req_str_v1(fields, "grantId", "worker-grant")?,
+        worker_id: _worker_req_str_v1(fields, "workerId", "worker-grant")?,
+        expected_host_key_fp: _worker_req_str_v1(fields, "expectedHostKeyFp", "worker-grant")?,
+        controller_id: _worker_req_str_v1(fields, "controllerId", "worker-grant")?,
+        controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-grant")?,
+        issued_at_unix_ms: _worker_req_int_v1(fields, "issuedAtUnixMs", "worker-grant")?,
+        expires_at_unix_ms: _worker_req_int_v1(fields, "expiresAtUnixMs", "worker-grant")?,
+        allowed_os: _worker_req_str_v1(fields, "allowedOs", "worker-grant")?,
+        allowed_arch: _worker_req_str_v1(fields, "allowedArch", "worker-grant")?,
+        allowed_runtime_class: _worker_req_str_v1(fields, "allowedRuntimeClass", "worker-grant")?,
+        authorized_principals: _worker_req_str_list_v1(fields, "authorizedPrincipals", 64, "worker-grant")?,
+        grant_digest: raw_digest
+    )
+    val finalized = worker_enrollment_grant_finalize_v1(raw)?
+    if raw_digest != "" and raw_digest != finalized.grant_digest:
+        return Err("worker-grant-digest-mismatch")
+    Ok(finalized)
+
+# reason: Validation returns Result<bool, text> matching server_record_validate_v1.
+@allow(primitive_api)
+pub fn worker_channel_hello_validate_v1(hello: WorkerChannelHelloV1) -> Result<bool, text>:
+    if hello.protocol_version != WORKER_CHANNEL_PROTOCOL_VERSION_V1:
+        return Err("worker-hello-protocol-unsupported")
+    if not builder_identifier_valid_v1(hello.worker_id):
+        return Err("worker-hello-worker-id-invalid")
+    if not builder_identifier_valid_v1(hello.boot_id):
+        return Err("worker-hello-boot-id-invalid")
+    if not builder_identifier_valid_v1(hello.controller_id):
+        return Err("worker-hello-controller-id-invalid")
+    if hello.controller_generation <= 0:
+        return Err("worker-hello-generation-invalid")
+    if not worker_nonce_valid_v1(hello.session_nonce):
+        return Err("worker-hello-nonce-invalid")
+    if not worker_host_key_fp_valid_v1(hello.host_key_fp):
+        return Err("worker-hello-host-key-fp-invalid")
+    if hello.grant_id != "" and not builder_identifier_valid_v1(hello.grant_id):
+        return Err("worker-hello-grant-id-invalid")
+    worker_capabilities_validate_v1(hello.capabilities)
+
+pub fn worker_channel_hello_encode_v1(hello: WorkerChannelHelloV1) -> Result<text, text>:
+    worker_channel_hello_validate_v1(hello)?
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-channel-hello"),
+        "protocolVersion": SdnValue.Int(hello.protocol_version),
+        "workerId": SdnValue.String(hello.worker_id),
+        "bootId": SdnValue.String(hello.boot_id),
+        "controllerId": SdnValue.String(hello.controller_id),
+        "controllerGeneration": SdnValue.Int(hello.controller_generation),
+        "sessionNonce": SdnValue.String(hello.session_nonce),
+        "hostKeyFp": SdnValue.String(hello.host_key_fp),
+        "grantId": SdnValue.String(hello.grant_id),
+        "capabilities": _worker_caps_to_sdn_v1(hello.capabilities)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn worker_channel_hello_decode_v1(source: text) -> Result<WorkerChannelHelloV1, text>:
+    val fields = _worker_parse_dict_v1(source, 16384, 128, "worker-hello")?
+    val keys = ["version", "kind", "protocolVersion", "workerId", "bootId",
+        "controllerId", "controllerGeneration", "sessionNonce", "hostKeyFp",
+        "grantId", "capabilities"]
+    _worker_check_keys_v1(fields, keys, keys, "worker-channel-hello", 1, "worker-hello")?
+    val hello = WorkerChannelHelloV1(
+        protocol_version: _worker_req_int_v1(fields, "protocolVersion", "worker-hello")?,
+        worker_id: _worker_req_str_v1(fields, "workerId", "worker-hello")?,
+        boot_id: _worker_req_str_v1(fields, "bootId", "worker-hello")?,
+        controller_id: _worker_req_str_v1(fields, "controllerId", "worker-hello")?,
+        controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-hello")?,
+        session_nonce: _worker_req_str_v1(fields, "sessionNonce", "worker-hello")?,
+        host_key_fp: _worker_req_str_v1(fields, "hostKeyFp", "worker-hello")?,
+        grant_id: _worker_req_str_v1(fields, "grantId", "worker-hello")?,
+        capabilities: _worker_caps_from_sdn_v1(fields["capabilities"], "worker-hello")?
+    )
+    worker_channel_hello_validate_v1(hello)?
+    Ok(hello)
+
+pub fn worker_channel_ack_encode_v1(ack: WorkerChannelAckV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-channel-ack"),
+        "ok": SdnValue.Bool(ack.ok),
+        "status": SdnValue.String(ack.status),
+        "code": SdnValue.String(ack.code),
+        "workerId": SdnValue.String(ack.worker_id),
+        "controllerId": SdnValue.String(ack.controller_id),
+        "controllerGeneration": SdnValue.Int(ack.controller_generation),
+        "sessionNonce": SdnValue.String(ack.session_nonce),
+        "heartbeatIntervalMs": SdnValue.Int(ack.heartbeat_interval_ms),
+        "staleAfterMs": SdnValue.Int(ack.stale_after_ms),
+        "placementLeaseMs": SdnValue.Int(ack.placement_lease_ms)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn worker_channel_ack_decode_v1(source: text) -> Result<WorkerChannelAckV1, text>:
+    val fields = _worker_parse_dict_v1(source, 16384, 64, "worker-ack")?
+    val keys = ["version", "kind", "ok", "status", "code", "workerId",
+        "controllerId", "controllerGeneration", "sessionNonce",
+        "heartbeatIntervalMs", "staleAfterMs", "placementLeaseMs"]
+    _worker_check_keys_v1(fields, keys, keys, "worker-channel-ack", 1, "worker-ack")?
+    Ok(WorkerChannelAckV1(
+        ok: _worker_req_bool_v1(fields, "ok", "worker-ack")?,
+        status: _worker_req_str_v1(fields, "status", "worker-ack")?,
+        code: _worker_req_str_v1(fields, "code", "worker-ack")?,
+        worker_id: _worker_req_str_v1(fields, "workerId", "worker-ack")?,
+        controller_id: _worker_req_str_v1(fields, "controllerId", "worker-ack")?,
+        controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-ack")?,
+        session_nonce: _worker_req_str_v1(fields, "sessionNonce", "worker-ack")?,
+        heartbeat_interval_ms: _worker_req_int_v1(fields, "heartbeatIntervalMs", "worker-ack")?,
+        stale_after_ms: _worker_req_int_v1(fields, "staleAfterMs", "worker-ack")?,
+        placement_lease_ms: _worker_req_int_v1(fields, "placementLeaseMs", "worker-ack")?
+    ))
+
+# reason: Validation returns Result<bool, text> matching server_record_validate_v1.
+@allow(primitive_api)
+pub fn worker_heartbeat_validate_v1(hb: WorkerHeartbeatV1) -> Result<bool, text>:
+    if not builder_identifier_valid_v1(hb.worker_id):
+        return Err("worker-heartbeat-worker-id-invalid")
+    if not builder_identifier_valid_v1(hb.boot_id):
+        return Err("worker-heartbeat-boot-id-invalid")
+    if not worker_nonce_valid_v1(hb.session_nonce):
+        return Err("worker-heartbeat-nonce-invalid")
+    if hb.controller_generation <= 0:
+        return Err("worker-heartbeat-generation-invalid")
+    if hb.seq <= 0:
+        return Err("worker-heartbeat-seq-invalid")
+    if hb.active_launches < 0 or hb.cpu_reserved_millis < 0 or hb.mem_reserved_mib < 0 or hb.free_slots < 0:
+        return Err("worker-heartbeat-usage-invalid")
+    Ok(true)
+
+pub fn worker_heartbeat_encode_v1(hb: WorkerHeartbeatV1) -> Result<text, text>:
+    worker_heartbeat_validate_v1(hb)?
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-heartbeat"),
+        "workerId": SdnValue.String(hb.worker_id),
+        "bootId": SdnValue.String(hb.boot_id),
+        "sessionNonce": SdnValue.String(hb.session_nonce),
+        "controllerGeneration": SdnValue.Int(hb.controller_generation),
+        "seq": SdnValue.Int(hb.seq),
+        "activeLaunches": SdnValue.Int(hb.active_launches),
+        "cpuReservedMillis": SdnValue.Int(hb.cpu_reserved_millis),
+        "memReservedMib": SdnValue.Int(hb.mem_reserved_mib),
+        "freeSlots": SdnValue.Int(hb.free_slots)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn worker_heartbeat_decode_v1(source: text) -> Result<WorkerHeartbeatV1, text>:
+    val fields = _worker_parse_dict_v1(source, 8192, 64, "worker-heartbeat")?
+    val keys = ["version", "kind", "workerId", "bootId", "sessionNonce",
+        "controllerGeneration", "seq", "activeLaunches", "cpuReservedMillis",
+        "memReservedMib", "freeSlots"]
+    _worker_check_keys_v1(fields, keys, keys, "worker-heartbeat", 1, "worker-heartbeat")?
+    val hb = WorkerHeartbeatV1(
+        worker_id: _worker_req_str_v1(fields, "workerId", "worker-heartbeat")?,
+        boot_id: _worker_req_str_v1(fields, "bootId", "worker-heartbeat")?,
+        session_nonce: _worker_req_str_v1(fields, "sessionNonce", "worker-heartbeat")?,
+        controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-heartbeat")?,
+        seq: _worker_req_int_v1(fields, "seq", "worker-heartbeat")?,
+        active_launches: _worker_req_int_v1(fields, "activeLaunches", "worker-heartbeat")?,
+        cpu_reserved_millis: _worker_req_int_v1(fields, "cpuReservedMillis", "worker-heartbeat")?,
+        mem_reserved_mib: _worker_req_int_v1(fields, "memReservedMib", "worker-heartbeat")?,
+        free_slots: _worker_req_int_v1(fields, "freeSlots", "worker-heartbeat")?
+    )
+    worker_heartbeat_validate_v1(hb)?
+    Ok(hb)
+
+pub fn worker_roster_reply_encode_v1(reply: WorkerRosterReplyV1) -> text:
+    var entries_sdn: [SdnValue] = []
+    for entry in reply.entries:
+        entries_sdn.push(SdnValue.Dict({
+            "workerId": SdnValue.String(entry.worker_id),
+            "state": SdnValue.String(entry.state),
+            "osName": SdnValue.String(entry.os_name),
+            "arch": SdnValue.String(entry.arch),
+            "cpuCapacityMillis": SdnValue.Int(entry.cpu_capacity_millis),
+            "memCapacityMib": SdnValue.Int(entry.mem_capacity_mib),
+            "runtimeClass": SdnValue.String(entry.runtime_class),
+            "gpuSummary": SdnValue.String(entry.gpu_summary),
+            "freeSlots": SdnValue.Int(entry.free_slots),
+            "maxSlots": SdnValue.Int(entry.max_slots),
+            "lastSeenAgeMs": SdnValue.Int(entry.last_seen_age_ms),
+            "leaseVerified": SdnValue.Bool(entry.lease_verified),
+            "reason": SdnValue.String(entry.reason)
+        }))
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-roster-reply"),
+        "controllerId": SdnValue.String(reply.controller_id),
+        "controllerGeneration": SdnValue.Int(reply.controller_generation),
+        "principal": SdnValue.String(reply.principal),
+        "entries": SdnValue.Array(entries_sdn)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn worker_roster_reply_decode_v1(source: text) -> Result<WorkerRosterReplyV1, text>:
+    val fields = _worker_parse_dict_v1(source, 65536, 2048, "worker-roster")?
+    val keys = ["version", "kind", "controllerId", "controllerGeneration", "principal", "entries"]
+    _worker_check_keys_v1(fields, keys, keys, "worker-roster-reply", 1, "worker-roster")?
+    val raw_entries = match fields["entries"]:
+        case SdnValue.Array(items): items
+        case _: return Err("worker-roster-entries-list-required")
+    val entry_keys = ["workerId", "state", "osName", "arch", "cpuCapacityMillis",
+        "memCapacityMib", "runtimeClass", "gpuSummary", "freeSlots", "maxSlots",
+        "lastSeenAgeMs", "leaseVerified", "reason"]
+    var entries: [WorkerRosterEntryV1] = []
+    for item in raw_entries:
+        val ef = match item:
+            case SdnValue.Dict(d): d
+            case _: return Err("worker-roster-entry-object-required")
+        for k in ef.keys():
+            if not entry_keys.contains(k):
+                return Err("worker-roster-entry-unknown-field:" + k)
+        for k in entry_keys:
+            if not ef.contains_key(k):
+                return Err("worker-roster-entry-missing-field:" + k)
+        val state = _worker_req_str_v1(ef, "state", "worker-roster")?
+        if not worker_roster_state_valid_v1(state):
+            return Err("worker-roster-entry-state-invalid")
+        entries.push(WorkerRosterEntryV1(
+            worker_id: _worker_req_str_v1(ef, "workerId", "worker-roster")?,
+            state: state,
+            os_name: _worker_req_str_v1(ef, "osName", "worker-roster")?,
+            arch: _worker_req_str_v1(ef, "arch", "worker-roster")?,
+            cpu_capacity_millis: _worker_req_int_v1(ef, "cpuCapacityMillis", "worker-roster")?,
+            mem_capacity_mib: _worker_req_int_v1(ef, "memCapacityMib", "worker-roster")?,
+            runtime_class: _worker_req_str_v1(ef, "runtimeClass", "worker-roster")?,
+            gpu_summary: _worker_req_str_v1(ef, "gpuSummary", "worker-roster")?,
+            free_slots: _worker_req_int_v1(ef, "freeSlots", "worker-roster")?,
+            max_slots: _worker_req_int_v1(ef, "maxSlots", "worker-roster")?,
+            last_seen_age_ms: _worker_req_int_v1(ef, "lastSeenAgeMs", "worker-roster")?,
+            lease_verified: _worker_req_bool_v1(ef, "leaseVerified", "worker-roster")?,
+            reason: _worker_req_str_v1(ef, "reason", "worker-roster")?
+        ))
+    Ok(WorkerRosterReplyV1(
+        controller_id: _worker_req_str_v1(fields, "controllerId", "worker-roster")?,
+        controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-roster")?,
+        principal: _worker_req_str_v1(fields, "principal", "worker-roster")?,
+        entries: entries
+    ))
+
+# Deterministic jittered exponential backoff clamped strictly into [1000, 60000] ms.
+# reason: Pure timing calculation over integer attempt count and deterministic jitter seed.
+@allow(primitive_api)
+pub fn worker_reconnect_backoff_ms_v1(attempt: i64, jitter_seed: i64) -> i64:
+    val clamped_attempt = if attempt < 0: 0 elif attempt > 6: 6 else: attempt
+    var delay = WORKER_RECONNECT_MIN_MS_V1
+    var step = 0
+    while step < clamped_attempt:
+        delay = delay * 2
+        if delay >= WORKER_RECONNECT_MAX_MS_V1:
+            delay = WORKER_RECONNECT_MAX_MS_V1
+            break
+        step = step + 1
+    # Bounded +/-20% jitter derived deterministically from jitter_seed.
+    val raw_mod = if jitter_seed < 0: (0 - jitter_seed) % 41 else: jitter_seed % 41
+    val pct = raw_mod - 20
+    val jittered = delay + (delay * pct) / 100
+    if jittered < WORKER_RECONNECT_MIN_MS_V1:
+        return WORKER_RECONNECT_MIN_MS_V1
+    if jittered > WORKER_RECONNECT_MAX_MS_V1:
+        return WORKER_RECONNECT_MAX_MS_V1
+    jittered
+
+# Builds strict pinned outbound SSH argv for the fixed worker-channel-v1 command.
+# reason: TCP port parameter is a bounded integer in 1..65535.
+@allow(primitive_api)
+pub fn worker_outbound_ssh_argv_v1(host: text, port: i64, user: text,
+        identity_path: text, known_hosts_path: text, host_key_alias: text,
+        remote_executable: text) -> Result<[text], text>:
+    server_host_validate_v1(host)?
+    if port < 1 or port > 65535:
+        return Err("worker-ssh-port-invalid")
+    if user == "" or user.starts_with("-") or not _worker_safe_token_v1(user, 1, 64):
+        return Err("worker-ssh-user-invalid")
+    if not _worker_safe_abs_path_v1(identity_path):
+        return Err("worker-ssh-identity-path-invalid")
+    if not _worker_safe_abs_path_v1(known_hosts_path):
+        return Err("worker-ssh-known-hosts-path-invalid")
+    if not _worker_safe_token_v1(host_key_alias, 1, 128):
+        return Err("worker-ssh-host-key-alias-invalid")
+    if not _worker_safe_abs_path_v1(remote_executable):
+        return Err("worker-ssh-remote-executable-invalid")
+    Ok([
+        "-F", "none",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=" + known_hosts_path,
+        "-o", "GlobalKnownHostsFile=none",
+        "-o", "UpdateHostKeys=no",
+        "-o", "IdentityAgent=none",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "HostKeyAlias=" + host_key_alias,
+        "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ConnectTimeout=5",
+        "-p", port.to_text(),
+        "-i", identity_path,
+        "-l", user,
+        "-T", "--", host,
+        remote_executable + " " + WORKER_GATEWAY_COMMAND_V1
+    ])
+
+export WORKER_HEARTBEAT_INTERVAL_MS_V1, WORKER_STALE_AFTER_MS_V1
+export WORKER_PLACEMENT_LEASE_MS_V1, WORKER_RECONNECT_MIN_MS_V1
+export WORKER_RECONNECT_MAX_MS_V1, WORKER_CHANNEL_PROTOCOL_VERSION_V1
+export WORKER_GATEWAY_COMMAND_V1
+export WorkerCapabilitiesV1, WorkerEnrollmentGrantV1, WorkerChannelHelloV1
+export WorkerChannelAckV1, WorkerHeartbeatV1, WorkerRosterEntryV1
+export WorkerRosterReplyV1
+export worker_host_key_fp_valid_v1, worker_nonce_valid_v1, worker_roster_state_valid_v1
+export worker_capabilities_validate_v1
+export worker_enrollment_grant_finalize_v1, worker_enrollment_grant_encode_v1, worker_enrollment_grant_decode_v1
+export worker_channel_hello_validate_v1, worker_channel_hello_encode_v1, worker_channel_hello_decode_v1
+export worker_channel_ack_encode_v1, worker_channel_ack_decode_v1
+export worker_heartbeat_validate_v1, worker_heartbeat_encode_v1, worker_heartbeat_decode_v1
+export worker_roster_reply_encode_v1, worker_roster_reply_decode_v1
+export worker_reconnect_backoff_ms_v1, worker_outbound_ssh_argv_v1

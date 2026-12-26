@@ -1,0 +1,828 @@
+# Durable automatic worker registration registry, monotonic liveness tracker,
+# principal-scoped redacted roster, controller generation fencing (§9), and
+# worker-side outbound agent state machine (Sky Dive §6).
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+use std.common.sdn.value.SdnValue
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded,
+    file_atomic_write}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+
+# reason: consumed boolean tracks one-use grant state across persistence and restart.
+@allow(primitive_api)
+pub struct WorkerGrantRecordV1:
+    grant: WorkerEnrollmentGrantV1
+    consumed: bool
+    consumed_by_boot_id: text
+
+# reason: Monotonic/Unix timestamps, sequence numbers, and reservation/drain/revoke flags form the durable worker state.
+@allow(primitive_api)
+pub struct WorkerAutoRecordV1:
+    worker_id: text
+    expected_host_key_fp: text
+    boot_id: text
+    session_nonce: text
+    active_channel_open: bool
+    last_heartbeat_seq: i64
+    last_heartbeat_mono_ms: i64
+    lease_expires_mono_ms: i64
+    last_seen_unix_ms: i64
+    capabilities: WorkerCapabilitiesV1
+    active_launches: i64
+    cpu_reserved_millis: i64
+    mem_reserved_mib: i64
+    authorized_principals: [text]
+    draining: bool
+    revoked: bool
+    revoked_reason: text
+
+# reason: controller_generation is the monotonic §9 leadership fence integer.
+@allow(primitive_api)
+pub struct WorkerAutoRegistryV1:
+    controller_id: text
+    controller_generation: i64
+    grants: Dict<text, WorkerGrantRecordV1>
+    workers: Dict<text, WorkerAutoRecordV1>
+
+# reason: Generation fence, heartbeat sequence, reconnect counters, and monotonic deadlines are plain i64/bool state.
+@allow(primitive_api)
+pub struct WorkerOutboundAgentStateV1:
+    worker_id: text
+    boot_id: text
+    expected_controller_id: text
+    min_controller_generation: i64
+    active_session_nonce: text
+    connected: bool
+    heartbeat_seq: i64
+    reconnect_attempt: i64
+    next_reconnect_mono_ms: i64
+    last_heartbeat_sent_mono_ms: i64
+
+fn _reg_sort_keys_v1(keys: [text]) -> [text]:
+    var out: [text] = []
+    for k in keys:
+        out.push(k)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > cur:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+# reason: Initializes registry with monotonic controller leadership generation >= 1.
+@allow(primitive_api)
+pub fn worker_auto_registry_new_v1(controller_id: text,
+        controller_generation: i64) -> Result<WorkerAutoRegistryV1, text>:
+    if not builder_identifier_valid_v1(controller_id):
+        return Err("worker-registry-controller-id-invalid")
+    if controller_generation <= 0:
+        return Err("worker-registry-generation-invalid")
+    Ok(WorkerAutoRegistryV1(
+        controller_id: controller_id,
+        controller_generation: controller_generation,
+        grants: {},
+        workers: {}
+    ))
+
+pub fn worker_auto_registry_issue_grant_v1(reg: WorkerAutoRegistryV1,
+        raw_grant: WorkerEnrollmentGrantV1) -> Result<WorkerAutoRegistryV1, text>:
+    val grant = worker_enrollment_grant_finalize_v1(raw_grant)?
+    if grant.controller_id != reg.controller_id:
+        return Err("worker-grant-controller-mismatch")
+    if grant.controller_generation != reg.controller_generation:
+        return Err("worker-grant-generation-mismatch")
+    if reg.grants.contains_key(grant.grant_id):
+        return Err("worker-grant-already-exists")
+    var next_grants = reg.grants
+    next_grants[grant.grant_id] = WorkerGrantRecordV1(
+        grant: grant,
+        consumed: false,
+        consumed_by_boot_id: ""
+    )
+    Ok(WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: next_grants,
+        workers: reg.workers
+    ))
+
+fn _reg_ack_ok_v1(hello: WorkerChannelHelloV1, status: text) -> WorkerChannelAckV1:
+    WorkerChannelAckV1(
+        ok: true,
+        status: status,
+        code: "",
+        worker_id: hello.worker_id,
+        controller_id: hello.controller_id,
+        controller_generation: hello.controller_generation,
+        session_nonce: hello.session_nonce,
+        heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+        stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+        placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1
+    )
+
+# reason: Takes Unix and monotonic millisecond clocks explicitly for deterministic lease/expiry checks.
+@allow(primitive_api)
+pub fn worker_auto_registry_register_channel_v1(reg: WorkerAutoRegistryV1,
+        policy: ServerMachinePolicyV1, hello: WorkerChannelHelloV1,
+        now_unix_ms: i64, now_mono_ms: i64) -> Result<(WorkerAutoRegistryV1, WorkerChannelAckV1), text>:
+    server_policy_check_feature_v1(policy, "inbound-controller")?
+    worker_channel_hello_validate_v1(hello)?
+    if hello.controller_id != reg.controller_id:
+        return Err("worker-controller-id-mismatch")
+    if hello.controller_generation != reg.controller_generation:
+        return Err("worker-controller-generation-mismatch")
+    var next_grants = reg.grants
+    var next_workers = reg.workers
+    if next_workers.contains_key(hello.worker_id):
+        var existing = next_workers[hello.worker_id]
+        if existing.revoked:
+            return Err("worker-revoked")
+        if existing.expected_host_key_fp != hello.host_key_fp:
+            return Err("worker-host-identity-mismatch")
+        val rebooted = existing.boot_id != hello.boot_id
+        existing.boot_id = hello.boot_id
+        existing.session_nonce = hello.session_nonce
+        existing.active_channel_open = true
+        if rebooted:
+            existing.last_heartbeat_seq = 0
+        existing.last_heartbeat_mono_ms = now_mono_ms
+        existing.lease_expires_mono_ms = now_mono_ms + WORKER_PLACEMENT_LEASE_MS_V1
+        existing.last_seen_unix_ms = now_unix_ms
+        existing.capabilities = hello.capabilities
+        # Preserves draining, revoked, authorized_principals, and reservations on reconnect/reboot.
+        next_workers[hello.worker_id] = existing
+        val updated = WorkerAutoRegistryV1(
+            controller_id: reg.controller_id,
+            controller_generation: reg.controller_generation,
+            grants: next_grants,
+            workers: next_workers
+        )
+        val status = if rebooted: "rejoined-new-boot" else: "reconnected"
+        return Ok((updated, _reg_ack_ok_v1(hello, status)))
+    if hello.grant_id == "" or not next_grants.contains_key(hello.grant_id):
+        return Err("worker-enrollment-grant-required")
+    var gr = next_grants[hello.grant_id]
+    if gr.consumed:
+        return Err("worker-enrollment-grant-consumed")
+    if now_unix_ms >= gr.grant.expires_at_unix_ms:
+        return Err("worker-enrollment-grant-expired")
+    if gr.grant.worker_id != hello.worker_id:
+        return Err("worker-enrollment-grant-worker-mismatch")
+    if gr.grant.expected_host_key_fp != hello.host_key_fp:
+        return Err("worker-host-identity-mismatch")
+    if gr.grant.controller_generation != reg.controller_generation:
+        return Err("worker-controller-generation-mismatch")
+    if gr.grant.allowed_os != "" and gr.grant.allowed_os != hello.capabilities.os_name:
+        return Err("worker-enrollment-os-mismatch")
+    if gr.grant.allowed_arch != "" and gr.grant.allowed_arch != hello.capabilities.arch:
+        return Err("worker-enrollment-arch-mismatch")
+    if gr.grant.allowed_runtime_class != "" and gr.grant.allowed_runtime_class != hello.capabilities.runtime_class:
+        return Err("worker-enrollment-runtime-mismatch")
+    gr.consumed = true
+    gr.consumed_by_boot_id = hello.boot_id
+    next_grants[hello.grant_id] = gr
+    next_workers[hello.worker_id] = WorkerAutoRecordV1(
+        worker_id: hello.worker_id,
+        expected_host_key_fp: hello.host_key_fp,
+        boot_id: hello.boot_id,
+        session_nonce: hello.session_nonce,
+        active_channel_open: true,
+        last_heartbeat_seq: 0,
+        last_heartbeat_mono_ms: now_mono_ms,
+        lease_expires_mono_ms: now_mono_ms + WORKER_PLACEMENT_LEASE_MS_V1,
+        last_seen_unix_ms: now_unix_ms,
+        capabilities: hello.capabilities,
+        active_launches: 0,
+        cpu_reserved_millis: 0,
+        mem_reserved_mib: 0,
+        authorized_principals: gr.grant.authorized_principals,
+        draining: false,
+        revoked: false,
+        revoked_reason: ""
+    )
+    val updated = WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: next_grants,
+        workers: next_workers
+    )
+    Ok((updated, _reg_ack_ok_v1(hello, "enrolled")))
+
+# reason: Takes explicit Unix and monotonic millisecond clocks for deterministic lease renewal.
+@allow(primitive_api)
+pub fn worker_auto_registry_record_heartbeat_v1(reg: WorkerAutoRegistryV1,
+        hb: WorkerHeartbeatV1, now_unix_ms: i64, now_mono_ms: i64) -> Result<WorkerAutoRegistryV1, text>:
+    worker_heartbeat_validate_v1(hb)?
+    if hb.controller_generation != reg.controller_generation:
+        return Err("worker-controller-generation-mismatch")
+    if not reg.workers.contains_key(hb.worker_id):
+        return Err("worker-unknown")
+    var w = reg.workers[hb.worker_id]
+    if w.revoked:
+        return Err("worker-revoked")
+    if not w.active_channel_open:
+        return Err("worker-channel-closed")
+    if w.boot_id != hb.boot_id:
+        return Err("worker-boot-id-mismatch")
+    if w.session_nonce != hb.session_nonce:
+        return Err("worker-session-nonce-mismatch")
+    if hb.seq <= w.last_heartbeat_seq:
+        return Err("worker-heartbeat-seq-stale")
+    w.last_heartbeat_seq = hb.seq
+    w.last_heartbeat_mono_ms = now_mono_ms
+    w.lease_expires_mono_ms = now_mono_ms + WORKER_PLACEMENT_LEASE_MS_V1
+    w.last_seen_unix_ms = now_unix_ms
+    w.active_launches = hb.active_launches
+    w.cpu_reserved_millis = hb.cpu_reserved_millis
+    w.mem_reserved_mib = hb.mem_reserved_mib
+    var next_workers = reg.workers
+    next_workers[hb.worker_id] = w
+    Ok(WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: reg.grants,
+        workers: next_workers
+    ))
+
+pub fn worker_auto_registry_on_link_loss_v1(reg: WorkerAutoRegistryV1,
+        worker_id: text, session_nonce: text) -> WorkerAutoRegistryV1:
+    if not reg.workers.contains_key(worker_id):
+        return reg
+    var w = reg.workers[worker_id]
+    if session_nonce != "" and w.session_nonce != session_nonce:
+        return reg
+    w.active_channel_open = false
+    w.lease_expires_mono_ms = 0
+    var next_workers = reg.workers
+    next_workers[worker_id] = w
+    WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: reg.grants,
+        workers: next_workers
+    )
+
+# reason: draining is an explicit boolean toggle preserving worker identity and history.
+@allow(primitive_api)
+pub fn worker_auto_registry_drain_v1(reg: WorkerAutoRegistryV1,
+        worker_id: text, draining: bool) -> Result<WorkerAutoRegistryV1, text>:
+    if not reg.workers.contains_key(worker_id):
+        return Err("worker-unknown")
+    var w = reg.workers[worker_id]
+    w.draining = draining
+    var next_workers = reg.workers
+    next_workers[worker_id] = w
+    Ok(WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: reg.grants,
+        workers: next_workers
+    ))
+
+pub fn worker_auto_registry_revoke_v1(reg: WorkerAutoRegistryV1,
+        worker_id: text, reason: text) -> Result<WorkerAutoRegistryV1, text>:
+    if not reg.workers.contains_key(worker_id):
+        return Err("worker-unknown")
+    var w = reg.workers[worker_id]
+    w.revoked = true
+    w.revoked_reason = if reason == "": "revoked-by-controller" else: reason
+    w.active_channel_open = false
+    w.lease_expires_mono_ms = 0
+    w.session_nonce = ""
+    var next_workers = reg.workers
+    next_workers[worker_id] = w
+    Ok(WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        grants: reg.grants,
+        workers: next_workers
+    ))
+
+# §9 cutover/failover fence: increments leadership generation and drops all
+# open channels and leases until workers rejoin under the new generation.
+pub fn worker_auto_registry_advance_generation_v1(reg: WorkerAutoRegistryV1) -> WorkerAutoRegistryV1:
+    var next_workers = reg.workers
+    for wid in _reg_sort_keys_v1(next_workers.keys()):
+        var w = next_workers[wid]
+        w.active_channel_open = false
+        w.lease_expires_mono_ms = 0
+        w.session_nonce = ""
+        next_workers[wid] = w
+    WorkerAutoRegistryV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation + 1,
+        grants: reg.grants,
+        workers: next_workers
+    )
+
+fn _reg_worker_stale_v1(w: WorkerAutoRecordV1, now_mono_ms: i64) -> bool:
+    if w.last_heartbeat_mono_ms <= 0:
+        return true
+    now_mono_ms - w.last_heartbeat_mono_ms > WORKER_STALE_AFTER_MS_V1
+
+fn _reg_worker_lease_valid_v1(w: WorkerAutoRecordV1, now_mono_ms: i64) -> bool:
+    w.active_channel_open and w.lease_expires_mono_ms > now_mono_ms and not _reg_worker_stale_v1(w, now_mono_ms)
+
+fn _reg_worker_free_slots_v1(w: WorkerAutoRecordV1) -> i64:
+    val free = w.capabilities.max_concurrent_launches - w.active_launches
+    if free > 0: free else: 0
+
+# reason: Placement check evaluates integer CPU/memory demand against monotonic lease expiry.
+@allow(primitive_api)
+pub fn worker_auto_registry_check_placeable_v1(reg: WorkerAutoRegistryV1,
+        worker_id: text, principal: text, req_cpu_millis: i64,
+        req_mem_mib: i64, req_arch: text, now_mono_ms: i64) -> Result<bool, text>:
+    if not reg.workers.contains_key(worker_id):
+        return Err("worker-unknown")
+    val w = reg.workers[worker_id]
+    if not w.authorized_principals.contains(principal):
+        return Err("worker-unauthorized")
+    if w.revoked:
+        return Err("worker-revoked")
+    if w.draining:
+        return Err("worker-draining")
+    if not w.active_channel_open:
+        return Err("worker-unreachable")
+    if _reg_worker_stale_v1(w, now_mono_ms):
+        return Err("worker-stale")
+    if now_mono_ms >= w.lease_expires_mono_ms:
+        return Err("worker-lease-expired")
+    if req_arch != "" and w.capabilities.arch != req_arch:
+        return Err("worker-arch-mismatch")
+    val cpu_avail = w.capabilities.cpu_capacity_millis - w.cpu_reserved_millis
+    val mem_avail = w.capabilities.mem_capacity_mib - w.mem_reserved_mib
+    if _reg_worker_free_slots_v1(w) <= 0 or req_cpu_millis > cpu_avail or req_mem_mib > mem_avail:
+        return Err("worker-busy")
+    Ok(true)
+
+fn _reg_classify_entry_v1(w: WorkerAutoRecordV1, now_mono_ms: i64) -> WorkerRosterEntryV1:
+    val free_slots = _reg_worker_free_slots_v1(w)
+    val age_ms = if w.last_heartbeat_mono_ms > 0 and now_mono_ms >= w.last_heartbeat_mono_ms:
+        now_mono_ms - w.last_heartbeat_mono_ms
+    else:
+        -1
+    val lease_ok = _reg_worker_lease_valid_v1(w, now_mono_ms)
+    var state = "Ready"
+    var reason = ""
+    if w.revoked:
+        state = "Revoked"
+        reason = if w.revoked_reason != "": w.revoked_reason else: "revoked"
+    elif w.draining:
+        state = "Draining"
+        reason = "draining"
+    elif not w.active_channel_open:
+        state = "Unreachable"
+        reason = "channel-disconnected"
+    elif _reg_worker_stale_v1(w, now_mono_ms):
+        state = "Stale"
+        reason = "heartbeat-stale"
+    elif now_mono_ms >= w.lease_expires_mono_ms:
+        state = "Stale"
+        reason = "lease-expired"
+    elif free_slots <= 0 or w.cpu_reserved_millis >= w.capabilities.cpu_capacity_millis or w.mem_reserved_mib >= w.capabilities.mem_capacity_mib:
+        state = "Busy"
+        reason = "capacity-exhausted"
+    WorkerRosterEntryV1(
+        worker_id: w.worker_id,
+        state: state,
+        os_name: w.capabilities.os_name,
+        arch: w.capabilities.arch,
+        cpu_capacity_millis: w.capabilities.cpu_capacity_millis,
+        mem_capacity_mib: w.capabilities.mem_capacity_mib,
+        runtime_class: w.capabilities.runtime_class,
+        gpu_summary: w.capabilities.gpu_summary,
+        free_slots: free_slots,
+        max_slots: w.capabilities.max_concurrent_launches,
+        last_seen_age_ms: age_ms,
+        lease_verified: lease_ok,
+        reason: reason
+    )
+
+# reason: Builds redacted principal-scoped roster with optional Local row first and monotonic age calculation.
+@allow(primitive_api)
+pub fn worker_auto_registry_list_roster_v1(reg: WorkerAutoRegistryV1,
+        principal: text, include_local: bool, local_os: text, local_arch: text,
+        local_cpu_millis: i64, local_mem_mib: i64, local_runtime: text,
+        now_mono_ms: i64) -> WorkerRosterReplyV1:
+    var entries: [WorkerRosterEntryV1] = []
+    if include_local:
+        entries.push(WorkerRosterEntryV1(
+            worker_id: "local",
+            state: "Local",
+            os_name: local_os,
+            arch: local_arch,
+            cpu_capacity_millis: local_cpu_millis,
+            mem_capacity_mib: local_mem_mib,
+            runtime_class: local_runtime,
+            gpu_summary: "",
+            free_slots: 1,
+            max_slots: 1,
+            last_seen_age_ms: 0,
+            lease_verified: true,
+            reason: ""
+        ))
+    for wid in _reg_sort_keys_v1(reg.workers.keys()):
+        val w = reg.workers[wid]
+        if w.authorized_principals.contains(principal):
+            entries.push(_reg_classify_entry_v1(w, now_mono_ms))
+    WorkerRosterReplyV1(
+        controller_id: reg.controller_id,
+        controller_generation: reg.controller_generation,
+        principal: principal,
+        entries: entries
+    )
+
+fn _reg_str_list_to_sdn_v1(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for item in _reg_sort_keys_v1(items):
+        out.push(SdnValue.String(item))
+    SdnValue.Array(out)
+
+fn _reg_caps_to_sdn_v1(caps: WorkerCapabilitiesV1) -> SdnValue:
+    SdnValue.Dict({
+        "osName": SdnValue.String(caps.os_name),
+        "arch": SdnValue.String(caps.arch),
+        "runtimeClass": SdnValue.String(caps.runtime_class),
+        "cpuCapacityMillis": SdnValue.Int(caps.cpu_capacity_millis),
+        "memCapacityMib": SdnValue.Int(caps.mem_capacity_mib),
+        "gpuSummary": SdnValue.String(caps.gpu_summary),
+        "maxConcurrentLaunches": SdnValue.Int(caps.max_concurrent_launches),
+        "packageVersion": SdnValue.String(caps.package_version),
+        "packageDigest": SdnValue.String(caps.package_digest)
+    })
+
+pub fn worker_auto_registry_encode_v1(reg: WorkerAutoRegistryV1) -> text:
+    var grants_sdn: Dict<text, SdnValue> = {}
+    for gid in _reg_sort_keys_v1(reg.grants.keys()):
+        val gr = reg.grants[gid]
+        val g = gr.grant
+        grants_sdn[gid] = SdnValue.Dict({
+            "grantId": SdnValue.String(g.grant_id),
+            "workerId": SdnValue.String(g.worker_id),
+            "expectedHostKeyFp": SdnValue.String(g.expected_host_key_fp),
+            "controllerId": SdnValue.String(g.controller_id),
+            "controllerGeneration": SdnValue.Int(g.controller_generation),
+            "issuedAtUnixMs": SdnValue.Int(g.issued_at_unix_ms),
+            "expiresAtUnixMs": SdnValue.Int(g.expires_at_unix_ms),
+            "allowedOs": SdnValue.String(g.allowed_os),
+            "allowedArch": SdnValue.String(g.allowed_arch),
+            "allowedRuntimeClass": SdnValue.String(g.allowed_runtime_class),
+            "authorizedPrincipals": _reg_str_list_to_sdn_v1(g.authorized_principals),
+            "grantDigest": SdnValue.String(g.grant_digest),
+            "consumed": SdnValue.Bool(gr.consumed),
+            "consumedByBootId": SdnValue.String(gr.consumed_by_boot_id)
+        })
+    var workers_sdn: Dict<text, SdnValue> = {}
+    for wid in _reg_sort_keys_v1(reg.workers.keys()):
+        val w = reg.workers[wid]
+        workers_sdn[wid] = SdnValue.Dict({
+            "workerId": SdnValue.String(w.worker_id),
+            "expectedHostKeyFp": SdnValue.String(w.expected_host_key_fp),
+            "bootId": SdnValue.String(w.boot_id),
+            "lastHeartbeatSeq": SdnValue.Int(w.last_heartbeat_seq),
+            "lastSeenUnixMs": SdnValue.Int(w.last_seen_unix_ms),
+            "capabilities": _reg_caps_to_sdn_v1(w.capabilities),
+            "activeLaunches": SdnValue.Int(w.active_launches),
+            "cpuReservedMillis": SdnValue.Int(w.cpu_reserved_millis),
+            "memReservedMib": SdnValue.Int(w.mem_reserved_mib),
+            "authorizedPrincipals": _reg_str_list_to_sdn_v1(w.authorized_principals),
+            "draining": SdnValue.Bool(w.draining),
+            "revoked": SdnValue.Bool(w.revoked),
+            "revokedReason": SdnValue.String(w.revoked_reason)
+        })
+    val doc: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-auto-registry"),
+        "controllerId": SdnValue.String(reg.controller_id),
+        "controllerGeneration": SdnValue.Int(reg.controller_generation),
+        "grants": SdnValue.Dict(grants_sdn),
+        "workers": SdnValue.Dict(workers_sdn)
+    }
+    sdn_encode_canonical(SdnValue.Dict(doc)) + "\n"
+
+fn _reg_req_dict_v1(d: Dict<text, SdnValue>, key: text, err: text) -> Result<Dict<text, SdnValue>, text>:
+    if not d.contains_key(key): return Err(err)
+    match d[key]:
+        case SdnValue.Dict(v): Ok(v)
+        case _: Err(err)
+
+fn _reg_req_str_v1(d: Dict<text, SdnValue>, key: text, err: text) -> Result<text, text>:
+    if not d.contains_key(key): return Err(err)
+    match d[key]:
+        case SdnValue.String(v): Ok(v)
+        case _: Err(err)
+
+fn _reg_req_int_v1(d: Dict<text, SdnValue>, key: text, err: text) -> Result<i64, text>:
+    if not d.contains_key(key): return Err(err)
+    match d[key]:
+        case SdnValue.Int(v): Ok(v)
+        case _: Err(err)
+
+fn _reg_req_bool_v1(d: Dict<text, SdnValue>, key: text, err: text) -> Result<bool, text>:
+    if not d.contains_key(key): return Err(err)
+    match d[key]:
+        case SdnValue.Bool(v): Ok(v)
+        case _: Err(err)
+
+fn _reg_req_str_list_v1(d: Dict<text, SdnValue>, key: text, err: text) -> Result<[text], text>:
+    if not d.contains_key(key): return Err(err)
+    match d[key]:
+        case SdnValue.Array(items):
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case SdnValue.String(s): out.push(s)
+                    case _: return Err(err)
+            Ok(out)
+        case _: Err(err)
+
+pub fn worker_auto_registry_decode_v1(source: text) -> Result<WorkerAutoRegistryV1, text>:
+    if source.byte_len() == 0 or source.byte_len() > 262144:
+        return Err("worker-registry-size")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 262144, max_depth: 6,
+        max_nodes: 8192, max_rows: 0, max_cells: 0, max_columns: 64)
+    val parsed = match sdn_parse_strict_v1(source, limits):
+        case Err(issue): return Err("worker-registry-sdn:" + issue.code)
+        case Ok(doc): doc
+    val top = match parsed.value:
+        case SdnValue.Dict(d): d
+        case _: return Err("worker-registry-object-required")
+    val top_keys = ["version", "kind", "controllerId", "controllerGeneration", "grants", "workers"]
+    for k in top.keys():
+        if not top_keys.contains(k): return Err("worker-registry-unknown-field:" + k)
+    for k in top_keys:
+        if not top.contains_key(k): return Err("worker-registry-missing-field:" + k)
+    if _reg_req_int_v1(top, "version", "worker-registry-version")? != 1:
+        return Err("worker-registry-version-invalid")
+    if _reg_req_str_v1(top, "kind", "worker-registry-kind")? != "worker-auto-registry":
+        return Err("worker-registry-kind-invalid")
+    val ctrl_id = _reg_req_str_v1(top, "controllerId", "worker-registry-controller-id")?
+    val ctrl_gen = _reg_req_int_v1(top, "controllerGeneration", "worker-registry-generation")?
+    if not builder_identifier_valid_v1(ctrl_id) or ctrl_gen <= 0:
+        return Err("worker-registry-header-invalid")
+    val grants_dict = _reg_req_dict_v1(top, "grants", "worker-registry-grants")?
+    val grant_keys = ["grantId", "workerId", "expectedHostKeyFp", "controllerId",
+        "controllerGeneration", "issuedAtUnixMs", "expiresAtUnixMs", "allowedOs",
+        "allowedArch", "allowedRuntimeClass", "authorizedPrincipals", "grantDigest",
+        "consumed", "consumedByBootId"]
+    var grants: Dict<text, WorkerGrantRecordV1> = {}
+    for gid in grants_dict.keys():
+        val gf = match grants_dict[gid]:
+            case SdnValue.Dict(d): d
+            case _: return Err("worker-registry-grant-object")
+        for k in gf.keys():
+            if not grant_keys.contains(k): return Err("worker-registry-grant-unknown-field:" + k)
+        for k in grant_keys:
+            if not gf.contains_key(k): return Err("worker-registry-grant-missing-field:" + k)
+        val raw_digest = _reg_req_str_v1(gf, "grantDigest", "worker-registry-grant-digest")?
+        val raw_grant = WorkerEnrollmentGrantV1(
+            grant_id: _reg_req_str_v1(gf, "grantId", "worker-registry-grant-id")?,
+            worker_id: _reg_req_str_v1(gf, "workerId", "worker-registry-grant-worker")?,
+            expected_host_key_fp: _reg_req_str_v1(gf, "expectedHostKeyFp", "worker-registry-grant-fp")?,
+            controller_id: _reg_req_str_v1(gf, "controllerId", "worker-registry-grant-ctrl")?,
+            controller_generation: _reg_req_int_v1(gf, "controllerGeneration", "worker-registry-grant-gen")?,
+            issued_at_unix_ms: _reg_req_int_v1(gf, "issuedAtUnixMs", "worker-registry-grant-issued")?,
+            expires_at_unix_ms: _reg_req_int_v1(gf, "expiresAtUnixMs", "worker-registry-grant-expires")?,
+            allowed_os: _reg_req_str_v1(gf, "allowedOs", "worker-registry-grant-os")?,
+            allowed_arch: _reg_req_str_v1(gf, "allowedArch", "worker-registry-grant-arch")?,
+            allowed_runtime_class: _reg_req_str_v1(gf, "allowedRuntimeClass", "worker-registry-grant-rt")?,
+            authorized_principals: _reg_req_str_list_v1(gf, "authorizedPrincipals", "worker-registry-grant-principals")?,
+            grant_digest: raw_digest
+        )
+        val finalized = worker_enrollment_grant_finalize_v1(raw_grant)?
+        if raw_digest != finalized.grant_digest:
+            return Err("worker-registry-grant-digest-mismatch")
+        if finalized.grant_id != gid:
+            return Err("worker-registry-grant-key-mismatch")
+        grants[gid] = WorkerGrantRecordV1(
+            grant: finalized,
+            consumed: _reg_req_bool_v1(gf, "consumed", "worker-registry-grant-consumed")?,
+            consumed_by_boot_id: _reg_req_str_v1(gf, "consumedByBootId", "worker-registry-grant-boot")?
+        )
+    val workers_dict = _reg_req_dict_v1(top, "workers", "worker-registry-workers")?
+    val worker_keys = ["workerId", "expectedHostKeyFp", "bootId", "lastHeartbeatSeq",
+        "lastSeenUnixMs", "capabilities", "activeLaunches", "cpuReservedMillis",
+        "memReservedMib", "authorizedPrincipals", "draining", "revoked", "revokedReason"]
+    val cap_keys = ["osName", "arch", "runtimeClass", "cpuCapacityMillis", "memCapacityMib",
+        "gpuSummary", "maxConcurrentLaunches", "packageVersion", "packageDigest"]
+    var workers: Dict<text, WorkerAutoRecordV1> = {}
+    for wid in workers_dict.keys():
+        val wf = match workers_dict[wid]:
+            case SdnValue.Dict(d): d
+            case _: return Err("worker-registry-worker-object")
+        for k in wf.keys():
+            if not worker_keys.contains(k): return Err("worker-registry-worker-unknown-field:" + k)
+        for k in worker_keys:
+            if not wf.contains_key(k): return Err("worker-registry-worker-missing-field:" + k)
+        val cf = _reg_req_dict_v1(wf, "capabilities", "worker-registry-caps")?
+        for k in cf.keys():
+            if not cap_keys.contains(k): return Err("worker-registry-caps-unknown-field:" + k)
+        for k in cap_keys:
+            if not cf.contains_key(k): return Err("worker-registry-caps-missing-field:" + k)
+        val caps = WorkerCapabilitiesV1(
+            os_name: _reg_req_str_v1(cf, "osName", "worker-registry-caps-os")?,
+            arch: _reg_req_str_v1(cf, "arch", "worker-registry-caps-arch")?,
+            runtime_class: _reg_req_str_v1(cf, "runtimeClass", "worker-registry-caps-rt")?,
+            cpu_capacity_millis: _reg_req_int_v1(cf, "cpuCapacityMillis", "worker-registry-caps-cpu")?,
+            mem_capacity_mib: _reg_req_int_v1(cf, "memCapacityMib", "worker-registry-caps-mem")?,
+            gpu_summary: _reg_req_str_v1(cf, "gpuSummary", "worker-registry-caps-gpu")?,
+            max_concurrent_launches: _reg_req_int_v1(cf, "maxConcurrentLaunches", "worker-registry-caps-slots")?,
+            package_version: _reg_req_str_v1(cf, "packageVersion", "worker-registry-caps-ver")?,
+            package_digest: _reg_req_str_v1(cf, "packageDigest", "worker-registry-caps-digest")?
+        )
+        worker_capabilities_validate_v1(caps)?
+        val rec_wid = _reg_req_str_v1(wf, "workerId", "worker-registry-worker-id")?
+        if rec_wid != wid or not builder_identifier_valid_v1(rec_wid):
+            return Err("worker-registry-worker-key-mismatch")
+        val fp = _reg_req_str_v1(wf, "expectedHostKeyFp", "worker-registry-worker-fp")?
+        if not worker_host_key_fp_valid_v1(fp):
+            return Err("worker-registry-worker-fp-invalid")
+        # On restart, live channel/lease/nonce are cleared so every worker must
+        # re-authenticate over a fresh session while revocations, drains, and
+        # consumed grants survive intact.
+        workers[wid] = WorkerAutoRecordV1(
+            worker_id: rec_wid,
+            expected_host_key_fp: fp,
+            boot_id: _reg_req_str_v1(wf, "bootId", "worker-registry-worker-boot")?,
+            session_nonce: "",
+            active_channel_open: false,
+            last_heartbeat_seq: _reg_req_int_v1(wf, "lastHeartbeatSeq", "worker-registry-worker-seq")?,
+            last_heartbeat_mono_ms: 0,
+            lease_expires_mono_ms: 0,
+            last_seen_unix_ms: _reg_req_int_v1(wf, "lastSeenUnixMs", "worker-registry-worker-seen")?,
+            capabilities: caps,
+            active_launches: _reg_req_int_v1(wf, "activeLaunches", "worker-registry-worker-active")?,
+            cpu_reserved_millis: _reg_req_int_v1(wf, "cpuReservedMillis", "worker-registry-worker-cpu")?,
+            mem_reserved_mib: _reg_req_int_v1(wf, "memReservedMib", "worker-registry-worker-mem")?,
+            authorized_principals: _reg_req_str_list_v1(wf, "authorizedPrincipals", "worker-registry-worker-principals")?,
+            draining: _reg_req_bool_v1(wf, "draining", "worker-registry-worker-draining")?,
+            revoked: _reg_req_bool_v1(wf, "revoked", "worker-registry-worker-revoked")?,
+            revoked_reason: _reg_req_str_v1(wf, "revokedReason", "worker-registry-worker-revoked-reason")?
+        )
+    Ok(WorkerAutoRegistryV1(
+        controller_id: ctrl_id,
+        controller_generation: ctrl_gen,
+        grants: grants,
+        workers: workers
+    ))
+
+# reason: Returns Result<bool, text> after atomic write and mode 0600 restriction.
+@allow(primitive_api)
+pub fn worker_auto_registry_save_v1(path: text, reg: WorkerAutoRegistryV1) -> Result<bool, text>:
+    if path == "" or not host_path_is_absolute(path):
+        return Err("worker-registry-path-invalid")
+    val encoded = worker_auto_registry_encode_v1(reg)
+    if encoded.byte_len() > 262144:
+        return Err("worker-registry-size")
+    if not file_atomic_write(path, encoded):
+        return Err("worker-registry-write-failed")
+    val _perm = set_permissions(path, 0o600)
+    Ok(true)
+
+pub fn worker_auto_registry_load_v1(path: text) -> Result<WorkerAutoRegistryV1, text>:
+    if path == "" or not host_path_is_absolute(path):
+        return Err("worker-registry-path-invalid")
+    if not file_exists(path):
+        return Err("worker-registry-not-found")
+    if not file_is_regular_no_follow(path):
+        return Err("worker-registry-regular-file-required")
+    val raw = file_read_regular_no_follow_bounded(path, 262144)
+    if raw.is_err():
+        return Err("worker-registry-unreadable")
+    worker_auto_registry_decode_v1(raw.unwrap())
+
+# --- Worker-side outbound agent state machine ---
+
+# reason: min_controller_generation is the monotonic §9 fencing floor stored by the worker.
+@allow(primitive_api)
+pub fn worker_agent_state_new_v1(worker_id: text, boot_id: text,
+        expected_controller_id: text, min_controller_generation: i64) -> Result<WorkerOutboundAgentStateV1, text>:
+    if not builder_identifier_valid_v1(worker_id):
+        return Err("worker-agent-worker-id-invalid")
+    if not builder_identifier_valid_v1(boot_id):
+        return Err("worker-agent-boot-id-invalid")
+    if not builder_identifier_valid_v1(expected_controller_id):
+        return Err("worker-agent-controller-id-invalid")
+    if min_controller_generation <= 0:
+        return Err("worker-agent-generation-invalid")
+    Ok(WorkerOutboundAgentStateV1(
+        worker_id: worker_id,
+        boot_id: boot_id,
+        expected_controller_id: expected_controller_id,
+        min_controller_generation: min_controller_generation,
+        active_session_nonce: "",
+        connected: false,
+        heartbeat_seq: 0,
+        reconnect_attempt: 0,
+        next_reconnect_mono_ms: 0,
+        last_heartbeat_sent_mono_ms: 0
+    ))
+
+# reason: Evaluates monotonic backoff deadline before allowing a new outbound connection attempt.
+@allow(primitive_api)
+pub fn worker_agent_begin_connect_v1(agent: WorkerOutboundAgentStateV1,
+        policy: ServerMachinePolicyV1, session_nonce: text,
+        now_mono_ms: i64) -> Result<WorkerOutboundAgentStateV1, text>:
+    server_policy_check_feature_v1(policy, "worker-auto-join")?
+    if not worker_nonce_valid_v1(session_nonce):
+        return Err("worker-agent-nonce-invalid")
+    if now_mono_ms < agent.next_reconnect_mono_ms:
+        return Err("worker-reconnect-backoff-active")
+    var next = agent
+    next.active_session_nonce = session_nonce
+    next.connected = false
+    next.heartbeat_seq = 0
+    Ok(next)
+
+# reason: Validates ack and updates monotonic generation floor and heartbeat timestamp.
+@allow(primitive_api)
+pub fn worker_agent_accept_ack_v1(agent: WorkerOutboundAgentStateV1,
+        ack: WorkerChannelAckV1, now_mono_ms: i64) -> Result<WorkerOutboundAgentStateV1, text>:
+    if not ack.ok:
+        return Err(if ack.code != "": ack.code else: "worker-channel-rejected")
+    if ack.worker_id != agent.worker_id:
+        return Err("worker-ack-worker-mismatch")
+    if ack.controller_id != agent.expected_controller_id:
+        return Err("worker-ack-controller-mismatch")
+    if agent.active_session_nonce == "" or ack.session_nonce != agent.active_session_nonce:
+        return Err("worker-ack-nonce-mismatch")
+    if ack.controller_generation < agent.min_controller_generation:
+        return Err("worker-stale-controller-generation")
+    var next = agent
+    next.min_controller_generation = ack.controller_generation
+    next.connected = true
+    next.reconnect_attempt = 0
+    next.next_reconnect_mono_ms = 0
+    next.last_heartbeat_sent_mono_ms = now_mono_ms
+    next.heartbeat_seq = 0
+    Ok(next)
+
+# reason: Computes jittered exponential backoff from monotonic clock and deterministic jitter seed.
+@allow(primitive_api)
+pub fn worker_agent_on_disconnect_v1(agent: WorkerOutboundAgentStateV1,
+        now_mono_ms: i64, jitter_seed: i64) -> WorkerOutboundAgentStateV1:
+    val next_attempt = agent.reconnect_attempt + 1
+    val delay = worker_reconnect_backoff_ms_v1(next_attempt - 1, jitter_seed)
+    var next = agent
+    next.connected = false
+    next.active_session_nonce = ""
+    next.reconnect_attempt = next_attempt
+    next.next_reconnect_mono_ms = now_mono_ms + delay
+    next
+
+# reason: Compares monotonic clock against WORKER_HEARTBEAT_INTERVAL_MS_V1 (15 s).
+@allow(primitive_api)
+pub fn worker_agent_heartbeat_due_v1(agent: WorkerOutboundAgentStateV1,
+        now_mono_ms: i64) -> bool:
+    if not agent.connected:
+        return false
+    now_mono_ms - agent.last_heartbeat_sent_mono_ms >= WORKER_HEARTBEAT_INTERVAL_MS_V1
+
+# reason: Emits next monotonically numbered heartbeat frame with current integer resource usage.
+@allow(primitive_api)
+pub fn worker_agent_next_heartbeat_v1(agent: WorkerOutboundAgentStateV1,
+        active_launches: i64, cpu_reserved_millis: i64, mem_reserved_mib: i64,
+        max_slots: i64, now_mono_ms: i64) -> Result<(WorkerOutboundAgentStateV1, WorkerHeartbeatV1), text>:
+    if not agent.connected or agent.active_session_nonce == "":
+        return Err("worker-agent-not-connected")
+    val next_seq = agent.heartbeat_seq + 1
+    val free_slots = if max_slots > active_launches: max_slots - active_launches else: 0
+    val hb = WorkerHeartbeatV1(
+        worker_id: agent.worker_id,
+        boot_id: agent.boot_id,
+        session_nonce: agent.active_session_nonce,
+        controller_generation: agent.min_controller_generation,
+        seq: next_seq,
+        active_launches: active_launches,
+        cpu_reserved_millis: cpu_reserved_millis,
+        mem_reserved_mib: mem_reserved_mib,
+        free_slots: free_slots
+    )
+    worker_heartbeat_validate_v1(hb)?
+    var next = agent
+    next.heartbeat_seq = next_seq
+    next.last_heartbeat_sent_mono_ms = now_mono_ms
+    Ok((next, hb))
+
+export WorkerGrantRecordV1, WorkerAutoRecordV1, WorkerAutoRegistryV1
+export WorkerOutboundAgentStateV1
+export worker_auto_registry_new_v1, worker_auto_registry_issue_grant_v1
+export worker_auto_registry_register_channel_v1, worker_auto_registry_record_heartbeat_v1
+export worker_auto_registry_on_link_loss_v1, worker_auto_registry_drain_v1
+export worker_auto_registry_revoke_v1, worker_auto_registry_advance_generation_v1
+export worker_auto_registry_check_placeable_v1, worker_auto_registry_list_roster_v1
+export worker_auto_registry_encode_v1, worker_auto_registry_decode_v1
+export worker_auto_registry_save_v1, worker_auto_registry_load_v1
+export worker_agent_state_new_v1, worker_agent_begin_connect_v1
+export worker_agent_accept_ack_v1, worker_agent_on_disconnect_v1
+export worker_agent_heartbeat_due_v1, worker_agent_next_heartbeat_v1
