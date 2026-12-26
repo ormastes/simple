@@ -24,7 +24,7 @@ use compiler.core.interpreter.eval.{eval_expr, eval_reset, eval_set_error}
 use compiler.core.interpreter.eval_calls.{eval_function_call, val_copy_if_value_struct}
 use compiler.core.interpreter.eval_stmts.{eval_stmt}
 use compiler.core.interpreter._EvalOps.call_method_eval.{eval_ordered_typed_initializer_v1}
-use compiler.core.interpreter.eval_tables.{enum_discriminant_register_in, enum_table_register_in, func_register_return_type, func_table_lookup, func_table_register, func_table_register_owned}
+use compiler.core.interpreter.eval_tables.{enum_discriminant_register_in, enum_table_register_in, func_register_return_type, func_table_lookup, func_table_lookup_owned, func_table_register, func_table_register_owned}
 use compiler.core.interpreter.eval_tables.{func_table_reset, init_functions, match_fallthrough_set_abort, match_wildcard_catch_set_enabled, struct_table_register, struct_table_register_owned}
 use compiler.core.interpreter.eval_tables.{struct_table_reset, teardown_functions, when_disabled_decls}
 use compiler.core.interpreter.module_loader_core.{import_admission_set_deny, load_module, load_module_selective, load_module_selective_with_unbraced_alias, module_bind_exports_for_caller}
@@ -62,13 +62,14 @@ fn eval_decl(did: i64) -> i64:
         val ret_type = d_node.ret_type
         if d_node.body_stmts.len() == 0 and func_table_lookup(name) >= 0:
             return val_make_nil()
-        func_table_register(name, did)
-        func_table_register_owned(module_get_path(), name, did)
-        func_register_return_type(name, ret_type)
         # coverage owner-attribution (entry-script equivalent of seed RC2):
         # module_get_path() is correct here since eval_decl runs as part of
         # the SAME single-source pipeline that just parsed this exact file.
+        # Record before func_table_register so collision checks see the owner.
         decl_owner_file_set(did, module_get_path())
+        func_table_register(name, did)
+        func_table_register_owned(module_get_path(), name, did)
+        func_register_return_type(name, ret_type)
         return val_make_nil()
 
     if tag == DECL_STRUCT:
@@ -82,6 +83,10 @@ fn eval_decl(did: i64) -> i64:
         val unit_mark = unit_mark_method_v1()
         for method_id in d_node.body_stmts:
             val method = decl_get(method_id)
+            # coverage owner-attribution — impl-block methods declared
+            # directly in the entry script (RC1 equivalent); set before
+            # func_table_register so collision checks see the owner.
+            decl_owner_file_set(method_id, module_get_path())
             func_table_register(method.name, method_id)
             func_table_register_owned(module_get_path(), method.name, method_id)
             func_register_ordered_query_method_v1(d_node.name, method.name, method_id)
@@ -93,9 +98,6 @@ fn eval_decl(did: i64) -> i64:
                     val sfx = unit_decl_short_symbol_at(uidx)
                     if sfx != "":
                         val_unit_suffix_register(sfx, d_node.name)
-            # coverage owner-attribution — impl-block methods declared
-            # directly in the entry script (RC1 equivalent).
-            decl_owner_file_set(method_id, module_get_path())
         return val_make_nil()
 
     if tag == DECL_VAL:
@@ -368,8 +370,10 @@ fn eval_module() -> i64:
 
     if eval_post_call_trap_active(): return -1
 
-    # Phase 4: Call main() if it exists
-    val main_decl = func_table_lookup("main")
+    # Phase 4: Call main() if it exists (prefer entry file's own definition
+    # so an imported module's main() cannot hijack entry dispatch).
+    val owned_main = if entry_path != "": func_table_lookup_owned(entry_path, "main") else: -1
+    val main_decl = if owned_main >= 0: owned_main else: func_table_lookup("main")
     if main_decl >= 0:
         var empty_args: [i64] = []
         last_val = eval_function_call(main_decl, empty_args, [])
