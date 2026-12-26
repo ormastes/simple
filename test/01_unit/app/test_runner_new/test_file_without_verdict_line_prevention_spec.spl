@@ -1,0 +1,48 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, app, test_runner
+#
+# Prevention contract for test_file_without_verdict_line_reads_as_pass_2026-12-23:
+# - A clean evidence file WITH a valid `SPEC FILE VERDICT:` line still passes.
+# - A clean evidence file with a nonzero child exit (`code != 0`) still reports
+#   `process_error` (`, 1 error`, `Failed: 0`) without colliding with the
+#   missing-verdict early-exit-0 guard.
+# - Both copies of the single-spec verdict rules (`test_runner_single.spl` and
+#   `single_spec_exec.spl`) keep the missing-verdict guard inside `has_evidence == 1`.
+
+use std.spec.*
+use std.io_runtime.{file_read, file_write, dir_create_all}
+use app.test_runner_new.single_spec_exec.{single_prepare_direct_launch, single_finalize_direct_spec}
+
+val FIXTURE: text = "test/fixtures/test_runner_single/passed_then_exit_spec.spl"
+
+describe "test file verdict-line requirement (prevention)":
+    it "passes when structured evidence is clean and SPEC FILE VERDICT is present":
+        val _ = dir_create_all("build/test/verdict_prev")
+        val plan = single_prepare_direct_launch(FIXTURE, 60, "bin/simple", "build/test/verdict_prev", 1, true)
+        expect(plan.ready).to_equal(true)
+        val wrote = file_write(plan.evidence_path, "simple-bdd-v1\n1\n0\n")
+        expect(wrote).to_equal(true)
+        val stdout = "before the exit\n  ✓ passes\nSPEC FILE VERDICT: " + FIXTURE + " outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 blocked=0 dropped=0\n"
+        val (code, output) = single_finalize_direct_spec(plan, "bin/simple", stdout, "", 0, false, 15, 15)
+        expect(code).to_equal(0)
+        expect(output).to_contain("Results: 1 total, 1 passed, 0 failed")
+        expect(output).to_contain("PASS " + FIXTURE)
+        expect(output).not_to_contain("ended without its verdict line")
+
+    it "preserves process_error accounting when child exited nonzero after clean evidence":
+        val _ = dir_create_all("build/test/verdict_prev")
+        val plan = single_prepare_direct_launch(FIXTURE, 60, "bin/simple", "build/test/verdict_prev", 2, true)
+        val wrote = file_write(plan.evidence_path, "simple-bdd-v1\n1\n0\n")
+        expect(wrote).to_equal(true)
+        val (code, output) = single_finalize_direct_spec(plan, "bin/simple", "  ✓ passes\n", "panic after pass\n", 1, false, 15, 15)
+        expect(code).to_equal(1)
+        expect(output).to_contain("Results: 1 total, 1 passed, 0 failed, 1 error")
+        expect(output).to_contain("child exited 1 after an authenticated BDD pass")
+        expect(output).not_to_contain("ended without its verdict line")
+
+    it "keeps both test_runner_single.spl and single_spec_exec.spl synchronized":
+        val single_src = file_read("src/app/test_runner_new/test_runner_single.spl")
+        val exec_src = file_read("src/app/test_runner_new/single_spec_exec.spl")
+        val guard = "if has_verdict == 0 and failed == 0 and not process_error:"
+        expect(single_src).to_contain(guard)
+        expect(exec_src).to_contain(guard)

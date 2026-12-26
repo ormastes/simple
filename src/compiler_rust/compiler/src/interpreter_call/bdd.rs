@@ -2691,7 +2691,8 @@ pub(super) fn eval_bdd_builtin(
         "assert_equal" | "assert_eq" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if actual != expected {
+            let equal = actual == expected || (actual.is_nil_like() && expected.is_nil_like());
+            if !equal {
                 record_assertion_failure(format!(
                     "assert_equal failed: expected {}, got {}",
                     expected.to_display_string(),
@@ -2703,7 +2704,8 @@ pub(super) fn eval_bdd_builtin(
         "assert_not_equal" | "assert_ne" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if actual == expected {
+            let equal = actual == expected || (actual.is_nil_like() && expected.is_nil_like());
+            if equal {
                 record_assertion_failure(format!(
                     "assert_not_equal failed: both sides equal {}",
                     expected.to_display_string(),

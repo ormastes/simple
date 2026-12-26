@@ -1,0 +1,64 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, tldr
+#
+# Reproducer for summary_misses_callback_split_or_triple_quoted_call_2026-12-24:
+# (1) triple-quoted string piped into a bare parameter (`"""s""" |> f` and
+#     multi-line `"""\ns\n""" |> f`)
+# (2) split parenthesised callee (`(f\n    )(x)`)
+# (3) tab between `(` and bare callee (`(\tf)(x)`)
+# (4) split pipe (`x |>\n    f`)
+# (5) header ending in `->` with return type on next line must refuse the stub
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_surface_skeleton_v1.{module_surface_skeleton_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.module_surface_canonical_digest_v1.{module_surface_canonical_digest_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_with_reason_v1}
+
+fn summary_has_bare_call(source: text) -> bool:
+    for row in tldr_summary_entries_v1("app.lib", source):
+        if row.starts_with("fallback|") and row.contains("calls-bare-param"):
+            return true
+    false
+
+fn skeleton_matches_full(source: text) -> bool:
+    val full = parse_full_frontend(source, "app/lib.spl", "app.lib", Logger(level: 0))
+    val skel = parse_full_frontend(module_surface_skeleton_v1(source), "app/lib.spl", "app.lib", Logger(level: 0))
+    module_surface_canonical_digest_v1(skel) == module_surface_canonical_digest_v1(full)
+
+describe "summary callback split/triple-quoted/tab forms (reproducer)":
+    it "detects single-line and multi-line triple-quoted pipes into bare param":
+        val one_line = "pub fn k(f) -> i64:\n    \"\"\"hello\"\"\" |> f\n"
+        val multi_line = "pub fn k(f) -> i64:\n    \"\"\"\n    hello\n    \"\"\" |> f\n"
+        expect(summary_has_bare_call(one_line)).to_equal(true)
+        expect(summary_has_bare_call(multi_line)).to_equal(true)
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", one_line)).0).to_equal("")
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", multi_line)).0).to_equal("")
+        expect(skeleton_matches_full(one_line)).to_equal(true)
+        expect(skeleton_matches_full(multi_line)).to_equal(true)
+
+    it "detects a parenthesised callee split across two lines":
+        val src = "pub fn k(f, x) -> i64:\n    (f\n    )(x)\n"
+        expect(summary_has_bare_call(src)).to_equal(true)
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", src)).0).to_equal("")
+        expect(skeleton_matches_full(src)).to_equal(true)
+
+    it "detects a tab between ( and a bare callee":
+        val src = "pub fn k(f, x) -> i64:\n    (\tf)(x)\n"
+        expect(summary_has_bare_call(src)).to_equal(true)
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", src)).0).to_equal("")
+        expect(skeleton_matches_full(src)).to_equal(true)
+
+    it "detects a pipe split after |> into a bare param":
+        val src = "pub fn k(f, x: i64) -> i64:\n    x |>\n    f\n"
+        expect(summary_has_bare_call(src)).to_equal(true)
+        expect(module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", src)).0).to_equal("")
+        expect(skeleton_matches_full(src)).to_equal(true)
+
+    it "refuses a stub whose function header ends in ->":
+        val split_arrow = "pub fn k(f, x) ->\n    i64:\n    f(x)\n"
+        val (stub, reason) = module_surface_tldr_stub_source_with_reason_v1(tldr_summary_entries_v1("app.lib", split_arrow))
+        expect(stub).to_equal("")
+        expect(reason).to_equal("split-return-header")

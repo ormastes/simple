@@ -1,0 +1,73 @@
+# @req REQ-SSPEC-LIB
+# @tag: unit, lib, spec
+#
+# Prevention spec for spec_assert_helpers_none_nil_equality_and_truthiness_gaps_2026-12-24:
+# - Pins Value.is_truthy() across every falsy/truthy variant, including
+#   Option presence semantics (Some(false) is truthy; None is falsy) and empty
+#   Dict/Tuple/Array/String falsiness.
+# - Prevents re-introduction of `nil:` match arms in all three copies of
+#   testing/helpers.spl (nogc_sync_mut, nogc_async_mut, gc_async_mut).
+# - Pins strictness of assert_eq/assert_ne/assert_equal/assert_not_equal on
+#   non-nil falsy values and seed bdd.rs nil-like parity.
+
+use std.spec.{describe, it, expect, assert_eq, assert_ne, assert_equal, assert_not_equal, assert_true, assert_false}
+use std.io_runtime.{file_read}
+use compiler.common.runtime_value_v1.{Value}
+
+fn some_b(b: bool) -> bool?:
+    Some(b)
+
+fn empty_d() -> Dict<text, i64>:
+    {}
+
+describe "spec_assert_helpers_none_nil_equality_and_truthiness_gaps prevention":
+    it "pins full Value.is_truthy table matching TruthinessRules":
+        expect(Value.Nil.is_truthy()).to_equal(false)
+        expect(Value.Bool(false).is_truthy()).to_equal(false)
+        expect(Value.Bool(true).is_truthy()).to_equal(true)
+        expect(Value.Int(0).is_truthy()).to_equal(false)
+        expect(Value.Int(-1).is_truthy()).to_equal(true)
+        expect(Value.Float(0.0).is_truthy()).to_equal(false)
+        expect(Value.Float(0.5).is_truthy()).to_equal(true)
+        expect(Value.String("").is_truthy()).to_equal(false)
+        expect(Value.String("x").is_truthy()).to_equal(true)
+        expect(Value.Array([]).is_truthy()).to_equal(false)
+        expect(Value.Array([Value.Int(0)]).is_truthy()).to_equal(true)
+        expect(Value.Tuple([]).is_truthy()).to_equal(false)
+        expect(Value.Tuple([Value.Bool(false)]).is_truthy()).to_equal(true)
+        val empty_map: Dict<text, Value> = {}
+        expect(Value.Dict(empty_map).is_truthy()).to_equal(false)
+        var one_map: Dict<text, Value> = {}
+        one_map["k"] = Value.Bool(false)
+        expect(Value.Dict(one_map).is_truthy()).to_equal(true)
+        # Canonical presence semantics: None is falsy, Some(_) is truthy whatever its payload.
+        expect(Value.Option(None).is_truthy()).to_equal(false)
+        expect(Value.Option(Some(Value.Bool(false))).is_truthy()).to_equal(true)
+        expect(Value.Option(Some(Value.Bool(true))).is_truthy()).to_equal(true)
+
+    it "keeps Option presence truthiness and empty dict falsiness consistent":
+        assert_true(some_b(false))
+        assert_false(empty_d())
+        assert_eq(0, 0)
+        assert_ne(0, 1)
+        assert_equal("", "")
+        assert_not_equal("", "x")
+        assert_ne(false, None)
+        assert_not_equal(0, None)
+
+    it "keeps all three testing/helpers.spl copies free of nil: match arms":
+        val paths = [
+            "src/lib/nogc_sync_mut/src/testing/helpers.spl",
+            "src/lib/nogc_async_mut/src/testing/helpers.spl",
+            "src/lib/gc_async_mut/src/testing/helpers.spl"
+        ]
+        for p in paths:
+            val content = file_read(p)
+            expect(content).not_to_contain("nil: panic(")
+            expect(content).not_to_contain("nil: pass")
+            expect(content).to_contain("None: panic(\"\{message\}: expected Some, got None\")")
+            expect(content).to_contain("None: pass")
+
+    it "keeps Rust seed bdd.rs assert_equal/assert_not_equal aligned on is_nil_like":
+        val bdd = file_read("src/compiler_rust/compiler/src/interpreter_call/bdd.rs")
+        expect(bdd).to_contain("let equal = actual == expected || (actual.is_nil_like() && expected.is_nil_like());")
