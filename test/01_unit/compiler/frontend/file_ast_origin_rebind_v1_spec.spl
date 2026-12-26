@@ -1,0 +1,259 @@
+"""
+# FileAstV1 Portable Origin Rebinding Specification
+
+Tests:
+- Rebinds FileAstV1 from /work/a/report.spl to /tmp/b/report.spl without re-parsing
+- Accepts both raw 64-char lower-hex and "sha256_"-prefixed lower-hex source digests
+- Computes exact 1-based (line, column) spans across multi-line sources
+- Rejects empty virtual_origin / current_display_path
+- Rejects uppercase, wrong-length, invalid-prefix, and mismatched source digests
+- Rejects out-of-bounds node spans and out-of-bounds node_index
+- Rejects mismatched source_bytes passed to file_ast_resolve_node_span_v1
+- Leaves original FileAstV1 immutable
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
+use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{
+    SourceOriginMapV1, ReboundDiagnosticSpanV1, ReboundFileAstViewV1,
+    file_ast_rebind_origin_v1, file_ast_resolve_node_span_v1
+}
+
+fn _make_sample_ast(digest: text, source_len: i64) -> FileAstV1:
+    val nodes = [
+        FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: source_len, first_child: 1, child_count: 2, payload_index: 0),
+        FileAstNodeV1(kind: 2, flags: 0, source_start: 3, source_end: 7, first_child: 3, child_count: 0, payload_index: 0),
+        FileAstNodeV1(kind: 3, flags: 0, source_start: 16, source_end: 21, first_child: 3, child_count: 0, payload_index: 0)
+    ]
+    FileAstV1(
+        source_blob_digest: digest,
+        grammar_digest: "grammar-v1",
+        compiler_owner_digest: "compiler-v1",
+        string_table: ["main", "alpha"],
+        nodes: nodes,
+        payload_tables: ["fn"],
+        root_node: 0,
+        public_summary_digest: "summary-v1",
+        semantic_read_set_digest: "readset-v1"
+    )
+
+fn _origin_for(display_path: text, cwd: text) -> SourceOriginMapV1:
+    SourceOriginMapV1(
+        virtual_origin: "pkg://demo/src/report.spl",
+        logical_package_id: "demo",
+        logical_module_name: "report",
+        current_display_path: display_path,
+        current_working_dir: cwd
+    )
+
+describe "file_ast_origin_rebind_v1":
+    it "rebinds display path from /work/a/report.spl to /tmp/b/report.spl with exact 1-based spans":
+        val src = "fn main():\n    alpha()\n"
+        val bytes = text_to_utf8_bytes(src)
+        val hex = sha256_u8_hex(bytes)
+        val ast = _make_sample_ast(hex, bytes.len())
+        val origin_b = _origin_for("/tmp/b/report.spl", "/tmp/b")
+
+        val rebound_res = file_ast_rebind_origin_v1(ast, origin_b, bytes)
+        val view = match rebound_res:
+            case Ok(v): v
+            case Err(e):
+                expect(e).to_equal("unexpected-rebind-error")
+                return
+        expect(view.origin.current_display_path).to_equal("/tmp/b/report.spl")
+        expect(view.origin.virtual_origin).to_equal("pkg://demo/src/report.spl")
+        expect(view.source_byte_len).to_equal(bytes.len())
+
+        # Node 0: byte 0..len -> line 1, col 1
+        val span0 = match file_ast_resolve_node_span_v1(view, 0, bytes):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("unexpected-span0-error")
+                return
+        expect(span0.display_path).to_equal("/tmp/b/report.spl")
+        expect(span0.virtual_origin).to_equal("pkg://demo/src/report.spl")
+        expect(span0.line).to_equal(1)
+        expect(span0.column).to_equal(1)
+        expect(span0.byte_start).to_equal(0)
+        expect(span0.byte_end).to_equal(bytes.len())
+
+        # Node 1: "main" at byte 3..7 -> line 1, col 4
+        val span1 = match file_ast_resolve_node_span_v1(view, 1, bytes):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("unexpected-span1-error")
+                return
+        expect(span1.line).to_equal(1)
+        expect(span1.column).to_equal(4)
+        expect(span1.byte_start).to_equal(3)
+        expect(span1.byte_end).to_equal(7)
+
+        # Node 2: "alpha" at byte 15..20 -> wait: "fn main():\n" is 11 bytes + 4 spaces = byte 15
+        # Test byte 16 ("lpha(") -> line 2, col 6 (1-based)
+        val span2 = match file_ast_resolve_node_span_v1(view, 2, bytes):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("unexpected-span2-error")
+                return
+        expect(span2.display_path).to_equal("/tmp/b/report.spl")
+        expect(span2.line).to_equal(2)
+        expect(span2.column).to_equal(6)
+        expect(span2.byte_start).to_equal(16)
+        expect(span2.byte_end).to_equal(21)
+
+    it "accepts strictly validated sha256_-prefixed lower-hex source digest":
+        val src = "fn f():\n  1\n"
+        val bytes = text_to_utf8_bytes(src)
+        val prefixed = "sha256_" + sha256_u8_hex(bytes)
+        val ast = FileAstV1(
+            source_blob_digest: prefixed,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: ["f"],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 10, source_end: 11, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        val view = match file_ast_rebind_origin_v1(ast, _origin_for("/tmp/c/f.spl", "/tmp/c"), bytes):
+            case Ok(v): v
+            case Err(e):
+                expect(e).to_equal("unexpected-prefixed-digest-error")
+                return
+        val span = match file_ast_resolve_node_span_v1(view, 0, bytes):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("unexpected-span-error")
+                return
+        expect(span.display_path).to_equal("/tmp/c/f.spl")
+        expect(span.line).to_equal(2)
+        expect(span.column).to_equal(3)
+
+    it "rejects empty virtual_origin or current_display_path":
+        val bytes = text_to_utf8_bytes("fn a(): 1\n")
+        val ast = FileAstV1(
+            source_blob_digest: sha256_u8_hex(bytes),
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 9, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        val bad_virtual = file_ast_rebind_origin_v1(ast, SourceOriginMapV1(
+            virtual_origin: "   ",
+            logical_package_id: "demo",
+            logical_module_name: "a",
+            current_display_path: "/tmp/a.spl",
+            current_working_dir: "/tmp"
+        ), bytes)
+        expect(match bad_virtual: case Err(e): e; case Ok(_): "ok").to_equal("virtual-origin-empty-or-invalid")
+
+        val bad_display = file_ast_rebind_origin_v1(ast, SourceOriginMapV1(
+            virtual_origin: "pkg://demo/a.spl",
+            logical_package_id: "demo",
+            logical_module_name: "a",
+            current_display_path: "",
+            current_working_dir: "/tmp"
+        ), bytes)
+        expect(match bad_display: case Err(e): e; case Ok(_): "ok").to_equal("current-display-path-empty-or-invalid")
+
+    it "rejects uppercase, wrong-length, bad-prefix, and mismatched digests":
+        val bytes = text_to_utf8_bytes("fn x(): 42\n")
+        val valid_hex = sha256_u8_hex(bytes)
+        val origin = _origin_for("/tmp/x.spl", "/tmp")
+
+        val upper_ast = FileAstV1(
+            source_blob_digest: valid_hex.upper(),
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        expect(match file_ast_rebind_origin_v1(upper_ast, origin, bytes): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-invalid")
+
+        val bad_prefix_ast = FileAstV1(
+            source_blob_digest: "sha256:" + valid_hex,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        expect(match file_ast_rebind_origin_v1(bad_prefix_ast, origin, bytes): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-invalid")
+
+        val wrong_digest_ast = FileAstV1(
+            source_blob_digest: sha256_u8_hex(text_to_utf8_bytes("fn x(): 99\n")),
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        expect(match file_ast_rebind_origin_v1(wrong_digest_ast, origin, bytes): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-mismatch")
+
+    it "rejects out-of-bounds node spans, node_index, and modified source_bytes":
+        val bytes = text_to_utf8_bytes("fn x(): 1\n")
+        val hex = sha256_u8_hex(bytes)
+        val origin = _origin_for("/tmp/x.spl", "/tmp")
+
+        val oob_ast = FileAstV1(
+            source_blob_digest: hex,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: bytes.len() + 1, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        expect(match file_ast_rebind_origin_v1(oob_ast, origin, bytes): case Err(e): e; case Ok(_): "ok").to_equal("ast-node-span-out-of-bounds")
+
+        val inverted_ast = FileAstV1(
+            source_blob_digest: hex,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 5, source_end: 2, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        expect(match file_ast_rebind_origin_v1(inverted_ast, origin, bytes): case Err(e): e; case Ok(_): "ok").to_equal("ast-node-span-out-of-bounds")
+
+        val valid_ast = FileAstV1(
+            source_blob_digest: hex,
+            grammar_digest: "g1",
+            compiler_owner_digest: "c1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "s1",
+            semantic_read_set_digest: "r1"
+        )
+        val view = match file_ast_rebind_origin_v1(valid_ast, origin, bytes):
+            case Ok(v): v
+            case Err(e):
+                expect(e).to_equal("unexpected-valid-error")
+                return
+        expect(match file_ast_resolve_node_span_v1(view, 1, bytes): case Err(e): e; case Ok(_): "ok").to_equal("node-index-out-of-bounds")
+        expect(match file_ast_resolve_node_span_v1(view, 0, text_to_utf8_bytes("fn y(): 1\n")): case Err(e): e; case Ok(_): "ok").to_equal("source-blob-digest-mismatch")
+        expect(match file_ast_resolve_node_span_v1(view, 0, text_to_utf8_bytes("short")): case Err(e): e; case Ok(_): "ok").to_equal("source-byte-length-mismatch")

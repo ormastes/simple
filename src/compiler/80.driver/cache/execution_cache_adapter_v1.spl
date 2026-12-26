@@ -1,0 +1,627 @@
+# Execution Cache Cross-Directory Adapter v1.
+#
+# Additive, opt-in, fail-closed adapter composing:
+#   - TierRouter (L1 workspace / L2 machine CAS + ActionIndex)
+#   - CandidateIndexV1 (path-independent cross-directory candidate replay)
+#   - source_witness_v1 (PinnedSnapshotHandleV1 zero-rehash source authority)
+#   - file_ast_origin_rebind_v1 (portable FileAstV1 display-path rebinding)
+#
+# Intentionally decoupled from jit_cache_witness_v1.spl.
+
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.io_runtime.{
+    file_exists, file_write_exact, file_delete, file_rename,
+    dir_create_all, getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use compiler.common.cache_contract.file_ast_v1.{FileAstV1}
+use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{
+    SourceOriginMapV1, file_ast_rebind_origin_v1
+}
+use compiler.driver.cache.cas_store.{
+    ResultManifest, cas_put, cas_get_bounded_v1, cas_blob_path,
+    cas_action_path, result_manifest_parse
+}
+use compiler.driver.cache.action_index.action_index.{
+    CacheNamespace, IndexLookupResult, action_index_get
+}
+use compiler.driver.cache.tier_router.tier_router.{
+    TierRouter, TierLookupResult, TierL2PublishResult,
+    tier_router_lookup, tier_router_publish_l2, result_manifest_digest
+}
+use compiler.driver.cache.candidate_index_v1.{
+    CandidateKeyV1, ResolutionProbeV1, CandidateManifestV1, CandidateIndexV1,
+    CandidateReplayStatusV1, CandidateReplayRequestV1,
+    candidate_root_role_valid_v1, candidate_probe_valid_v1,
+    candidate_key_digest_v1, candidate_manifest_build_v1,
+    candidate_index_empty_v1, candidate_index_variants_v1,
+    candidate_index_insert_v1, candidate_index_encode_v1,
+    candidate_index_decode_v1, candidate_replay_v1
+}
+use compiler.driver.scv.source_witness_v1.{
+    PinnedSnapshotHandleV1, scv_pinned_lookup_v1
+}
+
+val EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1: text = "candidate-index-v1.bin"
+val EXECUTION_CACHE_MAX_INDEX_BYTES_V1: i64 = 4194304
+val EXECUTION_CACHE_MAX_MANIFEST_BYTES_V1: i64 = 1048576
+val EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1: i64 = 8388608
+val EXECUTION_CACHE_CAS_SCHEMA_VERSION_V1: i64 = 1
+
+pub enum ExecutionCacheModeV1:
+    ReadWrite
+    ReadOnly
+    Off
+
+pub struct ExecutionCacheProbeReceiptV1:
+    hit: bool
+    tier: text
+    source_authority: text
+    source_bytes_hashed: i64
+    parser_calls: i64
+    lowering_calls: i64
+    codegen_calls: i64
+    reusable_parse: bool
+    reusable_semantic: bool
+    reusable_executable: bool
+    rebound_display_path: text
+    miss_reason: text
+    wrote_cache: bool
+    artifact_digest: text
+    payload_bytes: i64
+
+pub struct ExecutionCachePublishRequestV1:
+    mode: ExecutionCacheModeV1
+    router: TierRouter
+    key: CandidateKeyV1
+    probes: [ResolutionProbeV1]
+    dependency_digests: [text]
+    specialization_key: text
+    payload: text
+    producer_digest: text
+    allowed_roots: [text]
+
+pub struct ExecutionCachePublishResultV1:
+    published: bool
+    wrote_cache: bool
+    action_digest: text
+    candidate_key_digest: text
+    payload_sha256: text
+    artifact_digest: text
+    error_reason: text
+
+pub struct ExecutionCacheProbeRequestV1:
+    mode: ExecutionCacheModeV1
+    router: TierRouter
+    key: CandidateKeyV1
+    expected_producer_digest: text
+    allowed_roots: [text]
+    visible_modules: Dict<text, text>
+    expected_dependency_digests: [text]
+    specialization_key: text
+    diagnostic_origin: text
+    no_compile_guard: bool
+    pinned_snapshot: PinnedSnapshotHandleV1?
+    pinned_source_path: text
+    source_bytes: [u8]?
+    file_ast: FileAstV1?
+    origin_map: SourceOriginMapV1?
+
+pub fn execution_cache_candidate_index_path_v1(l2_root: text) -> text:
+    if l2_root == "":
+        return ""
+    "{l2_root}/{EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1}"
+
+fn _normalize_sha256_hex_v1(digest: text) -> text?:
+    if digest.starts_with("sha256_"):
+        if digest.byte_len() != 71:
+            return None
+        val hex = digest.substring(7, 71)
+        if not sha256_lower_hex_valid(hex):
+            return None
+        return Some(hex)
+    if digest.byte_len() != 64:
+        return None
+    if not sha256_lower_hex_valid(digest):
+        return None
+    Some(digest)
+
+fn _mode_allows_write_v1(mode: ExecutionCacheModeV1) -> bool:
+    match mode:
+        case ExecutionCacheModeV1.ReadWrite: true
+        case ExecutionCacheModeV1.ReadOnly: false
+        case ExecutionCacheModeV1.Off: false
+
+fn _format_miss_reason_v1(no_compile_guard: bool, reason: text) -> text:
+    if no_compile_guard and not reason.starts_with("no-compile-guard:"):
+        return "no-compile-guard:{reason}"
+    reason
+
+fn _miss_receipt_v1(
+    tier: text,
+    source_authority: text,
+    source_bytes_hashed: i64,
+    reusable_parse: bool,
+    reusable_semantic: bool,
+    rebound_display_path: text,
+    no_compile_guard: bool,
+    reason: text
+) -> ExecutionCacheProbeReceiptV1:
+    ExecutionCacheProbeReceiptV1(
+        hit: false,
+        tier: tier,
+        source_authority: source_authority,
+        source_bytes_hashed: source_bytes_hashed,
+        parser_calls: 0,
+        lowering_calls: 0,
+        codegen_calls: 0,
+        reusable_parse: reusable_parse,
+        reusable_semantic: reusable_semantic,
+        reusable_executable: false,
+        rebound_display_path: rebound_display_path,
+        miss_reason: _format_miss_reason_v1(no_compile_guard, reason),
+        wrote_cache: false,
+        artifact_digest: "",
+        payload_bytes: 0
+    )
+
+fn _publish_fail_v1(reason: text) -> ExecutionCachePublishResultV1:
+    ExecutionCachePublishResultV1(
+        published: false,
+        wrote_cache: false,
+        action_digest: "",
+        candidate_key_digest: "",
+        payload_sha256: "",
+        artifact_digest: "",
+        error_reason: reason
+    )
+
+fn _load_candidate_index_v1(l2_root: text) -> Result<CandidateIndexV1?, text>:
+    val path = execution_cache_candidate_index_path_v1(l2_root)
+    if path == "":
+        return Err("l2-unavailable")
+    if not file_exists(path):
+        return Ok(None)
+    match file_read_regular_no_follow_bounded(path, EXECUTION_CACHE_MAX_INDEX_BYTES_V1):
+        case Err(err):
+            Err("candidate-index-read-failed:{err}")
+        case Ok(raw):
+            match candidate_index_decode_v1(raw):
+                case Some(idx): Ok(Some(idx))
+                case None: Err("candidate-index-corrupt")
+
+fn _write_candidate_index_atomic_v1(l2_root: text, index: CandidateIndexV1) -> Result<bool, text>:
+    val path = execution_cache_candidate_index_path_v1(l2_root)
+    if path == "":
+        return Err("l2-unavailable")
+    val tmp_dir = "{l2_root}/tmp"
+    dir_create_all(tmp_dir)
+    val tmp = "{tmp_dir}/candidate-index-{getpid()}-{time_now_unix_micros()}.tmp"
+    val encoded = candidate_index_encode_v1(index)
+    if not file_write_exact(tmp, encoded):
+        file_delete(tmp)
+        return Err("candidate-index-temp-write-failed")
+    if not file_rename(tmp, path):
+        file_delete(tmp)
+        return Err("candidate-index-rename-failed")
+    Ok(true)
+
+# Read-only verified manifest + payload lookup.
+# Uses cas_get_bounded_v1 and file_read_regular_no_follow_bounded so ReadOnly
+# probes never quarantine, backfill, or create any directory or file.
+fn _read_verified_payload_no_write_v1(
+    root: text,
+    action_digest: text,
+    expected_payload_sha: text
+) -> text?:
+    if root == "" or not sha256_lower_hex_valid(action_digest) or not sha256_lower_hex_valid(expected_payload_sha):
+        return None
+    val expected_manifest_digest = match action_index_get(root, CacheNamespace.MachineLocal, action_digest):
+        case IndexLookupResult.Hit(d): d
+        case IndexLookupResult.Miss: return None
+    val manifest_path = cas_action_path(root, action_digest)
+    if not file_exists(manifest_path):
+        return None
+    val raw_manifest = match file_read_regular_no_follow_bounded(manifest_path, EXECUTION_CACHE_MAX_MANIFEST_BYTES_V1):
+        case Ok(content): content
+        case Err(_): return None
+    val manifest = match result_manifest_parse(raw_manifest):
+        case Some(m): m
+        case None: return None
+    if manifest.action_digest != action_digest:
+        return None
+    if result_manifest_digest(manifest) != expected_manifest_digest:
+        return None
+    if manifest.artifact_digests.len() != 1 or manifest.artifact_digests[0] != expected_payload_sha:
+        return None
+    cas_get_bounded_v1(root, expected_payload_sha, EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1)
+
+fn _blob_present_but_corrupt_v1(root: text, digest: text) -> bool:
+    if root == "" or not sha256_lower_hex_valid(digest):
+        return false
+    val path = cas_blob_path(root, digest)
+    if not file_exists(path):
+        return false
+    match cas_get_bounded_v1(root, digest, EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1):
+        case Some(_): false
+        case None: true
+
+fn _find_pinned_file_bytes_v1(handle: PinnedSnapshotHandleV1, path: text) -> [u8]?:
+    for file in handle.snapshot.files:
+        if file.path == path:
+            return Some(file.bytes)
+    None
+
+fn _replay_status_reason_v1(status: CandidateReplayStatusV1) -> text:
+    match status:
+        case CandidateReplayStatusV1.Matched: "matched"
+        case CandidateReplayStatusV1.ProbeMismatch(msg): "probe-mismatch:{msg}"
+        case CandidateReplayStatusV1.SpecializationMismatch(msg): "specialization-mismatch:{msg}"
+        case CandidateReplayStatusV1.AllowedRootViolation(msg): "allowed-root-violation:{msg}"
+        case CandidateReplayStatusV1.PayloadTampered(msg): "payload-tampered:{msg}"
+        case CandidateReplayStatusV1.KeyMismatch(msg): "key-mismatch:{msg}"
+        case CandidateReplayStatusV1.InvalidManifest(msg): "invalid-manifest:{msg}"
+
+pub fn execution_cache_publish_l2_v1(request: ExecutionCachePublishRequestV1) -> ExecutionCachePublishResultV1:
+    if not _mode_allows_write_v1(request.mode):
+        return _publish_fail_v1("cache-write-disabled-by-mode")
+    if request.router.l1_root == "":
+        return _publish_fail_v1("l1-unavailable")
+    if request.router.l2_root == "":
+        return _publish_fail_v1("l2-unavailable")
+    if request.producer_digest.trim() == "":
+        return _publish_fail_v1("producer-digest-empty")
+    if request.allowed_roots.len() == 0:
+        return _publish_fail_v1("allowed-roots-empty")
+    for root_role in request.allowed_roots:
+        if not candidate_root_role_valid_v1(root_role):
+            return _publish_fail_v1("invalid-allowed-root-role:{root_role}")
+    for probe in request.probes:
+        if not candidate_probe_valid_v1(probe, request.allowed_roots):
+            return _publish_fail_v1("invalid-probe:{probe.root_role}:{probe.module_name}")
+    val manifest = match candidate_manifest_build_v1(
+        request.key,
+        request.probes,
+        request.dependency_digests,
+        request.specialization_key,
+        request.payload,
+        request.producer_digest,
+        request.allowed_roots
+    ):
+        case Some(m): m
+        case None: return _publish_fail_v1("invalid-candidate-key")
+
+    val existing_idx = match _load_candidate_index_v1(request.router.l2_root):
+        case Err(err): return _publish_fail_v1(err)
+        case Ok(Some(idx)): idx
+        case Ok(None): candidate_index_empty_v1()
+
+    val payload_digest = cas_put(request.router.l1_root, request.payload)
+    if payload_digest == "" or payload_digest != manifest.payload_sha256:
+        return _publish_fail_v1("l1-payload-put-failed")
+
+    val rm = ResultManifest(
+        action_digest: manifest.action_digest,
+        result_kind: request.key.artifact_kind,
+        artifact_digests: [payload_digest],
+        output_fingerprint: manifest.artifact_digest,
+        dependency_manifest: manifest.semantic_digest,
+        producer_schema: EXECUTION_CACHE_CAS_SCHEMA_VERSION_V1
+    )
+    match tier_router_publish_l2(request.router, manifest.action_digest, rm):
+        case TierL2PublishResult.PublishedL2:
+            pass_do_nothing
+        case TierL2PublishResult.L2Unavailable:
+            return _publish_fail_v1("l2-unavailable")
+        case TierL2PublishResult.ClosureIncomplete:
+            return _publish_fail_v1("l2-closure-incomplete")
+        case TierL2PublishResult.Conflict(_, _):
+            return _publish_fail_v1("l2-action-conflict")
+
+    val next_idx = candidate_index_insert_v1(existing_idx, manifest)
+    match _write_candidate_index_atomic_v1(request.router.l2_root, next_idx):
+        case Err(err):
+            return _publish_fail_v1(err)
+        case Ok(_):
+            pass_do_nothing
+
+    ExecutionCachePublishResultV1(
+        published: true,
+        wrote_cache: true,
+        action_digest: manifest.action_digest,
+        candidate_key_digest: manifest.candidate_key_digest,
+        payload_sha256: manifest.payload_sha256,
+        artifact_digest: manifest.artifact_digest,
+        error_reason: ""
+    )
+
+pub fn execution_cache_probe_v1(request: ExecutionCacheProbeRequestV1) -> ExecutionCacheProbeReceiptV1:
+    val default_display_path = match request.origin_map:
+        case Some(om): om.current_display_path
+        case None: request.diagnostic_origin
+
+    match request.mode:
+        case ExecutionCacheModeV1.Off:
+            return _miss_receipt_v1(
+                "off", "none", 0, false, false,
+                default_display_path, request.no_compile_guard, "cache-disabled"
+            )
+        case _:
+            pass_do_nothing
+
+    var source_authority = "caller_digest"
+    var source_bytes_hashed: i64 = 0
+    val key_source_hex = match _normalize_sha256_hex_v1(request.key.source_digest):
+        case Some(hex): hex
+        case None:
+            return _miss_receipt_v1(
+                "none", "unverified", 0, false, false,
+                default_display_path, request.no_compile_guard, "invalid-source-digest"
+            )
+
+    match request.pinned_snapshot:
+        case Some(handle):
+            if request.pinned_source_path.trim() == "":
+                return _miss_receipt_v1(
+                    "none", "pinned_scv_invalid", 0, false, false,
+                    default_display_path, request.no_compile_guard, "pinned-source-path-empty"
+                )
+            val lookup_res = scv_pinned_lookup_v1(handle, request.pinned_source_path, false)
+            match lookup_res:
+                case Err(reason):
+                    return _miss_receipt_v1(
+                        "none", "pinned_scv_invalid", 0, false, false,
+                        default_display_path, request.no_compile_guard, "pinned-source-rejected:{reason}"
+                    )
+                case Ok(lookup):
+                    if not lookup.witness.present:
+                        return _miss_receipt_v1(
+                            "none", "pinned_scv_invalid", lookup.stats.source_bytes_hashed, false, false,
+                            default_display_path, request.no_compile_guard, "pinned-source-absent"
+                        )
+                    val sref = match lookup.source_ref:
+                        case Some(r): r
+                        case None:
+                            return _miss_receipt_v1(
+                                "none", "pinned_scv_invalid", lookup.stats.source_bytes_hashed, false, false,
+                                default_display_path, request.no_compile_guard, "pinned-source-ref-missing"
+                            )
+                    val ref_hex = match _normalize_sha256_hex_v1(sref.content_digest):
+                        case Some(h): h
+                        case None:
+                            return _miss_receipt_v1(
+                                "none", "pinned_scv_invalid", lookup.stats.source_bytes_hashed, false, false,
+                                default_display_path, request.no_compile_guard, "pinned-source-digest-invalid"
+                            )
+                    if ref_hex != key_source_hex:
+                        return _miss_receipt_v1(
+                            "none", "pinned_scv_invalid", lookup.stats.source_bytes_hashed, false, false,
+                            default_display_path, request.no_compile_guard, "pinned-source-digest-mismatch"
+                        )
+                    source_authority = "pinned_scv"
+                    source_bytes_hashed = lookup.stats.source_bytes_hashed
+        case None:
+            match request.source_bytes:
+                case Some(bytes):
+                    val actual_hex = sha256_u8_hex(bytes)
+                    source_bytes_hashed = bytes.len()
+                    source_authority = "disk_bytes"
+                    if actual_hex != key_source_hex:
+                        return _miss_receipt_v1(
+                            "none", source_authority, source_bytes_hashed, false, false,
+                            default_display_path, request.no_compile_guard, "source-digest-mismatch"
+                        )
+                case None:
+                    pass_do_nothing
+
+    val key_digest = match candidate_key_digest_v1(request.key):
+        case Some(d): d
+        case None:
+            return _miss_receipt_v1(
+                "none", source_authority, source_bytes_hashed, false, false,
+                default_display_path, request.no_compile_guard, "invalid-candidate-key"
+            )
+
+    if request.router.l2_root == "":
+        return _miss_receipt_v1(
+            "none", source_authority, source_bytes_hashed, false, false,
+            default_display_path, request.no_compile_guard, "l2-unavailable"
+        )
+
+    val loaded_index = match _load_candidate_index_v1(request.router.l2_root):
+        case Err(err):
+            return _miss_receipt_v1(
+                "none", source_authority, source_bytes_hashed, false, false,
+                default_display_path, request.no_compile_guard, err
+            )
+        case Ok(None):
+            return _miss_receipt_v1(
+                "none", source_authority, source_bytes_hashed, false, false,
+                default_display_path, request.no_compile_guard, "candidate-index-missing"
+            )
+        case Ok(Some(idx)):
+            idx
+
+    val variants = candidate_index_variants_v1(loaded_index, key_digest)
+    if variants.len() == 0:
+        return _miss_receipt_v1(
+            "none", source_authority, source_bytes_hashed, false, false,
+            default_display_path, request.no_compile_guard, "candidate-key-miss"
+        )
+
+    var have_best_miss = false
+    var best_miss = _miss_receipt_v1(
+        "none", source_authority, source_bytes_hashed, false, false,
+        default_display_path, request.no_compile_guard, "no-matching-candidate"
+    )
+
+    var vi: i64 = variants.len() - 1
+    while vi >= 0:
+        val variant = variants[vi]
+        var hit_tier = "none"
+        var payload_opt: text? = None
+
+        if request.router.l1_root != "":
+            val l1_payload = _read_verified_payload_no_write_v1(
+                request.router.l1_root, variant.action_digest, variant.payload_sha256
+            )
+            match l1_payload:
+                case Some(p):
+                    hit_tier = "l1"
+                    payload_opt = Some(p)
+                case None:
+                    pass_do_nothing
+
+        if payload_opt == None:
+            val l2_payload = _read_verified_payload_no_write_v1(
+                request.router.l2_root, variant.action_digest, variant.payload_sha256
+            )
+            match l2_payload:
+                case Some(p):
+                    hit_tier = "l2"
+                    payload_opt = Some(p)
+                case None:
+                    pass_do_nothing
+
+        val candidate_payload = match payload_opt:
+            case Some(p): p
+            case None: ""
+
+        val replay_req = CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: request.expected_producer_digest,
+            diagnostic_origin: default_display_path,
+            allowed_roots: request.allowed_roots,
+            visible_modules: request.visible_modules,
+            expected_dependency_digests: request.expected_dependency_digests,
+            specialization_key: request.specialization_key,
+            payload: candidate_payload
+        )
+        val replay = candidate_replay_v1(variant, replay_req)
+
+        match replay.status:
+            case CandidateReplayStatusV1.Matched:
+                # Defense-in-depth: never return hit unless verified payload came from L1/L2 CAS.
+                val verified_payload = match payload_opt:
+                    case Some(p): p
+                    case None:
+                        val reason = if _blob_present_but_corrupt_v1(request.router.l2_root, variant.payload_sha256):
+                            "payload-blob-corrupt"
+                        else:
+                            "payload-blob-missing"
+                        val fail_r = _miss_receipt_v1(
+                            "none", source_authority, source_bytes_hashed, true, true,
+                            default_display_path, request.no_compile_guard, reason
+                        )
+                        if not have_best_miss:
+                            best_miss = fail_r
+                            have_best_miss = true
+                        vi = vi - 1
+                        continue
+
+                var rebound_path = default_display_path
+                match request.file_ast:
+                    case Some(ast):
+                        val origin = match request.origin_map:
+                            case Some(om): om
+                            case None:
+                                return _miss_receipt_v1(
+                                    hit_tier, source_authority, source_bytes_hashed,
+                                    true, true, default_display_path,
+                                    request.no_compile_guard, "origin-map-missing"
+                                )
+                        val ast_bytes = match request.source_bytes:
+                            case Some(b): b
+                            case None:
+                                match request.pinned_snapshot:
+                                    case Some(handle):
+                                        match _find_pinned_file_bytes_v1(handle, request.pinned_source_path):
+                                            case Some(pb): pb
+                                            case None:
+                                                return _miss_receipt_v1(
+                                                    hit_tier, source_authority, source_bytes_hashed,
+                                                    true, true, default_display_path,
+                                                    request.no_compile_guard, "origin-rebind-source-bytes-missing"
+                                                )
+                                    case None:
+                                        return _miss_receipt_v1(
+                                            hit_tier, source_authority, source_bytes_hashed,
+                                            true, true, default_display_path,
+                                            request.no_compile_guard, "origin-rebind-source-bytes-missing"
+                                        )
+                        match file_ast_rebind_origin_v1(ast, origin, ast_bytes):
+                            case Err(err):
+                                return _miss_receipt_v1(
+                                    hit_tier, source_authority, source_bytes_hashed,
+                                    true, true, default_display_path,
+                                    request.no_compile_guard, "origin-rebind-failed:{err}"
+                                )
+                            case Ok(view):
+                                rebound_path = view.origin.current_display_path
+                    case None:
+                        pass_do_nothing
+
+                var wrote_cache = false
+                if hit_tier == "l2" and _mode_allows_write_v1(request.mode) and request.router.l1_root != "":
+                    val backfill = tier_router_lookup(request.router, CacheNamespace.MachineLocal, variant.action_digest)
+                    match backfill:
+                        case TierLookupResult.HitL2Backfilled(_):
+                            wrote_cache = true
+                        case TierLookupResult.HitL1(_):
+                            wrote_cache = false
+                        case TierLookupResult.Miss:
+                            return _miss_receipt_v1(
+                                "none", source_authority, source_bytes_hashed,
+                                true, true, rebound_path,
+                                request.no_compile_guard, "l2-backfill-failed"
+                            )
+
+                return ExecutionCacheProbeReceiptV1(
+                    hit: true,
+                    tier: hit_tier,
+                    source_authority: source_authority,
+                    source_bytes_hashed: source_bytes_hashed,
+                    parser_calls: 0,
+                    lowering_calls: 0,
+                    codegen_calls: 0,
+                    reusable_parse: true,
+                    reusable_semantic: true,
+                    reusable_executable: true,
+                    rebound_display_path: rebound_path,
+                    miss_reason: "",
+                    wrote_cache: wrote_cache,
+                    artifact_digest: variant.artifact_digest,
+                    payload_bytes: verified_payload.byte_len()
+                )
+            case other_status:
+                val reason = match payload_opt:
+                    case None:
+                        match other_status:
+                            case CandidateReplayStatusV1.PayloadTampered(_):
+                                if _blob_present_but_corrupt_v1(request.router.l2_root, variant.payload_sha256):
+                                    "payload-blob-corrupt"
+                                else:
+                                    "payload-blob-missing"
+                            case _:
+                                _replay_status_reason_v1(other_status)
+                    case Some(_):
+                        _replay_status_reason_v1(other_status)
+                val fail_r = _miss_receipt_v1(
+                    "none", source_authority, source_bytes_hashed,
+                    replay.reusable_parse, replay.reusable_semantic,
+                    default_display_path, request.no_compile_guard, reason
+                )
+                if not have_best_miss:
+                    best_miss = fail_r
+                    have_best_miss = true
+        vi = vi - 1
+
+    best_miss
+
+export EXECUTION_CACHE_CANDIDATE_INDEX_FILE_V1
+export ExecutionCacheModeV1, ExecutionCacheProbeReceiptV1
+export ExecutionCachePublishRequestV1, ExecutionCachePublishResultV1
+export ExecutionCacheProbeRequestV1
+export execution_cache_candidate_index_path_v1
+export execution_cache_publish_l2_v1, execution_cache_probe_v1

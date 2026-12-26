@@ -1,0 +1,142 @@
+# Portable FileAstV1 origin rebinding v1.
+#
+# Pure frontend module: zero driver/backend imports.
+# Rebinds a pointer-free, content-addressed FileAstV1 to a new display path
+# without re-parsing, while strictly validating source digest and node spans.
+
+use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+
+pub struct SourceOriginMapV1:
+    virtual_origin: text
+    logical_package_id: text
+    logical_module_name: text
+    current_display_path: text
+    current_working_dir: text
+
+pub struct ReboundDiagnosticSpanV1:
+    display_path: text
+    virtual_origin: text
+    line: i64
+    column: i64
+    byte_start: i64
+    byte_end: i64
+
+pub struct ReboundFileAstViewV1:
+    ast: FileAstV1
+    origin: SourceOriginMapV1
+    source_byte_len: i64
+
+fn _origin_text_invalid_v1(value: text) -> bool:
+    if value.trim() == "":
+        return true
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        if (value.byte_at(i) as i64) == 0:
+            return true
+        i = i + 1
+    false
+
+fn _normalize_sha256_digest_strict_v1(digest: text) -> text?:
+    if digest.starts_with("sha256_"):
+        if digest.byte_len() != 71:
+            return None
+        val hex = digest.substring(7, 71)
+        if not sha256_lower_hex_valid(hex):
+            return None
+        return Some(hex)
+    if digest.byte_len() != 64:
+        return None
+    if not sha256_lower_hex_valid(digest):
+        return None
+    Some(digest)
+
+fn _validate_source_digest_match_v1(expected_digest: text, source_bytes: [u8]) -> Result<text, text>:
+    val normalized = match _normalize_sha256_digest_strict_v1(expected_digest):
+        case Some(hex): hex
+        case None: return Err("source-blob-digest-invalid")
+    val actual_hex = sha256_u8_hex(source_bytes)
+    if actual_hex != normalized:
+        return Err("source-blob-digest-mismatch")
+    Ok(actual_hex)
+
+fn _copy_origin_v1(origin: SourceOriginMapV1) -> SourceOriginMapV1:
+    SourceOriginMapV1(
+        virtual_origin: origin.virtual_origin,
+        logical_package_id: origin.logical_package_id,
+        logical_module_name: origin.logical_module_name,
+        current_display_path: origin.current_display_path,
+        current_working_dir: origin.current_working_dir
+    )
+
+pub fn file_ast_rebind_origin_v1(
+    ast: FileAstV1,
+    origin: SourceOriginMapV1,
+    source_bytes: [u8]
+) -> Result<ReboundFileAstViewV1, text>:
+    if _origin_text_invalid_v1(origin.virtual_origin):
+        return Err("virtual-origin-empty-or-invalid")
+    if _origin_text_invalid_v1(origin.current_display_path):
+        return Err("current-display-path-empty-or-invalid")
+    val digest_check = _validate_source_digest_match_v1(ast.source_blob_digest, source_bytes)
+    match digest_check:
+        case Err(reason): return Err(reason)
+        case Ok(_): pass_do_nothing
+    val source_len: i64 = source_bytes.len()
+    val node_count: i64 = ast.nodes.len()
+    if node_count == 0 or ast.root_node < 0 or ast.root_node >= node_count:
+        return Err("ast-root-out-of-range")
+    for node in ast.nodes:
+        if node.source_start < 0 or node.source_end < node.source_start or node.source_end > source_len:
+            return Err("ast-node-span-out-of-bounds")
+    Ok(ReboundFileAstViewV1(
+        ast: ast,
+        origin: _copy_origin_v1(origin),
+        source_byte_len: source_len
+    ))
+
+pub fn file_ast_resolve_node_span_v1(
+    view: ReboundFileAstViewV1,
+    node_index: i64,
+    source_bytes: [u8]
+) -> Result<ReboundDiagnosticSpanV1, text>:
+    if _origin_text_invalid_v1(view.origin.virtual_origin):
+        return Err("virtual-origin-empty-or-invalid")
+    if _origin_text_invalid_v1(view.origin.current_display_path):
+        return Err("current-display-path-empty-or-invalid")
+    val node_count: i64 = view.ast.nodes.len()
+    if node_index < 0 or node_index >= node_count:
+        return Err("node-index-out-of-bounds")
+    val source_len: i64 = source_bytes.len()
+    if source_len != view.source_byte_len:
+        return Err("source-byte-length-mismatch")
+    val digest_check = _validate_source_digest_match_v1(view.ast.source_blob_digest, source_bytes)
+    match digest_check:
+        case Err(reason): return Err(reason)
+        case Ok(_): pass_do_nothing
+    val node = view.ast.nodes[node_index]
+    if node.source_start < 0 or node.source_end < node.source_start or node.source_end > source_len:
+        return Err("ast-node-span-out-of-bounds")
+    var line: i64 = 1
+    var column: i64 = 1
+    var i: i64 = 0
+    while i < node.source_start:
+        if source_bytes[i] == 10u8:
+            line = line + 1
+            column = 1
+        else:
+            column = column + 1
+        i = i + 1
+    Ok(ReboundDiagnosticSpanV1(
+        display_path: view.origin.current_display_path,
+        virtual_origin: view.origin.virtual_origin,
+        line: line,
+        column: column,
+        byte_start: node.source_start,
+        byte_end: node.source_end
+    ))
+
+export SourceOriginMapV1, ReboundDiagnosticSpanV1, ReboundFileAstViewV1
+export file_ast_rebind_origin_v1, file_ast_resolve_node_span_v1
