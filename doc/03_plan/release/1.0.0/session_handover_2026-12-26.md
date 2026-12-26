@@ -3,7 +3,7 @@
 This document captures the complete remaining work on `ormastes/simple` `release/1.0.0` (external CI, queued PRs, bug/TODO backlog, SimpleOS ports, and pending owner decisions) so work can resume cleanly on a **different host** (Windows, Linux, or macOS).
 
 Anchor commits at handover sync time:
-- `ormastes/simple` `origin/release/1.0.0`: `24d99a56015ef8e257100ff1a453fd999638c2ea` (PR #21230 merged)
+- `ormastes/simple` `origin/release/1.0.0`: `9e0535ab9d1d1b6056112e5f157d2276b88b75d6` (PR #21269 merged)
 - `ormastes/simple-os` `origin/main` (read-only port source): `55d93876d1cfaa64823483b24fb0fd0b02fb5a20` (PR #343 merged)
 
 ---
@@ -100,13 +100,18 @@ gh pr list -R ormastes/simple --base release/1.0.0 --state open --json number,ti
 | **SimpleOS `#270`** | **MERGED** PR `#21188` | Remaining 4 files from `#270` (`x86_64/boot/baremetal_stubs.c`, `spawn_binary_kernel_abi_spec.spl`, `program_bounds_spec.spl`, `program_bounds.c`). |
 | **SimpleOS `#340`** | **MERGED** PR `#21189` | Swap acts for kernel page table only. |
 | **SimpleOS `#341`** | **MERGED** PR `#21193` | Update capability and task records in place (10 files, 137/137 specs). |
-| **Wave 1 core bootstrap** | **MERGED** PR `#21180` | Wave 1 core parallel bootstrap fixes (L2-L6). Follow-up PR `#21228` (`work/rel100-boot-w1-hotfix-20261226`) open from separate session. |
+| **Wave 1 core bootstrap** | **MERGED** PR `#21180` | Wave 1 core parallel bootstrap fixes (L2-L6). Follow-up PR `#21228` merged from separate session. |
 | **Bug DB full load** | **MERGED** PR `#21224` (`f672f653506`) | Fixes `bug_database_full_load_needs_over_6_gb_2026-12-25` (`open` -> `verification_pending`) via copy-on-first-write `_snapshot_bug_baseline` + per-id `_bug_shard_db_for_id` (4,630-shard `load_bug_database_checked`: `LOADED_OK` in `16.3s`, `2,296.3 MB` peak RSS on Windows seed `6dcf65e28bf3`), plus repairs live 6-col `bug_closure` header in `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25.sdn` (from `#21210`). Also `#21216` (`BugDatabase.all_bugs()` O(N)) landed/closed. |
 | **SimpleOS `#265`** | **MERGED** PR `#21230` (`24d99a56015`) | Reconciled all 29 files of `35ec7cc4`: all kernel code, arm64 `baremetal_stubs.c`, and `vmm_shared_mmap_spec.spl` refused-range test already present/superseded (`vmm_shared_mmap_spec` 46/46, `execve_spec` 8/8); ported remaining 2 doc/evidence files. Skipped `arm64_open_truncate_spec.spl` (missing `scripts/check/check-arm64-kernel-pages.shs`). |
 | **P0 Ownership Flow** | **MERGED** PR `#21209` | Recorded 2026-12-26 receipts and marked `ownership_flow_transfer_refinement_verification_2026-11-07` `blocked` on Lean 4.30. |
+| **Wave 2A** | **MERGED** PR `#21244` (`6fed436c563`) | Fixes `seed_jit_with_as_value_in_text_crashes_2026-12-25` (`verification_pending`, `__enter__` return type resolution in `stmt_lowering.rs`). |
+| **Wave 2B** | **MERGED** PR `#21252` (`0260773c2b1`) | Fixes `seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25` (`rt_any_cast_float_checked` in Rust+C) and `seed_enum_as_int_wrong_in_both_lanes_2026-12-25` (explicit discriminant evaluation in HIR/interpreter/MIR). |
+| **Wave 2C** | **MERGED** PR `#21258` (`57134e413d5`) | Fixes `nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25` and `seed_jit_any_into_f64_scalar_reads_zero_2026-12-25` (checked implicit any-to-float scalar/dict conversions). |
+| **Wave 2D** | **MERGED** PR `#21263` (`3cf6b56f250`) | Fixes `seed_jit_module_scalar_struct_never_copied_2026-12-25` (`HirGlobalStructInit` vtable header + `TAG_HEAP` in Cranelift & LLVM) and `seed_chained_list_change_loses_the_second_2026-12-26` (chained array mutator writeback in interpreter + removal of mid-chain `push_chain_copy_head` copy in MIR). |
+| **Wave 2E** | **MERGED** PR `#21269` (`9e0535ab9d1`) | Completes `seed_jit_module_call_ignores_argument_names_and_defaults_2026-12-25` (separate-compilation lane in `import_loader.rs::record_top_level_qualified_fn_param_rows`) and fixes PR `#21260` unbound instance method arity regression (`hir/lower/expr/simd.rs`, `array_release_tests` 86/86). |
 
-Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`.
-Only open PR on `release/1.0.0` at sync time: `#21228` (`work/rel100-boot-w1-hotfix-20261226`, separate session).
+Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`, `#21228`, `#21242`–`#21251`, `#21253`–`#21257`, `#21259`–`#21262`, `#21264`–`#21268` (including `w1-seed-llvm-p0` moving the last P0 bug `seed_llvm_imported_return_type_lost_2026-12-25` to `verification_pending`, `#21249` resolving `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24`, `#21260` closing 7 Wave 2 bugs, and `#21255`/`#21257` cleaning duplicate `carbon_lib_packs` `.csm`).
+**0 open PRs** on `release/1.0.0` at sync time.
 
 ---
 
@@ -151,10 +156,10 @@ User pre-approved: **ship `sdk-1.0.0-rc.2` without `smf-run`, no extra approval 
   gh run view 51900718570 -R ormastes/simple --json status,conclusion,updatedAt,jobs
   ```
 - Phase 3-4 climb with `publish=true` or patching protected `scripts/bootstrap/phase-ladder-resume.shs` requires owner approval (Section 6).
-- Once a rebuilt Stage 4 compiler artifact is produced, use it to re-run and close the `592` `verification_pending` bug shards (including `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` and all Windows/MIR/HIR/SimpleOS fixes).
+- Once a rebuilt Stage 4 compiler artifact is produced, use it to re-run and close the `616` `verification_pending` bug shards (including `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` and all Windows/MIR/HIR/SimpleOS fixes).
 
 ### 4.3 Safe CI Queue-Drain Script (Cancel Only Zombies & Superseded Pushes)
-If GitHub Actions accumulates stale queued runs, cancel ONLY zombie `pull_request` runs (closed/merged PR heads) and superseded `release/1.0.0` `push` runs (`rid > 50000000000`), strictly preserving open PR heads, `51886239397`, `51900718570`, all `workflow_dispatch` runs, and the latest `release/1.0.0` HEAD:
+20 stale queued/superseded CI runs were safely drained across two passes while preserving `51886239397` (`queued`) and `51900718570` (`in_progress`). If GitHub Actions accumulates stale queued runs, cancel ONLY zombie `pull_request` runs (closed/merged PR heads) and superseded `release/1.0.0` `push` runs (`rid > 50000000000`), strictly preserving open PR heads, `51886239397`, `51900718570`, all `workflow_dispatch` runs, and the latest `release/1.0.0` HEAD:
 ```sh
 python3 - <<'PY'
 import json, subprocess
@@ -196,15 +201,17 @@ PY
 - Already ported / reconciled: `#265` (PR `#21230`), `#270` (PR `#21188`), `#276`, `#282`, `#340` (PR `#21189`), `#341` (PR `#21193`).
 - Deferred (blocked on deferred commit `564aed44`): `#227`, `#251`, **`#342`** (`5aaacf44`), **`#343`** (`55d93876` — `compositor/engine2d_wm_frame_executor.spl` requires `564aed44`, `f0822151`, and `183fdecf`).
 
-### 5.2 Bug & TODO Database (`doc/08_tracking/bug/db/*.sdn`, `4,630` shards)
-Live counts at `24d99a56015` (before this docs PR):
-- `closed`: **3,186**
-- `open`: **746** (`P0`: **1**, `P1`: **229**, `P2`: **322**, `P3`: **193**, `P4`: **1**)
-- `verification_pending`: **592**
-- `fixed`: **63**, `blocked`: **25**, `in_progress`: **12**, other states: **6**
+### 5.2 Bug & TODO Database (`doc/08_tracking/bug/db/*.sdn`, `4,634` shards)
+Live counts at `9e0535ab9d1` (before this docs PR):
+- `closed`: **3,209**
+- `open`: **698** (`P0`: **0**, `P1`: **182**, `P2`: **322**, `P3`: **193**, `P4`: **1**)
+- `verification_pending`: **616**
+- `fixed`: **63**, `blocked`: **25**, `in_progress`: **17**, other states: **6**
 
-#### Remaining Open P0 Bug (1)
-1. `seed_llvm_imported_return_type_lost_2026-12-25` — Seed LLVM drops the result type of an imported function (`f64`, `f32`, `u64`). (`ownership_flow_transfer_refinement_verification_2026-11-07` moved to `blocked` on Lean 4.30 in PR `#21209`.)
+**Appendix A Essential Bugs** (`essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md`, 84 IDs): `16` `closed`, `25` `verification_pending`, `7` `in_progress`, `1` `fixing`, `35` `open` (down from 83 open).
+
+#### Remaining Open P0 Bugs (0)
+No open P0 bugs remain. `seed_llvm_imported_return_type_lost_2026-12-25` moved to `verification_pending` (`w1-seed-llvm-p0`), and `ownership_flow_transfer_refinement_verification_2026-11-07` moved to `blocked` on Lean 4.30 (PR `#21209`).
 
 #### Notable Blocked / External-Owner Bugs (Do NOT force-fix on `ormastes/simple`)
 - `windows_p4_scv_admission_compiler_import_rss_2026_11_30` (P2) — honest receipt landed in `#21119`; `REQ-SCV-ADMITTED-MEMO-006` intentionally preserves scoped reclamation; closure-RSS half duplicates `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` (already `verification_pending`).
@@ -270,8 +277,8 @@ PY
 ## 7. Recommended First-Hour Checklist on the New Host
 
 1. Clone repos, configure `gh` auth, unset `GITHUB_TOKEN`/`GH_TOKEN`, set `MUST_CHECK_PUSH_BUDGET_S=3600`, deploy native `simple` via `sh scripts/release/deploy-gh-rc-local.shs`.
-2. Check Section 3 / open PRs (`#21228` from separate session).
+2. Check Section 3 / open PRs (`0` open PRs at sync time).
 3. Check `platform-wide-tools-rc.yml` run `51886239397` -> execute Section 4.1 to ship `sdk-1.0.0-rc.2`.
 4. Check `phase-ladder.yml` run `51900718570` -> follow up on Phase 3-4 / owner decisions.
 5. Check `ormastes/simple-os` `main` past `55d93876` for `#344+`.
-6. Triage the **1 remaining open P0** bug (`seed_llvm_imported_return_type_lost_2026-12-25`), then batch high-priority `P1` compiler/SDK fixes from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` and Stage-4 `verification_pending` closures (`592` shards).
+6. **0 open P0 bugs remain**; continue the remaining `35` open Appendix A P1s from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` and close the `616` `verification_pending` shards once Stage 4 / seed rebuilds complete.
