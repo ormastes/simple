@@ -1,29 +1,35 @@
 # A method result that names a generic class takes the class's arguments from
 # the values of the call: `Box.fresh().set(5, "five")` is a `Box<i64, text>`.
-use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.hir_definitions.{HirCallArg, HirExpr}
-use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
-use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 
 impl MirLowering:
     fn generic_owner_has_raw_slots_v1(owner: SymbolId) -> bool:
-        """A generic class of this module whose `T` slots hold plain words
-        (is_class_erased_container_owner_v1): its typed reads are right."""
+        """A generic class whose `T` slots hold plain words."""
         if val info = self.symbols.get_symbol_raw(owner.id):
             return self.is_class_erased_container_owner_v1(info.name)
         false
 
     fn hir_type_is_settled_v1(ty: HirType) -> bool:
         """No type parameter in either spelling, no Infer, Error or Any
-        anywhere. A kind not listed (a function type) is not proven settled."""
+        anywhere, and nothing that meets a trait: a slot said to hold a `Sq`
+        may get a `Ci` of the same trait next, and `Sq.area` would run on it.
+        A kind not listed (a function type) is not proven settled."""
         match ty.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
             case HirTypeKind.Named(sym, args):
-                not self.symbols.symbol_is_type_param_scalar_raw(sym.id) and self.hir_types_are_settled_v1(args)
+                if self.symbols.symbol_is_type_param_scalar_raw(sym.id): return false
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.kind == SymbolKind.Trait: return false
+                    val module_name = mir_layout_canonical_module_name(info.defining_module ?? "")
+                    return module_name != "" and not self.native_trait_impl_concrete_indices.has("{module_name}::{info.name}") and self.hir_types_are_settled_v1(args)
+                false
             case HirTypeKind.Tuple(elems): self.hir_types_are_settled_v1(elems)
             case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): self.hir_type_is_settled_v1(elem)
             case HirTypeKind.Optional(inner): self.hir_type_is_settled_v1(inner)
@@ -36,13 +42,23 @@ impl MirLowering:
             if not self.hir_type_is_settled_v1(ty): return false
         true
 
-    fn generic_let_annotation_wins_v1(declared: HirType, declared_owner: SymbolId, init_type: HirType, init_owner: SymbolId) -> bool:
-        """A settled annotation of the same generic class says more than the
-        initializer: that one may name its own parameters, or arguments that
-        were read off the values of a call."""
-        if not self.hir_type_is_settled_v1(declared) or hir_types_equal(init_type, declared): return false
-        if declared_owner.id != init_owner.id and mir_class_identity_raw(self.symbols, declared_owner.id) != mir_class_identity_raw(self.symbols, init_owner.id): return false
-        self.generic_owner_has_raw_slots_v1(declared_owner)
+    me settle_generic_let_type_v1(local: LocalId, declared: HirType):
+        """`val e: Box<i64, text> = Box.fresh()`: the static method says
+        `Box<K, V>`, its own parameters; the annotation says which. Only for a
+        generic class of this module: the numbers of an imported one cross
+        its methods as tagged words, and a typed read takes them as plain."""
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Named(owner, known_args):
+                    if known_args.len() == 0 or not self.hir_type_mentions_type_param(known, self.symbols): return
+                    match declared.kind:
+                        case HirTypeKind.Named(declared_owner, declared_args):
+                            if declared_owner.id != owner.id or declared_args.len() != known_args.len(): return
+                        case _: return
+                    if self.canonical_module_owner_v1(self.symbols.symbol_defining_module_scalar_raw(owner.id)) != self.canonical_module_owner_v1(""): return
+                    if self.generic_owner_has_raw_slots_v1(owner) and self.hir_type_is_settled_v1(declared):
+                        self.remember_local_hir_type(local.id, declared, self.local_hir_type_isolation_state(local.id), self.local_hir_type_resource_state(local.id))
+                case _: ()
 
     me bind_method_result_owner_args_v1(result: LocalId, method_id: SymbolId, receiver: HirExpr?, args: [HirCallArg], param_types: [HirType], arg_operands: [MirOperand], first: i64):
         """`fn set(key: K, value: V) -> Box<K, V>` called on a receiver whose
@@ -64,6 +80,9 @@ impl MirLowering:
             return
         for arg in args:
             if arg.has_name: return
+        # Whether this very call passes its `T` arguments as plain words: a
+        # call of an imported class may pass them tagged, and is read as before.
+        raw_slots = raw_slots and self.class_erased_raw_slot_flags_v1(method_id, param_types, args, first).len() > 0
         # The names below are the method's own. The result's current type is
         # already in the receiver's names: after `Box.fresh().swap()` that is
         # `Box<V, K>`, and in `fn f<V>(b: Box<V, i64>)` the V is f's.
@@ -97,9 +116,7 @@ impl MirLowering:
                             actual = Some(self.aggregate_literal_source_type(call_arg.value, value_local))
                         case _: ()
                 if val actual_type = actual:
-                    # An owner whose numbers cross its methods as tagged words
-                    # (an imported class, a struct) is read as before: only a
-                    # text is the same word either way.
+                    # Only a text is the same word plain and tagged.
                     var usable = raw_slots and self.hir_type_is_settled_v1(actual_type)
                     match actual_type.kind:
                         case HirTypeKind.Str: usable = true
