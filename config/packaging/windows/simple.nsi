@@ -5,6 +5,8 @@
 ; Requires: apt install nsis
 
 !include "MUI2.nsh"
+!include "WinMessages.nsh"
+!include "WordFunc.nsh"
 
 ; ---- Variables (substituted by backend_nsis.spl) ----
 !define PRODUCT_NAME "Simple Language"
@@ -20,6 +22,7 @@ Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUTPUT_DIR}\${PACKAGE_NAME}-${VERSION}-setup.exe"
 InstallDir "$PROGRAMFILES\Simple"
 InstallDirRegKey HKLM "${PRODUCT_DIR_REGKEY}" ""
+RequestExecutionLevel admin
 ShowInstDetails show
 ShowUnInstDetails show
 
@@ -84,7 +87,7 @@ SectionEnd
 Section Uninstall
     ; Remove from PATH and clear SIMPLE_ASSET_ROOT if it still points here
     ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
-    ${WordReplace} $0 ";$INSTDIR\bin" "" "+" $0
+    ${un.WordReplace} "$0" ";$INSTDIR\bin" "" "+" $0
     WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0"
     ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "SIMPLE_ASSET_ROOT"
     StrCmp $1 "$INSTDIR" 0 +2
