@@ -1,0 +1,108 @@
+# Regression: cfg_line_inside_multi_line_text_is_taken_as_attribute_2026-12-26
+# Lines inside triple-quoted multi-line text literals ("""...""" or '''...''')
+# starting with @cfg(...) or @when(...)/@elif/@else/@end must be preserved
+# verbatim by the preprocessor, while real directives outside triple-quoted
+# text continue to be evaluated.
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io_runtime.{env_get, env_set}
+use compiler.core.parser_preprocessor.{
+    _pp_preprocess_conditionals,
+    _pp_preprocess_conditionals_target_receipted_v1,
+    pp_condition_error
+}
+
+val Q3 = "\"\"\""
+val SQ3 = "'''"
+
+fn preprocess_ambient_for(source: text, os: text, arch: text) -> text:
+    val old_triple = env_get("SIMPLE_NATIVE_BUILD_TARGET")
+    val old_os = env_get("SIMPLE_TARGET_OS")
+    val old_arch = env_get("SIMPLE_TARGET_ARCH")
+    env_set("SIMPLE_NATIVE_BUILD_TARGET", "")
+    env_set("SIMPLE_TARGET_OS", os)
+    env_set("SIMPLE_TARGET_ARCH", arch)
+    val out = _pp_preprocess_conditionals(source)
+    env_set("SIMPLE_NATIVE_BUILD_TARGET", old_triple)
+    env_set("SIMPLE_TARGET_OS", old_os)
+    env_set("SIMPLE_TARGET_ARCH", old_arch)
+    out
+
+describe "preprocessor triple-quoted multi-line text preservation":
+    it "preserves @cfg lines and following declarations inside triple-quoted text":
+        step("Build source containing @cfg(windows) and @cfg(aarch64) inside triple-quoted text plus a real @cfg after it")
+        val src = "val A = " + Q3 + "\n" +
+            "@cfg(windows)\n" +
+            "fn gone() -> i64: 1\n" +
+            "@cfg(aarch64)\n" +
+            "fn arm_only() -> i64: 2\n" +
+            Q3 + "\n" +
+            "@cfg(windows)\n" +
+            "fn real_windows_only() -> i64: 3\n" +
+            "fn kept() -> i64: 4\n"
+        val receipted = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "aarch64")
+        expect(receipted.is_ok()).to_equal(true)
+        val out = receipted.unwrap().source
+        expect(out.split("\n").len()).to_equal(src.split("\n").len())
+        expect(out).to_contain("@cfg(windows)\nfn gone() -> i64: 1")
+        expect(out).to_contain("@cfg(aarch64)\nfn arm_only() -> i64: 2")
+        expect(out.contains("real_windows_only")).to_equal(false)
+        expect(out).to_contain("fn kept() -> i64: 4")
+        # Ambient mode must agree byte-for-byte.
+        val ambient = preprocess_ambient_for(src, "linux", "aarch64")
+        expect(pp_condition_error().1).to_equal("")
+        expect(ambient).to_equal(out)
+
+    it "preserves @when/@elif/@else/@end inside triple-quoted and raw/single triple-quoted text":
+        step("Check \"\"\", r\"\"\", f\"\"\", and ''' multi-line text literals containing @when and @cfg")
+        val src = "val d = r" + Q3 + "\n" +
+            "@when(windows):\n" +
+            "fn win_branch() -> i64: 1\n" +
+            "@else:\n" +
+            "fn other_branch() -> i64: 2\n" +
+            "@end\n" +
+            Q3 + "\n" +
+            "val s = " + SQ3 + "\n" +
+            "@cfg(false)\n" +
+            "fn inside_single_triple() -> i64: 3\n" +
+            SQ3 + "\n" +
+            "@when(windows):\n" +
+            "fn real_win() -> i64: 4\n" +
+            "@else:\n" +
+            "fn real_linux() -> i64: 5\n" +
+            "@end\n"
+        val res = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(res.is_ok()).to_equal(true)
+        val out = res.unwrap().source
+        expect(out).to_contain("@when(windows):\nfn win_branch() -> i64: 1\n@else:\nfn other_branch() -> i64: 2\n@end")
+        expect(out).to_contain("@cfg(false)\nfn inside_single_triple() -> i64: 3")
+        expect(out.contains("real_win")).to_equal(false)
+        expect(out).to_contain("fn real_linux() -> i64: 5")
+
+    it "does not treat triple quotes in comments or single-line strings as opening a multi-line text":
+        step("Place triple quotes inside a # comment and inside single-line strings before a real @cfg")
+        val src = "# comment mentioning " + Q3 + "\n" +
+            "val q = '" + Q3 + "'\n" +
+            "val inline_doc = " + Q3 + "single line" + Q3 + "\n" +
+            "@cfg(windows)\n" +
+            "fn dropped_on_linux() -> i64: 1\n" +
+            "fn survives() -> i64: 2\n"
+        val res = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(res.is_ok()).to_equal(true)
+        val out = res.unwrap().source
+        expect(out.contains("dropped_on_linux")).to_equal(false)
+        expect(out).to_contain("fn survives() -> i64: 2")
+
+    it "skips an entire false @cfg body even when it contains unindented triple-quoted text":
+        step("Exclude a function whose body contains a column-0 line inside triple-quoted text")
+        val src = "@cfg(windows)\n" +
+            "fn excluded() -> text:\n" +
+            "    " + Q3 + "\n" +
+            "column_zero_text_inside_excluded\n" +
+            Q3 + "\n" +
+            "fn after_excluded() -> i64: 7\n"
+        val res = _pp_preprocess_conditionals_target_receipted_v1(src, "linux", "x86_64")
+        expect(res.is_ok()).to_equal(true)
+        val out = res.unwrap().source
+        expect(out.contains("fn excluded(")).to_equal(false)
+        expect(out.contains("column_zero_text_inside_excluded")).to_equal(false)
+        expect(out).to_contain("fn after_excluded() -> i64: 7")
