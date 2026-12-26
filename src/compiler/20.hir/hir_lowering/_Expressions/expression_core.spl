@@ -952,18 +952,36 @@ impl HirLowering:
                 return typed_owner
 
         match base.kind:
+            case HirExprKind.StructLit(literal_type, _):
+                return self.named_owner_for_hir_type(literal_type)
             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
                 if val declared_type = self.symbols.get_symbol_type_raw(symbol.id):
                     return self.named_owner_for_hir_type(declared_type)
             case HirExprKind.Call(callee, _, call_type_args):
+                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+                if callee_symbol.is_valid():
+                    if val constructed = self.symbols.get_symbol_raw(callee_symbol.id):
+                        if constructed.kind == SymbolKind.Struct or constructed.kind == SymbolKind.Class:
+                            return callee_symbol.id
                 val applied_args: [HirType] = call_type_args
                 if applied_args.len() > 0:
                     if val inst_ret = self.instantiated_direct_call_return_kind(base.kind):
                         return self.named_owner_for_hir_type(inst_ret)
                     return -1
-                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
                 if callee_symbol.is_valid():
                     if val signature = self.symbols.get_symbol_type_raw(callee_symbol.id):
+                        match signature.kind:
+                            case HirTypeKind.Function(_, returned, _):
+                                return self.named_owner_for_hir_type(returned)
+                            case _: ()
+            case HirExprKind.MethodCall(_, _, _, mc_res):
+                val mc_method_id = match mc_res:
+                    case MethodResolution.StaticMethod(_, mid): mid
+                    case MethodResolution.InstanceMethod(_, mid): mid
+                    case MethodResolution.TraitMethod(_, mid): mid
+                    case _: SymbolId(id: -1)
+                if mc_method_id.is_valid():
+                    if val signature = self.symbols.get_symbol_type_raw(mc_method_id.id):
                         match signature.kind:
                             case HirTypeKind.Function(_, returned, _):
                                 return self.named_owner_for_hir_type(returned)
@@ -2001,6 +2019,7 @@ impl HirLowering:
                                             type_: mc_fn_field_type,
                                             span: e.span
                                         )
+                                        self.check_function_value_call_placeholder_args(mc_field_callee, hir_args, e.span)
                                         self.warn_named_arg_function_value_v1(mc_field_callee, hir_args, e.span)
                                         return HirExpr(
                                             kind: HirExprKind.Call(
@@ -2014,7 +2033,9 @@ impl HirLowering:
                                         )
                                     case _:
                                         ()
-                    hir_args = self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span, true)
+                    val mc_arity_sym_id = self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t)
+                    hir_args = self.check_call_arity_by_symbol_id(mc_arity_sym_id, hir_args, e.span, true)
+                    self.check_builtin_method_placeholder_args(mc_lowered_receiver, method_name_t, mc_arity_sym_id, hir_args, e.span)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
                     hir_args = self.validate_added_element_literals(mc_lowered_receiver, method_name_t, hir_args, e.span)
                     self.flag_immutable_receiver_method_call(mc_lowered_receiver, method_name_t, mc_resolution, hir_args, e.span)
@@ -2869,7 +2890,9 @@ impl HirLowering:
                     ))
                 if val enum_constructor = self.declared_enum_constructor_expr(fallback_enum_owner, method_name_t, hir_args, e.span):
                     return enum_constructor
-                hir_args = self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span, true)
+                val fb_arity_sym_id = self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t)
+                hir_args = self.check_call_arity_by_symbol_id(fb_arity_sym_id, hir_args, e.span, true)
+                self.check_builtin_method_placeholder_args(lowered_method_receiver, method_name_t, fb_arity_sym_id, hir_args, e.span)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
                 hir_args = self.validate_added_element_literals(lowered_method_receiver, method_name_t, hir_args, e.span)
                 self.flag_immutable_receiver_method_call(lowered_method_receiver, method_name_t, fallback_resolution, hir_args, e.span)

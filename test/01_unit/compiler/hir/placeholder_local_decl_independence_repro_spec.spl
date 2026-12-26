@@ -1,0 +1,137 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Bug placeholder_callback_place_depends_on_local_declaration_2026-12-24:
+# 1. `apply(_1, 4)` passed to an `i64` parameter is refused with
+#    E-HIR-PLACEHOLDER-002 both when the callee is declared in the same file
+#    and when it is imported from another module.
+# 2. A module-level `val` holding a placeholder callback (`val mf = _1 + 1`,
+#    `val mr = apply(_1, 5)`, or an alias `val mg = mf`) is refused as an
+#    operand, non-function argument, print argument, or template part.
+
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.config.{Logger}
+
+val CODE = "E-HIR-PLACEHOLDER-002"
+
+fn lower_errors(name: text, src: text) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+fn lower_imported_errors(prov_name: text, prov_src: text, cons_name: text, cons_src: text) -> text:
+    val log = Logger(level: 0)
+    val mod_p = parse_full_frontend(prov_src, prov_name, prov_name, log)
+    val mod_c = parse_full_frontend(cons_src, cons_name, cons_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[prov_name] = mod_p
+    modules[cons_name] = mod_c
+    val files = [
+        SourceFile(path: prov_name, content: prov_src, module_name: prov_name),
+        SourceFile(path: cons_name, content: cons_src, module_name: cons_name)
+    ]
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hc = hirlowering_for_module(cons_name, surfaces)
+    val _ = hc.lower_module(mod_c)
+    var msgs: [text] = []
+    for e in hc.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+describe "placeholder callback placement is independent of callee declaration file":
+    it "refuses apply(_1, 4) at an i64 parameter in the same file and in an imported module":
+        val provider_src = """pub fn take_int(n: i64) -> i64:
+    n + 1
+pub fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+"""
+        val same_file_src = provider_src + """fn main():
+    val r = take_int(apply(_1, 4))
+    print r
+"""
+        val same_err = lower_errors("ph_decl_same", same_file_src)
+        expect(same_err).to_contain(CODE)
+        expect(same_err).to_contain("parameter `n` of `take_int` (`i64`)")
+
+        val importer_src = """use lib.ph_provider.{take_int, apply}
+fn main():
+    val r = take_int(apply(_1, 4))
+    print r
+"""
+        val imp_err = lower_imported_errors("lib.ph_provider", provider_src, "app.ph_consumer", importer_src)
+        expect(imp_err).to_contain(CODE)
+        expect(imp_err).to_contain("parameter `n` of `take_int` (`i64`)")
+
+    it "refuses a module-level placeholder val as an operand, parameter, print, template, or alias":
+        val mod_operand = """val mf = _1 + 1
+fn main():
+    print mf + 1
+"""
+        expect(lower_errors("ph_mod_operand", mod_operand)).to_contain(CODE)
+
+        val mod_apply_op = """fn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+val mr = apply(_1, 5)
+fn main():
+    print mr + 1
+"""
+        expect(lower_errors("ph_mod_apply_op", mod_apply_op)).to_contain(CODE)
+
+        val mod_param = """fn dbl(x: i64) -> i64: x * 2
+val mf = _1 + 1
+fn main():
+    print dbl(mf)
+"""
+        expect(lower_errors("ph_mod_param", mod_param)).to_contain(CODE)
+
+        val mod_print = """val mf = _1 + 1
+fn main():
+    print mf
+"""
+        expect(lower_errors("ph_mod_print", mod_print)).to_contain(CODE)
+
+        val mod_tpl = """val mf = _1 + 1
+fn main():
+    print "v={mf}"
+"""
+        expect(lower_errors("ph_mod_tpl", mod_tpl)).to_contain(CODE)
+
+        val mod_alias = """val mg = mf
+val mf = _1 + 1
+fn main():
+    print mg + 1
+"""
+        expect(lower_errors("ph_mod_alias", mod_alias)).to_contain(CODE)
+
+    it "accepts a module-level placeholder val where a function can stand":
+        val mod_ok = """fn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)
+val mf = _1 * 2
+fn main():
+    val a = apply(mf, 4)
+    val b = mf(3)
+    print "{a} {b}"
+"""
+        expect(lower_errors("ph_mod_ok", mod_ok)).to_equal("")
+
+    if host_os() != "linux":
+        skip("native build refuses apply(_1, 4) at i64 param and module-level placeholder val operand", "the link line uses Linux linker flags")
+    else:
+        it "native build refuses apply(_1, 4) at i64 param and module-level placeholder val operand":
+            val bad_apply = "fn take_int(n: i64) -> i64: n + 1\nfn apply(f: fn(i64) -> i64, x: i64) -> i64: f(x)\nfn main() -> i64:\n    print take_int(apply(_1, 4))\n    0\n"
+            expect(native_program_build(bad_apply, "ph_decl_native_apply")).to_contain(CODE)
+
+            val bad_mod = "val mf = _1 + 1\nfn main() -> i64:\n    print mf + 1\n    0\n"
+            expect(native_program_build(bad_mod, "ph_decl_native_mod")).to_contain(CODE)

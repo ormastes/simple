@@ -16,7 +16,7 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock, HirIfArm, HirMatchArm}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock, HirIfArm, HirMatchArm, HirParam}
 use compiler.frontend.parser_types_expr.{Expr, ExprKind}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
@@ -133,6 +133,17 @@ fn hir_non_bool_scalar_type_kind(declared: HirType) -> text:
         case HirTypeKind.Str: "text"
         case _: ""
 
+fn call_arity_type_is_unknown(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+        case _: false
+
+fn call_arity_expr_symbol_id(kind: HirExprKind) -> i64:
+    match kind:
+        case HirExprKind.Var(sym): sym.id
+        case HirExprKind.NamedVar(sym, _): sym.id
+        case _: -1
+
 fn hir_is_placeholder_lambda(value: HirExpr) -> bool:
     """A lambda the parser made from `_` or `_N`: its parameters are `__pN`."""
     match value.kind:
@@ -181,6 +192,25 @@ impl HirLowering:
             self.placeholder_callback_symbols[symbol.id] = true
         elif self.is_function_value(init):
             self.lambda_value_symbols[symbol.id] = true
+
+    me note_parser_const_callback_v1(symbol: SymbolId, init: Expr):
+        """Record module-level `val`/`var` placeholder callbacks and explicit
+        lambdas during symbol pre-declaration so function bodies lowered before
+        constants see them in `placeholder_callback_symbols` / `lambda_value_symbols`."""
+        match init.kind:
+            case ExprKind.Lambda(params, _):
+                if params.len() > 0 and params[0].name.starts_with("__p"):
+                    self.placeholder_callback_symbols[symbol.id] = true
+                else:
+                    self.lambda_value_symbols[symbol.id] = true
+            case ExprKind.Ident(ref_name):
+                val ref_sym = self.symbols.lookup_or_invalid(ref_name)
+                if ref_sym.is_valid():
+                    if self.placeholder_callback_symbols.contains_key(ref_sym.id):
+                        self.placeholder_callback_symbols[symbol.id] = true
+                    elif self.lambda_value_symbols.contains_key(ref_sym.id):
+                        self.lambda_value_symbols[symbol.id] = true
+            case _: ()
 
     fn non_callback_type_name(declared: HirType) -> text:
         """Name of a type that certainly holds no function; "" for the rest
@@ -282,6 +312,20 @@ impl HirLowering:
                         return hit
                     case HirExprKind.ArrayRepeat(item, _, _):
                         return self.refuse_placeholder_callback_slot(item, element, place)
+                    case _: ()
+            case HirTypeKind.Result(ok_ty, err_ty):
+                match value.kind:
+                    case HirExprKind.Call(callee, args, _):
+                        if args.len() == 1:
+                            val cname = match callee.kind:
+                                case HirExprKind.NamedVar(_, n): n
+                                case HirExprKind.Var(csym):
+                                    if val cinfo = self.symbols.get_symbol_raw(csym.id): cinfo.name else: ""
+                                case _: ""
+                            if cname == "Ok":
+                                return self.refuse_placeholder_callback_slot(args[0].value, ok_ty, place)
+                            if cname == "Err":
+                                return self.refuse_placeholder_callback_slot(args[0].value, err_ty, place)
                     case _: ()
             case _: ()
         false
@@ -501,6 +545,218 @@ impl HirLowering:
                     self.upsert_call_arity_row(found_symbol.id, call_arity_row_for_function(fn_, false))
             key_index = key_index + 1
 
+    me hir_expr_callable_function_type(callee: HirExpr) -> HirType?:
+        """Recover a known `HirTypeKind.Function` for a function-value callee."""
+        if callee.has_type_:
+            match callee.type_.kind:
+                case HirTypeKind.Function(_, _, _): return Some(callee.type_)
+                case _: ()
+        match callee.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if val declared = self.symbols.get_symbol_type_raw(sym.id):
+                    match declared.kind:
+                        case HirTypeKind.Function(_, _, _): return Some(declared)
+                        case _: ()
+                if self.written_value_types.contains_key(sym.id):
+                    val wt: HirType = self.written_value_types[sym.id]
+                    match wt.kind:
+                        case HirTypeKind.Function(_, _, _): return Some(wt)
+                        case _: ()
+            case HirExprKind.Lambda(params, _, ret_ty):
+                var param_types: [HirType] = []
+                var has_known = false
+                for raw_p in params:
+                    val p: HirParam = raw_p
+                    if not call_arity_type_is_unknown(p.type_):
+                        has_known = true
+                    param_types.push(p.type_)
+                if has_known:
+                    return Some(HirType(kind: HirTypeKind.Function(param_types, ret_ty, []), span: callee.span))
+            case HirExprKind.Field(base, field_name, _):
+                val fty: HirType = self.field_type_for_hir_base(base, field_name)
+                match fty.kind:
+                    case HirTypeKind.Function(_, _, _): return Some(fty)
+                    case _: ()
+            case HirExprKind.Call(inner_callee, _, _):
+                val inner_id = call_arity_expr_symbol_id(inner_callee.kind)
+                if inner_id >= 0:
+                    if val sig = self.symbols.get_symbol_type_raw(inner_id):
+                        match sig.kind:
+                            case HirTypeKind.Function(_, ret, _):
+                                match ret.kind:
+                                    case HirTypeKind.Function(_, _, _): return Some(ret)
+                                    case _: ()
+                            case _: ()
+            case HirExprKind.Index(base, _):
+                val elem_ty: HirType = self.written_value_type(callee)
+                match elem_ty.kind:
+                    case HirTypeKind.Function(_, _, _): return Some(elem_ty)
+                    case _: ()
+                val base_id = call_arity_expr_symbol_id(base.kind)
+                if base_id >= 0:
+                    if val bty = self.symbols.get_symbol_type_raw(base_id):
+                        match bty.kind:
+                            case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el) | HirTypeKind.Dict(_, el):
+                                match el.kind:
+                                    case HirTypeKind.Function(_, _, _): return Some(el)
+                                    case _: ()
+                            case _: ()
+            case _: ()
+        None
+
+    me check_function_value_call_placeholder_args(callee: HirExpr, args: [HirCallArg], span: Span):
+        """Bug placeholder_callback_accepted_by_untyped_places_2026-12-24:
+        calls through a function value (`g(_1 + 1)`, `h.f(_1 + 1)`,
+        `(\x: x + 1)(_1 + 1)`, `make_fn()(_1 + 1)`, `fns[0](_1 + 1)`) have no
+        `call_arity` row. Validate against the callee's known function parameter
+        types when available, and refuse a direct placeholder callback when the
+        callee's parameter type is unknown (except an untyped nested `fn`)."""
+        if args.len() == 0:
+            return
+        var what = "the function value"
+        var is_nested_fn = false
+        match callee.kind:
+            case HirExprKind.Lambda(_, _, _): what = "a lambda"
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if self.nested_fn_param_names.has(sym.id):
+                    is_nested_fn = true
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.kind != SymbolKind.Variable and info.kind != SymbolKind.Parameter and info.kind != SymbolKind.Const:
+                        return
+                    what = "`{info.name}`"
+                else:
+                    return
+            case HirExprKind.Field(_, field_name, _): what = "the field `{field_name}`"
+            case HirExprKind.Index(_, _): what = "the element"
+            case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _): what = "the call result"
+            case _: return
+        val fn_ty_opt = self.hir_expr_callable_function_type(callee)
+        if val fn_ty = fn_ty_opt:
+            match fn_ty.kind:
+                case HirTypeKind.Function(param_types, _, _):
+                    var idx = 0
+                    while idx < args.len():
+                        val arg: HirCallArg = args[idx]
+                        if idx < param_types.len():
+                            val pty: HirType = param_types[idx]
+                            val pty_erased = call_arity_type_is_unknown(pty) or match pty.kind:
+                                case HirTypeKind.Any: true
+                                case _: false
+                            if pty_erased:
+                                if not is_nested_fn and hir_is_placeholder_lambda(arg.value):
+                                    val _ = self.refuse_placeholder_callback(arg.value, "argument {idx + 1} of {what}")
+                            else:
+                                val _ = self.refuse_placeholder_callback_slot(arg.value, pty, "argument {idx + 1} of {what}")
+                        elif not is_nested_fn and hir_is_placeholder_lambda(arg.value):
+                            val _ = self.refuse_placeholder_callback(arg.value, "argument {idx + 1} of {what}")
+                        idx = idx + 1
+                    return
+                case _: ()
+        if is_nested_fn:
+            return
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if hir_is_placeholder_lambda(arg.value):
+                val _ = self.refuse_placeholder_callback(arg.value, "the argument of {what}")
+
+    me resolve_builtin_receiver_type_v1(recv: HirExpr) -> HirType:
+        if recv.has_type_ and not call_arity_type_is_unknown(recv.type_):
+            return recv.type_
+        val sym_id = call_arity_expr_symbol_id(recv.kind)
+        if sym_id >= 0:
+            if val declared = self.symbols.get_symbol_type_raw(sym_id):
+                if not call_arity_type_is_unknown(declared):
+                    return declared
+        self.written_value_type(recv)
+
+    me check_builtin_method_placeholder_args(recv: HirExpr, method_name: text, method_sym_id: i64, args: [HirCallArg], span: Span):
+        """Bug placeholder_callback_accepted_by_untyped_places_2026-12-24:
+        builtin container/text methods (`push`, `append`, `extend`, `insert`,
+        `set`, `contains`, `has`, `index_of`, `last_index_of`, `contains_key`,
+        `remove`, `get`) have no declared `call_arity` row. Refuse placeholder
+        callbacks when the receiver slot is non-function or untyped."""
+        if method_sym_id >= 0 or args.len() == 0:
+            return
+        if method_name == "push" or method_name == "append" or method_name == "extend":
+            if args.len() == 1:
+                val arg0: HirCallArg = args[0]
+                val rty: HirType = self.resolve_builtin_receiver_type_v1(recv)
+                var elem_known = false
+                match rty.kind:
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        if not call_arity_type_is_unknown(el):
+                            elem_known = true
+                    case _: ()
+                # Known element types are already checked by validate_added_element_literals;
+                # refuse untyped receivers (e.g. `var xs = []`, untyped params) here.
+                if not elem_known and self.is_placeholder_callback(arg0.value):
+                    val _ = self.refuse_placeholder_callback(arg0.value, "the argument of `{method_name}`")
+            return
+        if method_name == "insert":
+            if args.len() == 2:
+                val arg0: HirCallArg = args[0]
+                val arg1: HirCallArg = args[1]
+                val rty: HirType = self.resolve_builtin_receiver_type_v1(recv)
+                match rty.kind:
+                    case HirTypeKind.Dict(k_ty, v_ty):
+                        if not call_arity_type_is_unknown(k_ty):
+                            val _ = self.refuse_placeholder_callback_slot(arg0.value, k_ty, "the key of `insert`")
+                        elif self.is_placeholder_callback(arg0.value):
+                            val _ = self.refuse_placeholder_callback(arg0.value, "the key of `insert`")
+                        if not call_arity_type_is_unknown(v_ty):
+                            val _ = self.refuse_placeholder_callback_slot(arg1.value, v_ty, "the value of `insert`")
+                        elif self.is_placeholder_callback(arg1.value):
+                            val _ = self.refuse_placeholder_callback(arg1.value, "the value of `insert`")
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        val _ = self.refuse_placeholder_callback(arg0.value, "the index of `insert`")
+                        if call_arity_type_is_unknown(el) and self.is_placeholder_callback(arg1.value):
+                            val _ = self.refuse_placeholder_callback(arg1.value, "the element of `insert`")
+                    case _:
+                        val _ = self.refuse_placeholder_callback(arg0.value, "the index of `insert`")
+                        if self.is_placeholder_callback(arg1.value):
+                            val _ = self.refuse_placeholder_callback(arg1.value, "the element of `insert`")
+            return
+        if method_name == "set":
+            if args.len() == 2:
+                val arg0: HirCallArg = args[0]
+                val arg1: HirCallArg = args[1]
+                val rty: HirType = self.resolve_builtin_receiver_type_v1(recv)
+                var key_known = false
+                var val_known = false
+                match rty.kind:
+                    case HirTypeKind.Dict(k_ty, v_ty):
+                        if not call_arity_type_is_unknown(k_ty):
+                            key_known = true
+                            val _ = self.refuse_placeholder_callback_slot(arg0.value, k_ty, "the key of `set`")
+                        if not call_arity_type_is_unknown(v_ty):
+                            val_known = true
+                            val _ = self.refuse_placeholder_callback_slot(arg1.value, v_ty, "the value of `set`")
+                    case _: ()
+                if not key_known and self.is_placeholder_callback(arg0.value):
+                    val _ = self.refuse_placeholder_callback(arg0.value, "the key of `set`")
+                if not val_known and self.is_placeholder_callback(arg1.value):
+                    val _ = self.refuse_placeholder_callback(arg1.value, "the value of `set`")
+            return
+        if (method_name == "contains" or method_name == "has" or method_name == "index_of" or
+                method_name == "last_index_of" or method_name == "contains_key" or
+                method_name == "remove" or method_name == "get"):
+            if args.len() == 1:
+                val arg0: HirCallArg = args[0]
+                if self.is_placeholder_callback(arg0.value):
+                    val _ = self.refuse_placeholder_callback(arg0.value, "the argument of `{method_name}`")
+                    return
+                val rty: HirType = self.resolve_builtin_receiver_type_v1(recv)
+                match rty.kind:
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        if not call_arity_type_is_unknown(el):
+                            val _ = self.refuse_placeholder_callback_slot(arg0.value, el, "the argument of `{method_name}`")
+                    case HirTypeKind.Dict(k_ty, _):
+                        if not call_arity_type_is_unknown(k_ty):
+                            val _ = self.refuse_placeholder_callback_slot(arg0.value, k_ty, "the argument of `{method_name}`")
+                    case HirTypeKind.Str:
+                        val _ = self.refuse_placeholder_callback(arg0.value, "the argument of `{method_name}`")
+                    case _: ()
+
     # Both checks give the arguments back: an integer literal in an array
     # argument for a parameter or field declared as an array of floats is the
     # float value in them (hir_float_slot_literal_v1).
@@ -514,8 +770,25 @@ impl HirLowering:
                     for raw_arg in args:
                         val arg: HirCallArg = raw_arg
                         val _ = self.refuse_placeholder_callback(arg.value, "the argument of `{callee_name}`")
+                elif callee_name == "Ok" or callee_name == "Err" or callee_name == "Some":
+                    for raw_arg in args:
+                        val arg: HirCallArg = raw_arg
+                        if self.is_placeholder_callback(arg.value):
+                            val _ = self.refuse_placeholder_callback(arg.value, "the payload of `{callee_name}`")
             case HirExprKind.Var(sym): symbol_id = sym.id
-            case _: return args
+            case _:
+                self.check_function_value_call_placeholder_args(callee, args, span)
+                return args
+        var has_arity_row = false
+        if symbol_id >= 0:
+            var scan_row = 0
+            while scan_row < self.call_arity_symbol_ids.len():
+                if self.call_arity_symbol_ids[scan_row] == symbol_id:
+                    has_arity_row = true
+                    break
+                scan_row = scan_row + 1
+        if not has_arity_row and symbol_id >= 0:
+            self.check_function_value_call_placeholder_args(callee, args, span)
         self.check_call_arity_by_symbol_id(symbol_id, args, span, false, type_args)
 
     fn named_param_slot_v1(symbol_id: i64, name: text) -> i64:
