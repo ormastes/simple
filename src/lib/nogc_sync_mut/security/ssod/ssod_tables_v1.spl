@@ -292,6 +292,29 @@ fn read_family_row(source: KeptBytes) -> RefreshFamilyRecordV1:
         principal_id: principal_id, current_token: current_token, shared_part: shared_part, revoked: revoked,
         generation: generation, scope: scope)
 
+fn _table_has_span(table: KeptTable, buf: [u8], start: i64, length: i64) -> bool:
+    # Matches KeptTable._hash / _place so we can check membership without
+    # allocating a slice + text + bytes copy per row during full-table walks.
+    var h = 2166136261 & 2147483647
+    for k in 0..length:
+        h = ((h ^ buf[start + k].to_i64()) * 16777619) & 2147483647
+    val mask = table.index.len() - 1
+    val stride = table.max_key + table.max_value
+    var i = h & mask
+    while table.index[i] != 0:
+        val row = table.index[i] - 1
+        if table.hashes[row] == h and table.key_sizes[row] == length:
+            val rstart = row * stride
+            var same = true
+            for k in 0..length:
+                if table.bytes.buf[rstart + k] != buf[start + k]:
+                    same = false
+                    break
+            if same:
+                return true
+        i = (i + 1) & mask
+    false
+
 pub class SsodFamilyTableV1:
     rows: KeptTable
 
@@ -337,8 +360,10 @@ pub class SsodFamilyTableV1:
     pub me without_session(sessions: SsodSessionTableV1) -> [text]:
         var found: [text] = []
         for row in 0..self.rows.max_rows + 1:
-            if _peek(self.rows, row) and not sessions.contains_key(self.rows.bytes.take_words()):
-                found.push(self.rows.key_at(row))
+            if _peek(self.rows, row):
+                val length = self.rows.bytes.take_count()
+                if self.rows.bytes.failed or not _table_has_span(sessions.rows, self.rows.bytes.buf, self.rows.bytes.at, length):
+                    found.push(self.rows.key_at(row))
         found
 
 # ---- authorization codes ----
