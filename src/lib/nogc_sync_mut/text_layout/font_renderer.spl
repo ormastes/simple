@@ -568,6 +568,7 @@ use std.skia.feature.glyph.ot_parser.{OtFont, parse_offset_table}
 use std.skia.feature.shaper.font_fallback.{fallback_chain_new}
 use std.skia.feature.shaper.shaper.{shaped_run_to_font_glyph_run, shaper_face_blob_sha256_hex_cached, shaper_new, shaper_shape_with_language, shaper_with_ot_face_blob_hex, shaper_with_registered_ot_font}
 use std.skia.feature.shaper.script_detect.{Script, script_of}
+use std.nogc_sync_mut.text_layout.ui_symbol_glyph.{ui_symbol_is, ui_symbol_advance_milli, ui_symbol_glyph}
 export use std.nogc_sync_mut.text_layout.font_types.{
     CachedGlyph, FontCacheStats, FontGlyphRun, FontTextPayload, FontRenderQuad, FontRenderBatch, FontAtlasPixels, font_atlas_pixel_count, font_atlas_pixel_at,
     FontRenderConfig, FontExecutionPolicy, font_execution_plan, font_execution_plan_into, font_render_category_name,
@@ -3445,6 +3446,11 @@ class FontRenderer:
                             print("[vec-glyph-probe] gwc-post-to_cached cp={codepoint} w={gw} h={gh} pixels_len={gplen}")
                         handled = true
 
+        # A UI symbol the face lacks is drawn as strokes, with no font, as the
+        # raster page painter does (bug=draw_ir_check_mark_placeholder_box_2026-12-23).
+        if not handled and _has_active_rast and not rast_has_glyph and ui_symbol_is(codepoint):
+            glyph = ui_symbol_glyph(codepoint, font_size)
+            handled = true
         if not handled:
             if self.has_ttf():
                 glyph = rasterize_ttf(self.ttf_handle, codepoint, font_size)
@@ -3677,6 +3683,11 @@ class FontRenderer:
             _adv_cache_store(_adv_identity, font_size, codepoint, _gfp_result)
             return _gfp_result
 
+        # Before the cached whole pixel: the symbol's own advance has a fraction.
+        if _adv_identity != "" and ui_symbol_is(codepoint):
+            val _adv_symbol = ui_symbol_advance_milli(font_size)
+            _adv_cache_store(_adv_identity, font_size, codepoint, _adv_symbol)
+            return _adv_symbol
         if _cached_whole_milli >= 0:
             _adv_cache_store(_adv_identity, font_size, codepoint, _cached_whole_milli)
             return _cached_whole_milli
@@ -3946,6 +3957,14 @@ class FontRenderer:
     # -----------------------------------------------------------------------
     # Render text into a pixel buffer (ARGB u32)
     # -----------------------------------------------------------------------
+    # The codepoint to read the face ascent with. The measure answers only for a
+    # glyph the face has, so a run that starts with a drawn UI symbol asks the
+    # space: without an ascent a check mark alone hung from the top of its line.
+    fn _ascent_codepoint(codepoint: i32) -> i64:
+        if ui_symbol_is(codepoint) and not self.selected_face_has_glyph(codepoint):
+            return 32
+        codepoint as i64
+
     me _render_baseline_offset(content_cps: [i64], font_size: i32) -> i32:
         val content_len = content_cps.len()
         if content_len == 0:
@@ -3953,7 +3972,7 @@ class FontRenderer:
         if self.selected_outline.bytes.len() > 0:
             var ascent_meta: [i64] = [0; 20]
             sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
-                content_cps[0], font_size.to_i64(), ascent_meta)
+                self._ascent_codepoint(content_cps[0] as i32), font_size.to_i64(), ascent_meta)
             if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
                 return ascent_meta[17].to_i32()
         var baseline: i32 = 0
@@ -4557,7 +4576,7 @@ class FontRenderer:
                     face_ascent = 0
                     var ascent_meta: [i64] = [0; 20]
                     sfnt_measure_glyph_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT,
-                        fallback_cps[0].to_i64(), font_size.to_i64(), ascent_meta)
+                        self._ascent_codepoint(fallback_cps[0]), font_size.to_i64(), ascent_meta)
                     if ascent_meta[7] == 310031 and ascent_meta[17] > 0:
                         face_ascent = ascent_meta[17].to_i32()
                     if ascent_memoizable and _fallback_ascent_keys.len() < FALLBACK_ASCENT_CACHE_LIMIT:
