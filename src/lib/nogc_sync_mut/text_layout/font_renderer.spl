@@ -671,6 +671,10 @@ var _resolved_font_metric_misses: i64 = 0
 val GLYPH_RASTER_CACHE_LIMIT: i64 = 4096
 # LCD glyphs rasterised at a non-zero quarter-pixel phase, keyed
 # "{atlas font identity}|{face generation}|{codepoint}|{size}|{phase}".
+# Dropped whole at LCD_PHASE_GLYPH_LIMIT entries, together with the slot hints:
+# window titles bring any characters, in any number of sizes.
+val LCD_PHASE_GLYPH_LIMIT: i64 = 4096
+var _lcd_phase_glyph_limit: i64 = LCD_PHASE_GLYPH_LIMIT
 var _lcd_phase_glyphs: Dict<text, CachedGlyph> = {}
 # Last atlas slot of each phase cell, same keys. A hint only: every read is
 # checked against the slot's identity before use (see _lcd_phase_atlas_index).
@@ -692,6 +696,23 @@ var _glyph_raster_values: [CachedGlyph] = []
 var _glyph_raster_cursor: i64 = 0
 var _glyph_raster_hits: i64 = 0
 var _glyph_raster_misses: i64 = 0
+
+# Makes room before a phase cell is added.
+fn _lcd_phase_make_room():
+    if _lcd_phase_glyphs.len() >= _lcd_phase_glyph_limit:
+        _lcd_phase_glyphs = {}
+        _lcd_phase_atlas_slots = {}
+
+# reason: a cache entry count for tests and heap reports
+# @allow(primitive_api)
+fn lcd_phase_glyph_count() -> i64:
+    _lcd_phase_glyphs.len()
+
+# Empties the phase cells and sets their limit; 0 restores the normal one.
+fn _lcd_phase_glyph_limit_for_test(limit: i64):
+    _lcd_phase_glyphs = {}
+    _lcd_phase_atlas_slots = {}
+    _lcd_phase_glyph_limit = if limit > 0: limit else: LCD_PHASE_GLYPH_LIMIT
 
 fn glyph_raster_cache_hits() -> i64:
     _glyph_raster_hits
@@ -2597,6 +2618,7 @@ class FontRenderer:
                         val phase_kind = if phase_gid > 0: SFNT_GLYPH_SELECTOR_INDEX else: SFNT_GLYPH_SELECTOR_CODEPOINT
                         val phase_value = if phase_gid > 0: phase_gid else: cp.to_i64()
                         pg = if gray: self._gray_glyph(phase_kind, phase_value, cp, cell_index, font_size, base, phase, x_milli) else: self._lcd_glyph(phase_kind, phase_value, cp, cell_index, 0, font_size, base, phase, x_milli)
+                        _lcd_phase_make_room()
                         _lcd_phase_glyphs[key] = pg
                     if pg.glyph_index == cell_index:
                         # A cell built just now has no atlas slot yet: skip the
@@ -5149,6 +5171,7 @@ class FontRenderer:
                                 cell = hit
                             else:
                                 cell = if gray_phases: self._selected_gray_hinted_glyph(glyph_id, generation, font_size, glyph, phase, cell_cp) else: self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_id.to_i64(), cell_cp, glyph_id, generation, font_size, glyph, phase)
+                                _lcd_phase_make_room()
                                 _lcd_phase_glyphs[key] = cell
                             if cell.codepoint != cell_cp:
                                 cell = glyph
