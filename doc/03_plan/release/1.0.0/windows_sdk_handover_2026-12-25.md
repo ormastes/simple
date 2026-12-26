@@ -2,21 +2,27 @@
 
 Goal: the Simple SDK for Windows can be downloaded through `spm` and the Simply page.
 
-**State at 07:00 KST on 2026-12-26:** not reached. No Windows SDK is published. The SDK
-script fixes have landed. The first hosted run for the two compilers failed on both platforms
-for reasons outside the SDK; the change that carries this update removes both, and a new run
-starts from its merge commit. A tools release, the SDK release and the download test come after it.
+**State at 10:00 KST on 2026-12-26:** not reached. No Windows SDK is published. The SDK
+script fixes and the two ladder fixes (#20910) have landed. Phase 1 passed on Linux and
+Windows in ladder run 51855880082, and its publish job waits for a runner. A tools release,
+the SDK release and the download test come after it.
+
+**Time left (estimate):** about 15 to 30 hours if nothing fails, most of it GitHub queue and
+build time. Basis: the last two completed tools runs took 14 and 19 hours from dispatch to
+end (one shorter run took 7); two `sdk-release.yml` runs took 3 to 5 hours, but both failed
+at the package step, so a full run can take longer, and two runs are needed. Each failed
+gate adds a fix, a review and at least one more run.
 
 ## Remaining work, in order
 
 | # | Item | State | Next action |
 |---|---|---|---|
 | 1 | SDK package and qualification fixes | **Landed**: #20774, #20824 | None |
-| 2 | Linux and Windows compilers from one commit | Run 51820843056 failed; both causes fixed (item 2) | Dispatch again, then check the published RC and the phase of each platform |
-| 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` from a commit with #20774, when no other run waits |
+| 2 | Linux and Windows compilers from one commit | Built in run 51855880082, phase 1, both platforms; publish job queued | Check the published RC, then native-build a `std` program on Windows (TODO 1597) |
+| 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` as in item 3, when no other run waits (TODO 1596) |
 | 4 | SDK release | Blocked by 2 and 3 | Dispatch `sdk-release.yml` |
 | 5 | Download test on Windows | Blocked by 4 | See item 5 below |
-| 6 | Second review of the README and logo changes (#18849, #18906) | Partly done | Look at the logo and the rendered page |
+| 6 | Second review of the README and logo changes (#18849, #18906) | Complete | Logo and rendered page reviewed 2026-12-26; no findings (TODO 1599) |
 
 ## Owner decisions (2026-12-25)
 
@@ -76,14 +82,16 @@ commits back only if a later step shows that they are needed.
 
 - **Run 51820843056 gives no Windows compiler.** Its pin was
   `14d217f529efe77adc41e553675e7333b6280c1d`.
-  - Windows, rungs 1 to 3: `actions/checkout` stopped with `Filename too long`. The fixture
+  - Windows, rungs 1 to 4: `actions/checkout` stopped with `Filename too long`. The fixture
     `test/fixtures/compiler/long_module_name` had a path of 267 characters. It is now 182, and
     the escaped module name is still over 255 bytes, which is what the fixture is for. Every
     Windows workflow with a full checkout of an older pin has the same problem.
-  - Linux, rungs 2 and 3: the phase 1 compiler refused `_pp_parse_combinator`. Record:
-    `statement_if_branches_with_text_and_bool_refused_2026-12-26`. Rung 1 passed.
-- **Next run:** `lanes=linux-x86_64,windows-x86_64`, `fresh=true`, `publish=true`, `max_rung=1`
-  and `commit=` the merge commit of the pull request that carries this text. Use that same
+  - Linux, rungs 2 to 4: the phase 1 compiler refused `_pp_parse_combinator`. Record:
+    `statement_if_branches_with_text_and_bool_refused_2026-12-26`. Rung 1 passed. The function was
+    rewritten; that Linux rung 2 now runs to the end is not proven.
+- **Current run:** 51855880082, `lanes=linux-x86_64,windows-x86_64`, `fresh=true`, `publish=true`,
+  `max_rung=1`, `commit=4c7b648b53d18a2c19e631a76b28204191ebf08c` (the merge of #20910). The
+  Windows checkout works; rung 1 took 46 minutes on Windows and 47 on Linux. Use that same
   commit in items 3 and 4. Any pin before it fails on Windows. GitHub shows the branch head as
   the head of the run, not this commit. The run has its own queue, so pushes to
   `release/1.0.0` do not replace it.
@@ -103,8 +111,8 @@ so gate 3 is expected to fail with them. Dispatch `platform-wide-tools-rc.yml` w
 `commit=` the commit of item 2 and `simple_rc_tag` set to the RC of item 2. Set both:
 an empty `commit` builds from the commit of `simple_rc_tag`, and an empty `simple_rc_tag` means the
 newest RC, so the tools could ship the portable runner again.
-That workflow keeps one waiting run only: a new dispatch cancels the one that waits. Run
-51746282896 was waiting on 2026-12-26, so look first.
+That workflow keeps one waiting run only: a new dispatch cancels the one that waits, so look
+first. None was waiting or running at 09:40 KST on 2026-12-26.
 
 ## Items 4 and 5: SDK release and download test
 
@@ -121,8 +129,12 @@ That workflow keeps one waiting run only: a new dispatch cancels the one that wa
 
 ## Item 6: README and logo
 
-The README changes were read again and every local link in them exists. The logo files and the
-rendered page were not looked at.
+The README changes were read again and every local link in them exists. On 2026-12-26,
+the second review inspected `assets/brand/simple-iceman.svg` directly and used Playwright
+Chromium to view both the standalone SVG and the rendered `release/1.0.0#readme` page.
+The logo is intact and legible; the centered logo, title, tagline, four-badge row, links,
+and Quick Start content render without clipping, overlap, or broken-image placeholders.
+No P0/P1 or other review findings remain.
 
 ## Parked work
 

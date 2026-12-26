@@ -1,0 +1,97 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_async_mut.dns.build.{dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.types.{
+    DNS_TYPE_A, DNS_CLASS_IN, dns_create_header, dns_create_question, dns_create_rr, dns_create_message
+}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_async_mut.net_service.client.{NetClient, NetError, net_wait, net_client_limits_default}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill}
+
+fn asking(servers: [text]) -> NetClient:
+    var client = NetClient.standalone(net_client_limits_default())
+    client.name_servers = servers
+    client
+
+fn lookup(client: NetClient, name: text, timeout_ms: i64) -> Result<[text], NetError>:
+    val handle = client.begin_resolve(name, timeout_ms)?
+    net_wait(client, handle)
+    client.result_resolve(handle)
+
+describe "name lookup of the network client over loopback UDP":
+    it "refuses a name that is none and asks nobody":
+        var client = asking(["127.0.0.1:53"])
+        expect(client.begin_resolve("bad..domain", 1000).is_err()).to_equal(true)
+        expect(client.begin_resolve("", 1000).is_err()).to_equal(true)
+        client.shutdown()
+
+    it "fails cleanly within timeout against an unbound loopback UDP port":
+        var probe = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val dead_addr = probe.local_addr().unwrap()
+        probe.close()
+
+        var client = asking([dead_addr])
+        val started = time_now_unix_micros()
+        expect(lookup(client, "timeout.local", 60).is_err()).to_equal(true)
+        expect((time_now_unix_micros() - started) / 1000 < 1000).to_equal(true)
+        client.shutdown()
+
+    it "takes nothing from anybody when the socket could not be connected to the name server":
+        # The system refuses to connect to the broadcast address.
+        var probe = UdpSocket.bind("0.0.0.0:0").unwrap()
+        expect(probe.connect("255.255.255.255:53").is_err()).to_equal(true)
+        var client = asking(["255.255.255.255:53"])
+        val handle = client.begin_resolve("service.local", 300).unwrap()
+        # Even a stranger who knows the port and the id.
+        val port = UdpSocket(fd: client.ops[0].udp_fd, open: true).local_addr().unwrap().split(":")[1]
+        val forged = dns_serialize_wire_bytes(dns_create_message(
+            dns_create_header(client.ops[0].query_id, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0),
+            [dns_create_question("service.local", DNS_TYPE_A, DNS_CLASS_IN)],
+            [dns_create_rr("service.local", DNS_TYPE_A, DNS_CLASS_IN, 60, "203.0.113.66")], [], []))
+        var stranger = UdpSocket.bind("127.0.0.1:0").unwrap()
+        expect(stranger.send_to(forged, "127.0.0.1:{port}").unwrap()).to_equal(forged.len())
+        net_wait(client, handle)
+        expect(client.result_resolve(handle).is_err()).to_equal(true)
+        stranger.close()
+        probe.close()
+        client.shutdown()
+
+    it "believes only the asked server, the asked name and the right id, and reports a name that does not exist":
+        val exe = self_exe_path() ?? ""
+        if exe != "" and exe.ends_with("/simple"):
+            val port_file = "/tmp/simple_dns_loopback_{getpid()}.addr"
+            if file_exists(port_file):
+                file_delete(port_file)
+            val pid = process_spawn_async(exe, ["run", "test/02_integration/lib/nogc_async_mut/dns/_loopback_dns_responder.spl", port_file])
+            expect(pid > 0).to_equal(true)
+
+            val wait_start = time_now_unix_micros()
+            var addr = ""
+            while (time_now_unix_micros() - wait_start) / 1000 < 30000:
+                if file_exists(port_file):
+                    val candidate = file_read(port_file).trim()
+                    if candidate.len() > 0:
+                        addr = candidate
+                        break
+                sleep_ms(10)
+            # A precondition, not what is checked: the helper starts slowly on a loaded machine.
+            if addr == "":
+                process_kill(pid)
+                process_wait(pid, 500)
+                panic("the helper name server gave no address within 30 s")
+
+            var client = asking([addr])
+            # Three forged answers naming 203.0.113.66 come before the right one.
+            val found = lookup(client, "service.local", 4000)
+            expect(found.is_ok()).to_equal(true)
+            expect(found.unwrap()).to_equal(["198.51.100.77"])
+            expect(lookup(client, "missing.local", 4000).is_err()).to_equal(true)
+            client.shutdown()
+            val _wc = process_wait(pid, 2000)
+            if _wc < 0:
+                val _k = process_kill(pid)
+                val _w2 = process_wait(pid, 500)
+            if file_exists(port_file):
+                file_delete(port_file)

@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-APP
+# @cover src/app/ui.web/server.spl 10%
+# @cover src/app/ui.web/async_ws.spl 30%
+# @cover src/app/ui.web/web_content_render.spl 80%
+"""Guards the web WM server entry closure against GPU/OS compositor and Rust-only extern drift.
+
+Regression coverage for web_wm_entry_native_build_fails_2026-12-25:
+1. src/app/ui.web/server.spl must not import os.compositor.*, which previously dragged
+   458 compositor/Engine2D/GPU (CUDA/ROCm/Vulkan/SDL2/Winit) and SimpleOS kernel modules
+   into backend_entry_web.spl.
+2. src/app/ui.web/async_ws.spl must mask WebSocket payloads in pure Simple without
+   requiring the Rust-only rt_ws_mask_bytes extern.
+3. web_content_render_request_with_active_theme builds the themed Simple Web request
+   without importing os.compositor.simple_web_window_renderer."""
+
+use std.spec
+use std.io_runtime.{read_file}
+use app.ui.web.async_ws.{async_ws_mask_bytes}
+use app.ui.web.web_content_render.{web_content_render_request_with_active_theme}
+use common.ui.web_render_api.{WEB_RENDER_TARGET_SIMPLE_WEB, web_render_full_html}
+
+describe "web WM server native-build closure":
+    it "keeps os.compositor imports out of server.spl":
+        val src = read_file("src/app/ui.web/server.spl")
+        expect(src.contains("use os.compositor.")).to_equal(false)
+
+    it "keeps rt_ws_mask_bytes out of async_ws.spl and masks in pure Simple":
+        val src = read_file("src/app/ui.web/async_ws.spl")
+        expect(src.contains("rt_ws_mask_bytes")).to_equal(false)
+        val payload: [u8] = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x21u8]
+        val key: [u8] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+        val masked = async_ws_mask_bytes(payload, key)
+        expect(masked.len()).to_equal(payload.len())
+        expect(masked[0]).to_equal(0x48u8 ^ 0x37u8)
+        expect(masked[4]).to_equal(0x6Fu8 ^ 0x37u8)
+        expect(payload[0]).to_equal(0x48u8)
+        val unmasked = async_ws_mask_bytes(masked, key)
+        expect(unmasked).to_equal(payload)
+        expect(async_ws_mask_bytes([], key).len()).to_equal(0)
+        expect(async_ws_mask_bytes(payload, [1u8, 2u8, 3u8]).len()).to_equal(0)
+        expect(async_ws_mask_bytes(payload, [1u8, 2u8, 3u8, 4u8, 5u8]).len()).to_equal(0)
+
+    it "builds themed Simple Web render requests without the OS compositor":
+        val req = web_content_render_request_with_active_theme("Demo", "<p>hello</p>")
+        expect(req.target).to_equal(WEB_RENDER_TARGET_SIMPLE_WEB)
+        expect(req.title).to_equal("Demo")
+        expect(req.body_html).to_contain("wm-app-content")
+        expect(req.body_html).to_contain("<p>hello</p>")
+        expect(req.root_attrs).to_contain("data-wm-theme=")
+        val full = web_render_full_html(req)
+        expect(full).to_contain("data-wm-theme=")
+        expect(full).to_contain("<p>hello</p>")

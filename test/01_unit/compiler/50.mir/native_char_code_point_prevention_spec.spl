@@ -1,0 +1,167 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Native `char` code-point prevention spec
+
+Covers the full native matrix beyond the bug table: ordering, array methods,
+Option/`[char?]`, `Dict<text, char>` and `Dict<char, text>`, tuples, generics,
+enum payloads, closures, `any` slots, `as i64`/`n as char`/`.ord()`/`.to_text()`,
+non-ASCII scalars (`'é'`, `'한'`, `'😀'`), escapes, negative controls, and
+unchanged one-character `text` semantics.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output, native_program_build, native_program_run_case}
+
+val CONTAINERS_AND_OPS_SRC =
+    "enum Tok:\n" +
+    "    Ch(char)\n" +
+    "    End\n" +
+    "fn idg<T>(x: T) -> T:\n" +
+    "    x\n" +
+    "fn opt_match(o: char?) -> text:\n" +
+    "    match o:\n" +
+    "        case Some(c): \"S:\{c\}\"\n" +
+    "        case None: \"N\"\n" +
+    "fn tok_show(t: Tok) -> text:\n" +
+    "    match t:\n" +
+    "        case Tok.Ch(c): \"T:\{c\}\"\n" +
+    "        case Tok.End: \"E\"\n" +
+    "fn main():\n" +
+    "    val a: char = 'a'\n" +
+    "    val b: char = 'b'\n" +
+    "    print \"ord_cmp=\{a < b\},\{a <= a\},\{b > a\},\{b >= b\},\{a == b\},\{a != b\}\"\n" +
+    "    print \"conv=\{a.ord()\},\{a as i64\},\{a.to_text()\},\{(98 as char).ord()\}\"\n" +
+    "    val g: char = idg('k')\n" +
+    "    print \"gen=\{g\},\{g == 'k'\},\{g == 'x'\}\"\n" +
+    "    var cs: [char] = ['a', 'b', 'c']\n" +
+    "    val p = cs.pop()\n" +
+    "    val f = cs.first()\n" +
+    "    val l = cs.last()\n" +
+    "    val r = cs.remove(0)\n" +
+    "    print \"arr_ops=\{p ?? '?'\},\{f ?? '?'\},\{l ?? '?'\},\{r\},\{cs\}\"\n" +
+    "    val o1: char? = Some('q')\n" +
+    "    val o2: char? = None\n" +
+    "    var iv = \"no\"\n" +
+    "    if val c = o1:\n" +
+    "        iv = \"\{c\}:\{c == 'q'\}\"\n" +
+    "    print \"opt=\{o1 ?? 'x'\},\{o2 ?? 'x'\},\{iv\},\{opt_match(o1)\},\{opt_match(o2)\}\"\n" +
+    "    val os: [char?] = [Some('a'), None, Some('z')]\n" +
+    "    print \"opt_arr=\{os[0] ?? '?'\},\{os[1] ?? '?'\},\{os[2] ?? '?'\}\"\n" +
+    "    val d1: Dict<text, char> = {\"k\": 'm'}\n" +
+    "    val d2: Dict<char, text> = {'p': \"hi\"}\n" +
+    "    print \"dict=\{d1[\"k\"]\},\{d1[\"k\"] == 'm'\},\{d2['p']\}\"\n" +
+    "    val pair: (char, i64) = ('w', 7)\n" +
+    "    print \"tup=\{pair.0\},\{pair.0 == 'w'\},\{pair.1\}\"\n" +
+    "    print \"enum=\{tok_show(Tok.Ch('v'))\},\{tok_show(Tok.End)\}\"\n" +
+    "    val cap: char = 'h'\n" +
+    "    val eq_cap: fn(char) -> bool = \\x: x == cap\n" +
+    "    print \"clos=\{eq_cap('h')\},\{eq_cap('j')\}\"\n" +
+    "    val av: any = '7'\n" +
+    "    print \"any=\{av\},\{av == 55\}\"\n"
+
+val UNICODE_ESCAPES_TEXT_SRC =
+    "fn main():\n" +
+    "    val e: char = 'é'\n" +
+    "    val h: char = '한'\n" +
+    "    val m: char = '😀'\n" +
+    "    print \"uni=\{e\}:\{e.ord()\},\{h\}:\{h.ord()\},\{m\}:\{m.ord()\}\"\n" +
+    "    print \"uni_eq=\{e == 'é'\},\{e == 'e'\},\{h == '한'\},\{m == '😀'\}\"\n" +
+    "    val nl: char = '\\n'\n" +
+    "    val tab: char = '\\t'\n" +
+    "    val bs: char = '\\\\'\n" +
+    "    val sq: char = '\\''\n" +
+    "    val z: char = '\\0'\n" +
+    "    print \"esc=\{nl.ord()\},\{tab.ord()\},\{bs.ord()\},\{sq.ord()\},\{z.ord()\}\"\n" +
+    "    val s = \"abc\"\n" +
+    "    val ab = 'a' + 'b'\n" +
+    "    print \"text_same=\{s[1] == \"b\"\},\{s[1] == 'b'\},\{s[1] == 'c'\},\{ab\},\{s.len()\}\"\n" +
+    "    val c7: char = '7'\n" +
+    "    val agtb = 'a' > 'b'\n" +
+    "    print \"neg=\{c7 == '8'\},\{c7 != '7'\},\{c7.ord() == 55\},\{agtb\}\"\n"
+
+val GENERIC_CHAIN_AND_TRAPS_SRC =
+    "class CBox<K, V>:\n" +
+    "    k: K?\n" +
+    "    v: V?\n" +
+    "    n: i64\n" +
+    "    static fn fresh() -> CBox<K, V>:\n" +
+    "        CBox(k: None, v: None, n: 0)\n" +
+    "    fn get(key: K) -> V?:\n" +
+    "        self.v\n" +
+    "    fn get_or(key: K, d: V) -> V:\n" +
+    "        if val found = self.v:\n" +
+    "            return found\n" +
+    "        d\n" +
+    "    fn set(key: K, value: V) -> CBox<K, V>:\n" +
+    "        CBox(k: Some(key), v: Some(value), n: self.n + 1)\n" +
+    "fn make_text(flag: i64) -> text:\n" +
+    "    if flag == 1:\n" +
+    "        return \"\"\n" +
+    "    if flag == 2:\n" +
+    "        return \"ab\"\n" +
+    "    \"x\"\n" +
+    "extern fn native_program_case() -> i64\n" +
+    "fn main():\n" +
+    "    val mode = native_program_case()\n" +
+    "    if mode == 1:\n" +
+    "        val c: char = make_text(1) as char\n" +
+    "        print \"bad=\{c\}\"\n" +
+    "        return\n" +
+    "    if mode == 2:\n" +
+    "        val c: char = make_text(2) as char\n" +
+    "        print \"bad=\{c\}\"\n" +
+    "        return\n" +
+    "    if mode == 3:\n" +
+    "        val a: any = [1, 2]\n" +
+    "        val c: char = a as char\n" +
+    "        print \"bad=\{c\}\"\n" +
+    "        return\n" +
+    "    val okc: char = make_text(0) as char\n" +
+    "    val b1: CBox<i64, char> = CBox.fresh().set(5, 'm')\n" +
+    "    val g1: char = b1.get(5) ?? '?'\n" +
+    "    val b2: CBox<char, i64> = CBox.fresh().set('k', 9)\n" +
+    "    print \"chain=\{okc\},\{g1\},\{b1.get_or(5, '?')\},\{b2.get('k') ?? 0\},\{b2.get_or('k', 0)\}\"\n"
+
+describe "native char code-point representation (prevention)":
+    if host_os() != "linux":
+        skip("preserves full char matrix and text semantics natively", "the link line uses Linux linker flags")
+    else:
+        it "handles ordering, conversions, containers, optionals, dicts, tuples, generics, enums, closures, and any":
+            val expected =
+                "ord_cmp=true,true,true,true,false,true\n" +
+                "conv=97,97,a,98\n" +
+                "gen=k,true,false\n" +
+                "arr_ops=c,a,b,a,[b]\n" +
+                "opt=q,x,q:true,S:q,N\n" +
+                "opt_arr=a,?,z\n" +
+                "dict=m,true,hi\n" +
+                "tup=w,true,7\n" +
+                "enum=T:v,E\n" +
+                "clos=true,false\n" +
+                "any=7,false\n"
+            expect(native_program_output(CONTAINERS_AND_OPS_SRC, "native_char_prev_matrix")).to_equal(expected)
+
+        it "handles non-ASCII scalars, escapes, negative controls, and preserves text programs":
+            val expected =
+                "uni=é:233,한:54620,😀:128512\n" +
+                "uni_eq=true,false,true,true\n" +
+                "esc=10,9,92,39,0\n" +
+                "text_same=true,true,false,ab,3\n" +
+                "neg=false,false,true,false\n"
+            expect(native_program_output(UNICODE_ESCAPES_TEXT_SRC, "native_char_prev_uni")).to_equal(expected)
+
+        it "traps on invalid text-as-char and non-string heap-as-char and roundtrips Box.fresh().set/get/get_or":
+            val build_err = native_program_build(GENERIC_CHAIN_AND_TRAPS_SRC, "native_char_prev_chain_traps")
+            expect(build_err).to_equal("")
+            expect(native_program_run_case("native_char_prev_chain_traps", 0)).to_equal("chain=x,m,m,9,9\n")
+            val empty_err = native_program_run_case("native_char_prev_chain_traps", 1)
+            expect(empty_err).to_contain("type mismatch: cannot cast str to char")
+            val multi_err = native_program_run_case("native_char_prev_chain_traps", 2)
+            expect(multi_err).to_contain("type mismatch: cannot cast str to char")
+            val heap_err = native_program_run_case("native_char_prev_chain_traps", 3)
+            expect(heap_err).to_contain("type mismatch: expected char or text, got non-string heap value")

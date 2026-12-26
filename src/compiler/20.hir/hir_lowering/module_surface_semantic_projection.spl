@@ -4,7 +4,8 @@
 # scalar limbs.
 
 use compiler.frontend.parser_types.*
-use compiler.frontend.parser_types_expr.{ExprKind, parser_type_kind_named_name}
+use compiler.frontend.parser_types_expr.{ExprKind, StmtKind, parser_type_kind_named_name}
+use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.generated.ast_semantic_value.{ast_semantic_hash_seed, ast_semantic_hash_seed_bounded_v2, AST_SEMANTIC_MAX_NODES_V2, AST_SEMANTIC_MAX_DEPTH_V2, AST_SEMANTIC_MAX_BYTES_V2, ast_semantic_hash_finish, ast_semantic_encode_expr, ast_semantic_encode_stmt, ast_semantic_encode_type}
 use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
 use compiler.common.dependency.visibility.{Visibility}
@@ -373,28 +374,274 @@ fn _surface_contract(seed: ModuleSurfaceProjectionState, value: ContractBlock) -
     if digest.bounded_v2 and not digest.cacheable: return digest
     _surface_fold(digest, "contract-proof-uses", value.proof_uses)
 
+pub struct CallbackArityScanV1:
+    @allow(primitive_api)  # reason: internal compiler AST callback scan flag
+    found: bool
+    @allow(primitive_api)  # reason: internal compiler AST callback scan flag
+    conflict: bool
+    @allow(primitive_api)  # reason: internal compiler AST callback positional argument count
+    arity: i64
+    span: Span
+
+fn _cb_scan_empty_v1(span: Span) -> CallbackArityScanV1:
+    CallbackArityScanV1(found: false, conflict: false, arity: 0, span: span)
+
+fn _cb_scan_merge_v1(a: CallbackArityScanV1, b: CallbackArityScanV1) -> CallbackArityScanV1:
+    if a.conflict or b.conflict:
+        return CallbackArityScanV1(found: true, conflict: true, arity: 0, span: a.span)
+    if not a.found:
+        return b
+    if not b.found:
+        return a
+    if a.arity != b.arity:
+        return CallbackArityScanV1(found: true, conflict: true, arity: 0, span: a.span)
+    a
+
+fn _cb_scan_expr_v1(e: Expr, param_name: text, depth: i64) -> CallbackArityScanV1:
+    val empty = _cb_scan_empty_v1(e.span)
+    if depth > 32:
+        return empty
+    match e.kind:
+        case ExprKind.Call(callee, args):
+            val callee_expr: Expr = callee
+            var acc = _cb_scan_expr_v1(callee_expr, param_name, depth + 1)
+            match callee_expr.kind:
+                case ExprKind.Ident(name):
+                    if name == param_name:
+                        var has_named = false
+                        for raw_a in args:
+                            val a: CallArg = raw_a
+                            if a.has_name:
+                                has_named = true
+                        val call_scan = if has_named:
+                            CallbackArityScanV1(found: true, conflict: true, arity: 0, span: e.span)
+                        else:
+                            CallbackArityScanV1(found: true, conflict: false, arity: args.len(), span: e.span)
+                        acc = _cb_scan_merge_v1(acc, call_scan)
+                case _: ()
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(arg.value, param_name, depth + 1))
+            acc
+        case ExprKind.MethodCall(receiver, _, args):
+            val recv_expr: Expr = receiver
+            var acc = _cb_scan_expr_v1(recv_expr, param_name, depth + 1)
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(arg.value, param_name, depth + 1))
+            acc
+        case ExprKind.Binary(_, left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            _cb_scan_merge_v1(_cb_scan_expr_v1(left_expr, param_name, depth + 1), _cb_scan_expr_v1(right_expr, param_name, depth + 1))
+        case ExprKind.Unary(_, operand):
+            val op_expr: Expr = operand
+            _cb_scan_expr_v1(op_expr, param_name, depth + 1)
+        case ExprKind.Cast(inner, _):
+            val inner_expr: Expr = inner
+            _cb_scan_expr_v1(inner_expr, param_name, depth + 1)
+        case ExprKind.Index(base, index):
+            val base_expr: Expr = base
+            val idx_expr: Expr = index
+            _cb_scan_merge_v1(_cb_scan_expr_v1(base_expr, param_name, depth + 1), _cb_scan_expr_v1(idx_expr, param_name, depth + 1))
+        case ExprKind.Field(base, _):
+            val base_expr: Expr = base
+            _cb_scan_expr_v1(base_expr, param_name, depth + 1)
+        case ExprKind.OptionalChain(base, _):
+            val base_expr: Expr = base
+            _cb_scan_expr_v1(base_expr, param_name, depth + 1)
+        case ExprKind.NullCoalesce(left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            _cb_scan_merge_v1(_cb_scan_expr_v1(left_expr, param_name, depth + 1), _cb_scan_expr_v1(right_expr, param_name, depth + 1))
+        case ExprKind.ExistsCheck(base):
+            val base_expr: Expr = base
+            _cb_scan_expr_v1(base_expr, param_name, depth + 1)
+        case ExprKind.ForceUnwrap(base):
+            val base_expr: Expr = base
+            _cb_scan_expr_v1(base_expr, param_name, depth + 1)
+        case ExprKind.Try(inner):
+            val inner_expr: Expr = inner
+            _cb_scan_expr_v1(inner_expr, param_name, depth + 1)
+        case ExprKind.Await(inner):
+            val inner_expr: Expr = inner
+            _cb_scan_expr_v1(inner_expr, param_name, depth + 1)
+        case ExprKind.New(_, inner):
+            val inner_expr: Expr = inner
+            _cb_scan_expr_v1(inner_expr, param_name, depth + 1)
+        case ExprKind.Return(val_opt):
+            val v_opt: Expr? = val_opt
+            if val v = v_opt:
+                return _cb_scan_expr_v1(v, param_name, depth + 1)
+            empty
+        case ExprKind.Yield(val_opt):
+            val v_opt: Expr? = val_opt
+            if val v = v_opt:
+                return _cb_scan_expr_v1(v, param_name, depth + 1)
+            empty
+        case ExprKind.Assign(lhs, _, rhs):
+            val lhs_expr: Expr = lhs
+            val rhs_expr: Expr = rhs
+            _cb_scan_merge_v1(_cb_scan_expr_v1(lhs_expr, param_name, depth + 1), _cb_scan_expr_v1(rhs_expr, param_name, depth + 1))
+        case ExprKind.If(cond, then_, else_):
+            val cond_expr: Expr = cond
+            val then_blk: Block = then_
+            var acc = _cb_scan_merge_v1(_cb_scan_expr_v1(cond_expr, param_name, depth + 1), _cb_scan_block_v1(then_blk, param_name, depth + 1))
+            val else_opt: Block? = else_
+            if val else_blk = else_opt:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(else_blk, param_name, depth + 1))
+            acc
+        case ExprKind.IfChain(arms, else_):
+            var acc = empty
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(arm.cond, param_name, depth + 1))
+                val then_blk: Block = arm.then_
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(then_blk, param_name, depth + 1))
+            val else_opt: Block? = else_
+            if val else_blk = else_opt:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(else_blk, param_name, depth + 1))
+            acc
+        case ExprKind.MatchCase(scrutinee, arms):
+            val scrut_expr: Expr = scrutinee
+            var acc = _cb_scan_expr_v1(scrut_expr, param_name, depth + 1)
+            for raw_arm in arms:
+                val arm: MatchArm = raw_arm
+                if arm.has_guard:
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(arm.guard, param_name, depth + 1))
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(arm.body, param_name, depth + 1))
+            acc
+        case ExprKind.Block(blk) | ExprKind.LossBlock(blk) | ExprKind.NogradBlock(blk) | ExprKind.UnsafeBlock(blk, _):
+            val body_blk: Block = blk
+            _cb_scan_block_v1(body_blk, param_name, depth + 1)
+        case ExprKind.Lambda(params, body):
+            for raw_lp in params:
+                val lp: LambdaParam = raw_lp
+                if lp.name == param_name:
+                    return empty
+            val body_expr: Expr = body
+            _cb_scan_expr_v1(body_expr, param_name, depth + 1)
+        case ExprKind.StringLit(_, parts_opt):
+            var acc = empty
+            val held_opt: [Interpolation]? = parts_opt
+            if val held = held_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(part.expr, param_name, depth + 1))
+            acc
+        case ExprKind.ArrayLit(elements) | ExprKind.TupleLit(elements) | ExprKind.SetLit(elements):
+            var acc = empty
+            for raw_el in elements:
+                val el: Expr = raw_el
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(el, param_name, depth + 1))
+            acc
+        case ExprKind.ArrayRepeat(value, count):
+            val val_expr: Expr = value
+            val cnt_expr: Expr = count
+            _cb_scan_merge_v1(_cb_scan_expr_v1(val_expr, param_name, depth + 1), _cb_scan_expr_v1(cnt_expr, param_name, depth + 1))
+        case ExprKind.DictLit(pairs):
+            var acc = empty
+            for pair in pairs:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(pair.0, param_name, depth + 1))
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(pair.1, param_name, depth + 1))
+            acc
+        case ExprKind.StructLit(_, fields):
+            var acc = empty
+            for field in fields:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(field.1, param_name, depth + 1))
+            acc
+        case ExprKind.Range(start, end, _, step):
+            var acc = empty
+            val start_opt: Expr? = start
+            if val s = start_opt:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(s, param_name, depth + 1))
+            val end_opt: Expr? = end
+            if val en = end_opt:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(en, param_name, depth + 1))
+            val step_opt: Expr? = step
+            if val st = step_opt:
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(st, param_name, depth + 1))
+            acc
+        case _:
+            empty
+
+fn _cb_scan_block_v1(block: Block, param_name: text, depth: i64) -> CallbackArityScanV1:
+    var acc = _cb_scan_empty_v1(block.span)
+    if depth > 32:
+        return acc
+    for raw_stmt in block.stmts:
+        val stmt: Stmt = raw_stmt
+        match stmt.kind:
+            case StmtKind.Expr(expr):
+                val e: Expr = expr
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(e, param_name, depth + 1))
+            case StmtKind.Val(name, _, init):
+                val init_expr: Expr = init
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(init_expr, param_name, depth + 1))
+                if name == param_name:
+                    return acc
+            case StmtKind.Var(name, _, init):
+                val init_opt: Expr? = init
+                if val init_expr = init_opt:
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(init_expr, param_name, depth + 1))
+                if name == param_name:
+                    return acc
+            case StmtKind.Assign(target, _, value):
+                val target_expr: Expr = target
+                val value_expr: Expr = value
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(target_expr, param_name, depth + 1))
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(value_expr, param_name, depth + 1))
+            case StmtKind.Return(val_opt):
+                val v_opt: Expr? = val_opt
+                if val v = v_opt:
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(v, param_name, depth + 1))
+            case StmtKind.For(var_name, iter, body):
+                val iter_expr: Expr = iter
+                val body_blk: Block = body
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(iter_expr, param_name, depth + 1))
+                if var_name != param_name:
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(body_blk, param_name, depth + 1))
+            case StmtKind.While(cond, body):
+                val cond_expr: Expr = cond
+                val body_blk: Block = body
+                acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(cond_expr, param_name, depth + 1))
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(body_blk, param_name, depth + 1))
+            case StmtKind.Loop(body):
+                val body_blk: Block = body
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(body_blk, param_name, depth + 1))
+            case StmtKind.Yield(val_opt):
+                val v_opt: Expr? = val_opt
+                if val v = v_opt:
+                    acc = _cb_scan_merge_v1(acc, _cb_scan_expr_v1(v, param_name, depth + 1))
+            case StmtKind.With(_, body):
+                val body_blk: Block = body
+                acc = _cb_scan_merge_v1(acc, _cb_scan_block_v1(body_blk, param_name, depth + 1))
+            case _: ()
+    acc
+
+pub fn ast_scan_callback_param_arity_v1(body: Block, param: Param) -> CallbackArityScanV1:
+    """Scan `body` for direct calls to `param` (`param(a1, ..., ak)`), returning
+    the single proven positional arity or `conflict: true` when calls disagree
+    or use named arguments."""
+    _cb_scan_block_v1(body, param.name, 0)
+
 # @allow(primitive_api) yes/no predicate over one parsed declaration; the surface stores the answer as a flag
 pub fn module_surface_calls_unannotated_param_v1(function_: ParserFunction) -> bool:
-    """A one-statement body that calls its own unannotated parameter
-    (`fn apply(f, x): f(x)`). The declaring module gives `f` a function type
-    (`dynamic_callback_param_type`), not `any`, and an importer must not take
-    the parameters for `any`. A body the parser left out answers true."""
+    """Whether `function_` calls any of its own unannotated non-default
+    parameters anywhere in its body (`fn apply(f, x): f(x)`, or multi-statement
+    `fn twice(cb): cb(); cb()`). The declaring module gives such a parameter a
+    function type (`dynamic_callback_param_type`), not `any`, and an importer
+    must not take the parameters for `any`. A body the parser left out answers true."""
     if not function_.params.any(\p: not p.has_type_ and not p.has_default):
         return false
-    if function_.body.stmts.len() != 1:
-        return function_.body.stmts.len() == 0 and not function_.is_extern
-    match function_.body.stmts[0].kind:
-        case StmtKind.Expr(tail):
-            match tail.kind:
-                case ExprKind.Call(callee, _):
-                    match callee.kind:
-                        case ExprKind.Ident(name):
-                            for param in function_.params:
-                                if param.name == name and not param.has_type_ and not param.has_default:
-                                    return true
-                        case _: ()
-                case _: ()
-        case _: ()
+    if function_.body.stmts.len() == 0:
+        return not function_.is_extern
+    for raw_param in function_.params:
+        val param: Param = raw_param
+        if not param.has_type_ and not param.has_default:
+            val scan = ast_scan_callback_param_arity_v1(function_.body, param)
+            if scan.found and not scan.conflict:
+                return true
     false
 
 fn _surface_function(seed: ModuleSurfaceProjectionState, value: ParserFunction, include_body: bool) -> ModuleSurfaceProjectionState:

@@ -1,0 +1,154 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_semantic_projection.spl
+# @req REQ-SSPEC-UNIT
+# Bug: untyped_param_callback_needs_single_statement_body_2026-12-24
+"""
+# Multi-statement callback bodies for untyped parameters
+
+`fn twice(callback): callback(); callback()` previously failed native MIR
+lowering with `dynamic callable requires proven arity before indirect emission`
+because `dynamic_callback_param_type` only inferred a function type for
+single-statement bodies. Now any body calling an untyped non-default parameter
+with one consistent positional arity infers `fn(any, ...) -> any`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering._Items.module_callable_types.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
+
+fn cb_tag(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Unit: "unit"
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Function(ps, r, _):
+            var parts: [text] = []
+            for p in ps:
+                parts.push(cb_tag(p))
+            "fn(" + parts.join(",") + ")->" + cb_tag(r)
+        case _: "other"
+
+fn cb_otag(t: HirType?) -> text:
+    if val v = t:
+        return cb_tag(v)
+    "nil"
+
+val CB_FIXTURE =
+    "fn twice(callback):\n" +
+    "    callback()\n" +
+    "    callback()\n" +
+    "fn with_preamble(cb, x: i64) -> i64:\n" +
+    "    val y = x + 1\n" +
+    "    cb(y)\n" +
+    "fn with_val_and_return(cb, x: i64) -> i64:\n" +
+    "    val r = cb(x)\n" +
+    "    r\n" +
+    "fn with_explicit_return(cb, x: i64) -> i64:\n" +
+    "    return cb(x)\n" +
+    "fn with_branches(cb, flag: bool):\n" +
+    "    if flag:\n" +
+    "        cb()\n" +
+    "    else:\n" +
+    "        cb()\n" +
+    "fn with_loop(cb, n: i64):\n" +
+    "    for i in 0..n:\n" +
+    "        cb(i)\n" +
+    "fn two_callbacks(f, g, x: i64) -> i64:\n" +
+    "    val a = f(x)\n" +
+    "    g(a, x)\n" +
+    "fn conflicting_arity(cb):\n" +
+    "    cb()\n" +
+    "    cb(1)\n" +
+    "fn named_arg_call(cb):\n" +
+    "    val x = 1\n" +
+    "    cb(v: x)\n" +
+    "fn shadowed_before_call(cb):\n" +
+    "    val cb = 1\n" +
+    "    cb()\n" +
+    "fn not_called(x) -> i64:\n" +
+    "    val y = x\n" +
+    "    y\n"
+
+fn cb_mir_errors(src: text) -> [text]:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/cb.spl", "app.cb", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.cb"] = ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "app/cb.spl", content: src, module_name: "app.cb")]).unwrap()
+    var hl = hirlowering_for_module("app.cb", surfaces)
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _mir = ml.lower_module(hir, [hir])
+    var errs: [text] = []
+    for e in ml.errors:
+        if not e.message.starts_with("E-MIR-TYPE-Any:"):
+            errs.push(e.message)
+    bootstrap_fn_registries_reset_after_session_v1()
+    errs
+
+describe "multi-statement untyped callback inference (untyped_param_callback_needs_single_statement_body_2026-12-24)":
+    it "infers function types for untyped callbacks called across multi-statement bodies":
+        val parsed = parse_full_frontend(CB_FIXTURE, "cb.spl", "cb", Logger(level: 0))
+        var l = hirlowering_for_module("cb.spl", ModuleSurfacesByName.empty())
+
+        val f_twice = parsed.functions["twice"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_twice, f_twice.params[0]))).to_equal("fn()->any")
+        expect(cb_otag(l.declared_callable_type(f_twice, None))).to_equal("fn(fn()->any)->unit")
+
+        val f_pre = parsed.functions["with_preamble"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_pre, f_pre.params[0]))).to_equal("fn(any)->any")
+
+        val f_val = parsed.functions["with_val_and_return"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_val, f_val.params[0]))).to_equal("fn(any)->any")
+
+        val f_ret = parsed.functions["with_explicit_return"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_ret, f_ret.params[0]))).to_equal("fn(any)->any")
+
+        val f_br = parsed.functions["with_branches"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_br, f_br.params[0]))).to_equal("fn()->any")
+
+        val f_loop = parsed.functions["with_loop"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_loop, f_loop.params[0]))).to_equal("fn(any)->any")
+
+        val f_two = parsed.functions["two_callbacks"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_two, f_two.params[0]))).to_equal("fn(any)->any")
+        expect(cb_otag(l.dynamic_callback_param_type(f_two, f_two.params[1]))).to_equal("fn(any,any)->any")
+
+    it "rejects conflicting arities, named arguments, shadowed params, and uncalled params":
+        val parsed = parse_full_frontend(CB_FIXTURE, "cb.spl", "cb", Logger(level: 0))
+        var l = hirlowering_for_module("cb.spl", ModuleSurfacesByName.empty())
+
+        val f_conf = parsed.functions["conflicting_arity"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_conf, f_conf.params[0]))).to_equal("nil")
+
+        val f_named = parsed.functions["named_arg_call"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_named, f_named.params[0]))).to_equal("nil")
+
+        val f_shad = parsed.functions["shadowed_before_call"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_shad, f_shad.params[0]))).to_equal("nil")
+
+        val f_plain = parsed.functions["not_called"]
+        expect(cb_otag(l.dynamic_callback_param_type(f_plain, f_plain.params[0]))).to_equal("nil")
+        expect(cb_otag(l.declared_callable_type(f_plain, None))).to_equal("nil")
+
+    it "lowers `fn twice(callback): callback(); callback()` and multi-stmt callbacks to MIR without arity error":
+        val src =
+            "fn twice(callback):\n" +
+            "    callback()\n" +
+            "    callback()\n" +
+            "fn apply_twice(cb, x: i64) -> i64:\n" +
+            "    val a = cb(x)\n" +
+            "    cb(a)\n"
+        val errs = cb_mir_errors(src)
+        expect(errs.len()).to_equal(0)

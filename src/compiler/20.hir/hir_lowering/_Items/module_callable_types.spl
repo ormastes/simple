@@ -23,6 +23,7 @@ use compiler.hir.hir_lowering.types.{hir_type_env_get}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{CallbackArityScanV1, ast_scan_callback_param_arity_v1}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
 use compiler.common.dependency.visibility.{Visibility}
@@ -364,6 +365,13 @@ impl HirLowering:
                     if tail_elements.len() == 0:
                         return None
                     value_shape = true
+                    # Bug native_undeclared_return_tuple_shifted_2026-12-24: with
+                    # every element type known the function returns that tuple;
+                    # Any made each caller read the tuple pointer as a tagged word.
+                    val tail_items: [Expr] = tail_elements
+                    if not self.ambient_bootstrap_enabled() and tail_tuple_block_stays_v1(fn_body_stmts, 0):
+                        if val tail_tuple = self.tuple_literal_hir_type_v1(tail_items, fn_body_stmts, tail_index, fn_params, 0, fn_decl.span):
+                            return Some(tail_tuple)
                 case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _) | ExprKind.DictLit(_) | ExprKind.SetLit(_) | ExprKind.Field(_, _) | ExprKind.Index(_, _) | ExprKind.OptionalChain(_, _) | ExprKind.NullCoalesce(_, _) | ExprKind.ExistsCheck(_) | ExprKind.ForceUnwrap(_) | ExprKind.Range(_, _, _, _) | ExprKind.StructLit(_, _) | ExprKind.ListComprehension(_, _) | ExprKind.DictComprehension(_, _, _):
                     value_shape = true
                 case _: ()
@@ -560,6 +568,156 @@ impl HirLowering:
             case _: ()
         out
 
+    me tuple_literal_hir_type_v1(items: [Expr], stmts: [Stmt], bound_before: i64, params: [Param], depth: i64, span: Span) -> HirType?:
+        """Tuple type of a literal whose element types are all known, or nil.
+
+        Bug native_undeclared_return_tuple_shifted_2026-12-24. One element
+        without a known type leaves the whole literal untyped: a partly typed
+        tuple would still read that member through the wrong representation.
+        """
+        if items.len() == 0:
+            return None
+        var elems: [HirType] = []
+        for raw_item in items:
+            val item: Expr = raw_item
+            val elem_opt: HirType? = self.tuple_element_hir_type_v1(item, stmts, bound_before, params, depth)
+            if val elem = elem_opt:
+                # `T` of a generic owner is not substituted at the call here.
+                if self.hir_collect_type_param_names(elem, []).len() > 0:
+                    return None
+                elems.push(elem)
+            else:
+                return None
+        Some(HirType(kind: HirTypeKind.Tuple(elems), span: span))
+
+    me tuple_element_hir_type_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of one element of a returned tuple literal, or nil.
+
+        Known: a nested literal of known elements, a name (see
+        tuple_ident_hir_type_v1), a cast, and what infer_simple_type_name_ast
+        names (literals, arithmetic on typed parameters, comparisons).
+        `stmts[0..bound_before)` are the bindings in scope: the body before the tail.
+        """
+        if depth > 4:
+            return None
+        match e.kind:
+            case ExprKind.TupleLit(items):
+                val nested_items: [Expr] = items
+                return self.tuple_literal_hir_type_v1(nested_items, stmts, bound_before, params, depth + 1, e.span)
+            case ExprKind.Ident(name):
+                return self.tuple_ident_hir_type_v1(name, stmts, bound_before, params, depth)
+            case ExprKind.Cast(_, target):
+                val target_type: Type = target
+                return tuple_known_hir_type_v1(self.lower_type(target_type))
+            case _: ()
+        if not self.tuple_operand_names_are_params_v1(e, stmts, bound_before, params):
+            return None
+        val simple_name: text = self.infer_simple_type_name_ast(e, params) ?? ""
+        val simple_kind: HirTypeKind = hir_type_kind_from_simple_name(simple_name)
+        match simple_kind:
+            case HirTypeKind.Unit: return None
+            case _: ()
+        Some(HirType(kind: simple_kind, span: e.span))
+
+    me tuple_ident_hir_type_v1(name: text, stmts: [Stmt], bound_before: i64, params: [Param], depth: i64) -> HirType?:
+        """Type of a name used as a tuple element, or nil.
+
+        The newest binding of `name` in `stmts[0..bound_before)` decides: its
+        annotation, else the type of its initializer. A destructuring binding
+        hides every name. With no binding the name is a typed parameter.
+        """
+        var found_binding = false
+        var found_type: HirType? = None
+        var si: i64 = 0
+        while si < bound_before:
+            match stmts[si].kind:
+                case StmtKind.Val(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
+                            val init_expr: Expr = init
+                            found_type = self.tuple_element_hir_type_v1(init_expr, stmts, si, params, depth + 1)
+                case StmtKind.Var(bound_name, bound_type, init):
+                    if bound_name == name or bound_name.starts_with("("):
+                        found_binding = true
+                        found_type = None
+                    if bound_name == name:
+                        val bound_type_opt: Type? = bound_type
+                        # An absent annotation can arrive as a present `Infer` type.
+                        var declared_is_absent = true
+                        if val declared_bound = bound_type_opt:
+                            val declared_type: HirType = self.lower_type(declared_bound)
+                            match declared_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _:
+                                    declared_is_absent = false
+                                    found_type = Some(declared_type)
+                        if declared_is_absent:
+                            val init_opt: Expr? = init
+                            if val init_e = init_opt:
+                                found_type = self.tuple_element_hir_type_v1(init_e, stmts, si, params, depth + 1)
+                case StmtKind.SharedVal(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case StmtKind.SharedVar(bound_name, _, _):
+                    if bound_name == name:
+                        found_binding = true
+                        found_type = None
+                case _: ()
+            si = si + 1
+        if not found_binding:
+            for raw_param in params:
+                val param: Param = raw_param
+                if param.name == name and param.has_type_:
+                    found_type = Some(self.lower_type(param.type_))
+        if val ident_type = found_type:
+            return tuple_known_hir_type_v1(ident_type)
+        None
+
+    me tuple_operand_names_are_params_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param]) -> bool:
+        """Whether every name in an operator expression is still the parameter.
+
+        infer_simple_type_name_ast reads a name as the parameter of that name;
+        a local binding of the same name would be given the parameter's type.
+        """
+        match e.kind:
+            case ExprKind.Ident(name):
+                var si: i64 = 0
+                while si < bound_before:
+                    match stmts[si].kind:
+                        case StmtKind.Val(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case StmtKind.Var(bound_name, _, _):
+                            if bound_name == name or bound_name.starts_with("("):
+                                return false
+                        case _: ()
+                    si = si + 1
+                true
+            case ExprKind.Unary(_, operand):
+                val operand_expr: Expr = operand
+                self.tuple_operand_names_are_params_v1(operand_expr, stmts, bound_before, params)
+            case ExprKind.Binary(_, left, right):
+                val left_expr: Expr = left
+                val right_expr: Expr = right
+                if not self.tuple_operand_names_are_params_v1(left_expr, stmts, bound_before, params):
+                    return false
+                self.tuple_operand_names_are_params_v1(right_expr, stmts, bound_before, params)
+            case _: true
+
     me declared_callable_type(fn_decl: ParserFunction, owner_symbol: SymbolId?) -> HirType?:
         # Generic callables keep the existing untyped-symbol behavior.
         if fn_decl.type_params.len() > 0:
@@ -609,10 +767,10 @@ impl HirLowering:
             # like the generic/import cases above and the sibling
             # `declared_surface_callable_type` below.
             if not raw_param.has_type_:
-                # Only publish the dynamic signature when the body proves an
-                # Any callback tail. Other undeclared signatures retain their
+                # Only publish the dynamic signature when the body proves a
+                # callback parameter. Other undeclared signatures retain their
                 # existing inference path.
-                if self.dynamic_callback_function_type(fn_decl).is_none():
+                if not self.fn_has_dynamic_callback_param_v1(fn_decl):
                     self.written_any_unsafe_depth = saved_written_any_depth
                     return None
                 val callback_type = self.dynamic_callback_param_type(fn_decl, raw_param)
@@ -1190,19 +1348,37 @@ impl HirLowering:
             return HirType(kind: HirTypeKind.Any, span: fn_decl.span)
         None
 
+    me fn_has_dynamic_callback_param_v1(fn_decl: ParserFunction) -> bool:
+        for raw_param in fn_decl.params:
+            val param: Param = raw_param
+            if not param.has_type_ and not param.has_default:
+                if self.dynamic_callback_param_type(fn_decl, param).is_some():
+                    return true
+        false
+
     me dynamic_callback_param_type(fn_decl: ParserFunction, param: Param) -> HirType?:
-        if param.has_type_ or param.has_default:
+        if self.ambient_bootstrap_enabled() or param.has_type_ or param.has_default:
             return None
-        if val callback_type = self.dynamic_callback_function_type(fn_decl):
-            if val tail_expr = hir_ast_expr_statement_payload_v1(fn_decl.body.stmts[0].kind):
-                match tail_expr.kind:
-                    case ExprKind.Call(callee, _):
-                        match callee.kind:
-                            case ExprKind.Ident(name):
-                                if name == param.name: return callback_type
-                            case _: ()
-                    case _: ()
-        None
+        for raw_param in fn_decl.params:
+            val other: Param = raw_param
+            if not other.has_type_ and other.has_default:
+                return None
+        if fn_decl.body.stmts.len() == 0:
+            return None
+        val scan: CallbackArityScanV1 = ast_scan_callback_param_arity_v1(fn_decl.body, param)
+        if not scan.found or scan.conflict:
+            return None
+        var argument_types: [HirType] = []
+        var arg_i = 0
+        while arg_i < scan.arity:
+            argument_types = argument_types.push(HirType(kind: HirTypeKind.Any, span: scan.span))
+            arg_i = arg_i + 1
+        HirType(
+            kind: HirTypeKind.Function(
+                argument_types,
+                HirType(kind: HirTypeKind.Any, span: scan.span),
+                []),
+            span: scan.span)
 
     me dynamic_callback_function_type(fn_decl: ParserFunction) -> HirType?:
         # A default-Any parameter used as a callee has a dynamic Any result.
@@ -1665,4 +1841,132 @@ pub fn hir_imported_bound_erases_builtin_v1(name: text, arg_count: i64, owner_de
         return false
     match name:
         case "Clone" | "Copy" | "Debug" | "Default" | "Drop" | "Eq" | "Ord": true
+        case _: false
+
+fn tuple_known_hir_type_v1(t: HirType) -> HirType?:
+    """`t` when it names a type a tuple member can be read with, else nil."""
+    match t.kind:
+        case HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Never | HirTypeKind.Nil | HirTypeKind.TypeParam(_, _):
+            return None
+        case HirTypeKind.Tuple(elements):
+            val members: [HirType] = elements
+            for raw_member in members:
+                val member: HirType = raw_member
+                if tuple_known_hir_type_v1(member).is_none():
+                    return None
+        case _: ()
+    Some(t)
+
+
+# The tail tuple of an untyped function is its only result when nothing in the
+# body can end the function earlier. Only shapes that are known to have no
+# `return` and no `?` count; every other shape is taken as an early exit, and
+# the function stays as it was (Any, W-RET-INFER-001).
+fn tail_tuple_block_stays_v1(stmts: [Stmt], depth: i64) -> bool:
+    if depth > 24:
+        return false
+    for raw_stmt in stmts:
+        val stmt: Stmt = raw_stmt
+        if not tail_tuple_stmt_stays_v1(stmt, depth):
+            return false
+    true
+
+fn tail_tuple_stmt_stays_v1(s: Stmt, depth: i64) -> bool:
+    if val expr = hir_ast_expr_statement_payload_v1(s.kind):
+        return tail_tuple_expr_stays_v1(expr, depth)
+    match s.kind:
+        case StmtKind.Val(_, _, init):
+            val init_expr: Expr = init
+            tail_tuple_expr_stays_v1(init_expr, depth)
+        case StmtKind.Var(_, _, init):
+            val init_opt: Expr? = init
+            if val init_e = init_opt:
+                return tail_tuple_expr_stays_v1(init_e, depth)
+            true
+        case StmtKind.Assign(target, _, value):
+            val target_expr: Expr = target
+            val value_expr: Expr = value
+            tail_tuple_expr_stays_v1(target_expr, depth) and tail_tuple_expr_stays_v1(value_expr, depth)
+        case StmtKind.For(_, iter, body):
+            val iter_expr: Expr = iter
+            val body_block: Block = body
+            tail_tuple_expr_stays_v1(iter_expr, depth) and tail_tuple_block_stays_v1(body_block.stmts, depth + 1)
+        case StmtKind.While(cond, body):
+            val cond_expr: Expr = cond
+            val body_block: Block = body
+            tail_tuple_expr_stays_v1(cond_expr, depth) and tail_tuple_block_stays_v1(body_block.stmts, depth + 1)
+        case _: false
+
+fn tail_tuple_exprs_stay_v1(items: [Expr], depth: i64) -> bool:
+    for raw_item in items:
+        val item: Expr = raw_item
+        if not tail_tuple_expr_stays_v1(item, depth):
+            return false
+    true
+
+fn tail_tuple_args_stay_v1(args: [CallArg], depth: i64) -> bool:
+    for raw_arg in args:
+        val arg: CallArg = raw_arg
+        if not tail_tuple_expr_stays_v1(arg.value, depth):
+            return false
+    true
+
+fn tail_tuple_expr_stays_v1(e: Expr, depth: i64) -> bool:
+    if depth > 24:
+        return false
+    match e.kind:
+        case ExprKind.IntLit(_): true
+        case ExprKind.FloatLit(_): true
+        case ExprKind.FloatLexeme(_): true
+        case ExprKind.BoolLit(_): true
+        case ExprKind.NilLit: true
+        case ExprKind.Ident(_): true
+        case ExprKind.StringLit(_, parts):
+            val parts_opt: [Interpolation]? = parts
+            if val held = parts_opt:
+                for raw_part in held:
+                    val part: Interpolation = raw_part
+                    if not tail_tuple_expr_stays_v1(part.expr, depth + 1):
+                        return false
+            true
+        case ExprKind.Binary(_, left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            tail_tuple_expr_stays_v1(left_expr, depth + 1) and tail_tuple_expr_stays_v1(right_expr, depth + 1)
+        case ExprKind.NullCoalesce(left, right):
+            val left_expr: Expr = left
+            val right_expr: Expr = right
+            tail_tuple_expr_stays_v1(left_expr, depth + 1) and tail_tuple_expr_stays_v1(right_expr, depth + 1)
+        case ExprKind.Unary(_, operand):
+            val operand_expr: Expr = operand
+            tail_tuple_expr_stays_v1(operand_expr, depth + 1)
+        case ExprKind.Cast(expr, _):
+            val cast_expr: Expr = expr
+            tail_tuple_expr_stays_v1(cast_expr, depth + 1)
+        case ExprKind.Field(base, _):
+            val base_expr: Expr = base
+            tail_tuple_expr_stays_v1(base_expr, depth + 1)
+        case ExprKind.Index(base, index):
+            val base_expr: Expr = base
+            val index_expr: Expr = index
+            tail_tuple_expr_stays_v1(base_expr, depth + 1) and tail_tuple_expr_stays_v1(index_expr, depth + 1)
+        case ExprKind.TupleLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
+        case ExprKind.ArrayLit(elements): tail_tuple_exprs_stay_v1(elements, depth + 1)
+        case ExprKind.Call(callee, args):
+            val callee_expr: Expr = callee
+            tail_tuple_expr_stays_v1(callee_expr, depth + 1) and tail_tuple_args_stay_v1(args, depth + 1)
+        case ExprKind.MethodCall(receiver, _, args):
+            val receiver_expr: Expr = receiver
+            tail_tuple_expr_stays_v1(receiver_expr, depth + 1) and tail_tuple_args_stay_v1(args, depth + 1)
+        # Every written `if` is an IfChain; an If comes from a desugared match or `?`.
+        case ExprKind.IfChain(arms, else_):
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                val then_block: Block = arm.then_
+                if not tail_tuple_expr_stays_v1(arm.cond, depth + 1) or not tail_tuple_block_stays_v1(then_block.stmts, depth + 1):
+                    return false
+            val else_opt: Block? = else_
+            if val else_b = else_opt:
+                return tail_tuple_block_stays_v1(else_b.stmts, depth + 1)
+            true
         case _: false

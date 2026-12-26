@@ -24,6 +24,62 @@ boxes it when it is stored in a list: `bl dns_create_question; bl rt_value_int_w
 Reading the element back gives the shifted pointer. A list that is returned the same
 way may be read wrongly too (see the related row).
 
+## 2026-12-26: callers in the same file are repaired, importers are not
+
+**The program of this row is still wrong.** `make_question` / `dns_create_question` is
+imported from another module, and an importer still reads the result as `Any`: integer
+members read by index are right, a text member prints an address, `f64` its raw bits, `bool`
+as `1`/`0`, the largest `u64` as `-1` (the same as on release, measured with two-module programs). Until the
+repair below exists, **write the return type** (`-> (text, i64)`).
+
+The cause is not the import: `tail_value_return_type_v1`
+(`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl`) gave a tuple tail no
+type, so the function was `Any` (W-RET-INFER-001) in its own file too. Now a caller in the
+same file gets the tuple type when both hold:
+
+- every element has a known type where the function is declared: a literal, a typed parameter,
+  a cast, arithmetic or a comparison on typed parameters, a top-level binding with an
+  annotation or such an initializer. A type that mentions a type parameter of the owner does
+  not count;
+- nothing in the body can end the function before the tail. Any `return`, `?` (also inside a
+  string), `match`, lambda, `loop` or other shape that the check does not read leaves the
+  function as it was.
+
+A function that returns a tuple with `return` keeps the error "untyped function returns a
+value". Typing it would let an importer compile and read garbage where release refuses.
+A generic function and a function with an untyped parameter never reach this inference.
+
+Owner decision 2026-12-26: a tuple with an element of unknown type stays `Any` with
+W-RET-INFER-001, not an error; 16 functions of `src/lib` would stop compiling. Those are
+`gen_text`, `gen_ascii`, `gen_alpha`, `gen_identifier`, `gen_list_int` (`nogc_sync_mut/fuzz.spl`),
+`parse_stomp_frame`, `parse_stomp_header_line` (`nogc_sync_mut/stomp/frame.spl`),
+`create_benchmark_suite` (three `benchmark/types.spl`), `derive_keys`, `derive_keys_hex`,
+`build_sni_extension_hex` (`nogc_sync_mut/tls/`), `yaml_null`, `json_parser_null`, `json_null`.
+
+### The real repair: the module surface has to carry the inferred type
+
+The importer builds the type from the surface record
+(`module_surface_callable_from_function`, `20.hir/hir_lowering/module_surface_declarations.spl`),
+which holds only a written return type. Once it carries an inferred one, an importer depends on
+the BODY of the function, so every decision that reuses something built from an importer has to
+change with that body. A draft that was never run did the surface part and was dropped for these gaps
+(paths under `src/compiler/`, `D/` = `80.driver/`; "lead" = found by a survey, not re-read):
+
+| Where | Gap |
+|---|---|
+| `D/cache/module_surface_skeleton_v1.spl:352-383` | builds a surface from source with blanked bodies; keeps bodies for five facts, an inferred tuple return would be the sixth. Without it importer and definition disagree. Needs a keep rule and new stored sidecars. |
+| `D/driver_aot_native_output.spl` `driver_native_source_interface_text` (file-worker planner, sources fingerprint) | signature text only; the draft kept the body of a function without an arrow that has a tuple in return position |
+| `20.hir/hir_lowering/module_surface_semantic_projection.spl` `_surface_function` | folds only a written return type into the semantic hashes used by `D/driver_hir_cache.spl`; the inferred type has to go in |
+| `D/cache/native_prelower_object_key.spl:173-179` (`SIMPLE_NATIVE_PRELOWER_CACHE=1`) | lead: the key skips bodies, first publish wins |
+| `app/cli/native_build_main.spl`, `app/buildrunner/unit_offload_cas_v1.spl:360` (`--offload-remote`) | lead: a unit is keyed on its own source without dependencies |
+| `D/driver_build/library_unit_iface_v1.spl` | lead: `pub(package) fn` is not taken as a header, its body misses the kept-body digest |
+| `D/driver_build/incremental.spl:1803`, `D/scv/build_invalidation.spl:339` | lead: signature-only digests, no production caller found |
+| `D/cache/package_index_route.spl:184`, `D/parse_result_provider_seam_v1.spl:254`, `D/libver/pack_plan.spl:285` | not traced to the end |
+
+Use one inference function over the parser tree for the lowering, the surface and the
+projection, so type and digest cannot disagree. A function with `return` can be typed again
+only together with that change.
+
 ## Until the compiler is right
 
 Write the return type of every function that returns a value.
@@ -88,3 +144,32 @@ git show 730b925063f:src/lib/nogc_async_mut/dns/types.spl > src/lib/nogc_async_m
 
 Then compile the test natively, run it, and restore the file. The row closes when the test
 passes that way in a native program (exit 0).
+
+## 2026-12-25: not specific to imports, cause is in HIR
+
+Measured on release a442374706c with the compiler sources on the seed (LLVM, C runtime,
+linux x86_64). The function may be in the same module:
+
+```
+fn mk(name: text, qtype: i64, qclass: i64):
+    (name, qtype, qclass)
+
+fn main():
+    val p = mk("d.e", 5, 6)
+    print "direct {p.0} {p.1} {p.2}"   # native: direct 94032615018513 5 6
+    var qs = []
+    qs.push(mk("a.b", 1, 2))
+    val q = qs[0]
+    print "{q.0} {q.1} {q.2}"          # native: the program dies (x86_64 same module); imported: 96644952270977 1 2
+```
+
+On x86_64 the shifted pointer can survive the round trip, so the symptom is an address
+for the text member and no crash. With `-> (text, i64, i64)` written, both forms are right.
+
+Cause: `tail_value_return_type_v1`
+(`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl:360`) gives a tuple
+tail no type, so the function is `Any` (W-RET-INFER-001). The callee returns the raw
+pointer; the caller reads `Any` from the symbol and takes the word for a tagged value.
+The repair belongs to HIR (`bare_tuple_return_elements_v1` has the inference for a bare
+`-> tuple` already; element types other than literals, typed parameters and arithmetic
+would still be `Any`). Not changed by lane fold-tuple, which had no access to 20.hir.

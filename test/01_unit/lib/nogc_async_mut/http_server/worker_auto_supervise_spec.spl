@@ -1,0 +1,130 @@
+# @cover src/lib/nogc_async_mut/http_server/server.spl
+# @cover src/lib/nogc_async_mut/http_server/types.spl
+# Bug: http_server_without_wait_or_supervise_restarts_no_worker_2026-12-26
+"""
+An async HTTP server started with default_server_config() (auto_supervise = true)
+automatically settles and replaces a worker that ended with a runtime error even
+when the caller calls neither wait() nor supervise(). stop() and cancel() cleanly
+stop and join the background supervisor thread and all restarted workers.
+"""
+
+use std.spec
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val AUTO_WAIT_MS: i64 = 5000
+
+fn auto_answer(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    val empty: [i64] = []
+    val zero = empty.len()
+    if request.path == "/app/index":
+        return default_response_data(200, "OK", "got {empty[zero + 3]}")
+    if request.path == "/app/div":
+        return default_response_data(200, "OK", "got {10 / zero}")
+    if request.path == "/app/panic":
+        panic("the handler gives up")
+    default_response_data(200, "OK", "fine")
+
+fn auto_connected(address: text) -> TcpStream:
+    val client = TcpStream.connect(address).unwrap()
+    client.set_read_timeout(AUTO_WAIT_MS)
+    client
+
+fn auto_ask(client: TcpStream, path: text) -> text:
+    val begun = current_time_ms()
+    if client.write_all("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".bytes()).is_err():
+        return "closed"
+    match client.read(4096):
+        Ok(bytes): if bytes.len() == 0: "closed" else: "answered"
+        Err(_): if current_time_ms() - begun < AUTO_WAIT_MS - 200: "closed" else: "waits"
+
+fn start_auto_server(workers: i64, max_conn: i64) -> HttpServer:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.worker_count = workers
+    config.max_connections = max_conn
+    config.drain_timeout_ms = 2000
+    config.locations = [LocationConfig(pattern: "/app", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: [])]
+    var registry = HandlerRegistry.new()
+    registry.register("app", auto_answer)
+    var server = HttpServer.new(config)
+    server.set_handler_registry(registry)
+    expect(server.start().is_ok()).to_equal(true)
+    server
+
+fn wait_until_answered(address: text) -> bool:
+    val limit = current_time_ms() + AUTO_WAIT_MS
+    while current_time_ms() < limit:
+        match TcpStream.connect(address):
+            Ok(client):
+                client.set_read_timeout(1000)
+                val res = auto_ask(client, "/app/fine")
+                client.close()
+                if res == "answered":
+                    return true
+            Err(_): pass
+        thread_sleep(25)
+    false
+
+describe "HttpServer automatic background supervision (without wait or supervise)":
+    it "restarts a crashed worker automatically without calling wait() or supervise()":
+        var server = start_auto_server(1, 100)
+        val address = server.config.listen_addr
+        expect(server.config.auto_supervise).to_equal(true)
+
+        val held = auto_connected(address)
+        expect(auto_ask(held, "/app/fine")).to_equal("answered")
+
+        # Crash the sole worker; never call wait() or supervise().
+        val faulty = auto_connected(address)
+        faulty.write_all("GET /app/panic HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+
+        # The failed worker's connections must be closed (never hang waiting).
+        expect(auto_ask(faulty, "/app/fine")).to_equal("closed")
+        expect(auto_ask(held, "/app/fine")).to_equal("closed")
+
+        # Background supervisor replaces the worker automatically.
+        expect(wait_until_answered(address)).to_equal(true)
+        expect(server.is_ready()).to_equal(true)
+        expect(server.sockets_left_open()).to_equal(0)
+
+        # stop() cleanly shuts down the background supervisor and the replacement worker.
+        server.stop()
+        expect(server.is_running()).to_equal(false)
+        expect(server.is_ready()).to_equal(false)
+        expect(TcpStream.connect(address).is_err()).to_equal(true)
+
+    it "keeps socket reports acknowledged in the background and cleanly stops after multiple faults":
+        var server = start_auto_server(1, 16)
+        val address = server.config.listen_addr
+
+        # Drive enough traffic to exceed the worker's unread report buffer if
+        # reports were not being read by the background supervisor.
+        for _ in 0..40:
+            val c = auto_connected(address)
+            expect(auto_ask(c, "/app/fine")).to_equal("answered")
+            c.close()
+
+        # Trigger two consecutive faults (index OOB, then div-by-zero) with no wait/supervise.
+        for fault in ["index", "div"]:
+            val faulty = auto_connected(address)
+            faulty.write_all("GET /app/{fault} HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+            expect(auto_ask(faulty, "/app/fine")).to_equal("closed")
+            expect(wait_until_answered(address)).to_equal(true)
+
+        expect(server.is_ready()).to_equal(true)
+        expect(server.sockets_left_open()).to_equal(0)
+
+        # cancel() and close() cleanly join the supervisor and release all resources.
+        val gen = server.generation()
+        expect(server.cancel(gen).is_ok()).to_equal(true)
+        expect(server.is_running()).to_equal(false)
+        expect(TcpStream.connect(address).is_err()).to_equal(true)
+        expect(server.close(gen).is_ok()).to_equal(true)
+        expect(server.is_closed()).to_equal(true)

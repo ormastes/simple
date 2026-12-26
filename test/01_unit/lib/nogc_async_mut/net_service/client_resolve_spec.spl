@@ -1,0 +1,106 @@
+"""
+## Purpose and audience
+Purpose: Prove which names the network client knows itself, whom it asks and which answers it believes.
+Audience: authors of clients on std.nogc_async_mut.net_service.client.
+**Plan:** doc/03_plan/os/services/network_in_library_plan_2026-12-23.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — one owner for network access.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.client_resolve.{
+    NetAnswer, net_is_ipv4, net_ipv4_number, net_ipv4_text, net_hosts_lookup, net_name_servers, net_name_valid, net_query_id, net_read_answer
+}
+use std.nogc_async_mut.dns.build.{dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.types.{
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_CLASS_IN,
+    dns_create_header, dns_create_question, dns_create_rr, dns_create_message
+}
+
+# An answer with id 700 to a question for `asked`.
+fn answer(asked: text, qtype: i64, rcode: i64, response: i64, addresses: [text]) -> [u8]:
+    var records = []
+    for address in addresses:
+        records.push(dns_create_rr(asked, DNS_TYPE_A, DNS_CLASS_IN, 60, address))
+    dns_serialize_wire_bytes(dns_create_message(
+        dns_create_header(700, response, 0, 1, 0, 1, 1, rcode, 1, records.len(), 0, 0),
+        [dns_create_question(asked, qtype, DNS_CLASS_IN)], records, [], []))
+
+fn verdict(data: [u8], id: i64, name: text) -> text:
+    match net_read_answer(data, id, name):
+        case NetAnswer.Addresses(list): list.join(",")
+        case NetAnswer.NoSuchName: "no such name"
+        case NetAnswer.Ignore: "ignore"
+        case NetAnswer.ServerFailed: "server failed"
+
+describe "net_read_answer":
+    it "takes the addresses of an answer to the open question, whatever the case of the letters":
+        val data = answer("a.example", DNS_TYPE_A, 0, 1, ["10.0.0.3", "10.0.0.30"])
+        expect(verdict(data, 700, "A.Example.")).to_equal("10.0.0.3,10.0.0.30")
+
+    it "ignores an answer with another id, to another question, or that is a question or damaged":
+        val data = answer("a.example", DNS_TYPE_A, 0, 1, ["10.0.0.3"])
+        expect(verdict(data, 701, "a.example")).to_equal("ignore")
+        expect(verdict(data, 700, "b.example")).to_equal("ignore")
+        expect(verdict(answer("a.example", DNS_TYPE_AAAA, 0, 1, ["10.0.0.3"]), 700, "a.example")).to_equal("ignore")
+        expect(verdict(answer("a.example", DNS_TYPE_A, 0, 0, ["10.0.0.3"]), 700, "a.example")).to_equal("ignore")
+        expect(verdict(data[0:9], 700, "a.example")).to_equal("ignore")
+        expect(verdict([], 700, "a.example")).to_equal("ignore")
+
+    it "tells a name without an address from a server that fails":
+        expect(verdict(answer("a.example", DNS_TYPE_A, 3, 1, []), 700, "a.example")).to_equal("no such name")
+        expect(verdict(answer("a.example", DNS_TYPE_A, 0, 1, []), 700, "a.example")).to_equal("no such name")
+        expect(verdict(answer("a.example", DNS_TYPE_A, 2, 1, []), 700, "a.example")).to_equal("server failed")
+
+    it "skips IPv6 records and takes at most 16 addresses":
+        # The builder copies the 16 bytes of an IPv6 address as they are.
+        val v6 = dns_create_rr("a.example", DNS_TYPE_AAAA, DNS_CLASS_IN, 60, "0123456789abcdef")
+        val v4 = dns_create_rr("a.example", DNS_TYPE_A, DNS_CLASS_IN, 60, "10.0.0.3")
+        val asked = dns_create_question("a.example", DNS_TYPE_A, DNS_CLASS_IN)
+        val both = dns_serialize_wire_bytes(dns_create_message(
+            dns_create_header(700, 1, 0, 1, 0, 1, 1, 0, 1, 2, 0, 0), [asked], [v6, v4], [], []))
+        expect(verdict(both, 700, "a.example")).to_equal("10.0.0.3")
+        val only6 = dns_serialize_wire_bytes(dns_create_message(
+            dns_create_header(700, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0), [asked], [v6], [], []))
+        expect(verdict(only6, 700, "a.example")).to_equal("no such name")
+        var many: [text] = []
+        while many.len() < 40: many.push("10.0.1.{many.len()}")
+        expect(verdict(answer("a.example", DNS_TYPE_A, 0, 1, many), 700, "a.example").split(",").len()).to_equal(16)
+
+    it "ends on a name that points at itself":
+        # Header with id 700, one question whose name is a pointer to offset 12.
+        val looped: [u8] = [2u8, 188u8, 129u8, 128u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 12u8, 0u8, 1u8, 0u8, 1u8]
+        expect(verdict(looped, 700, "a.example")).to_equal("ignore")
+
+describe "names the client knows itself":
+    it "reads a hosts file with tabs, comments, several names and IPv6 lines":
+        val hosts = "127.0.0.1\tlocalhost\n::1 localhost ip6\n10.0.0.3   box  Box.Lan # old: 10.0.0.4 box2\n#10.0.0.5 off\n10.0.0.6 box\n"
+        expect(net_hosts_lookup(hosts, "localhost")).to_equal(["127.0.0.1"])
+        expect(net_hosts_lookup(hosts, "box.lan")).to_equal(["10.0.0.3"])
+        expect(net_hosts_lookup(hosts, "BOX")).to_equal(["10.0.0.3", "10.0.0.6"])
+        expect(net_hosts_lookup(hosts, "box2").len()).to_equal(0)
+        expect(net_hosts_lookup(hosts, "off").len()).to_equal(0)
+
+    it "asks only the configured name servers":
+        expect(net_name_servers("# x\nnameserver 127.0.0.53\nnameserver\t10.0.0.1\nnameserver ::1\noptions edns0\n"))
+            .to_equal(["127.0.0.53:53", "10.0.0.1:53"])
+        expect(net_name_servers("").len()).to_equal(0)
+
+    it "tells an address from a name":
+        expect(net_is_ipv4("10.0.0.255")).to_equal(true)
+        for name in ["10.0.0.256", "10.0.0", "10.0.0.1.2", "a.b.c.d", "", "10..0.1", "1000.0.0.1", "-1.0.0.1"]:
+            expect(net_is_ipv4(name)).to_equal(false)
+        expect(net_name_valid("a..b")).to_equal(false)
+
+    it "keeps an address as a number and shows the same address again":
+        for address in ["0.0.0.0", "127.0.0.1", "192.168.10.255", "255.255.255.255"]:
+            expect(net_ipv4_text(net_ipv4_number(address))).to_equal(address)
+        expect(net_ipv4_number("10.0.2.2")).to_equal(167772674)
+        expect(net_ipv4_number("10.0.2")).to_equal(-1)
+
+    it "asks with ids that do not repeat in order":
+        var same = 0
+        var i = 0
+        while i < 50:
+            if net_query_id() == net_query_id(): same = same + 1
+            i = i + 1
+        expect(same < 5).to_equal(true)

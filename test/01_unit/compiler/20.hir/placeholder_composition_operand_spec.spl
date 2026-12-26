@@ -1,0 +1,81 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Regression + prevention spec for
+# placeholder_val_refused_as_operand_of_composition_2026-12-24:
+# `val f = _1 + 1` followed by `f >> dbl` or `f << dbl` arrives in HIR lowering
+# as HirBinOp.Shr / HirBinOp.Shl because the flat parser uses those tokens for
+# both shifts and function composition. Composition with functions/lambdas must
+# be accepted while shifts mixing a placeholder or lambda with non-function
+# operands (and arithmetic/comparison operands) remain refused.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """fn dbl(x: i64) -> i64: x * 2
+fn inc(x: i64) -> i64: x + 1
+fn take_fn(g: fn(i64) -> i64) -> fn(i64) -> i64: g
+struct Box:
+    n: i64
+"""
+
+fn errors_of(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+fn main_errors(name: text, lines: [text]) -> text:
+    errors_of(name, "fn main():\n    " + lines.join("\n    ") + "\n")
+
+val PLACEHOLDER_CODE = "E-HIR-PLACEHOLDER-002"
+val LAMBDA_CODE = "E-HIR-LAMBDA-001"
+
+describe "placeholder and lambda composition operands with >> and <<":
+    it "REPRO: accepts placeholder val composed forward or backward with a function":
+        val fwd = main_errors("ph_comp_fwd", ["val f = _1 + 1", "val h = f >> dbl", "print h(3)"])
+        expect(fwd).to_equal("")
+
+        val bwd = main_errors("ph_comp_bwd", ["val f = _1 + 1", "val h = f << dbl", "print h(3)"])
+        expect(bwd).to_equal("")
+
+    it "accepts function on the left, chained compositions, and lambda compositions":
+        val lines = [
+            "val f = _1 + 1",
+            "val g = _1 * 3",
+            "val a = dbl >> f",
+            "val b = dbl << f",
+            "val c = f >> g",
+            "val d = f << g",
+            "val e = f >> (\\x: x * 2)",
+            "val k = (f >> dbl) >> inc",
+            "val m = (\\x: x + 1) >> dbl",
+            "print \"\{a(2)\} \{b(2)\} \{c(2)\} \{d(2)\} \{e(2)\} \{k(2)\} \{m(2)\}\""
+        ]
+        expect(main_errors("ph_comp_forms", lines)).to_equal("")
+
+        val param_fn = errors_of("ph_comp_param", "fn wrap(g: fn(i64) -> i64):\n    val f = _1 + 1\n    val h = f >> g\n    print h(1)\n")
+        expect(param_fn).to_equal("")
+
+    it "still refuses bit shifts that mix a placeholder or lambda with non-function values":
+        expect(main_errors("ph_shr_lit", ["val f = _1 + 1", "val r = f >> 1", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shl_lit", ["val f = _1 + 1", "val r = 1 << f", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shl_right_lit", ["val f = _1 + 1", "val r = f << 2", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shr_local_int", ["val f = _1 + 1", "val n = 2", "val r = f >> n", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shl_typed_int", ["val f = _1 + 1", "val n: i64 = 2", "val r = n << f", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shr_expr", ["val f = _1 + 1", "val r = f >> (1 + 2)", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shr_bool", ["val f = _1 + 1", "val r = f >> true", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_shr_struct", ["val f = _1 + 1", "val b = Box(n: 1)", "val r = f >> b", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("lam_shr_lit", ["val f = \\x: x + 1", "val r = f >> 1", "print r"])).to_contain(LAMBDA_CODE)
+
+    it "still refuses placeholder values in real arithmetic and ordered comparisons":
+        expect(main_errors("ph_add", ["val f = _1 + 1", "val r = f + 1", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_mul", ["val f = _1 + 1", "val r = f * dbl", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_lt", ["val f = _1 + 1", "val r = f < dbl", "print r"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_bitor", ["val f = _1 + 1", "val r = f | 1", "print r"])).to_contain(PLACEHOLDER_CODE)

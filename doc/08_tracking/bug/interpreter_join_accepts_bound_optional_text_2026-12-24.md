@@ -1,6 +1,6 @@
 # Interpreter: join accepts a text? parameter or field that holds a plain text
 
-**Status:** open (P3)
+**Status:** fixed 2026-12-26 (P3) — `join` in the HIR interpreter now rejects non-empty arrays containing any declared optional element (`text?` param, struct/class field, local, `[text?]`) with `"join needs text elements"`, while preserving untested `[text]` accessors (decision 21 rule 3).
 
 Decision 39: an element of a declared type `T?` is not a text, so a `join` over it stops.
 

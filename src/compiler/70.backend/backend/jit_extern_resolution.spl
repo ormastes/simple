@@ -20,10 +20,14 @@
 # name, and there is no name table here to drift from the seed's: the set of
 # runtime symbols that link natively is whatever the provider registers.
 # Bug: doc/08_tracking/bug/pure_simple_jit_provider_registers_no_runtime_symbols_2026-11-13.md
-use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_text}
-use compiler.mir.mir_types.{MirConstValue, MirTypeKind}
-use compiler.mir.mir_instructions.{MirModule, MirInstKind, MirOperandKind}
+use compiler.mir.mir_instruction_support.{
+    MirCallOrigin, mir_call_origin_text, BlockId, MirBinOp, MirOperand, MirOperandKind,
+    MirTerminator}
+use compiler.mir.mir_types.{
+    MirConstValue, MirTypeKind, MirType, MirSignature, LocalId, LocalKind, MirLocal}
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst, MirInstKind}
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted, mir_module_statics_sorted}
+use compiler.hir.hir_types.{SymbolId}
 
 # The native provider currently exposes one fixed entry-call ABI:
 # no arguments and one signed i64 result. Validate the actual declared
@@ -151,3 +155,302 @@ pub fn jit_refused_import_errors(module: MirModule, refused: [text]) -> [text]:
         else:
             errors = errors.push("E-JIT-LOWERING-IMPORT-UNBOUND: {name} (module {module.name}): the lowering imports it and the Cranelift JIT provider's runtime symbol table has no such symbol with this exact signature")
     errors
+
+fn _jit_collect_defined_functions(modules: [MirModule]) -> Dict<text, bool>:
+    var defined: Dict<text, bool> = {}
+    for module in modules:
+        for func in mir_module_functions_sorted(module):
+            defined[func.name] = true
+    defined
+
+fn _jit_collect_defined_statics(modules: [MirModule]) -> Dict<text, bool>:
+    var defined: Dict<text, bool> = {}
+    for module in modules:
+        for static_ in mir_module_statics_sorted(module):
+            if not static_.is_external:
+                defined[static_.name] = true
+    defined
+
+pub fn jit_modules_extern_errors(modules: [MirModule]) -> [text]:
+    """Refusals across a multi-module JIT closure.
+
+    A `Source` callee resolves when ANY module in `modules` defines it, and an
+    external static resolves when ANY module in `modules` defines its backing
+    storage. Unknown origins, undefined `Source` callees, and unbound extern
+    statics remain refused by name before codegen."""
+    if modules.len() == 1:
+        return jit_module_extern_errors(modules[0])
+    val defined = _jit_collect_defined_functions(modules)
+    val defined_statics = _jit_collect_defined_statics(modules)
+    var errors: [text] = []
+    var seen: Dict<text, bool> = {}
+    for module in modules:
+        for func in mir_module_functions_sorted(module):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case Call(_, callee, _):
+                            match callee.kind:
+                                case Const(value, _):
+                                    match value:
+                                        case Str(name):
+                                            val site = "{module.name}:{mir_call_origin_text(callee.call_origin)}:{name}"
+                                            if not seen.has(site):
+                                                seen[site] = true
+                                                val refusal = jit_callee_refusal(
+                                                    jit_classify_callee(callee.call_origin, name, defined), name, func.name)
+                                                if refusal != "":
+                                                    errors = errors.push(refusal)
+                                        case _: pass
+                                case _: pass
+                        case _: pass
+        for static_ in mir_module_statics_sorted(module):
+            if static_.is_external and not defined_statics.has(static_.name):
+                errors = errors.push("E-JIT-EXTERN-STATIC-UNBOUND: {static_.name} (module {module.name}): an imported static has no provider in the JIT module closure")
+    errors
+
+pub fn jit_modules_callee_names(modules: [MirModule], origin: MirCallOrigin) -> Dict<text, bool>:
+    """Union of named callees with `origin` across all modules in `modules`."""
+    var names: Dict<text, bool> = {}
+    for module in modules:
+        val mod_names = jit_callee_names(module, origin)
+        for name in mod_names.keys():
+            names[name] = true
+    names
+
+pub fn jit_modules_refused_import_errors(modules: [MirModule], refused: [text]) -> [text]:
+    """Named errors for refused imports across a multi-module JIT closure."""
+    val runtime = jit_modules_callee_names(modules, MirCallOrigin.Runtime)
+    val foreign = jit_modules_callee_names(modules, MirCallOrigin.Foreign)
+    val label = if modules.len() > 0: modules[modules.len() - 1].name else: "<empty>"
+    var errors: [text] = []
+    for name in refused:
+        if runtime.has(name):
+            errors = errors.push(jit_callee_refusal(JitCalleeResolution.RuntimeUnbound, name, "module {label}"))
+        elif foreign.has(name):
+            errors = errors.push("E-JIT-FOREIGN-EXTERN-UNBOUND: {name} (module {label}): no process symbol, or a runtime-table symbol whose RuntimeFuncSpec signature differs")
+        else:
+            errors = errors.push("E-JIT-LOWERING-IMPORT-UNBOUND: {name} (module {label}): the lowering imports it and the Cranelift JIT provider's runtime symbol table has no such symbol with this exact signature")
+    errors
+
+# Matches Rust seed exec_core.rs:1235 (`var_os("SIMPLE_JIT_SPEC_ENTRY").is_some_and(|v| v != "0")`).
+# reason: raw env var value from sosix_env_get_nullable
+@allow(primitive_api)
+pub fn jit_spec_entry_requested_v1(raw_env: text?) -> bool:
+    match raw_env:
+        case Some(value): value != "0"
+        case None: false
+
+# Validates that a strict JIT closure lowered every unique source module.
+# reason: source_module_names carries plain module-key text from CompileContext
+@allow(primitive_api)
+pub fn strict_jit_module_closure_error_v1(modules: [MirModule], source_module_names: [text]) -> text:
+    if source_module_names.len() == 0 or modules.len() == 0:
+        return "strict JIT requires at least one source and MIR module"
+    var seen: Dict<text, bool> = {}
+    var unique_sources = 0
+    for name in source_module_names:
+        if name != "" and not seen.has(name):
+            seen[name] = true
+            unique_sources = unique_sources + 1
+    if modules.len() < unique_sources:
+        return "strict JIT requires every source module to lower to MIR ({modules.len()} lowered of {unique_sources} sources)"
+    ""
+
+fn _jit_next_symbol_id(module: MirModule) -> SymbolId:
+    var max_id: i64 = 0
+    for sym in module.functions.keys():
+        if sym.id > max_id:
+            max_id = sym.id
+    for sym in module.statics.keys():
+        if sym.id > max_id:
+            max_id = sym.id
+    for sym in module.constants.keys():
+        if sym.id > max_id:
+            max_id = sym.id
+    for sym in module.types.keys():
+        if sym.id > max_id:
+            max_id = sym.id
+    SymbolId(id: max_id + 1)
+
+fn _jit_fresh_spec_body_name(module: MirModule) -> text:
+    var used: Dict<text, bool> = {}
+    for func in mir_module_functions_sorted(module):
+        used[func.name] = true
+    val base = "__simple_spec_entry_body"
+    if not used.has(base):
+        return base
+    var suffix: i64 = 1
+    while used.has("{base}_{suffix}"):
+        suffix = suffix + 1
+    "{base}_{suffix}"
+
+fn _jit_rename_function(func: MirFunction, new_name: text) -> MirFunction:
+    # Explicit field copy: spread fails cross-module on MirFunction.
+    MirFunction(
+        symbol: func.symbol,
+        name: new_name,
+        signature: func.signature,
+        locals: func.locals,
+        blocks: func.blocks,
+        entry_block: func.entry_block,
+        span: func.span,
+        generic_params: func.generic_params,
+        is_generic_template: func.is_generic_template,
+        specialization_of: func.specialization_of,
+        type_bindings: func.type_bindings,
+        layout_phase: func.layout_phase,
+        is_kernel: func.is_kernel,
+        gpu_target: func.gpu_target,
+        gpu_backend_order: func.gpu_backend_order,
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: func.has_fast_math,
+        unroll_factor: func.unroll_factor,
+        pipeline_ii: func.pipeline_ii,
+        memory_banks: func.memory_banks,
+        is_naked: func.is_naked,
+        is_inline: func.is_inline,
+        section: func.section,
+        align: func.align,
+        is_global: func.is_global,
+        is_comdat: func.is_comdat,
+        simd_req_level: func.simd_req_level,
+        simd_req_backend: func.simd_req_backend,
+        simd_disabled: func.simd_disabled,
+        enum_matches: func.enum_matches,
+        nogc_strict: func.nogc_strict,
+        short_call_contracts: func.short_call_contracts,
+        xray_mode: func.xray_mode,
+        cold: func.cold,
+        simd_enable: func.simd_enable,
+        simd_prefer_scalable: func.simd_prefer_scalable
+    )
+
+# Pure-Simple counterpart to Rust seed's synthesize_spec_main + finish_jit_spec_entry
+# exit status contract (exec_core.rs:2072, 2402).
+#
+# module_assembly.spl wraps top-level executable spec statements into a synthetic
+# 0-arg Unit-returning `main`. When SIMPLE_JIT_SPEC_ENTRY=1 is active, rename
+# that body and synthesize an i64-returning `main` that executes the body and
+# returns 1 if `rt_bdd_failed_total() > 0` else 0. Explicit `fn main() -> i64`,
+# parameterized/variadic `main`, missing `main`, and duplicate `main` are left
+# unchanged so `jit_i64_entry_error` remains fail-closed.
+pub fn jit_synthesize_spec_main_v1(module: MirModule) -> (MirModule, bool):
+    var main_count = 0
+    var main_sym = SymbolId(id: -1)
+    for sym in module.functions.keys():
+        val func = module.functions[sym]
+        if func.name == "main":
+            main_count = main_count + 1
+            main_sym = sym
+    if main_count != 1:
+        return (module, false)
+    val orig_main = module.functions[main_sym]
+    if orig_main.signature.params.len() != 0 or orig_main.signature.is_variadic:
+        return (module, false)
+    if orig_main.signature.return_type.kind != MirTypeKind.Unit:
+        return (module, false)
+
+    val body_name = _jit_fresh_spec_body_name(module)
+    val renamed_body = _jit_rename_function(orig_main, body_name)
+    val wrapper_sym = _jit_next_symbol_id(module)
+
+    val unit_sig = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false, params_known: true)
+    val i64_sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false, params_known: true)
+    val body_callee = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(body_name), MirType(kind: MirTypeKind.FuncPtr(unit_sig))),
+        call_origin: MirCallOrigin.Source)
+    val failed_callee = MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str("rt_bdd_failed_total"), MirType(kind: MirTypeKind.FuncPtr(i64_sig))),
+        call_origin: MirCallOrigin.Runtime)
+
+    val failed_local = LocalId(id: 0)
+    val zero_local = LocalId(id: 1)
+    val has_fail_local = LocalId(id: 2)
+    val ret_fail_local = LocalId(id: 3)
+    val ret_ok_local = LocalId(id: 4)
+
+    val entry_block = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [
+            MirInst(kind: MirInstKind.Call(None, body_callee, []), span: Some(orig_main.span)),
+            MirInst(kind: MirInstKind.Call(Some(failed_local), failed_callee, []), span: Some(orig_main.span)),
+            MirInst(kind: MirInstKind.Const(zero_local, MirConstValue.Int(0), MirType.i64()), span: Some(orig_main.span)),
+            MirInst(kind: MirInstKind.BinOp(
+                has_fail_local, MirBinOp.Gt,
+                MirOperand(kind: MirOperandKind.Copy(failed_local)),
+                MirOperand(kind: MirOperandKind.Copy(zero_local))), span: Some(orig_main.span))
+        ],
+        terminator: MirTerminator.If(
+            MirOperand(kind: MirOperandKind.Copy(has_fail_local)),
+            BlockId(id: 1),
+            BlockId(id: 2))
+    )
+    val fail_block = MirBlock(
+        id: BlockId(id: 1),
+        label: Some("spec_fail"),
+        instructions: [
+            MirInst(kind: MirInstKind.Const(ret_fail_local, MirConstValue.Int(1), MirType.i64()), span: Some(orig_main.span))
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(ret_fail_local))))
+    )
+    val pass_block = MirBlock(
+        id: BlockId(id: 2),
+        label: Some("spec_pass"),
+        instructions: [
+            MirInst(kind: MirInstKind.Const(ret_ok_local, MirConstValue.Int(0), MirType.i64()), span: Some(orig_main.span))
+        ],
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(ret_ok_local))))
+    )
+
+    val wrapper_locals: [MirLocal] = [
+        MirLocal(id: failed_local, name: Some("__spec_failed"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: zero_local, name: Some("__spec_zero"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: has_fail_local, name: Some("__spec_has_fail"), type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: ret_fail_local, name: Some("__spec_ret_fail"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: ret_ok_local, name: Some("__spec_ret_ok"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+    ]
+
+    val wrapper_main = MirFunction(
+        symbol: wrapper_sym,
+        name: "main",
+        signature: i64_sig,
+        locals: wrapper_locals,
+        blocks: [entry_block, fail_block, pass_block],
+        entry_block: BlockId(id: 0),
+        span: orig_main.span,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+    var functions = module.functions
+    functions[main_sym] = renamed_body
+    functions[wrapper_sym] = wrapper_main
+    val updated = MirModule(
+        name: module.name,
+        functions: functions,
+        statics: module.statics,
+        constants: module.constants,
+        types: module.types,
+        external_layout_traces: module.external_layout_traces,
+        collection_plan_explanations: module.collection_plan_explanations,
+        enum_semantic_declarations: module.enum_semantic_declarations,
+        attr_sites: module.attr_sites,
+        initializer_plan_v1: module.initializer_plan_v1,
+        xray_ring_wrap: module.xray_ring_wrap
+    )
+    (updated, true)

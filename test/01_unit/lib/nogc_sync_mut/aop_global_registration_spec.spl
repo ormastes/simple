@@ -1,0 +1,66 @@
+# Registration through the module functions: what register_aspect and
+# register_around_advice add must reach the shared registry and the shared
+# weaver, and must not undo the seal.
+
+use std.spec.*
+use std.nogc_sync_mut.src.aop.{
+    Aspect, Advice, AdviceKind, AroundAdvice, Pointcut, JoinPoint, AdviceContext,
+    get_registry, get_weaver, init_aop, register_aspect, register_around_advice,
+    wrap_call, aop_clear_denials, aop_denial_count
+}
+use std.nogc_sync_mut.src.config.{AopConfig}
+
+fn target() -> i64:
+    99
+
+fn allow(ctx: AdviceContext) -> Result<(), text>:
+    Ok(())
+
+fn proceeding(ctx: AdviceContext, proceed: fn() -> Result<(), text>) -> Result<(), text>:
+    proceed()
+
+fn withholding(ctx: AdviceContext, proceed: fn() -> Result<(), text>) -> Result<(), text>:
+    Ok(())
+
+fn around(name: text, op: text, handler: fn(AdviceContext, fn() -> Result<(), text>) -> Result<(), text>) -> AroundAdvice:
+    AroundAdvice(name: name, pointcut: Pointcut(kind: JoinPoint.FunctionCall(name: op), pattern: Some(op)), priority: 10, enabled: true, handler: handler)
+
+fn plain(name: text) -> Aspect:
+    Aspect(name: name, pointcut: Pointcut(kind: JoinPoint.FunctionCall(name: "other"), pattern: Some("other")), advice: Advice(kind: AdviceKind.Before, handler: allow), enabled: true, priority: 10)
+
+describe "AOP registration through the module functions":
+    # First: it counts from an empty registry, and the later examples use the sealed one.
+    it "keeps the seal that init_aop sets":
+        init_aop(AopConfig.default())
+        expect(get_registry().sealed).to_equal(true)
+        register_aspect(plain("sealed_one"))
+        register_around_advice(around("sealed_two", "op_sealed", proceeding))
+        var reg = get_registry()
+        expect(reg.sealed).to_equal(true)
+        reg.unregister_unsafe("sealed_one")
+        reg.disable_unsafe()
+        expect(reg.enabled).to_equal(true)
+        expect(reg.aspects.len()).to_equal(1)
+        expect(get_weaver().registry.sealed).to_equal(true)
+
+    it "adds an aspect to the shared registry and the shared weaver":
+        val before = get_registry().aspects.len()
+        val woven = get_weaver().registry.aspects.len()
+        register_aspect(plain("one"))
+        register_aspect(plain("two"))
+        expect(get_registry().aspects.len()).to_equal(before + 2)
+        expect(get_weaver().registry.aspects.len()).to_equal(woven + 2)
+
+    it "adds around advice to the shared registry and the shared weaver":
+        val before = get_registry().around_advices.len()
+        val woven = get_weaver().registry.around_advices.len()
+        register_around_advice(around("pass", "op_pass", proceeding))
+        expect(get_registry().around_advices.len()).to_equal(before + 1)
+        expect(get_weaver().registry.around_advices.len()).to_equal(woven + 1)
+
+    it "runs the registered advice in wrap_call":
+        aop_clear_denials()
+        register_around_advice(around("stop", "op_stop", withholding))
+        expect(wrap_call("op_stop", target).is_err()).to_equal(true)
+        expect(aop_denial_count()).to_equal(1)
+        expect(wrap_call("op_free", target).unwrap()).to_equal(99)

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Builds a small program again and again in a copy of the C runtime sources and changes
+# files that the seed includes but does not name in its list.
+#   seed_runtime_cache_headers_test.shs <seed> <file below src>...
+# Prints "warm kept", then for each file "<file> rebuilt" or "<file> reused", then "restored same".
+set -eu
+seed=$1; shift
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/seed-cache.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+abi=src/compiler/70.backend/backend_plugin/abi
+mkdir -p "$work/$abi"
+cp -R "$root/src/runtime" "$work/src/"
+cp "$root/$abi"/*.h "$work/$abi/"
+printf 'fn main():\n    print "hello"\n' > "$work/hello.spl"
+cd "$work"
+build() {
+    rm -f hello
+    SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_LIB="$root/src" "$seed" compile hello.spl --native -o hello > log 2>&1 ||
+        { tail -5 log; echo "ERROR the build failed"; exit 2; }
+    [ "$(./hello)" = hello ] || { echo "ERROR the program is wrong"; exit 2; }
+    key=$(cat build/simple-core/*.fingerprint)
+    time=$(stat -c %y build/simple-core/*.a)
+    [ -n "$key" ] || { echo "ERROR no key"; exit 2; }
+}
+build; first=$key; before=$time
+build; [ "$key$time" = "$first$before" ] && echo "warm kept" || echo "warm rebuilt"
+for file in "$@"; do
+    cp "src/$file" saved
+    printf '\n/* changed */\n' >> "src/$file"
+    build
+    [ "$key" != "$first" ] && [ "$time" != "$before" ] && echo "$file rebuilt" || echo "$file reused"
+    before=$time
+    cp saved "src/$file"
+done
+build
+[ "$key" = "$first" ] && echo "restored same" || echo "restored differs"

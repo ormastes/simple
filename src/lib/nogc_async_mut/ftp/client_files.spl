@@ -10,6 +10,9 @@ use std.nogc_sync_mut.io.file.{FileHandle}
 use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_rename, secure_temp_dir}
 
 val _CHUNK_BYTES: i64 = 65536
+# Safe default upper bound on a whole-file download when the caller specifies
+# none, so an unbounded server response without SIZE cannot fill the local disk.
+pub val FTP_DEFAULT_MAX_DOWNLOAD_BYTES: i64 = 1073741824
 
 # The caller wants out: drop the connection instead of waiting for a server.
 fn _is_cancelled(client: FtpClient) -> bool:
@@ -23,18 +26,26 @@ fn _parent(path: text) -> text:
     val slash = path.last_index_of("/")
     if slash < 0: "." elif slash == 0: "/" else: path.substring(0, slash)
 
-fn _receive(client: FtpClient, file: FileHandle) -> Result<i64, FsError>:
+fn _receive(client: FtpClient, file: FileHandle, max_bytes: i64) -> Result<i64, FsError>:
     var total = 0
     var more = true
     while more:
+        val remaining = max_bytes - total
+        val want = if remaining < _CHUNK_BYTES: remaining + 1 else: _CHUNK_BYTES
         # The chunk is used inside the arm: compiled code copies a [u8] that is
         # the value of a `match`, and the copy would be freed instead of it.
-        match client.retrieve_read(_CHUNK_BYTES):
+        match client.retrieve_read(want):
             case Err(error): return Err(if _is_cancelled(client): FsError.Interrupted else: error)
             case Ok(part):
                 more = part.len() > 0
                 if more:
+                    if part.len() > remaining:
+                        ftp_release_chunk(part)
+                        client.retrieve_abort()
+                        client.control.detail = "download exceeds limit of {max_bytes} bytes"
+                        return Err(FsError.TooLarge)
                     if file.write_all(part).is_err():
+                        ftp_release_chunk(part)
                         client.retrieve_abort()
                         return Err(FsError.NoSpace)
                     total = total + part.len()
@@ -52,10 +63,27 @@ fn _publish(staged: text, local_path: text, replace: bool) -> Result<(), FsError
 
 pub fn ftp_download_file(client: FtpClient, remote_path: text, local_path: text, replace: bool) -> Result<i64, FsError>:
     """Download into a private directory next to `local_path` and rename when
-    the server confirmed the whole file. A failed download leaves nothing
-    behind and does not touch an existing file; only a killed process leaves
-    its `.ftp-part-*` directory. Returns the bytes received."""
+    the server confirmed the whole file. Enforces FTP_DEFAULT_MAX_DOWNLOAD_BYTES
+    as a safe default upper bound; use ftp_download_file_limited to choose a
+    different byte limit. A failed download leaves nothing behind and does not
+    touch an existing file; only a killed process leaves its `.ftp-part-*`
+    directory. Returns the bytes received."""
+    ftp_download_file_limited(client, remote_path, local_path, replace, FTP_DEFAULT_MAX_DOWNLOAD_BYTES)
+
+pub fn ftp_download_file_limited(client: FtpClient, remote_path: text, local_path: text, replace: bool, max_bytes: i64) -> Result<i64, FsError>:
+    """Like ftp_download_file, bounded to at most `max_bytes` bytes even when
+    the server reports no SIZE. Fails with FsError.InvalidArg if `max_bytes < 0`
+    and FsError.TooLarge if the remote file announces or sends more than
+    `max_bytes` bytes, removing the temporary directory and leaving `local_path`
+    untouched."""
+    if max_bytes < 0:
+        client.control.detail = "download byte limit must not be negative"
+        return Err(FsError.InvalidArg)
     client.retrieve_open(remote_path, 0)?
+    if client._expected_bytes > max_bytes:
+        client.retrieve_abort()
+        client.control.detail = "download exceeds limit of {max_bytes} bytes"
+        return Err(FsError.TooLarge)
     val folder = match secure_temp_dir(_parent(local_path), ".ftp-part-"):
         case Ok(made): made
         case Err(_):
@@ -66,7 +94,7 @@ pub fn ftp_download_file(client: FtpClient, remote_path: text, local_path: text,
         case Err(_): Err(FsError.Permission)
         case Ok(opened):
             var file = opened
-            val received = _receive(client, file)
+            val received = _receive(client, file, max_bytes)
             val closed = file.close()
             match received:
                 case Err(error): Err(error)

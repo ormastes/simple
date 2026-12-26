@@ -386,7 +386,7 @@ single_lane() {
             for (s in c) if (!(s in r)) printf "%s\tc-only\n", s
             for (s in r) if (!(s in c)) printf "%s\trust-only\n", s
         }
-    ' "$sl_dir/c_syms.txt" "$sl_dir/rust_syms.txt" | sort
+    ' "$sl_dir/c_syms.txt" "$sl_dir/rust_syms.txt" | LC_ALL=C sort
 }
 
 # Designed C-only allowlist: "<symbol>\t<reason>". Exact names only.
@@ -514,7 +514,7 @@ apply_allowlist() {
         { if (($1 in allow) && $2 == "c-only") { seen[$1] = 1; next } print }
         END { for (a in allow) if (!(a in seen)) print a > "/dev/stderr" }
     ' "$2" "$1" > "$3" 2> "$4"
-    sort -o "$4" "$4"
+    LC_ALL=C sort -o "$4" "$4"
 }
 
 # ---------------------------------------------------------------------------
@@ -560,8 +560,8 @@ selftest() {
 
     # Fixture 2: a matching baseline PASSes.
     cp "$st_dir/w1/sl.txt" "$st_dir/base_ok.txt"
-    st_new=$(comm -23 "$st_dir/w1/sl.txt" "$st_dir/base_ok.txt" | wc -l | tr -d ' ')
-    st_stale=$(comm -13 "$st_dir/w1/sl.txt" "$st_dir/base_ok.txt" | wc -l | tr -d ' ')
+    st_new=$(LC_ALL=C comm -23 "$st_dir/w1/sl.txt" "$st_dir/base_ok.txt" | wc -l | tr -d ' ')
+    st_stale=$(LC_ALL=C comm -13 "$st_dir/w1/sl.txt" "$st_dir/base_ok.txt" | wc -l | tr -d ' ')
     if [ "$st_new" -ne 0 ] || [ "$st_stale" -ne 0 ]; then
         echo "selftest: FAILED — clean fixture not read as clean (new=$st_new stale=$st_stale)"
         rm -rf "$st_dir"; return 1
@@ -576,7 +576,7 @@ selftest() {
     mkdir -p "$st_dir/w3"
     extract_lanes "$st_dir/f3" "$st_dir/w3" || { rm -rf "$st_dir"; return 1; }
     single_lane "$st_dir/w3" > "$st_dir/w3/sl.txt"
-    st_new=$(comm -23 "$st_dir/w3/sl.txt" "$st_dir/base_ok.txt")
+    st_new=$(LC_ALL=C comm -23 "$st_dir/w3/sl.txt" "$st_dir/base_ok.txt")
     if [ "$st_new" != "$(printf 'rt_brand_new_rust_only\trust-only')" ]; then
         echo "selftest: FAILED — new rust-only symbol not caught, got [$st_new]"
         rm -rf "$st_dir"; return 1
@@ -591,7 +591,7 @@ selftest() {
     mkdir -p "$st_dir/w4"
     extract_lanes "$st_dir/f4" "$st_dir/w4" || { rm -rf "$st_dir"; return 1; }
     single_lane "$st_dir/w4" > "$st_dir/w4/sl.txt"
-    st_stale=$(comm -13 "$st_dir/w4/sl.txt" "$st_dir/base_ok.txt")
+    st_stale=$(LC_ALL=C comm -13 "$st_dir/w4/sl.txt" "$st_dir/base_ok.txt")
     if [ "$st_stale" != "$(printf 'rt_ronly\trust-only')" ]; then
         echo "selftest: FAILED — stale baseline entry not caught, got [$st_stale]"
         rm -rf "$st_dir"; return 1
@@ -604,7 +604,7 @@ selftest() {
     mkdir -p "$st_dir/w5"
     extract_lanes "$st_dir/f5" "$st_dir/w5" || { rm -rf "$st_dir"; return 1; }
     single_lane "$st_dir/w5" > "$st_dir/w5/sl.txt"
-    st_stale=$(comm -13 "$st_dir/w5/sl.txt" "$st_dir/base_ok.txt" | grep -c 'rt_conly')
+    st_stale=$(LC_ALL=C comm -13 "$st_dir/w5/sl.txt" "$st_dir/base_ok.txt" | grep -c 'rt_conly')
     if [ "$st_stale" -ne 1 ]; then
         echo "selftest: FAILED — deleted baselined symbol not caught as stale"
         rm -rf "$st_dir"; return 1
@@ -752,7 +752,7 @@ RUST
         rm -rf "$st_dir"; return 1
     fi
     single_lane "$st_dir/rust_attributes_out" > "$st_dir/rust_attributes_out/sl.txt"
-    st_new=$(comm -23 "$st_dir/rust_attributes_out/sl.txt" "$st_dir/base_ok.txt")
+    st_new=$(LC_ALL=C comm -23 "$st_dir/rust_attributes_out/sl.txt" "$st_dir/base_ok.txt")
     if [ "$st_new" != "$(printf 'rt_after_test\trust-only\nrt_real_unpaired\trust-only')" ]; then
         echo "selftest: FAILED real unpaired Rust functions escaped comparison, got [$st_new]"
         rm -rf "$st_dir"; return 1
@@ -1140,6 +1140,55 @@ C
     fi
     st_n=$((st_n + 1))
 
+    # Fixture 15: census cache written under one locale and read under another
+    # (rt_dual_ratchet_census_cache_false_fail_2026-12-24). Symbols whose sort
+    # order differs between UTF-8 collation and LC_ALL=C (e.g. `_` vs letters
+    # and upper vs lower) must never trigger `comm: file is not in sorted order`
+    # or a false FAIL when reusing a cached base census across locales.
+    mkfixture locale_cache
+    cat >> "$st_dir/locale_cache/src/runtime/r.c" <<'C'
+int64_t rt_a_b(void) { return 1; }
+int64_t rt_aa(void) { return 2; }
+int64_t rt_A_z(void) { return 3; }
+int64_t rt_linux_group_collect_v1(void) { return 4; }
+int64_t rt_linux_group_a(void) { return 5; }
+C
+    ( cd "$st_dir/locale_cache" && git init -q . \
+      && git config user.email selftest@example.com && git config user.name selftest ) >/dev/null 2>&1
+    mkdir -p "$st_dir/locale_cache/scripts/check" "$st_dir/locale_census"
+    printf 'rt_A_z\tc-only\nrt_a_b\tc-only\nrt_aa\tc-only\nrt_conly\tc-only\nrt_linux_group_a\tc-only\nrt_linux_group_collect_v1\tc-only\nrt_ronly\trust-only\n' \
+        > "$st_dir/locale_cache/scripts/check/rt_dual_implementation_baseline.txt"
+    ( cd "$st_dir/locale_cache" && git add -A && git commit -q -m locale-base ) >/dev/null 2>&1
+    st_loc_base=$(cd "$st_dir/locale_cache" && git rev-parse HEAD)
+    printf '/* comment change only */\n' >> "$st_dir/locale_cache/src/runtime/r.c"
+    ( cd "$st_dir/locale_cache" && git add -A && git commit -q -m locale-tip ) >/dev/null 2>&1
+    st_alt_locale=""
+    if command -v locale >/dev/null 2>&1; then
+        for _cand in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do
+            if locale -a 2>/dev/null | grep -qx "$_cand"; then
+                st_alt_locale="$_cand"
+                break
+            fi
+        done
+    fi
+    st_alt_locale="${st_alt_locale:-C}"
+    # Populate the cache under st_alt_locale (base != tip tree sha due to comment).
+    st_out1=$(LC_ALL="$st_alt_locale" RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR="$st_dir/locale_census" sh "$SELF" \
+        --root "$st_dir/locale_cache" --rev HEAD --baseline-rev "$st_loc_base" 2>&1)
+    st_rc1=$?
+    # Read the cached base census under LC_ALL=C.
+    st_out2=$(LC_ALL=C RT_DUAL_RATCHET_SELFTEST_CHILD=1 RT_DUAL_CENSUS_DIR="$st_dir/locale_census" sh "$SELF" \
+        --root "$st_dir/locale_cache" --rev HEAD --baseline-rev "$st_loc_base" 2>&1)
+    st_rc2=$?
+    if [ "$st_rc1" -ne 0 ] || [ "$st_rc2" -ne 0 ] \
+       || printf '%s\n%s\n' "$st_out1" "$st_out2" | grep -q 'not in sorted order' \
+       || ! printf '%s\n' "$st_out2" | grep -q 'read from the content-keyed cache' \
+       || ! printf '%s\n' "$st_out2" | tail -1 | grep -q '^PASS .* 0 new '; then
+        echo "selftest: FAILED cross-locale census cache ($st_alt_locale -> C): rc1=$st_rc1 rc2=$st_rc2 out1=[$st_out1] out2=[$st_out2]"
+        rm -rf "$st_dir"; return 1
+    fi
+    st_n=$((st_n + 1))
+
     rm -rf "$st_dir"
     echo "selftest: $st_n fixture(s) passed"
     return 0
@@ -1340,12 +1389,17 @@ if [ -n "$BASELINE_REV" ]; then
         echo "${TMPDIR:-/tmp}"
     }
     CENSUS_DIR=${RT_DUAL_CENSUS_DIR:-$(_census_base_dir)/.rt-dual-census}
+    # Locale-invariant cache version key (rt_dual_ratchet_census_cache_false_fail_2026-12-24):
+    # every sort/comm in this script runs under LC_ALL=C, and this explicit version
+    # prevents reusing any pre-fix cache file sorted under another locale.
+    CENSUS_CACHE_VERSION="census-v2-LC_ALL=C"
     CENSUS_KEY=""
     TIP_CENSUS_KEY=""
     if [ "$CENSUS_DIR" != none ]; then
         if _base_trees=$( cd "$ROOT" && git rev-parse "$BASELINE_REV:src/runtime" "$BASELINE_REV:src/compiler_rust/runtime" \
                 "$BASELINE_REV:src/compiler_rust/native_all" "$BASELINE_REV:src/compiler_rust/native_loader" 2>/dev/null ); then
             CENSUS_KEY=$( {
+                printf '%s\n' "$CENSUS_CACHE_VERSION"
                 printf '%s\n' "$_base_trees"
                 sha256sum "$SELF" 2>/dev/null
             } | sha256sum | awk '{print $1}')
@@ -1354,6 +1408,7 @@ if [ -n "$BASELINE_REV" ]; then
             if _tip_trees=$( cd "$ROOT" && git rev-parse "$REV:src/runtime" "$REV:src/compiler_rust/runtime" \
                     "$REV:src/compiler_rust/native_all" "$REV:src/compiler_rust/native_loader" 2>/dev/null ); then
                 TIP_CENSUS_KEY=$( {
+                    printf '%s\n' "$CENSUS_CACHE_VERSION"
                     printf '%s\n' "$_tip_trees"
                     sha256sum "$SELF" 2>/dev/null
                 } | sha256sum | awk '{print $1}')
@@ -1398,11 +1453,11 @@ if [ -n "$BASELINE_REV" ]; then
         echo "ERROR — nothing was checked (0 single-lane rt_* symbols extracted at base $BASELINE_REV)"
         exit 2
     fi
-    comm -23 "$WORK/current.txt" "$WORK/base.txt" > "$WORK/new.txt"
+    LC_ALL=C comm -23 "$WORK/current.txt" "$WORK/base.txt" > "$WORK/new.txt"
     NEW_N=$(wc -l < "$WORK/new.txt" | tr -d ' ')
-    grep -v '^#' "$BASELINE" | grep -v '^[[:space:]]*$' | sort > "$WORK/baseline.txt"
-    DRIFT_NEW=$(comm -23 "$WORK/current.txt" "$WORK/baseline.txt" | wc -l | tr -d ' ')
-    DRIFT_STALE=$(comm -13 "$WORK/current.txt" "$WORK/baseline.txt" | wc -l | tr -d ' ')
+    grep -v '^#' "$BASELINE" | grep -v '^[[:space:]]*$' | LC_ALL=C sort > "$WORK/baseline.txt"
+    DRIFT_NEW=$(LC_ALL=C comm -23 "$WORK/current.txt" "$WORK/baseline.txt" | wc -l | tr -d ' ')
+    DRIFT_STALE=$(LC_ALL=C comm -13 "$WORK/current.txt" "$WORK/baseline.txt" | wc -l | tr -d ' ')
     if [ "$NEW_N" -ne 0 ]; then
         echo "NEW single-lane rt_* relative to base $BASELINE_REV (adding one violates the directive — implement"
         echo "the missing lane in C and Simple with an alias):"
@@ -1414,15 +1469,15 @@ if [ -n "$BASELINE_REV" ]; then
     exit 0
 fi
 
-grep -v '^#' "$BASELINE" | grep -v '^[[:space:]]*$' | sort > "$WORK/baseline.txt"
+grep -v '^#' "$BASELINE" | grep -v '^[[:space:]]*$' | LC_ALL=C sort > "$WORK/baseline.txt"
 BASE_N=$(wc -l < "$WORK/baseline.txt" | tr -d ' ')
 if [ "$BASE_N" -eq 0 ]; then
     echo "ERROR — nothing was checked (baseline $BASELINE has 0 entries)"
     exit 2
 fi
 
-comm -23 "$WORK/current.txt" "$WORK/baseline.txt" > "$WORK/new.txt"
-comm -13 "$WORK/current.txt" "$WORK/baseline.txt" > "$WORK/stale.txt"
+LC_ALL=C comm -23 "$WORK/current.txt" "$WORK/baseline.txt" > "$WORK/new.txt"
+LC_ALL=C comm -13 "$WORK/current.txt" "$WORK/baseline.txt" > "$WORK/stale.txt"
 
 NEW_N=$(wc -l < "$WORK/new.txt" | tr -d ' ')
 STALE_N=$(wc -l < "$WORK/stale.txt" | tr -d ' ')

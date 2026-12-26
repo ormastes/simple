@@ -784,6 +784,14 @@ impl HirLowering:
                     case HirTypeKind.Optional(_): return Some(element)
                     case _: return Some(HirType(kind: HirTypeKind.Optional(element), span: subject.span))
             case _: ()
+        # `match xs.last()`, `first()`, `pop()`, `get(k)`, `min()`, `max()`:
+        # these builtin reads carry no declared signature, so without this the
+        # match stayed untyped (plain literal arms missed present values and
+        # failed native lowering with `enum match: unsupported arm pattern`).
+        val read_element: HirType = self.binding_optional_read_element(subject.kind, subject.span)
+        match read_element.kind:
+            case HirTypeKind.Error | HirTypeKind.Optional(_): ()
+            case _: return Some(HirType(kind: HirTypeKind.Optional(read_element), span: subject.span))
         # A call / method call / `expr?` / unsafe-block subject carries its
         # declared type through the same transport `val` bindings use. Without
         # it `match read(): Ok(r): if val c = r` bound `r` untyped and the
@@ -891,7 +899,7 @@ impl HirLowering:
                                 # ignores the payload, as the seed does.
                                 if self.declared_pattern_enum_slots.contains_key("{owner.id}:{name}"):
                                     return HirPattern(kind: HirPatternKind.Enum(type_, name, None), has_type_: true, type_: type_, span: p.span)
-                                if case_name_is_spelled_like_a_variant(name) and self.enum_lacks_variant(owner.id, name):
+                                if name != "None" and case_name_is_spelled_like_a_variant(name) and self.enum_lacks_variant(owner.id, name):
                                     return self.refuse_unknown_variant(owner.id, name, p.span)
                             case HirTypeKind.Optional(_):
                                 if name == "None":
@@ -917,12 +925,12 @@ impl HirLowering:
                     # name two enums share identifies no enum on an untyped
                     # subject: it binds, as on release, with a warning.
                     # Built-in `Option.None` is not registered in
-                    # `enum_unit_pattern_names`; an untyped subject (such as
-                    # the inner payload of a nested optional `T??`) must still
-                    # lower `case None:` as a unit variant rather than a
-                    # catch-all binding (bug
-                    # case_none_first_over_payload_of_nested_optional_binds_all_2026-12-24).
-                    if subject_unknown and name == "None":
+                    # `enum_unit_pattern_names`. Lower bare `case None:` as an
+                    # Option unit variant on any non-owning subject (unknown or
+                    # concrete non-optional) so HM type inference enforces
+                    # SPL-PAT-001 on plain values instead of turning `None`
+                    # into a catch-all variable binding.
+                    if name == "None":
                         return HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: p.span), "None", None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
                     if subject_unknown and self.bare_name_may_be_unit_variant(name):
                         if self.enum_unit_pattern_names.contains_key("**:{name}"):

@@ -28,6 +28,7 @@ use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_lowering._Expressions.call_arity.*
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_root_kind, receiver_copy_write_match_mut_arg_root, receiver_copy_write_arg_warning, receiver_copy_write_method_warning}
+use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_open_accessors_v1}
 
 # A concrete parameter retains the symbol owner after optional extraction.
 fn _hir_callable_named_var_payload(symbol: SymbolId, name: text) -> HirExprKind:
@@ -739,6 +740,18 @@ impl HirLowering:
         else:
             self.accessor_slot_v1(hir_float_element_literal_v1(args[at].value, element, self), element)
         self.validate_contextual_integer_slot(added, slot)
+        val elem_unknown = match element.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+            case _: false
+        if elem_unknown:
+            match self.written_value_type(recv).kind:
+                case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                    val written_slot = if method_name == "extend":
+                        HirType(kind: HirTypeKind.Array(el, None), span: span)
+                    else:
+                        el
+                    val _ = self.refuse_placeholder_callback_slot(added, written_slot, "the element")
+                case _: ()
         var slotted: [HirCallArg] = []
         for i in 0..args.len():
             val arg: HirCallArg = args[i]
@@ -1896,6 +1909,7 @@ impl HirLowering:
                                         span: e.span)
                                 case _: ()
                     if method_name_t == "__plus_merge__":
+                        self.flag_immutable_local_assign(mc_lowered_receiver, e.span)
                         return HirExpr(kind: HirExprKind.MethodCall(self.narrow_typed_plus_merge_receiver(mc_lowered_receiver, hir_args), method_name_t, hir_args, mc_resolution),
                             has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
                     # Fast-path guard: skip by-value receiver copy for ordinary method calls.
@@ -2294,6 +2308,7 @@ impl HirLowering:
                         if val base_type = index_base_type:
                             match base_type.kind:
                                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
                                     if index_is_range:
                                         # `xs[a..b]` is a list of the same elements.
                                         return HirExpr(
@@ -2306,13 +2321,15 @@ impl HirLowering:
                                         has_type_: true,
                                         type_: element,
                                         span: e.span)
-                                case HirTypeKind.Dict(_, value):
+                                case HirTypeKind.Dict(key_type, value):
+                                    val _ = self.refuse_placeholder_callback_slot(lowered_index, key_type, "the dictionary key")
                                     return HirExpr(
                                         kind: HirExprKind.Index(lowered_base, lowered_index),
                                         has_type_: true,
                                         type_: value,
                                         span: e.span)
                                 case HirTypeKind.Tuple(tuple_elements):
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
                                     # `t[0]` on a tuple: only a literal slot
                                     # names one element type; a runtime index
                                     # over a mixed tuple stays untyped.
@@ -2325,6 +2342,21 @@ impl HirLowering:
                                                     type_: tuple_elements[tuple_slot],
                                                     span: e.span)
                                         case _: ()
+                                case HirTypeKind.Str:
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
+                                case _: ()
+                        else:
+                            var inferred_base = self.binding_kind_type(lowered_base.kind, e.span)
+                            val base_unknown = match inferred_base.kind:
+                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+                                case _: false
+                            if base_unknown:
+                                inferred_base = self.written_value_type(lowered_base)
+                            match inferred_base.kind:
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str:
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
+                                case HirTypeKind.Dict(key_type, _):
+                                    val _ = self.refuse_placeholder_callback_slot(lowered_index, key_type, "the dictionary key")
                                 case _: ()
                         HirExprKind.Index(lowered_base, lowered_index)
 
@@ -2690,6 +2722,7 @@ impl HirLowering:
                                     span: e.span)
                             case _: ()
                 if method_name_t == "__plus_merge__":
+                    self.flag_immutable_local_assign(lowered_method_receiver, e.span)
                     HirExprKind.MethodCall(self.narrow_typed_plus_merge_receiver(lowered_method_receiver, hir_args), method_name_t, hir_args, fallback_resolution)
                 else:
                     HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution)
@@ -2702,7 +2735,10 @@ impl HirLowering:
                 var match_subject_type = self.declared_match_subject_type(hir_scrutinee)
                 # No arm for the empty value: match the value itself. An empty one stops there.
                 if val present_type = self.arms_take_present_value_v1(arms, match_subject_type):
-                    hir_scrutinee = HirExpr(kind: HirExprKind.Unwrap(hir_scrutinee), has_type_: true, type_: present_type, span: hir_scrutinee.span)
+                    if hir_is_list_accessor_v1(hir_scrutinee) and self.accessor_arm_class_v1(hir_scrutinee, e.span) == 2:
+                        hir_scrutinee = hir_open_accessors_v1(hir_scrutinee, true, present_type)
+                    else:
+                        hir_scrutinee = HirExpr(kind: HirExprKind.Unwrap(hir_scrutinee), has_type_: true, type_: present_type, span: hir_scrutinee.span, implicit_option_binding: true)
                     match_subject_type = Some(present_type)
                 # One invocation-owned description, shared by all arm/Or
                 # binders. Recursive matches prepare their own local value.
@@ -2825,12 +2861,15 @@ impl HirLowering:
                     lam_param_i = lam_param_i + 1
                 # Only this lambda's own annotation may constrain its result.
                 val enclosing_return_type = self.contextual_integer_return_type
+                val enclosing_declared_return_type = self.declared_return_type
                 self.contextual_integer_return_type = lambda_return_type
+                self.declared_return_type = lambda_return_type
                 var hir_body = self.lower_hir_expr(body)
                 if val declared = lambda_return_type:
                     hir_body = hir_float_slot_literal_v1(hir_body, declared, self)
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
+                self.declared_return_type = enclosing_declared_return_type
                 self.closure_first_symbol_id = enclosing_first_symbol_id
                 self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()

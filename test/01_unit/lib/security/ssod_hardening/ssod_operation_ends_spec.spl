@@ -1,0 +1,222 @@
+# Recorded operations of an authority store end: never before their lease, and
+# never one that an older ssod wrote.
+# @req REQ-SSOD-HARDENING-COST
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+use std.spec.*
+use std.common.contracts.security.authority_v1.*
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_LEDGER_FULL_V1, SSOD_MAX_LEASE_MS_V1, SSOD_MAX_OPERATIONS_V1}
+use std.nogc_sync_mut.security.ssod.operation_ends_v1.{OperationEndsV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodHttpRequestV1, SsodServerV1}
+use std.nogc_sync_mut.security.workload.admission_v1.{GatewayCallerProofV1, WorkloadExecutionIntentV1, admit_workload_execution}
+
+val _T: i64 = 1800000000
+# Seven days and the seconds that a clock may be wrong.
+val _SPAN: i64 = 604920
+# Less than a step of the clock.
+val _TICK: i64 = 700
+
+fn _started(path: text) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv
+
+fn _seen(now: i64) -> AuthorityStoreV1:
+    var store = AuthorityStoreV1.new("corp.local")
+    store.observe_clock_v1(now).unwrap()
+    store
+
+# The clock goes on to `until` without a step.
+fn _go(mut store: AuthorityStoreV1, until: i64):
+    while store.clock_seen_sec + _TICK < until: store.observe_clock_v1(store.clock_seen_sec + _TICK).unwrap()
+    store.observe_clock_v1(until).unwrap()
+
+fn _has(mut store: AuthorityStoreV1, id: text) -> bool:
+    store.lookup_idempotent_op(id, "digest").unwrap().is_some()
+
+fn _admitted(mut store: AuthorityStoreV1, id: text, lease_ms: i64, agent: bool) -> text:
+    val intent = WorkloadExecutionIntentV1(operation_id: id, host_audience: "host", environment_digest: "", workspace_root: "/w",
+        operation: "run", is_agent_workload: agent, may_outlive_session: false, max_lease_ms: lease_ms)
+    match admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "session", 1), intent, "host", "", ["run"], store.clock_seen_sec * 1000):
+        case Ok(permit): permit.permit_id
+        case Err(denial): denial.code
+
+fn _rows(path: text) -> Dict<text, text>:
+    SsodAuthorityDbV1.open(path).unwrap().saved
+
+describe "recorded operations of an authority store":
+    it "without a lease are remembered seven days and two minutes":
+        var store = _seen(_T)
+        store.record_idempotent_op("op", "digest", "result")
+        _go(store, _T + _SPAN - 1)
+        store.drop_ended_operations_v1()
+        expect(_has(store, "op")).to_equal(true)
+        _go(store, _T + _SPAN)
+        store.drop_ended_operations_v1()
+        expect(_has(store, "op")).to_equal(false)
+        expect(store.operation_ledger.len() as i64).to_equal(0)
+
+    it "go when a server handles a request, with its save":
+        val dir = secure_temp_dir("/tmp", "ssod-ends-spec-").unwrap()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        srv.observe_clock_v1(_T).unwrap()
+        srv.store.record_idempotent_op("op", "digest", "result")
+        srv.save_v1().unwrap()
+        _go(srv.store, _T + _SPAN)
+        val answer = srv.handle_request_v1(SsodHttpRequestV1(peer: "192.0.2.1:5000", method: "POST", path: "/oauth2/token",
+            body: "{\"a\":\"b\"}", login_principal: "", bearer_token: ""), _T + _SPAN)
+        expect(answer.status).to_equal(401)
+        expect(_rows(path).contains_key("timed/op")).to_equal(false)
+        expect(srv.store.operation_ledger.len() as i64).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "never end before their lease, also after a restart, and a renewed lease moves the end":
+        val dir = secure_temp_dir("/tmp", "ssod-ends-spec-").unwrap()
+        val path = dir + "/authority.db"
+        val lease_sec = 864000
+        var srv = _started(path)
+        srv.observe_clock_v1(_T).unwrap()
+        val permit = _admitted(srv.store, "long", lease_sec * 1000, false)
+        expect(permit).to_start_with("permit")
+        srv.save_v1().unwrap()
+        srv = _started(path)
+        _go(srv.store, _T + lease_sec + 119)
+        srv.store.drop_ended_operations_v1()
+        expect(srv.store.operation_ledger.contains_key("long")).to_equal(true)
+        # The repeat gets the first permit and a lease that is longer than seven days.
+        expect(_admitted(srv.store, "long", lease_sec * 1000, false)).to_equal(permit)
+        srv.save_v1().unwrap()
+        srv = _started(path)
+        _go(srv.store, _T + lease_sec + 119 + lease_sec + 119)
+        srv.store.drop_ended_operations_v1()
+        expect(srv.store.operation_ledger.contains_key("long")).to_equal(true)
+        _go(srv.store, _T + lease_sec + 119 + lease_sec + 120)
+        srv.store.drop_ended_operations_v1()
+        expect(srv.store.operation_ledger.contains_key("long")).to_equal(false)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "a clock that jumps ahead ends none, and a shorter lease takes nothing back":
+        var store = _seen(_T)
+        store.record_leased_op_v1("op", "digest", "result", 864000000)
+        store.renew_operation_v1("op", 1000)
+        expect(store.operation_ends.end_of("op")).to_equal(_T - store.clock_steps_sec + 864120)
+        store.observe_clock_v1(_T + 40 * _SPAN).unwrap()
+        store.drop_ended_operations_v1()
+        expect(_has(store, "op")).to_equal(true)
+
+    it "a store that never saw a clock keeps them for ever":
+        var store = AuthorityStoreV1.new("corp.local")
+        store.record_idempotent_op("op", "digest", "result")
+        expect(store.changed.contains_key("operation/op")).to_equal(true)
+        expect(store.changed.contains_key("meta")).to_equal(false)
+        store.observe_clock_v1(_T).unwrap()
+        _go(store, _T + 2 * _SPAN)
+        store.drop_ended_operations_v1()
+        expect(_has(store, "op")).to_equal(true)
+
+    it "an older row is found, stays as it is and gets no second one":
+        val dir = secure_temp_dir("/tmp", "ssod-ends-spec-").unwrap()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        # As an older ssod wrote it: this store has not seen a clock yet.
+        srv.store.record_idempotent_op("old/1", "digest", "first")
+        srv.save_v1().unwrap()
+        expect(_rows(path)["operation/old/1"]).to_equal("digest|first")
+        srv = _started(path)
+        srv.observe_clock_v1(_T).unwrap()
+        srv.store.record_idempotent_op("new/1", "digest", "second")
+        srv.store.renew_operation_v1("old/1", 1000)
+        srv.store.record_idempotent_op("old/1", "digest", "first")
+        srv.save_v1().unwrap()
+        val rows = _rows(path)
+        expect(rows["operation/old/1"]).to_equal("digest|first")
+        expect(rows.contains_key("timed/old/1")).to_equal(false)
+        expect(rows.contains_key("timed/new/1")).to_equal(true)
+        expect(rows.contains_key("operation/new/1")).to_equal(false)
+        srv = _started(path)
+        expect(srv.store.lookup_idempotent_op("old/1", "digest").unwrap()).to_equal(Some("first"))
+        expect(srv.store.lookup_idempotent_op("new/1", "digest").unwrap()).to_equal(Some("second"))
+        _go(srv.store, _T + 2 * _SPAN)
+        srv.store.drop_ended_operations_v1()
+        expect(srv.store.operation_ledger.keys()).to_equal(["old/1"])
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "the first row with an end and the new version come together, wherever the save was cut off":
+        val dir = secure_temp_dir("/tmp", "ssod-ends-spec-").unwrap()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        srv.observe_clock_v1(_T).unwrap()
+        srv.store.register_principal("alice")
+        val sid = srv.store.create_session("alice", "dev", "test", _T * 1000, 28800000).unwrap().session_id.value
+        srv.save_v1().unwrap()
+        val before = file_read_regular_no_follow_bounded(path + ".wal", 16777216).unwrap()
+        srv.store.record_idempotent_op("op", "digest", "result")
+        srv.save_v1().unwrap()
+        val after = file_read_regular_no_follow_bounded(path + ".wal", 16777216).unwrap()
+        expect(after).to_start_with(before)
+        var with = 0
+        var without = 0
+        for cut in before.byte_len()..after.byte_len() + 1:
+            expect(file_atomic_write(path + ".wal", after.slice(0, cut))).to_equal(true)
+            val db = SsodAuthorityDbV1.open(path).unwrap()
+            val store = db.load("corp.local").unwrap()
+            expect(store.timed_rows).to_equal(db.saved.contains_key("timed/op"))
+            expect(store.session_rows.at(sid).revoked).to_equal(false)
+            if store.timed_rows: with = with + 1 else: without = without + 1
+        expect(with).to_be_greater_than(0)
+        expect(without).to_be_greater_than(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "a full ledger lets the ended ones go first, and drops no other":
+        var store = _seen(_T)
+        store.record_idempotent_op("ends", "digest", "result")
+        _go(store, _T + 1000)
+        for i in 1..SSOD_MAX_OPERATIONS_V1: store.operation_ledger["op-{i}"] = "digest|{i}"
+        expect(store.lookup_idempotent_op("new", "digest").unwrap_err()).to_start_with(SSOD_LEDGER_FULL_V1 + ": 65536")
+        expect(_admitted(store, "new", 1000, false)).to_equal("OPERATION_LEDGER_FULL")
+        expect(store.operation_ledger.len() as i64).to_equal(SSOD_MAX_OPERATIONS_V1)
+        _go(store, _T + _SPAN)
+        expect(_admitted(store, "new", 1000, false)).to_start_with("permit")
+        expect(store.operation_ledger.len() as i64).to_equal(SSOD_MAX_OPERATIONS_V1)
+        expect(store.operation_ledger.contains_key("ends")).to_equal(false)
+        expect(store.operation_ledger.contains_key("new")).to_equal(true)
+        expect(store.operation_ledger.contains_key("op-1")).to_equal(true)
+
+    it "a lease that is not positive or longer than a year is refused, for a repeat too":
+        var store = _seen(_T)
+        expect(_admitted(store, "op", 1000, false)).to_start_with("permit")
+        for lease in [0, -1, -9223372036854775807, SSOD_MAX_LEASE_MS_V1 + 1, 9223372036854775807]:
+            for agent in [false, true]:
+                expect(_admitted(store, "op", lease, agent)).to_equal("INVALID_LEASE_TTL")
+                expect(_admitted(store, "other", lease, agent)).to_equal("INVALID_LEASE_TTL")
+        expect(store.operation_ledger.len() as i64).to_equal(1)
+        expect(_admitted(store, "year", SSOD_MAX_LEASE_MS_V1, false)).to_start_with("permit")
+
+    it "end in their order, each once, some at a time":
+        var ends = OperationEndsV1.new()
+        var seed = 7
+        var last: Dict<text, i64> = {}
+        for i in 0..600:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            val id = "op-{seed % 200}"
+            val at = seed / 200 % 1000 + 1
+            ends.extend(id, at)
+            if not last.contains_key(id) or last[id] < at: last[id] = at
+        var gone: Dict<text, i64> = {}
+        for now in 1..1001:
+            var more = true
+            while more:
+                val some = ends.take_ended(now, 3)
+                expect(some.len() <= 3).to_equal(true)
+                for id in some:
+                    expect(gone.contains_key(id)).to_equal(false)
+                    gone[id] = now
+                more = ends.ends.len() as i64 > 0 and ends.ends[0] <= now
+        expect(gone.len()).to_equal(last.len())
+        for id in last.keys(): expect(gone[id]).to_equal(last[id])
+        expect(ends.until.len() as i64).to_equal(0)

@@ -32,21 +32,21 @@
 use compiler.frontend.core._AstExpr.nodes.{expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_len, expr_owner_right, expr_owner_stmts, expr_owner_str, expr_owner_tag}
 use compiler.core.ast_expr.{
     EXPR_IDENT, EXPR_BINARY, EXPR_UNARY, EXPR_CALL, EXPR_METHOD_CALL,
-    EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IF, EXPR_ARRAY_LIT, EXPR_DICT_LIT,
+    EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IF, EXPR_BLOCK, EXPR_ARRAY_LIT, EXPR_DICT_LIT,
     EXPR_NULL_COALESCE, EXPR_CAST, EXPR_SPREAD, EXPR_LAMBDA, EXPR_TUPLE,
     EXPR_SLICE, EXPR_MATCH, EXPR_INTERPOLATED_STRING,
     expr_ident, expr_binary, expr_unary, expr_call, expr_method_call,
-    expr_field_access, expr_index, expr_if_expr, expr_array_lit, expr_dict_lit,
+    expr_field_access, expr_index, expr_if_expr, expr_block, expr_array_lit, expr_dict_lit,
     expr_null_coalesce, expr_cast, expr_spread, expr_lambda, expr_tuple, expr_slice,
     expr_match_expr, expr_get_arg_names, expr_call_args_set, expr_get_span, expr_set_span
 }
 use compiler.frontend.core._AstExpr.accessors.{expr_interpolated_string, expr_interpolated_string_with_text}
 use compiler.core.ast.{
     expr_count, expr_get_arg_names, expr_call_args_set, arm_pattern_at, arm_pattern_len,
-    decl_count, decl_get_tag, decl_get_body, DECL_VAL, DECL_VAR
+    decl_count, decl_get_tag, decl_get_name, decl_get_body, DECL_VAL, DECL_VAR
 }
 use compiler.frontend.core._Ast.decl_nodes.{decl_set_var_init}
-use compiler.core.ast_stmt.{STMT_VAL_DECL, STMT_VAR_DECL, stmt_count, stmt_get_expr, stmt_get_tag, stmt_set_expr}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, stmt_count, stmt_expr_stmt, stmt_get_expr, stmt_get_tag, stmt_is_if_val_decl, stmt_set_expr}
 use compiler.core.ast.{expr_call_named, expr_method_call_named}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args, expr_set_call_type_args}
@@ -176,6 +176,18 @@ fn expr_is_bare_placeholder(eid: i64) -> bool:
     val name = expr_owner_str(eid)
     name == "_" or is_numbered_placeholder(name)
 
+fn placeholder_block_is_expr_only(eid: i64) -> bool:
+    """True when `eid` is an expression-only EXPR_BLOCK (e.g. an `if` branch).
+    Blocks with `val`/`var` declarations (such as desugared `if val _ = ...`)
+    are excluded so synthetic `_` bindings are never misread as placeholders."""
+    val stmts = expr_owner_stmts(eid)
+    var i = 0
+    while i < stmts.len():
+        if stmt_get_tag(stmts[i]) != STMT_EXPR:
+            return false
+        i = i + 1
+    true
+
 fn placeholder_child_exprs(eid: i64) -> [i64]:
     """The expressions directly inside `eid`, outside lambda bodies."""
     val tag = expr_owner_tag(eid)
@@ -188,6 +200,12 @@ fn placeholder_child_exprs(eid: i64) -> [i64]:
         children.push(expr_owner_right(eid))
     if tag == EXPR_SLICE or tag == EXPR_IF:
         children.push(expr_owner_extra(eid))
+    if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
+        val tail = expr_owner_left(eid)
+        if tail >= 0:
+            children.push(tail)
+        for sid in expr_owner_stmts(eid):
+            children.push(stmt_get_expr(sid))
     if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or
             tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT):
         for part in expr_owner_args(eid):
@@ -326,6 +344,17 @@ fn detect_placeholder_mode(eid: i64) -> ():
         detect_placeholder_mode(expr_owner_left(eid))
         detect_placeholder_mode(expr_owner_right(eid))
         detect_placeholder_mode(expr_owner_extra(eid))
+        return
+
+    if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
+        val stmts = expr_owner_stmts(eid)
+        var i = 0
+        while i < stmts.len():
+            detect_placeholder_mode(stmt_get_expr(stmts[i]))
+            i = i + 1
+        val tail = expr_owner_left(eid)
+        if tail >= 0:
+            detect_placeholder_mode(tail)
         return
 
     if tag == EXPR_ARRAY_LIT:
@@ -591,22 +620,24 @@ fn placeholder_bind_calls_in_range(start_expr: i64, limit: i64) -> ():
     _ph_inside_ho_marks = []
 
 fn placeholder_bind_initializers() -> ():
-    """The last place a placeholder can go: `val f = "v={_1}"`. The parser has
-    done all others while it read the declaration."""
+    """The last place a placeholder can go: `val f = "v={_1}"`, `val f = [T, 5]`,
+    `val f = 5 + T`, or any other initializer whose placeholder only became
+    visible after template promotion. The parser has done all others while it
+    read the declaration."""
     var sid = 0
     while sid < stmt_count():
         val tag = stmt_get_tag(sid)
-        if tag == STMT_VAL_DECL or tag == STMT_VAR_DECL:
+        if (tag == STMT_VAL_DECL or tag == STMT_VAR_DECL) and not stmt_is_if_val_decl(sid):
             val init = stmt_get_expr(sid)
-            if init >= 0 and expr_owner_tag(init) == EXPR_INTERPOLATED_STRING:
+            if init >= 0 and expr_owner_tag(init) != EXPR_LAMBDA and expr_has_placeholder(init):
                 stmt_set_expr(sid, transform_placeholder_lambda(init))
         sid = sid + 1
     var did = 0
     while did < decl_count():
         val tag = decl_get_tag(did)
-        if tag == DECL_VAL or tag == DECL_VAR:
+        if (tag == DECL_VAL or tag == DECL_VAR) and not decl_get_name(did).starts_with("_expr_"):
             for init in decl_get_body(did):
-                if init >= 0 and expr_owner_tag(init) == EXPR_INTERPOLATED_STRING:
+                if init >= 0 and expr_owner_tag(init) != EXPR_LAMBDA and expr_has_placeholder(init):
                     val bound = transform_placeholder_lambda(init)
                     if bound != init:
                         decl_set_var_init(did, bound)
@@ -702,6 +733,18 @@ fn count_placeholders(eid: i64) -> i64:
         val t = count_placeholders(expr_owner_right(eid))
         val e = count_placeholders(expr_owner_extra(eid))
         return c + t + e
+
+    if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
+        var total = 0
+        val stmts = expr_owner_stmts(eid)
+        var i = 0
+        while i < stmts.len():
+            total = total + count_placeholders(stmt_get_expr(stmts[i]))
+            i = i + 1
+        val tail = expr_owner_left(eid)
+        if tail >= 0:
+            total = total + count_placeholders(tail)
+        return total
 
     if tag == EXPR_ARRAY_LIT:
         var total = 0
@@ -844,6 +887,23 @@ fn replace_placeholders(eid: i64) -> i64:
         val new_then = replace_placeholders(expr_owner_right(eid))
         val new_else = replace_placeholders(expr_owner_extra(eid))
         return placeholder_retain_span(eid, expr_if_expr(new_cond, new_then, new_else, 0))
+
+    if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
+        val old_stmts = expr_owner_stmts(eid)
+        var new_stmts: [i64] = []
+        var i = 0
+        while i < old_stmts.len():
+            val sid = old_stmts[i]
+            val old_e = stmt_get_expr(sid)
+            val new_e = replace_placeholders(old_e)
+            if new_e != old_e:
+                new_stmts.push(stmt_expr_stmt(new_e, 0))
+            else:
+                new_stmts.push(sid)
+            i = i + 1
+        val old_tail = expr_owner_left(eid)
+        val new_tail = if old_tail >= 0: replace_placeholders(old_tail) else: old_tail
+        return placeholder_retain_span(eid, expr_block(new_stmts, new_tail, 0))
 
     if tag == EXPR_ARRAY_LIT:
         val old_items = expr_owner_args(eid)
@@ -1000,6 +1060,23 @@ fn replace_placeholders_fixed_slot(eid: i64, slot: i64) -> i64:
         val new_then = replace_placeholders_fixed_slot(expr_owner_right(eid), slot)
         val new_else = replace_placeholders_fixed_slot(expr_owner_extra(eid), slot)
         return placeholder_retain_span(eid, expr_if_expr(new_cond, new_then, new_else, 0))
+
+    if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
+        val old_stmts = expr_owner_stmts(eid)
+        var new_stmts: [i64] = []
+        var i = 0
+        while i < old_stmts.len():
+            val sid = old_stmts[i]
+            val old_e = stmt_get_expr(sid)
+            val new_e = replace_placeholders_fixed_slot(old_e, slot)
+            if new_e != old_e:
+                new_stmts.push(stmt_expr_stmt(new_e, 0))
+            else:
+                new_stmts.push(sid)
+            i = i + 1
+        val old_tail = expr_owner_left(eid)
+        val new_tail = if old_tail >= 0: replace_placeholders_fixed_slot(old_tail, slot) else: old_tail
+        return placeholder_retain_span(eid, expr_block(new_stmts, new_tail, 0))
 
     if tag == EXPR_ARRAY_LIT:
         val old_items = expr_owner_args(eid)
