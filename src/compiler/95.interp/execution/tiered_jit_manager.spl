@@ -151,7 +151,18 @@ fn _tiered_jit_default_ledger(max_live: i64) -> JitGenerationLedgerV1:
     )
 
 fn _persistent_failure_key_v1(action_digest: text, provider_build_id: text) -> text:
-    "{action_digest}:{provider_build_id}"
+    "{action_digest.byte_len()}:{action_digest}:{provider_build_id}"
+
+struct PersistentCandidateAdmissionV1:
+    admitted: bool
+    action_digest: text
+    provider_build: text
+    function_id: text
+    opt_tier: JitEngineKindV1
+    entry_symbol: text
+    jit_creations_after: i64
+    no_compile_guard: bool
+    receipt: ExecutionCacheReceiptV1
 
 fn _text_lists_match_v1(left: [text], right: [text]) -> bool:
     if left.len() != right.len():
@@ -201,6 +212,7 @@ class TieredJitManager:
     cache_witnesses: Dict<text, JitCacheWitnessV1>
     persistent_failures: Dict<text, text>
     persistent_failure_providers: Dict<text, text>
+    retired_generations: Dict<text, bool>
     generation_ledger: JitGenerationLedgerV1
     witness_build_id: text
     witness_target_triple: text
@@ -232,6 +244,7 @@ class TieredJitManager:
             cache_witnesses: {},
             persistent_failures: {},
             persistent_failure_providers: {},
+            retired_generations: {},
             generation_ledger: _tiered_jit_default_ledger(_TJ_DEFAULT_MAX_LIVE_GENERATIONS),
             witness_build_id: _TJ_DEFAULT_WITNESS_BUILD_ID,
             witness_target_triple: _TJ_DEFAULT_WITNESS_TARGET_TRIPLE,
@@ -307,8 +320,12 @@ class TieredJitManager:
             return Err("E-JIT-GENERATION-INVALID: active_frames must be non-negative")
         if active_frames > 0:
             return Err("E-JIT-GENERATION-ACTIVE: cannot retire generation {gen_id} while {active_frames} active frame(s) remain")
+        val gen_key = gen_id.to_string()
+        if self.retired_generations.has(gen_key):
+            return Err("E-JIT-GENERATION-ALREADY-RETIRED: generation {gen_id} has already been retired")
         if self.generation_ledger.live_count.value <= 0:
             return Err("E-JIT-GENERATION-EMPTY: no live JIT generations to retire")
+        self.retired_generations[gen_key] = true
         self.generation_ledger = jit_ledger_retire_v1(self.generation_ledger)
         Ok(self.generation_ledger)
 
@@ -333,12 +350,18 @@ class TieredJitManager:
         name: text,
         reason: text,
         no_compile_guard: bool
-    ) -> Result<ExecutionCacheReceiptV1, text>:
+    ) -> Result<PersistentCandidateAdmissionV1, text>:
+        val requested_name = match expected_witness.opt_tier:
+            case JitEngineKindV1.Interpreter: "interpreter"
+            case JitEngineKindV1.ExecIr: "exec_ir"
+            case JitEngineKindV1.FastJit: "jit"
+            case JitEngineKindV1.OptimizedJit: "jit"
+            case JitEngineKindV1.Aot: "native"
         val fb_receipt = ExecutionCacheReceiptV1(
-            requested: "jit",
-            actual: "interpreter",
+            requested: requested_name,
+            actual: "none",
             artifact: name,
-            tier: "interpreter",
+            tier: "none",
             source_authority: "persistent_cache_probe",
             source_bytes_hashed: 0,
             dependency_replay: "rejected",
@@ -349,7 +372,7 @@ class TieredJitManager:
             init_calls: 0,
             entry_calls: 0,
             entry_returned: false,
-            fallback: true,
+            fallback: false,
             failure_phase: ExecutionFailurePhaseV1.PreEntry
         )
         val fb_check = execution_cache_receipt_validate_v1(fb_receipt, no_compile_guard)
@@ -371,14 +394,25 @@ class TieredJitManager:
         obj_contract: ExecutableObjectContractV1,
         host_cpu_features: [text],
         no_compile_guard: bool
-    ) -> Result<ExecutionCacheReceiptV1, text>:
+    ) -> Result<PersistentCandidateAdmissionV1, text>:
         if name.trim() == "":
-            return self._record_persistent_failure_v1(expected_witness, name, "empty function name", no_compile_guard)
+            val blank_msg = if no_compile_guard:
+                "E-JIT-PERSISTENT-PRE-ENTRY: empty function name (no_compile_guard)"
+            else:
+                "E-JIT-PERSISTENT-PRE-ENTRY: empty function name"
+            return Err(blank_msg)
         val witness_res = jit_persistent_witness_admit_v2(
             expected_witness, cached_witness, host_cpu_features, obj_contract.payload_sha256
         )
         if witness_res.is_err():
             return self._record_persistent_failure_v1(expected_witness, name, witness_res.unwrap_err(), no_compile_guard)
+        if name != cached_witness.function_id or expected_witness.function_id != cached_witness.function_id:
+            val mismatch_msg = "E-JIT-PERSISTENT-PRE-ENTRY: rejected_witness_mismatch: requested name '{name}' does not match witness function_id '{cached_witness.function_id}'"
+            val full_msg = if no_compile_guard:
+                "{mismatch_msg} (no_compile_guard)"
+            else:
+                mismatch_msg
+            return Err(full_msg)
         val obj_res = jit_executable_object_validate_v1(obj_contract, host_cpu_features)
         if obj_res.is_err():
             return self._record_persistent_failure_v1(expected_witness, name, obj_res.unwrap_err(), no_compile_guard)
@@ -388,27 +422,34 @@ class TieredJitManager:
                 "rejected_witness_mismatch: object contract entry descriptor mismatch",
                 no_compile_guard
             )
+        val requested_name = match cached_witness.opt_tier:
+            case JitEngineKindV1.Interpreter: "interpreter"
+            case JitEngineKindV1.ExecIr: "exec_ir"
+            case JitEngineKindV1.FastJit: "jit"
+            case JitEngineKindV1.OptimizedJit: "jit"
+            case JitEngineKindV1.Aot: "native"
         val tier_name = match cached_witness.opt_tier:
             case JitEngineKindV1.Interpreter: "interpreter"
             case JitEngineKindV1.ExecIr: "exec_ir"
             case JitEngineKindV1.FastJit: "fast_jit"
             case JitEngineKindV1.OptimizedJit: "optimized_jit"
             case JitEngineKindV1.Aot: "aot"
+        # Metadata-only pre-execution admission: no bytes hashed, loaded, or executed.
         val receipt = ExecutionCacheReceiptV1(
-            requested: "jit",
-            actual: "jit",
+            requested: requested_name,
+            actual: "none",
             artifact: "{cached_witness.function_id}@{cached_witness.payload_sha256}",
             tier: tier_name,
-            source_authority: "persistent_witness_v2",
-            source_bytes_hashed: obj_contract.payload_byte_len,
+            source_authority: "persistent_witness_metadata_only",
+            source_bytes_hashed: 0,
             dependency_replay: "matched",
-            payload_verified: true,
+            payload_verified: false,
             parser_calls: 0,
             lowering_calls: 0,
             codegen_calls: 0,
             init_calls: 0,
-            entry_calls: 1,
-            entry_returned: true,
+            entry_calls: 0,
+            entry_returned: false,
             fallback: false,
             failure_phase: ExecutionFailurePhaseV1.None
         )
@@ -418,7 +459,17 @@ class TieredJitManager:
         val key = _persistent_failure_key_v1(expected_witness.action_digest, expected_witness.provider_build)
         self.persistent_failures.remove(key)
         self.persistent_failure_providers.remove(key)
-        checked
+        Ok(PersistentCandidateAdmissionV1(
+            admitted: true,
+            action_digest: cached_witness.action_digest,
+            provider_build: cached_witness.provider_build,
+            function_id: cached_witness.function_id,
+            opt_tier: cached_witness.opt_tier,
+            entry_symbol: cached_witness.entry.symbol_name,
+            jit_creations_after: self.jit_creations,
+            no_compile_guard: no_compile_guard,
+            receipt: checked.unwrap()
+        ))
 
     me set_max_live_generations(max_live: i64):
         self.generation_ledger = JitGenerationLedgerV1(
@@ -1023,6 +1074,7 @@ class TieredJitManager:
         self.cache_witnesses = {}
         self.persistent_failures = {}
         self.persistent_failure_providers = {}
+        self.retired_generations = {}
         self.generation_ledger = _tiered_jit_default_ledger(self.generation_ledger.max_live_generations.value)
         self.witness_invalidations = 0
         self.hotspot_service = jit_hotspot_shared_service_create(self.config)

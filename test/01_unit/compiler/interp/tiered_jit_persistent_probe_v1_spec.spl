@@ -4,7 +4,7 @@
 
 use std.spec.{describe, it, expect, step}
 use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier, FunctionProfile, jit_var_optimization_facts_none}
-use compiler.interp.execution.tiered_jit_manager.{TieredJitManager}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager, PersistentCandidateAdmissionV1}
 use compiler.interp.execution.jit_cache_witness_v1.{
     JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
     JitGenerationIdV1, JitGenerationCapV1, JitGenerationLedgerV1,
@@ -78,7 +78,7 @@ fn sample_object(payload_sha: text, text_offset: i64, entry: EntryDescriptorV1) 
     )
 
 describe "TieredJitManager probe_persistent_candidate_v1":
-    it "returns a verified zero-codegen receipt without creating the JIT engine":
+    it "returns an honest non-executed admission without creating the JIT engine":
         step("Probe matching persistent witness and object contract under no_compile_guard")
         var m = TieredJitManager.create(quiet_config())
         val expected = sample_witness(DIGEST_A, "cranelift-2026-12", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
@@ -87,25 +87,60 @@ describe "TieredJitManager probe_persistent_candidate_v1":
 
         val res = m.probe_persistent_candidate_v1("fn_add", expected, expected, obj, host, true)
         expect(res.is_ok()).to_equal(true)
-        val receipt = res.unwrap()
+        val admission: PersistentCandidateAdmissionV1 = res.unwrap()
+        expect(admission.admitted).to_equal(true)
+        expect(admission.action_digest).to_equal(DIGEST_A)
+        expect(admission.provider_build).to_equal("cranelift-2026-12")
+        expect(admission.function_id).to_equal("fn_add")
+        expect(admission.opt_tier).to_equal(JitEngineKindV1.FastJit)
+        expect(admission.entry_symbol).to_equal("_simple_fn_add")
+        expect(admission.jit_creations_after).to_equal(0)
+        expect(admission.no_compile_guard).to_equal(true)
+        val receipt = admission.receipt
         expect(receipt.requested).to_equal("jit")
-        expect(receipt.actual).to_equal("jit")
+        expect(receipt.actual).to_equal("none")
         expect(receipt.tier).to_equal("fast_jit")
-        expect(receipt.payload_verified).to_equal(true)
+        expect(receipt.source_authority).to_equal("persistent_witness_metadata_only")
+        expect(receipt.payload_verified).to_equal(false)
         expect(receipt.parser_calls).to_equal(0)
         expect(receipt.lowering_calls).to_equal(0)
         expect(receipt.codegen_calls).to_equal(0)
         expect(receipt.init_calls).to_equal(0)
-        expect(receipt.entry_calls).to_equal(1)
-        expect(receipt.entry_returned).to_equal(true)
+        expect(receipt.entry_calls).to_equal(0)
+        expect(receipt.entry_returned).to_equal(false)
         expect(receipt.fallback).to_equal(false)
         expect(receipt.failure_phase).to_equal(ExecutionFailurePhaseV1.None)
-        expect(receipt.source_bytes_hashed).to_equal(obj.payload_byte_len)
+        expect(receipt.source_bytes_hashed).to_equal(0)
         expect(execution_cache_receipt_validate_v1(receipt, true).is_ok()).to_equal(true)
         expect(m.jit_created()).to_equal(false)
         expect(m.jit_creation_count()).to_equal(0)
         expect(m.has_compile_failed("fn_add")).to_equal(false)
         expect(m.persistent_failure_for_v1(DIGEST_A, "cranelift-2026-12").is_none()).to_equal(true)
+
+        # Aot tier must report requested="native" and actual="none" (never hardcoded "jit")
+        val aot_w = JitPersistentArtifactWitnessV2(
+            action_digest: expected.action_digest,
+            mir_identity: expected.mir_identity,
+            function_id: expected.function_id,
+            specialization_key: expected.specialization_key,
+            dependency_digest: expected.dependency_digest,
+            provider_build: expected.provider_build,
+            target_triple: expected.target_triple,
+            abi_hash: expected.abi_hash,
+            cpu_features: expected.cpu_features,
+            guard_schema: expected.guard_schema,
+            payload_sha256: expected.payload_sha256,
+            opt_tier: JitEngineKindV1.Aot,
+            proof_kind: expected.proof_kind,
+            entry: expected.entry
+        )
+        val aot_res = m.probe_persistent_candidate_v1("fn_add", aot_w, aot_w, obj, host, true)
+        expect(aot_res.is_ok()).to_equal(true)
+        val aot_adm = aot_res.unwrap()
+        expect(aot_adm.receipt.requested).to_equal("native")
+        expect(aot_adm.receipt.tier).to_equal("aot")
+        expect(aot_adm.receipt.actual).to_equal("none")
+        expect(aot_adm.receipt.entry_calls).to_equal(0)
         m.cleanup()
 
     it "fails closed pre-entry without creating JIT or poisoning the bare function name":
@@ -160,10 +195,21 @@ describe "TieredJitManager probe_persistent_candidate_v1":
         expect(r_entry.unwrap_err()).to_contain("entry descriptor mismatch")
         expect(m.jit_creation_count()).to_equal(0)
 
-        # Blank function name fails pre-entry
-        val r_blank = m.probe_persistent_candidate_v1("   ", expected, expected, good_obj, host, true)
+        # Blank function name fails pre-entry WITHOUT poisoning the valid witness key
+        val fresh_expected = sample_witness(DIGEST_D, "prov-fresh", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val r_blank = m.probe_persistent_candidate_v1("   ", fresh_expected, fresh_expected, good_obj, host, true)
         expect(r_blank.is_err()).to_equal(true)
         expect(r_blank.unwrap_err()).to_contain("empty function name")
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-fresh").is_none()).to_equal(true)
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Mismatched requested name vs witness function_id fails closed WITHOUT poisoning witness key
+        val r_fn_mismatch = m.probe_persistent_candidate_v1("wrong_fn", fresh_expected, fresh_expected, good_obj, host, true)
+        expect(r_fn_mismatch.is_err()).to_equal(true)
+        expect(r_fn_mismatch.unwrap_err()).to_contain("does not match witness function_id")
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-fresh").is_none()).to_equal(true)
+        expect(m.has_compile_failed("wrong_fn")).to_equal(false)
+        expect(m.has_compile_failed("fn_add")).to_equal(false)
         expect(m.jit_creation_count()).to_equal(0)
         m.cleanup()
 
@@ -201,6 +247,22 @@ describe "TieredJitManager probe_persistent_candidate_v1":
         m.clear_persistent_failures_for_provider_v1("cranelift:v1")
         expect(m.persistent_failure_for_v1(DIGEST_B, "cranelift:v1").is_none()).to_equal(true)
         expect(m.jit_creation_count()).to_equal(0)
+
+        # Length-prefixed key prevents ("a:b", "c") vs ("a", "b:c") collisions
+        val w_ab_c = sample_witness("a:b", "c", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val w_a_bc = sample_witness("a", "b:c", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val bad_none = sample_witness("a:b", "c", JitIrProofKindV1.None, DIGEST_C)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_ab_c, bad_none, obj, host, true).is_err()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a:b", "c").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_none()).to_equal(true)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_a_bc, bad_none, obj, host, true).is_err()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a:b", "c").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_some()).to_equal(true)
+        m.clear_persistent_failures_for_provider_v1("c")
+        expect(m.persistent_failure_for_v1("a:b", "c").is_none()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_some()).to_equal(true)
+        m.clear_persistent_failures_for_provider_v1("b:c")
+        expect(m.persistent_failure_for_v1("a", "b:c").is_none()).to_equal(true)
         m.cleanup()
 
     it "clears persistent failure entries during cleanup":
@@ -285,12 +347,41 @@ describe "TieredJitManager retire_generation_v1":
         expect(r_ok1.unwrap().live_count.value).to_equal(1)
         expect(m.get_generation_ledger().live_count.value).to_equal(1)
 
+        # Double-retire of gen_id 1 must be rejected without decrementing live_count
+        val r_dup = m.retire_generation_v1(1, 0)
+        expect(r_dup.is_err()).to_equal(true)
+        expect(r_dup.unwrap_err()).to_contain("E-JIT-GENERATION-ALREADY-RETIRED")
+        expect(m.get_generation_ledger().live_count.value).to_equal(1)
+
         val r_ok2 = m.retire_generation_v1(2, 0)
         expect(r_ok2.is_ok()).to_equal(true)
         expect(r_ok2.unwrap().live_count.value).to_equal(0)
 
         val r_empty = m.retire_generation_v1(2, 0)
         expect(r_empty.is_err()).to_equal(true)
-        expect(r_empty.unwrap_err()).to_contain("E-JIT-GENERATION-EMPTY")
+        expect(r_empty.unwrap_err()).to_contain("E-JIT-GENERATION-ALREADY-RETIRED")
         expect(m.get_generation_ledger().live_count.value).to_equal(0)
+
+        # Empty ledger guard for an unretired generation id
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 3),
+            live_count: JitGenerationCapV1(value: 0),
+            max_live_generations: JitGenerationCapV1(value: 4),
+            total_created: JitGenerationCapV1(value: 3)
+        )
+        val r_zero_live = m.retire_generation_v1(3, 0)
+        expect(r_zero_live.is_err()).to_equal(true)
+        expect(r_zero_live.unwrap_err()).to_contain("E-JIT-GENERATION-EMPTY")
+
+        # cleanup() resets retired_generations so fresh generation 1 can retire again
+        m.cleanup()
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 1),
+            live_count: JitGenerationCapV1(value: 1),
+            max_live_generations: JitGenerationCapV1(value: 4),
+            total_created: JitGenerationCapV1(value: 1)
+        )
+        val r_after_cleanup = m.retire_generation_v1(1, 0)
+        expect(r_after_cleanup.is_ok()).to_equal(true)
+        expect(r_after_cleanup.unwrap().live_count.value).to_equal(0)
         m.cleanup()
