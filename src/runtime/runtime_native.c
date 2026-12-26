@@ -17915,28 +17915,57 @@ int8_t rt_dict_clear(int64_t dict) {
  * the dictionary's existing thread-safety contract. */
 /* One unit per registry probe plus one payload operation. The optional reader
  * permits at most 64 probes per membership; longer collision tails fail closed
- * instead of spending global registry capacity for every key byte. No waiting for a
- * contended registry lock: a concurrent owner is unsupported and fails closed. */
+ * instead of spending global registry capacity for every key byte. Contended
+ * registry locks retry for a small fixed budget (never deadlocking if held on
+ * the current thread) and return RT_DICT_SCOPE_READ_BUSY_V1 (-2) instead of
+ * conflating lock contention with stale/invalid (-1). */
 #define RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 64
+#ifndef RT_DICT_SCOPE_READ_BUSY_V1
+#define RT_DICT_SCOPE_READ_BUSY_V1 (-2)
+#endif
+#define RT_DICT_SCOPE_READ_TRY_LOCK_ATTEMPTS_V1 64
+
+static int core_immortal_shard_try_acquire_bounded(RtCoreImmortalShard* s) {
+    for (int attempt = 0; attempt < RT_DICT_SCOPE_READ_TRY_LOCK_ATTEMPTS_V1; attempt++) {
+        if (!atomic_flag_test_and_set_explicit(&s->lock, memory_order_acquire)) {
+            return 1;
+        }
+#if defined(_WIN32)
+        SwitchToThread();
+#else
+        if ((attempt & 7) == 7) sched_yield();
+#endif
+    }
+    return 0;
+}
+
 int64_t rt_dict_scope_read_bound_v1(void) {
-    if (atomic_flag_test_and_set_explicit(&rt_core_immortal_registry_lock, memory_order_acquire)) return -1;
+    if (!core_immortal_shard_try_acquire_bounded(&rt_core_immortal_shards[0])) {
+        return RT_DICT_SCOPE_READ_BUSY_V1;
+    }
     size_t cap = core_immortal_max_cap();
     core_immortal_shard_release(&rt_core_immortal_shards[0]);
     size_t probes = cap < RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 ? cap : RT_DICT_SCOPE_READ_PROBE_LIMIT_V1;
     return (int64_t)probes * 3 + 1;
 }
 
-static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t* fuel) {
+static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t* fuel, int* out_busy) {
+    if (out_busy) *out_busy = 0;
     uintptr_t raw = (uintptr_t)value;
     if (raw < 4096 || (raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return NULL;
     uintptr_t ptr = raw & ~RT_VALUE_TAG_MASK;
-    /* Shard 0 stays the single scope-read gate: a held gate fails closed
-     * for every dict, then the dict's own shard is try-locked too. */
+    /* Shard 0 stays the single scope-read gate: a held gate retries briefly and
+     * reports busy (-2) rather than stale (-1), then the dict's own shard is
+     * try-locked with the same bounded retry. */
     RtCoreImmortalShard* gate = &rt_core_immortal_shards[0];
     RtCoreImmortalShard* shard = core_immortal_shard(ptr);
-    if (atomic_flag_test_and_set_explicit(&gate->lock, memory_order_acquire)) return NULL;
-    if (shard != gate && atomic_flag_test_and_set_explicit(&shard->lock, memory_order_acquire)) {
+    if (!core_immortal_shard_try_acquire_bounded(gate)) {
+        if (out_busy) *out_busy = 1;
+        return NULL;
+    }
+    if (shard != gate && !core_immortal_shard_try_acquire_bounded(shard)) {
         core_immortal_shard_release(gate);
+        if (out_busy) *out_busy = 1;
         return NULL;
     }
     size_t cap = shard->cap;
@@ -17961,10 +17990,15 @@ static void* core_dict_scope_read_heap_v1(int64_t value, uint32_t kind, int64_t*
 }
 
 static RtCoreDict* core_dict_scope_read_checked_v1(
-    int64_t dict, int64_t owner, int64_t epoch, int64_t fuel) {
+    int64_t dict, int64_t owner, int64_t epoch, int64_t fuel, int* out_busy) {
+    if (out_busy) *out_busy = 0;
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) {
+        if (out_busy) *out_busy = 1;
+        return NULL;
+    }
     if (bound < 0 || fuel < bound) return NULL;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, out_busy);
     if (!d || owner <= 0 || epoch <= 0 || d->read_owner != owner ||
         d->read_epoch != epoch || d->read_backing <= 0 || !d->entries)
         return NULL;
@@ -17973,22 +18007,30 @@ static RtCoreDict* core_dict_scope_read_checked_v1(
 
 int64_t rt_dict_scope_read_owner_v1(int64_t dict, int64_t fuel) {
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (bound < 0 || fuel < bound) return -1;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     return d && d->read_owner > 0 && d->read_epoch > 0 ? d->read_owner : -1;
 }
 
 int64_t rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel) {
     int64_t bound = rt_dict_scope_read_bound_v1();
+    if (bound == RT_DICT_SCOPE_READ_BUSY_V1) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (bound < 0 || fuel < bound) return -1;
-    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_heap_v1(dict, RT_VALUE_HEAP_DICT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     return d && owner > 0 && d->read_owner == owner && d->read_epoch > 0
         ? d->read_epoch : -1;
 }
 
 int64_t rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner,
     int64_t epoch, int64_t field, int64_t fuel) {
-    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!d || d->cap <= 0 || d->len < 0 || d->len > d->cap ||
         (uint64_t)d->cap > INT64_MAX / sizeof(RtCoreDictEntry)) return -1;
     switch (field) {
@@ -18004,7 +18046,9 @@ int64_t rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner,
 
 int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner,
     int64_t epoch, int64_t slot, int64_t field, int64_t byte_index, int64_t fuel) {
-    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel);
+    int busy = 0;
+    RtCoreDict* d = core_dict_scope_read_checked_v1(dict, owner, epoch, fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!d || slot < 0 || slot >= d->cap) return -1;
     RtCoreDictEntry* entry = &d->entries[slot];
     if (field == 0) return entry->occupied == 1 ? 1 : 0;
@@ -18016,9 +18060,11 @@ int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner,
         ? registry_cap : RT_DICT_SCOPE_READ_PROBE_LIMIT_V1;
     if ((uint64_t)fuel <= owner_probes) return -1;
     fuel -= (int64_t)owner_probes;
-    RtCoreString* key = core_dict_scope_read_heap_v1(entry->key, RT_VALUE_HEAP_STRING, &fuel);
+    RtCoreString* key = core_dict_scope_read_heap_v1(entry->key, RT_VALUE_HEAP_STRING, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!key || key->len > INT64_MAX) return -1;
-    RtCoreWideInt* wide = core_dict_scope_read_heap_v1(entry->value, RT_VALUE_HEAP_INT, &fuel);
+    RtCoreWideInt* wide = core_dict_scope_read_heap_v1(entry->value, RT_VALUE_HEAP_INT, &fuel, &busy);
+    if (busy) return RT_DICT_SCOPE_READ_BUSY_V1;
     if (!wide && !rt_core_is_int(entry->value)) return -1;
     int64_t value = wide ? wide->value : rt_core_as_int(entry->value);
     if (value < 0) return -1;
@@ -24022,12 +24068,13 @@ bool rt_dir_create(const uint8_t* path_ptr, uint64_t path_len, bool recursive) {
     return rt_dir_create_cpath(path, recursive);
 }
 
-#if !defined(_WIN32)
 /* Most bytes rt_process_run takes from one stream of a child. More is an
  * error: memory that runs out stops the whole program. */
 #ifndef RT_PROCESS_RUN_OUTPUT_LIMIT
 #define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)
 #endif
+
+#if !defined(_WIN32)
 
 /* Drain one chunk from a child output pipe without exceeding the limit.
  * Returns: 1 = keep polling, 0 = EOF or fatal read error, -1 = limit exceeded. */
@@ -24096,9 +24143,10 @@ static void rt_process_reap_pid(pid_t pid, int* status) {
 static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArray* args) {
 #if defined(_WIN32)
     /* The Windows capture owner handles argv quoting, both output streams and
-     * raw exit codes. Zero deadline and -1 capture cap preserve unbounded run
-     * semantics; the POSIX popen/status encoding below is not a Windows ABI. */
-    return rt_process_run_bounded(cmd, cmd_len, args, 0, -1);
+     * raw exit codes, and enforces RT_PROCESS_RUN_OUTPUT_LIMIT by terminating
+     * the child Job and returning ("", "process output is larger than the limit", -1)
+     * on overflow, matching the POSIX path below. */
+    return rt_process_run_win_limited(cmd, cmd_len, args, (int64_t)RT_PROCESS_RUN_OUTPUT_LIMIT);
 #else
     SplArray* result = rt_array_new(3);
     if (!cmd || cmd_len == 0 || cmd_len > (uint64_t)SIZE_MAX - 1 || cmd_len > (uint64_t)INT64_MAX) {

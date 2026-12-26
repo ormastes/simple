@@ -1262,7 +1262,8 @@ int8_t   rt_array_insert(int64_t array_value, int64_t index, int64_t value);
 /* Tagged array index or dictionary key; returns the removed element/value. */
 int64_t  rt_collection_remove(int64_t receiver, int64_t key);
 int64_t  rt_dict_new(int64_t cap_hint);
-/* Borrowed scope Dict<text, nonnegative i64>; scalar errors are -1. */
+/* Borrowed scope Dict<text, nonnegative i64>; -1 = refused/stale/invalid, -2 = lock busy. */
+#define RT_DICT_SCOPE_READ_BUSY_V1 (-2)
 int64_t rt_dict_scope_read_bound_v1(void);
 int64_t rt_dict_scope_read_owner_v1(int64_t dict, int64_t fuel);
 int64_t rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel);
@@ -1571,6 +1572,10 @@ int64_t   rt_process_spawn_session_value(int64_t cmd, SplArray* args);
 int64_t   rt_process_run_timeout(const char* cmd, uint64_t cmd_len, SplArray* args, int64_t timeout_ms);
 SplArray* rt_process_run_bounded(const char* cmd, uint64_t cmd_len, SplArray* args,
                                  int64_t timeout_ms, int64_t max_output_bytes);
+#if defined(_WIN32)
+SplArray* rt_process_run_win_limited(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t max_output_bytes);
+#endif
 SplArray* rt_process_run_with_limits(const char* cmd, uint64_t cmd_len, SplArray* args,
                                      int64_t timeout_ms, int64_t memory_bytes,
                                      int64_t cpu_seconds, int64_t max_fds,

@@ -9,6 +9,8 @@ int main(void) { puts("SKIP: rt_dict_scope_read_selfcheck is POSIX-only; no Wind
  * can retain/reissue one real dictionary header to make address reuse exact. */
 #include "../runtime_native.c"
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/resource.h>
 
 static size_t allocations;
@@ -148,6 +150,65 @@ static void check_insertion_order(void) {
     assert_key_order(gap, gorder, gn);
 }
 
+static atomic_int concurrent_stop;
+
+static void* dict_churn_worker(void* arg) {
+    int worker_id = *(int*)arg;
+    char key[32];
+    int n = 0;
+    while (!atomic_load_explicit(&concurrent_stop, memory_order_relaxed)) {
+        int64_t tmp = rt_dict_new(0);
+        snprintf(key, sizeof key, "w%d-%d", worker_id, n & 15);
+        rt_dict_set(tmp, text_key(key), rt_value_int(n));
+        rt_dict_free_deep(tmp);
+        n++;
+    }
+    return NULL;
+}
+
+static void check_concurrent_dict_creation_never_stale(int64_t d, int64_t o, int64_t e, int64_t live) {
+    atomic_store_explicit(&concurrent_stop, 0, memory_order_release);
+    enum { WORKERS = 4, ITERS = 10000 };
+    pthread_t threads[WORKERS];
+    int ids[WORKERS];
+    for (int i = 0; i < WORKERS; i++) {
+        ids[i] = i;
+        assert(pthread_create(&threads[i], NULL, dict_churn_worker, &ids[i]) == 0);
+    }
+    int64_t busy_count = 0;
+    int64_t ok_count = 0;
+    for (int i = 0; i < ITERS; i++) {
+        int64_t b = rt_dict_scope_read_bound_v1();
+        assert(b != -1);
+        if (b == RT_DICT_SCOPE_READ_BUSY_V1) { busy_count++; continue; }
+        assert(b > 0);
+        int64_t got_o = rt_dict_scope_read_owner_v1(d, b);
+        assert(got_o != -1);
+        if (got_o == RT_DICT_SCOPE_READ_BUSY_V1) { busy_count++; continue; }
+        assert(got_o == o);
+        int64_t got_e = rt_dict_scope_read_epoch_v1(d, o, b);
+        assert(got_e != -1);
+        if (got_e == RT_DICT_SCOPE_READ_BUSY_V1) { busy_count++; continue; }
+        assert(got_e == e);
+        int64_t got_len = rt_dict_scope_read_meta_v1(d, o, e, 1, b);
+        assert(got_len != -1);
+        if (got_len == RT_DICT_SCOPE_READ_BUSY_V1) { busy_count++; continue; }
+        assert(got_len == 2049);
+        int64_t got_val = rt_dict_scope_read_slot_v1(d, o, e, live, 1, 0, b);
+        assert(got_val != -1);
+        if (got_val == RT_DICT_SCOPE_READ_BUSY_V1) { busy_count++; continue; }
+        assert(got_val == 77);
+        ok_count++;
+    }
+    atomic_store_explicit(&concurrent_stop, 1, memory_order_release);
+    for (int i = 0; i < WORKERS; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+    assert(ok_count > 0);
+    printf("PASS concurrent-scope-read ok=%lld busy=%lld stale=0\n",
+        (long long)ok_count, (long long)busy_count);
+}
+
 int main(void) {
     check_insertion_order();
     int64_t d = rt_dict_new(0), o = owner_of(d), e = epoch_of(d, o);
@@ -244,9 +305,13 @@ int main(void) {
     }
     assert(reused);
     atomic_flag_test_and_set_explicit(&rt_core_immortal_registry_lock, memory_order_acquire);
-    assert(rt_dict_scope_read_bound_v1() == -1);
-    assert(rt_dict_scope_read_owner_v1(d, 193) == -1);
+    assert(rt_dict_scope_read_bound_v1() == RT_DICT_SCOPE_READ_BUSY_V1);
+    assert(rt_dict_scope_read_owner_v1(d, 193) == RT_DICT_SCOPE_READ_BUSY_V1);
+    assert(rt_dict_scope_read_epoch_v1(d, o, 193) == RT_DICT_SCOPE_READ_BUSY_V1);
+    assert(rt_dict_scope_read_meta_v1(d, o, e, 1, 193) == RT_DICT_SCOPE_READ_BUSY_V1);
+    assert(rt_dict_scope_read_slot_v1(d, o, e, live, 1, 0, 193) == RT_DICT_SCOPE_READ_BUSY_V1);
     atomic_flag_clear_explicit(&rt_core_immortal_registry_lock, memory_order_release);
+    check_concurrent_dict_creation_never_stale(d, o, e, live);
     /* Overflow is irreversible while ordinary set still succeeds. */
     RtCoreDict* raw = rt_core_as_dict(d);
     raw->read_epoch = INT64_MAX;

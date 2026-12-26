@@ -1,0 +1,61 @@
+# @req REQ-SSPEC-APP
+"""Prevention spec for ui_web_wm_connect_spec_leaves_its_server_running_2026-12-25.
+
+Verifies both:
+1. Live session teardown: spawning a `timeout` wrapper with a long-lived child
+   inside `process_spawn_session` and calling `process_kill` terminates BOTH
+   the `timeout` session leader AND its descendant process, leaving neither alive.
+2. Regression guard: `test/01_unit/app/ui/ui_web_wm_connect_spec.spl` continues
+   to spawn the server with `process_spawn_session` (`exec env ... timeout 900`)
+   and assert both session and port termination in its final teardown case.
+"""
+use std.spec.*
+use std.io_runtime.{file_delete, getpid, process_run_timeout, read_file}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.process_ops.{process_is_running, process_kill, process_spawn_session}
+
+describe "ui_web_wm_connect session teardown prevention":
+    it "terminates both the timeout wrapper and its grandchild server when killing the session":
+        val pid_file = "/tmp/simple_ui_web_wm_prev_{getpid()}.pid"
+        val _clean0 = file_delete(pid_file)
+        val cmd = "exec timeout 900 sh -c 'sleep 300 & echo $! > " + pid_file + "; wait'"
+        val session_pid = process_spawn_session("sh", ["-c", cmd]).unwrap()
+        expect(session_pid > 0).to_equal(true)
+
+        var child_pid_text = ""
+        var tries = 0
+        while tries < 50 and child_pid_text == "":
+            sleep_ms(50)
+            child_pid_text = read_file(pid_file).trim()
+            tries = tries + 1
+        expect(child_pid_text != "").to_equal(true)
+
+        val (_o0, _e0, alive_before) = process_run_timeout("sh", ["-c", "kill -0 " + child_pid_text], 5000)
+        expect(alive_before).to_equal(0)
+        expect(process_is_running(session_pid)).to_equal(true)
+
+        val killed = process_kill(session_pid)
+        expect(killed).to_equal(true)
+
+        var leader_alive = true
+        var child_alive = true
+        var wait_tries = 0
+        while (leader_alive or child_alive) and wait_tries < 50:
+            sleep_ms(50)
+            leader_alive = process_is_running(session_pid)
+            val (_o1, _e1, rc1) = process_run_timeout("sh", ["-c", "kill -0 " + child_pid_text], 5000)
+            child_alive = rc1 == 0
+            wait_tries = wait_tries + 1
+
+        val _clean1 = file_delete(pid_file)
+        expect(leader_alive).to_equal(false)
+        expect(child_alive).to_equal(false)
+
+    it "keeps ui_web_wm_connect_spec on process_spawn_session with full teardown verification":
+        val spec = read_file("test/01_unit/app/ui/ui_web_wm_connect_spec.spl")
+        expect(spec).to_contain("process_spawn_session(")
+        expect(spec).to_contain("exec env ")
+        expect(spec).to_contain("process_kill(server.pid)")
+        expect(spec).to_contain("process_is_running(server.pid)")
+        expect(spec).to_contain("TcpStream.connect(")
+        expect(spec.contains("process_spawn_async(")).to_equal(false)
