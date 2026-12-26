@@ -10,12 +10,16 @@ use std.spec.step
 
 use std.spec.*
 
+use std.common.types.{Timestamp}
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
-use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{TlsVersion}
+use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{CertChain, TlsVersion}
 use std.gc_async_mut.gpu.browser_engine.net.fetch.{FetchEngine}
 use std.gc_async_mut.gpu.browser_engine.net.h1_client.{MockResponseRegistry, set_mock_registry}
-use std.gc_async_mut.gpu.browser_engine.net.tls.{validated_negotiated_tls_version}
+use std.gc_async_mut.gpu.browser_engine.net.tls.{
+    TlsFailureKind, validated_negotiated_tls_version,
+    verify_certificate, verify_certificate_at
+}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 use std.js.types.pair.{Pair}
 
@@ -263,3 +267,86 @@ describe "Browser TLS negotiated protocol policy":
 
         expect(fetch.fetch_single_hop(cors_request).is_err()).to_be(true)
         set_mock_registry(MockResponseRegistry.create())
+
+describe "Browser TLS certificate SAN-only hostname matching (RFC 6125 6.4.4)":
+    # @manual scenario evidence
+
+    it "rejects metadata certificate descriptions without san even when cn matches":
+        # @req REQ-SSPEC-LIB
+        step("rejects metadata certificate descriptions without san even when cn matches")
+        val cn_only_chain = CertChain(
+            certs: ["cn=example.com"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        val cn_only_verdict = verify_certificate_at(
+            cn_only_chain, "example.com", Timestamp(value: 1000)
+        )
+        expect(cn_only_verdict.failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+        expect(verify_certificate(cn_only_chain, "example.com").is_err()).to_equal(true)
+
+        val full_meta_no_san = CertChain(
+            certs: ["CN=example.com;notBefore=100;notAfter=2000;issuer=ISRG Root X1"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        val no_san_verdict = verify_certificate_at(
+            full_meta_no_san, "example.com", Timestamp(value: 1000)
+        )
+        expect(no_san_verdict.failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+
+        val empty_san = CertChain(
+            certs: ["CN=example.com;SAN=;notBefore=100;notAfter=2000;issuer=ISRG Root X1"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        val empty_san_verdict = verify_certificate_at(
+            empty_san, "example.com", Timestamp(value: 1000)
+        )
+        expect(empty_san_verdict.failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+
+    it "matches exact DNS SAN entries and preserves bare non-metadata shorthand":
+        # @req REQ-SSPEC-LIB
+        step("matches exact DNS SAN entries and preserves bare non-metadata shorthand")
+        val dns_san_chain = CertChain(
+            certs: ["CN=unrelated.test;SAN=DNS:example.com;notBefore=100;notAfter=2000;issuer=ISRG Root X1"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        val ok_verdict = verify_certificate_at(
+            dns_san_chain, "example.com", Timestamp(value: 1000)
+        )
+        expect(ok_verdict.failure == TlsFailureKind.None).to_equal(true)
+
+        val case_ok = verify_certificate_at(
+            dns_san_chain, "EXAMPLE.COM", Timestamp(value: 1000)
+        )
+        expect(case_ok.failure == TlsFailureKind.None).to_equal(true)
+
+        val mismatch_verdict = verify_certificate_at(
+            dns_san_chain, "other.example.com", Timestamp(value: 1000)
+        )
+        expect(mismatch_verdict.failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+
+        val bare_chain = CertChain(
+            certs: ["example.com"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        expect(verify_certificate_at(bare_chain, "example.com", Timestamp(value: 1000)).failure == TlsFailureKind.None).to_equal(true)
+        expect(verify_certificate_at(bare_chain, "other.com", Timestamp(value: 1000)).failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+
+    it "matches wildcard DNS SAN and IP SAN entries":
+        # @req REQ-SSPEC-LIB
+        step("matches wildcard DNS SAN and IP SAN entries")
+        val wildcard_chain = CertChain(
+            certs: ["SAN=DNS:*.example.com;notBefore=100;notAfter=2000;issuer=ISRG Root X1"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        expect(verify_certificate_at(wildcard_chain, "api.example.com", Timestamp(value: 1000)).failure == TlsFailureKind.None).to_equal(true)
+        expect(verify_certificate_at(wildcard_chain, "example.com", Timestamp(value: 1000)).failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+        expect(verify_certificate_at(wildcard_chain, "a.b.example.com", Timestamp(value: 1000)).failure == TlsFailureKind.HostnameMismatch).to_equal(true)
+
+        val ip_chain = CertChain(
+            certs: ["SAN=IP:192.0.2.10, IP:2001:db8::1;notBefore=100;notAfter=2000;issuer=ISRG Root X1"],
+            ca_certs: ["ISRG Root X1"]
+        )
+        expect(verify_certificate_at(ip_chain, "192.0.2.10", Timestamp(value: 1000)).failure == TlsFailureKind.None).to_equal(true)
+        expect(verify_certificate_at(ip_chain, "2001:db8::1", Timestamp(value: 1000)).failure == TlsFailureKind.None).to_equal(true)
+        expect(verify_certificate_at(ip_chain, "[2001:db8::1]", Timestamp(value: 1000)).failure == TlsFailureKind.None).to_equal(true)
+        expect(verify_certificate_at(ip_chain, "192.0.2.11", Timestamp(value: 1000)).failure == TlsFailureKind.HostnameMismatch).to_equal(true)
