@@ -13,6 +13,7 @@ set -eu
 # reject the receipt instead of degrading to a weaker claim.
 usage() {
     echo "usage: $0 --capture-retained-perf-receipt RUN_DIR RECEIPT.env" >&2
+    echo "       $0 --extract-frame-samples LAUNCH_LOG OUT_FILE [--warmup-skip N]" >&2
     echo "       $0 --self-test" >&2
     exit 2
 }
@@ -40,6 +41,11 @@ require_into() {
 
 positive_int() {
     case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+}
+
+nonneg_int() {
+    case "$1" in 0) return 0 ;; esac
+    positive_int "$1"
 }
 
 sha256_file() {
@@ -79,6 +85,148 @@ provenance_into() {
     done
     IFS=$_pi_old_ifs
     eval "$_pi_var=''"
+}
+
+# Extract `[hosted-wm] frame-timing elapsed_us=<N> warmup=<bool> revision=<R> <provenance>`
+# lines from a launch log into `frame_samples_ns.txt` (one nanosecond integer per line).
+# Skips `warmup=true` lines (and optionally the first `warmup_skip` `warmup=false` lines)
+# while rejecting malformed, negative, zero, empty, fallback, or non-live samples fail-closed.
+extract_frame_samples() {
+    _efs_log=$1
+    _efs_out=$2
+    _efs_skip=${3:-0}
+    _efs_expected_backend=${4:-}
+
+    nonneg_int "$_efs_skip" || fail invalid-warmup_frames
+    [ -s "$_efs_log" ] || fail missing-launch-log
+
+    mkdir -p "$(dirname -- "$_efs_out")"
+    _efs_tmp="${_efs_out}.tmp.$$"
+    : >"$_efs_tmp"
+    _efs_skip_rem=$_efs_skip
+    _efs_count=0
+
+    while IFS= read -r _efs_line || [ -n "$_efs_line" ]; do
+        _efs_line="${_efs_line%$_WMR_CR}"
+        case "$_efs_line" in
+            "[hosted-wm] frame-timing")
+                rm -f "$_efs_tmp"
+                fail invalid-frame-timing-sample
+                ;;
+            "[hosted-wm] frame-timing "*)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        _efs_rest="${_efs_line#"[hosted-wm] frame-timing "}"
+        _efs_has_elapsed=0
+        _efs_us=""
+        _efs_has_warmup=0
+        _efs_warmup=""
+        _efs_has_rev=0
+        _efs_rev=""
+        _efs_bad=0
+        _efs_old_ifs=$IFS
+        IFS=' '
+        set -f
+        for _efs_tok in $_efs_rest; do
+            case "$_efs_tok" in
+                elapsed_us=*)
+                    if [ "$_efs_has_elapsed" -ne 0 ]; then
+                        _efs_bad=1
+                    else
+                        _efs_has_elapsed=1
+                        _efs_us="${_efs_tok#elapsed_us=}"
+                    fi
+                    ;;
+                warmup=*)
+                    if [ "$_efs_has_warmup" -ne 0 ]; then
+                        _efs_bad=1
+                    else
+                        _efs_has_warmup=1
+                        _efs_warmup="${_efs_tok#warmup=}"
+                    fi
+                    ;;
+                revision=*)
+                    if [ "$_efs_has_rev" -ne 0 ]; then
+                        _efs_bad=1
+                    else
+                        _efs_has_rev=1
+                        _efs_rev="${_efs_tok#revision=}"
+                    fi
+                    ;;
+                [a-zA-Z_]*=?*)
+                    ;;
+                *)
+                    _efs_bad=1
+                    ;;
+            esac
+        done
+        set +f
+        IFS=$_efs_old_ifs
+
+        if [ "$_efs_bad" -ne 0 ] || [ "$_efs_has_elapsed" -ne 1 ] || \
+            [ "$_efs_has_warmup" -ne 1 ] || [ "$_efs_has_rev" -ne 1 ]; then
+            rm -f "$_efs_tmp"
+            fail invalid-frame-timing-sample
+        fi
+        if ! positive_int "$_efs_us" || [ "${#_efs_us}" -gt 9 ]; then
+            rm -f "$_efs_tmp"
+            fail invalid-frame-timing-sample
+        fi
+        case "$_efs_warmup" in
+            true|false) ;;
+            *)
+                rm -f "$_efs_tmp"
+                fail invalid-frame-timing-sample
+                ;;
+        esac
+        if ! positive_int "$_efs_rev"; then
+            rm -f "$_efs_tmp"
+            fail invalid-frame-timing-sample
+        fi
+        provenance_into _efs_backend "$_efs_line" backend
+        if [ -z "$_efs_backend" ]; then
+            rm -f "$_efs_tmp"
+            fail invalid-frame-timing-sample
+        fi
+        if [ "$_efs_backend" = "native-safe-fallback" ]; then
+            rm -f "$_efs_tmp"
+            fail content-provenance-rejected
+        fi
+        if [ -n "$_efs_expected_backend" ] && [ "$_efs_backend" != "$_efs_expected_backend" ]; then
+            rm -f "$_efs_tmp"
+            fail "backend-fallback:requested-$_efs_expected_backend-actual-$_efs_backend"
+        fi
+        provenance_into _efs_source "$_efs_line" source
+        case "$_efs_source" in
+            ''|cache|cache-only|unavailable|none|preflight_rejected|device_evidence_rejected)
+                rm -f "$_efs_tmp"
+                fail non-live-readback
+                ;;
+        esac
+        if [ "$_efs_backend" = metal ] && [ "$_efs_source" != device_readback ]; then
+            rm -f "$_efs_tmp"
+            fail non-live-readback
+        fi
+
+        if [ "$_efs_warmup" = true ]; then
+            continue
+        fi
+        if [ "$_efs_skip_rem" -gt 0 ]; then
+            _efs_skip_rem=$(( _efs_skip_rem - 1 ))
+            continue
+        fi
+        printf '%s000\n' "$_efs_us" >>"$_efs_tmp"
+        _efs_count=$(( _efs_count + 1 ))
+    done < "$_efs_log"
+
+    if [ "$_efs_count" -lt 1 ]; then
+        rm -f "$_efs_tmp"
+        fail missing-frame-samples
+    fi
+    mv "$_efs_tmp" "$_efs_out"
 }
 
 capture_receipt() {
@@ -148,8 +296,17 @@ capture_receipt() {
     esac
 
     samples_file="$run_dir/frame_samples_ns.txt"
+    if [ ! -e "$samples_file" ] && grep -Fq '[hosted-wm] frame-timing' "$launch_log"; then
+        extract_frame_samples "$launch_log" "$samples_file" 0 "$backend"
+    fi
     [ -s "$samples_file" ] || fail missing-frame-samples
-    total_samples=$(grep -Ec '^[0-9]+$' "$samples_file" || true)
+    total_samples=0
+    while IFS= read -r _sf_line || [ -n "$_sf_line" ]; do
+        _sf_line="${_sf_line%$_WMR_CR}"
+        positive_int "$_sf_line" || fail invalid-frame-timing-sample
+        [ "${#_sf_line}" -le 12 ] || fail invalid-frame-timing-sample
+        total_samples=$(( total_samples + 1 ))
+    done < "$samples_file"
     [ "$total_samples" -gt "$warmup_frames" ] || fail insufficient-samples
     sample_frames=$(( total_samples - warmup_frames ))
     [ "$sample_frames" -ge 20 ] || fail insufficient-samples
@@ -357,8 +514,125 @@ if [ "${1:-}" = --self-test ]; then
     mv "$tmp/overshoot/next.env" "$tmp/overshoot/frames.env"
     expect_capture_fail "$tmp/overshoot" frame-budget-exceeded || exit 1
 
+    # --- frame-timing log reader self-tests ---
+    expect_extract_fail() {
+        _eef_log=$1
+        _eef_out=$2
+        _eef_reason=$3
+        shift 3
+        _eef_output=$(/bin/sh "$0" --extract-frame-samples "$_eef_log" "$_eef_out" "$@" 2>&1) && return 1
+        [ "$_eef_output" = "wm_retained_web2d_perf_capture_status=fail reason=$_eef_reason" ] || {
+            echo "self-test: expected extract reason=$_eef_reason, got: $_eef_output" >&2
+            return 1
+        }
+        [ ! -e "$_eef_out" ] || {
+            echo "self-test: failed extraction must not write $_eef_out" >&2
+            return 1
+        }
+    }
+
+    mkdir -p "$tmp/extract"
+    cat >"$tmp/extract/valid.log" <<'EOF'
+[hosted-wm] window-created backend=winit mode=windowed fullscreen=false width=1024 height=720 title=SimpleOS Shared Hosted WM
+[hosted-wm] frame-presented renderer=engine2d-draw-ir content=simple-web route=shared-wm-scene-draw-ir host=macos-windowed width=1024 height=720 raster=simple-2d-winit-buffer fallback=false revision=1 backend=metal;source=device_readback;handle=1;checksum=100;completed=true;width=1024;height=720; identity=bitmap-default;target=cpu
+[hosted-wm] frame-timing elapsed_us=9500 warmup=true revision=2 backend=metal;source=device_readback;handle=1;checksum=101;completed=true;width=1024;height=720;stride=4096;format=argb8888
+[hosted-wm] frame-pending reason=async-submission
+[hosted-wm] warmup-frames-presented count=12
+[hosted-wm] frame-timing elapsed_us=4100 warmup=false revision=3 backend=metal;source=device_readback;handle=1;checksum=102;completed=true;width=1024;height=720;stride=4096;format=argb8888
+[hosted-wm] evidence-ack nonce=1 phase=applied surface_phase=applied revision=3 semantic_event_id=0 mutation_revision=0 backend=metal;source=device_readback;handle=1;checksum=102;completed=true
+[hosted-wm] frame-timing elapsed_us=4250 warmup=false revision=4 backend=metal;source=device_readback;handle=1;checksum=103;completed=true;width=1024;height=720;stride=4096;format=argb8888
+[hosted-wm] frame-timing elapsed_us=4400 warmup=false revision=5 backend=metal;source=device_readback;handle=1;checksum=104;completed=true;width=1024;height=720;stride=4096;format=argb8888
+unrelated trailing diagnostic line
+EOF
+    /bin/sh "$0" --extract-frame-samples "$tmp/extract/valid.log" "$tmp/extract/samples.txt" || exit 1
+    printf '4100000\n4250000\n4400000\n' >"$tmp/extract/expected.txt"
+    cmp -s "$tmp/extract/samples.txt" "$tmp/extract/expected.txt" || {
+        echo "self-test: extracted samples did not match expected ns values" >&2
+        exit 1
+    }
+
+    /bin/sh "$0" --extract-frame-samples "$tmp/extract/valid.log" "$tmp/extract/samples_skip1.txt" --warmup-skip 1 || exit 1
+    printf '4250000\n4400000\n' >"$tmp/extract/expected_skip1.txt"
+    cmp -s "$tmp/extract/samples_skip1.txt" "$tmp/extract/expected_skip1.txt" || {
+        echo "self-test: --warmup-skip 1 samples did not match expected ns values" >&2
+        exit 1
+    }
+
+    # End-to-end capture_receipt auto-extraction from launch.log when frame_samples_ns.txt is absent.
+    write_fixture_run "$tmp/live_timing" cpu_simd presented-pixel-buffer false 1
+    rm -f "$tmp/live_timing/frame_samples_ns.txt"
+    echo "[hosted-wm] frame-timing elapsed_us=8800 warmup=true revision=2 backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=12346;completed=true;width=8;height=6" >>"$tmp/live_timing/launch.log"
+    echo "[hosted-wm] frame-timing elapsed_us=8700 warmup=true revision=3 backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=12347;completed=true;width=8;height=6" >>"$tmp/live_timing/launch.log"
+    i=1
+    while [ "$i" -le 30 ]; do
+        echo "[hosted-wm] frame-timing elapsed_us=$(( 4000 + i )) warmup=false revision=$(( i + 3 )) backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=$(( 13000 + i ));completed=true;width=8;height=6" >>"$tmp/live_timing/launch.log"
+        i=$(( i + 1 ))
+    done
+    output=$(/bin/sh "$0" --capture-retained-perf-receipt "$tmp/live_timing" "$tmp/live_timing/receipt.env") || exit 1
+    printf '%s\n' "$output" | grep -Fq "wm_retained_web2d_perf_capture_status=pass" || exit 1
+    grep -Fq "sample_frames=26" "$tmp/live_timing/receipt.env" || exit 1
+
+    # Negative, zero, leading-zero, empty, and malformed frame-timing samples must fail honestly.
+    for bad_line in \
+        "[hosted-wm] frame-timing elapsed_us=-5 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=0 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=012 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us= warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=abc warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=maybe revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false revision=0 backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false revision=2 source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false revision=2 garbage backend=cpu_simd;source=presented-pixel-buffer;completed=true" \
+        "[hosted-wm] frame-timing"; do
+        cp "$tmp/extract/valid.log" "$tmp/extract/bad.log"
+        printf '%s\n' "$bad_line" >>"$tmp/extract/bad.log"
+        rm -f "$tmp/extract/bad.out"
+        expect_extract_fail "$tmp/extract/bad.log" "$tmp/extract/bad.out" invalid-frame-timing-sample || exit 1
+    done
+
+    # Missing, empty, no-marker, and warmup-only logs must fail honestly.
+    expect_extract_fail "$tmp/extract/nonexistent.log" "$tmp/extract/missing.out" missing-launch-log || exit 1
+    : >"$tmp/extract/empty.log"
+    expect_extract_fail "$tmp/extract/empty.log" "$tmp/extract/empty.out" missing-launch-log || exit 1
+    printf '[hosted-wm] window-created backend=winit\n' >"$tmp/extract/nomarker.log"
+    expect_extract_fail "$tmp/extract/nomarker.log" "$tmp/extract/nomarker.out" missing-frame-samples || exit 1
+    printf '[hosted-wm] frame-timing elapsed_us=4200 warmup=true revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=true\n' >"$tmp/extract/warmup_only.log"
+    expect_extract_fail "$tmp/extract/warmup_only.log" "$tmp/extract/warmup_only.out" missing-frame-samples || exit 1
+    expect_extract_fail "$tmp/extract/valid.log" "$tmp/extract/overskip.out" missing-frame-samples --warmup-skip 3 || exit 1
+
+    # Direct frame_samples_ns.txt corruption (zero, negative, empty) must also fail closed.
+    write_fixture_run "$tmp/bad_samples_zero" cpu_simd presented-pixel-buffer false 30
+    printf '0\n' >>"$tmp/bad_samples_zero/frame_samples_ns.txt"
+    expect_capture_fail "$tmp/bad_samples_zero" invalid-frame-timing-sample || exit 1
+
+    write_fixture_run "$tmp/bad_samples_neg" cpu_simd presented-pixel-buffer false 30
+    printf '%s\n' '-1000' >>"$tmp/bad_samples_neg/frame_samples_ns.txt"
+    expect_capture_fail "$tmp/bad_samples_neg" invalid-frame-timing-sample || exit 1
+
+    write_fixture_run "$tmp/empty_samples" cpu_simd presented-pixel-buffer false 30
+    : >"$tmp/empty_samples/frame_samples_ns.txt"
+    expect_capture_fail "$tmp/empty_samples" missing-frame-samples || exit 1
+
     echo wm_retained_web2d_perf_capture_self_test_status=pass
     exit 0
+fi
+
+if [ "${1:-}" = --extract-frame-samples ]; then
+    case "$#" in
+        3)
+            extract_frame_samples "$2" "$3" 0
+            exit 0
+            ;;
+        5)
+            [ "$4" = --warmup-skip ] || usage
+            extract_frame_samples "$2" "$3" "$5"
+            exit 0
+            ;;
+        *)
+            usage
+            ;;
+    esac
 fi
 
 if [ "${1:-}" = --capture-retained-perf-receipt ]; then
