@@ -4801,6 +4801,21 @@ impl Lowerer {
                 },
                 "join" => Some(TypeId::STRING),
                 "slice" | "filter" => Some(receiver.ty),
+                // `concat` returns a new dynamic-length array of the same
+                // element type (strip any fixed size since the length grows).
+                // Without this entry the result was untyped, so a chained
+                // `x.concat(x).concat(x)` or `val p = x.concat(x); p.concat(x)`
+                // lost its array type and MIR sent the second `concat` to the
+                // text function, returning nil (len -1).
+                // Bug: seed_jit_second_concat_on_a_list_gives_no_list_2026-12-25.
+                "concat" if hir_args.len() == 1 => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Array { size: None, .. }) => Some(receiver.ty),
+                    Some(HirType::Array { element, size: Some(_) }) => {
+                        let element = *element;
+                        Some(self.module.types.register(HirType::Array { element, size: None }))
+                    }
+                    _ => None,
+                },
                 "map" => hir_args.first().map(|callback| {
                     let element = match self.module.types.get(callback.ty) {
                         Some(HirType::Function { ret, .. }) => *ret,
