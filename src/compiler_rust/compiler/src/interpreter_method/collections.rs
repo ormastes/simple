@@ -1105,28 +1105,68 @@ pub fn handle_array_methods(
             max_val.cloned().unwrap_or(Value::Nil)
         }
         "count" => {
+            if args.len() != 1 {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::TYPE_MISMATCH)
+                    .with_help("pass a predicate function, such as `xs.count(\\x: x == value)`");
+                return Err(CompileError::semantic_with_context(
+                    "type error: count takes a predicate function; pass a function",
+                    ctx,
+                ));
+            }
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            if let Value::Lambda {
-                params,
-                body,
-                env: captured,
-            } = func
-            {
-                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut count = 0i64;
-                for item in arr {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), item.clone());
+            match func {
+                Value::Lambda {
+                    params,
+                    body,
+                    env: captured,
+                } => {
+                    let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
+                    let mut count = 0i64;
+                    for item in arr {
+                        let mut local_env = Env::clone(&captured);
+                        if let Some(param) = params.first() {
+                            local_env.insert(param.clone(), item.clone());
+                        }
+                        let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                        if is_condition_present(&body, &pred) {
+                            count += 1;
+                        }
                     }
-                    let pred = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
-                    if is_condition_present(&body, &pred) {
-                        count += 1;
-                    }
+                    Value::Int(count)
                 }
-                Value::Int(count)
-            } else {
-                Value::Int(arr.len() as i64)
+                Value::Function {
+                    ref def,
+                    ref captured_env,
+                    ..
+                } => {
+                    let mut count = 0i64;
+                    for item in arr {
+                        let mut call_env = Env::clone(captured_env);
+                        let pred = crate::interpreter::interpreter_call::exec_function_with_values(
+                            def,
+                            std::slice::from_ref(item),
+                            &mut call_env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )?;
+                        if pred.truthy() {
+                            count += 1;
+                        }
+                    }
+                    Value::Int(count)
+                }
+                _ => {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::TYPE_MISMATCH)
+                        .with_help("pass a predicate function, such as `xs.count(\\x: x == value)`");
+                    return Err(CompileError::semantic_with_context(
+                        "type error: count takes a predicate function, not a value; pass a function",
+                        ctx,
+                    ));
+                }
             }
         }
         "partition" => {

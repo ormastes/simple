@@ -1877,6 +1877,28 @@ impl<'a> MirLowerer<'a> {
             return self.lower_text_count(receiver_reg, needle_reg, direct, release);
         }
 
+        if method == "count" && self.receiver_is_array(receiver, receiver_local_ty) {
+            if args.len() != 1 {
+                return Err(MirLowerError::Unsupported(
+                    "type error: count takes a predicate function; pass a function such as `\\x: x == value`"
+                        .to_string(),
+                ));
+            }
+            let arg_is_callable = matches!(args[0].kind, HirExprKind::Lambda { .. })
+                || self.type_registry.is_some_and(|reg| {
+                    matches!(
+                        reg.get(args[0].ty),
+                        Some(HirType::Function { .. } | HirType::Any)
+                    )
+                });
+            if !arg_is_callable {
+                return Err(MirLowerError::Unsupported(
+                    "type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`"
+                        .to_string(),
+                ));
+            }
+        }
+
         // `s.appended(x)` / `s.prepended(x)` on a String: the interpreter
         // (interpreter_method/string.rs "appended"/"prepended") is exactly
         // `concat(s, x)` / `concat(x, s)` — `rt_string_concat` (runtime/

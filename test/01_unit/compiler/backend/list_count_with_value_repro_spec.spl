@@ -1,0 +1,60 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# List `.count(value)` produces a type error instead of returning list length
+
+Reproducer for `list_count_with_a_value_gives_the_length_2026-12-26`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_hir_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "count_repro.spl", "count_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("count_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+fn lower_mir_errors(src: text) -> [text]:
+    val module = parse_full_frontend(src, "count_mir_repro.spl", "count_mir_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("count_mir_repro.spl")
+    val hir = lowering.lower_module(module)
+    var mir_low = MirLowering.new(hir.symbols)
+    val _mir = mir_low.lower_module(hir)
+    var out: [text] = []
+    for err in mir_low.errors:
+        out = out.push(err.message)
+    out
+
+describe "list_count_with_a_value_gives_the_length_2026-12-26 reproducer":
+    it "refuses count_with_value.spl fixture in the HIR interpreter with a function hint":
+        val fixture = file_read("test/fixtures/repro/slice_search_faults/count_with_value.spl")
+        val res = run_hir_interp(fixture)
+        expect(res.starts_with("err:")).to_equal(true)
+        expect(res.contains("predicate function")).to_equal(true)
+        expect(res.contains("pass a function")).to_equal(true)
+
+    it "refuses [1, 2, 1].count(1) directly instead of returning length 3":
+        val res = run_hir_interp("fn main() -> i64:\n    [1, 2, 1].count(1)\n")
+        expect(res.starts_with("err:")).to_equal(true)
+        expect(res.contains("predicate function")).to_equal(true)
+
+    it "refuses [1, 2, 1].count(1) in MIR lowering with a type error and function hint":
+        val errs = lower_mir_errors("fn main() -> i64:\n    val xs = [1, 2, 1]\n    xs.count(1)\n")
+        expect(errs.len() > 0).to_equal(true)
+        expect(errs[0].contains("predicate function")).to_equal(true)
+        expect(errs[0].contains("pass a function")).to_equal(true)
