@@ -466,12 +466,7 @@ impl MirLowering:
                 case _: return self.lower_type(declared_type)
         mir_fallback
 
-    me try_lower_pure_float_array_lookup(receiver: HirExpr, arr: LocalId, method: text, needle_expr: HirExpr, pure_core: bool) -> LocalId?:
-        """`index_of`, `last_index_of`, `contains` and `has` on a declared
-        float array, by numeric equality with an integer or float needle.
-        `pure_core`: the standalone simple-core runtime, whose packed lookup
-        takes the f64 itself. Any other runtime gets the needle as a boxed
-        float: its array search compares a float slot with a float only."""
+    me try_lower_pure_float_array_lookup(receiver: HirExpr, arr: LocalId, method: text, needle_expr: HirExpr, use_pure_lookup: bool = true) -> LocalId?:
         # A declared array element (or a homogeneous literal's remembered type)
         # authorizes numeric equality. The first slot's MIR type does not.
         val known = self.receiver_declared_or_result_type(receiver, arr)
@@ -506,7 +501,17 @@ impl MirLowering:
                 if val name = suffix:
                     if val kind = mir_scalar_suffix_type_kind_v1(name):
                         needle_type = HirType(kind: kind, span: needle_expr.span)
-            case _: ()
+            case _:
+                match needle_type.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): ()
+                    case _:
+                        val num_kind = self.builtin_numeric_expr_kind(needle_expr)
+                        if num_kind == 1:
+                            needle_type = HirType(kind: HirTypeKind.Int(64, true), span: needle_expr.span)
+                        elif num_kind == 2:
+                            needle_type = HirType(kind: HirTypeKind.Int(64, false), span: needle_expr.span)
+                        elif num_kind == 3:
+                            needle_type = HirType(kind: HirTypeKind.Float(64), span: needle_expr.span)
         var signed = false
         var integer_bits = 0
         match needle_type.kind:
@@ -518,41 +523,13 @@ impl MirLowering:
             case HirTypeKind.Float(32) | HirTypeKind.Float(64): ()
             case _: return None
 
-        # Evaluate the needle once. Keep its original representation available
-        # for ordinary arrays, including nonliteral integers stored in [f64].
+        # Evaluate the needle once and convert an integer needle to the float
+        # element type (with an exactness roundtrip check when the integer width
+        # exceeds the float mantissa precision). After dad2d5ac93c every element
+        # of a declared [f64]/[f32] is stored as a float, so both packed and
+        # tagged float arrays search for the converted float value.
         val original = self.lower_expr(needle_expr)
         val needle_mir = self.lower_type(needle_type)
-        var b = self.builder
-        val index = b.new_local(None, MirType.i64(), LocalKind.Var)
-        val done = b.new_block(Some("float_lookup_done"))
-        val miss = b.emit_const_int(-1)
-        b.emit_copy(index, miss)
-        val zero = b.emit_const_int(0)
-        val generic_symbol = if method == "last_index_of": "rt_array_last_index_of" else: "rt_array_index_of"
-        if pure_core:
-            val layout = b.new_block(Some("float_lookup_layout"))
-            val generic = b.new_block(Some("float_lookup_tagged"))
-            val packed = b.new_block(Some("float_lookup_packed"))
-            val valid = b.emit_call_value(builtin_extra_rt_operand("array_is_valid", [MirType.i64()], MirType.i64()), [mir_operand_copy(arr)], MirType.i64())
-            val registered = b.emit_binop(MirBinOp.Ne, mir_operand_copy(valid), mir_operand_copy(zero), MirType.bool())
-            b.terminate_if(mir_operand_copy(registered), layout, done)
-            b.switch_to_block(layout)
-            val flags = b.emit_call_value(builtin_extra_rt_operand("array_flags", [MirType.i64()], MirType.i64()), [mir_operand_copy(arr)], MirType.i64())
-            val mask = b.emit_const_int(128)
-            val bit = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(flags), mir_operand_copy(mask), MirType.i64())
-            val is_packed = b.emit_binop(MirBinOp.Ne, mir_operand_copy(bit), mir_operand_copy(zero), MirType.bool())
-            b.terminate_if(mir_operand_copy(is_packed), packed, generic)
-
-            b.switch_to_block(generic)
-            self.builder = b
-            val boxed = self.box_runtime_value(original)
-            b = self.builder
-            val tagged_index = b.emit_call_value(builtin_extra_rt_operand(generic_symbol, [MirType.i64(), MirType.i64()], MirType.i64()), [mir_operand_copy(arr), mir_operand_copy(boxed)], MirType.i64())
-            b.emit_copy(index, tagged_index)
-            b.terminate_goto(done)
-
-            b.switch_to_block(packed)
-        self.builder = b
         var needle = original
         if self.is_runtime_value_local(original.id):
             needle = self.decode_runtime_value(original, needle_mir)
@@ -564,7 +541,14 @@ impl MirLowering:
             return Some(self.builtin_extra_fail_closed("integer array lookup needle has non-integer MIR storage", Some(needle_expr.span)))
         if integer_bits == 0 and physical.kind != MirTypeKind.F32 and physical.kind != MirTypeKind.F64:
             return Some(self.builtin_extra_fail_closed("floating array lookup needle has non-floating MIR storage", Some(needle_expr.span)))
-        b = self.builder
+
+        var b = self.builder
+        val index = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val done = b.new_block(Some("float_lookup_done"))
+        val miss = b.emit_const_int(-1)
+        val zero = b.emit_const_int(0)
+        b.emit_copy(index, miss)
+
         var wide_integer = needle
         var value = needle
         val integer_mir = if signed: MirType.i64() else: MirType(kind: MirTypeKind.U64)
@@ -595,18 +579,23 @@ impl MirLowering:
             b.terminate_if(mir_operand_copy(exact), lookup, done)
             b.switch_to_block(lookup)
 
-        val reverse = b.emit_const_int(if method == "last_index_of": 1 else: 0)
-        var queried = miss
-        if pure_core:
-            queried = b.emit_call_value(
+        if use_pure_lookup:
+            # rt_array_lookup_f64 handles both packed f64 arrays and tagged
+            # float arrays (including [f32]) without boxing the needle.
+            val reverse = b.emit_const_int(if method == "last_index_of": 1 else: 0)
+            val queried = b.emit_call_value(
                 builtin_extra_rt_operand("rt_array_lookup_f64", [MirType.i64(), MirType.f64(), MirType.i64()], MirType.i64()),
                 [mir_operand_copy(arr), mir_operand_copy(value), mir_operand_copy(reverse)], MirType.i64())
+            b.emit_copy(index, queried)
         else:
             self.builder = b
-            val boxed_value = self.box_runtime_value(value)
+            val boxed = self.box_runtime_value(value)
             b = self.builder
-            queried = b.emit_call_value(builtin_extra_rt_operand(generic_symbol, [MirType.i64(), MirType.i64()], MirType.i64()), [mir_operand_copy(arr), mir_operand_copy(boxed_value)], MirType.i64())
-        b.emit_copy(index, queried)
+            val lookup_symbol = if method == "last_index_of": "rt_array_last_index_of" else: "rt_array_index_of"
+            val queried = b.emit_call_value(
+                builtin_extra_rt_operand(lookup_symbol, [MirType.i64(), MirType.i64()], MirType.i64()),
+                [mir_operand_copy(arr), mir_operand_copy(boxed)], MirType.i64())
+            b.emit_copy(index, queried)
         b.terminate_goto(done)
         b.switch_to_block(done)
 
@@ -626,11 +615,9 @@ impl MirLowering:
     me try_lower_array_builtin_extra(receiver: HirExpr, arr: LocalId, method: text, args: [HirCallArg]) -> LocalId?:
         val numeric_lookup_method = method == "index_of" or method == "last_index_of" or method == "contains" or method == "has"
         var standalone_core = false
-        var core_bundle = false
         if (numeric_lookup_method and args.len() == 1) or (method == "flatten" and args.len() == 0):
             val bundle = mir_expr_env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
             standalone_core = self.builtin_array_standalone_pure_owner_v1(bundle)
-            core_bundle = bundle == "simple-core" or bundle == "simple_core"
         # A freestanding runtime may lack the index searches; the kernel link
         # then binds a stub that answers 0, which is a hit.
         val hosted_lookup = numeric_lookup_method and args.len() == 1 and self.packed_f64_lane_target_v1()
@@ -638,9 +625,6 @@ impl MirLowering:
         if standalone_core and hosted_lookup:
             val backend = self.get_target_backend()
             pure_lookup = backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
-        # Outside the simple-core bundle the C runtime searches a float array
-        # with a boxed float: `[1.0].index_of(1)` was -1.
-        val float_lookup = pure_lookup or (not core_bundle and hosted_lookup)
         val shape =
             ((method == "ptr" or method == "data_ptr") and args.len() == 0) or
             ((method == "reversed" or method == "flatten") and args.len() == 0) or
@@ -651,11 +635,11 @@ impl MirLowering:
             (method == "find" and args.len() == 1) or
             (method == "reduce" and args.len() == 2) or
             ((method == "min" or method == "max") and args.len() == 0)
-        if not shape and not float_lookup:
+        if not shape and not hosted_lookup:
             return None
         if not self.builtin_array_receiver_proven(receiver, arr):
             return None
-        if float_lookup:
+        if hosted_lookup:
             if val result = self.try_lower_pure_float_array_lookup(receiver, arr, method, args[0].value, pure_lookup):
                 return Some(result)
         if not shape:
@@ -762,12 +746,6 @@ impl MirLowering:
                 if val element = elem_hir:
                     if self.element_needs_typed_eq_v1(element):
                         return None
-            if method != "index_of" and not float_lookup:
-                # Without the float lookup an integer needle never matches a float.
-                if val element = elem_hir:
-                    match element.kind:
-                        case HirTypeKind.Float(_): return None
-                        case _: ()
             var found = LocalId(id: -1)
             val needle_raw = self.lower_expr(args[0].value)
             if val element = elem_hir:
