@@ -11,12 +11,13 @@ use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.dir_ops.{is_dir}
 use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending, signal_handler_install}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
-use std.nogc_sync_mut.io_runtime.{file_read}
 use std.nogc_sync_mut.rt_prims.{env_get}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_read_text_v1}
 
 val EXIT_FAILED: i64 = 1
 val EXIT_USAGE: i64 = 2
 val PASSWORD_ENV: text = "SIMPLE_FTP_PASSWORD"
+val PASSWORD_FILE_MAX_BYTES: i64 = 1048576
 val STOP_SIGNALS: [i64] = [1, 2, 15]          # hang-up, interrupt, terminate
 
 struct FtpCommand:
@@ -42,8 +43,9 @@ val USAGE: text = """usage: ftp <command> <host[:port]> [arguments] [options]
 
 options:
   --user <name>                default: anonymous
-  --password-file <path>       first line is the password; else the password is
-                               taken from the environment (SIMPLE_FTP_PASSWORD)
+  --password-file <path>       first line is the password (mode 0600, regular
+                               non-symlink file); else the password is taken
+                               from the environment (SIMPLE_FTP_PASSWORD)
   --timeout <seconds>          longest wait without progress (default 30). A
                                transfer slower than 1 KiB per second over that
                                time fails too, and so does a directory listing
@@ -59,7 +61,8 @@ renamed when the server has all of it; the old file stays until then. If the
 server refuses that, rm the old file first. A lost connection can leave the
 .tmp file behind.
 
-The connection is not encrypted: password and files can be read on the way."""
+The connection is not encrypted yet (client-side explicit FTPS is planned next):
+password and files can be read on the way."""
 
 fn say_error(message: text):
     stderr_write("ftp: {message}\n")
@@ -145,9 +148,10 @@ pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
 
 fn password_for(command: FtpCommand) -> Result<text, text>:
     if command.password_file != "":
-        val line = file_read(command.password_file).split("\n")[0].replace("\r", "")
+        val source = secret_file_read_text_v1(command.password_file, "password file", PASSWORD_FILE_MAX_BYTES)?
+        val line = source.split("\n")[0].replace("\r", "")
         if line == "":
-            return Err("password file is missing or empty")
+            return Err("password file is empty")
         return Ok(line)
     val given = env_get(PASSWORD_ENV)
     if given != "":
