@@ -3852,6 +3852,56 @@ impl MirLowering:
             case _: ()
         false
 
+    me box_decoded_text_option_v1(local: LocalId) -> LocalId:
+        """Box a decoded text option (`d.get(k)` of `Dict<K, text>`, `s.?`) into
+        runtime storage: preserve absence (`RT_NIL == 3`) and tag a present raw
+        `char*` via `rt_string_new` so stored elements distinguish absent from
+        present empty `""` and work with every consumer (`if val`, `??`, `==`)."""
+        var b = self.builder
+        val is_none_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_none = b.emit_call_value(is_none_op, [mir_operand_copy(local)], MirType.bool())
+        val nil_block = b.new_block(Some("box_text_opt_nil"))
+        val some_block = b.new_block(Some("box_text_opt_some"))
+        val merge_block = b.new_block(Some("box_text_opt_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(is_none), nil_block, some_block)
+
+        b.switch_to_block(nil_block)
+        val tagged_nil = b.emit_const_int(3)
+        b.emit_copy(result, tagged_nil)
+        b.terminate_goto(merge_block)
+
+        b.switch_to_block(some_block)
+        val cstr_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_interp_cstr"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val cstr_res = b.emit_call(cstr_op, [mir_operand_copy(local)], MirType(kind: MirTypeKind.Opaque("str")))
+        val raw_cstr = cstr_res ?? local
+        val strlen_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_strlen"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val len_res = b.emit_call(strlen_op, [mir_operand_copy(raw_cstr)], MirType.i64())
+        val string_new_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        if val length = len_res:
+            val tagged_res = b.emit_call(string_new_op, [mir_operand_copy(raw_cstr), mir_operand_copy(length)], MirType.i64())
+            b.emit_copy(result, tagged_res ?? b.emit_bitcast(mir_operand_copy(local), MirType.i64()))
+        else:
+            b.emit_copy(result, b.emit_bitcast(mir_operand_copy(local), MirType.i64()))
+        b.terminate_goto(merge_block)
+
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.mark_runtime_value_local(result.id)
+        result
+
     me box_runtime_value(local: LocalId) -> LocalId:
         # A presence-bit int word (`d.get(k)`, a `var` holding one, an inline
         # `.ok`) is marked a runtime value but holds the DECODED payload, and
@@ -3863,6 +3913,8 @@ impl MirLowering:
         val presence_handle = self.presence_optional_value_handle(local)
         if presence_handle.id != local.id:
             return presence_handle
+        if self.is_decoded_text_option_local(local.id):
+            return self.box_decoded_text_option_v1(local)
         if self.nil_locals.contains(local.id):
             var nil_builder = self.builder
             val tagged_nil = nil_builder.emit_const_int(3)
