@@ -655,6 +655,7 @@ pub(crate) struct ModuleImports {
     pub fn_arities: std::sync::Arc<std::collections::HashMap<String, usize>>,
     pub fn_return_types: std::sync::Arc<std::collections::HashMap<String, simple_parser::Type>>,
     pub borrowed_params: std::sync::Arc<crate::hir::lower::BorrowedParams>,
+    pub readonly_params: std::sync::Arc<std::collections::HashMap<String, Vec<bool>>>,
     pub method_param_defaults: std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>,
     /// When true, pass `struct_defs` to the HIR lowerer so cross-module field
     /// accesses (e.g. `fb_info.addr.addr`) can resolve to real FieldGet instructions
@@ -1286,6 +1287,7 @@ impl NativeProjectBuilder {
                 fn_arities: std::sync::Arc::new(result.fn_arities),
                 fn_return_types: std::sync::Arc::new(result.fn_return_types),
                 borrowed_params: std::sync::Arc::new(result.borrowed_params),
+                readonly_params: std::sync::Arc::new(result.readonly_params),
                 method_param_defaults: std::sync::Arc::new(result.method_param_defaults),
                 struct_field_defaults: std::sync::Arc::new(result.struct_field_defaults),
                 populate_global_struct_defs: true,
@@ -1315,6 +1317,7 @@ impl NativeProjectBuilder {
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
                 borrowed_params: Default::default(),
+                readonly_params: Default::default(),
                 method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
                 populate_global_struct_defs: false,
@@ -2195,6 +2198,9 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
             fp = fold_unordered(fp, hash_one(&("borrowed-kind", name, result.borrowed_params.value_kinds.get(name))));
         }
     }
+    for (k, v) in result.readonly_params.iter() {
+        fp = fold_unordered(fp, hash_one(&("readonly", k, v)));
+    }
     fp
 }
 
@@ -2698,6 +2704,9 @@ impl InterfaceSliceIndex {
         }
         for (m, arity) in result.fn_arities.iter() {
             index.add(&key_name_parts(m), hash_one(&("arity", m, arity)), Vec::new(), false);
+        }
+        for (m, ro) in result.readonly_params.iter() {
+            index.add(&key_name_parts(m), hash_one(&("readonly", m, ro)), Vec::new(), false);
         }
         for (k, ty) in result.fn_return_types.iter() {
             let payload = span_free_debug(ty);

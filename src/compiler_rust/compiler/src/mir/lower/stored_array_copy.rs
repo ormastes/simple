@@ -242,6 +242,11 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// imported, `extern` / `rt_*`, a function-value global): it may write a
     /// by-value array argument.
     pub foreign_callee: &'p dyn Fn(&str) -> bool,
+    /// `(callee, arg position)`: true when a foreign imported callee is proven
+    /// read-only and non-retaining for parameter `pos` (no writes, no arbitrary
+    /// calls in its body). Always false for extern, `rt_*`, overloaded,
+    /// function-value, or unknown callees.
+    pub foreign_param_readonly: &'p dyn Fn(&str, usize) -> bool,
     /// For a value-struct type: the field-index paths (through value-struct
     /// fields only, as `AggregateCopy` deep-copies them) to its array fields.
     /// Empty for anything else.
@@ -1032,6 +1037,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                         .unwrap_or(false)
                                 } else {
                                     (self.escaping_unknown_callee)(callee)
+                                        && !(self.foreign_param_readonly)(callee, pos)
                                         && (e.ty == TypeId::ANY
                                             || e.ty == TypeId::VOID
                                             || e.ty == TypeId::NIL
@@ -1800,7 +1806,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return true;
         }
         if (self.foreign_callee)(callee) {
-            return false;
+            return args.iter().enumerate().all(|(j, other)| {
+                j == pos || is_scalar(other.ty) || (self.foreign_param_readonly)(callee, j)
+            });
         }
         args.iter().enumerate().all(|(j, other)| {
             j == pos
@@ -1944,14 +1952,18 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if let HirExprKind::Global(callee) = &func.kind {
                     args.iter().enumerate().all(|(pos, a)| {
                         if is_local(a, r) {
-                            depth < 8
-                                && !(self.foreign_callee)(callee)
-                                && !(self.mut_param)(callee, pos)
-                                && self.callee_other_args_scalar_read_only(callee, args, pos)
-                                && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
-                                    !self.param_written(cbody, cidx)
-                                        && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
-                                })
+                            if (self.foreign_callee)(callee) {
+                                (self.foreign_param_readonly)(callee, pos)
+                                    && self.callee_other_args_scalar_read_only(callee, args, pos)
+                            } else {
+                                depth < 8
+                                    && !(self.mut_param)(callee, pos)
+                                    && self.callee_other_args_scalar_read_only(callee, args, pos)
+                                    && (self.callee_param)(callee, pos).is_some_and(|(cbody, cidx)| {
+                                        !self.param_written(cbody, cidx)
+                                            && self.body_param_not_retained(cbody, cidx, depth + 1, allow_for_callee)
+                                    })
+                            }
                         } else {
                             self.expr_scalar_reads_depth(a, r, depth, allow_for_callee)
                         }
@@ -2461,7 +2473,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 return false;
             }
             let may_write = (self.mut_param)(callee, j)
-                || (self.foreign_callee)(callee)
+                || ((self.foreign_callee)(callee) && !(self.foreign_param_readonly)(callee, j))
                 || (self.callee_param)(callee, j)
                     .is_some_and(|(bj, idx_j)| self.param_written(bj, idx_j) && (!self_written || pos < j));
             may_write && self.expr_aliases_arg(other, r, gname, &src, alias_ref)
@@ -2825,7 +2837,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if args.iter().enumerate().any(|(pos, a)| {
                     self.arg_reaches(a, r, probe)
                             && ((self.mut_param)(callee, pos)
-                                || (self.foreign_callee)(callee)
+                                || ((self.foreign_callee)(callee) && !(self.foreign_param_readonly)(callee, pos))
                                 || (self.callee_param)(callee, pos)
                                     .is_some_and(|(body, idx)| self.param_written(body, idx)))
                 })) =>
@@ -3736,6 +3748,20 @@ impl<'a> MirLowerer<'a> {
                             || self.extern_fn_name_set.contains(callee)
                             || self.function_value_globals.contains(callee)
                             || callee.starts_with("rt_"))
+            },
+            foreign_param_readonly: &|callee, pos| {
+                !self.private_dup_overloads.contains_key(callee)
+                    && !self.hir_functions_by_name.contains_key(callee)
+                    && !self.extern_fn_name_set.contains(callee)
+                    && !self.function_value_globals.contains(callee)
+                    && !callee.starts_with("rt_")
+                    && self.imported_function_names.contains(callee)
+                    && self
+                        .imported_readonly_params
+                        .get(callee)
+                        .and_then(|row| row.get(pos))
+                        .copied()
+                        .unwrap_or(false)
             },
             struct_arrays: &|ty| self.value_struct_array_paths(ty),
             no_buffer: &|ty| holds_no_buffer(registry, ty, 0),
@@ -6753,5 +6779,158 @@ mod exit_read_after_tests {
             }]),
         );
         assert!(!stmt_non_exit_reads_or_defers(&else_sibling_read, 0, &src));
+    }
+
+    const TEST_ARRAY_TY: TypeId = TypeId(100);
+
+    fn call_global(callee: &str, args: Vec<HirExpr>, ty: TypeId) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr {
+                    kind: HirExprKind::Global(callee.to_string()),
+                    ty: TypeId::ANY,
+                }),
+                args,
+            },
+            ty,
+        }
+    }
+
+    fn make_test_planner<'p>(
+        foreign_readonly: &'p dyn Fn(&str, usize) -> bool,
+        callee_param: &'p dyn Fn(&str, usize) -> Option<(&'p [HirStmt], usize)>,
+        out: HashSet<usize>,
+        out_struct: HashMap<usize, Vec<Vec<usize>>>,
+    ) -> StoredArrayCopyPlanner<'p> {
+        StoredArrayCopyPlanner {
+            is_array: &|ty| ty == TEST_ARRAY_TY,
+            is_plain_array: &|ty| ty == TEST_ARRAY_TY,
+            is_scalar_array: &|_| false,
+            is_dict: &|_| false,
+            is_ref: &|_| false,
+            reaches: &|_, _| false,
+            builtin_receiver: &|ty| ty == TEST_ARRAY_TY || ty == TypeId::I64,
+            scalar_projection: &|_, _| false,
+            ro: &|_, _, _| false,
+            callee_param,
+            mut_param: &|_, _| false,
+            method_param: &|_, _, _| None,
+            ufcs_receiver: &|_, _| None,
+            method_self: &|_, _| None,
+            method_self_mut: &|_, _| true,
+            fn_body: &|_| None,
+            global_reaches: &|_| false,
+            reaching_global_name: &|_, _| false,
+            is_tuple_field: &|_| false,
+            foreign_callee: &|callee| callee.starts_with("imp_"),
+            foreign_param_readonly: foreign_readonly,
+            struct_arrays: &|_| vec![vec![0]],
+            no_buffer: &|ty| ty == TypeId::I64 || ty == TypeId::BOOL || ty == TypeId::VOID || ty == TypeId::NIL,
+            struct_field_ty: &|_, _| None,
+            param_struct_escapes: &empty_escapes(),
+            callee_param_info: callee_param,
+            method_escape_info: &|_, _, _| None,
+            escaping_unknown_callee: &|callee| callee.starts_with("imp_"),
+            disjoint_cache: Default::default(),
+            non_retaining_cache: Default::default(),
+            out,
+            out_struct,
+            takes: Default::default(),
+            exempt: Vec::new(),
+            step: 0,
+            cur_step: 0,
+            local_tys: &[],
+            alias_origins: Default::default(),
+            enum_ctor: &|_, _| false,
+            is_pointer_identity_enum: &|_| false,
+            stores: Default::default(),
+            site: 0,
+            cur: 0,
+            site_end: Vec::new(),
+            counting: false,
+            param_count: 1,
+            mut_params: &[],
+            writes: Default::default(),
+            owner_writes: Default::default(),
+            owner_stack: Default::default(),
+            owner_low: std::cell::Cell::new(usize::MAX),
+            owner_pending: Default::default(),
+            depth: Default::default(),
+            rebind: None,
+        }
+    }
+
+    fn empty_escapes() -> &'static HashMap<String, Vec<bool>> {
+        static EMPTY: std::sync::OnceLock<HashMap<String, Vec<bool>>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+
+    #[test]
+    fn foreign_param_readonly_controls_mutation_and_non_retaining_probes() {
+        let arg_b = local(1);
+        let call_ro = call_global("imp_reader", vec![arg_b.clone()], TypeId::I64);
+        let call_unk = call_global("imp_unknown", vec![arg_b.clone()], TypeId::I64);
+        let call_mixed_ro_first = call_global("imp_mixed", vec![arg_b.clone(), local(2)], TypeId::I64);
+        let call_mixed_alias = call_global("imp_mixed", vec![arg_b.clone(), arg_b.clone()], TypeId::I64);
+
+        let ro_fn = |callee: &str, pos: usize| {
+            (callee == "imp_reader" && pos == 0) || (callee == "imp_mixed" && pos == 0)
+        };
+        let no_callees = |_: &str, _: usize| None;
+        let planner = make_test_planner(&ro_fn, &no_callees, HashSet::new(), HashMap::new());
+        let probe = Probe::Changes(&[], false, None);
+
+        // Proven read-only imported reader is NOT treated as a write.
+        assert!(!planner.expr_hits(&call_ro, 1, probe));
+        // Unknown / uncertified imported callee STILL treated as a write.
+        assert!(planner.expr_hits(&call_unk, 1, probe));
+        // Mixed-param imported call: non-aliased read-only arg 0 is NOT a write,
+        // while passing `b` at uncertified arg 1 STILL counts as a write!
+        assert!(!planner.expr_hits(&call_mixed_ro_first, 1, probe));
+        assert!(planner.expr_hits(&call_mixed_alias, 1, probe));
+        // Other-arg read-only check fails closed when arg 1 is uncertified.
+        assert!(!planner.callee_other_args_scalar_read_only("imp_mixed", &[arg_b.clone(), local(2)], 0));
+        assert!(planner.callee_other_args_scalar_read_only("imp_reader", &[arg_b.clone()], 0));
+        // Local wrapper passing `b` to proven read-only imported reader stays non-retaining,
+        // while forwarding to an uncertified import stays retaining.
+        let wrap_ro_body = vec![HirStmt::Expr(call_ro.clone())];
+        let wrap_unk_body = vec![HirStmt::Expr(call_unk.clone())];
+        assert!(planner.body_param_not_retained(&wrap_ro_body, 1, 0, true));
+        assert!(!planner.body_param_not_retained(&wrap_unk_body, 1, 0, true));
+    }
+
+    #[test]
+    fn foreign_param_readonly_respects_alias_write_and_indirect_calls() {
+        let arg_b = local(1);
+        let call_mixed_alias = call_global("imp_mixed", vec![arg_b.clone(), arg_b.clone()], TypeId::I64);
+        let ro_fn = |callee: &str, pos: usize| callee == "imp_mixed" && pos == 0;
+        let no_callees = |_: &str, _: usize| None;
+        let planner = make_test_planner(&ro_fn, &no_callees, HashSet::new(), HashMap::new());
+        let probe = Probe::Changes(&[], false, None);
+
+        // Indirect function-value call MUST still be treated as a write.
+        let indirect_call = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(local(5)),
+                args: vec![arg_b.clone()],
+            },
+            ty: TypeId::I64,
+        };
+        assert!(planner.expr_hits(&indirect_call, 1, probe));
+
+        // Trait/type-param static call MUST still be treated as a write.
+        let trait_call = HirExpr {
+            kind: HirExprKind::TypeParamStaticCall {
+                type_param: "T".to_string(),
+                trait_name: Some("Reader".to_string()),
+                method: "read".to_string(),
+                args: vec![arg_b.clone()],
+            },
+            ty: TypeId::I64,
+        };
+        assert!(planner.expr_hits(&trait_call, 1, probe));
+
+        // Mixed imported call passing the same local at both positions writes.
+        assert!(planner.expr_hits(&call_mixed_alias, 1, probe));
     }
 }

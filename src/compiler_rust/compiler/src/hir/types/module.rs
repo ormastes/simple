@@ -307,6 +307,10 @@ pub struct HirModule {
     /// These should NOT become global variables in MIR — they are only used
     /// for type resolution during HIR lowering.
     pub imported_function_names: HashSet<String>,
+    /// Per-imported-function read-only/non-retaining parameter summary
+    /// (local callee name -> flags per parameter position). Absent or `false`
+    /// fails closed to conservatively assuming mutation/retention.
+    pub imported_readonly_params: HashMap<String, Vec<bool>>,
     /// Recorded type bindings for this module (FR-COMPILER-007).
     /// Populated during HIR lowering when type aliases, newtypes, and generic
     /// instantiations are registered.  Consumers (diagnostics, doc-gen) read
@@ -372,6 +376,7 @@ impl HirModule {
             extern_system_abi: HashMap::new(),
             extern_link_names: HashMap::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             type_bindings_log: Vec::new(),
             type_value_kinds: HashMap::new(),
         }

@@ -3341,6 +3341,12 @@ impl Lowerer {
         // Copy extern function names to HirModule for codegen
         self.module.extern_fn_names = self.extern_fn_names.clone();
         self.module.imported_function_names = self.imported_function_names.clone();
+        self.module.imported_readonly_params = self
+            .imported_readonly_params
+            .iter()
+            .filter(|(_, row)| row.iter().any(|&b| b))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
         self.lower_dynamic_module_init(ast_module)?;
@@ -3655,6 +3661,12 @@ impl Lowerer {
         // Copy extern function names to HirModule for codegen
         self.module.extern_fn_names = self.extern_fn_names.clone();
         self.module.imported_function_names = self.imported_function_names.clone();
+        self.module.imported_readonly_params = self
+            .imported_readonly_params
+            .iter()
+            .filter(|(_, row)| row.iter().any(|&b| b))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         self.judge_pending_uninferred_uses()?;
         self.judge_pending_fn_result_checks()?;

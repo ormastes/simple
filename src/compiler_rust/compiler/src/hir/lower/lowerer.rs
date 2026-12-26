@@ -394,6 +394,8 @@ pub struct Lowerer {
     pub(super) global_fn_return_types: Option<std::sync::Arc<HashMap<String, Type>>>,
     /// Native project: the `&mut` parameters of all its modules.
     pub(super) project_borrowed_params: Option<std::sync::Arc<BorrowedParams>>,
+    /// Native project: mangled symbol -> per-parameter read-only/non-retaining flags.
+    pub(super) project_readonly_params: Option<std::sync::Arc<HashMap<String, Vec<bool>>>>,
     pub(super) global_method_param_defaults: Option<std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>>,
     /// Module-qualified source call (`variables.env_get`) to its exact native
     /// owner. Native-project builds populate this before expression lowering
@@ -504,6 +506,7 @@ pub struct Lowerer {
     pub(super) extern_fn_names: HashSet<String>,
     /// Function names imported via `use` statements (should not become globals in MIR)
     pub(super) imported_function_names: HashSet<String>,
+    pub(super) imported_readonly_params: HashMap<String, Vec<bool>>,
     /// `HirType::Function` of each imported free function, for the function
     /// used as a VALUE. `globals` keeps the RETURN type under the same name
     /// (callers read it that way), so a value reference typed from `globals`
@@ -812,6 +815,7 @@ impl Lowerer {
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -819,6 +823,7 @@ impl Lowerer {
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -970,6 +975,7 @@ impl Lowerer {
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -977,6 +983,7 @@ impl Lowerer {
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -1151,6 +1158,7 @@ impl Lowerer {
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
             project_borrowed_params: None,
+            project_readonly_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
@@ -1158,6 +1166,7 @@ impl Lowerer {
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
+            imported_readonly_params: HashMap::new(),
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
@@ -1286,6 +1295,41 @@ impl Lowerer {
 
     pub(crate) fn set_project_borrowed_params(&mut self, params: std::sync::Arc<BorrowedParams>) {
         self.project_borrowed_params = Some(params);
+    }
+
+    pub(crate) fn set_project_readonly_params(&mut self, params: std::sync::Arc<HashMap<String, Vec<bool>>>) {
+        self.project_readonly_params = Some(params);
+    }
+
+    pub(super) fn record_imported_readonly_params(&mut self, local_name: &str, mangled: &str) {
+        if self.own_declared_function_names.contains(local_name) {
+            return;
+        }
+        let Some(row) = self
+            .project_readonly_params
+            .as_ref()
+            .and_then(|map| map.get(mangled))
+            .filter(|row| row.iter().any(|&b| b))
+        else {
+            // Fail closed: poison any earlier entry under this bare name.
+            self.imported_readonly_params.insert(local_name.to_string(), Vec::new());
+            return;
+        };
+        match self.imported_readonly_params.get_mut(local_name) {
+            Some(existing) => {
+                // Conflicting/repeated import of the same bare name fails closed.
+                existing.clear();
+            }
+            None => {
+                self.imported_readonly_params
+                    .insert(local_name.to_string(), row.clone());
+            }
+        }
+    }
+
+    pub(super) fn poison_imported_readonly_params(&mut self, local_name: &str) {
+        self.imported_readonly_params
+            .insert(local_name.to_string(), Vec::new());
     }
 
     pub(crate) fn set_qualified_import_functions(&mut self, functions: QualifiedImportFunctions) {

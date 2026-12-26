@@ -98,6 +98,10 @@ pub(crate) struct ImportMapResult {
     pub fn_arities: std::collections::HashMap<String, usize>,
     pub fn_return_types: std::collections::HashMap<String, simple_parser::Type>,
     pub borrowed_params: crate::hir::lower::BorrowedParams,
+    /// Mangled free function name -> per-parameter read-only/non-retaining
+    /// summary (only entries with at least one `true` flag are retained).
+    /// Hashed into `InterfaceSliceIndex` so body flips invalidate callers.
+    pub readonly_params: std::collections::HashMap<String, Vec<bool>>,
     /// Defaults for uniquely resolved Owner.method symbols, excluding self.
     pub method_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
     /// Every declared parameter default in the closure, keyed by the
@@ -941,6 +945,7 @@ pub(crate) fn build_import_map(
     // operations whose tagged ABI differs from raw machine integers.
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
     let mut borrowed_params = crate::hir::lower::BorrowedParams::default();
+    let mut readonly_params: HashMap<String, Vec<bool>> = HashMap::new();
     let mut value_kinds: HashMap<String, Option<bool>> = HashMap::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
@@ -978,6 +983,7 @@ pub(crate) fn build_import_map(
             interface_defaults: Option<(String, Vec<Option<simple_parser::ast::Expr>>)>,
             return_type: Option<simple_parser::Type>,
             borrowed: Vec<Option<crate::hir::lower::BorrowedParam>>,
+            readonly: Vec<bool>,
         },
         Class {
             name: String,
@@ -1128,6 +1134,7 @@ pub(crate) fn build_import_map(
                     .then(|| format!("{prefix}__{}", f.name))
             }).collect();
             let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
+            let readonly_index = crate::hir::lower::FileReadonlyIndex::from_items(&ast.items);
             let mut items = Vec::new();
             let mut decl_rows: Vec<InterfaceDeclRow> = Vec::new();
             let mut item_metadata = ExportMetadata {
@@ -1171,6 +1178,7 @@ pub(crate) fn build_import_map(
                             None
                         };
                         let abi_override = crate::hir::lower::module_lowering::ast_function_abi_override(f);
+                        let has_abi_override = abi_override.is_some();
                         if matches!(
                             abi_override,
                             Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(_))
@@ -1191,6 +1199,11 @@ pub(crate) fn build_import_map(
                                 interface_defaults,
                                 return_type: f.return_type.clone(),
                                 borrowed: crate::hir::Lowerer::borrowed_param_row(&f.params, &f.generic_params),
+                                readonly: if !has_abi_override {
+                                    readonly_index.function_readonly_params(f)
+                                } else {
+                                    Vec::new()
+                                },
                             });
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
@@ -1201,6 +1214,7 @@ pub(crate) fn build_import_map(
                                 interface_defaults: Some((k, v)),
                                 return_type: None,
                                 borrowed: Vec::new(),
+                                readonly: Vec::new(),
                             });
                         }
                     }
@@ -1534,6 +1548,7 @@ pub(crate) fn build_import_map(
                     interface_defaults,
                     return_type,
                     borrowed,
+                    readonly,
                 } => {
                     if bodied_runtime {
                         // A bare C symbol has no module segment. Preserve the
@@ -1549,6 +1564,16 @@ pub(crate) fn build_import_map(
                         raw_to_mangled.entry(name.clone()).or_default().push(mangled.clone());
                         if borrowed.iter().any(Option::is_some) {
                             borrowed_params.functions.insert(mangled.clone(), borrowed);
+                        }
+                        if readonly.iter().any(|&b| b) {
+                            match readonly_params.get_mut(&mangled) {
+                                Some(existing) => existing.clear(),
+                                None => {
+                                    readonly_params.insert(mangled.clone(), readonly);
+                                }
+                            }
+                        } else {
+                            readonly_params.insert(mangled.clone(), Vec::new());
                         }
                         if let Some(cap) = return_type {
                             fn_return_types.insert(mangled, cap.clone());
@@ -2167,6 +2192,7 @@ pub(crate) fn build_import_map(
 
     // Drop ambiguous (empty-name sentinel) entries before returning.
     fn_return_types.retain(|_, ty| !matches!(ty, simple_parser::Type::Simple(s) if s.is_empty()));
+    readonly_params.retain(|_, row| !row.is_empty());
     // Match the same unique symbol selected for native linkage. Never borrow
     // defaults from another type with the same bare owner/method name.
     let method_param_defaults = raw_to_mangled.iter().filter_map(|(raw, owners)| {
@@ -2203,6 +2229,7 @@ pub(crate) fn build_import_map(
         fn_arities,
         fn_return_types,
         borrowed_params,
+        readonly_params,
     }
 }
 
